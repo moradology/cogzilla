@@ -832,3 +832,525 @@ fn encode_predictor_functions_reject_malformed_inputs_without_panicking() {
         Err(CodecError::SizeMismatch { .. })
     ));
 }
+
+const ODD_WIDTHS: &[u32] = &[1, 3, 7, 15, 16, 17, 31, 32, 33, 65];
+const BAND_COUNTS: &[usize] = &[1, 2, 3, 4];
+
+fn assert_stats_eq(got: crate::slab::BlockStats, exp: crate::slab::BlockStats, ctx: &str) {
+    assert_eq!(got.all_nodata, exp.all_nodata, "all_nodata mismatch: {ctx}");
+    assert_eq!(got.no_nodata, exp.no_nodata, "no_nodata mismatch: {ctx}");
+    assert_eq!(got.min.to_bits(), exp.min.to_bits(), "min mismatch: {ctx}");
+    assert_eq!(got.max.to_bits(), exp.max.to_bits(), "max mismatch: {ctx}");
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn prefix_sum_stride1_neon_matches_scalar() {
+    for len in [
+        0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 513,
+    ] {
+        let input: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let mut a = input.clone();
+        let mut b = input;
+        prefix_sum_scalar(&mut a, 1);
+        // SAFETY: NEON is mandatory on `aarch64`; `prefix_sum_stride1_neon` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride1_neon(&mut b) };
+        assert_eq!(a, b, "prefix_sum_stride1_neon mismatch for len={len}");
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn prefix_sum_stride1_avx2_matches_scalar() {
+    if !std::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for len in [
+        0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 513,
+    ] {
+        let input: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let mut a = input.clone();
+        let mut b = input;
+        prefix_sum_scalar(&mut a, 1);
+        // SAFETY: AVX2 availability verified above; `prefix_sum_stride1_avx2` bounds all accesses to `b.len()`.
+        unsafe { prefix_sum_stride1_avx2(&mut b) };
+        assert_eq!(a, b, "prefix_sum_stride1_avx2 mismatch for len={len}");
+    }
+}
+
+#[test]
+fn reconstruct_predictor1_matches_scalar_across_odd_widths_and_bands() {
+    let h = 3u32;
+    for &w in ODD_WIDTHS {
+        let pixels = (w * h) as usize;
+        for &bands in BAND_COUNTS {
+            let vals: Vec<f32> = (0..pixels * bands)
+                .map(|i| match i % 19 {
+                    0 => -9999.0,
+                    5 => f32::NAN,
+                    11 => -0.0,
+                    17 => 1.5e-20,
+                    _ => (i as f32) * 0.25 - 42.5,
+                })
+                .collect();
+
+            for bo in [ByteOrder::Little, ByteOrder::Big] {
+                let raw: Vec<u8> = vals
+                    .iter()
+                    .flat_map(|v| match bo {
+                        ByteOrder::Little => v.to_le_bytes(),
+                        ByteOrder::Big => v.to_be_bytes(),
+                    })
+                    .collect();
+
+                for nodata in [None, Some(-9999.0f32)] {
+                    let out = reconstruct_predictor1(&raw, w, h, bands, bo, nodata).unwrap();
+                    assert_eq!(out.len(), bands);
+
+                    for b in 0..bands {
+                        let mut any_valid = false;
+                        let mut any_nodata = false;
+                        let mut mn = f32::INFINITY;
+                        let mut mx = f32::NEG_INFINITY;
+                        for p in 0..pixels {
+                            let (exp_v, is_nd) = check_val(vals[p * bands + b], nodata);
+                            let got_v = out[b].data.get_f32(p);
+                            if is_nd {
+                                any_nodata = true;
+                                assert!(
+                                    got_v.is_nan(),
+                                    "pred1 NaN mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                                );
+                            } else {
+                                any_valid = true;
+                                mn = mn.min(exp_v);
+                                mx = mx.max(exp_v);
+                                assert_eq!(
+                                    got_v.to_bits(),
+                                    exp_v.to_bits(),
+                                    "pred1 bits mismatch w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                                );
+                            }
+                        }
+                        let exp_stats = finalize_stats(any_valid, any_nodata, mn, mx);
+                        assert_stats_eq(
+                            out[b].stats,
+                            exp_stats,
+                            &format!("pred1 w={w} bands={bands} bo={bo:?} nd={nodata:?} b={b}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
+    let h = 3u32;
+    for &w in ODD_WIDTHS {
+        let pixels = (w * h) as usize;
+        for &bands in BAND_COUNTS {
+            // 1. u8 horizontal differencing
+            let raw_u8: Vec<u8> = (0..pixels * bands)
+                .map(|i| ((i.wrapping_mul(43) ^ (i >> 2) ^ 0x3C) & 0xFF) as u8)
+                .collect();
+            let mut exp_u8 = raw_u8.clone();
+            for row in exp_u8.chunks_exact_mut((w as usize) * bands) {
+                prefix_sum_scalar(row, bands);
+            }
+            for nodata in [None, Some(0.0f32)] {
+                let got_u8 = reconstruct_u8(&raw_u8, w, h, bands, true, nodata).unwrap();
+                assert_eq!(got_u8.len(), bands);
+                for b in 0..bands {
+                    let mut av = false;
+                    let mut an = false;
+                    let mut mn = f32::INFINITY;
+                    let mut mx = f32::NEG_INFINITY;
+                    for p in 0..pixels {
+                        let v = exp_u8[p * bands + b];
+                        let is_nd = nodata == Some(v as f32);
+                        let got = got_u8[b].data.get_f32(p);
+                        if is_nd {
+                            an = true;
+                            assert!(got.is_nan(), "u8 pred2 nodata w={w} bands={bands} b={b} p={p}");
+                        } else {
+                            av = true;
+                            mn = mn.min(v as f32);
+                            mx = mx.max(v as f32);
+                            assert_eq!(got, v as f32, "u8 pred2 w={w} bands={bands} b={b} p={p}");
+                        }
+                    }
+                    assert_stats_eq(
+                        got_u8[b].stats,
+                        finalize_stats(av, an, mn, mx),
+                        &format!("u8 pred2 w={w} bands={bands} nd={nodata:?} b={b}"),
+                    );
+                }
+            }
+
+            // 2. u16 horizontal differencing (LE & BE)
+            let raw_u16_vals: Vec<u16> = (0..pixels * bands)
+                .map(|i| ((i.wrapping_mul(733) ^ (i << 3)) & 0xFFFF) as u16)
+                .collect();
+            let mut exp_u16 = raw_u16_vals.clone();
+            for row in exp_u16.chunks_exact_mut((w as usize) * bands) {
+                for i in bands..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bands]);
+                }
+            }
+            for bo in [ByteOrder::Little, ByteOrder::Big] {
+                let raw_bytes: Vec<u8> = raw_u16_vals
+                    .iter()
+                    .flat_map(|v| match bo {
+                        ByteOrder::Little => v.to_le_bytes(),
+                        ByteOrder::Big => v.to_be_bytes(),
+                    })
+                    .collect();
+                let got_u16 = reconstruct_u16(&raw_bytes, w, h, bands, bo, true, Some(0.0)).unwrap();
+                for b in 0..bands {
+                    let BandData::U16 { ref data, .. } = got_u16[b].data else {
+                        panic!("expected BandData::U16");
+                    };
+                    for p in 0..pixels {
+                        assert_eq!(
+                            data[p],
+                            exp_u16[p * bands + b],
+                            "u16 pred2 w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                        );
+                    }
+                }
+            }
+
+            // 3. i16 horizontal differencing (LE & BE)
+            let raw_i16_vals: Vec<i16> = (0..pixels * bands)
+                .map(|i| (i.wrapping_mul(521) as i16).wrapping_sub(8000))
+                .collect();
+            let mut exp_i16 = raw_i16_vals.clone();
+            for row in exp_i16.chunks_exact_mut((w as usize) * bands) {
+                for i in bands..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bands]);
+                }
+            }
+            for bo in [ByteOrder::Little, ByteOrder::Big] {
+                let raw_bytes: Vec<u8> = raw_i16_vals
+                    .iter()
+                    .flat_map(|v| match bo {
+                        ByteOrder::Little => v.to_le_bytes(),
+                        ByteOrder::Big => v.to_be_bytes(),
+                    })
+                    .collect();
+                let got_i16 = reconstruct_i16(&raw_bytes, w, h, bands, bo, true, None).unwrap();
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            got_i16[b].data.get_f32(p),
+                            exp_i16[p * bands + b] as f32,
+                            "i16 pred2 w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                        );
+                    }
+                }
+            }
+
+            // 4. int32 (i32 & u32) horizontal differencing (LE & BE)
+            let raw_i32_vals: Vec<i32> = (0..pixels * bands)
+                .map(|i| (i as i32).wrapping_mul(10_007).wrapping_sub(500_000))
+                .collect();
+            let mut exp_i32 = raw_i32_vals.clone();
+            for row in exp_i32.chunks_exact_mut((w as usize) * bands) {
+                for i in bands..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bands]);
+                }
+            }
+            for bo in [ByteOrder::Little, ByteOrder::Big] {
+                let raw_bytes: Vec<u8> = raw_i32_vals
+                    .iter()
+                    .flat_map(|v| match bo {
+                        ByteOrder::Little => v.to_le_bytes(),
+                        ByteOrder::Big => v.to_be_bytes(),
+                    })
+                    .collect();
+                let got_i32 =
+                    reconstruct_int32(&raw_bytes, w, h, bands, bo, true, true, None).unwrap();
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            got_i32[b].data.get_f64(p),
+                            exp_i32[p * bands + b] as f64,
+                            "i32 pred2 w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                        );
+                    }
+                }
+                let got_u32 =
+                    reconstruct_int32(&raw_bytes, w, h, bands, bo, false, true, None).unwrap();
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            got_u32[b].data.get_f64(p),
+                            (exp_i32[p * bands + b] as u32) as f64,
+                            "u32 pred2 w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                        );
+                    }
+                }
+            }
+
+            // 5. f32 reconstruct_predictor2 (32-bit wrapping delta per sample, LE & BE)
+            let target_f32: Vec<f32> = (0..pixels * bands)
+                .map(|i| (i as f32) * 0.5 - 30.25)
+                .collect();
+            let mut delta_u32: Vec<u32> = target_f32.iter().map(|v| v.to_bits()).collect();
+            for row in delta_u32.chunks_exact_mut((w as usize) * bands) {
+                for i in (bands..row.len()).rev() {
+                    row[i] = row[i].wrapping_sub(row[i - bands]);
+                }
+            }
+            for bo in [ByteOrder::Little, ByteOrder::Big] {
+                let raw_bytes: Vec<u8> = delta_u32
+                    .iter()
+                    .flat_map(|v| match bo {
+                        ByteOrder::Little => v.to_le_bytes(),
+                        ByteOrder::Big => v.to_be_bytes(),
+                    })
+                    .collect();
+                let got_f32 = reconstruct_predictor2(&raw_bytes, w, h, bands, bo, None).unwrap();
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            got_f32[b].data.get_f32(p).to_bits(),
+                            target_f32[p * bands + b].to_bits(),
+                            "f32 pred2 w={w} bands={bands} bo={bo:?} b={b} p={p}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reconstruct_predictor3_f32_and_f64_match_scalar_across_odd_widths_and_bands() {
+    let h = 3u32;
+    for &w in ODD_WIDTHS {
+        let pixels = (w * h) as usize;
+        for &bands in BAND_COUNTS {
+            let row_samples = (w as usize) * bands;
+
+            // --- f32 Predictor 3 ---
+            let raw_f32_vals: Vec<f32> = (0..pixels * bands)
+                .map(|i| match i % 23 {
+                    0 => -9999.0,
+                    7 => f32::NAN,
+                    13 => -0.0,
+                    _ => (i as f32) * 0.375 - 128.5,
+                })
+                .collect();
+            let mut enc_f32: Vec<u8> = raw_f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encode_predictor3_f32(&mut enc_f32, w, h, bands).unwrap();
+
+            // Scalar Predictor 3 reference decode
+            let mut scalar_rows = enc_f32.clone();
+            let mut scalar_f32 = vec![vec![0.0f32; pixels]; bands];
+            for y in 0..h as usize {
+                let row = &mut scalar_rows[y * row_samples * 4..(y + 1) * row_samples * 4];
+                prefix_sum_scalar(row, bands);
+                for x in 0..w as usize {
+                    for b in 0..bands {
+                        let s = x * bands + b;
+                        let bytes = [
+                            row[s],
+                            row[row_samples + s],
+                            row[2 * row_samples + s],
+                            row[3 * row_samples + s],
+                        ];
+                        scalar_f32[b][y * (w as usize) + x] = f32::from_be_bytes(bytes);
+                    }
+                }
+            }
+
+            for nodata in [None, Some(-9999.0f32)] {
+                let mut buf = enc_f32.clone();
+                let got = reconstruct_predictor3(&mut buf, w, h, bands, nodata).unwrap();
+                assert_eq!(got.len(), bands);
+                for b in 0..bands {
+                    let mut av = false;
+                    let mut an = false;
+                    let mut mn = f32::INFINITY;
+                    let mut mx = f32::NEG_INFINITY;
+                    for p in 0..pixels {
+                        let (exp_v, is_nd) = check_val(scalar_f32[b][p], nodata);
+                        let got_v = got[b].data.get_f32(p);
+                        if is_nd {
+                            an = true;
+                            assert!(got_v.is_nan(), "f32 pred3 NaN w={w} bands={bands} b={b} p={p}");
+                        } else {
+                            av = true;
+                            mn = mn.min(exp_v);
+                            mx = mx.max(exp_v);
+                            assert_eq!(
+                                got_v.to_bits(),
+                                exp_v.to_bits(),
+                                "f32 pred3 bits w={w} bands={bands} b={b} p={p}"
+                            );
+                        }
+                    }
+                    assert_stats_eq(
+                        got[b].stats,
+                        finalize_stats(av, an, mn, mx),
+                        &format!("f32 pred3 w={w} bands={bands} nd={nodata:?} b={b}"),
+                    );
+                }
+            }
+
+            // --- f64 Predictor 3 ---
+            let raw_f64_vals: Vec<f64> = (0..pixels * bands)
+                .map(|i| match i % 23 {
+                    0 => -9999.0,
+                    7 => f64::NAN,
+                    _ => (i as f64) * 1.125 - 4096.25,
+                })
+                .collect();
+            let mut enc_f64: Vec<u8> = raw_f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            encode_predictor3_f64(&mut enc_f64, w, h, bands).unwrap();
+
+            let mut scalar_rows_64 = enc_f64.clone();
+            let mut scalar_f64 = vec![vec![0.0f64; pixels]; bands];
+            for y in 0..h as usize {
+                let row = &mut scalar_rows_64[y * row_samples * 8..(y + 1) * row_samples * 8];
+                prefix_sum_scalar(row, bands);
+                for x in 0..w as usize {
+                    for b in 0..bands {
+                        let s = x * bands + b;
+                        let mut bytes = [0u8; 8];
+                        for (plane, byte) in bytes.iter_mut().enumerate() {
+                            *byte = row[plane * row_samples + s];
+                        }
+                        scalar_f64[b][y * (w as usize) + x] = f64::from_be_bytes(bytes);
+                    }
+                }
+            }
+
+            for nodata in [None, Some(-9999.0f64)] {
+                let mut buf = enc_f64.clone();
+                let got = reconstruct_f64(
+                    &mut buf,
+                    w,
+                    h,
+                    bands,
+                    ByteOrder::Little,
+                    cogzilla_tiff::Predictor::FloatingPoint,
+                    nodata,
+                )
+                .unwrap();
+                assert_eq!(got.len(), bands);
+                for b in 0..bands {
+                    let BandData::F64(ref slice) = got[b].data else {
+                        panic!("expected BandData::F64");
+                    };
+                    for p in 0..pixels {
+                        let (exp_v, is_nd) = check_val_f64(scalar_f64[b][p], nodata);
+                        let got_v = slice[p];
+                        if is_nd {
+                            assert!(got_v.is_nan(), "f64 pred3 NaN w={w} bands={bands} b={b} p={p}");
+                        } else {
+                            assert_eq!(
+                                got_v.to_bits(),
+                                exp_v.to_bits(),
+                                "f64 pred3 bits w={w} bands={bands} b={b} p={p}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
+    let h = 2u32;
+    for &w in ODD_WIDTHS {
+        let pixels = (w * h) as usize;
+        for &bands in BAND_COUNTS {
+            let expected_1 = pixels * bands;
+            let expected_2 = pixels * bands * 2;
+            let expected_4 = pixels * bands * 4;
+            let expected_8 = pixels * bands * 8;
+
+            for &(exp, trunc) in &[
+                (expected_1, expected_1 - 1),
+                (expected_1, expected_1 / 2),
+            ] {
+                let buf = vec![0u8; trunc];
+                assert!(matches!(
+                    reconstruct_u8(&buf, w, h, bands, false, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+                assert!(matches!(
+                    reconstruct_u8(&buf, w, h, bands, true, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+            }
+
+            for &(exp, trunc) in &[
+                (expected_2, expected_2 - 1),
+                (expected_2, expected_2 / 2),
+            ] {
+                let buf = vec![0u8; trunc];
+                assert!(matches!(
+                    reconstruct_u16(&buf, w, h, bands, ByteOrder::Little, true, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+                assert!(matches!(
+                    reconstruct_i16(&buf, w, h, bands, ByteOrder::Big, true, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+            }
+
+            for &(exp, trunc) in &[
+                (expected_4, expected_4 - 1),
+                (expected_4, expected_4 / 2),
+            ] {
+                let mut buf = vec![0u8; trunc];
+                assert!(matches!(
+                    reconstruct_predictor1(&buf, w, h, bands, ByteOrder::Little, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+                assert!(matches!(
+                    reconstruct_predictor2(&buf, w, h, bands, ByteOrder::Little, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+                assert!(matches!(
+                    reconstruct_predictor3(&mut buf, w, h, bands, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+                assert!(matches!(
+                    reconstruct_int32(&buf, w, h, bands, ByteOrder::Little, true, true, None),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+            }
+
+            for &(exp, trunc) in &[
+                (expected_8, expected_8 - 1),
+                (expected_8, expected_8 / 2),
+            ] {
+                let mut buf = vec![0u8; trunc];
+                assert!(matches!(
+                    reconstruct_f64(
+                        &mut buf,
+                        w,
+                        h,
+                        bands,
+                        ByteOrder::Little,
+                        cogzilla_tiff::Predictor::FloatingPoint,
+                        None,
+                    ),
+                    Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
+                ));
+            }
+        }
+    }
+}

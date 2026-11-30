@@ -623,4 +623,324 @@ mod tests {
             assert_eq!(got, prefix_len + extra);
         }
     }
+
+    /// Safe, single-code-at-a-time reference TIFF MSB-first (early-change) LZW decoder.
+    fn reference_lzw_decode_single_code(src: &[u8], max_out: usize) -> Result<Vec<u8>, CodecError> {
+        let mut dict: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        dict.push(Vec::new()); // 256 = CLEAR
+        dict.push(Vec::new()); // 257 = EOI
+
+        let mut out = Vec::new();
+        let mut bit_pos: usize = 0;
+        let src_bits = src.len() * 8;
+        let mut code_bits: u32 = 9;
+        let mut prev: Option<Vec<u8>> = None;
+
+        while bit_pos + (code_bits as usize) <= src_bits && out.len() < max_out {
+            let mut code: u16 = 0;
+            for _ in 0..code_bits {
+                let byte = src[bit_pos >> 3];
+                let bit = (byte >> (7 - (bit_pos & 7))) & 1;
+                code = (code << 1) | (bit as u16);
+                bit_pos += 1;
+            }
+            if code == EOI_CODE {
+                break;
+            }
+            if code == CLEAR_CODE {
+                dict.truncate(FIRST_CODE as usize);
+                code_bits = 9;
+                prev = None;
+                continue;
+            }
+            let entry = if let Some(ref prev_str) = prev {
+                if (code as usize) < dict.len() {
+                    let s = dict[code as usize].clone();
+                    if dict.len() < MAX_TABLE {
+                        let mut new_s = prev_str.clone();
+                        new_s.push(s[0]);
+                        dict.push(new_s);
+                    }
+                    s
+                } else if (code as usize) == dict.len() {
+                    let mut s = prev_str.clone();
+                    s.push(prev_str[0]);
+                    if dict.len() < MAX_TABLE {
+                        dict.push(s.clone());
+                    }
+                    s
+                } else {
+                    return Err(CodecError::Lzw("out-of-range LZW code"));
+                }
+            } else {
+                if code >= 256 {
+                    return Err(CodecError::Lzw("first code after CLEAR must be literal"));
+                }
+                dict[code as usize].clone()
+            };
+
+            let remain = max_out - out.len();
+            let take = entry.len().min(remain);
+            out.extend_from_slice(&entry[..take]);
+            if take < entry.len() {
+                break;
+            }
+            prev = Some(entry);
+            if dict.len() == ((1usize << code_bits) - 1) && code_bits < 12 {
+                code_bits += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn lzw_hostile_truncated_corrupt_all_zero_and_all_ff_streams_never_panic_or_oob() {
+        let mut dec = LzwDecoder::new();
+        let out_sizes = [0usize, 1, 2, 7, 8, 15, 16, 39, 40, 64, 512];
+
+        // 1. Empty and short truncated streams
+        let truncated_cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x80],
+            vec![0x80, 0x00],
+            vec![0x80, 0x01, 0x02],
+            vec![0x80, 0x20, 0x90, 0x48, 0x24],
+            pack_lzw_codes(&[(CLEAR_CODE, 9)]),
+            pack_lzw_codes(&[(CLEAR_CODE, 9), (65, 9)]),
+        ];
+        for src in &truncated_cases {
+            for &out_len in &out_sizes {
+                let mut out = vec![0xAAu8; out_len];
+                match dec.decode(src, &mut out) {
+                    Ok(n) => assert!(n <= out_len, "decoded len {n} exceeded out_len {out_len}"),
+                    Err(CodecError::Lzw(_)) => {}
+                    Err(other) => panic!("unexpected error variant: {other:?}"),
+                }
+            }
+        }
+
+        // 2. All-0x00 and all-0xFF streams across tail-loop and fast-loop lengths
+        for &fill in &[0x00u8, 0xFFu8] {
+            for &src_len in &[1usize, 2, 7, 8, 15, 16, 64, 512] {
+                let src = vec![fill; src_len];
+                for &out_len in &out_sizes {
+                    let mut out = vec![0x55u8; out_len];
+                    match dec.decode(&src, &mut out) {
+                        Ok(n) => assert!(n <= out_len),
+                        Err(CodecError::Lzw(_)) => {}
+                        Err(other) => panic!("unexpected error variant: {other:?}"),
+                    }
+                }
+            }
+        }
+
+        // 3. Explicitly corrupt code streams must return Err(CodecError::Lzw) without panicking
+        let corrupt_streams = [
+            // Non-literal immediately after CLEAR (in fast loop and tail loop)
+            pack_lzw_codes(&[(CLEAR_CODE, 9), (258, 9), (EOI_CODE, 9)]),
+            pack_lzw_codes(&[(CLEAR_CODE, 9), (400, 9), (EOI_CODE, 9)]),
+            // Out-of-range code mid-stream
+            pack_lzw_codes(&[(CLEAR_CODE, 9), (65, 9), (66, 9), (500, 9), (EOI_CODE, 9)]),
+            // Out-of-range code without CLEAR
+            pack_lzw_codes(&[(300, 9), (EOI_CODE, 9)]),
+        ];
+        for src in &corrupt_streams {
+            // With room past any valid prefix literals, the corrupt code must be reached and rejected.
+            for &out_len in &[8usize, 32, 256] {
+                let mut out = vec![0u8; out_len];
+                let res = dec.decode(src, &mut out);
+                assert!(
+                    matches!(res, Err(CodecError::Lzw(_))),
+                    "expected Lzw error for corrupt stream with out_len={out_len}, got {res:?}"
+                );
+            }
+            // With tiny output buffer (1 byte), decoder either stops cleanly at out_len or rejects.
+            let mut tiny = [0u8; 1];
+            match dec.decode(src, &mut tiny) {
+                Ok(n) => assert!(n <= 1),
+                Err(CodecError::Lzw(_)) => {}
+                Err(other) => panic!("unexpected error variant: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn lzw_max_code_overflow_table_full_and_reset_never_panics() {
+        let mut codes: Vec<(u16, u8)> = Vec::new();
+        let mut width: u8 = 9;
+        let mut next_code: u16 = FIRST_CODE;
+        codes.push((CLEAR_CODE, width));
+        codes.push((65, width)); // first literal after CLEAR
+
+        // Fill the entire 4096-entry table without CLEAR so `next_code` reaches MAX_TABLE (4096).
+        let mut sym: u16 = 0;
+        while (next_code as usize) < MAX_TABLE {
+            codes.push((sym & 0xFF, width));
+            sym = sym.wrapping_add(13);
+            next_code += 1;
+            if next_code == (1u16 << width) - 1 && width < 12 {
+                width += 1;
+            }
+        }
+        assert_eq!(width, 12);
+        assert_eq!(next_code as usize, MAX_TABLE);
+
+        // Continue emitting valid 12-bit codes at table-full (exercises `insert_table = false`
+        // in both the 4-code 12-bit batch path and the single-code loop), including code 4095.
+        for batch in 0..8u16 {
+            codes.push((4095, 12));
+            codes.push((258 + batch, 12));
+            codes.push(((batch * 31) & 0xFF, 12));
+            codes.push((4094 - batch, 12));
+        }
+        // Reset table with CLEAR, emit a few more literals, then EOI.
+        codes.push((CLEAR_CODE, 12));
+        codes.push((90, 9));
+        codes.push((91, 9));
+        codes.push((EOI_CODE, 9));
+
+        let stream = pack_lzw_codes(&codes);
+        let expected = reference_lzw_decode_single_code(&stream, 65536).unwrap();
+
+        let mut dec = LzwDecoder::new();
+        let mut out = vec![0xCDu8; expected.len() + 64];
+        let got = dec.decode(&stream, &mut out).unwrap();
+        assert_eq!(got, expected.len());
+        assert_eq!(&out[..got], expected.as_slice());
+
+        // Also test truncated output when table is full.
+        let trunc_len = expected.len().saturating_sub(17);
+        let mut trunc_out = vec![0xCDu8; trunc_len];
+        let got_trunc = dec.decode(&stream, &mut trunc_out).unwrap();
+        assert_eq!(got_trunc, trunc_len);
+        assert_eq!(trunc_out.as_slice(), &expected[..trunc_len]);
+    }
+
+    #[test]
+    fn lzw_deterministic_pseudorandom_streams_never_panic_or_oob() {
+        let mut dec = LzwDecoder::new();
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+        let next_u8 = |s: &mut u64| -> u8 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s & 0xFF) as u8
+        };
+
+        for case in 0..256usize {
+            let src_len = 1 + ((case * 37) % 512);
+            let mut src = Vec::with_capacity(src_len + 2);
+            // Prefix half the streams with a 9-bit CLEAR code (0x80, 0x00) so decoding
+            // enters the main table-building loop instead of failing on the very first code.
+            if case % 2 == 0 {
+                src.push(0x80);
+                src.push(0x00);
+            }
+            for _ in 0..src_len {
+                src.push(next_u8(&mut state));
+            }
+            for &out_len in &[0usize, 1, 7, 16, 40, 256, 2048] {
+                let mut out = vec![0xEEu8; out_len];
+                match dec.decode(&src, &mut out) {
+                    Ok(n) => assert!(n <= out_len, "case={case} n={n} > out_len={out_len}"),
+                    Err(CodecError::Lzw(_)) => {}
+                    Err(other) => panic!("case={case} unexpected error: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lzw_12bit_batch_path_matches_single_code_reference() {
+        // Build a rich TIFF LZW stream that exercises:
+        // - 9 -> 10 -> 11 -> 12 bit-width transitions
+        // - inline entries (len <= 6) and long out-of-line entries (len > 6)
+        // - KwKwK (`code == next_code`) codes
+        // - 4-code 12-bit batch fast path both while inserting (`next_code < 4096`) and full (`next_code == 4096`)
+        // - mid-stream CLEAR reset and re-entry into 12-bit batch mode
+        let mut codes: Vec<(u16, u8)> = Vec::new();
+        let mut width: u8 = 9;
+        let mut next_code: u16 = FIRST_CODE;
+        codes.push((CLEAR_CODE, width));
+        codes.push((b'A' as u16, width));
+
+        // Grow long strings via repeated 'A' runs (produces len 2..=25 entries + KwKwK)
+        let mut prev_run_code: u16 = b'A' as u16;
+        for step in 0..24u16 {
+            // Alternate direct emission and KwKwK (`next_code`) to exercise both paths.
+            if step % 3 == 1 {
+                codes.push((next_code, width));
+                prev_run_code = next_code;
+            } else {
+                codes.push((prev_run_code, width));
+                prev_run_code = next_code;
+            }
+            next_code += 1;
+            if next_code == (1u16 << width) - 1 && width < 12 {
+                width += 1;
+            }
+        }
+        let long_code_a = 270u16; // len > 6
+        let short_code_a = 258u16; // len == 2
+
+        // Advance into 12-bit mode with varied literals
+        let mut sym: u16 = 0;
+        while width < 12 {
+            codes.push((sym & 0xFF, width));
+            sym = sym.wrapping_add(29);
+            next_code += 1;
+            if next_code == (1u16 << width) - 1 && width < 12 {
+                width += 1;
+            }
+        }
+
+        // Emit many 4-code 12-bit batches mixing literals, inline entries (len 2..=6),
+        // and long entries (len > 6) while `next_code` climbs from 2047 all the way to 4096+.
+        let mut i = 0u16;
+        while i < 600 {
+            let c0 = long_code_a + (i % 5);
+            let c1 = short_code_a + (i % 4);
+            let c2 = i.wrapping_mul(53) & 0xFF;
+            let c3 = 260 + (i % 12);
+            codes.push((c0, 12));
+            codes.push((c1, 12));
+            codes.push((c2, 12));
+            codes.push((c3, 12));
+            next_code = (next_code + 4).min(MAX_TABLE as u16);
+            i += 1;
+        }
+        assert_eq!(next_code as usize, MAX_TABLE);
+
+        // Emit a CLEAR mid-stream and a small 9-bit suffix, then EOI.
+        codes.push((CLEAR_CODE, 12));
+        codes.push((b'X' as u16, 9));
+        codes.push((b'Y' as u16, 9));
+        codes.push((258, 9)); // "XY"
+        codes.push((EOI_CODE, 9));
+
+        let stream = pack_lzw_codes(&codes);
+        let expected = reference_lzw_decode_single_code(&stream, 1 << 20).unwrap();
+        assert!(expected.len() > 8000, "expected substantial 12-bit decoded stream");
+
+        let mut dec = LzwDecoder::new();
+        // Exact buffer size
+        let mut out_exact = vec![0xABu8; expected.len()];
+        let got_exact = dec.decode(&stream, &mut out_exact).unwrap();
+        assert_eq!(got_exact, expected.len());
+        assert_eq!(out_exact, expected);
+
+        // Generous buffer size (also verifies trailing 8-byte scrub leaves decoded prefix intact)
+        let mut out_large = vec![0xCDu8; expected.len() + 64];
+        let got_large = dec.decode(&stream, &mut out_large).unwrap();
+        assert_eq!(got_large, expected.len());
+        assert_eq!(&out_large[..got_large], expected.as_slice());
+
+        // Truncated output sizes right across batch boundaries
+        for trunc in [1usize, 15, 16, 39, 40, 41, expected.len() / 2, expected.len() - 1] {
+            let mut out_trunc = vec![0xEFu8; trunc];
+            let got_trunc = dec.decode(&stream, &mut out_trunc).unwrap();
+            assert_eq!(got_trunc, trunc);
+            assert_eq!(out_trunc.as_slice(), &expected[..trunc]);
+        }
+    }
 }

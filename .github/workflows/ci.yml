@@ -23,6 +23,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     # A throwaway pgSTAC database for the /searches HTTP tests, which skip themselves
     # when COGZILLA_TEST_DATABASE_URL is unset.
     services:
@@ -79,6 +80,7 @@ jobs:
   pgstac-09:
     name: Test (pgSTAC 0.9)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       pgstac:
         image: ghcr.io/stac-utils/pgstac:v0.9.11
@@ -105,9 +107,72 @@ jobs:
           COGZILLA_TEST_DATABASE_URL: postgresql://username:password@127.0.0.1:5432/postgis
           RUST_MIN_STACK: "16777216"
 
+  gpu-parity:
+    name: GPU-vs-CPU Parity (Lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Mesa Lavapipe Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers
+      - name: Run GPU-vs-CPU parity tests (Lavapipe)
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          WGPU_BACKEND: vulkan
+          RUST_MIN_STACK: "16777216"
+        run: |
+          cargo test -p cogzilla-gpu --locked
+          cargo test -p cogzilla-tiler --features gpu --lib gpu_backend --locked
+          cargo test -p cogzilla-tiler --features gpu --lib dem_with_expr_gpu_cpu_parity_at_high_latitude --locked
+
+  feature-matrix:
+    name: Pure-Rust Feature Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test pure-Rust fallbacks (--no-default-features)
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          cargo test -p cogzilla-codec --no-default-features --locked
+          cargo test -p cogzilla-kernel --no-default-features --locked
+          cargo test -p cogzilla-tiler --no-default-features --locked
+          # Run cogzilla-zarr pure-Rust tests (skipping the 6 test-setup helpers that call zstd compress,
+          # which requires `c-codecs`), plus full check of cogzilla-zarr and cogzilla-io without default features.
+          cargo test -p cogzilla-zarr --no-default-features --locked -- \
+            --skip three_codec_chain_bytes_shuffle_zstd_decodes_exact_samples \
+            --skip decodes_fixed_bytes_utf32_and_vlen_utf8_string_chunks \
+            --skip parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks \
+            --skip parquet_ref_store_blocks_remote_local_ssrf \
+            --skip icechunk_rejects_oversized_native_and_virtual_chunk_lengths \
+            --skip icechunk_time_travel_lazy_manifests_and_vcc_security
+          cargo test -p cogzilla-zarr --no-default-features --features c-codecs --locked
+          cargo check -p cogzilla-io --no-default-features --locked
+
+  arm64-neon:
+    name: ARM64 (NEON)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run codec and kernel tests on ARM64 (NEON)
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: cargo test -p cogzilla-codec -p cogzilla-kernel --locked
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -126,6 +191,7 @@ jobs:
   wasm32:
     name: WASM32 Build Check
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -147,6 +213,7 @@ jobs:
   deny:
     name: Security & License Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
@@ -157,6 +224,7 @@ jobs:
   docker:
     name: Docker build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -171,6 +239,7 @@ jobs:
   python:
     name: Python Bindings (maturin + pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
