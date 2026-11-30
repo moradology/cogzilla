@@ -198,18 +198,42 @@ pub(super) fn compute_expression_statistics_cpu(
                     ),
                 ))
             };
-            let results: Vec<Option<(String, serde_json::Value)>> = if exprs.len() == 1 {
-                vec![eval_expr(0, &exprs[0].0, &exprs[0].1)]
+            let results: Vec<Option<(String, serde_json::Value)>> = if exprs.len() <= 1 {
+                exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (expr_str, prog))| eval_expr(i, expr_str, prog))
+                    .collect()
             } else {
+                let max_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(exprs.len());
+                let chunk_size = exprs.len().div_ceil(max_threads);
                 std::thread::scope(|s| {
                     let handles: Vec<_> = exprs
-                        .iter()
+                        .chunks(chunk_size)
                         .enumerate()
-                        .map(|(i, (expr_str, prog))| s.spawn(move || eval_expr(i, expr_str, prog)))
+                        .map(|(ci, chunk)| {
+                            let base = ci * chunk_size;
+                            let len = chunk.len();
+                            (
+                                len,
+                                s.spawn(move || {
+                                    chunk
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(j, (expr_str, prog))| {
+                                            eval_expr(base + j, expr_str, prog)
+                                        })
+                                        .collect::<Vec<_>>()
+                                }),
+                            )
+                        })
                         .collect();
                     handles
                         .into_iter()
-                        .map(|h| h.join().ok().flatten())
+                        .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
                         .collect()
                 })
             };

@@ -187,17 +187,30 @@ pub(super) fn compute_statistics_cpu(
                     let json = gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None);
                     Some((bname, json))
                 };
-                let results: Vec<Option<(String, serde_json::Value)>> = if sel_bands.len() == 1 {
-                    vec![eval_band(sel_bands[0])]
+                let results: Vec<Option<(String, serde_json::Value)>> = if sel_bands.len() <= 1 {
+                    sel_bands.iter().map(|&b| eval_band(b)).collect()
                 } else {
+                    let max_threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(sel_bands.len());
+                    let chunk_size = sel_bands.len().div_ceil(max_threads);
                     std::thread::scope(|s| {
                         let handles: Vec<_> = sel_bands
-                            .iter()
-                            .map(|&b| s.spawn(move || eval_band(b)))
+                            .chunks(chunk_size)
+                            .map(|chunk| {
+                                let len = chunk.len();
+                                (
+                                    len,
+                                    s.spawn(move || {
+                                        chunk.iter().map(|&b| eval_band(b)).collect::<Vec<_>>()
+                                    }),
+                                )
+                            })
                             .collect();
                         handles
                             .into_iter()
-                            .map(|h| h.join().ok().flatten())
+                            .flat_map(|(len, h)| h.join().unwrap_or_else(|_| vec![None; len]))
                             .collect()
                     })
                 };
