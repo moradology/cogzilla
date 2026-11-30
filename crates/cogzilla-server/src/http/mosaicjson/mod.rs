@@ -8,7 +8,7 @@ use crate::http::{RequestCtx, Resp};
 use crate::http::ogc::method_not_allowed_resp;
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{load_mosaicjson, read_limited_body};
+use crate::http::request_helpers::{load_mosaicjson, mosaicjson_source_hash, read_limited_body};
 use crate::http::responses::{error_to_http_response, json_error_resp, to_http_response};
 use hyper::{Method, Request, StatusCode};
 use std::sync::Arc;
@@ -67,6 +67,23 @@ impl MosaicEndpoint {
     fn empty_tile_as_200(&self) -> bool { !matches!(self, Self::MosaicJson { .. }) }
     fn wmts_title(&self) -> &str {
         match self { Self::MosaicJson { .. } => "MosaicJSON", Self::NamedCatalog { name } => name.as_str(), Self::StatelessGeoParquet { .. } => "GeoParquet Mosaic" }
+    }
+    /// Source identity suffix embedded in the tile-cache key so updating a MosaicJSON or
+    /// replacing a catalog immediately invalidates previously cached tiles.
+    fn tile_cache_source_id(&self, resolved: Option<&ResolvedMosaic>) -> String {
+        match self {
+            Self::MosaicJson { url: Some(u) } => match mosaicjson_source_hash(u) {
+                Some(h) => format!("#mj={h:016x}"),
+                None => String::new(),
+            },
+            Self::NamedCatalog { .. } | Self::StatelessGeoParquet { .. } => match resolved {
+                Some(ResolvedMosaic::Catalog { catalog }) => {
+                    format!("#cat={:x}", Arc::as_ptr(catalog) as *const () as usize)
+                }
+                _ => String::new(),
+            },
+            Self::MosaicJson { url: None } => String::new(),
+        }
     }
     async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, EngineError> {
         match self {

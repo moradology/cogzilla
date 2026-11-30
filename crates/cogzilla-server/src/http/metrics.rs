@@ -1,47 +1,317 @@
 //! JSON `/stats` and Prometheus `/metrics` exposition for [`TileEngine`].
+//!
+//! Both formats render from a single [`MetricsSnapshot`] and shared [`MetricEntry`] descriptor
+//! tables so `/stats` JSON keys and `/metrics` Prometheus series stay in lockstep.
 
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
 
 use crate::engine::TileEngine;
 
+#[derive(Clone, Copy)]
+enum MetricKind {
+    Counter,
+    Gauge,
+}
+
+impl MetricKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Gauge => "gauge",
+        }
+    }
+}
+
+struct MetricEntry {
+    json_key: &'static str,
+    prom_name: &'static str,
+    kind: MetricKind,
+    help: &'static str,
+    value: u64,
+}
+
+impl MetricEntry {
+    const fn counter(
+        json_key: &'static str,
+        prom_name: &'static str,
+        help: &'static str,
+        value: u64,
+    ) -> Self {
+        Self { json_key, prom_name, kind: MetricKind::Counter, help, value }
+    }
+
+    const fn gauge(
+        json_key: &'static str,
+        prom_name: &'static str,
+        help: &'static str,
+        value: u64,
+    ) -> Self {
+        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value }
+    }
+}
+
+struct DiskCacheSnapshot {
+    entries: [MetricEntry; 6],
+    max_bytes: u64,
+}
+
+struct GpuSnapshot {
+    top: [MetricEntry; 2],
+    slab_entries: [MetricEntry; 3],
+    slab_max_bytes: u64,
+    multi_slab_entries: [MetricEntry; 3],
+    multi_slab_max_bytes: u64,
+}
+
+struct MetricsSnapshot {
+    core: [MetricEntry; 17],
+    aimd: [MetricEntry; 3],
+    disk_cache: Option<DiskCacheSnapshot>,
+    gpu: Option<GpuSnapshot>,
+    #[cfg(feature = "pgstac")]
+    pgstac: Option<cogzilla_pgstac::PgStacStats>,
+}
+
+impl MetricsSnapshot {
+    fn capture(engine: &TileEngine) -> Self {
+        let aimd = engine.aimd.snapshot();
+        let core = [
+            MetricEntry::counter(
+                "tiles_served",
+                "cogzilla_tiles_served_total",
+                "Total tiles rendered or served.",
+                engine.stats.tiles_served.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "empty_short_circuits",
+                "cogzilla_empty_short_circuits_total",
+                "Empty/nodata tiles short-circuited.",
+                engine.stats.empty_short_circuits.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "passthrough_hits",
+                "cogzilla_passthrough_hits_total",
+                "Zero-decode JPEG/WebP pass-through tiles.",
+                engine.stats.passthrough_hits.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "http_304_not_modified",
+                "cogzilla_http_304_not_modified_total",
+                "Conditional GET 304 Not Modified responses.",
+                engine.stats.http_304_not_modified.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "cache_hits",
+                "cogzilla_block_cache_hits_total",
+                "Decoded block cache hits.",
+                engine.store.cache.hits.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "cache_misses",
+                "cogzilla_block_cache_misses_total",
+                "Decoded block cache misses.",
+                engine.store.cache.misses.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "singleflight_coalesced",
+                "cogzilla_block_cache_coalesced_total",
+                "Single-flight coalesced block cache waiters.",
+                engine.store.cache.coalesced_waiters.load(Ordering::Relaxed),
+            ),
+            MetricEntry::gauge(
+                "cache_bytes",
+                "cogzilla_block_cache_bytes",
+                "Resident bytes in the decoded block cache.",
+                engine.store.cache.current_bytes() as u64,
+            ),
+            MetricEntry::counter(
+                "tile_cache_hits",
+                "cogzilla_tile_cache_hits_total",
+                "Encoded tile micro-cache hits.",
+                engine.tile_cache.hits.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "tile_cache_misses",
+                "cogzilla_tile_cache_misses_total",
+                "Encoded tile micro-cache misses.",
+                engine.tile_cache.misses.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "tile_cache_coalesced",
+                "cogzilla_tile_cache_coalesced_total",
+                "Single-flight coalesced tile renders.",
+                engine.tile_cache.coalesced.load(Ordering::Relaxed),
+            ),
+            MetricEntry::gauge(
+                "tile_cache_bytes",
+                "cogzilla_tile_cache_bytes",
+                "Resident bytes in the encoded tile micro-cache.",
+                engine.tile_cache.current_bytes() as u64,
+            ),
+            MetricEntry::gauge(
+                "upstream_limit",
+                "cogzilla_upstream_limit",
+                "Current adaptive upstream I/O concurrency limit.",
+                engine.store.upstream_limiter.current_limit() as u64,
+            ),
+            MetricEntry::gauge(
+                "upstream_in_flight",
+                "cogzilla_upstream_in_flight",
+                "Current in-flight upstream range requests.",
+                engine.store.upstream_limiter.in_flight() as u64,
+            ),
+            MetricEntry::counter(
+                "upstream_throttles",
+                "cogzilla_upstream_throttles_total",
+                "Total upstream 429/503 throttle events.",
+                engine.store.upstream_limiter.throttle_events(),
+            ),
+            MetricEntry::counter(
+                "remote_range_requests",
+                "cogzilla_remote_range_requests_total",
+                "Total remote HTTP/S3/GCS/Azure range requests.",
+                engine.store.metrics.remote_range_requests.load(Ordering::Relaxed),
+            ),
+            MetricEntry::counter(
+                "remote_bytes_fetched",
+                "cogzilla_remote_bytes_fetched_total",
+                "Total remote bytes fetched.",
+                engine.store.metrics.remote_bytes_fetched.load(Ordering::Relaxed),
+            ),
+        ];
+
+        let aimd_entries = [
+            MetricEntry::gauge(
+                "limit",
+                "cogzilla_aimd_limit",
+                "Current adaptive AIMD concurrency limit.",
+                aimd.limit as u64,
+            ),
+            MetricEntry::gauge(
+                "in_flight",
+                "cogzilla_aimd_in_flight",
+                "Current in-flight HTTP requests admitted by AIMD.",
+                aimd.in_flight as u64,
+            ),
+            MetricEntry::counter(
+                "rejected_429",
+                "cogzilla_aimd_rejected_429_total",
+                "Total HTTP requests shed with 429 Too Many Requests by AIMD.",
+                aimd.rejected_429,
+            ),
+        ];
+
+        let disk_cache = engine.store.disk_cache.as_ref().map(|dc| {
+            let s = dc.stats();
+            DiskCacheSnapshot {
+                entries: [
+                    MetricEntry::counter("hits", "cogzilla_disk_cache_hits_total", "Local NVMe disk cache hits.", s.hits),
+                    MetricEntry::counter("misses", "cogzilla_disk_cache_misses_total", "Local NVMe disk cache misses.", s.misses),
+                    MetricEntry::gauge("bytes_used", "cogzilla_disk_cache_bytes", "Resident bytes in the local NVMe disk cache.", s.bytes_used),
+                    MetricEntry::counter("evictions", "cogzilla_disk_cache_evictions_total", "Total disk cache LRU evictions.", s.evictions),
+                    MetricEntry::counter("write_errors", "cogzilla_disk_cache_write_errors_total", "Total disk cache write errors.", s.write_errors),
+                    MetricEntry::counter("read_errors", "cogzilla_disk_cache_read_errors_total", "Total disk cache read errors.", s.read_errors),
+                ],
+                max_bytes: s.max_bytes,
+            }
+        });
+
+        let gpu = engine.accelerated().map(|gpu| {
+            let s = gpu.slab_cache.stats();
+            let ms = gpu.multi_slab_cache.stats();
+            GpuSnapshot {
+                top: [
+                    MetricEntry::counter(
+                        "dispatches",
+                        "cogzilla_gpu_dispatches_total",
+                        "Total GPU compute dispatches.",
+                        engine.stats.gpu_dispatches.load(Ordering::Relaxed),
+                    ),
+                    MetricEntry::gauge(
+                        "in_flight",
+                        "cogzilla_gpu_in_flight",
+                        "Current in-flight GPU operations.",
+                        gpu.in_flight() as u64,
+                    ),
+                ],
+                slab_entries: [
+                    MetricEntry::counter("hits", "cogzilla_gpu_slab_cache_hits_total", "GPU single-band slab cache hits.", s.hits),
+                    MetricEntry::counter("misses", "cogzilla_gpu_slab_cache_misses_total", "GPU single-band slab cache misses.", s.misses),
+                    MetricEntry::gauge("bytes_used", "cogzilla_gpu_slab_cache_bytes", "Resident VRAM bytes in GPU single-band slab cache.", s.used_bytes as u64),
+                ],
+                slab_max_bytes: s.max_bytes as u64,
+                multi_slab_entries: [
+                    MetricEntry::counter("hits", "cogzilla_gpu_multi_slab_cache_hits_total", "GPU multi-band slab cache hits.", ms.hits),
+                    MetricEntry::counter("misses", "cogzilla_gpu_multi_slab_cache_misses_total", "GPU multi-band slab cache misses.", ms.misses),
+                    MetricEntry::gauge("bytes_used", "cogzilla_gpu_multi_slab_cache_bytes", "Resident VRAM bytes in GPU multi-band slab cache.", ms.used_bytes as u64),
+                ],
+                multi_slab_max_bytes: ms.max_bytes as u64,
+            }
+        });
+
+        #[cfg(feature = "pgstac")]
+        let pgstac = engine.pgstac().map(|pg| pg.stats());
+
+        Self {
+            core,
+            aimd: aimd_entries,
+            disk_cache,
+            gpu,
+            #[cfg(feature = "pgstac")]
+            pgstac,
+        }
+    }
+}
+
+fn entries_to_json_map(entries: &[MetricEntry]) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::with_capacity(entries.len());
+    for e in entries {
+        map.insert(e.json_key.to_string(), serde_json::Value::from(e.value));
+    }
+    map
+}
+
+fn write_prom_entries(out: &mut String, entries: &[MetricEntry]) {
+    for e in entries {
+        let _ = writeln!(out, "# HELP {} {}", e.prom_name, e.help);
+        let _ = writeln!(out, "# TYPE {} {}", e.prom_name, e.kind.as_str());
+        let _ = writeln!(out, "{} {}", e.prom_name, e.value);
+    }
+}
+
 /// Serialize runtime counters and cache/pool telemetry as JSON for `GET /stats`.
 pub(super) fn render_stats_json(engine: &TileEngine) -> String {
-    let disk = engine.store.disk_cache.as_ref().map(|dc| {
-        let s = dc.stats();
-        serde_json::json!({
-            "hits": s.hits,
-            "misses": s.misses,
-            "bytes_used": s.bytes_used,
-            "max_bytes": s.max_bytes,
-            "evictions": s.evictions,
-            "write_errors": s.write_errors,
-            "read_errors": s.read_errors,
-        })
+    let snap = MetricsSnapshot::capture(engine);
+    let mut root = serde_json::Map::new();
+    root.insert("version".into(), serde_json::Value::from(env!("CARGO_PKG_VERSION")));
+    root.insert("git_sha".into(), serde_json::json!(super::build_git_sha()));
+    for e in &snap.core {
+        root.insert(e.json_key.to_string(), serde_json::Value::from(e.value));
+    }
+    root.insert("aimd".into(), serde_json::Value::Object(entries_to_json_map(&snap.aimd)));
+
+    let disk = snap.disk_cache.map(|dc| {
+        let mut m = entries_to_json_map(&dc.entries);
+        m.insert("max_bytes".into(), serde_json::Value::from(dc.max_bytes));
+        serde_json::Value::Object(m)
     });
-    let gpu_stats = engine.accelerated().map(|gpu| {
-        let s = gpu.slab_cache.stats();
-        let ms = gpu.multi_slab_cache.stats();
-        serde_json::json!({
-            "dispatches": engine.stats.gpu_dispatches.load(Ordering::Relaxed),
-            "in_flight": gpu.in_flight(),
-            "slab_cache": {
-                "hits": s.hits,
-                "misses": s.misses,
-                "bytes_used": s.used_bytes,
-                "max_bytes": s.max_bytes,
-            },
-            "multi_slab_cache": {
-                "hits": ms.hits,
-                "misses": ms.misses,
-                "bytes_used": ms.used_bytes,
-                "max_bytes": ms.max_bytes,
-            },
-        })
+    root.insert("disk_cache".into(), disk.unwrap_or(serde_json::Value::Null));
+
+    let gpu = snap.gpu.map(|g| {
+        let mut m = entries_to_json_map(&g.top);
+        let mut slab = entries_to_json_map(&g.slab_entries);
+        slab.insert("max_bytes".into(), serde_json::Value::from(g.slab_max_bytes));
+        let mut multi_slab = entries_to_json_map(&g.multi_slab_entries);
+        multi_slab.insert("max_bytes".into(), serde_json::Value::from(g.multi_slab_max_bytes));
+        m.insert("slab_cache".into(), serde_json::Value::Object(slab));
+        m.insert("multi_slab_cache".into(), serde_json::Value::Object(multi_slab));
+        serde_json::Value::Object(m)
     });
+    root.insert("gpu".into(), gpu.unwrap_or(serde_json::Value::Null));
+
     #[cfg(feature = "pgstac")]
-    let pgstac_stats = engine.pgstac().map(|pg| {
-        let s = pg.stats();
+    let pgstac_val = snap.pgstac.map(|s| {
         serde_json::json!({
             "pool_size": s.pool_size,
             "pool_available": s.pool_available,
@@ -54,181 +324,38 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
         })
     });
     #[cfg(not(feature = "pgstac"))]
-    let pgstac_stats: Option<serde_json::Value> = None;
-    let aimd = engine.aimd.snapshot();
-    serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "git_sha": super::build_git_sha(),
-        "tiles_served": engine.stats.tiles_served.load(Ordering::Relaxed),
-        "empty_short_circuits": engine.stats.empty_short_circuits.load(Ordering::Relaxed),
-        "passthrough_hits": engine.stats.passthrough_hits.load(Ordering::Relaxed),
-        "http_304_not_modified": engine.stats.http_304_not_modified.load(Ordering::Relaxed),
-        "cache_hits": engine.store.cache.hits.load(Ordering::Relaxed),
-        "cache_misses": engine.store.cache.misses.load(Ordering::Relaxed),
-        "singleflight_coalesced": engine.store.cache.coalesced_waiters.load(Ordering::Relaxed),
-        "cache_bytes": engine.store.cache.current_bytes(),
-        "tile_cache_hits": engine.tile_cache.hits.load(Ordering::Relaxed),
-        "tile_cache_misses": engine.tile_cache.misses.load(Ordering::Relaxed),
-        "tile_cache_coalesced": engine.tile_cache.coalesced.load(Ordering::Relaxed),
-        "tile_cache_bytes": engine.tile_cache.current_bytes(),
-        "upstream_limit": engine.store.upstream_limiter.current_limit(),
-        "upstream_in_flight": engine.store.upstream_limiter.in_flight(),
-        "upstream_throttles": engine.store.upstream_limiter.throttle_events(),
-        "remote_range_requests": engine.store.metrics.remote_range_requests.load(Ordering::Relaxed),
-        "remote_bytes_fetched": engine.store.metrics.remote_bytes_fetched.load(Ordering::Relaxed),
-        "aimd": {
-            "limit": aimd.limit,
-            "in_flight": aimd.in_flight,
-            "rejected_429": aimd.rejected_429,
-        },
-        "disk_cache": disk,
-        "gpu": gpu_stats,
-        "pgstac": pgstac_stats,
-        "zarr": super::zarr::zarr_stats_json(),
-        "pmtiles": super::pmtiles::pmtiles_stats_json(),
-    })
-    .to_string()
+    let pgstac_val: Option<serde_json::Value> = None;
+    root.insert("pgstac".into(), pgstac_val.unwrap_or(serde_json::Value::Null));
+    root.insert("zarr".into(), super::zarr::zarr_stats_json());
+    root.insert("pmtiles".into(), super::pmtiles::pmtiles_stats_json());
+
+    serde_json::Value::Object(root).to_string()
 }
 
 /// Format Prometheus text exposition (`text/plain; version=0.0.4`) for `GET /metrics`.
 pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
+    let snap = MetricsSnapshot::capture(engine);
     let mut out = String::with_capacity(3072);
-    let _ = writeln!(out, "# HELP cogzilla_tiles_served_total Total tiles rendered or served.");
-    let _ = writeln!(out, "# TYPE cogzilla_tiles_served_total counter");
-    let _ = writeln!(out, "cogzilla_tiles_served_total {}", engine.stats.tiles_served.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_empty_short_circuits_total Empty/nodata tiles short-circuited.");
-    let _ = writeln!(out, "# TYPE cogzilla_empty_short_circuits_total counter");
-    let _ = writeln!(out, "cogzilla_empty_short_circuits_total {}", engine.stats.empty_short_circuits.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_passthrough_hits_total Zero-decode JPEG/WebP pass-through tiles.");
-    let _ = writeln!(out, "# TYPE cogzilla_passthrough_hits_total counter");
-    let _ = writeln!(out, "cogzilla_passthrough_hits_total {}", engine.stats.passthrough_hits.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_http_304_not_modified_total Conditional GET 304 Not Modified responses.");
-    let _ = writeln!(out, "# TYPE cogzilla_http_304_not_modified_total counter");
-    let _ = writeln!(out, "cogzilla_http_304_not_modified_total {}", engine.stats.http_304_not_modified.load(Ordering::Relaxed));
+    write_prom_entries(&mut out, &snap.core);
+    write_prom_entries(&mut out, &snap.aimd);
 
-    let _ = writeln!(out, "# HELP cogzilla_block_cache_hits_total Decoded block cache hits.");
-    let _ = writeln!(out, "# TYPE cogzilla_block_cache_hits_total counter");
-    let _ = writeln!(out, "cogzilla_block_cache_hits_total {}", engine.store.cache.hits.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_block_cache_misses_total Decoded block cache misses.");
-    let _ = writeln!(out, "# TYPE cogzilla_block_cache_misses_total counter");
-    let _ = writeln!(out, "cogzilla_block_cache_misses_total {}", engine.store.cache.misses.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_block_cache_coalesced_total Single-flight coalesced block cache waiters.");
-    let _ = writeln!(out, "# TYPE cogzilla_block_cache_coalesced_total counter");
-    let _ = writeln!(out, "cogzilla_block_cache_coalesced_total {}", engine.store.cache.coalesced_waiters.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_block_cache_bytes Resident bytes in the decoded block cache.");
-    let _ = writeln!(out, "# TYPE cogzilla_block_cache_bytes gauge");
-    let _ = writeln!(out, "cogzilla_block_cache_bytes {}", engine.store.cache.current_bytes());
-
-    let _ = writeln!(out, "# HELP cogzilla_tile_cache_hits_total Encoded tile micro-cache hits.");
-    let _ = writeln!(out, "# TYPE cogzilla_tile_cache_hits_total counter");
-    let _ = writeln!(out, "cogzilla_tile_cache_hits_total {}", engine.tile_cache.hits.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_tile_cache_misses_total Encoded tile micro-cache misses.");
-    let _ = writeln!(out, "# TYPE cogzilla_tile_cache_misses_total counter");
-    let _ = writeln!(out, "cogzilla_tile_cache_misses_total {}", engine.tile_cache.misses.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_tile_cache_coalesced_total Single-flight coalesced tile renders.");
-    let _ = writeln!(out, "# TYPE cogzilla_tile_cache_coalesced_total counter");
-    let _ = writeln!(out, "cogzilla_tile_cache_coalesced_total {}", engine.tile_cache.coalesced.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_tile_cache_bytes Resident bytes in the encoded tile micro-cache.");
-    let _ = writeln!(out, "# TYPE cogzilla_tile_cache_bytes gauge");
-    let _ = writeln!(out, "cogzilla_tile_cache_bytes {}", engine.tile_cache.current_bytes());
-
-    let _ = writeln!(out, "# HELP cogzilla_upstream_limit Current adaptive upstream I/O concurrency limit.");
-    let _ = writeln!(out, "# TYPE cogzilla_upstream_limit gauge");
-    let _ = writeln!(out, "cogzilla_upstream_limit {}", engine.store.upstream_limiter.current_limit());
-    let _ = writeln!(out, "# HELP cogzilla_upstream_in_flight Current in-flight upstream range requests.");
-    let _ = writeln!(out, "# TYPE cogzilla_upstream_in_flight gauge");
-    let _ = writeln!(out, "cogzilla_upstream_in_flight {}", engine.store.upstream_limiter.in_flight());
-    let _ = writeln!(out, "# HELP cogzilla_upstream_throttles_total Total upstream 429/503 throttle events.");
-    let _ = writeln!(out, "# TYPE cogzilla_upstream_throttles_total counter");
-    let _ = writeln!(out, "cogzilla_upstream_throttles_total {}", engine.store.upstream_limiter.throttle_events());
-    let _ = writeln!(out, "# HELP cogzilla_remote_range_requests_total Total remote HTTP/S3/GCS/Azure range requests.");
-    let _ = writeln!(out, "# TYPE cogzilla_remote_range_requests_total counter");
-    let _ = writeln!(out, "cogzilla_remote_range_requests_total {}", engine.store.metrics.remote_range_requests.load(Ordering::Relaxed));
-    let _ = writeln!(out, "# HELP cogzilla_remote_bytes_fetched_total Total remote bytes fetched.");
-    let _ = writeln!(out, "# TYPE cogzilla_remote_bytes_fetched_total counter");
-    let _ = writeln!(out, "cogzilla_remote_bytes_fetched_total {}", engine.store.metrics.remote_bytes_fetched.load(Ordering::Relaxed));
-
-    let aimd = engine.aimd.snapshot();
-    let _ = writeln!(out, "# HELP cogzilla_aimd_limit Current adaptive AIMD concurrency limit.");
-    let _ = writeln!(out, "# TYPE cogzilla_aimd_limit gauge");
-    let _ = writeln!(out, "cogzilla_aimd_limit {}", aimd.limit);
-    let _ = writeln!(out, "# HELP cogzilla_aimd_in_flight Current in-flight HTTP requests admitted by AIMD.");
-    let _ = writeln!(out, "# TYPE cogzilla_aimd_in_flight gauge");
-    let _ = writeln!(out, "cogzilla_aimd_in_flight {}", aimd.in_flight);
-    let _ = writeln!(out, "# HELP cogzilla_aimd_rejected_429_total Total HTTP requests shed with 429 Too Many Requests by AIMD.");
-    let _ = writeln!(out, "# TYPE cogzilla_aimd_rejected_429_total counter");
-    let _ = writeln!(out, "cogzilla_aimd_rejected_429_total {}", aimd.rejected_429);
-
-    if let Some(dc) = &engine.store.disk_cache {
-        let s = dc.stats();
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_hits_total Local NVMe disk cache hits.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_hits_total counter");
-        let _ = writeln!(out, "cogzilla_disk_cache_hits_total {}", s.hits);
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_misses_total Local NVMe disk cache misses.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_misses_total counter");
-        let _ = writeln!(out, "cogzilla_disk_cache_misses_total {}", s.misses);
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_bytes Resident bytes in the local NVMe disk cache.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_bytes gauge");
-        let _ = writeln!(out, "cogzilla_disk_cache_bytes {}", s.bytes_used);
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_evictions_total Total disk cache LRU evictions.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_evictions_total counter");
-        let _ = writeln!(out, "cogzilla_disk_cache_evictions_total {}", s.evictions);
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_write_errors_total Total disk cache write errors.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_write_errors_total counter");
-        let _ = writeln!(out, "cogzilla_disk_cache_write_errors_total {}", s.write_errors);
-        let _ = writeln!(out, "# HELP cogzilla_disk_cache_read_errors_total Total disk cache read errors.");
-        let _ = writeln!(out, "# TYPE cogzilla_disk_cache_read_errors_total counter");
-        let _ = writeln!(out, "cogzilla_disk_cache_read_errors_total {}", s.read_errors);
+    if let Some(dc) = &snap.disk_cache {
+        write_prom_entries(&mut out, &dc.entries);
     }
-
-    if let Some(gpu) = engine.accelerated() {
-        let s = gpu.slab_cache.stats();
-        let ms = gpu.multi_slab_cache.stats();
-        let _ = writeln!(out, "# HELP cogzilla_gpu_dispatches_total Total GPU compute dispatches.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_dispatches_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_gpu_dispatches_total {}",
-            engine.stats.gpu_dispatches.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_gpu_in_flight Current in-flight GPU operations.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_in_flight gauge");
-        let _ = writeln!(out, "cogzilla_gpu_in_flight {}", gpu.in_flight());
-        let _ = writeln!(out, "# HELP cogzilla_gpu_slab_cache_hits_total GPU single-band slab cache hits.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_slab_cache_hits_total counter");
-        let _ = writeln!(out, "cogzilla_gpu_slab_cache_hits_total {}", s.hits);
-        let _ = writeln!(out, "# HELP cogzilla_gpu_slab_cache_misses_total GPU single-band slab cache misses.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_slab_cache_misses_total counter");
-        let _ = writeln!(out, "cogzilla_gpu_slab_cache_misses_total {}", s.misses);
-        let _ = writeln!(out, "# HELP cogzilla_gpu_slab_cache_bytes Resident VRAM bytes in GPU single-band slab cache.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_slab_cache_bytes gauge");
-        let _ = writeln!(out, "cogzilla_gpu_slab_cache_bytes {}", s.used_bytes);
-        let _ = writeln!(out, "# HELP cogzilla_gpu_multi_slab_cache_hits_total GPU multi-band slab cache hits.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_multi_slab_cache_hits_total counter");
-        let _ = writeln!(out, "cogzilla_gpu_multi_slab_cache_hits_total {}", ms.hits);
-        let _ = writeln!(out, "# HELP cogzilla_gpu_multi_slab_cache_misses_total GPU multi-band slab cache misses.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_multi_slab_cache_misses_total counter");
-        let _ = writeln!(out, "cogzilla_gpu_multi_slab_cache_misses_total {}", ms.misses);
-        let _ = writeln!(out, "# HELP cogzilla_gpu_multi_slab_cache_bytes Resident VRAM bytes in GPU multi-band slab cache.");
-        let _ = writeln!(out, "# TYPE cogzilla_gpu_multi_slab_cache_bytes gauge");
-        let _ = writeln!(out, "cogzilla_gpu_multi_slab_cache_bytes {}", ms.used_bytes);
+    if let Some(gpu) = &snap.gpu {
+        write_prom_entries(&mut out, &gpu.top);
+        write_prom_entries(&mut out, &gpu.slab_entries);
+        write_prom_entries(&mut out, &gpu.multi_slab_entries);
     }
-
     #[cfg(feature = "pgstac")]
-    if let Some(pg) = engine.pgstac() {
-        let s = pg.stats();
-        let _ = writeln!(out, "# HELP cogzilla_pgstac_pool_size Current pgSTAC connection pool size.");
-        let _ = writeln!(out, "# TYPE cogzilla_pgstac_pool_size gauge");
-        let _ = writeln!(out, "cogzilla_pgstac_pool_size {}", s.pool_size);
-        let _ = writeln!(out, "# HELP cogzilla_pgstac_pool_available Available idle pgSTAC connections.");
-        let _ = writeln!(out, "# TYPE cogzilla_pgstac_pool_available gauge");
-        let _ = writeln!(out, "cogzilla_pgstac_pool_available {}", s.pool_available);
-        let _ = writeln!(out, "# HELP cogzilla_pgstac_pool_waiting Tasks waiting for a pgSTAC connection.");
-        let _ = writeln!(out, "# TYPE cogzilla_pgstac_pool_waiting gauge");
-        let _ = writeln!(out, "cogzilla_pgstac_pool_waiting {}", s.pool_waiting);
-        let _ = writeln!(out, "# HELP cogzilla_pgstac_cache_entries Total entries across pgSTAC TTL caches.");
-        let _ = writeln!(out, "# TYPE cogzilla_pgstac_cache_entries gauge");
-        let _ = writeln!(out, "cogzilla_pgstac_cache_entries {}", s.total_cache_entries());
+    if let Some(s) = &snap.pgstac {
+        let pg_entries = [
+            MetricEntry::gauge("pool_size", "cogzilla_pgstac_pool_size", "Current pgSTAC connection pool size.", s.pool_size as u64),
+            MetricEntry::gauge("pool_available", "cogzilla_pgstac_pool_available", "Available idle pgSTAC connections.", s.pool_available as u64),
+            MetricEntry::gauge("pool_waiting", "cogzilla_pgstac_pool_waiting", "Tasks waiting for a pgSTAC connection.", s.pool_waiting as u64),
+            MetricEntry::gauge("cache_entries", "cogzilla_pgstac_cache_entries", "Total entries across pgSTAC TTL caches.", s.total_cache_entries() as u64),
+        ];
+        write_prom_entries(&mut out, &pg_entries);
     }
     super::zarr::append_zarr_metrics(&mut out);
     super::pmtiles::append_pmtiles_metrics(&mut out);
