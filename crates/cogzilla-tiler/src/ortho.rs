@@ -621,18 +621,8 @@ pub fn dst_xy_to_lonlat_deg(dst_crs: &CrsModel, x: f64, y: f64) -> (f64, f64) {
 }
 
 /// Check whether two WGS84 bounding boxes `[min_lon, min_lat, max_lon, max_lat]` intersect,
-/// allowing +/- 360 degree shifts across the antimeridian.
-pub fn wgs84_boxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    if a[3] < b[1] || a[1] > b[3] {
-        return false;
-    }
-    for shift in [-360.0, 0.0, 360.0] {
-        if a[2] + shift >= b[0] && a[0] + shift <= b[2] {
-            return true;
-        }
-    }
-    false
-}
+/// handling antimeridian-crossing bboxes and +/- 360 degree shifts.
+pub use crate::geo::wgs84_bboxes_intersect as wgs84_boxes_intersect;
 
 /// Geometric intersection test between a destination CRS bounding box `tb` and an RPC00B image
 /// `[0..full_w, 0..full_h]` at nominal height `base_height`.

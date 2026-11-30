@@ -10,9 +10,9 @@ use cogzilla_zarr::{
 };
 use cogzilla_zonal::{
     COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, PolygonMask, StatsOptions, ZonalGeomKind,
-    compute_f32_band_stats, compute_weighted_band_stats_with_geom,
-    compute_weighted_f64_band_stats_with_geom, densify_ring_lonlat_to_pixel_for_zarr,
-    polygon_total_area_px, rasterize_exact_coverage, zarr_ring_lon_shifts,
+    compute_weighted_band_stats_with_geom, compute_weighted_f64_band_stats_with_geom,
+    densify_ring_lonlat_to_pixel_for_zarr, polygon_total_area_px, rasterize_exact_coverage,
+    zarr_ring_lon_shifts,
 };
 use serde_json::{Value, json};
 
@@ -250,17 +250,12 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
 ) -> Result<Value, ZarrError> {
     let var_name = sel_var.name.as_str();
     let var_meta = sel_var.meta;
-    let null_stats = || {
-        let mut empty = compute_f32_band_stats(&[], var_name, opts);
-        if let Some(o) = empty.as_object_mut() {
-            o.insert("area".into(), Value::Null);
-        }
-        json!({ "b1": empty })
-    };
     let Some(zone) =
         PreparedZarrZone::prepare(var_meta, &sel_var.dims, geo, mask, empty_if_outside)?
     else {
-        return Ok(null_stats());
+        return Ok(crate::zonal_native::empty_single_band_stats_json(
+            var_name, opts,
+        ));
     };
 
     let caps = ZarrCaps::from_env();

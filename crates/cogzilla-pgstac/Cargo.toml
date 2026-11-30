@@ -12,6 +12,7 @@ description = "Lightweight async PostgreSQL client for querying pgSTAC spatial c
 base64.workspace = true
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tms = { path = "../cogzilla-tms" }
 thiserror.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

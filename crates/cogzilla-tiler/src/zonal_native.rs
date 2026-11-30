@@ -202,6 +202,33 @@ pub(crate) fn needed_expr_bands(exprs: &[(String, cogzilla_kernel::ExprProgram)]
     needed
 }
 
+/// Build one empty band-statistics JSON entry (`count = 0`, null summary fields,
+/// plus geometry-specific `area`/`length` fields or `"area": null` when `geom_kind` is `None`).
+pub(crate) fn empty_band_stats_json(
+    desc: &str,
+    geom_kind: Option<ZonalGeomKind>,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    let mut empty = compute_f32_band_stats(&[], desc, opts);
+    if let Some(o) = empty.as_object_mut() {
+        match geom_kind {
+            Some(kind) => insert_empty_geom_fields(kind, o),
+            None => {
+                o.insert("area".into(), serde_json::Value::Null);
+            }
+        }
+    }
+    empty
+}
+
+/// Build an empty single-band (`"b1"`) statistics JSON object with `"area": null`.
+pub(crate) fn empty_single_band_stats_json(
+    desc: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    serde_json::json!({ "b1": empty_band_stats_json(desc, None, opts) })
+}
+
 pub(crate) fn empty_zonal_stats_json(
     entries: impl IntoIterator<Item = (String, String)>,
     geom_kind: ZonalGeomKind,
@@ -209,11 +236,7 @@ pub(crate) fn empty_zonal_stats_json(
 ) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for (key, desc) in entries {
-        let mut empty = compute_f32_band_stats(&[], &desc, opts);
-        if let Some(o) = empty.as_object_mut() {
-            insert_empty_geom_fields(geom_kind, o);
-        }
-        out.insert(key, empty);
+        out.insert(key, empty_band_stats_json(&desc, Some(geom_kind), opts));
     }
     serde_json::Value::Object(out)
 }

@@ -44,6 +44,161 @@ fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<
     }
 }
 
+#[derive(Debug)]
+struct CogGeoDesc {
+    epsg: u16,
+    reported_bounds: [f64; 4],
+    wgs84_bounds: [f64; 4],
+    minzoom: u8,
+    maxzoom: u8,
+}
+
+#[derive(Debug)]
+struct CogDatasetDesc {
+    count: usize,
+    has_alpha: bool,
+    colorinterp: Vec<&'static str>,
+    scales: Vec<f64>,
+    offsets: Vec<f64>,
+    nodata_exact: Option<f64>,
+    geo: Option<CogGeoDesc>,
+}
+
+/// Canonical dataset description shared by `/cog/info` and `/cog/validate` so both
+/// agree on CRS, bounds, zoom range, color interpretation, scales, offsets, and nodata.
+///
+/// When `warnings` is `Some`, missing/unsupported georeferencing records a warning and
+/// yields `geo: None` instead of returning an error (matching `/cog/validate` semantics).
+fn describe_cog_dataset<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
+    warnings: Option<&mut Vec<String>>,
+) -> Result<CogDatasetDesc, TilerError> {
+    let full = cog.index.full_res();
+    let count = full.samples_per_pixel as usize;
+    let has_alpha = cogzilla_codec::alpha_channel_index(count, &full.extra_samples).is_some();
+    let colorinterp = infer_colorinterp(full, cog.index.color_map.is_some());
+    let scales: Vec<f64> = (0..count)
+        .map(|i| cog.index.scales_f64.get(i).copied().unwrap_or(1.0))
+        .collect();
+    let offsets: Vec<f64> = (0..count)
+        .map(|i| cog.index.offsets_f64.get(i).copied().unwrap_or(0.0))
+        .collect();
+    let nodata_exact = cog
+        .index
+        .nodata_f64
+        .or_else(|| cog.index.nodata.map(|v| v as f64));
+
+    let geo = if !cog.index.is_georeferenced {
+        if let Some(w) = warnings {
+            let msg = if cog.index.has_rpc {
+                "Dataset has no supported georeferencing (missing GeoTransform/GCPs; RPC georeferencing is not supported)"
+            } else {
+                "Dataset has no georeferencing (missing GeoTransform/GCPs; RPCs are not supported)"
+            };
+            w.push(msg.into());
+        }
+        None
+    } else if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let bounds = resolved_rpc
+            .model
+            .wgs84_bounds(full.width, full.height, resolved_rpc.base_height);
+        let (minzoom, maxzoom) = resolved_rpc.model.web_mercator_zoom_range(
+            full.width,
+            full.height,
+            resolved_rpc.base_height,
+        );
+        Some(CogGeoDesc {
+            epsg: 4326,
+            reported_bounds: bounds,
+            wgs84_bounds: bounds,
+            minzoom,
+            maxzoom,
+        })
+    } else {
+        match engine.get_or_build_crs_arc(cog) {
+            Ok(crs) => {
+                let wgs84_bounds = cog.cached_wgs84_bounds(|| {
+                    crs.wgs84_bounds(
+                        &full.pixel_to_crs,
+                        full.gcp_poly.as_deref(),
+                        full.width,
+                        full.height,
+                    )
+                });
+                let coarsest = cog.index.ifds.last().unwrap_or(full);
+                let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
+                    .max(full.height as f64 / coarsest.height.max(1) as f64);
+                let (minzoom, maxzoom) = crs.web_mercator_zoom_range(
+                    &full.pixel_to_crs,
+                    full.width,
+                    full.height,
+                    ov_factor,
+                );
+
+                let gk = &cog.index.geo_keys;
+                let std_proj_epsg = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767);
+                let is_user_defined_projected = std_proj_epsg.is_none()
+                    && (gk.model_type == Some(1)
+                        || gk.projected_cs_type == Some(32767)
+                        || gk.proj_coord_trans.is_some());
+                let epsg = if let Some(code) = std_proj_epsg {
+                    code
+                } else if !is_user_defined_projected
+                    && let Some(code) = gk.geographic_type.filter(|&c| c > 0 && c != 32767)
+                {
+                    code
+                } else {
+                    4326
+                };
+
+                let (x00, y00) = full.pixel_to_crs_pt(0.0, 0.0);
+                let (x10, y10) = full.pixel_to_crs_pt(full.width as f64, 0.0);
+                let (x01, y01) = full.pixel_to_crs_pt(0.0, full.height as f64);
+                let (x11, y11) = full.pixel_to_crs_pt(full.width as f64, full.height as f64);
+                let native_bounds = [
+                    x00.min(x10).min(x01).min(x11),
+                    y00.min(y10).min(y01).min(y11),
+                    x00.max(x10).max(x01).max(x11),
+                    y00.max(y10).max(y01).max(y11),
+                ];
+                let reported_bounds = if is_user_defined_projected {
+                    wgs84_bounds
+                } else {
+                    native_bounds
+                };
+
+                Some(CogGeoDesc {
+                    epsg,
+                    reported_bounds,
+                    wgs84_bounds,
+                    minzoom,
+                    maxzoom,
+                })
+            }
+            Err(e) => {
+                if let Some(w) = warnings {
+                    w.push(format!("Unsupported CRS metadata: {e}"));
+                    None
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+    };
+
+    Ok(CogDatasetDesc {
+        count,
+        has_alpha,
+        colorinterp,
+        scales,
+        offsets,
+        nodata_exact,
+        geo,
+    })
+}
+
 /// TiTiler-compatible `/cog/info` JSON payload honouring active RPC orthorectification options.
 pub fn build_cog_info_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -51,8 +206,8 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
-    let count = full.samples_per_pixel as usize;
-    let band_metadata: Vec<_> = (0..count)
+    let desc = describe_cog_dataset(engine, cog, ortho, None)?;
+    let band_metadata: Vec<_> = (0..desc.count)
         .map(|i| {
             let mut m = serde_json::Map::new();
             if let Some(tags) = cog.index.band_metadata.get(i) {
@@ -63,20 +218,19 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
             serde_json::json!([format!("b{}", i + 1), serde_json::Value::Object(m)])
         })
         .collect();
-    let band_descriptions: Vec<_> = (0..count)
+    let band_descriptions: Vec<_> = (0..desc.count)
         .map(|i| {
             let bname = format!("b{}", i + 1);
-            let desc = cog
+            let bdesc = cog
                 .index
                 .band_descriptions
                 .get(i)
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .unwrap_or_else(|| bname.clone());
-            serde_json::json!([bname, desc])
+            serde_json::json!([bname, bdesc])
         })
         .collect();
-    let colorinterp = infer_colorinterp(full, cog.index.color_map.is_some());
     let overviews: Vec<u32> = cog
         .index
         .ifds
@@ -85,139 +239,50 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         .map(|ifd| (full.width as f64 / ifd.width.max(1) as f64).round() as u32)
         .collect();
 
-    let has_alpha = cogzilla_codec::alpha_channel_index(count, &full.extra_samples).is_some();
-    let nodata_exact = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(|v| v as f64));
-    let (nodata_type, nodata_value) = match nodata_exact {
+    let (nodata_type, nodata_value) = match desc.nodata_exact {
         Some(v) if v.is_nan() => ("Nodata", Some(serde_json::Value::Null)),
         Some(v) => ("Nodata", Some(serde_json::json!(v))),
-        None if has_alpha => ("Alpha", None),
+        None if desc.has_alpha => ("Alpha", None),
         None if full.mask_ifd.is_some() => ("Mask", None),
         None => ("None", None),
     };
 
-    let scales: Vec<f64> = (0..count)
-        .map(|i| cog.index.scales_f64.get(i).copied().unwrap_or(1.0))
-        .collect();
-    let offsets: Vec<f64> = (0..count)
-        .map(|i| cog.index.offsets_f64.get(i).copied().unwrap_or(0.0))
-        .collect();
-
-    let mut info = if !cog.index.is_georeferenced {
-        serde_json::json!({
-            "bounds": serde_json::Value::Null,
-            "crs": serde_json::Value::Null,
-            "wgs84_bounds": serde_json::Value::Null,
-            "minzoom": serde_json::Value::Null,
-            "maxzoom": serde_json::Value::Null,
-            "band_metadata": band_metadata,
-            "band_descriptions": band_descriptions,
-            "dtype": full.sample_type.gdal_name(),
-            "nodata_type": nodata_type,
-            "colorinterp": colorinterp,
-            "scales": scales,
-            "offsets": offsets,
-            "driver": "GTiff",
-            "count": count,
-            "width": full.width,
-            "height": full.height,
-            "overviews": overviews,
-        })
-    } else if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
-        let bounds = resolved_rpc
-            .model
-            .wgs84_bounds(full.width, full.height, resolved_rpc.base_height);
-        let (minzoom, maxzoom) = resolved_rpc.model.web_mercator_zoom_range(
-            full.width,
-            full.height,
-            resolved_rpc.base_height,
-        );
-        serde_json::json!({
-            "bounds": bounds,
-            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
-            "wgs84_bounds": bounds,
-            "minzoom": minzoom,
-            "maxzoom": maxzoom,
-            "band_metadata": band_metadata,
-            "band_descriptions": band_descriptions,
-            "dtype": full.sample_type.gdal_name(),
-            "nodata_type": nodata_type,
-            "colorinterp": colorinterp,
-            "scales": scales,
-            "offsets": offsets,
-            "driver": "GTiff",
-            "count": count,
-            "width": full.width,
-            "height": full.height,
-            "overviews": overviews,
-        })
-    } else {
-        let crs = engine.get_or_build_crs_arc(cog)?;
-        let bounds = cog.cached_wgs84_bounds(|| {
-            crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-        });
-        let coarsest = cog.index.ifds.last().unwrap_or(full);
-        let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-            .max(full.height as f64 / coarsest.height.max(1) as f64);
-        let (minzoom, maxzoom) =
-            crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor);
-
-        let gk = &cog.index.geo_keys;
-        let std_proj_epsg = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767);
-        let is_user_defined_projected = std_proj_epsg.is_none()
-            && (gk.model_type == Some(1)
-                || gk.projected_cs_type == Some(32767)
-                || gk.proj_coord_trans.is_some());
-        let crs_uri = if let Some(epsg) = std_proj_epsg {
-            format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}")
-        } else if !is_user_defined_projected
-            && let Some(epsg) = gk.geographic_type.filter(|&c| c > 0 && c != 32767)
-        {
-            format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}")
-        } else {
-            "http://www.opengis.net/def/crs/EPSG/0/4326".to_string()
-        };
-
-        let (x00, y00) = full.pixel_to_crs_pt(0.0, 0.0);
-        let (x10, y10) = full.pixel_to_crs_pt(full.width as f64, 0.0);
-        let (x01, y01) = full.pixel_to_crs_pt(0.0, full.height as f64);
-        let (x11, y11) = full.pixel_to_crs_pt(full.width as f64, full.height as f64);
-        let native_bounds = [
-            x00.min(x10).min(x01).min(x11),
-            y00.min(y10).min(y01).min(y11),
-            x00.max(x10).max(x01).max(x11),
-            y00.max(y10).max(y01).max(y11),
-        ];
-        let reported_bounds = if is_user_defined_projected {
-            bounds
-        } else {
-            native_bounds
-        };
-
-        serde_json::json!({
-            "bounds": reported_bounds,
-            "crs": crs_uri,
-            "wgs84_bounds": bounds,
-            "minzoom": minzoom,
-            "maxzoom": maxzoom,
-            "band_metadata": band_metadata,
-            "band_descriptions": band_descriptions,
-            "dtype": full.sample_type.gdal_name(),
-            "nodata_type": nodata_type,
-            "colorinterp": colorinterp,
-            "scales": scales,
-            "offsets": offsets,
-            "driver": "GTiff",
-            "count": count,
-            "width": full.width,
-            "height": full.height,
-            "overviews": overviews,
-        })
+    let (bounds_val, crs_val, wgs84_val, minzoom_val, maxzoom_val) = match desc.geo {
+        Some(g) => (
+            serde_json::json!(g.reported_bounds),
+            serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{}", g.epsg)),
+            serde_json::json!(g.wgs84_bounds),
+            serde_json::json!(g.minzoom),
+            serde_json::json!(g.maxzoom),
+        ),
+        None => (
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
     };
+
+    let mut info = serde_json::json!({
+        "bounds": bounds_val,
+        "crs": crs_val,
+        "wgs84_bounds": wgs84_val,
+        "minzoom": minzoom_val,
+        "maxzoom": maxzoom_val,
+        "band_metadata": band_metadata,
+        "band_descriptions": band_descriptions,
+        "dtype": full.sample_type.gdal_name(),
+        "nodata_type": nodata_type,
+        "colorinterp": desc.colorinterp,
+        "scales": desc.scales,
+        "offsets": desc.offsets,
+        "driver": "GTiff",
+        "count": desc.count,
+        "width": full.width,
+        "height": full.height,
+        "overviews": overviews,
+    });
     if let Some(res) = cog.index.gcp_residual_px {
         info["gcp_residual_px"] = serde_json::json!(res);
     }
@@ -284,44 +349,15 @@ pub fn build_cog_validate<S: CogBlockStore>(
     strict: bool,
 ) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap_or(full);
-    let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-        .max(full.height as f64 / coarsest.height.max(1) as f64);
-
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    let crs_opt = if cog.index.is_georeferenced {
-        match engine.get_or_build_crs_arc(cog) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                warnings.push(format!("Unsupported CRS metadata: {e}"));
-                None
-            }
-        }
-    } else {
-        let msg = if cog.index.has_rpc {
-            "Dataset has no supported georeferencing (missing GeoTransform/GCPs; RPC georeferencing is not supported)"
-        } else {
-            "Dataset has no georeferencing (missing GeoTransform/GCPs; RPCs are not supported)"
-        };
-        warnings.push(msg.into());
-        None
-    };
-
-    let zoom_range = if let Ok(Some(resolved_rpc)) =
-        crate::ortho::resolve_cog_rpc(cog, &crate::ortho::OrthoOptions::default())
-    {
-        Some(resolved_rpc.model.web_mercator_zoom_range(
-            full.width,
-            full.height,
-            resolved_rpc.base_height,
-        ))
-    } else {
-        crs_opt
-            .as_ref()
-            .map(|crs| crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
-    };
+    let desc = describe_cog_dataset(
+        engine,
+        cog,
+        &crate::ortho::OrthoOptions::default(),
+        Some(&mut warnings),
+    )?;
 
     if full.is_stripped && (full.width > 512 || full.height > 512) {
         errors.push(
@@ -425,84 +461,21 @@ pub fn build_cog_validate<S: CogBlockStore>(
         PlanarConfig::Chunky => "pixel",
         PlanarConfig::Planar => "band",
     };
-    let count = full.samples_per_pixel as usize;
-    let has_alpha = cogzilla_codec::alpha_channel_index(count, &full.extra_samples).is_some();
-    let colorinterp = infer_colorinterp(full, cog.index.color_map.is_some());
-    let scales: Vec<f64> = (0..count)
-        .map(|i| cog.index.scales_f64.get(i).copied().unwrap_or(1.0))
-        .collect();
-    let offsets: Vec<f64> = (0..count)
-        .map(|i| cog.index.offsets_f64.get(i).copied().unwrap_or(0.0))
-        .collect();
-    let nodata_json = match cog.index.nodata_f64.or_else(|| cog.index.nodata.map(|v| v as f64)) {
+    let nodata_json = match desc.nodata_exact {
         Some(v) if v.is_nan() => serde_json::json!("nan"),
         Some(v) => serde_json::json!(v),
         None => serde_json::Value::Null,
     };
 
-    let geo_json = if crs_opt.is_some() {
-        let gk = &cog.index.geo_keys;
-        let std_proj_epsg = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767);
-        let is_user_defined_projected = std_proj_epsg.is_none()
-            && (gk.model_type == Some(1)
-                || gk.projected_cs_type == Some(32767)
-                || gk.proj_coord_trans.is_some());
-        let crs_str = if let Some(epsg) = std_proj_epsg {
-            format!("EPSG:{epsg}")
-        } else if !is_user_defined_projected
-            && let Some(epsg) = gk.geographic_type.filter(|&c| c > 0 && c != 32767)
-        {
-            format!("EPSG:{epsg}")
-        } else {
-            "EPSG:4326".to_string()
-        };
-
-        let (x00, y00) = full.pixel_to_crs.forward(0.0, 0.0);
-        let (x10, y10) = full.pixel_to_crs.forward(full.width as f64, 0.0);
-        let (x01, y01) = full.pixel_to_crs.forward(0.0, full.height as f64);
-        let (x11, y11) = full
-            .pixel_to_crs
-            .forward(full.width as f64, full.height as f64);
-        let native_bounds = if !cog.index.has_geo_transform
-            && let Some(ref rpc_coeffs) = cog.index.rpc
-            && let Some(model) = cogzilla_proj::RpcModel::new((**rpc_coeffs).clone())
-        {
-            model.wgs84_bounds(full.width, full.height, model.default_height())
-        } else if is_user_defined_projected {
-            cogzilla_proj::CrsModel::from_geo_keys(gk)
-                .map(|c| {
-                    cog.cached_wgs84_bounds(|| {
-                        c.wgs84_bounds(
-                            &full.pixel_to_crs,
-                            full.gcp_poly.as_deref(),
-                            full.width,
-                            full.height,
-                        )
-                    })
-                })
-                .unwrap_or([
-                    x00.min(x10).min(x01).min(x11),
-                    y00.min(y10).min(y01).min(y11),
-                    x00.max(x10).max(x01).max(x11),
-                    y00.max(y10).max(y01).max(y11),
-                ])
-        } else {
-            [
-                x00.min(x10).min(x01).min(x11),
-                y00.min(y10).min(y01).min(y11),
-                x00.max(x10).max(x01).max(x11),
-                y00.max(y10).max(y01).max(y11),
-            ]
-        };
+    let geo_json = if let Some(g) = desc.geo {
         let (res_x, res_y) = full.pixel_resolution();
-        let (minzoom, maxzoom) = zoom_range.unwrap_or((0, 0));
         serde_json::json!({
-            "CRS": crs_str,
-            "BoundingBox": native_bounds,
+            "CRS": format!("EPSG:{}", g.epsg),
+            "BoundingBox": g.reported_bounds,
             "Origin": [full.pixel_to_crs.c, full.pixel_to_crs.f],
             "Resolution": [res_x, res_y],
-            "MinZoom": minzoom,
-            "MaxZoom": maxzoom,
+            "MinZoom": g.minzoom,
+            "MaxZoom": g.maxzoom,
         })
     } else {
         serde_json::json!({
@@ -545,19 +518,19 @@ pub fn build_cog_validate<S: CogBlockStore>(
         "COG_errors": errors,
         "COG_warnings": warnings,
         "Profile": {
-            "Bands": count,
+            "Bands": desc.count,
             "Width": full.width,
             "Height": full.height,
             "Tiled": !full.is_stripped,
             "Dtype": full.sample_type.gdal_name(),
             "Interleave": interleave,
-            "AlphaBand": has_alpha,
+            "AlphaBand": desc.has_alpha,
             "InternalMask": full.mask_ifd.is_some(),
             "Nodata": nodata_json,
-            "ColorInterp": colorinterp,
+            "ColorInterp": desc.colorinterp,
             "ColorMap": cog.index.color_map.is_some(),
-            "Scales": scales,
-            "Offsets": offsets,
+            "Scales": desc.scales,
+            "Offsets": desc.offsets,
         },
         "GEO": geo_json,
         "Tags": {},
@@ -566,20 +539,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
 }
 
 /// Escape XML text and attribute special characters.
-pub fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+pub use cogzilla_raster::text::xml_escape;
 
 /// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document for `/cog`, `/stac`, or `/mosaicjson`
 /// advertising a single TileMatrixSet.
@@ -630,24 +590,13 @@ pub fn build_wmts_capabilities_multi(
     capabilities_query: &str,
     use_epsg: bool,
 ) -> String {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", host.trim_end_matches('/'))
-    };
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let scale_str = if tile_scale > 1 {
         format!("@{tile_scale}x")
     } else {
         String::new()
     };
-    let media_type = match tile_format {
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "tif" | "tiff" => "image/tiff; application=geotiff",
-        "npy" => "application/x-binary",
-        "f32" | "bin" | "raw" => "application/octet-stream",
-        _ => "image/png",
-    };
+    let media_type = cogzilla_tms::wmts_media_type(tile_format);
     let q_tile = if tile_query.is_empty() {
         String::new()
     } else {
@@ -659,181 +608,54 @@ pub fn build_wmts_capabilities_multi(
         format!("?{capabilities_query}")
     };
     let capabilities_url = if let Some(tms) = explicit_tms {
-        xml_escape(&format!("{origin}/{family}/{tms}/WMTSCapabilities.xml{q_cap}"))
+        format!("{origin}/{family}/{tms}/WMTSCapabilities.xml{q_cap}")
     } else {
-        xml_escape(&format!("{origin}/{family}/WMTSCapabilities.xml{q_cap}"))
+        format!("{origin}/{family}/WMTSCapabilities.xml{q_cap}")
     };
     let tile_base = if let Some(tms) = explicit_tms {
-        xml_escape(&format!("{origin}/{family}/tiles/{tms}"))
+        format!("{origin}/{family}/tiles/{tms}")
     } else {
-        xml_escape(&format!("{origin}/{family}/tiles"))
+        format!("{origin}/{family}/tiles")
     };
-    let title_esc = xml_escape(title);
     let multi = explicit_tms.is_none() && tms_entries.len() > 1;
 
-    let mut layers_xml = String::new();
-    let mut tms_sets_xml = String::new();
-    let scale = tile_scale.clamp(1, 4);
-
-    for &(tms, minzoom, maxzoom) in tms_entries {
-        let tms_esc = xml_escape(tms);
-        let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
-            .or_else(|| cogzilla_tms::lookup_tms("WebMercatorQuad"))
-        else {
-            continue;
-        };
-        let crs_urn = if use_epsg {
-            format!("EPSG:{}", tms_def.epsg)
-        } else {
-            tms_def.crs_uri.to_string()
-        };
-        let max_tms_z = tms_def
-            .matrices
-            .iter()
-            .filter_map(|m| m.id.parse::<u8>().ok())
-            .max()
-            .unwrap_or(0);
-        let min_tms_z = tms_def
-            .matrices
-            .iter()
-            .filter_map(|m| m.id.parse::<u8>().ok())
-            .min()
-            .unwrap_or(0);
-        let eff_minz = minzoom.clamp(min_tms_z, max_tms_z);
-        let eff_maxz = maxzoom.clamp(eff_minz, max_tms_z);
-
-        let mut matrices_xml = String::new();
-        let mut limits_xml = String::new();
-        for m in tms_def.matrices {
-            if let Ok(z) = m.id.parse::<u8>()
-                && (eff_minz..=eff_maxz).contains(&z)
-            {
-                let (tl0, tl1) = if tms_def.invert_axis {
-                    (m.origin_y, m.origin_x)
-                } else {
-                    (m.origin_x, m.origin_y)
-                };
-                let tw = m.tile_width * scale;
-                let th = m.tile_height * scale;
-                let scale_denom = m.scale_denominator / (scale as f64);
-                matrices_xml.push_str(&format!(
-                    "            <TileMatrix>\n\
-                     \x20               <ows:Identifier>{}</ows:Identifier>\n\
-                     \x20               <ScaleDenominator>{scale_denom:.6}</ScaleDenominator>\n\
-                     \x20               <TopLeftCorner>{tl0} {tl1}</TopLeftCorner>\n\
-                     \x20               <TileWidth>{tw}</TileWidth>\n\
-                     \x20               <TileHeight>{th}</TileHeight>\n\
-                     \x20               <MatrixWidth>{}</MatrixWidth>\n\
-                     \x20               <MatrixHeight>{}</MatrixHeight>\n\
-                     \x20           </TileMatrix>\n",
-                    m.id, m.matrix_width, m.matrix_height
-                ));
-                let (min_col, max_col, min_row, max_row) =
-                    tms_def.tile_limits_for_wgs84_bounds(m, bounds);
-                limits_xml.push_str(&format!(
-                    "                    <TileMatrixLimits>\n\
-                     \x20                       <TileMatrix>{}</TileMatrix>\n\
-                     \x20                       <MinTileRow>{min_row}</MinTileRow>\n\
-                     \x20                       <MaxTileRow>{max_row}</MaxTileRow>\n\
-                     \x20                       <MinTileCol>{min_col}</MinTileCol>\n\
-                     \x20                       <MaxTileCol>{max_col}</MaxTileCol>\n\
-                     \x20                   </TileMatrixLimits>\n",
-                    m.id
-                ));
+    let layer_titles: Vec<String> = tms_entries
+        .iter()
+        .map(|&(tms, _, _)| {
+            if multi {
+                format!("{title}_{tms}")
+            } else {
+                title.to_string()
             }
-        }
+        })
+        .collect();
+    let layers: Vec<cogzilla_tms::WmtsLayerSpec<'_>> = tms_entries
+        .iter()
+        .zip(&layer_titles)
+        .map(|(&(tms, minzoom, maxzoom), layer_title)| cogzilla_tms::WmtsLayerSpec {
+            title: layer_title.as_str(),
+            identifier: if multi { tms } else { "cogeo" },
+            style_id: "default",
+            style_title: None,
+            bounds,
+            tms_id: tms,
+            minzoom,
+            maxzoom,
+            media_type,
+            tile_template: format!(
+                "{origin}/{family}/tiles/{tms}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}{scale_str}.{tile_format}{q_tile}"
+            ),
+        })
+        .collect();
 
-        let tile_template = xml_escape(&format!(
-            "{origin}/{family}/tiles/{tms}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}{scale_str}.{tile_format}{q_tile}"
-        ));
-        let layer_title = if multi {
-            format!("{title_esc}_{tms_esc}")
-        } else {
-            title_esc.clone()
-        };
-        let layer_id = if multi {
-            tms_esc.as_str()
-        } else {
-            "cogeo"
-        };
-        layers_xml.push_str(&format!(
-            "        <Layer>\n\
-             \x20           <ows:Title>{layer_title}</ows:Title>\n\
-             \x20           <ows:Identifier>{layer_id}</ows:Identifier>\n\
-             \x20           <ows:WGS84BoundingBox crs=\"urn:ogc:def:crs:OGC:2:84\">\n\
-             \x20               <ows:LowerCorner>{} {}</ows:LowerCorner>\n\
-             \x20               <ows:UpperCorner>{} {}</ows:UpperCorner>\n\
-             \x20           </ows:WGS84BoundingBox>\n\
-             \x20           <Style isDefault=\"true\">\n\
-             \x20               <ows:Identifier>default</ows:Identifier>\n\
-             \x20           </Style>\n\
-             \x20           <Format>{media_type}</Format>\n\
-             \x20           <TileMatrixSetLink>\n\
-             \x20               <TileMatrixSet>{tms_esc}</TileMatrixSet>\n\
-             \x20               <TileMatrixSetLimits>\n\
-             {limits_xml}\x20               </TileMatrixSetLimits>\n\
-             \x20           </TileMatrixSetLink>\n\
-             \x20           <ResourceURL format=\"{media_type}\" resourceType=\"tile\" template=\"{tile_template}\"/>\n\
-             \x20       </Layer>\n",
-            bounds[0], bounds[1], bounds[2], bounds[3]
-        ));
-        tms_sets_xml.push_str(&format!(
-            "        <TileMatrixSet>\n\
-             \x20           <ows:Title>{tms_esc}</ows:Title>\n\
-             \x20           <ows:Identifier>{tms_esc}</ows:Identifier>\n\
-             \x20           <ows:SupportedCRS>{crs_urn}</ows:SupportedCRS>\n\
-             {matrices_xml}        </TileMatrixSet>\n"
-        ));
-    }
-
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<Capabilities xmlns="http://www.opengis.net/wmts/1.0"
-    xmlns:ows="http://www.opengis.net/ows/1.1"
-    xmlns:xlink="http://www.w3.org/1999/xlink"
-    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-    xmlns:gml="http://www.opengis.net/gml"
-    xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd"
-    version="1.0.0">
-    <ows:ServiceIdentification>
-        <ows:Title>{title_esc}</ows:Title>
-        <ows:ServiceType>OGC WMTS</ows:ServiceType>
-        <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
-    </ows:ServiceIdentification>
-    <ows:OperationsMetadata>
-        <ows:Operation name="GetCapabilities">
-            <ows:DCP>
-                <ows:HTTP>
-                    <ows:Get xlink:href="{capabilities_url}">
-                        <ows:Constraint name="GetEncoding">
-                            <ows:AllowedValues>
-                                <ows:Value>RESTful</ows:Value>
-                            </ows:AllowedValues>
-                        </ows:Constraint>
-                    </ows:Get>
-                </ows:HTTP>
-            </ows:DCP>
-        </ows:Operation>
-        <ows:Operation name="GetTile">
-            <ows:DCP>
-                <ows:HTTP>
-                    <ows:Get xlink:href="{tile_base}">
-                        <ows:Constraint name="GetEncoding">
-                            <ows:AllowedValues>
-                                <ows:Value>RESTful</ows:Value>
-                            </ows:AllowedValues>
-                        </ows:Constraint>
-                    </ows:Get>
-                </ows:HTTP>
-            </ows:DCP>
-        </ows:Operation>
-    </ows:OperationsMetadata>
-    <Contents>
-{layers_xml}{tms_sets_xml}    </Contents>
-    <ServiceMetadataURL xlink:href="{capabilities_url}"/>
-</Capabilities>
-"#
-    )
+    cogzilla_tms::build_wmts_capabilities_xml(&cogzilla_tms::WmtsCapabilitiesSpec {
+        service_title: title,
+        capabilities_url: &capabilities_url,
+        tile_base_url: &tile_base,
+        tile_scale,
+        use_epsg,
+        layers: &layers,
+    })
 }
 
 /// TiTiler-compatible TileJSON 3.0.0 (`/cog/{tms}/tilejson.json`) honouring RPC orthorectification.
@@ -853,16 +675,7 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
         engine.cached_wgs84_bounds(cog)?
     };
     let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
-    let center = serde_json::json!([
-        0.5 * (bounds[0] + bounds[2]),
-        0.5 * (bounds[1] + bounds[3]),
-        minzoom,
-    ]);
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let tile_url = if raw_query.is_empty() {
         format!("{origin}/cog/tiles/{tms}/{{z}}/{{x}}/{{y}}")
     } else {
@@ -882,20 +695,20 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
             serde_json::json!([bname, desc])
         })
         .collect();
-    Ok(serde_json::json!({
-        "tilejson": "3.0.0",
-        "name": cog.uri,
-        "version": "1.0.0",
-        "scheme": "xyz",
-        "tiles": [tile_url],
-        "minzoom": minzoom,
-        "maxzoom": maxzoom,
-        "bounds": bounds,
-        "center": center,
-        "raster_layers": {},
-        "band_descriptions": band_descriptions,
-        "data_type": full.sample_type.gdal_name(),
-    }))
+    let mut tj = cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
+        name: Some(&cog.uri),
+        version: "1.0.0",
+        tiles: vec![tile_url],
+        minzoom: i64::from(minzoom),
+        maxzoom: i64::from(maxzoom),
+        bounds,
+    });
+    if let Some(obj) = tj.as_object_mut() {
+        obj.insert("raster_layers".into(), serde_json::json!({}));
+        obj.insert("band_descriptions".into(), serde_json::json!(band_descriptions));
+        obj.insert("data_type".into(), serde_json::json!(full.sample_type.gdal_name()));
+    }
+    Ok(tj)
 }
 
 /// Interactive MapLibre HTML viewer (`/cog/{tms}/map.html`), matching TiTiler's built-in viewer.

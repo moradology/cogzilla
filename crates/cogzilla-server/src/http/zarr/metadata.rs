@@ -156,8 +156,9 @@ pub(super) fn handle_map_html(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
-    Ok(text_ok(build_map_html(&format!("{host}/zarr/{}/tilejson.json{qs}", tms.id)), "text/html; charset=utf-8"))
+    Ok(text_ok(build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)), "text/html; charset=utf-8"))
 }
 
 pub(super) async fn handle_wmts(
@@ -168,5 +169,19 @@ pub(super) async fn handle_wmts(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(io, None, q, false, false).await?);
-    Ok(text_ok(cogzilla_tiler::zarr::build_zarr_wmts_xml(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/xml"))
+    let tile_format = q.common.tile_format.as_deref().unwrap_or("png");
+    let tile_scale = q.common.tile_scale.unwrap_or(1);
+    Ok(text_ok(
+        cogzilla_tiler::zarr::build_zarr_wmts_xml(
+            tms,
+            &reader.asset.geo,
+            &reader.asset.variable,
+            host,
+            raw_query,
+            tile_format,
+            tile_scale,
+            q.common.use_epsg,
+        ),
+        "application/xml",
+    ))
 }
