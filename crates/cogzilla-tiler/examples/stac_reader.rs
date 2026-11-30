@@ -1,19 +1,28 @@
-//! Minimal `StacReader<MemoryByteStore>` example: evaluate an NDVI band-math expression
-//! across two in-memory STAC COG assets (`B08` and `B04`).
+//! Self-contained `StacReader` example showcasing `cogzilla-tiler`'s single-crate front-door API:
+//! open a STAC item with an NDVI band-math expression across two in-memory COG assets (`B08` and
+//! `B04`), inspect `info()`, render an XYZ `WebMercatorQuad` PNG tile, and sample a `point()`.
 
 use std::sync::Arc;
 
-use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
-use cogzilla_tiler::{DatasetReader, ReadOpts, StacReader, TilerContext};
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::{
+    ColormapName, DatasetReader, GeoBox, MemoryByteStore, OutputFormat, PointOpts, RenderPlan,
+    RenderStyle, SampleType, StacReader, TilerContext, TilerOutputFormat, lookup_tms_or_err,
+};
 
 fn make_const_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
     let raw: Vec<u8> = (0..16 * 16).flat_map(|_| val.to_le_bytes()).collect();
     write_geotiff_typed_f32_chw_with_options(
-        &raw, 16, 16, SampleType::Float32, None, bounds, 4326, false, None, |v| v,
+        &raw,
+        16,
+        16,
+        SampleType::Float32,
+        None,
+        bounds,
+        4326,
+        false,
+        None,
+        |v| v,
         GeoTiffWriteOptions::default(),
     )
     .to_vec()
@@ -47,9 +56,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 8, 8)?;
-    let buf = reader.read(&geobox, &ReadOpts::default()).await?;
-    let ndvi = buf.band_to_f32(0).expect("ndvi")[0];
-    println!("STAC NDVI = {ndvi:.3} (expected 0.500)");
+    // 1. Dataset metadata
+    let info = reader.info();
+    println!(
+        "info: {}x{} ({} band, {:?}) bounds={:?}",
+        info.width, info.height, info.band_count, info.sample_type, info.bounds_wgs84
+    );
+
+    // 2. Render an XYZ WebMercatorQuad PNG tile of the NDVI expression
+    let tms = lookup_tms_or_err("WebMercatorQuad")?;
+    let tile_box = GeoBox::from_tms_tile(tms, 7, 60, 48, None)?;
+    let plan = RenderPlan::new(
+        RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (-1.0, 1.0),
+            colormap: ColormapName::Viridis,
+        },
+        TilerOutputFormat::Raster(OutputFormat::Png),
+    );
+    let out = reader.render(&tile_box, &plan).await?;
+    println!(
+        "tile(7/60/48): {} bytes ({}, path={})",
+        out.bytes.len(),
+        out.content_type,
+        out.path
+    );
+
+    // 3. Sample asset values at the item center
+    let pt = reader.point(-9.5, 40.5, &PointOpts::default()).await?;
+    println!("point(-9.5, 40.5): bands={:?} values={:?}", pt.band_names, pt.values);
+
     Ok(())
 }
