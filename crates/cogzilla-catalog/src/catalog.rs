@@ -104,97 +104,7 @@ pub struct CatalogQuery {
     pub sort_by_datetime: Option<bool>,
 }
 
-/// Inclusive nanosecond interval in UTC nanoseconds since `1970-01-01T00:00:00Z`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct DatetimeRange {
-    pub start_ns: Option<i128>,
-    pub end_ns: Option<i128>,
-}
-
-impl DatetimeRange {
-    /// Parse an RFC 3339 / ISO-8601 instant or interval (`start/end`, `../end`, `start/..`,
-    /// `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("empty datetime filter".into());
-        }
-        let range = if let Some((a, b)) = trimmed.split_once('/') {
-            if b.contains('/') {
-                return Err(format!("invalid datetime interval '{raw}'"));
-            }
-            let is_open = |s: &str| matches!(s.trim(), "" | "..");
-            if is_open(a) && is_open(b) {
-                return Err(format!("datetime interval '{raw}' cannot be open on both ends"));
-            }
-            let start_ns = if is_open(a) {
-                None
-            } else {
-                Some(parse_iso_datetime_bounds_ns(a.trim())?.0)
-            };
-            let end_ns = if is_open(b) {
-                None
-            } else {
-                Some(parse_iso_datetime_bounds_ns(b.trim())?.1)
-            };
-            Self { start_ns, end_ns }
-        } else {
-            if trimmed == ".." {
-                return Err("unbounded '..' datetime is invalid without the other endpoint".into());
-            }
-            let (s, e) = parse_iso_datetime_bounds_ns(trimmed)?;
-            Self {
-                start_ns: Some(s),
-                end_ns: Some(e),
-            }
-        };
-        if let (Some(s), Some(e)) = (range.start_ns, range.end_ns)
-            && s > e
-        {
-            return Err(format!("datetime interval '{raw}' has start after end"));
-        }
-        Ok(range)
-    }
-
-    #[inline]
-    pub fn intersects(&self, item: (i128, i128)) -> bool {
-        let (item_start, item_end) = item;
-        if let Some(s) = self.start_ns
-            && item_end < s
-        {
-            return false;
-        }
-        if let Some(e) = self.end_ns
-            && item_start > e
-        {
-            return false;
-        }
-        true
-    }
-
-    pub fn normalized_key(&self) -> String {
-        let s = self.start_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
-        let e = self.end_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
-        format!("{s}/{e}")
-    }
-}
-
-pub use crate::datetime::parse_iso_datetime_bounds_ns;
-
-/// Normalize a raw integer epoch timestamp (seconds, ms, us, or ns) to UTC nanoseconds.
-pub fn epoch_int_to_ns(v: i64) -> i128 {
-    let a = v.abs() as i128;
-    let v = v as i128;
-    if a < 100_000_000_000 {
-        v * 1_000_000_000
-    } else if a < 100_000_000_000_000 {
-        v * 1_000_000
-    } else if a < 100_000_000_000_000_000 {
-        v * 1_000
-    } else {
-        v
-    }
-}
+pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};
 
 /// Pluggable spatial index in front of `/mosaic/{name}/tiles`.
 ///
@@ -445,30 +355,7 @@ pub struct InMemoryCatalog {
     overflow: Vec<u32>,
 }
 
-fn extract_json_datetime_interval(obj: &serde_json::Value) -> Option<(i128, i128)> {
-    let props = obj.get("properties").unwrap_or(obj);
-    if let Some(dt) = props.get("datetime").and_then(|v| v.as_str())
-        && let Ok(iv) = parse_iso_datetime_bounds_ns(dt)
-    {
-        return Some(iv);
-    }
-    let s = props
-        .get("start_datetime")
-        .and_then(|v| v.as_str())
-        .and_then(|v| parse_iso_datetime_bounds_ns(v).ok())
-        .map(|b| b.0);
-    let e = props
-        .get("end_datetime")
-        .and_then(|v| v.as_str())
-        .and_then(|v| parse_iso_datetime_bounds_ns(v).ok())
-        .map(|b| b.1);
-    match (s, e) {
-        (Some(s), Some(e)) => Some((s, e.max(s))),
-        (Some(s), None) => Some((s, s)),
-        (None, Some(e)) => Some((e, e)),
-        (None, None) => None,
-    }
-}
+use crate::datetime::{NS_PER_SEC, extract_json_datetime_interval};
 
 impl InMemoryCatalog {
     pub fn new(entries: Vec<SceneEntry>) -> Self {
@@ -619,7 +506,8 @@ impl InMemoryCatalog {
                     .or_else(|| {
                         feat.get("properties")
                             .and_then(|p| p.get("datetime").and_then(|v| v.as_str()))
-                            .and_then(parse_iso_datetime_rank)
+                            .and_then(|s| parse_iso_datetime_bounds_ns(s).ok())
+                            .and_then(|(lo, _)| i64::try_from(lo.div_euclid(NS_PER_SEC)).ok())
                     })
                     .unwrap_or((features.len() - i) as i64);
                 let dt = extract_json_datetime_interval(feat);
@@ -767,21 +655,6 @@ fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
     assets
         .values()
         .find_map(|a| a.get("href").and_then(|v| v.as_str()).map(|s| s.to_string()))
-}
-
-/// Convert `YYYY-MM-DD[THH:MM:SS...]` into a monotonic integer rank so newer scenes sort first.
-fn parse_iso_datetime_rank(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    if b.len() < 10 {
-        return None;
-    }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let m: i64 = s.get(5..7)?.parse().ok()?;
-    let d: i64 = s.get(8..10)?.parse().ok()?;
-    let hh: i64 = s.get(11..13).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mm: i64 = s.get(14..16).and_then(|v| v.parse().ok()).unwrap_or(0);
-    let ss: i64 = s.get(17..19).and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some((((((y * 100 + m) * 100 + d) * 100 + hh) * 100) + mm) * 100 + ss)
 }
 
 /// Encode an XYZ WebMercator tile `(z, x, y)` into a Bing/Mercantile quadkey string.

@@ -35,11 +35,13 @@ use serde_json::Value;
 use crate::CatalogError;
 use crate::catalog::{CatalogQuery, CatalogScene, SceneCatalog};
 use crate::cql2::{
-    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue,
-    datetime_contains_instant, datetime_interval_intersects, parse_datetime_param,
-    parse_rfc3339_to_utc_ns, scale_ts_to_ns, summary_from_parquet_stats,
+    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue, scale_ts_to_ns,
+    summary_from_parquet_stats,
 };
-use crate::datetime::{NS_PER_DAY, days_in_month};
+use crate::datetime::{
+    DatetimeRange, NS_PER_DAY, days_from_civil, days_in_month, extract_json_datetime_bounds,
+    parse_rfc3339_to_utc_ns,
+};
 
 const DEFAULT_SCAN_LIMIT: usize = 200;
 const MAX_SCAN_LIMIT: usize = 2000;
@@ -97,7 +99,7 @@ struct QueryCacheKey {
     rows: u32,
     mercator: bool,
     assets: Vec<String>,
-    datetime: Option<String>,
+    datetime: Option<DatetimeRange>,
     collections: Vec<String>,
     filter_canonical: Option<String>,
     scan_limit: usize,
@@ -528,6 +530,23 @@ impl GeoparquetCatalog {
         grid: Option<SampleGrid>,
         q: &CatalogQuery,
     ) -> Result<Vec<CatalogScene>, CatalogError> {
+        let dt_range = q
+            .datetime
+            .as_deref()
+            .map(DatetimeRange::parse)
+            .transpose()
+            .map_err(CatalogError::BadRequest)?;
+        self.query_scenes_wgs84_with_opts_and_range(wgs84_bbox, grid, q, dt_range)
+            .await
+    }
+
+    async fn query_scenes_wgs84_with_opts_and_range(
+        &self,
+        wgs84_bbox: [f64; 4],
+        grid: Option<SampleGrid>,
+        q: &CatalogQuery,
+        dt_range: Option<DatetimeRange>,
+    ) -> Result<Vec<CatalogScene>, CatalogError> {
         let [west, south, east, north] = wgs84_bbox;
         if !(west <= east
             && south <= north
@@ -551,7 +570,6 @@ impl GeoparquetCatalog {
             .unwrap_or(self.opts.scan_limit)
             .clamp(1, MAX_SCAN_LIMIT);
         let eff_sort_by_datetime = q.sort_by_datetime.unwrap_or(self.opts.sort_by_datetime);
-        let dt_range = q.datetime.as_deref().map(parse_datetime_param).transpose()?;
         let cql_filter = q
             .filter
             .as_deref()
@@ -573,7 +591,7 @@ impl GeoparquetCatalog {
             rows: grid_spec.rows,
             mercator: grid_spec.mercator_rows,
             assets: eff_assets.clone(),
-            datetime: q.datetime.clone(),
+            datetime: dt_range,
             collections: eff_collections.clone(),
             filter_canonical: cql_filter.as_ref().map(|f| f.canonical_json().to_string()),
             scan_limit: eff_scan_limit,
@@ -757,7 +775,7 @@ impl GeoparquetCatalog {
         part: &OpenedPartition,
         rg_idx: usize,
         wgs84_bbox: [f64; 4],
-        dt_range: Option<(Option<i128>, Option<i128>)>,
+        dt_range: Option<DatetimeRange>,
         collections: &[String],
         cql_filter: Option<&Cql2Filter>,
         extra_props: &[String],
@@ -966,7 +984,7 @@ impl GeoparquetCatalog {
                 let Some(ts_ns) = datetimes_ns.get(row).copied().flatten() else {
                     continue;
                 };
-                if !datetime_contains_instant(q_dt, ts_ns) {
+                if !q_dt.contains_instant(ts_ns) {
                     continue;
                 }
             }
@@ -1094,38 +1112,17 @@ impl SceneCatalog for GeoparquetCatalog {
         grid: Option<SampleGrid>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, CatalogError>> + Send + 'a>> {
         Box::pin(async move {
-            let fmt_ns = |ns: i128| -> String {
-                let secs = ns.div_euclid(1_000_000_000) as i64;
-                let days = secs.div_euclid(86_400);
-                let rem = secs.rem_euclid(86_400);
-                let hh = rem / 3600;
-                let mm = (rem % 3600) / 60;
-                let ss = rem % 60;
-                let z = days + 719_468;
-                let era = z.div_euclid(146_097);
-                let doe = (z - era * 146_097) as u64;
-                let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-                let y = (yoe as i64) + era * 400;
-                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-                let mp = (5 * doy + 2) / 153;
-                let d = doy - (153 * mp + 2) / 5 + 1;
-                let m = if mp < 10 { mp + 3 } else { mp - 9 };
-                let y = if m <= 2 { y + 1 } else { y };
-                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-            };
-            let dt_str = match (range.start_ns, range.end_ns) {
-                (Some(s), Some(e)) => format!("{}/{}", fmt_ns(s), fmt_ns(e)),
-                (Some(s), None) => format!("{}/..", fmt_ns(s)),
-                (None, Some(e)) => format!("../{}", fmt_ns(e)),
-                (None, None) => "../..".into(),
-            };
-            let q = CatalogQuery {
-                bbox_3857: [min_x, min_y, max_x, max_y],
-                grid,
-                datetime: Some(dt_str),
-                ..CatalogQuery::default()
-            };
-            let scenes = self.query_scenes_3857_async(&q).await?;
+            let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
+            let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
+            let dt_range = (range.start_ns.is_some() || range.end_ns.is_some()).then_some(*range);
+            let scenes = self
+                .query_scenes_wgs84_with_opts_and_range(
+                    [west, south, east, north],
+                    grid,
+                    &CatalogQuery::default(),
+                    dt_range,
+                )
+                .await?;
             Ok(scenes
                 .into_iter()
                 .filter_map(|s| s.resolve_hrefs(&[], true)?.into_iter().next())
@@ -1225,7 +1222,7 @@ async fn open_partitions_bounded<'a>(
 fn partition_matches(
     part: &PartitionSource,
     wgs84_bbox: [f64; 4],
-    dt_range: Option<(Option<i128>, Option<i128>)>,
+    dt_range: Option<DatetimeRange>,
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> bool {
@@ -1236,7 +1233,7 @@ fn partition_matches(
         return false;
     }
     if let (Some(q_dt), Some(p_dt)) = (dt_range, part.datetime_ns)
-        && !datetime_interval_intersects(q_dt, p_dt)
+        && !q_dt.intersects(p_dt)
     {
         return false;
     }
@@ -1282,7 +1279,7 @@ fn partition_matches(
 fn surviving_rgs_in_partition(
     part: &OpenedPartition,
     wgs84_bbox: [f64; 4],
-    dt_range: Option<(Option<i128>, Option<i128>)>,
+    dt_range: Option<DatetimeRange>,
     collections: &[String],
     cql_filter: Option<&Cql2Filter>,
 ) -> Vec<usize> {
@@ -1319,7 +1316,7 @@ fn surviving_rgs_in_partition(
                     rg.num_rows,
                 );
                 if let Some(PropertyBound::TimestampNs(lo, hi)) = summary.bound
-                    && !datetime_interval_intersects(q_dt, (lo, hi))
+                    && !q_dt.intersects((lo, hi))
                 {
                     return None;
                 }
@@ -1405,7 +1402,11 @@ fn parse_hive_partition_metadata(
                 }
             }
             "date" | "datetime" => {
-                if let Ok((Some(a), Some(b))) = parse_datetime_param(v) {
+                if let Ok(DatetimeRange {
+                    start_ns: Some(a),
+                    end_ns: Some(b),
+                }) = DatetimeRange::parse(v)
+                {
                     date_range = Some((a, b));
                 }
             }
@@ -1445,17 +1446,17 @@ fn parse_hive_partition_metadata(
     let dt_ns = date_range.or_else(|| {
         let y = year?;
         let (m0, m1) = match month {
-            Some(m) => (m, m),
+            Some(m) => (u32::try_from(m).ok()?, u32::try_from(m).ok()?),
             None => (1, 12),
         };
         let (d0, d1) = match day {
-            Some(d) => (d, d),
-            None => (1, i64::from(days_in_month(y, u32::try_from(m1).ok()?)?)),
+            Some(d) => (u32::try_from(d).ok()?, u32::try_from(d).ok()?),
+            None => (1, days_in_month(y, m1)?),
         };
-        let s0 = format!("{y:04}-{m0:02}-{d0:02}");
-        let s1 = format!("{y:04}-{m1:02}-{d1:02}");
-        let (ns0, _) = parse_rfc3339_to_utc_ns(&s0)?;
-        let (ns1, _) = parse_rfc3339_to_utc_ns(&s1)?;
+        crate::datetime::checked_civil_date(y, m0, d0)?;
+        crate::datetime::checked_civil_date(y, m1, d1)?;
+        let ns0 = days_from_civil(y, m0, d0) as i128 * NS_PER_DAY;
+        let ns1 = days_from_civil(y, m1, d1) as i128 * NS_PER_DAY;
         Some((ns0, ns1 + NS_PER_DAY - 1))
     });
 
@@ -1481,57 +1482,6 @@ fn parse_bbox4_json(v: &Value) -> Option<[f64; 4]> {
     };
     (coords.iter().all(|x| x.is_finite()) && coords[0] <= coords[2] && coords[1] <= coords[3])
         .then_some(coords)
-}
-
-fn parse_datetime_bounds_json(obj: &serde_json::Map<String, Value>) -> Option<(i128, i128)> {
-    if let Some(dt_val) = obj.get("datetime") {
-        if let Some(s) = dt_val.as_str()
-            && let Ok((lo, hi)) = parse_datetime_param(s)
-        {
-            return Some((lo.unwrap_or(i128::MIN), hi.unwrap_or(i128::MAX)));
-        }
-        if let Some(dt_obj) = dt_val.as_object() {
-            let lo_s = dt_obj
-                .get("min")
-                .or_else(|| dt_obj.get("start"))
-                .and_then(Value::as_str);
-            let hi_s = dt_obj
-                .get("max")
-                .or_else(|| dt_obj.get("end"))
-                .and_then(Value::as_str);
-            if lo_s.is_some() || hi_s.is_some() {
-                let lo = lo_s
-                    .and_then(parse_rfc3339_to_utc_ns)
-                    .map(|(n, _)| n)
-                    .unwrap_or(i128::MIN);
-                let hi = hi_s
-                    .and_then(parse_rfc3339_to_utc_ns)
-                    .map(|(n, d)| if d { n + NS_PER_DAY - 1 } else { n })
-                    .unwrap_or(i128::MAX);
-                return Some((lo, hi));
-            }
-        }
-    }
-    let lo_s = obj
-        .get("start_datetime")
-        .or_else(|| obj.get("datetime_min"))
-        .and_then(Value::as_str);
-    let hi_s = obj
-        .get("end_datetime")
-        .or_else(|| obj.get("datetime_max"))
-        .and_then(Value::as_str);
-    if lo_s.is_some() || hi_s.is_some() {
-        let lo = lo_s
-            .and_then(parse_rfc3339_to_utc_ns)
-            .map(|(n, _)| n)
-            .unwrap_or(i128::MIN);
-        let hi = hi_s
-            .and_then(parse_rfc3339_to_utc_ns)
-            .map(|(n, d)| if d { n + NS_PER_DAY - 1 } else { n })
-            .unwrap_or(i128::MAX);
-        return Some((lo, hi));
-    }
-    None
 }
 
 fn parse_property_bound_value(prop: &str, v: &Value, num_rows: Option<i64>) -> Option<ColumnStatSummary> {
@@ -1639,7 +1589,7 @@ fn parse_json_manifest(
         check_child_uri_allowed(is_remote, &part_uri)?;
 
         let bbox_wgs84 = obj.get("bbox").and_then(parse_bbox4_json);
-        let datetime_ns = parse_datetime_bounds_json(obj);
+        let datetime_ns = extract_json_datetime_bounds(obj);
         let num_rows = obj.get("num_rows").and_then(Value::as_u64);
         let collections = obj
             .get("collections")
@@ -2067,9 +2017,9 @@ fn apply_iceberg_partition_kv(
             let range = match *transform {
                 "year" => {
                     let cal_y = if n >= 1900 { n } else { 1970 + n };
-                    parse_datetime_param(&format!("{cal_y:04}-01-01/{cal_y:04}-12-31"))
-                        .ok()
-                        .and_then(|(a, b)| Some((a?, b?)))
+                    let d0 = days_from_civil(cal_y, 1, 1) as i128 * NS_PER_DAY;
+                    let d1 = days_from_civil(cal_y + 1, 1, 1) as i128 * NS_PER_DAY - 1;
+                    Some((d0, d1))
                 }
                 "day" => {
                     let ns = (n as i128) * NS_PER_DAY;
@@ -3878,6 +3828,73 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cat_null.bounds_wgs84(), None);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn query_bbox_3857_in_datetime_preserves_subsecond_precision() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cogzilla_gp_subsec_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Item timestamped 500ms into the final second of 2024-06-30.
+        let (item_ns, _) = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59.500Z").unwrap();
+        let item_ms = (item_ns / 1_000_000) as i64;
+        let (bytes, _) = build_rich_stac_geoparquet(
+            &[vec![RichStacRow {
+                id: "item_last_half_sec",
+                collection: "s2",
+                bbox: [-1.0, -1.0, 1.0, 1.0],
+                datetime_ms: item_ms,
+                cloud_cover: 5.0,
+                platform: "sentinel-2a",
+                red_href: "https://cdn.example/last_half_sec.tif",
+                nir_href: "https://cdn.example/last_half_sec_nir.tif",
+            }]],
+            false,
+        );
+        let pq_path = tmp_dir.join("subsec.parquet");
+        std::fs::write(&pq_path, bytes).unwrap();
+
+        let io = Arc::new(CogStore::new(4 * 1024 * 1024));
+        let cat = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            pq_path.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let [min_x, min_y, max_x, max_y] = crate::catalog::wgs84_bbox_to_3857([-2.0, -2.0, 2.0, 2.0]);
+
+        // Date-only upper bound 2024-06-30 expands to 23:59:59.999999999Z;
+        // sub-second precision MUST be preserved (previously truncated to 23:59:59Z, dropping this item).
+        let range_day = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
+        let uris_day = cat
+            .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, &range_day, None)
+            .await
+            .unwrap();
+        assert_eq!(uris_day, vec!["https://cdn.example/last_half_sec.tif"]);
+
+        // Sub-second window containing .500Z includes the item.
+        let range_hit = DatetimeRange::parse("2024-06-30T23:59:59.400Z/2024-06-30T23:59:59.600Z").unwrap();
+        let uris_hit = cat
+            .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, &range_hit, None)
+            .await
+            .unwrap();
+        assert_eq!(uris_hit, vec!["https://cdn.example/last_half_sec.tif"]);
+
+        // Sub-second window after .500Z excludes the item.
+        let range_miss = DatetimeRange::parse("2024-06-30T23:59:59.600Z/2024-06-30T23:59:59.900Z").unwrap();
+        let uris_miss = cat
+            .query_bbox_3857_in_datetime_async(min_x, min_y, max_x, max_y, &range_miss, None)
+            .await
+            .unwrap();
+        assert!(uris_miss.is_empty(), "expected empty, got {uris_miss:?}");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
