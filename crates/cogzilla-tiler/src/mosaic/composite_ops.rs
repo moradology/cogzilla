@@ -33,7 +33,7 @@ const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 #[derive(Debug, Clone)]
 pub struct MosaicBboxCompositeOpts<'a> {
     pub pixel_selection: Selection,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub unscale: bool,
     pub return_mask: bool,
     pub bidx_empty: bool,
@@ -49,7 +49,7 @@ pub struct MosaicBboxCompositeOpts<'a> {
 #[derive(Debug, Clone)]
 pub struct MosaicStatsOpts<'a> {
     pub pixel_selection: Selection,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub unscale: bool,
     pub resample: ResampleMode,
     pub max_size: u32,
@@ -171,7 +171,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
         if scenes.len() == 1 && method == Selection::First {
             let d = render_scene_crs_bbox(
                 tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                scene_fmt, opts.nodata, custom_lut.as_ref(), opts.color_formula, opts.return_mask, opts.unscale,
+                scene_fmt, None, custom_lut.as_ref(), opts.color_formula, opts.return_mask, opts.unscale,
             ).await?;
             return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
         }
@@ -179,7 +179,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
             let raw = match classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                    OutputFormat::RawF32, opts.nodata, None, None, opts.return_mask, opts.unscale,
+                    OutputFormat::RawF32, None, None, None, opts.return_mask, opts.unscale,
                 ).await,
                 scene,
                 None,
@@ -190,7 +190,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
             };
             any_ok = true;
             let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-            let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+            let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
             if !push_raw_f32_scene_to_fold(
                 &mut fold,
                 &mut taken,
@@ -213,7 +213,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                OutputFormat::RawRgba, opts.nodata, custom_lut.as_ref(), opts.color_formula, true, opts.unscale,
+                OutputFormat::RawRgba, None, custom_lut.as_ref(), opts.color_formula, true, opts.unscale,
             ).await,
             scene,
             None,
@@ -385,7 +385,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
             mask,
             opts.max_size,
             opts.unscale,
-            opts.nodata,
+            opts.nodata.map(|v| v as f32),
             method,
             opts.quality_expr,
             MAX_MEDIAN_BUFFER_BYTES,
@@ -567,7 +567,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler, &cogs, eff_bbox, &dst_crs, out_w, out_h, None, &bands, opts.resample,
-                OutputFormat::RawF32, opts.nodata, None, None, true, opts.unscale,
+                OutputFormat::RawF32, None, None, None, true, opts.unscale,
             ).await,
             scene,
             None,
@@ -578,7 +578,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
         };
         any_ok = true;
         let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-        let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+        let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
         if !push_raw_f32_scene_to_fold(
             &mut fold,
             &mut taken,

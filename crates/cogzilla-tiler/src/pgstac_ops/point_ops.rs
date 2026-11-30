@@ -107,7 +107,7 @@ pub async fn sample_mosaic_points(
             let mut values = Vec::new();
             let mut descriptions = Vec::new();
             for (spec, href) in &hrefs {
-                let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+                let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
                     &tiler, &cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata, 0, &ortho,
                 )

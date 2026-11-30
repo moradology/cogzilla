@@ -2483,6 +2483,109 @@ async fn nodata_query_replaces_the_rasters_own() {
 }
 
 #[tokio::test]
+async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
+    let tmp = TempDir::new("nodata_f64_precision");
+    let bounds = [10.0, 40.0, 10.64, 40.64];
+    let (w, h) = (64u32, 64u32);
+    let half = (w as usize / 2) * (h as usize);
+
+    // 1. UInt32 GeoTIFF: left half = 4294967295 (nodata override), right half = 4294967294 (valid).
+    let mut u32_vals = Vec::with_capacity((w * h) as usize);
+    for _r in 0..h {
+        for c in 0..w {
+            u32_vals.push(if c < w / 2 { 4_294_967_295.0 } else { 4_294_967_294.0 });
+        }
+    }
+    let u32_path = tmp.path("uint32_nodata.tif");
+    std::fs::write(
+        &u32_path,
+        cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+            &u32_vals, 1, w, h, cogzilla_raster::SampleType::Uint32, bounds, 4326, false,
+        ),
+    ).unwrap();
+
+    // 2. Int32 GeoTIFF: left half = 16777217 (nodata override, > 2^24), right half = 16777216 (valid).
+    let mut i32_vals = Vec::with_capacity((w * h) as usize);
+    for _r in 0..h {
+        for c in 0..w {
+            i32_vals.push(if c < w / 2 { 16_777_217.0 } else { 16_777_216.0 });
+        }
+    }
+    let i32_path = tmp.path("int32_nodata.tif");
+    std::fs::write(
+        &i32_path,
+        cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+            &i32_vals, 1, w, h, cogzilla_raster::SampleType::Int32, bounds, 4326, false,
+        ),
+    ).unwrap();
+
+    let srv = TestServer::start().await;
+
+    for (label, path, nd_str, nd_exact, valid_exact, expected_descr, rescale) in [
+        ("uint32", &u32_path, "4294967295", 4_294_967_295.0f64, 4_294_967_294.0f64, "<u4", "4294967290,4294967295"),
+        ("int32", &i32_path, "16777217", 16_777_217.0f64, 16_777_216.0f64, "<i4", "16777210,16777220"),
+    ] {
+        let url = path.to_string_lossy();
+        // Statistics must mask exact > 2^24 nodata and preserve adjacent valid pixels.
+        let stats = srv.get_json(&format!("/cog/statistics?url={url}&nodata={nd_str}")).await;
+        assert_eq!(stats["b1"]["count"].as_f64().unwrap(), half as f64, "{label} stats count");
+        assert_eq!(stats["b1"]["min"].as_f64().unwrap(), valid_exact, "{label} stats min");
+        assert_eq!(stats["b1"]["max"].as_f64().unwrap(), valid_exact, "{label} stats max");
+
+        // Typed .npy preview must preserve exact integer dtype, mask, and valid values!
+        let npy = srv.get_npy(&format!("/cog/preview.npy?url={url}&nodata={nd_str}")).await;
+        assert_eq!(npy.descr, expected_descr, "{label} npy dtype");
+        let vals = npy.as_f64();
+        let (data, mask) = vals.split_at(vals.len() / 2);
+        assert_eq!(mask.iter().filter(|m| **m > 0.0).count(), half, "{label} npy valid count");
+        assert_eq!(mask.iter().filter(|m| **m <= 0.0).count(), half, "{label} npy masked count");
+        assert!(
+            data.iter().zip(mask).filter(|(_, m)| **m > 0.0).all(|(v, _)| *v == valid_exact),
+            "{label} valid pixels must equal {valid_exact}",
+        );
+        assert!(
+            data.iter().zip(mask).filter(|(_, m)| **m <= 0.0).all(|(v, _)| *v != nd_exact),
+            "{label} masked pixels must not leak raw nodata sentinel {nd_exact}",
+        );
+
+        // PNG render must render nodata pixels transparent (alpha == 0) and valid pixels opaque (alpha == 255).
+        let png = srv.get_png(&format!("/cog/preview.png?url={url}&nodata={nd_str}&rescale={rescale}")).await;
+        let (pw, ph, ct, px) = decode_png(&png);
+        assert_eq!((pw, ph), (w, h), "{label} png dims");
+        let bpp = match ct { 4 => 2usize, 6 => 4usize, other => panic!("{label} expected alpha PNG, got color_type={other}") };
+        let alpha_at = |r: usize, c: usize| px[(r * pw as usize + c) * bpp + (bpp - 1)];
+        assert_eq!(alpha_at(32, 4), 0, "{label} nodata pixel must be transparent");
+        assert_eq!(alpha_at(32, 60), 255, "{label} valid pixel must be opaque");
+    }
+
+    // Verify typed-array nodata fill preserves exact > 2^24 integer values on asymmetric per-band NaN
+    // (when retyping an f32 .npy via `array_in_its_type_rounded` with exact f64 nodata_fill).
+    let raw_2band_f32: Vec<u8> = [
+        f32::NAN, 1.0, // band 1: pixel 0 is NaN, pixel 1 is valid
+        5.0, 2.0,      // band 2: both pixels valid -> mask is valid for pixel 0
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .collect();
+    let f32_npy = cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(cogzilla_io::Bytes::from(raw_2band_f32), 2, 1, 2, true);
+    for (kind, fill_f64, expected_le) in [
+        (cogzilla_raster::SampleType::Uint32, 4_294_967_295.0f64, 4_294_967_295u32.to_le_bytes()),
+        (cogzilla_raster::SampleType::Int32, 16_777_217.0f64, 16_777_217i32.to_le_bytes()),
+    ] {
+        let retyped = cogzilla_tiler::server_core::format::array_in_its_type_rounded(
+            f32_npy.clone(),
+            Some(kind),
+            true,
+            Some(fill_f64),
+            None,
+            cogzilla_kernel::geotiff::GeoTiffWriteOptions::default(),
+        );
+        let parsed = NpyArray::parse(&retyped);
+        assert_eq!(&parsed.data[..4], &expected_le, "exact nodata fill for {kind:?}");
+    }
+}
+
+#[tokio::test]
 async fn encoded_query_keys_and_grey_mosaic_tiles() {
     if !fixture("landsat_c2_B4.tif").exists() || !fixture("landsat_c2_B3.tif").exists() {
         eprintln!("fixtures not generated; skipping");

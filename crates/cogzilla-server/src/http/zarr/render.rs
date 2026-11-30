@@ -203,7 +203,7 @@ fn try_build_zarr_render_plan(
         format: TilerOutputFormat::Raster(fmt),
         resample: q.zp.resample,
         unscale: q.common.unscale,
-        nodata_override: q.common.nodata,
+        nodata_override: q.common.nodata.map(|v| v as f32),
         return_mask: q.common.return_mask,
         buffer_px: 0,
         custom_colormap: spec.custom_cmap.clone(),
@@ -501,7 +501,7 @@ pub(super) async fn handle_get_contours(
         format: plan_fmt,
         resample,
         unscale: q.common.unscale,
-        nodata_override: q.common.nodata,
+        nodata_override: q.common.nodata.map(|v| v as f32),
         return_mask: q.common.return_mask,
         buffer_px: 0,
         custom_colormap: None,
@@ -546,7 +546,7 @@ pub(super) async fn handle_point(
         };
         let opts = PointOpts {
             unscale: q.common.unscale,
-            nodata_override: q.common.nodata,
+            nodata_override: q.common.nodata.map(|v| v as f32),
             ..Default::default()
         };
         let mut pt = reader

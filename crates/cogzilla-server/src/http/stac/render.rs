@@ -65,7 +65,7 @@ async fn render_and_finalize(
             format: TilerOutputFormat::Raster(style.fmt),
             resample,
             unscale: pq.unscale,
-            nodata_override: pq.nodata,
+            nodata_override: pq.nodata.map(|v| v as f32),
             return_mask: pq.return_mask,
             buffer_px: 0,
             custom_colormap: style.custom_lut.clone(),
@@ -76,7 +76,7 @@ async fn render_and_finalize(
     } else {
         render_stac_raster_bbox_opt_with_ortho(
             &engine.tiler, assets, slot_bands, render_bbox, dst_crs, native_preview, out_w, out_h, mask,
-            &style.style, resample, style.fmt, pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
+            &style.style, resample, style.fmt, pq.nodata.map(|v| v as f32), style.custom_lut.as_ref(), style.cf.as_ref(),
             pq.return_mask, pq.unscale, ortho,
         ).await?
     };

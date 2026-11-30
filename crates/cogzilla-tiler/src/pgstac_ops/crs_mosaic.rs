@@ -110,7 +110,7 @@ where
     for (n, scene) in p.scenes.iter().enumerate() {
         let mut cogs = Vec::with_capacity(scene.len());
         for href in scene {
-            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
+            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
         }
         if n == 0 {
             raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
@@ -319,7 +319,7 @@ pub async fn open_first_scene_cogs(
 ) -> Result<(Vec<Arc<OpenedCog>>, bool), TilerError> {
     let mut first = Vec::with_capacity(hrefs.len());
     for href in hrefs {
-        first.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?);
+        first.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?);
     }
     let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())
         || (first.len() == 1 && !matches!(first[0].index.full_res().samples_per_pixel, 1 | 3));

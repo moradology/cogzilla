@@ -138,7 +138,7 @@ impl Window {
     ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
-                let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+                let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
                 let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
@@ -194,7 +194,7 @@ impl Window {
                 (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
             }
         };
-        let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+        let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;

@@ -624,12 +624,12 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
     z: &OpenedZarrAsset<S>,
     max_size: u32,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
+    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override).map(|v| v as f32);
     let downsample = max_size > 0 && (ifd_w > max_size || ifd_h > max_size);
     fn asset_band_source<'a>(
         wb: &'a cogzilla_zarr::ZarrWindowBlocks,
@@ -741,7 +741,7 @@ pub async fn compute_zarr_asset_stats_typed<S: ZarrByteStore>(
         z,
         opts.max_size,
         opts.unscale,
-        opts.nodata_override,
+        opts.nodata_override.map(f64::from),
         &opts.stats,
     )
     .await?;
@@ -763,7 +763,7 @@ pub async fn compute_zarr_polygon_stats<S: ZarrByteStore>(
     mask: &PolygonMask,
     area_weighted: bool,
     unscale: bool,
-    nodata_override: Option<f32>,
+    nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
     compute_zarr_mask_stats_for_asset(

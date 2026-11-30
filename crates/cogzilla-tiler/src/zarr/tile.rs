@@ -409,7 +409,7 @@ pub async fn query_zarr_point_result<Z: ZarrStore>(
     py: f64,
     coord_crs: Option<u16>,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     complex_mode: Option<ComplexMode>,
 ) -> Result<PointResult, ZarrError> {
     let (lon, lat) = if let Some(epsg) = coord_crs {
@@ -497,7 +497,7 @@ pub async fn query_zarr_point_single<Z: ZarrStore>(
     py: f64,
     coord_crs: Option<u16>,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     complex_mode: Option<ComplexMode>,
 ) -> Result<Value, ZarrError> {
     let pt = query_zarr_point_result(
@@ -677,7 +677,7 @@ pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
     sel_var: &SelectedVariable<'_>,
     selection: &ZarrBandSelection,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, ZarrError> {
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;

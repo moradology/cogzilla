@@ -23,10 +23,10 @@ use crate::algorithms::{AlgorithmId, DemParams, lookup_algorithm, resolve_dem_sp
 use crate::zarr::cache::ZarrCaches;
 
 #[inline]
-pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
+pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f64>) -> Option<f64> {
     nodata.map(|nd| {
         if dtype == SampleType::Float16 && !nd.is_nan() {
-            cogzilla_codec::quantize_f16_nodata(nd)
+            f64::from(cogzilla_codec::quantize_f16_nodata(nd as f32))
         } else {
             nd
         }
@@ -173,7 +173,7 @@ impl ZarrRenderSpec {
 #[derive(Clone, Debug)]
 pub struct ZarrRenderOpts {
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub resample: ResampleMode,
     pub complex_mode: Option<ComplexMode>,
     pub rescale: Option<(f32, f32)>,
@@ -771,7 +771,7 @@ pub async fn read_zarr_window<Z: ZarrStore>(
     y1: u32,
     max_concurrency: usize,
     caps: &ZarrCaps,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
@@ -809,7 +809,7 @@ pub async fn read_zarr_window<Z: ZarrStore>(
                 y1,
                 max_concurrency,
                 caps,
-                effective_zarr_nodata(sel_var.meta.dtype, nodata).map(f64::from),
+                effective_zarr_nodata(sel_var.meta.dtype, nodata),
                 unscale,
                 gpu,
             )

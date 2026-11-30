@@ -21,7 +21,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         sel_params: &[String],
         decode_times: bool,
         points_lonlat: &[(f64, f64)],
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         unscale: bool,
     ) -> Result<TimeseriesPointsOutput, TilerError> {
         let grp = self
@@ -65,7 +65,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         decode_times: bool,
         zones: &[PolygonMask],
         area_weighted: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         unscale: bool,
         stats_opts: &StatsOptions,
     ) -> Result<TimeseriesZonesOutput, TilerError> {

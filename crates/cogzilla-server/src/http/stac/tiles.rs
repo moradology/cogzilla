@@ -129,7 +129,7 @@ pub(super) async fn handle_tile(
                 format: TilerOutputFormat::Raster(treq.format),
                 resample: treq.resample,
                 unscale: pq_stac.unscale,
-                nodata_override: pq_stac.nodata,
+                nodata_override: pq_stac.nodata.map(|v| v as f32),
                 return_mask: pq_stac.return_mask || item_auto_format,
                 buffer_px,
                 custom_colormap: custom_lut,

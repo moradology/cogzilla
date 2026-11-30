@@ -86,7 +86,7 @@ pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) 
 pub async fn open_scene_cogs(
     store: &CogStore,
     scene: &[String],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     if scene.is_empty() {
         return Err(TilerError::BadRequest(
@@ -148,7 +148,7 @@ pub async fn open_first_mosaic_scene_cogs(
 pub(crate) async fn try_open_scene_cogs(
     store: &CogStore,
     scene: &[String],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     failed_out: Option<&mut Vec<String>>,
     last_err: &mut Option<TilerError>,
 ) -> Result<Option<Vec<Arc<OpenedCog>>>, TilerError> {
@@ -323,7 +323,7 @@ pub async fn render_scene_crs_bbox(
 #[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
     pub pixel_selection: Selection,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub buffer: f32,
     pub unscale: bool,
     pub return_mask: bool,
@@ -410,7 +410,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler, &cogs, bbox_3857, &CrsModel::Epsg3857, out_dim, out_dim, None, &scene_bands,
-                resample, OutputFormat::RawF32, opts.nodata, None, None, opts.return_mask, opts.unscale,
+                resample, OutputFormat::RawF32, None, None, None, opts.return_mask, opts.unscale,
             ).await,
             scene,
             Some(failed_out),
@@ -425,7 +425,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
         };
         any_ok = true;
         let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
-        let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+        let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
         push_raw_f32_scene_to_fold(
             &mut fold,
             &mut taken,
@@ -611,7 +611,7 @@ pub async fn render_mosaic_scenes_styled(
                         &scene_bands,
                         resample,
                         OutputFormat::RawF32,
-                        opts.nodata,
+                        None,
                         None,
                         None,
                         opts.return_mask,
@@ -717,7 +717,7 @@ pub async fn render_mosaic_scenes_styled(
                     &scene_bands,
                     resample,
                     OutputFormat::RawRgba,
-                    opts.nodata,
+                    None,
                     scene_lut.as_ref(),
                     opts.color_formula,
                     true,
@@ -845,7 +845,7 @@ pub async fn compute_mosaic_empty_mask_stats(
     mask: &PolygonMask,
     max_size: u32,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     opts: &cogzilla_zonal::StatsOptions,
 ) -> Result<(serde_json::Value, Vec<String>), TilerError> {
     let (_, grouped) = crate::mosaic::catalog_ops::query_scenes_wgs84(
@@ -869,7 +869,7 @@ pub async fn compute_mosaic_empty_mask_stats(
                     max_size,
                     Some(mask),
                     unscale,
-                    nodata,
+                    None,
                     opts,
                 )
                 .await?;

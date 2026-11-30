@@ -48,7 +48,7 @@ impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
         )
     }
     fn asset_nodata_f64(&self) -> Option<f64> {
-        self.index.nodata.map(f64::from)
+        self.index.nodata_f64.or_else(|| self.index.nodata.map(f64::from))
     }
     fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
         Some(self)

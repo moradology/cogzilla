@@ -50,7 +50,7 @@ impl<Q> ArrayAsked<Q> {
         }
     }
 
-    pub fn shown_nodata(&self, nodata: impl FnOnce(&Q) -> Option<f32>) -> Option<f32> {
+    pub fn shown_nodata(&self, nodata: impl FnOnce(&Q) -> Option<f64>) -> Option<f64> {
         match self {
             Self::Shown(pq) => nodata(pq),
             Self::Typed(..) => None,
@@ -60,8 +60,8 @@ impl<Q> ArrayAsked<Q> {
     pub fn expr_and_nodata(
         &self,
         pq_expr: impl FnOnce(&Q) -> Option<String>,
-        pq_nodata: impl FnOnce(&Q) -> Option<f32>,
-    ) -> (&Q, Option<String>, Option<f32>) {
+        pq_nodata: impl FnOnce(&Q) -> Option<f64>,
+    ) -> (&Q, Option<String>, Option<f64>) {
         match self {
             Self::Typed(_, _, e, _, _, _, pq) => (pq.as_ref(), e.clone(), None),
             Self::Shown(pq) => (pq.as_ref(), pq_expr(pq), pq_nodata(pq)),

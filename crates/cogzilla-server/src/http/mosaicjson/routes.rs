@@ -236,7 +236,7 @@ pub(super) async fn handle_mosaic_get(
             let (mx, my) = if pq.coord_crs_3857 { (x, y) } else { lonlat_deg_to_mercator(lon, lat) };
             let eff_pq = prepare_mosaic_pq(pq)?;
             let reader = mosaic_reader(engine, &mosaic, &eff_pq);
-            let opts = PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho: cogzilla_tiler::ortho::OrthoOptions::default() };
+            let opts = PointOpts { unscale: pq.unscale, nodata_override: pq.nodata.map(|v| v as f32), ortho: cogzilla_tiler::ortho::OrthoOptions::default() };
             let raw_pts = reader.point_assets(lon, lat, mx, my, &opts).await?;
             let mut assets_out = Vec::with_capacity(raw_pts.len());
             for ap in raw_pts {

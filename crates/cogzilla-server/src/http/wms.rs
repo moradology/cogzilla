@@ -158,7 +158,7 @@ pub(super) async fn handle_cog_wms(
                 &bands,
                 resample,
                 fmt,
-                pq.nodata,
+                pq.nodata.map(|v| v as f32),
                 custom_lut.as_ref(),
                 cf.as_ref(),
                 return_mask,

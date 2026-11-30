@@ -90,7 +90,7 @@ pub async fn composite_windows_raster(
             }
             let mut cogs = Vec::with_capacity(hrefs.len());
             for h in hrefs {
-                cogs.push(tiler.store.open_uri(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
+                cogs.push(tiler.store.open_uri(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
             }
             let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(p.dst_epsg)
                 || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
@@ -272,7 +272,7 @@ pub async fn composite_windows_point(
             let mut scene_vals = Vec::new();
             let mut missed = false;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let cog = match tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
+                let cog = match tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from))) {
                     Ok(c) => c,
                     Err(_) => {
                         missed = true;

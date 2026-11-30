@@ -267,7 +267,7 @@ async fn render_stac_scalar_grid(
     }
     let raw = render_stac_bbox_opt_with_ortho(
         engine, &stac.cogs, stac.slot_bands.as_deref(), bbox, crs, false, w, h, None,
-        &cogzilla_tiler::RenderStyle::from(&bands), resample, OutputFormat::RawF32, stac.pq.nodata, None, None, true, stac.pq.unscale, ortho,
+        &cogzilla_tiler::RenderStyle::from(&bands), resample, OutputFormat::RawF32, stac.pq.nodata.map(|v| v as f32), None, None, true, stac.pq.unscale, ortho,
     ).await?;
     decode_scalar_f32_bytes(&raw, w, h, label)
 }
@@ -280,7 +280,7 @@ pub(super) async fn handle_cog_contours(engine: &Arc<TileEngine>, pq: &ParsedQue
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_contours(
         &engine.tiler, &cogs, dst_bbox, &dst_crs, out_w, out_h, &bands,
-        vector_resample(pq, mode), pq.nodata, pq.unscale, &pq.ortho_options(), mode, &spec, fmt,
+        vector_resample(pq, mode), pq.nodata.map(|v| v as f32), pq.unscale, &pq.ortho_options(), mode, &spec, fmt,
     ).await
 }
 
@@ -312,7 +312,7 @@ pub(super) async fn handle_cog_vector_tile(
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_vector_tile(
         &engine.tiler, &cogs, tms, coord, &plan, &tms_crs, &dst_crs, &bands,
-        pq.nodata, pq.unscale, &pq.ortho_options(), fmt,
+        pq.nodata.map(|v| v as f32), pq.unscale, &pq.ortho_options(), fmt,
     ).await
 }
 

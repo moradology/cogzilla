@@ -47,17 +47,17 @@ fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>) -> CogRead
 /// fast paths active.
 fn effective_nodata_override(
     cogs: &[Arc<cogzilla_io::OpenedCog>],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Option<f32> {
     let nd = nodata?;
     let all_match = !cogs.is_empty()
         && cogs.iter().all(|c| {
             match c.index.nodata_f64.or(c.index.nodata.map(f64::from)) {
-                Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+                Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
                 None => nd.is_nan(),
             }
         });
-    if all_match { None } else { Some(nd) }
+    if all_match { None } else { Some(nd as f32) }
 }
 
 fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
@@ -725,10 +725,10 @@ where
                         let (def_w, def_h) = aspect_preserving_dims(bbox, pq_i.max_size);
                         let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_i.width, pq_i.height);
                         let bands = build_dem_bands(&pq_i, &cogs_i)?;
-                        let stat = render_wgs84_bbox_stats_with_ortho(&eng.tiler, &cogs_i, bbox, out_w, out_h, Some(&mask), &bands, pq_i.resample, pq_i.nodata, pq_i.unscale, alg_name, &opts_i, &ortho_i).await?;
+                        let stat = render_wgs84_bbox_stats_with_ortho(&eng.tiler, &cogs_i, bbox, out_w, out_h, Some(&mask), &bands, pq_i.resample, effective_nodata_override(&cogs_i, pq_i.nodata), pq_i.unscale, alg_name, &opts_i, &ortho_i).await?;
                         return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
                     }
-                    let stats = compute_statistics_with_options_and_ortho(&eng.tiler, &cogs_i[0], pq_i.max_size, Some(&mask), pq_i.unscale, pq_i.nodata, &opts_i, &ortho_i).await?;
+                    let stats = compute_statistics_with_options_and_ortho(&eng.tiler, &cogs_i[0], pq_i.max_size, Some(&mask), pq_i.unscale, effective_nodata_override(&cogs_i, pq_i.nodata), &opts_i, &ortho_i).await?;
                     Ok((stats, Vec::new()))
                 }
             },
@@ -742,10 +742,10 @@ where
             let (out_w, out_h) = resolve_query_dims(((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1), ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1), pq.width, pq.height);
             let bands = build_dem_bands(&pq, &cogs)?;
             let stats_opts = build_stats_options(&pq, false)?;
-            compute_cog_whole_dem_stats(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, pq.nodata, pq.unscale, pq.algorithm.as_deref().unwrap_or("algorithm"), &stats_opts, &ortho).await?
+            compute_cog_whole_dem_stats(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, effective_nodata_override(&cogs, pq.nodata), pq.unscale, pq.algorithm.as_deref().unwrap_or("algorithm"), &stats_opts, &ortho).await?
         } else {
             let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-            compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, None, pq.unscale, pq.nodata, &stats_opts, &ortho).await?
+            compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, None, pq.unscale, effective_nodata_override(&cogs, pq.nodata), &stats_opts, &ortho).await?
         };
         return Ok(plain_resp(StatusCode::OK, Bytes::from(json.to_string()), "application/json"));
     }
@@ -756,7 +756,7 @@ where
     if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
         let fc_crs = match pq.coord_crs.as_ref() { Some(c) => Some(c.clone()), None => crate::stats::extract_geojson_crs(&geojson)? };
         let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(engine), cogs[0].clone(), stats_opts.clone(), ortho.clone());
-        let (max_size, unscale, nodata) = (pq.max_size, pq.unscale, pq.nodata);
+        let (max_size, unscale, nodata) = (pq.max_size, pq.unscale, effective_nodata_override(&cogs, pq.nodata));
         run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, _| {
             let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(&eng_c), cog_c.clone(), opts_c.clone(), ortho_c.clone());
             async move {
@@ -766,7 +766,7 @@ where
         Ok(super::statistics::format_statistics_response(geojson, pq.return_geometry, ndjson, None))
     } else {
         let (mask, _) = parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
-        let stats = compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, Some(&mask), pq.unscale, pq.nodata, &stats_opts, &ortho).await?;
+        let stats = compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, Some(&mask), pq.unscale, effective_nodata_override(&cogs, pq.nodata), &stats_opts, &ortho).await?;
         let feat = if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
             if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
                 props.insert("statistics".into(), stats);

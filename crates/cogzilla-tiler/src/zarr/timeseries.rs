@@ -52,7 +52,7 @@ pub fn build_timeseries_plan(
     meta: &ArrayMeta,
     dims: &ArrangedDims,
     resolved: &ResolvedTemporalAxis,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
 ) -> Result<Arc<TemporalChunkPlan>, ZarrError> {
     let temporal_slices = cogzilla_zarr::normalize_temporal_slices(
@@ -60,7 +60,7 @@ pub fn build_timeseries_plan(
         cogzilla_zarr::TrendUnit::Step,
         None,
     )?;
-    let eff_nodata = effective_zarr_nodata(meta.dtype, nodata).map(f64::from);
+    let eff_nodata = effective_zarr_nodata(meta.dtype, nodata);
     let plan = TemporalChunkPlan::new(
         meta,
         dims,
@@ -207,7 +207,7 @@ pub async fn timeseries_at_points(
     geo: &ZarrGeo,
     resolved: &ResolvedTemporalAxis,
     points_lonlat: &[(f64, f64)],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
 ) -> Result<TimeseriesPointsOutput, TilerError> {
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
@@ -328,7 +328,7 @@ pub async fn timeseries_over_zones(
     resolved: &ResolvedTemporalAxis,
     zones: &[PolygonMask],
     area_weighted: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     stats_opts: &StatsOptions,
 ) -> Result<TimeseriesZonesOutput, TilerError> {
