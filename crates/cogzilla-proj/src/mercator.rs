@@ -4,6 +4,8 @@ use std::f64::consts::FRAC_PI_2;
 pub const WEB_MERCATOR_R: f64 = 6_378_137.0;
 /// Half world circumference in Web Mercator meters (`pi * R`).
 pub const ORIGIN_SHIFT: f64 = std::f64::consts::PI * WEB_MERCATOR_R;
+/// Maximum Web Mercator latitude in degrees (`atan(sinh(pi)) * 180 / pi`).
+pub const WEB_MERCATOR_MAX_LAT: f64 = 85.051_128_779_806_59;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileCoord {
@@ -42,7 +44,9 @@ pub fn mercator_to_lonlat_deg(mx: f64, my: f64) -> (f64, f64) {
 /// Forward Web Mercator: `(lon_deg, lat_deg)` -> `(mx, my)` in meters.
 #[inline(always)]
 pub fn lonlat_deg_to_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-    let lat_clamped = lat_deg.clamp(-85.051_128_78, 85.051_128_78).to_radians();
+    let lat_clamped = lat_deg
+        .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
+        .to_radians();
     let mx = lon_deg.to_radians() * WEB_MERCATOR_R;
     let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_clamped).tan().ln() * WEB_MERCATOR_R;
     (mx, my)
@@ -84,5 +88,19 @@ mod tests {
         let (_, my60) = lonlat_deg_to_mercator(0.0, 60.0);
         let c60 = mercator_cos_lat(my60);
         assert!((c60 - 0.5).abs() < 1e-6, "cos(60 deg) expected 0.5, got {c60}");
+    }
+
+    #[test]
+    fn web_mercator_max_lat_matches_origin_shift() {
+        let (_, max_lat) = mercator_to_lonlat_deg(0.0, ORIGIN_SHIFT);
+        assert!(
+            (WEB_MERCATOR_MAX_LAT - max_lat).abs() < 1e-12,
+            "WEB_MERCATOR_MAX_LAT ({WEB_MERCATOR_MAX_LAT}) drifted from inverse ORIGIN_SHIFT ({max_lat})"
+        );
+        let (_, my) = lonlat_deg_to_mercator(0.0, WEB_MERCATOR_MAX_LAT);
+        assert!(
+            (my - ORIGIN_SHIFT).abs() < 1e-6,
+            "forward WEB_MERCATOR_MAX_LAT ({my}) drifted from ORIGIN_SHIFT ({ORIGIN_SHIFT})"
+        );
     }
 }

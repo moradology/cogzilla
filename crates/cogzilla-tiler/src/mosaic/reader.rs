@@ -411,7 +411,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
-            bounds_wgs84: self.bounds_wgs84.unwrap_or([-180.0, -85.051129, 180.0, 85.051129]),
+            bounds_wgs84: self.bounds_wgs84.unwrap_or([
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]),
             minzoom: 0,
             maxzoom: 24,
             width: 0,
@@ -803,9 +808,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffReader<S, C> {
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
-            bounds_wgs84: self
-                .bounds_wgs84
-                .unwrap_or([-180.0, -85.051129, 180.0, 85.051129]),
+            bounds_wgs84: self.bounds_wgs84.unwrap_or([
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]),
             minzoom: 0,
             maxzoom: 24,
             width: 0,

@@ -491,7 +491,12 @@ impl ZarrGeo {
         visit_edge((0..=steps).map(|i| (0.0, i as f64 / steps as f64 * h)).collect());
         visit_edge((0..=steps).map(|i| (w, i as f64 / steps as f64 * h)).collect());
         if !min_lon.is_finite() || !min_lat.is_finite() {
-            return [-180.0, -85.05112878, 180.0, 85.05112878];
+            return [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ];
         }
         if crosses_am {
             min_lon = -180.0;

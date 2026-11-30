@@ -780,7 +780,12 @@ impl PyCatalog {
         assets: Option<Vec<String>>,
         limit: Option<usize>,
     ) -> PyResult<PyTable> {
-        let bbox_wgs84 = bbox.unwrap_or([-180.0, -85.051_128_78, 180.0, 85.051_128_78]);
+        let bbox_wgs84 = bbox.unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ]);
         let bbox_3857 = wgs84_bbox_to_3857(bbox_wgs84);
         let q = CatalogQuery {
             bbox_3857,

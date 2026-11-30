@@ -736,7 +736,12 @@ pub async fn freshen_mosaic_tile_urls(
     let query_bbox = if tms_def.id == "WebMercatorQuad" {
         b
     } else {
-        [-20_037_508.34, -20_037_508.34, 20_037_508.34, 20_037_508.34]
+        [
+            -cogzilla_proj::ORIGIN_SHIFT,
+            -cogzilla_proj::ORIGIN_SHIFT,
+            cogzilla_proj::ORIGIN_SHIFT,
+            cogzilla_proj::ORIGIN_SHIFT,
+        ]
     };
     let urls = crate::mosaic::catalog_ops::query_scenes_3857(mosaic, query_bbox, params, None)
         .await

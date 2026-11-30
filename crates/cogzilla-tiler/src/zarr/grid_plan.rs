@@ -356,7 +356,10 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
             return None;
         }
         let clat = if matches!(dst_crs, CrsModel::Epsg3857) {
-            lat.clamp(-85.05112878, 85.05112878)
+            lat.clamp(
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            )
         } else {
             lat
         };
@@ -378,12 +381,18 @@ fn zoom_range_for_non_regular_zarr(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
     };
 
     let min_lat = if matches!(dst_crs, CrsModel::Epsg3857) {
-        wgs[1].clamp(-85.05112878, 85.05112878)
+        wgs[1].clamp(
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        )
     } else {
         wgs[1]
     };
     let max_lat = if matches!(dst_crs, CrsModel::Epsg3857) {
-        wgs[3].clamp(-85.05112878, 85.05112878)
+        wgs[3].clamp(
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        )
     } else {
         wgs[3]
     };

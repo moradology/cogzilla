@@ -237,7 +237,9 @@ async fn handle_point(
         )));
     };
     let (lon, lat) = pq.coord_crs.as_ref().map_or((px, py), |c| c.to_lonlat_deg(px, py));
-    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon).filter(|_| lat.is_finite() && lat.abs() <= 85.051_128_78) else {
+    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon)
+        .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+    else {
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };
     let sample = sample_pmtiles_point_elevation(

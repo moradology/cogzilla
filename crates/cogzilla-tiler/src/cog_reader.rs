@@ -116,7 +116,7 @@ pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
     if !geobox.affine.is_axis_aligned() || geobox.affine.a <= 0.0 || geobox.affine.e >= 0.0 {
         return None;
     }
-    const HALF_WORLD: f64 = 20_037_508.342_789_244;
+    const HALF_WORLD: f64 = cogzilla_proj::ORIGIN_SHIFT;
     const FULL_WORLD: f64 = 2.0 * HALF_WORLD;
     let span_x = geobox.affine.a * f64::from(geobox.width);
     let span_y = (-geobox.affine.e) * f64::from(geobox.height);

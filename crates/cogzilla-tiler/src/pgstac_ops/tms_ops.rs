@@ -520,7 +520,7 @@ pub fn resolve_part_bboxes(
         3857 => corners(bbox, mercator_to_lonlat_deg),
         _ => to_wgs84(bbox, given_crs)?,
     };
-    const MERCATOR_EDGE: f64 = 85.051_128_78;
+    const MERCATOR_EDGE: f64 = cogzilla_proj::WEB_MERCATOR_MAX_LAT;
     if drawn_epsg == 3857
         && given_epsg != 3857
         && (in_degrees[1] < -MERCATOR_EDGE || in_degrees[3] > MERCATOR_EDGE)

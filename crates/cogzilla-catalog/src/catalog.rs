@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use cogzilla_proj::{ORIGIN_SHIFT, WEB_MERCATOR_R};
+use cogzilla_proj::{ORIGIN_SHIFT, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R};
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 type FastHasher = ahash::RandomState;
@@ -242,7 +242,7 @@ pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
             .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
     };
     let lat_to_y = |lat: f64| -> f64 {
-        let clamped = lat.clamp(-85.051_128_779_806_59, 85.051_128_779_806_59).to_radians();
+        let clamped = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
         ((std::f64::consts::FRAC_PI_4 + clamped * 0.5).tan().ln() * WEB_MERCATOR_R)
             .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
     };
@@ -747,7 +747,9 @@ impl MosaicJsonCatalog {
         let minzoom = minzoom_u64 as u8;
         let maxzoom = maxzoom_u64 as u8;
         let bounds = match val.get("bounds") {
-            None | Some(serde_json::Value::Null) => [-180.0, -85.05112878, 180.0, 85.05112878],
+            None | Some(serde_json::Value::Null) => {
+                [-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT]
+            }
             Some(v) => {
                 let b = parse_bbox4_val(v).ok_or_else(|| {
                     "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
