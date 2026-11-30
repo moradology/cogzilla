@@ -1,6 +1,10 @@
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::context::GpuContext;
+
+/// Environment variable overriding [`PolicyOverride`].
+pub const GPU_POLICY_ENV: &str = "COGZILLA_GPU_POLICY";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyOverride {
@@ -10,18 +14,48 @@ pub enum PolicyOverride {
 }
 
 impl PolicyOverride {
-    pub fn from_env() -> Self {
-        match std::env::var("COGZILLA_GPU_POLICY")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("always") | Some("force") | Some("gpu") => Self::Always,
-            Some("never") | Some("cpu") | Some("off") => Self::Never,
-            _ => Self::Auto,
+    /// Canonical lowercase representation (`"auto"`, `"always"`, or `"never"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
         }
+    }
+
+    /// Parse `COGZILLA_GPU_POLICY` from an arbitrary lookup function (used by [`Self::global`]
+    /// and unit tests). Unrecognized non-empty values log a warning and default to `Auto`.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        let Some(raw) = get(GPU_POLICY_ENV) else {
+            return Self::Auto;
+        };
+        let normalized = raw.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Self::Auto;
+        }
+        match normalized.as_str() {
+            "auto" => Self::Auto,
+            "always" | "force" | "gpu" => Self::Always,
+            "never" | "cpu" | "off" => Self::Never,
+            _ => {
+                eprintln!(
+                    "cogzilla-gpu: warning: {GPU_POLICY_ENV}={raw:?} ignored (expected auto/always/never; using default auto)"
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    /// Process-wide policy override parsed once from `COGZILLA_GPU_POLICY` and cached in a
+    /// [`OnceLock`].
+    pub fn global() -> Self {
+        static OVERRIDE: OnceLock<PolicyOverride> = OnceLock::new();
+        *OVERRIDE.get_or_init(|| Self::from_lookup(&|k| std::env::var(k).ok()))
+    }
+
+    /// Return the process-wide [`PolicyOverride`] cached from `COGZILLA_GPU_POLICY`.
+    pub fn from_env() -> Self {
+        Self::global()
     }
 }
 
@@ -423,5 +457,34 @@ mod tests {
         });
         assert!(!d_busy.use_gpu);
         assert_eq!(d_busy.reason, DispatchReason::QueueBackpressure);
+    }
+
+    #[test]
+    fn policy_override_from_lookup_parses_aliases_and_defaults_on_invalid() {
+        assert_eq!(PolicyOverride::from_lookup(&|_| None), PolicyOverride::Auto);
+        for v in ["auto", "AUTO", "  auto  ", "", "   ", "bogus"] {
+            assert_eq!(
+                PolicyOverride::from_lookup(&|k| (k == GPU_POLICY_ENV).then(|| v.into())),
+                PolicyOverride::Auto,
+                "value: {v:?}"
+            );
+        }
+        for v in ["always", "FORCE", " gpu "] {
+            assert_eq!(
+                PolicyOverride::from_lookup(&|k| (k == GPU_POLICY_ENV).then(|| v.into())),
+                PolicyOverride::Always,
+                "value: {v:?}"
+            );
+        }
+        for v in ["never", "CPU", " off "] {
+            assert_eq!(
+                PolicyOverride::from_lookup(&|k| (k == GPU_POLICY_ENV).then(|| v.into())),
+                PolicyOverride::Never,
+                "value: {v:?}"
+            );
+        }
+        assert_eq!(PolicyOverride::Auto.as_str(), "auto");
+        assert_eq!(PolicyOverride::Always.as_str(), "always");
+        assert_eq!(PolicyOverride::Never.as_str(), "never");
     }
 }

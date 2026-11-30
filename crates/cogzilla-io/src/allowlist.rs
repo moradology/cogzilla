@@ -94,14 +94,7 @@ mod native {
 
 fn resolve_symlinks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var(ALLOWLIST_RESOLVE_SYMLINKS_ENV)
-            .map(|v| {
-                let s = v.trim();
-                s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
-            })
-            .unwrap_or(false)
-    })
+    *ENABLED.get_or_init(|| crate::env_parse::env_truthy(ALLOWLIST_RESOLVE_SYMLINKS_ENV))
 }
 
 fn is_vsi_uri(uri: &str) -> bool {

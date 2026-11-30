@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::BandSource;
@@ -40,8 +40,20 @@ pub const MAX_CURVILINEAR_COORD_BYTES: usize = DEFAULT_MAX_CURVILINEAR_COORD_BYT
 /// Default maximum total unique `(tz, ty, tx)` chunks permitted for `/zarr/timeseries` (#797).
 pub const DEFAULT_MAX_TIMESERIES_CHUNKS: usize = 4096;
 
-/// Pre-fetch fan-out and decoded-byte safety caps (#386, #797).
-#[derive(Debug, Clone, Copy)]
+/// Environment variable overriding [`ZarrCaps::max_chunks_per_request`].
+pub const ZARR_MAX_CHUNKS_PER_REQUEST_ENV: &str = "COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST";
+
+/// Environment variable overriding [`ZarrCaps::max_decoded_window_bytes`].
+pub const ZARR_MAX_DECODED_WINDOW_BYTES_ENV: &str = "COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES";
+
+/// Environment variable overriding [`ZarrCaps::max_curvilinear_coord_bytes`].
+pub const ZARR_MAX_COORD_BYTES_ENV: &str = "COGZILLA_ZARR_MAX_COORD_BYTES";
+
+/// Environment variable overriding [`ZarrCaps::max_timeseries_chunks`].
+pub const ZARR_MAX_TIMESERIES_CHUNKS_ENV: &str = "COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS";
+
+/// Pre-fetch fan-out and decoded-byte safety caps (#386, #783, #797).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZarrCaps {
     pub max_chunks_per_request: usize,
     pub max_decoded_window_bytes: usize,
@@ -60,38 +72,77 @@ impl Default for ZarrCaps {
     }
 }
 
-impl ZarrCaps {
-    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
-    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_COORD_BYTES`,
-    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS`,
-    /// falling back to defaults.
-    pub fn from_env() -> Self {
-        let max_chunks = std::env::var("COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_CHUNKS_PER_REQUEST);
-        let max_bytes = std::env::var("COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_DECODED_WINDOW_BYTES);
-        let max_coord_bytes = std::env::var("COGZILLA_ZARR_MAX_COORD_BYTES")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_CURVILINEAR_COORD_BYTES);
-        let max_ts_chunks = std::env::var("COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_TIMESERIES_CHUNKS);
-        Self {
-            max_chunks_per_request: max_chunks,
-            max_decoded_window_bytes: max_bytes,
-            max_curvilinear_coord_bytes: max_coord_bytes,
-            max_timeseries_chunks: max_ts_chunks,
+fn parse_positive_usize(
+    get: &dyn Fn(&str) -> Option<String>,
+    var: &'static str,
+    default: usize,
+) -> usize {
+    let Some(raw) = get(var) else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(v) if v > 0 => v,
+        _ => {
+            tracing::warn!(
+                var,
+                raw = %raw,
+                default,
+                "invalid environment variable (expected positive integer; using default)"
+            );
+            default
         }
+    }
+}
+
+impl ZarrCaps {
+    /// Parse caps from an arbitrary environment lookup function (used by [`Self::global`] and
+    /// unit tests) reading `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
+    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, `COGZILLA_ZARR_MAX_COORD_BYTES`, and
+    /// `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS`, falling back to defaults on unset, zero, or
+    /// unparseable values (logging a warning when a non-empty value is ignored).
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
+        Self {
+            max_chunks_per_request: parse_positive_usize(
+                get,
+                ZARR_MAX_CHUNKS_PER_REQUEST_ENV,
+                DEFAULT_MAX_CHUNKS_PER_REQUEST,
+            ),
+            max_decoded_window_bytes: parse_positive_usize(
+                get,
+                ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
+                DEFAULT_MAX_DECODED_WINDOW_BYTES,
+            ),
+            max_curvilinear_coord_bytes: parse_positive_usize(
+                get,
+                ZARR_MAX_COORD_BYTES_ENV,
+                DEFAULT_MAX_CURVILINEAR_COORD_BYTES,
+            ),
+            max_timeseries_chunks: parse_positive_usize(
+                get,
+                ZARR_MAX_TIMESERIES_CHUNKS_ENV,
+                DEFAULT_MAX_TIMESERIES_CHUNKS,
+            ),
+        }
+    }
+
+    /// Process-wide caps parsed once from the environment and cached in a [`OnceLock`].
+    pub fn global() -> Self {
+        static CAPS: OnceLock<ZarrCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| Self::from_lookup(&|k| std::env::var(k).ok()))
+    }
+
+    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
+    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, `COGZILLA_ZARR_MAX_COORD_BYTES`, and
+    /// `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS`, falling back to defaults.
+    ///
+    /// Cached once per process via [`Self::global`] so request hot paths do not re-read the
+    /// process environment.
+    pub fn from_env() -> Self {
+        Self::global()
     }
 }
 
@@ -3286,5 +3337,31 @@ mod tests {
         let tsrc = twb.as_band_source(&trefs);
         assert_eq!(tsrc.sample_f64_checked(0, 0), 20.0);
         assert_eq!(tsrc.sample_f64_checked(3, 3), 20.0);
+    }
+
+    #[test]
+    fn zarr_caps_from_lookup_parses_trimmed_and_falls_back_on_zero_or_invalid() {
+        assert_eq!(ZarrCaps::from_lookup(&|_| None), ZarrCaps::default());
+
+        let custom = ZarrCaps::from_lookup(&|k| match k {
+            ZARR_MAX_CHUNKS_PER_REQUEST_ENV => Some(" 512 ".into()),
+            ZARR_MAX_DECODED_WINDOW_BYTES_ENV => Some("1048576".into()),
+            ZARR_MAX_COORD_BYTES_ENV => Some(" 2097152 ".into()),
+            ZARR_MAX_TIMESERIES_CHUNKS_ENV => Some("1024".into()),
+            _ => None,
+        });
+        assert_eq!(custom.max_chunks_per_request, 512);
+        assert_eq!(custom.max_decoded_window_bytes, 1_048_576);
+        assert_eq!(custom.max_curvilinear_coord_bytes, 2_097_152);
+        assert_eq!(custom.max_timeseries_chunks, 1024);
+
+        let fallback = ZarrCaps::from_lookup(&|k| match k {
+            ZARR_MAX_CHUNKS_PER_REQUEST_ENV => Some("0".into()),
+            ZARR_MAX_DECODED_WINDOW_BYTES_ENV => Some("not-a-number".into()),
+            ZARR_MAX_COORD_BYTES_ENV => Some("   ".into()),
+            ZARR_MAX_TIMESERIES_CHUNKS_ENV => Some("-10".into()),
+            _ => None,
+        });
+        assert_eq!(fallback, ZarrCaps::default());
     }
 }

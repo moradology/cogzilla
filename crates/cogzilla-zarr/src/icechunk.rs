@@ -117,12 +117,32 @@ pub fn validate_ref_token(kind: &str, token: &str) -> Result<(), ZarrError> {
     Ok(())
 }
 
+fn max_manifest_bytes_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> usize {
+    const VAR: &str = "COGZILLA_ZARR_MAX_MANIFEST_BYTES";
+    let Some(raw) = get(VAR) else {
+        return DEFAULT_MAX_MANIFEST_BYTES;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_MAX_MANIFEST_BYTES;
+    }
+    match trimmed.parse::<usize>() {
+        Ok(n) if (1024..=512 * 1024 * 1024).contains(&n) => n,
+        _ => {
+            tracing::warn!(
+                var = VAR,
+                raw = %raw,
+                default = DEFAULT_MAX_MANIFEST_BYTES,
+                "invalid environment variable (expected integer in 1024..=536870912; using default)"
+            );
+            DEFAULT_MAX_MANIFEST_BYTES
+        }
+    }
+}
+
 fn max_manifest_bytes() -> usize {
-    std::env::var("COGZILLA_ZARR_MAX_MANIFEST_BYTES")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .filter(|&n| (1024..=512 * 1024 * 1024).contains(&n))
-        .unwrap_or(DEFAULT_MAX_MANIFEST_BYTES)
+    static MAX_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| max_manifest_bytes_from_lookup(&|k| std::env::var(k).ok()))
 }
 
 /// Encode raw bytes (`[u8; 8]` / `[u8; 12]`) using unpadded uppercase Crockford Base32, matching

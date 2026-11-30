@@ -342,7 +342,7 @@ impl PgStacConfig {
             .filter(|&n| n > 0)
             .unwrap_or(10);
         let cache_disabled = env_nonempty(get, "TITILER_PGSTAC_CACHE_DISABLE")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
         let cache_ttl_secs = env_nonempty(get, "TITILER_PGSTAC_CACHE_TTL")
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(300);
