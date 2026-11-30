@@ -17,7 +17,8 @@ use cogzilla_zonal::{
 use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::render_crs_bbox;
+use crate::bbox::render_crs_bbox_with_ortho;
+use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::stac::item::{
@@ -224,7 +225,7 @@ pub async fn composite_temporal_windows_raster(
                 apply_unscale_for_cog(&mut scene_bands, &cogs);
             }
             let resample = resolve_resample_for_cog(&cogs[0]);
-            let raw = match render_crs_bbox(
+            let raw = match render_crs_bbox_with_ortho(
                 ctx,
                 &cogs,
                 bbox,
@@ -240,6 +241,7 @@ pub async fn composite_temporal_windows_raster(
                 None,
                 true,
                 opts.unscale,
+                &OrthoOptions::default(),
             )
             .await
             {

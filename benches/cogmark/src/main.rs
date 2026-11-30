@@ -11,6 +11,7 @@ use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, SpectralExpr};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::{BandRequest, TileEngine, TileRequest, serve_listener};
 use cogzilla_tiff::parse_cog;
+use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::{
     CogReader, DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
@@ -67,7 +68,11 @@ async fn bench_tile_sync(
         if clear_cache_each {
             engine.store.cache.clear();
         }
-        let b = engine.render_tile(cog, req).await.unwrap();
+        let b = engine
+            .tiler
+            .render_tile_with_ortho(cog, req, &OrthoOptions::default())
+            .await
+            .unwrap();
         last_len = b.len();
     }
     let mut samples = Vec::with_capacity(iters);
@@ -76,7 +81,11 @@ async fn bench_tile_sync(
             engine.store.cache.clear();
         }
         let t0 = Instant::now();
-        let b = engine.render_tile(cog, req).await.unwrap();
+        let b = engine
+            .tiler
+            .render_tile_with_ortho(cog, req, &OrthoOptions::default())
+            .await
+            .unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6;
         last_len = b.len();
         samples.push(us);
@@ -141,8 +150,12 @@ async fn bench_reader_route(
         .unwrap();
     let plan = tile_request_to_render_plan(req);
 
-    // Verification pass: assert fast path + 100% byte-identity with direct `render_tile`.
-    let direct_bytes = engine.render_tile(cog, req).await.unwrap();
+    // Verification pass: assert fast path + 100% byte-identity with direct `render_tile_with_ortho`.
+    let direct_bytes = engine
+        .tiler
+        .render_tile_with_ortho(cog, req, &OrthoOptions::default())
+        .await
+        .unwrap();
     let first = reader.render(&geobox, &plan).await.unwrap();
     assert_ne!(
         first.path,
@@ -480,7 +493,11 @@ async fn main() {
             ),
         ];
         for (fname, cog, treq) in dumps {
-            let data = engine.render_tile(cog, &treq).await.unwrap();
+            let data = engine
+                .tiler
+                .render_tile_with_ortho(cog, &treq, &OrthoOptions::default())
+                .await
+                .unwrap();
             std::fs::write(dump_dir.join(fname), &data).unwrap();
         }
         println!("Dumped parity tiles to {}", dump_dir.display());
@@ -727,7 +744,11 @@ async fn main() {
                 format: OutputFormat::Png,
                 unscale: false,
             };
-            let _ = engine.render_tile(&cog_coast, &req).await.unwrap();
+            let _ = engine
+                .tiler
+                .render_tile_with_ortho(&cog_coast, &req, &OrthoOptions::default())
+                .await
+                .unwrap();
         }
         let mut samples = Vec::with_capacity(60);
         for _ in 0..60 {
@@ -745,7 +766,11 @@ async fn main() {
                     format: OutputFormat::Png,
                     unscale: false,
                 };
-                let b = engine.render_tile(&cog_coast, &req).await.unwrap();
+                let b = engine
+                    .tiler
+                    .render_tile_with_ortho(&cog_coast, &req, &OrthoOptions::default())
+                    .await
+                    .unwrap();
                 std::hint::black_box(&b);
             }
             samples.push(t0.elapsed().as_secs_f64() * 1e6 / 32.0);
@@ -914,13 +939,21 @@ async fn main() {
             unscale: false,
         };
         let t1 = Instant::now();
-        let _ = remote_eng.render_tile(&cog, &req).await.unwrap();
+        let _ = remote_eng
+            .tiler
+            .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+            .await
+            .unwrap();
         let first_tile_ms = t1.elapsed().as_secs_f64() * 1e3;
         let total_reqs = req_count.load(Ordering::Relaxed);
         let total_bytes = bytes_sent.load(Ordering::Relaxed);
 
         let t2 = Instant::now();
-        let _ = remote_eng.render_tile(&cog, &req).await.unwrap();
+        let _ = remote_eng
+            .tiler
+            .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+            .await
+            .unwrap();
         let warm_tile_us = t2.elapsed().as_secs_f64() * 1e6;
 
         println!(
@@ -990,7 +1023,7 @@ async fn main() {
         for _ in 0..30 {
             engine.store.cache.clear();
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
+            let b = engine.tiler.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
             std::hint::black_box(&b);
             cold_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -998,7 +1031,7 @@ async fn main() {
         let mut lsat_sz = 0;
         for _ in 0..100 {
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
+            let b = engine.tiler.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
             lsat_sz = b.len();
             warm_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -1041,7 +1074,7 @@ async fn main() {
         for _ in 0..30 {
             engine.store.cache.clear();
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
+            let b = engine.tiler.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
             std::hint::black_box(&b);
             cold_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -1049,7 +1082,7 @@ async fn main() {
         let mut sar_sz = 0;
         for _ in 0..100 {
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
+            let b = engine.tiler.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
             sar_sz = b.len();
             warm_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
@@ -1100,11 +1133,11 @@ async fn main() {
                 unscale: false,
             };
             // Warmup + measure warm
-            let b0 = engine.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
+            let b0 = engine.tiler.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
             let mut zs = Vec::with_capacity(50);
             for _ in 0..50 {
                 let t0 = Instant::now();
-                let b = engine.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
+                let b = engine.tiler.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
                 std::hint::black_box(&b);
                 zs.push(t0.elapsed().as_secs_f64() * 1e6);
             }
@@ -1123,6 +1156,7 @@ async fn main() {
         // Dump parity tiles for Landsat uint16 RGB, OPERA SAR-RGB, and multi-zoom z=8 & z=14!
         if let Some(dump_dir) = &args.dump_parity {
             let lsat_f32 = engine
+                .tiler
                 .render_multi_cog_tile(
                     &landsat_scene,
                     &TileRequest {
@@ -1136,6 +1170,7 @@ async fn main() {
             std::fs::write(dump_dir.join("landsat_c2_rgb_z12_f32.bin"), &lsat_f32).unwrap();
 
             let sar_f32 = engine
+                .tiler
                 .render_multi_cog_tile(
                     &sar_scene,
                     &TileRequest {
@@ -1150,6 +1185,7 @@ async fn main() {
 
             for (z, x, y) in [(8u8, 40u32, 98u32), (10, 163, 395), (14, 2608, 6332)] {
                 let z_f32 = engine
+                    .tiler
                     .render_multi_cog_tile(
                         &landsat_scene,
                         &TileRequest {
@@ -1357,7 +1393,10 @@ mod tests {
         let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
         let plan = tile_request_to_render_plan(&req);
 
-        let direct = ctx.render_tile(&cog, &req).await.unwrap();
+        let direct = ctx
+            .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+            .await
+            .unwrap();
         let out = reader.render(&geobox, &plan).await.unwrap();
         assert_eq!(out.path, RenderPath::Passthrough);
         assert_eq!(out.bytes, direct);

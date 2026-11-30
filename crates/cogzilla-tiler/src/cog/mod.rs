@@ -290,7 +290,7 @@ impl CatalogCaches {
 }
 
 /// Shared execution context for `cogzilla-tiler` readers (`CogReader<S>`, `MultiCogReader<S>`,
-/// and in Wave 2b/2c `ZarrReader<S>`, `StacReader<S>`, `MosaicReader<S, C>`).
+/// `ZarrReader<S>`, `StacReader<S>`, and `MosaicReader<S, C>`).
 pub struct TilerContext<S: CogBlockStore> {
     pub store: S,
     pub block_cache: Arc<SingleflightBlockCache>,

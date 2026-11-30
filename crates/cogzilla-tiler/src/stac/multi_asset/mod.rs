@@ -28,7 +28,7 @@ use crate::stac::item::EpochFootprintMode;
 
 pub use self::render::{
     render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
-    render_multi_asset_bbox, render_multi_asset_bbox_with_ortho,
+    render_multi_asset_bbox_with_ortho,
 };
 
 pub(crate) fn le_bytes_to_f32_vec(raw: &[u8], expected: usize) -> Vec<f32> {

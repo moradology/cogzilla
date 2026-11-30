@@ -11,7 +11,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::render_crs_bbox;
+use crate::bbox::render_crs_bbox_with_ortho;
+use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
 use crate::encode::encode_rgba_output_colour;
 use crate::error::TilerError;
@@ -175,9 +176,10 @@ where
                     count,
                 ));
             }
-            let values = render_crs_bbox(
+            let values = render_crs_bbox_with_ortho(
                 tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
                 &bands, resample, OutputFormat::RawF32, None, p.custom_lut, None, true, p.unscale,
+                &OrthoOptions::default(),
             )
             .await?;
             if let Some((fold, _, _)) = &mut selecting
@@ -193,9 +195,10 @@ where
         if p.unscale {
             (cb.apply_unscale)(&mut bands, &cogs);
         }
-        let rgba = render_crs_bbox(
+        let rgba = render_crs_bbox_with_ortho(
             tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
             &bands, resample, OutputFormat::RawRgba, None, p.custom_lut, None, true, p.unscale,
+            &OrthoOptions::default(),
         )
         .await?;
         if rgba.len() != canvas.len() {

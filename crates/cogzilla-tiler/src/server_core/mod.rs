@@ -1,6 +1,5 @@
-//! Pure server-core domain, rendering, formatting, OGC, HTML, and parsing logic
-//! extracted from `cogzilla-server` so the HTTP server remains a thin shell and
-//! all non-HTTP logic is reusable across native, Lambda, Python, and `wasm32` targets.
+//! Server-oriented domain, rendering, formatting, OGC, HTML, and parsing logic
+//! extracted from `cogzilla-server` (enabled via the `server-compat` feature).
 
 #[cfg(feature = "server-compat")]
 pub use crate::algorithm_math;

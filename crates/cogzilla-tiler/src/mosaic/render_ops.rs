@@ -11,14 +11,15 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::wider_type;
-use crate::bbox::render_crs_bbox;
+use crate::bbox::render_crs_bbox_with_ortho;
 use crate::cog::{BandRequest, TileRequest, TilerContext, block_in_place_if_multithread};
 use crate::encode::encode_rgba_output;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{catalog_err_to_tiler, on_one_grid};
 use crate::mosaic::gpu::FoldGpuExt;
-use crate::stac::multi_asset::render_multi_asset_bbox;
+use crate::ortho::OrthoOptions;
+use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 
 /// Hard memory budget (64 MiB) for `pixel_selection=median`, which must buffer
 /// per-scene planes in order to compute exact per-pixel medians.
@@ -157,7 +158,7 @@ pub async fn render_scene_crs_bbox(
 ) -> Result<Bytes, TilerError> {
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
-        return render_multi_asset_bbox(
+        return render_multi_asset_bbox_with_ortho(
             tiler,
             cogs,
             &slot_bands,
@@ -175,10 +176,11 @@ pub async fn render_scene_crs_bbox(
             cf,
             return_mask,
             unscale,
+            &OrthoOptions::default(),
         )
         .await;
     }
-    render_crs_bbox(
+    render_crs_bbox_with_ortho(
         tiler,
         cogs,
         bbox,
@@ -194,6 +196,7 @@ pub async fn render_scene_crs_bbox(
         cf,
         return_mask,
         unscale,
+        &OrthoOptions::default(),
     )
     .await
 }

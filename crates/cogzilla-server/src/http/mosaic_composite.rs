@@ -49,6 +49,6 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
         |db, st| build_band_request_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream").map_err(crate::stac::engine_err_to_tiler),
-        |cog, eff_bbox, cap| resolve_bbox_query_dims(engine, cog, &cogzilla_proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height),
+        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
     ).await.map_err(Into::into)
 }

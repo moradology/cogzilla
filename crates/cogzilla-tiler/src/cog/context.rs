@@ -329,16 +329,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(crs)
     }
 
-    /// Render a single XYZ tile for an already-opened COG.
-    pub async fn render_tile(
-        &self,
-        cog: &OpenedCog,
-        req: &TileRequest,
-    ) -> Result<Bytes, TilerError> {
-        self.render_tile_with_ortho(cog, req, &crate::ortho::OrthoOptions::default())
-            .await
-    }
-
     /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
     pub async fn render_tile_with_ortho(
         &self,
@@ -877,7 +867,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         for (slot, req) in results.into_iter().zip(reqs.iter()) {
             match slot {
                 Some(res) => final_out.push(res),
-                None => final_out.push(self.render_tile(cog, req).await),
+                None => final_out.push(
+                    self.render_tile_with_ortho(cog, req, &crate::ortho::OrthoOptions::default())
+                        .await,
+                ),
             }
         }
         final_out

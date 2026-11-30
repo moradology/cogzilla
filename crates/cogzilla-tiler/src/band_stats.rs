@@ -1,5 +1,5 @@
-//! Re-export shim for band statistics extracted to [`cogzilla_zonal::band_stats`],
-//! plus server-local `TileEngine` and `GpuBackend` wrappers (retained here until Wave 2).
+//! Re-export shim for band statistics from [`cogzilla_zonal::band_stats`],
+//! plus [`TilerContext`] and [`crate::gpu::GpuBackend`] convenience wrappers.
 
 pub use cogzilla_zonal::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,

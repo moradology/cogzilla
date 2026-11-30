@@ -140,7 +140,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
 
     // What one scene costs here.
     let started = Instant::now();
-    let single = engine.render_mosaic_scenes_ahead(&scenes("one")[..1], &edge, 1).await.unwrap();
+    let single = engine.tiler.render_mosaic_scenes_ahead(&scenes("one")[..1], &edge, 1).await.unwrap();
     let one_scene = started.elapsed();
     let (peak, paths) = seen.take();
     assert_eq!(paths.len(), 1);
@@ -148,7 +148,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
 
     // All six at once: about what one costs, and the server sees them in flight together.
     let started = Instant::now();
-    let together = engine.render_mosaic_scenes_ahead(&scenes("all"), &edge, MOSAIC_SCENES_AHEAD).await.unwrap();
+    let together = engine.tiler.render_mosaic_scenes_ahead(&scenes("all"), &edge, MOSAIC_SCENES_AHEAD).await.unwrap();
     let all_at_once = started.elapsed();
     let (peak_together, paths) = seen.take();
     assert_eq!(paths.len(), 6, "a tile no scene fills reads every scene");
@@ -156,7 +156,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
 
     // One, then two, then the rest: more waiting, the same picture.
     let started = Instant::now();
-    let ramped = engine.render_mosaic_scenes(&scenes("ramp"), &edge).await.unwrap();
+    let ramped = engine.tiler.render_mosaic_scenes(&scenes("ramp"), &edge).await.unwrap();
     let ramp = started.elapsed();
     let (peak_ramped, paths) = seen.take();
     assert_eq!(paths.len(), 6);
@@ -180,11 +180,11 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     assert!(ramp < one_scene * 5, "six ramped took {ramp:?}, one took {one_scene:?}");
 
     // A tile the first scene fills: read alone, it is the only scene asked for.
-    let full = engine.render_mosaic_scenes(&scenes("first"), &inside).await.unwrap();
+    let full = engine.tiler.render_mosaic_scenes(&scenes("first"), &inside).await.unwrap();
     let (_, paths) = seen.take();
     assert_eq!(paths.into_iter().collect::<Vec<_>>(), ["/first0.tif".to_string()]);
     // Read together, later scenes may be asked for, and the tile is the same.
-    let eager = engine.render_mosaic_scenes_ahead(&scenes("eager"), &inside, MOSAIC_SCENES_AHEAD).await.unwrap();
+    let eager = engine.tiler.render_mosaic_scenes_ahead(&scenes("eager"), &inside, MOSAIC_SCENES_AHEAD).await.unwrap();
     assert_eq!(full, eager);
 
     // That tile was full after its first scene, so the five behind it were dropped part way
@@ -192,7 +192,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     seen.take();
     let again = tokio::time::timeout(
         Duration::from_secs(20),
-        engine.render_mosaic_scenes_ahead(&scenes("eager"), &edge, MOSAIC_SCENES_AHEAD),
+        engine.tiler.render_mosaic_scenes_ahead(&scenes("eager"), &edge, MOSAIC_SCENES_AHEAD),
     )
     .await
     .expect("scenes dropped mid-read must be readable afterwards")
@@ -205,7 +205,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
         let (engine, scenes, inside, edge) = (engine.clone(), scenes(&format!("storm{}-", n % 4)), inside.clone(), edge.clone());
         tiles.spawn(async move {
             let req = if n % 2 == 0 { inside } else { edge };
-            engine.render_mosaic_scenes_ahead(&scenes, &req, MOSAIC_SCENES_AHEAD).await.map(|b| (n % 2, b))
+            engine.tiler.render_mosaic_scenes_ahead(&scenes, &req, MOSAIC_SCENES_AHEAD).await.map(|b| (n % 2, b))
         });
     }
     let all = tokio::time::timeout(Duration::from_secs(60), tiles.join_all()).await.expect("no tile may hang");
