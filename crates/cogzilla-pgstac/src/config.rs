@@ -24,6 +24,14 @@ pub struct PgStacConfig {
     pub acquire_timeout: Duration,
     /// Whether pictures list their items with the lean lookup (`COGZILLA_PGSTAC_LEAN`).
     pub lean: LeanMode,
+    /// Whether the in-memory TTL caches are disabled (`TITILER_PGSTAC_CACHE_DISABLE`, default `false`).
+    pub cache_disabled: bool,
+    /// Time-to-live for cached pgSTAC lookups in seconds (`TITILER_PGSTAC_CACHE_TTL`, default `300`).
+    /// Setting `0` disables caching.
+    pub cache_ttl_secs: u64,
+    /// Maximum entries per pgSTAC TTL cache (`TITILER_PGSTAC_CACHE_MAXSIZE`, default `512`).
+    /// Setting `0` disables caching.
+    pub cache_max_entries: usize,
 }
 
 /// When the lean item lookup is used in place of pgSTAC's `geojsonsearch`.
@@ -45,6 +53,9 @@ impl std::fmt::Debug for PgStacConfig {
             .field("dbname", &self.pg.get_dbname())
             .field("verify", &self.verify)
             .field("max_connections", &self.max_connections)
+            .field("cache_disabled", &self.cache_disabled)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("cache_max_entries", &self.cache_max_entries)
             .finish()
     }
 }
@@ -330,6 +341,14 @@ impl PgStacConfig {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(10);
+        let cache_disabled = env_nonempty(get, "TITILER_PGSTAC_CACHE_DISABLE")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        let cache_ttl_secs = env_nonempty(get, "TITILER_PGSTAC_CACHE_TTL")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(300);
+        let cache_max_entries = env_nonempty(get, "TITILER_PGSTAC_CACHE_MAXSIZE")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(512);
         Ok(Self {
             pg,
             verify,
@@ -342,6 +361,9 @@ impl PgStacConfig {
                 Some("off" | "0" | "false" | "no") => LeanMode::Off,
                 Some(_) => return Err(PgStacError::Config("COGZILLA_PGSTAC_LEAN should be auto, on or off".into())),
             },
+            cache_disabled,
+            cache_ttl_secs,
+            cache_max_entries,
         })
     }
 
@@ -350,7 +372,9 @@ impl PgStacConfig {
         Self::from_lookup(&|k| std::env::var(k).ok())
     }
 
-    fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, PgStacError> {
+    /// Read configuration from a custom environment lookup function without touching
+    /// global process environment variables. `Ok(None)` means no database is configured.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Result<Option<Self>, PgStacError> {
         if let Some(url) = env_nonempty(get, "DATABASE_URL") {
             return Self::build(&url, get).map(Some);
         }
@@ -611,5 +635,63 @@ mod tests {
     fn debug_output_has_no_password() {
         let cfg = PgStacConfig::build("postgresql://u:hunter2@h/d", &lookup(&[])).unwrap();
         assert!(!format!("{cfg:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn cache_settings_are_parsed_from_lookup_without_reading_process_env() {
+        // Defaults when no TITILER_PGSTAC_CACHE_* vars are set.
+        let defaults = PgStacConfig::from_lookup(&lookup(&[("PGHOST", "db.internal")]))
+            .unwrap()
+            .unwrap();
+        assert!(!defaults.cache_disabled);
+        assert_eq!(defaults.cache_ttl_secs, 300);
+        assert_eq!(defaults.cache_max_entries, 512);
+
+        // Explicit TTL and capacity.
+        let custom = PgStacConfig::from_lookup(&lookup(&[
+            ("DATABASE_URL", "postgresql://u:p@h/d"),
+            ("TITILER_PGSTAC_CACHE_TTL", " 45 "),
+            ("TITILER_PGSTAC_CACHE_MAXSIZE", "128"),
+            ("TITILER_PGSTAC_CACHE_DISABLE", "false"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(!custom.cache_disabled);
+        assert_eq!(custom.cache_ttl_secs, 45);
+        assert_eq!(custom.cache_max_entries, 128);
+
+        // Disable flags (case-insensitive, trimmed).
+        for flag in ["1", "true", "TRUE", " yes "] {
+            let disabled = PgStacConfig::from_lookup(&lookup(&[
+                ("PGHOST", "h"),
+                ("TITILER_PGSTAC_CACHE_DISABLE", flag),
+            ]))
+            .unwrap()
+            .unwrap();
+            assert!(disabled.cache_disabled, "flag {flag:?} should disable cache");
+        }
+
+        // Zero TTL or capacity is preserved so TtlCache::from_config disables caching.
+        let zeroed = PgStacConfig::from_lookup(&lookup(&[
+            ("PGHOST", "h"),
+            ("TITILER_PGSTAC_CACHE_TTL", "0"),
+            ("TITILER_PGSTAC_CACHE_MAXSIZE", "0"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(!zeroed.cache_disabled);
+        assert_eq!(zeroed.cache_ttl_secs, 0);
+        assert_eq!(zeroed.cache_max_entries, 0);
+
+        // Non-numeric TTL/maxsize fall back to defaults.
+        let fallback = PgStacConfig::from_lookup(&lookup(&[
+            ("PGHOST", "h"),
+            ("TITILER_PGSTAC_CACHE_TTL", "not-a-number"),
+            ("TITILER_PGSTAC_CACHE_MAXSIZE", "-5"),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(fallback.cache_ttl_secs, 300);
+        assert_eq!(fallback.cache_max_entries, 512);
     }
 }
