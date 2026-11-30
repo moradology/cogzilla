@@ -1,4 +1,4 @@
-//! [`PyRasterArray`] wrapping `Arc<RasterBuffer>` with zero-copy NumPy, DLPack,
+//! [`PyRasterArray`] wrapping `Arc<RasterBuffer>` with NumPy, DLPack,
 //! `to_torch()`, `to_xarray()`, and GIL-free `to_cog_bytes()` (zero `unsafe`).
 
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::error::tiler_err;
 use crate::ffi_buffer::{raster_band_to_numpy, raster_buffer_to_numpy, raster_mask_to_numpy};
 use crate::geobox::{PyGeoBox, format_crs};
 
-/// Zero-copy `(C, H, W)` raster cube returned by Cogzilla readers.
+/// `(C, H, W)` raster cube returned by Cogzilla readers.
 #[pyclass(name = "RasterArray")]
 #[derive(Clone)]
 pub struct PyRasterArray {
@@ -55,7 +55,7 @@ impl PyRasterArray {
 
 #[pymethods]
 impl PyRasterArray {
-    /// Construct a [`PyRasterArray`] from a 3D `(C, H, W)` contiguous NumPy array and [`PyGeoBox`].
+    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` C-contiguous NumPy array and [`PyGeoBox`].
     #[classmethod]
     fn from_numpy(
         _cls: &Bound<'_, pyo3::types::PyType>,
@@ -157,19 +157,22 @@ impl PyRasterArray {
         ))
     }
 
-    /// Zero-copy `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>`.
+    /// `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>` (zero-copy for contiguous
+    /// homogeneous storage; materializes a contiguous `float32` copy for heterogeneous bands).
     #[getter]
     fn data(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         raster_buffer_to_numpy(py, Arc::clone(&self.buf))
     }
 
-    /// Zero-copy `(H, W)` `uint8` validity mask (`255` valid, `0` nodata).
+    /// `(H, W)` `uint8` validity mask (`255` valid, `0` nodata; zero-copy when backed by
+    /// `AlphaU8`, allocates a filled buffer for `AllValid`).
     #[getter]
     fn mask(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         raster_mask_to_numpy(py, Arc::clone(&self.buf))
     }
 
-    /// Zero-copy 2D `(H, W)` NumPy view of a single 0-based band.
+    /// 2D `(H, W)` read-only NumPy view of a single 0-based band (zero-copy for contiguous and
+    /// scalar heterogeneous bands; copies to interleave split complex bands).
     fn band(&self, py: Python<'_>, index: usize) -> PyResult<Py<PyAny>> {
         raster_band_to_numpy(py, Arc::clone(&self.buf), index)
     }
@@ -299,7 +302,9 @@ impl PyRasterArray {
         (K_DL_CPU, 0)
     }
 
-    /// Convert to a zero-copy PyTorch tensor via `torch.from_dlpack(self)`.
+    /// Convert to a PyTorch tensor via `torch.from_dlpack(self)` (zero-copy for contiguous
+    /// storage under DLPack >= 1.0 `READ_ONLY`; copies when `dtype` is specified, storage is
+    /// heterogeneous, or legacy DLPack is negotiated).
     #[pyo3(signature = (dtype=None))]
     fn to_torch(
         slf: &Bound<'_, Self>,

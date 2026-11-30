@@ -38,11 +38,21 @@ class GeoBox:
         width: int = 256,
         height: int = 256,
     ) -> GeoBox: ...
+    @overload
     @staticmethod
     def from_bbox_resolution(
         bbox: Sequence[float],
+        crs: str,
+        resolution: float | tuple[float, float],
+        snap_origin: bool = False,
+    ) -> GeoBox: ...
+    @overload
+    @staticmethod
+    def from_bbox_resolution(
+        bbox: Sequence[float],
+        *,
+        resolution: float | tuple[float, float],
         crs: str = "EPSG:4326",
-        resolution: float | tuple[float, float] | None = None,
         snap_origin: bool = False,
     ) -> GeoBox: ...
     @staticmethod
@@ -93,6 +103,8 @@ class TMS:
     def list_all() -> list[str]: ...
 
 class RasterArray:
+    @classmethod
+    def from_numpy(cls, data: NDArray[Any], geobox: GeoBox) -> RasterArray: ...
     @property
     def data(self) -> NDArray[Any]: ...
     @property
@@ -333,4 +345,5 @@ def zonal_stats(
     max_size: int = 1024,
     id_field: str | None = None,
     ctx: Context | None = None,
+    resample: str = "nearest",
 ) -> Table: ...

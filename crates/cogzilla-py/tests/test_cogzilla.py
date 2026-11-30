@@ -509,3 +509,86 @@ def test_open_zarr_sel_point_statistics_render(tmp_path):
     assert ds.statistics()["b1"]["mean"] == pytest.approx(30.0, abs=1e-4)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
     assert ds.render(gbox, format="png").startswith(b"\x89PNG")
+
+
+def test_zonal_stats_exact_vs_non_exact_and_resample():
+    """Verify zonal_stats honours exact=True vs exact=False and the resample parameter."""
+    raw = _make_minimal_geotiff_bytes(16, 16, fill=50)
+    ds = cogzilla.open_cog(raw)
+    tri = {
+        "type": "Feature",
+        "id": "tri",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 15.6], [0.0, 0.0]]],
+        },
+    }
+    exact_row = cogzilla.zonal_stats(
+        ds, tri, stats=["count", "mean"], exact=True, max_size=16, resample="nearest"
+    ).to_dicts()[0]
+    approx_row = cogzilla.zonal_stats(
+        ds, tri, stats=["count", "mean"], exact=False, max_size=16, resample="bilinear"
+    ).to_dicts()[0]
+
+    assert abs(exact_row["count"] - approx_row["count"]) > 0.1
+    assert approx_row["count"] == pytest.approx(round(approx_row["count"]), abs=1e-9)
+
+    with pytest.raises(ValueError):
+        cogzilla.zonal_stats(ds, tri, resample="bogus_mode")
+
+
+def test_stub_covers_cogzilla_public_api_and_py_typed():
+    """Verify every public attribute of cogzilla._cogzilla appears in _cogzilla.pyi."""
+    import ast
+    import inspect
+    from pathlib import Path
+
+    pkg_dir = Path(cogzilla.__file__).resolve().parent
+    assert (pkg_dir / "py.typed").is_file()
+    pyi_path = pkg_dir / "_cogzilla.pyi"
+    assert pyi_path.is_file()
+
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    stub_top: set[str] = set()
+    stub_classes: dict[str, set[str]] = {}
+    stub_bases: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            stub_top.add(node.name)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            stub_top.add(node.target.id)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    stub_top.add(t.id)
+        elif isinstance(node, ast.ClassDef):
+            stub_top.add(node.name)
+            members: set[str] = set()
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef):
+                    members.add(item.name)
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                    members.add(item.target.id)
+            stub_classes[node.name] = members
+            stub_bases[node.name] = [b.id for b in node.bases if isinstance(b, ast.Name)]
+
+    def _all_members(cls_name: str) -> set[str]:
+        out = set(stub_classes.get(cls_name, set()))
+        for base in stub_bases.get(cls_name, []):
+            out |= _all_members(base)
+        return out
+
+    from cogzilla import _cogzilla as native_mod
+
+    for name in dir(native_mod):
+        if name.startswith("_") and name != "__version__":
+            continue
+        assert name in stub_top, f"Missing top-level symbol in _cogzilla.pyi: {name}"
+        obj = getattr(native_mod, name)
+        if inspect.isclass(obj):
+            allowed = _all_members(name)
+            for attr in dir(obj):
+                if attr.startswith("_"):
+                    continue
+                assert attr in allowed, f"Missing class attribute in _cogzilla.pyi: {name}.{attr}"

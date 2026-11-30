@@ -1,5 +1,5 @@
-//! Isolated FFI module #1: Zero-copy Rust <-> NumPy (`PyCapsule` `base`, read-only
-//! `OWNDATA == False`, `WRITEABLE == False`) and zero-copy Python buffer protocol
+//! Isolated FFI module #1: Rust <-> NumPy (`PyCapsule` `base`, read-only
+//! `OWNDATA == False`, `WRITEABLE == False`) and Python buffer protocol
 //! (`bytes`/`bytearray`/`memoryview`) -> `bytes::Bytes` (`PyByteStore`).
 //!
 //! Every `unsafe` block carries an explicit `// SAFETY:` justification.
@@ -188,7 +188,7 @@ unsafe fn build_readonly_numpy_view<T: Send + 'static>(
     Ok(arr_obj.unbind())
 }
 
-/// Zero-copy `(C, H, W)` NumPy array backed by `Arc<RasterBuffer>` via `PyCapsule` `base`.
+/// Export a `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>` via `PyCapsule` `base`.
 ///
 /// For `RasterStorage::ContiguousChw`, zero bytes are copied for all 14 dtypes (`bool`, `u8`,
 /// `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f16`, `f32`, `f64`, `complex64`, `complex128`).
@@ -255,7 +255,8 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
     }
 }
 
-/// Zero-copy 2D `(H, W)` NumPy view of a single 0-based band of `buf`.
+/// 2D `(H, W)` read-only NumPy view of a single 0-based band of `buf` (zero-copy for contiguous
+/// and scalar heterogeneous bands; copies to interleave split complex bands).
 pub fn raster_band_to_numpy(
     py: Python<'_>,
     buf: Arc<RasterBuffer>,
@@ -366,7 +367,8 @@ pub fn raster_band_to_numpy(
     }
 }
 
-/// Zero-copy 2D `(H, W)` `uint8` validity mask (`255` valid, `0` nodata).
+/// 2D `(H, W)` read-only `uint8` validity mask (`255` valid, `0` nodata; zero-copy for
+/// `RasterMask::AlphaU8`, allocates a filled buffer for `RasterMask::AllValid`).
 pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<Py<PyAny>> {
     let h = buf.height();
     let w = buf.width();
@@ -522,9 +524,9 @@ fn py_bytes_zero_copy(b: &Bound<'_, PyBytes>) -> Bytes {
 
 /// Wrap a Python `bytes`, `memoryview`, `bytearray`, or buffer-like object as [`bytes::Bytes`].
 ///
-/// - `bytes`: 100% zero-copy via `Py<PyBytes>` + `Bytes::from_owner`.
-/// - `memoryview` backed by `bytes` covering the full buffer: 100% zero-copy via `mv.obj`.
-/// - `bytearray` / sliced `memoryview` / other buffer objects: extracts bytes cleanly under `abi3-py39`.
+/// - `bytes`: zero-copy via `Py<PyBytes>` + `Bytes::from_owner`.
+/// - `memoryview` backed by `bytes` covering the full buffer: zero-copy via `mv.obj`.
+/// - `bytearray` / sliced `memoryview` / other buffer objects: copied into owned `Bytes`.
 pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(py_bytes_zero_copy(b));
