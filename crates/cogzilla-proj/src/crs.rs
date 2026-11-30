@@ -1,4 +1,4 @@
-use cogzilla_raster::Affine2D;
+use cogzilla_raster::{Affine2D, Bounds, Crs};
 use cogzilla_tiff::GeoKeys;
 use thiserror::Error;
 
@@ -362,6 +362,46 @@ impl CrsModel {
             | Self::RotatedPole(_)
             | Self::Krovak(_) => None,
         }
+    }
+
+    /// Construct a `CrsModel` from a canonical [`Crs`] identifier (EPSG code, WKT1/WKT2, or PROJ4).
+    ///
+    /// - [`Crs::Epsg`] resolves via [`Self::from_epsg`] (plus `EPSG:900913` -> `Epsg3857` and
+    ///   `EPSG:4979` -> `Geographic`).
+    /// - [`Crs::Wkt`] extracts the top-level EPSG authority code via
+    ///   [`crate::extract_epsg_from_wkt`] and resolves it with [`Self::from_epsg`].
+    /// - [`Crs::Proj4`] delegates to [`Self::from_user_str`].
+    pub fn from_crs(crs: &Crs) -> Result<Self, ProjError> {
+        match crs {
+            Crs::Epsg(900913) => Ok(Self::Epsg3857),
+            Crs::Epsg(4979) => Ok(Self::Geographic),
+            Crs::Epsg(code) => {
+                let code16 = u16::try_from(*code).map_err(|_| ProjError::UnsupportedCrs {
+                    reason: format!("EPSG:{code} is not in the supported list"),
+                    projected: None,
+                    geographic: None,
+                    coord_trans: None,
+                })?;
+                Self::from_epsg(code16)
+            }
+            Crs::Wkt(wkt) => {
+                let code = crate::parse::extract_epsg_from_wkt(wkt).ok_or_else(|| {
+                    ProjError::InvalidCrsString {
+                        input: wkt.clone(),
+                        reason: "WKT does not contain a top-level EPSG authority code".into(),
+                    }
+                })?;
+                Self::from_epsg(code)
+            }
+            Crs::Proj4(proj) => Self::from_user_str(proj).map(|(model, _)| model),
+        }
+    }
+
+    /// Return the canonical [`Crs`] (`Crs::Epsg`) for this model, if it corresponds to a known
+    /// EPSG definition (see [`Self::epsg`]).
+    #[inline]
+    pub fn to_crs(&self) -> Option<Crs> {
+        self.epsg().map(|code| Crs::Epsg(u32::from(code)))
     }
 
     /// Construct a `CrsModel` directly from an EPSG code (supporting `4326`, `3857`, all 270+
@@ -1280,6 +1320,21 @@ impl CrsModel {
     #[inline]
     pub fn wgs84_bounds_of_bbox(&self, bbox: [f64; 4]) -> Option<[f64; 4]> {
         self.transform_bbox(&Self::Geographic, bbox)
+    }
+
+    /// Transform a typed [`Bounds`] from `self` into `dst` (see [`Self::transform_bbox`]).
+    #[inline]
+    pub fn transform_bounds(&self, dst: &CrsModel, bounds: Bounds) -> Option<Bounds> {
+        self.transform_bbox(dst, bounds.to_array())
+            .map(Bounds::from_array)
+    }
+
+    /// Compute the WGS84 (`EPSG:4326`) [`Bounds`] in degrees for `bounds` in this CRS
+    /// (see [`Self::wgs84_bounds_of_bbox`]).
+    #[inline]
+    pub fn wgs84_bounds_of(&self, bounds: Bounds) -> Option<Bounds> {
+        self.wgs84_bounds_of_bbox(bounds.to_array())
+            .map(Bounds::from_array)
     }
 
     /// Canonical longitude domain (`0..360` wrap, `[-360..0]` wrap, and `#862` global half-cell

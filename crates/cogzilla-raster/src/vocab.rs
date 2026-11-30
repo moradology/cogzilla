@@ -1,0 +1,607 @@
+//! Canonical plain-data geospatial vocabulary types shared across cogzilla crates.
+//!
+//! Provides [`Bounds`], [`Size`], [`ValueRange`], and [`Crs`] with zero external
+//! dependencies so foundation, I/O, kernel, projection, and server crates share one
+//! strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`, `(f32, f32)`,
+//! or loose CRS string/EPSG pairs.
+
+use std::fmt;
+use std::str::FromStr;
+
+use crate::ParseEnumError;
+
+/// Axis-aligned 2D bounding box `[min_x, min_y, max_x, max_y]` in a CRS's native units.
+///
+/// For WGS84 geographic bounds, [`Bounds::intersects_wgs84`] handles standard `[-180, 180]`
+/// intervals, RFC 7946 antimeridian-crossing bounds (`min_x > max_x`), unwrapped `0..360`
+/// bounds, and negative west-antimeridian bounds (`[-190, -170]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounds {
+    /// Minimum X coordinate (west / left).
+    pub min_x: f64,
+    /// Minimum Y coordinate (south / bottom).
+    pub min_y: f64,
+    /// Maximum X coordinate (east / right).
+    pub max_x: f64,
+    /// Maximum Y coordinate (north / top).
+    pub max_y: f64,
+}
+
+impl Bounds {
+    /// Construct a [`Bounds`] directly from its four corners.
+    #[inline]
+    pub const fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+
+    /// Construct a validated [`Bounds`], returning `None` if any coordinate is non-finite
+    /// or if `min_x > max_x` or `min_y > max_y`.
+    #[inline]
+    pub fn try_new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<Self> {
+        let b = Self::new(min_x, min_y, max_x, max_y);
+        (b.is_finite() && b.min_x <= b.max_x && b.min_y <= b.max_y).then_some(b)
+    }
+
+    /// Construct a [`Bounds`] from `[min_x, min_y, max_x, max_y]`.
+    #[inline]
+    pub const fn from_array(arr: [f64; 4]) -> Self {
+        Self {
+            min_x: arr[0],
+            min_y: arr[1],
+            max_x: arr[2],
+            max_y: arr[3],
+        }
+    }
+
+    /// Convert this [`Bounds`] to `[min_x, min_y, max_x, max_y]`.
+    #[inline]
+    pub const fn to_array(self) -> [f64; 4] {
+        [self.min_x, self.min_y, self.max_x, self.max_y]
+    }
+
+    /// Horizontal span `max_x - min_x`.
+    #[inline]
+    pub fn width(self) -> f64 {
+        self.max_x - self.min_x
+    }
+
+    /// Vertical span `max_y - min_y`.
+    #[inline]
+    pub fn height(self) -> f64 {
+        self.max_y - self.min_y
+    }
+
+    /// Midpoint `(cx, cy)` of the bounding box.
+    #[inline]
+    pub fn center(self) -> (f64, f64) {
+        (
+            0.5 * (self.min_x + self.max_x),
+            0.5 * (self.min_y + self.max_y),
+        )
+    }
+
+    /// Returns `true` when all four coordinates are finite (neither `NaN` nor `±inf`).
+    #[inline]
+    pub fn is_finite(self) -> bool {
+        self.min_x.is_finite()
+            && self.min_y.is_finite()
+            && self.max_x.is_finite()
+            && self.max_y.is_finite()
+    }
+
+    /// Returns `true` when `(x, y)` lies inside or on the boundary of this box.
+    #[inline]
+    pub fn contains(self, x: f64, y: f64) -> bool {
+        x >= self.min_x && x <= self.max_x && y >= self.min_y && y <= self.max_y
+    }
+
+    /// Returns `true` when two axis-aligned planar boxes intersect (inclusive of shared edges).
+    #[inline]
+    pub fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+
+    /// Antimeridian-aware WGS84 intersection test (inclusive of shared edges and the `±180°` seam).
+    ///
+    /// Supports standard `[-180, 180]` boxes, RFC 7946 antimeridian-crossing boxes
+    /// (`min_x > max_x`, e.g. `[170, -10, -170, 10]`), unwrapped `0..360` boxes
+    /// (e.g. `[170, -10, 190, 10]`), negative west-antimeridian boxes (`[-190, -10, -170, 10]`),
+    /// and global `>= 360°` extents. Returns `false` if any coordinate is non-finite.
+    pub fn intersects_wgs84(self, other: Self) -> bool {
+        if !self.is_finite() || !other.is_finite() {
+            return false;
+        }
+        // Latitude intersection (must be non-inverted and overlapping).
+        let (ay0, ay1) = (self.min_y.min(self.max_y), self.min_y.max(self.max_y));
+        let (by0, by1) = (other.min_y.min(other.max_y), other.min_y.max(other.max_y));
+        if ay0 > by1 || ay1 < by0 {
+            return false;
+        }
+
+        let (a0, span_a) = normalize_wgs84_lon_span(self.min_x, self.max_x);
+        let (b0, span_b) = normalize_wgs84_lon_span(other.min_x, other.max_x);
+        if span_a >= 360.0 || span_b >= 360.0 {
+            return true;
+        }
+        let a1 = a0 + span_a;
+        let b1 = b0 + span_b;
+        // Since a0, b0 ∈ [-180, 180) and 0 <= span_a, span_b < 360, the intervals intersect
+        // modulo 360° iff [a0, a1] overlaps [b0 + 360*k, b1 + 360*k] for some k ∈ {-1, 0, 1}.
+        [-360.0, 0.0, 360.0]
+            .into_iter()
+            .any(|shift| a0 <= b1 + shift && a1 >= b0 + shift)
+    }
+
+    /// Smallest axis-aligned bounding box enclosing both `self` and `other`.
+    #[inline]
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    /// Expand (or shrink when negative) the bounding box by `dx` on left/right and `dy` on bottom/top.
+    #[inline]
+    pub fn expand(self, dx: f64, dy: f64) -> Self {
+        Self {
+            min_x: self.min_x - dx,
+            min_y: self.min_y - dy,
+            max_x: self.max_x + dx,
+            max_y: self.max_y + dy,
+        }
+    }
+}
+
+/// Normalize a WGS84 longitude range `(min_x, max_x)` to `(start, span)` where
+/// `start ∈ [-180.0, 180.0)` and `span >= 0.0`.
+///
+/// When `min_x > max_x` (RFC 7946 antimeridian crossing), `max_x` is unwrapped forward
+/// by multiples of `360°` so `hi >= min_x`.
+#[inline]
+fn normalize_wgs84_lon_span(min_x: f64, max_x: f64) -> (f64, f64) {
+    let hi = if min_x <= max_x {
+        max_x
+    } else {
+        let turns = ((min_x - max_x) / 360.0).ceil();
+        max_x + 360.0 * turns
+    };
+    let span = hi - min_x;
+    let start = ((min_x + 180.0).rem_euclid(360.0)) - 180.0;
+    (start, span)
+}
+
+impl From<[f64; 4]> for Bounds {
+    #[inline]
+    fn from(arr: [f64; 4]) -> Self {
+        Self::from_array(arr)
+    }
+}
+
+impl From<Bounds> for [f64; 4] {
+    #[inline]
+    fn from(bounds: Bounds) -> Self {
+        bounds.to_array()
+    }
+}
+
+/// 2D raster / tile dimensions in pixels (`width × height`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Size {
+    /// Width in pixels (columns).
+    pub width: u32,
+    /// Height in pixels (rows).
+    pub height: u32,
+}
+
+impl Size {
+    /// Construct a [`Size`] from `width` and `height`.
+    #[inline]
+    pub const fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+
+    /// Construct a square [`Size`] with `width == height == side`.
+    #[inline]
+    pub const fn square(side: u32) -> Self {
+        Self {
+            width: side,
+            height: side,
+        }
+    }
+
+    /// Total number of pixels (`width * height`) without `u32` overflow.
+    #[inline]
+    pub const fn pixel_count(self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
+    /// Returns `true` when either `width == 0` or `height == 0`.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+}
+
+impl From<(u32, u32)> for Size {
+    #[inline]
+    fn from((width, height): (u32, u32)) -> Self {
+        Self { width, height }
+    }
+}
+
+impl From<Size> for (u32, u32) {
+    #[inline]
+    fn from(size: Size) -> Self {
+        (size.width, size.height)
+    }
+}
+
+/// Closed scalar value range `[min, max]` (used for rescaling, color ramps, and band limits).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueRange {
+    /// Lower bound.
+    pub min: f32,
+    /// Upper bound.
+    pub max: f32,
+}
+
+impl ValueRange {
+    /// Construct a [`ValueRange`] from `min` and `max`.
+    #[inline]
+    pub const fn new(min: f32, max: f32) -> Self {
+        Self { min, max }
+    }
+
+    /// Returns `true` when both endpoints are finite and `min <= max`.
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.min.is_finite() && self.max.is_finite() && self.min <= self.max
+    }
+}
+
+impl From<(f32, f32)> for ValueRange {
+    #[inline]
+    fn from((min, max): (f32, f32)) -> Self {
+        Self { min, max }
+    }
+}
+
+impl From<ValueRange> for (f32, f32) {
+    #[inline]
+    fn from(range: ValueRange) -> Self {
+        (range.min, range.max)
+    }
+}
+
+/// Canonical Coordinate Reference System (CRS) identifier.
+///
+/// Unifies EPSG codes, WKT1/WKT2 strings, and PROJ4 strings into a single strongly typed
+/// value that round-trips cleanly via [`fmt::Display`] and [`FromStr`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Crs {
+    /// EPSG registry code (e.g. `4326`, `3857`, `32610`).
+    Epsg(u32),
+    /// OGC WKT1 or WKT2 CRS definition string.
+    Wkt(String),
+    /// PROJ4 parameter string (e.g. `"+proj=utm +zone=10 +datum=WGS84"`).
+    Proj4(String),
+}
+
+impl Crs {
+    /// WGS84 geographic CRS (`EPSG:4326`).
+    pub const WGS84: Self = Self::Epsg(4326);
+    /// Web Mercator projected CRS (`EPSG:3857`).
+    pub const WEB_MERCATOR: Self = Self::Epsg(3857);
+
+    /// Return the EPSG code when this CRS is [`Crs::Epsg`], or `None` otherwise.
+    #[inline]
+    pub const fn epsg(&self) -> Option<u32> {
+        match self {
+            Self::Epsg(code) => Some(*code),
+            Self::Wkt(_) | Self::Proj4(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Crs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Epsg(code) => write!(f, "EPSG:{code}"),
+            Self::Wkt(wkt) => f.write_str(wkt),
+            Self::Proj4(proj) => f.write_str(proj),
+        }
+    }
+}
+
+/// WKT1 and WKT2 top-level CRS keywords.
+const WKT_KEYWORDS: &[&str] = &[
+    "PROJCS",
+    "GEOGCS",
+    "GEOCCS",
+    "VERT_CS",
+    "COMPD_CS",
+    "LOCAL_CS",
+    "PROJCRS",
+    "GEOGCRS",
+    "GEODCRS",
+    "VERTCRS",
+    "COMPOUNDCRS",
+    "BOUNDCRS",
+    "ENGCRS",
+    "PARAMETRICCRS",
+    "TIMECRS",
+];
+
+fn is_wkt_crs(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !(trimmed.ends_with(']') || trimmed.ends_with(')')) {
+        return false;
+    }
+    let Some(open_pos) = trimmed.find(['[', '(']) else {
+        return false;
+    };
+    let kw = trimmed[..open_pos].trim();
+    WKT_KEYWORDS.iter().any(|k| kw.eq_ignore_ascii_case(k))
+}
+
+fn is_proj4_crs(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with('+') {
+        return lower.contains("proj=") || lower.contains("init=");
+    }
+    lower.starts_with("proj=") || lower.starts_with("init=")
+}
+
+impl FromStr for Crs {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err(ParseEnumError("empty CRS string".into()));
+        }
+
+        // 1. WKT1 / WKT2
+        if is_wkt_crs(trimmed) {
+            return Ok(Self::Wkt(trimmed.to_string()));
+        }
+
+        // 2. PROJ4 strings (check before EPSG URI/URN so `+init=epsg:4326` stays Proj4)
+        if is_proj4_crs(trimmed) {
+            return Ok(Self::Proj4(trimmed.to_string()));
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+
+        // 3. OGC CRS84 aliases and URIs
+        if lower == "crs84"
+            || lower == "crs:84"
+            || lower == "ogc:crs84"
+            || lower.ends_with(":crs84")
+            || lower.ends_with("/crs84")
+        {
+            return Ok(Self::WGS84);
+        }
+
+        // 4. Legacy Esri Web Mercator aliases
+        if lower == "esri:102100" || lower == "esri:102113" {
+            return Ok(Self::WEB_MERCATOR);
+        }
+
+        // 5. EPSG:<code>, OGC URNs (urn:ogc:def:crs:EPSG::4326), and OGC HTTP(S) URIs
+        let digits_opt = if let Some(rest) = lower.strip_prefix("epsg:") {
+            Some(rest.trim())
+        } else if let Some(pos) = lower.find("epsg:") {
+            lower[pos + 5..].rsplit(':').next().map(str::trim)
+        } else if let Some(pos) = lower.find("/epsg/") {
+            lower[pos + 6..].rsplit('/').next().map(str::trim)
+        } else {
+            None
+        };
+
+        if let Some(digits) = digits_opt
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(code) = digits.parse::<u32>()
+            && code > 0
+        {
+            return Ok(Self::Epsg(code));
+        }
+
+        Err(ParseEnumError(format!(
+            "invalid CRS '{s}' (expected EPSG:<code>, OGC:CRS84, OGC URI, WKT, or PROJ4 string)"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_constructors_conversions_and_geometry() {
+        let b = Bounds::new(-122.5, 37.5, -122.0, 38.0);
+        assert!(b.is_finite());
+        assert_eq!(b.to_array(), [-122.5, 37.5, -122.0, 38.0]);
+        assert_eq!(Bounds::from_array([-122.5, 37.5, -122.0, 38.0]), b);
+        let arr: [f64; 4] = b.into();
+        assert_eq!(Bounds::from(arr), b);
+
+        assert!((b.width() - 0.5).abs() < 1e-12);
+        assert!((b.height() - 0.5).abs() < 1e-12);
+        assert_eq!(b.center(), (-122.25, 37.75));
+
+        assert!(b.contains(-122.25, 37.75));
+        assert!(b.contains(-122.5, 37.5));
+        assert!(b.contains(-122.0, 38.0));
+        assert!(!b.contains(-122.6, 37.75));
+        assert!(!b.contains(-122.25, 38.1));
+
+        // try_new validates finiteness and ordering
+        assert_eq!(Bounds::try_new(0.0, 0.0, 10.0, 20.0), Some(Bounds::new(0.0, 0.0, 10.0, 20.0)));
+        assert_eq!(Bounds::try_new(5.0, 5.0, 5.0, 5.0), Some(Bounds::new(5.0, 5.0, 5.0, 5.0)));
+        assert_eq!(Bounds::try_new(10.0, 0.0, 0.0, 20.0), None);
+        assert_eq!(Bounds::try_new(0.0, 20.0, 10.0, 0.0), None);
+        assert_eq!(Bounds::try_new(f64::NAN, 0.0, 10.0, 20.0), None);
+        assert_eq!(Bounds::try_new(0.0, 0.0, f64::INFINITY, 20.0), None);
+        assert!(!Bounds::new(0.0, f64::NEG_INFINITY, 1.0, 1.0).is_finite());
+
+        // union & expand
+        let other = Bounds::new(-123.0, 37.0, -122.2, 37.8);
+        assert_eq!(b.union(other), Bounds::new(-123.0, 37.0, -122.0, 38.0));
+        assert_eq!(b.expand(0.5, 1.0), Bounds::new(-123.0, 36.5, -121.5, 39.0));
+
+        // planar intersects
+        assert!(b.intersects(other));
+        assert!(b.intersects(Bounds::new(-122.0, 38.0, -121.0, 39.0))); // touching corner
+        assert!(!b.intersects(Bounds::new(-121.9, 37.5, -121.0, 38.0)));
+    }
+
+    #[test]
+    fn bounds_intersects_wgs84_antimeridian() {
+        // Standard non-crossing boxes
+        let sf = Bounds::new(-123.0, 37.0, -122.0, 38.0);
+        let bay = Bounds::new(-122.5, 37.5, -121.5, 38.5);
+        let nyc = Bounds::new(-74.5, 40.5, -73.5, 41.0);
+        assert!(sf.intersects_wgs84(bay));
+        assert!(!sf.intersects_wgs84(nyc));
+
+        // RFC 7946 antimeridian crossing: [170, -10, -170, 10]
+        let fiji_rfc = Bounds::new(170.0, -10.0, -170.0, 10.0);
+        // Overlaps eastern side (170..180)
+        assert!(fiji_rfc.intersects_wgs84(Bounds::new(165.0, -5.0, 172.0, 5.0)));
+        // Overlaps western side (-180..-170)
+        assert!(fiji_rfc.intersects_wgs84(Bounds::new(-175.0, -5.0, -165.0, 5.0)));
+        // Does not overlap Pacific interior (-160..160)
+        assert!(!fiji_rfc.intersects_wgs84(Bounds::new(-160.0, -5.0, 160.0, 5.0)));
+        // Disjoint latitude
+        assert!(!fiji_rfc.intersects_wgs84(Bounds::new(175.0, 20.0, 180.0, 30.0)));
+
+        // Unwrapped 0..360° representation [170, -10, 190, 10] matches west-antimeridian [-190, -10, -170, 10]
+        let fiji_unwrapped = Bounds::new(170.0, -10.0, 190.0, 10.0);
+        let fiji_neg = Bounds::new(-190.0, -10.0, -170.0, 10.0);
+        assert!(fiji_unwrapped.intersects_wgs84(fiji_neg));
+        assert!(fiji_unwrapped.intersects_wgs84(Bounds::new(-175.0, 0.0, -165.0, 5.0)));
+        assert!(!fiji_unwrapped.intersects_wgs84(Bounds::new(-160.0, -5.0, 160.0, 5.0)));
+
+        // 0..360° box [200, 10, 220, 20] == [-160, 10, -140, 20]
+        let box_360 = Bounds::new(200.0, 10.0, 220.0, 20.0);
+        assert!(box_360.intersects_wgs84(Bounds::new(-155.0, 15.0, -145.0, 25.0)));
+        assert!(!box_360.intersects_wgs84(Bounds::new(-130.0, 15.0, -120.0, 25.0)));
+
+        // Seam touching at ±180°
+        let east_edge = Bounds::new(170.0, -10.0, 180.0, 10.0);
+        let west_edge = Bounds::new(-180.0, -10.0, -170.0, 10.0);
+        assert!(east_edge.intersects_wgs84(west_edge));
+
+        // Global bounds intersect anything with overlapping latitude
+        let global_180 = Bounds::new(-180.0, -90.0, 180.0, 90.0);
+        let global_360 = Bounds::new(0.0, -90.0, 360.0, 90.0);
+        assert!(global_180.intersects_wgs84(fiji_rfc));
+        assert!(global_360.intersects_wgs84(sf));
+
+        // Non-finite returns false
+        assert!(!Bounds::new(f64::NAN, 0.0, 10.0, 10.0).intersects_wgs84(global_180));
+    }
+
+    #[test]
+    fn size_operations_and_conversions() {
+        let s = Size::new(512, 256);
+        assert_eq!(s.pixel_count(), 131_072);
+        assert!(!s.is_empty());
+
+        let sq = Size::square(256);
+        assert_eq!(sq, Size::new(256, 256));
+        assert_eq!(sq.pixel_count(), 65_536);
+
+        assert!(Size::new(0, 256).is_empty());
+        assert!(Size::new(256, 0).is_empty());
+        assert_eq!(Size::new(u32::MAX, u32::MAX).pixel_count(), (u32::MAX as u64) * (u32::MAX as u64));
+
+        let tuple: (u32, u32) = s.into();
+        assert_eq!(tuple, (512, 256));
+        assert_eq!(Size::from(tuple), s);
+    }
+
+    #[test]
+    fn value_range_operations_and_conversions() {
+        let r = ValueRange::new(0.0, 10_000.0);
+        assert!(r.is_valid());
+        assert!(ValueRange::new(5.0, 5.0).is_valid());
+        assert!(!ValueRange::new(10.0, 0.0).is_valid());
+        assert!(!ValueRange::new(f32::NAN, 1.0).is_valid());
+        assert!(!ValueRange::new(0.0, f32::INFINITY).is_valid());
+
+        let tuple: (f32, f32) = r.into();
+        assert_eq!(tuple, (0.0, 10_000.0));
+        assert_eq!(ValueRange::from(tuple), r);
+    }
+
+    #[test]
+    fn crs_display_and_from_str_roundtrip() {
+        // Constants & EPSG
+        assert_eq!(Crs::WGS84, Crs::Epsg(4326));
+        assert_eq!(Crs::WEB_MERCATOR, Crs::Epsg(3857));
+        assert_eq!(Crs::WGS84.epsg(), Some(4326));
+        assert_eq!(Crs::WGS84.to_string(), "EPSG:4326");
+        assert_eq!(Crs::from_str("EPSG:4326").unwrap(), Crs::WGS84);
+        assert_eq!(Crs::from_str("epsg:32610").unwrap(), Crs::Epsg(32610));
+        assert_eq!(Crs::from_str(&Crs::Epsg(32610).to_string()).unwrap(), Crs::Epsg(32610));
+
+        // OGC:CRS84 and OGC URIs / URNs
+        assert_eq!(Crs::from_str("OGC:CRS84").unwrap(), Crs::WGS84);
+        assert_eq!(Crs::from_str("CRS:84").unwrap(), Crs::WGS84);
+        assert_eq!(Crs::from_str("CRS84").unwrap(), Crs::WGS84);
+        assert_eq!(
+            Crs::from_str("http://www.opengis.net/def/crs/OGC/1.3/CRS84").unwrap(),
+            Crs::WGS84
+        );
+        assert_eq!(
+            Crs::from_str("urn:ogc:def:crs:OGC:1.3:CRS84").unwrap(),
+            Crs::WGS84
+        );
+        assert_eq!(
+            Crs::from_str("http://www.opengis.net/def/crs/EPSG/0/32610").unwrap(),
+            Crs::Epsg(32610)
+        );
+        assert_eq!(
+            Crs::from_str("urn:ogc:def:crs:EPSG::3857").unwrap(),
+            Crs::WEB_MERCATOR
+        );
+        assert_eq!(Crs::from_str("ESRI:102100").unwrap(), Crs::WEB_MERCATOR);
+
+        // WKT round-trip
+        let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",AUTHORITY["EPSG","3857"]]"#;
+        let parsed_wkt = Crs::from_str(wkt).unwrap();
+        assert_eq!(parsed_wkt, Crs::Wkt(wkt.to_string()));
+        assert_eq!(parsed_wkt.epsg(), None);
+        assert_eq!(parsed_wkt.to_string(), wkt);
+        assert_eq!(Crs::from_str(&parsed_wkt.to_string()).unwrap(), parsed_wkt);
+
+        // PROJ4 round-trip
+        let proj = "+proj=utm +zone=10 +datum=WGS84 +units=m +no_defs";
+        let parsed_proj = Crs::from_str(proj).unwrap();
+        assert_eq!(parsed_proj, Crs::Proj4(proj.to_string()));
+        assert_eq!(parsed_proj.epsg(), None);
+        assert_eq!(parsed_proj.to_string(), proj);
+        assert_eq!(Crs::from_str(&parsed_proj.to_string()).unwrap(), parsed_proj);
+
+        // Invalid inputs
+        assert!(Crs::from_str("").is_err());
+        assert!(Crs::from_str("   ").is_err());
+        assert!(Crs::from_str("EPSG:0").is_err());
+        assert!(Crs::from_str("EPSG:abc").is_err());
+        assert!(Crs::from_str("not-a-crs").is_err());
+    }
+}

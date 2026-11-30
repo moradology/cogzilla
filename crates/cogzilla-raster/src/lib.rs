@@ -35,6 +35,7 @@ pub mod polygonize;
 pub mod speckle;
 pub mod temporal;
 pub mod text;
+pub mod vocab;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
@@ -50,6 +51,7 @@ pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use polygonize::{PolygonizedClass, polygonize_grid};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
+pub use vocab::{Bounds, Crs, Size, ValueRange};
 
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
 #[inline]
