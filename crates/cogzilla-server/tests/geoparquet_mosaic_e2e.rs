@@ -1,6 +1,8 @@
 //! Relocated HTTP E2E tests for STAC-GeoParquet mosaic registration, stateless queries,
 //! SSRF protection, multi-asset route parity, and CQL2 pruning (#853).
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cogzilla_catalog::cql2::parse_rfc3339_to_utc_ns;
 use cogzilla_parquet::compact::{CompactType, CompactWriter};
 use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
-use serde_json::Value;
+use common::{get, get_ok_json, post_json, post_json_raw};
+use hyper::StatusCode;
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
@@ -601,95 +605,29 @@ where
     handle.join().unwrap();
 }
 
-#[test]
-fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e() {
-    run_on_large_stack(geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl());
-}
-
-async fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl() {
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use hyper::{Method, Request, StatusCode};
-
-    let tif_scene0 = mk_synthetic_scene_tif([-100.0, -20.0, -50.0, 20.0], 64, 64, true);
-    let tif_scene1 = mk_synthetic_scene_tif([-2.0, -2.0, 25.0, 44.0], 128, 128, true);
-    let tif_scene2 = mk_synthetic_scene_tif([22.0, -2.0, 48.0, 44.0], 128, 128, false);
-    let tif_scene3 = mk_synthetic_scene_tif([-2.0, -2.0, 48.0, 44.0], 64, 64, false);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
-
-    let u0 = format!("{base}/scene0.tif");
-    let u1 = format!("{base}/scene1.tif");
-    let u2 = format!("{base}/scene2.tif");
-    let u3 = format!("{base}/scene3.tif");
-    let (pfile, spans) = build_custom_stac_geoparquet(&[
-        ([-100.0, -20.0, -50.0, 20.0], &u0),
-        ([-2.0, -2.0, 25.0, 44.0], &u1),
-        ([22.0, -2.0, 48.0, 44.0], &u2),
-        ([-2.0, -2.0, 48.0, 44.0], &u3),
-    ]);
-    let (ssrf_pfile, _) = build_custom_stac_geoparquet(&[
-        ([-2.0, -2.0, 48.0, 44.0], "file:///etc/passwd"),
-    ]);
-
-    let rg0_span = spans[0];
-    let rg3_span = spans[3];
-    let rg0_reads = Arc::new(AtomicU64::new(0));
-    let rg3_reads = Arc::new(AtomicU64::new(0));
-    let scene0_hits = Arc::new(AtomicU64::new(0));
-    let scene3_hits = Arc::new(AtomicU64::new(0));
-
-    let mut routes = HashMap::new();
-    routes.insert("/catalog.parquet".to_string(), pfile);
-    routes.insert("/ssrf.parquet".to_string(), ssrf_pfile);
-    routes.insert("/scene0.tif".to_string(), tif_scene0);
-    routes.insert("/scene1.tif".to_string(), tif_scene1);
-    routes.insert("/scene2.tif".to_string(), tif_scene2);
-    routes.insert("/scene3.tif".to_string(), tif_scene3);
+async fn spawn_route_range_server(
+    listener: tokio::net::TcpListener,
+    routes: HashMap<String, Vec<u8>>,
+    on_req: Arc<dyn Fn(&str, Option<(usize, usize)>) + Send + Sync>,
+) -> tokio::task::JoinHandle<()> {
     let routes = Arc::new(routes);
-    let r0_s = Arc::clone(&rg0_reads);
-    let r3_s = Arc::clone(&rg3_reads);
-    let s0_s = Arc::clone(&scene0_hits);
-    let s3_s = Arc::clone(&scene3_hits);
-    let routes_s = Arc::clone(&routes);
-
-    let srv = tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let routes_h = Arc::clone(&routes_s);
-            let r0_h = Arc::clone(&r0_s);
-            let r3_h = Arc::clone(&r3_s);
-            let s0_h = Arc::clone(&s0_s);
-            let s3_h = Arc::clone(&s3_s);
+            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let (routes_h, on_req_h) = (Arc::clone(&routes), Arc::clone(&on_req));
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
                 while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
+                    if n == 0 { break; }
                     let req_str = String::from_utf8_lossy(&buf[..n]);
                     let mut lines = req_str.lines();
-                    let first = lines.next().unwrap_or("");
-                    let mut parts = first.split_whitespace();
-                    let method_str = parts.next().unwrap_or("GET");
+                    let mut parts = lines.next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
                     let target = parts.next().unwrap_or("/");
-                    let mut range_hdr = None;
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                        {
-                            range_hdr = Some(v.trim().to_string());
-                        }
-                    }
-                    if target == "/scene0.tif" {
-                        s0_h.fetch_add(1, Ordering::Relaxed);
-                    } else if target == "/scene3.tif" {
-                        s3_h.fetch_add(1, Ordering::Relaxed);
-                    }
+                    let range_hdr = lines.find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                    });
                     let (hdr, body) = if let Some(blob) = routes_h.get(target) {
                         if let Some(r) = range_hdr {
                             let spec = r.strip_prefix("bytes=").unwrap_or("");
@@ -697,160 +635,102 @@ async fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl() {
                                 let t: usize = suf.parse().unwrap_or(0);
                                 (blob.len().saturating_sub(t), blob.len().saturating_sub(1))
                             } else if let Some((ss, ee)) = spec.split_once('-') {
-                                (
-                                    ss.parse().unwrap_or(0),
-                                    ee.parse::<usize>().unwrap_or(blob.len() - 1).min(blob.len() - 1),
-                                )
+                                (ss.parse().unwrap_or(0), ee.parse::<usize>().unwrap_or(blob.len() - 1).min(blob.len() - 1))
                             } else {
                                 (0, blob.len().saturating_sub(1))
                             };
-                            if target == "/catalog.parquet" {
-                                if s < rg0_span.1 && e >= rg0_span.0 {
-                                    r0_h.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if s < rg3_span.1 && e >= rg3_span.0 {
-                                    r3_h.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            let slice = if method_str == "HEAD" {
-                                Vec::new()
-                            } else {
-                                blob[s..=e].to_vec()
-                            };
-                            (
-                                format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nETag: \"gp-1\"\r\n\r\n",
-                                    blob.len(),
-                                    e - s + 1
-                                ),
-                                slice,
-                            )
+                            on_req_h(target, Some((s, e)));
+                            let slice = if method == "HEAD" { Vec::new() } else { blob[s..=e].to_vec() };
+                            (format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\nETag: \"gp-1\"\r\n\r\n", blob.len(), e - s + 1), slice)
                         } else {
-                            let body = if method_str == "HEAD" {
-                                Vec::new()
-                            } else {
-                                blob.clone()
-                            };
-                            (
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"gp-1\"\r\n\r\n",
-                                    blob.len()
-                                ),
-                                body,
-                            )
+                            on_req_h(target, None);
+                            let body = if method == "HEAD" { Vec::new() } else { blob.clone() };
+                            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"gp-1\"\r\n\r\n", blob.len()), body)
                         }
                     } else {
+                        on_req_h(target, None);
                         ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(), Vec::new())
                     };
-                    if sock.write_all(hdr.as_bytes()).await.is_err()
-                        || (!body.is_empty() && sock.write_all(&body).await.is_err())
-                    {
+                    if sock.write_all(hdr.as_bytes()).await.is_err() || (!body.is_empty() && sock.write_all(&body).await.is_err()) {
                         break;
                     }
                 }
             });
         }
-    });
+    })
+}
+
+#[test]
+fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e() {
+    run_on_large_stack(geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl());
+}
+
+async fn geoparquet_http_mosaic_register_stateless_and_ssrf_e2e_impl() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+
+    let (u0, u1, u2, u3) = (format!("{base}/scene0.tif"), format!("{base}/scene1.tif"), format!("{base}/scene2.tif"), format!("{base}/scene3.tif"));
+    let (pfile, spans) = build_custom_stac_geoparquet(&[
+        ([-100.0, -20.0, -50.0, 20.0], &u0),
+        ([-2.0, -2.0, 25.0, 44.0], &u1),
+        ([22.0, -2.0, 48.0, 44.0], &u2),
+        ([-2.0, -2.0, 48.0, 44.0], &u3),
+    ]);
+    let (ssrf_pfile, _) = build_custom_stac_geoparquet(&[([-2.0, -2.0, 48.0, 44.0], "file:///etc/passwd")]);
+
+    let (rg0_span, rg3_span) = (spans[0], spans[3]);
+    let (rg0_reads, rg3_reads) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (scene0_hits, scene3_hits) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (r0_s, r3_s, s0_s, s3_s) = (Arc::clone(&rg0_reads), Arc::clone(&rg3_reads), Arc::clone(&scene0_hits), Arc::clone(&scene3_hits));
+
+    let routes = HashMap::from([
+        ("/catalog.parquet".into(), pfile),
+        ("/ssrf.parquet".into(), ssrf_pfile),
+        ("/scene0.tif".into(), mk_synthetic_scene_tif([-100.0, -20.0, -50.0, 20.0], 64, 64, true)),
+        ("/scene1.tif".into(), mk_synthetic_scene_tif([-2.0, -2.0, 25.0, 44.0], 128, 128, true)),
+        ("/scene2.tif".into(), mk_synthetic_scene_tif([22.0, -2.0, 48.0, 44.0], 128, 128, false)),
+        ("/scene3.tif".into(), mk_synthetic_scene_tif([-2.0, -2.0, 48.0, 44.0], 64, 64, false)),
+    ]);
+    let srv = spawn_route_range_server(listener, routes, Arc::new(move |target, range| {
+        if target == "/scene0.tif" { s0_s.fetch_add(1, Ordering::Relaxed); }
+        else if target == "/scene3.tif" { s3_s.fetch_add(1, Ordering::Relaxed); }
+        if target == "/catalog.parquet" && let Some((s, e)) = range {
+            if s < rg0_span.1 && e >= rg0_span.0 { r0_s.fetch_add(1, Ordering::Relaxed); }
+            if s < rg3_span.1 && e >= rg3_span.0 { r3_s.fetch_add(1, Ordering::Relaxed); }
+        }
+    })).await;
 
     let engine = Arc::new(cogzilla_server::TileEngine::new(8 * 1024 * 1024));
     let cat_url = format!("{base}/catalog.parquet");
 
-    let reg_body = serde_json::json!({
-        "name": "s2_med",
-        "geoparquet_url": cat_url,
-        "assets": ["visual"]
-    })
-    .to_string();
-    let r_reg = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .method(Method::POST)
-            .uri("/mosaic/register")
-            .body(Full::new(Bytes::from(reg_body)))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_reg.status(), StatusCode::OK);
-    let reg_json: Value = serde_json::from_slice(&r_reg.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let (st, reg_json) = Box::pin(post_json(&engine, "/mosaic/register", &json!({ "name": "s2_med", "geoparquet_url": cat_url, "assets": ["visual"] }))).await;
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(reg_json["scenes"], 4);
-    assert_eq!(reg_json["bounds"], serde_json::json!([-100.0, -20.0, 48.0, 44.0]));
+    assert_eq!(reg_json["bounds"], json!([-100.0, -20.0, 48.0, 44.0]));
+    assert_eq!(Box::pin(get(&engine, "/mosaic/s2_med/bounds")).await.status, StatusCode::OK);
 
-    let r_bounds = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .uri("/mosaic/s2_med/bounds")
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_bounds.status(), StatusCode::OK);
-
-    let r_tile = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .uri("/mosaic/s2_med/tiles/WebMercatorQuad/3/4/3.png")
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_tile.status(), StatusCode::OK);
-    let x_assets = r_tile
-        .headers()
-        .get("x-assets")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let r_tile = Box::pin(get(&engine, "/mosaic/s2_med/tiles/WebMercatorQuad/3/4/3.png")).await;
+    assert_eq!(r_tile.status, StatusCode::OK);
+    let x_assets = r_tile.header("x-assets").unwrap_or("");
     assert!(x_assets.contains("scene1.tif") && x_assets.contains("scene2.tif"), "unexpected X-Assets: {x_assets}");
     assert!(!x_assets.contains("scene0.tif") && !x_assets.contains("scene3.tif"), "pruned/skipped assets leaked: {x_assets}");
-    let png_bytes = r_tile.into_body().collect().await.unwrap().to_bytes();
-    assert!(png_bytes.starts_with(b"\x89PNG"));
-    assert_eq!(rg0_reads.load(Ordering::Relaxed), 0, "RG0 pruned by bbox stats");
-    assert_eq!(rg3_reads.load(Ordering::Relaxed), 0, "RG3 skipped by Coverage early exit");
-    assert_eq!(scene0_hits.load(Ordering::Relaxed), 0);
-    assert_eq!(scene3_hits.load(Ordering::Relaxed), 0);
+    assert!(r_tile.body.starts_with(b"\x89PNG"));
+    assert_eq!((rg0_reads.load(Ordering::Relaxed), rg3_reads.load(Ordering::Relaxed), scene0_hits.load(Ordering::Relaxed), scene3_hits.load(Ordering::Relaxed)), (0, 0, 0, 0));
 
-    let r_stateless = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .uri(format!("/mosaic/tiles/WebMercatorQuad/3/4/3.png?url={cat_url}&assets=visual"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_stateless.status(), StatusCode::OK);
-    let png2 = r_stateless.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(png2, png_bytes);
+    let r_stateless = Box::pin(get(&engine, &format!("/mosaic/tiles/WebMercatorQuad/3/4/3.png?url={cat_url}&assets=visual"))).await;
+    assert_eq!(r_stateless.status, StatusCode::OK);
+    assert_eq!(r_stateless.body, r_tile.body);
 
-    let r_ssrf = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .uri(format!("/mosaic/tiles/WebMercatorQuad/3/4/3.png?url={base}/ssrf.parquet&assets=visual"))
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_ssrf.status(), StatusCode::FORBIDDEN);
+    assert_eq!(Box::pin(get(&engine, &format!("/mosaic/tiles/WebMercatorQuad/3/4/3.png?url={base}/ssrf.parquet&assets=visual"))).await.status, StatusCode::FORBIDDEN);
 
-    if let Ok(path) = std::env::var("COGZILLA_WRITE_GEOPARQUET_PREVIEW")
-        && !path.is_empty()
-    {
-        std::fs::write(&path, &png_bytes).unwrap();
-        eprintln!("GEOPARQUET_PNG_BYTES={}", png_bytes.len());
-        eprintln!("GEOPARQUET_X_ASSETS={x_assets}");
+    if let Ok(path) = std::env::var("COGZILLA_WRITE_GEOPARQUET_PREVIEW") && !path.is_empty() {
+        std::fs::write(&path, &r_tile.body).unwrap();
     }
-
     srv.abort();
 }
 
 fn mk_single_band_tif(bbox: [f64; 4], w: u32, h: u32, val: f64) -> Vec<u8> {
-    let raw: Vec<u8> = std::iter::repeat_n((val as f32).to_le_bytes(), (w as usize) * (h as usize))
-        .flatten()
-        .collect();
+    let raw: Vec<u8> = std::iter::repeat_n((val as f32).to_le_bytes(), (w as usize) * (h as usize)).flatten().collect();
     cogzilla_kernel::geotiff::encode_geotiff_f32(w, h, &raw, bbox, 4326, false).to_vec()
 }
 
@@ -860,380 +740,133 @@ fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e() {
 }
 
 async fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e_impl() {
-    use bytes::Bytes;
-    use http_body_util::{BodyExt, Full};
-    use hyper::{Method, Request, StatusCode};
-
-    let tif_may_red = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 100.0);
-    let tif_may_nir = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 100.0);
-    let tif_cloudy_red = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 200.0);
-    let tif_cloudy_nir = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 200.0);
-    // Clear June scene: red=20.0, nir=60.0 -> (nir-red)/(nir+red) = +0.5, ndvi(b1=red,b2=nir) = -0.5
-    let tif_clear_red = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 20.0);
-    let tif_clear_nir = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 60.0);
-    let tif_clear2_red = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 20.0);
-    let tif_clear2_nir = mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 60.0);
-
     let ts_may = parse_rfc3339_to_utc_ns("2024-05-10T12:00:00Z").unwrap().0 / 1_000_000;
     let ts_jun1 = parse_rfc3339_to_utc_ns("2024-06-10T12:00:00Z").unwrap().0 / 1_000_000;
     let ts_jun2 = parse_rfc3339_to_utc_ns("2024-06-15T12:00:00Z").unwrap().0 / 1_000_000;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base = format!("http://{addr}");
+    let base = format!("http://{}", listener.local_addr().unwrap());
 
-    let (part_may, _) = build_rich_stac_geoparquet(
-        &[vec![RichStacRow {
-            id: "may_item",
-            collection: "s2",
-            bbox: [-8.0, -8.0, 8.0, 8.0],
-            datetime_ms: ts_may as i64,
-            cloud_cover: 2.0,
-            platform: "sentinel-2b",
-            red_href: &format!("{base}/may_red.tif"),
-            nir_href: &format!("{base}/may_nir.tif"),
-        }]],
-        false,
-    );
-    let (part_jun, jun_spans) = build_rich_stac_geoparquet(
-        &[
-            vec![RichStacRow {
-                id: "jun_cloudy",
-                collection: "s2",
-                bbox: [-8.0, -8.0, 8.0, 8.0],
-                datetime_ms: ts_jun1 as i64,
-                cloud_cover: 60.0,
-                platform: "sentinel-2b",
-                red_href: &format!("{base}/cloudy_red.tif"),
-                nir_href: &format!("{base}/cloudy_nir.tif"),
-            }],
-            vec![
-                RichStacRow {
-                    id: "jun_clear_1",
-                    collection: "s2",
-                    bbox: [-8.0, -8.0, 8.0, 8.0],
-                    datetime_ms: ts_jun2 as i64,
-                    cloud_cover: 5.0,
-                    platform: "sentinel-2b",
-                    red_href: &format!("{base}/clear_red.tif"),
-                    nir_href: &format!("{base}/clear_nir.tif"),
-                },
-                RichStacRow {
-                    id: "jun_clear_2",
-                    collection: "s2",
-                    bbox: [-8.0, -8.0, 8.0, 8.0],
-                    datetime_ms: ts_jun2 as i64,
-                    cloud_cover: 9.0,
-                    platform: "sentinel-2b",
-                    red_href: &format!("{base}/clear2_red.tif"),
-                    nir_href: &format!("{base}/clear2_nir.tif"),
-                },
-            ],
+    let (part_may, _) = build_rich_stac_geoparquet(&[vec![RichStacRow {
+        id: "may_item", collection: "s2", bbox: [-8.0, -8.0, 8.0, 8.0], datetime_ms: ts_may as i64,
+        cloud_cover: 2.0, platform: "sentinel-2b",
+        red_href: &format!("{base}/may_red.tif"), nir_href: &format!("{base}/may_nir.tif"),
+    }]], false);
+    let (part_jun, jun_spans) = build_rich_stac_geoparquet(&[
+        vec![RichStacRow {
+            id: "jun_cloudy", collection: "s2", bbox: [-8.0, -8.0, 8.0, 8.0], datetime_ms: ts_jun1 as i64,
+            cloud_cover: 60.0, platform: "sentinel-2b",
+            red_href: &format!("{base}/cloudy_red.tif"), nir_href: &format!("{base}/cloudy_nir.tif"),
+        }],
+        vec![
+            RichStacRow {
+                id: "jun_clear_1", collection: "s2", bbox: [-8.0, -8.0, 8.0, 8.0], datetime_ms: ts_jun2 as i64,
+                cloud_cover: 5.0, platform: "sentinel-2b",
+                red_href: &format!("{base}/clear_red.tif"), nir_href: &format!("{base}/clear_nir.tif"),
+            },
+            RichStacRow {
+                id: "jun_clear_2", collection: "s2", bbox: [-8.0, -8.0, 8.0, 8.0], datetime_ms: ts_jun2 as i64,
+                cloud_cover: 9.0, platform: "sentinel-2b",
+                red_href: &format!("{base}/clear2_red.tif"), nir_href: &format!("{base}/clear2_nir.tif"),
+            },
         ],
-        true,
-    );
+    ], true);
 
-    let manifest = serde_json::json!({
+    let manifest = json!({
         "assets": ["red", "nir"],
         "partitions": [
-            {
-                "uri": "part_may.parquet",
-                "bbox": [-8.0, -8.0, 8.0, 8.0],
-                "datetime": "2024-05-01T00:00:00Z/2024-05-31T23:59:59Z",
-                "collection": "s2",
-                "properties_bounds": { "eo:cloud_cover": { "min": 0.0, "max": 5.0 } },
-                "num_rows": 1
-            },
-            {
-                "uri": "part_jun.parquet",
-                "bbox": [-8.0, -8.0, 8.0, 8.0],
-                "datetime": "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
-                "collection": "s2",
-                "properties_bounds": { "eo:cloud_cover": { "min": 5.0, "max": 60.0 } },
-                "num_rows": 3
-            }
+            { "uri": "part_may.parquet", "bbox": [-8.0, -8.0, 8.0, 8.0], "datetime": "2024-05-01T00:00:00Z/2024-05-31T23:59:59Z",
+              "collection": "s2", "properties_bounds": { "eo:cloud_cover": { "min": 0.0, "max": 5.0 } }, "num_rows": 1 },
+            { "uri": "part_jun.parquet", "bbox": [-8.0, -8.0, 8.0, 8.0], "datetime": "2024-06-01T00:00:00Z/2024-06-30T23:59:59Z",
+              "collection": "s2", "properties_bounds": { "eo:cloud_cover": { "min": 5.0, "max": 60.0 } }, "num_rows": 3 }
         ]
-    })
-    .to_string()
-    .into_bytes();
+    }).to_string().into_bytes();
 
-    let may_hits = Arc::new(AtomicU64::new(0));
-    let cloudy_rg_hits = Arc::new(AtomicU64::new(0));
-    let mut routes = HashMap::new();
-    routes.insert("/manifest.json".to_string(), manifest);
-    routes.insert("/part_may.parquet".to_string(), part_may);
-    routes.insert("/part_jun.parquet".to_string(), part_jun.clone());
-    routes.insert("/may_red.tif".to_string(), tif_may_red);
-    routes.insert("/may_nir.tif".to_string(), tif_may_nir);
-    routes.insert("/cloudy_red.tif".to_string(), tif_cloudy_red);
-    routes.insert("/cloudy_nir.tif".to_string(), tif_cloudy_nir);
-    routes.insert("/clear_red.tif".to_string(), tif_clear_red);
-    routes.insert("/clear_nir.tif".to_string(), tif_clear_nir);
-    routes.insert("/clear2_red.tif".to_string(), tif_clear2_red);
-    routes.insert("/clear2_nir.tif".to_string(), tif_clear2_nir);
-    let routes = Arc::new(routes);
-    let may_h = Arc::clone(&may_hits);
-    let crg_h = Arc::clone(&cloudy_rg_hits);
-    let rg0_span = jun_spans[0];
-    let jun_footer_start = part_jun.len() - 4096;
-
-    let srv = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let routes_h = Arc::clone(&routes);
-            let may_c = Arc::clone(&may_h);
-            let crg_c = Arc::clone(&crg_h);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = sock.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let req_str = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req_str.lines();
-                    let first = lines.next().unwrap_or("");
-                    let target = first.split_whitespace().nth(1).unwrap_or("/");
-                    let mut range_hdr = None;
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("range")
-                        {
-                            range_hdr = Some(v.trim().to_string());
-                        }
-                    }
-                    if target == "/part_may.parquet" {
-                        may_c.fetch_add(1, Ordering::Relaxed);
-                    }
-                    let Some(blob) = routes_h.get(target) else {
-                        let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
-                        continue;
-                    };
-                    let (hdr, body) = if let Some(r) = range_hdr {
-                        let spec = r.strip_prefix("bytes=").unwrap();
-                        let (s, e) = if let Some(suf) = spec.strip_prefix('-') {
-                            let t: usize = suf.parse().unwrap();
-                            (blob.len().saturating_sub(t), blob.len() - 1)
-                        } else {
-                            let (ss, ee) = spec.split_once('-').unwrap();
-                            (ss.parse().unwrap(), ee.parse::<usize>().unwrap().min(blob.len() - 1))
-                        };
-                        if target == "/part_jun.parquet" && s < jun_footer_start && s < rg0_span.1 && e >= rg0_span.0 {
-                            crg_c.fetch_add(1, Ordering::Relaxed);
-                        }
-                        (
-                            format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
-                                blob.len(),
-                                e - s + 1
-                            ),
-                            blob[s..=e].to_vec(),
-                        )
-                    } else {
-                        (
-                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", blob.len()),
-                            blob.clone(),
-                        )
-                    };
-                    if sock.write_all(hdr.as_bytes()).await.is_err()
-                        || sock.write_all(&body).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+    let (may_hits, cloudy_rg_hits) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (may_h, crg_h, rg0_span, jun_footer_start) = (Arc::clone(&may_hits), Arc::clone(&cloudy_rg_hits), jun_spans[0], part_jun.len() - 4096);
+    let routes = HashMap::from([
+        ("/manifest.json".into(), manifest),
+        ("/part_may.parquet".into(), part_may),
+        ("/part_jun.parquet".into(), part_jun),
+        ("/may_red.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 100.0)),
+        ("/may_nir.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 100.0)),
+        ("/cloudy_red.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 200.0)),
+        ("/cloudy_nir.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 32, 32, 200.0)),
+        ("/clear_red.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 20.0)),
+        ("/clear_nir.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 60.0)),
+        ("/clear2_red.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 20.0)),
+        ("/clear2_nir.tif".into(), mk_single_band_tif([-8.0, -8.0, 8.0, 8.0], 64, 64, 60.0)),
+    ]);
+    let srv = spawn_route_range_server(listener, routes, Arc::new(move |target, range| {
+        if target == "/part_may.parquet" { may_h.fetch_add(1, Ordering::Relaxed); }
+        if target == "/part_jun.parquet" && let Some((s, e)) = range && s < jun_footer_start && s < rg0_span.1 && e >= rg0_span.0 {
+            crg_h.fetch_add(1, Ordering::Relaxed);
         }
-    });
+    })).await;
 
     let engine = Arc::new(cogzilla_server::engine::TileEngine::new(16 * 1024 * 1024));
-    let reg_body = serde_json::json!({
-        "name": "part_s2",
-        "geoparquet_url": format!("{base}/manifest.json"),
-    })
-    .to_string();
-    let r_reg = Box::pin(cogzilla_server::http::handle_request(
-        engine.clone(),
-        Request::builder()
-            .method(Method::POST)
-            .uri("/mosaic/register")
-            .body(Full::new(Bytes::from(reg_body)))
-            .unwrap(),
-    ))
-    .await
-    .unwrap();
-    assert_eq!(r_reg.status(), StatusCode::OK);
+    assert_eq!(Box::pin(post_json(&engine, "/mosaic/register", &json!({ "name": "part_s2", "geoparquet_url": format!("{base}/manifest.json") }))).await.0, StatusCode::OK);
 
     let filter_qs = "assets=red&assets=nir&datetime=2024-06-01/2024-06-30&filter=eo:cloud_cover%20%3C%3D%2015";
-    let get_req = |uri: String| {
-        let eng = engine.clone();
-        async move {
-            let resp = Box::pin(cogzilla_server::http::handle_request(
-                eng,
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(uri)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap(),
-            ))
-            .await
-            .unwrap();
-            let st = resp.status();
-            let hdrs = resp.headers().clone();
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            (st, hdrs, body)
-        }
-    };
-    let post_req = |uri: String, body_json: Value| {
-        let eng = engine.clone();
-        async move {
-            let resp = Box::pin(cogzilla_server::http::handle_request(
-                eng,
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(uri)
-                    .body(Full::new(Bytes::from(body_json.to_string())))
-                    .unwrap(),
-            ))
-            .await
-            .unwrap();
-            let st = resp.status();
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            (st, body)
-        }
-    };
 
     // Metadata, TileJSON, WMTS, map.html, assets
-    let (st, _, body) = get_req("/mosaic/part_s2/info".into()).await;
-    assert_eq!(st, StatusCode::OK);
-    let info: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(info["backend"], "geoparquet-manifest");
-    assert_eq!(info["partitions"], 2);
+    let info = Box::pin(get_ok_json(&engine, "/mosaic/part_s2/info")).await;
+    assert_eq!((&info["backend"], &info["partitions"]), (&json!("geoparquet-manifest"), &json!(2)));
+    assert_eq!(Box::pin(get_ok_json(&engine, "/mosaic/part_s2/info.geojson")).await["type"], "Feature");
 
-    let (st, _, body) = get_req("/mosaic/part_s2/info.geojson".into()).await;
-    assert_eq!(st, StatusCode::OK);
-    let ig: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(ig["type"], "Feature");
+    let a_str = Box::pin(get_ok_json(&engine, &format!("/mosaic/part_s2/assets?{filter_qs}"))).await.to_string();
+    assert!(a_str.contains("clear_red.tif") && a_str.contains("clear_nir.tif") && !a_str.contains("may_") && !a_str.contains("cloudy_"), "{a_str}");
 
-    let (st, _, body) = get_req(format!("/mosaic/part_s2/assets?{filter_qs}")).await;
-    assert_eq!(st, StatusCode::OK);
-    let alist: Value = serde_json::from_slice(&body).unwrap();
-    let a_str = alist.to_string();
-    assert!(a_str.contains("clear_red.tif") && a_str.contains("clear_nir.tif"), "{a_str}");
-    assert!(!a_str.contains("may_") && !a_str.contains("cloudy_"), "pruned assets leaked: {a_str}");
-
-    let (st, _, body) = get_req(format!("/mosaic/part_s2/tilejson.json?{filter_qs}&expression=ndvi")).await;
-    assert_eq!(st, StatusCode::OK);
-    let tj: Value = serde_json::from_slice(&body).unwrap();
+    let tj = Box::pin(get_ok_json(&engine, &format!("/mosaic/part_s2/tilejson.json?{filter_qs}&expression=ndvi"))).await;
     assert!(tj["tiles"][0].as_str().unwrap().contains("/mosaic/part_s2/tiles/WebMercatorQuad/"));
+    let wmts = Box::pin(get(&engine, &format!("/mosaic/part_s2/WMTSCapabilities.xml?{filter_qs}"))).await;
+    assert_eq!(wmts.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&wmts.body).contains("<Capabilities"));
+    assert_eq!(Box::pin(get(&engine, &format!("/mosaic/part_s2/map.html?{filter_qs}"))).await.status, StatusCode::OK);
 
-    let (st, _, body) = get_req(format!("/mosaic/part_s2/WMTSCapabilities.xml?{filter_qs}")).await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(String::from_utf8_lossy(&body).contains("<Capabilities"));
-
-    let (st, _, _) = get_req(format!("/mosaic/part_s2/map.html?{filter_qs}")).await;
-    assert_eq!(st, StatusCode::OK);
-
-    // Tiles: WebMercatorQuad PNG + NPY (both preset `ndvi` and named `(nir-red)/(nir+red)`),
-    // non-WebMercator WorldCRS84Quad PNG, medoid multi-asset, and out-of-bounds empty PNG
-    let (st, hdrs, png) = get_req(format!(
-        "/mosaic/part_s2/tiles/WebMercatorQuad/5/16/16.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"
-    ))
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(png.starts_with(b"\x89PNG"));
-    let xa = hdrs.get("x-assets").and_then(|v| v.to_str().ok()).unwrap_or("");
+    // Tiles & BBox PNGs
+    let r_tile = Box::pin(get(&engine, &format!("/mosaic/part_s2/tiles/WebMercatorQuad/5/16/16.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"))).await;
+    assert_eq!(r_tile.status, StatusCode::OK);
+    assert!(r_tile.body.starts_with(b"\x89PNG"));
+    let xa = r_tile.header("x-assets").unwrap_or("");
     assert!(xa.contains("clear_red.tif") && xa.contains("clear_nir.tif"), "unexpected x-assets: {xa}");
 
-    let (st, _, png_crs84) = get_req(format!(
-        "/mosaic/part_s2/tiles/WorldCRS84Quad/3/8/4.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"
-    ))
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(png_crs84.starts_with(b"\x89PNG"));
+    for png_uri in [
+        format!("/mosaic/part_s2/tiles/WorldCRS84Quad/3/8/4.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"),
+        format!("/mosaic/part_s2/tiles/WebMercatorQuad/5/16/16.png?{filter_qs}&expression=(nir-red)/(nir%2Bred)&pixel_selection=medoid&colormap_name=viridis&rescale=-1,1"),
+        "/mosaic/part_s2/tiles/WebMercatorQuad/10/0/0.png".to_string(),
+        format!("/mosaic/part_s2/bbox/-2,-2,2,2/32x32.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"),
+    ] {
+        let r = Box::pin(get(&engine, &png_uri)).await;
+        assert_eq!(r.status, StatusCode::OK, "{png_uri}");
+        assert!(r.body.starts_with(b"\x89PNG"), "{png_uri}");
+    }
 
-    let (st, _, png_medoid) = get_req(format!(
-        "/mosaic/part_s2/tiles/WebMercatorQuad/5/16/16.png?{filter_qs}&expression=(nir-red)/(nir%2Bred)&pixel_selection=medoid&colormap_name=viridis&rescale=-1,1"
-    ))
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(png_medoid.starts_with(b"\x89PNG"));
+    // Point, POST points, POST profile, Feature, GET/POST statistics
+    let pt_json = Box::pin(get_ok_json(&engine, &format!("/mosaic/part_s2/point/0,0?{filter_qs}&expression=ndvi"))).await;
+    assert!((pt_json["assets"][0]["values"][0].as_f64().unwrap() - (-0.5)).abs() < 1e-4);
 
-    let (st, _, oob_png) = get_req("/mosaic/part_s2/tiles/WebMercatorQuad/10/0/0.png".into()).await;
+    let (st, pts_json) = Box::pin(post_json(&engine, &format!("/mosaic/part_s2/points?{filter_qs}&expression=ndvi"), &json!({ "coordinates": [[0.0, 0.0], [1.0, 1.0]] }))).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(oob_png.starts_with(b"\x89PNG"));
-
-    // Point, POST points, POST profile with multi-asset `?expression=ndvi`
-    let (st, _, pt_body) = get_req(format!("/mosaic/part_s2/point/0,0?{filter_qs}&expression=ndvi")).await;
-    assert_eq!(st, StatusCode::OK);
-    let pt_json: Value = serde_json::from_slice(&pt_body).unwrap();
-    let pt_val = pt_json["assets"][0]["values"][0].as_f64().unwrap();
-    assert!((pt_val - (-0.5)).abs() < 1e-4, "expected ndvi(20,60)=-0.5, got {pt_val}");
-
-    let (st, pts_body) = post_req(
-        format!("/mosaic/part_s2/points?{filter_qs}&expression=ndvi"),
-        serde_json::json!({ "coordinates": [[0.0, 0.0], [1.0, 1.0]] }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "POST /points failed: {}", String::from_utf8_lossy(&pts_body));
-    let pts_json: Value = serde_json::from_slice(&pts_body).unwrap();
     assert!((pts_json["values"][0][0].as_f64().unwrap() - (-0.5)).abs() < 1e-4);
 
-    let (st, prof_body) = post_req(
-        format!("/mosaic/part_s2/profile?{filter_qs}&expression=(nir-red)/(nir%2Bred)&samples=4"),
-        serde_json::json!({ "type": "LineString", "coordinates": [[-1.0, 0.0], [1.0, 0.0]] }),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "POST /profile failed: {}", String::from_utf8_lossy(&prof_body));
-    let prof_json: Value = serde_json::from_slice(&prof_body).unwrap();
+    let (st, prof_json) = Box::pin(post_json(&engine, &format!("/mosaic/part_s2/profile?{filter_qs}&expression=(nir-red)/(nir%2Bred)&samples=4"), &json!({ "type": "LineString", "coordinates": [[-1.0, 0.0], [1.0, 0.0]] }))).await;
+    assert_eq!(st, StatusCode::OK);
     assert!((prof_json["values"][0][0].as_f64().unwrap() - 0.5).abs() < 1e-4);
 
-    // BBox, Feature, GET statistics, POST statistics
-    let (st, _, bbox_png) = get_req(format!(
-        "/mosaic/part_s2/bbox/-2,-2,2,2/32x32.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"
-    ))
-    .await;
+    let poly = json!({ "type": "Feature", "geometry": { "type": "Polygon", "coordinates": [[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]]] }, "properties": {} });
+    let r_feat = Box::pin(post_json_raw(&engine, &format!("/mosaic/part_s2/feature/32x32.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"), &poly)).await;
+    assert_eq!(r_feat.status, StatusCode::OK);
+    assert!(r_feat.body.starts_with(b"\x89PNG"));
+
+    let stats_get = Box::pin(get_ok_json(&engine, &format!("/mosaic/part_s2/statistics?{filter_qs}&expression=ndvi&max_size=64"))).await;
+    assert!((stats_get["b1"]["mean"].as_f64().unwrap() - (-0.5)).abs() < 1e-4);
+
+    let (st, stats_post) = Box::pin(post_json(&engine, &format!("/mosaic/part_s2/statistics?{filter_qs}&expression=(nir-red)/(nir%2Bred)&max_size=64"), &poly)).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(bbox_png.starts_with(b"\x89PNG"));
+    assert!((stats_post["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap() - 0.5).abs() < 1e-4);
 
-    let poly = serde_json::json!({
-        "type": "Feature",
-        "geometry": {
-            "type": "Polygon",
-            "coordinates": [[[-2.0, -2.0], [2.0, -2.0], [2.0, 2.0], [-2.0, 2.0], [-2.0, -2.0]]]
-        },
-        "properties": {}
-    });
-    let (st, feat_png) = post_req(
-        format!("/mosaic/part_s2/feature/32x32.png?{filter_qs}&expression=ndvi&colormap_name=viridis&rescale=-1,1"),
-        poly.clone(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert!(feat_png.starts_with(b"\x89PNG"));
-
-    let (st, _, stats_get_body) = get_req(format!(
-        "/mosaic/part_s2/statistics?{filter_qs}&expression=ndvi&max_size=64"
-    ))
-    .await;
-    assert_eq!(st, StatusCode::OK, "GET /statistics failed: {}", String::from_utf8_lossy(&stats_get_body));
-    let stats_get: Value = serde_json::from_slice(&stats_get_body).unwrap();
-    let mean_get = stats_get["b1"]["mean"].as_f64().unwrap();
-    assert!((mean_get - (-0.5)).abs() < 1e-4, "expected mean -0.5, got {mean_get}");
-
-    let (st, stats_post_body) = post_req(
-        format!("/mosaic/part_s2/statistics?{filter_qs}&expression=(nir-red)/(nir%2Bred)&max_size=64"),
-        poly,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "POST /statistics failed: {}", String::from_utf8_lossy(&stats_post_body));
-    let stats_post: Value = serde_json::from_slice(&stats_post_body).unwrap();
-    let mean_post = stats_post["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap();
-    assert!((mean_post - 0.5).abs() < 1e-4, "expected mean 0.5, got {mean_post}");
-
-    // Verify May partition and cloudy June RowGroup were completely pruned!
     assert_eq!(may_hits.load(Ordering::Relaxed), 0, "May partition must be pruned across all HTTP routes");
     assert_eq!(cloudy_rg_hits.load(Ordering::Relaxed), 0, "Cloudy June RG0 must be pruned by CQL2 ColumnStats");
-
     srv.abort();
 }
