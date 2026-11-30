@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence, Union
+from typing import Any, Iterable, Mapping, Sequence, Union, overload
 import numpy as np
 from numpy.typing import NDArray
 
 __version__: str
 
-ReaderType = Union["CogReader", "ZarrReader", "StacReader", "MosaicReader"]
+ReaderType = Union["DatasetReader", "CogReader", "ZarrReader", "StacReader", "MosaicReader"]
 
 class Context:
     def __init__(
@@ -138,7 +138,7 @@ class Table:
     def column_names(self) -> list[str]: ...
     def __len__(self) -> int: ...
 
-class CogReader:
+class DatasetReader:
     def info(self) -> dict[str, Any]: ...
     def read(
         self,
@@ -164,6 +164,19 @@ class CogReader:
         nodata: float | None = None,
         ortho_dem: str | None = None,
     ) -> RasterArray: ...
+    def render(
+        self,
+        geobox: GeoBox,
+        format: str = "png",
+        bands: Sequence[int] | None = None,
+        expression: str | None = None,
+        resample: str = "bilinear",
+        rescale: tuple[float, float] | None = None,
+        colormap: str | None = None,
+        unscale: bool = False,
+        nodata: float | None = None,
+        ortho_dem: str | None = None,
+    ) -> bytes: ...
     def render_tile(
         self,
         z: int,
@@ -179,6 +192,7 @@ class CogReader:
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
+        ortho_dem: str | None = None,
     ) -> bytes: ...
     def read_batch(
         self,
@@ -197,111 +211,26 @@ class CogReader:
         lat: float,
         unscale: bool = False,
         nodata: float | None = None,
+        ortho_dem: str | None = None,
     ) -> dict[str, Any]: ...
-
-class ZarrReader:
-    def info(self) -> dict[str, Any]: ...
-    def read(
+    def statistics(
         self,
-        geobox: GeoBox,
         bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
+        max_size: int = 1024,
+        percentiles: Sequence[float] | None = None,
+        histogram_bins: int | None = None,
+        categorical: bool = False,
+        resample: str = "nearest",
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
-    ) -> RasterArray: ...
-    def read_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> RasterArray: ...
-    def render_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        format: str = "png",
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        rescale: tuple[float, float] | None = None,
-        colormap: str | None = None,
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> bytes: ...
-    def read_batch(
-        self,
-        geoboxes: Sequence[GeoBox],
-        max_concurrency: int = 32,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> list[RasterArray]: ...
+    ) -> dict[str, dict[str, Any]]: ...
 
-class StacReader:
-    def info(self) -> dict[str, Any]: ...
-    def read(
-        self,
-        geobox: GeoBox,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-        ortho_dem: str | None = None,
-    ) -> RasterArray: ...
-    def read_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> RasterArray: ...
-    def render_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        format: str = "png",
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        rescale: tuple[float, float] | None = None,
-        colormap: str | None = None,
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> bytes: ...
-    def read_batch(
-        self,
-        geoboxes: Sequence[GeoBox],
-        max_concurrency: int = 32,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> list[RasterArray]: ...
+class CogReader(DatasetReader): ...
+
+class ZarrReader(DatasetReader): ...
+
+class StacReader(DatasetReader): ...
 
 class Catalog:
     def search(
@@ -314,7 +243,7 @@ class Catalog:
         limit: int | None = None,
     ) -> Table: ...
 
-class MosaicReader:
+class MosaicReader(DatasetReader):
     def __init__(
         self,
         catalog: Catalog,
@@ -326,56 +255,6 @@ class MosaicReader:
         max_scenes: int = 64,
         ctx: Context | None = None,
     ) -> None: ...
-    def info(self) -> dict[str, Any]: ...
-    def read(
-        self,
-        geobox: GeoBox,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-        ortho_dem: str | None = None,
-    ) -> RasterArray: ...
-    def read_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> RasterArray: ...
-    def render_tile(
-        self,
-        z: int,
-        x: int,
-        y: int,
-        tms: str = "WebMercatorQuad",
-        tile_size: int = 256,
-        format: str = "png",
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        rescale: tuple[float, float] | None = None,
-        colormap: str | None = None,
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> bytes: ...
-    def read_batch(
-        self,
-        geoboxes: Sequence[GeoBox],
-        max_concurrency: int = 32,
-        bands: Sequence[int] | None = None,
-        expression: str | None = None,
-        resample: str = "bilinear",
-        unscale: bool = False,
-        nodata: float | None = None,
-    ) -> list[RasterArray]: ...
 
 def open_cog(
     url_or_bytes: str | bytes | bytearray | memoryview,
@@ -386,6 +265,7 @@ def open_zarr(
     url: str,
     variable: str | None = None,
     group: str | None = None,
+    sel: Sequence[str] | None = None,
     ctx: Context | None = None,
 ) -> ZarrReader: ...
 
@@ -402,9 +282,22 @@ def open_catalog(
     ctx: Context | None = None,
 ) -> Catalog: ...
 
+@overload
 def read_batch(
     reader: ReaderType,
     geoboxes: Sequence[GeoBox],
+    max_concurrency: int = 32,
+    bands: Sequence[int] | None = None,
+    expression: str | None = None,
+    resample: str = "bilinear",
+    unscale: bool = False,
+    nodata: float | None = None,
+    ortho_dem: str | None = None,
+) -> list[RasterArray]: ...
+@overload
+def read_batch(
+    reader: Iterable[tuple[ReaderType, GeoBox]],
+    geoboxes: None = None,
     max_concurrency: int = 32,
     bands: Sequence[int] | None = None,
     expression: str | None = None,

@@ -37,6 +37,7 @@ fn _cogzilla(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<geobox::PyGeoBox>()?;
     m.add_class::<geobox::PyTms>()?;
     m.add_class::<raster::PyRasterArray>()?;
+    m.add_class::<readers::PyDatasetReader>()?;
     m.add_class::<readers::PyCogReader>()?;
     m.add_class::<readers::PyZarrReader>()?;
     m.add_class::<readers::PyStacReader>()?;

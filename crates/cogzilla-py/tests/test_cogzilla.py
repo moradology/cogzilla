@@ -401,3 +401,111 @@ def test_burn_zones_arrow_c_stream_soundness():
     assert hasattr(non_struct, "__arrow_c_stream__")
     with pytest.raises(ValueError, match=r"\+s"):
         cogzilla.burn_zones(gbox, non_struct, attribute="class_id", mode="class_id")
+
+
+def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
+    """Verify uniform DatasetReader methods across CogReader, StacReader, MosaicReader, and ZarrReader."""
+    import json
+
+    raw = _make_minimal_geotiff_bytes(16, 16, fill=64)
+    tif_path = tmp_path / "sample.tif"
+    tif_path.write_bytes(raw)
+
+    ctx = cogzilla.Context(cache_mb=16)
+    cog = cogzilla.open_cog(raw, ctx=ctx)
+    stac = cogzilla.open_stac(
+        {
+            "type": "Feature",
+            "id": "item-1",
+            "bbox": [0.0, 0.0, 16.0, 16.0],
+            "assets": {"data": {"href": str(tif_path)}},
+        },
+        assets=["data"],
+        ctx=ctx,
+    )
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(
+        json.dumps([
+            {
+                "id": "s1",
+                "href": str(tif_path),
+                "bbox": [0.0, 0.0, 16.0, 16.0],
+                "assets": {"data": {"href": str(tif_path)}},
+            }
+        ])
+    )
+    cat = cogzilla.open_catalog(str(cat_path), ctx=ctx)
+    mosaic = cogzilla.MosaicReader(cat, assets=["data"], ctx=ctx)
+
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=8, height=8)
+    for reader in (cog, stac, mosaic):
+        assert isinstance(reader, cogzilla.DatasetReader)
+        pt = reader.point(8.0, 8.0)
+        assert pt["values"][0] == pytest.approx(64.0, abs=1e-4)
+        stats = reader.statistics()
+        assert len(stats) >= 1
+        first_band = next(iter(stats.values()))
+        assert first_band["mean"] == pytest.approx(64.0, abs=1e-4)
+        png = reader.render(gbox, format="png", resample="nearest")
+        assert png.startswith(b"\x89PNG")
+        # ortho_dem=None accepted consistently on read, read_tile, and read_batch
+        assert reader.read(gbox, resample="nearest", ortho_dem=None).shape == (1, 8, 8)
+        assert len(reader.read_batch([gbox], resample="nearest", ortho_dem=None)) == 1
+
+    # Module-level read_batch supports (reader, geobox) pairs
+    pair_batch = cogzilla.read_batch([(cog, gbox), (stac, gbox)], resample="nearest")
+    assert len(pair_batch) == 2
+    assert int(pair_batch[0].data[0, 2, 2]) == 64
+    assert int(pair_batch[1].data[0, 2, 2]) == 64
+
+
+def test_open_zarr_sel_point_statistics_render(tmp_path):
+    """Verify open_zarr(..., sel=...) selects the requested slice and exposes point/statistics/render."""
+    import json
+
+    zroot = tmp_path / "temporal.zarr"
+    for sub in ("time", "x", "y", "temp"):
+        (zroot / sub).mkdir(parents=True, exist_ok=True)
+    zmeta = {
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {},
+            "time/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": None, "fill_value": None, "order": "C", "filters": None,
+            },
+            "time/.zattrs": {"_ARRAY_DIMENSIONS": ["time"]},
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": None, "fill_value": None, "order": "C", "filters": None,
+            },
+            "x/.zattrs": {"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude"},
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": None, "fill_value": None, "order": "C", "filters": None,
+            },
+            "y/.zattrs": {"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude"},
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
+                "dtype": "<f4", "compressor": None, "fill_value": "NaN", "order": "C", "filters": None,
+            },
+            "temp/.zattrs": {"_ARRAY_DIMENSIONS": ["time", "y", "x"]},
+        },
+    }
+    (zroot / ".zmetadata").write_text(json.dumps(zmeta))
+    (zroot / "time" / "0").write_bytes(np.array([0.0, 1.0, 2.0, 3.0], dtype="<f8").tobytes())
+    (zroot / "x" / "0").write_bytes(np.array([0.5, 1.5, 2.5, 3.5], dtype="<f8").tobytes())
+    (zroot / "y" / "0").write_bytes(np.array([3.5, 2.5, 1.5, 0.5], dtype="<f8").tobytes())
+    c0 = np.concatenate([np.full(16, 10.0 + 10.0 * t, dtype="<f4") for t in (0, 1)])
+    c1 = np.concatenate([np.full(16, 10.0 + 10.0 * t, dtype="<f4") for t in (2, 3)])
+    (zroot / "temp" / "0.0.0").write_bytes(c0.tobytes())
+    (zroot / "temp" / "1.0.0").write_bytes(c1.tobytes())
+
+    ds = cogzilla.open_zarr(str(zroot), variable="temp", sel=["time=2"])
+    assert isinstance(ds, cogzilla.DatasetReader)
+    assert isinstance(ds, cogzilla.ZarrReader)
+    assert ds.point(2.0, 2.0)["values"][0] == pytest.approx(30.0, abs=1e-4)
+    assert ds.statistics()["b1"]["mean"] == pytest.approx(30.0, abs=1e-4)
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
+    assert ds.render(gbox, format="png").startswith(b"\x89PNG")

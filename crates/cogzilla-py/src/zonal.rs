@@ -26,9 +26,7 @@ use crate::context::{PyContext, resolve_context};
 use crate::error::{io_err, tiler_err};
 use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
-use crate::readers::{
-    PyCogReader, PyMosaicReader, PyStacReader, PyZarrReader, build_read_opts,
-};
+use crate::readers::{PyDatasetReader, build_read_opts};
 
 /// Convert a [`serde_json::Value`] into a native Python object (`None`, `bool`, `int`, `float`,
 /// `str`, `list`, `dict`).
@@ -773,39 +771,17 @@ pub fn zonal_stats(
     let tiler = context.tiler().map_err(PyValueError::new_err)?;
     let store = tiler.store.clone();
 
-    let records = if let Ok(cog) = ds.extract::<PyRef<'_, PyCogReader>>() {
-        let reader = Arc::new(cog.reader.clone());
-        context.run_gil_free(
-            py,
-            run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
-            tiler_err,
-        )?
-    } else if let Ok(zarr) = ds.extract::<PyRef<'_, PyZarrReader>>() {
-        let reader = Arc::clone(&zarr.reader);
-        context.run_gil_free(
-            py,
-            run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
-            tiler_err,
-        )?
-    } else if let Ok(stac) = ds.extract::<PyRef<'_, PyStacReader>>() {
-        let reader = Arc::clone(&stac.reader);
-        context.run_gil_free(
-            py,
-            run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
-            tiler_err,
-        )?
-    } else if let Ok(mosaic) = ds.extract::<PyRef<'_, PyMosaicReader>>() {
-        let reader = Arc::clone(&mosaic.reader);
-        context.run_gil_free(
-            py,
-            run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
-            tiler_err,
-        )?
-    } else {
-        return Err(PyValueError::new_err(
+    let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {
+        PyValueError::new_err(
             "ds must be a CogReader, ZarrReader, StacReader, or MosaicReader",
-        ));
-    };
+        )
+    })?;
+    let reader = Arc::new(reader_ref.reader.clone());
+    let records = context.run_gil_free(
+        py,
+        run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
+        tiler_err,
+    )?;
 
     let rows: Vec<serde_json::Map<String, serde_json::Value>> = records
         .into_iter()
