@@ -14,6 +14,7 @@ use crate::array_type::{astype, wider_type};
 use crate::stac::server_helpers::expression_parts;
 
 pub use super::parsing::GEOTIFF_CONTENT_TYPE;
+pub use crate::encode::png_of_16_bits;
 
 /// Number of non-alpha data bands in a TIFF IFD.
 pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
@@ -342,50 +343,6 @@ pub fn wrap_geotiff_fmt(
     }
 }
 
-pub fn png_of_16_bits(
-    values: &[f32],
-    bands: usize,
-    width: usize,
-    height: usize,
-    alpha: bool,
-) -> Bytes {
-    let pixels = width * height;
-    let samples = bands + usize::from(alpha);
-    let mut rows = Vec::with_capacity(height * (1 + width * samples * 2));
-    for row in 0..height {
-        rows.push(0);
-        for i in row * width..(row + 1) * width {
-            let mut there = false;
-            for band in 0..bands {
-                let v = values.get(band * pixels + i).copied().unwrap_or(f32::NAN);
-                there |= !v.is_nan();
-                let sample = if v.is_nan() {
-                    0u16
-                } else {
-                    v.round().clamp(0.0, 65535.0) as u16
-                };
-                rows.extend_from_slice(&sample.to_be_bytes());
-            }
-            if alpha {
-                rows.extend_from_slice(&(if there { u16::MAX } else { 0 }).to_be_bytes());
-            }
-        }
-    }
-    let colour_type = match samples {
-        1 => 0,
-        2 => 4,
-        3 => 2,
-        _ => 6,
-    };
-    cogzilla_kernel::png_fast::encode_filtered_png_depth(
-        width as u32,
-        height as u32,
-        colour_type,
-        16,
-        &rows,
-    )
-}
-
 pub fn item_stack_names(
     names: &[String],
     bands: &[u16],
@@ -440,32 +397,14 @@ pub fn array_in_its_type_rounded(
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     let Some(kind) = kind else { return data };
-    let tif = data.starts_with(b"II*\0") || data.starts_with(b"II+\0");
-    let typed = match rounding {
-        None if tif => cogzilla_kernel::geotiff::retype_f32_geotiff_with_options(
-            &data,
-            kind,
-            mask,
-            nodata_fill,
-            |v| v,
-            tiff_options,
-        ),
-        None => cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, |v| v),
-        Some(round) => {
-            let prepare = |v: f64| astype(kind, round(v));
-            if tif {
-                cogzilla_kernel::geotiff::retype_f32_geotiff_with_options(
-                    &data,
-                    kind,
-                    mask,
-                    nodata_fill,
-                    prepare,
-                    tiff_options,
-                )
-            } else {
-                cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
-            }
-        }
+    let prepare = |v: f64| match rounding {
+        Some(round) => astype(kind, round(v)),
+        None => v,
+    };
+    let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+        cogzilla_kernel::geotiff::retype_f32_geotiff_with_options(&data, kind, mask, nodata_fill, prepare, tiff_options)
+    } else {
+        cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
     };
     typed.unwrap_or(data)
 }

@@ -1,6 +1,6 @@
 //! Evaluation of [`BandAlgorithm`] over `f64` raster planes.
 
-use cogzilla_kernel::{ColormapName, PansharpenMethod, PansharpenParams};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, PansharpenMethod, PansharpenParams};
 
 use super::algorithms::BandAlgorithm;
 
@@ -28,8 +28,10 @@ impl BandAlgorithm {
                 .collect()
         };
         let one = |plane: Vec<f64>, name: &str| Ok((vec![plane], vec![name.to_string()]));
+        let rgb_names = |a: &str, b: &str, c: &str| vec![a.into(), b.into(), c.into()];
         let byte = |v: f64| if v.is_nan() { v } else { (v.trunc() as i64).rem_euclid(256) as f64 };
-        let luma = |i: usize| bands[0][i] * 299.0 / 1000.0 + bands[1][i] * 587.0 / 1000.0 + bands[2][i] * 114.0 / 1000.0;
+        let luma = |i: usize| bands[0][i] * 0.299 + bands[1][i] * 0.587 + bands[2][i] * 0.114;
+
         match self {
             Self::Min => one(across(&|v| v.iter().copied().fold(f64::INFINITY, f64::min)), "min"),
             Self::Max => one(across(&|v| v.iter().copied().fold(f64::NEG_INFINITY, f64::max)), "max"),
@@ -76,36 +78,39 @@ impl BandAlgorithm {
                     Self::Floor => v.floor(),
                     _ => v,
                 };
-                let out = bands.into_iter().map(|b| b.into_iter().map(|v| byte(round(v))).collect()).collect();
-                Ok((out, Vec::new()))
+                Ok((bands.into_iter().map(|b| b.into_iter().map(|v| byte(round(v))).collect()).collect(), Vec::new()))
             }
             Self::Terrarium => {
                 let data: Vec<f64> = bands[0].iter().map(|v| (v + 32768.0).clamp(0.0, 65535.0)).collect();
-                let r = data.iter().map(|d| byte(d / 256.0)).collect();
-                let g = data.iter().map(|d| byte(d % 256.0)).collect();
-                let b = data.iter().map(|d| byte((d * 256.0) % 256.0)).collect();
-                Ok((vec![r, g, b], ["terranium_r", "terranium_g", "terranium_b"].map(String::from).to_vec()))
+                let planes = vec![
+                    data.iter().map(|d| byte(d / 256.0)).collect(),
+                    data.iter().map(|d| byte(d % 256.0)).collect(),
+                    data.iter().map(|d| byte((d * 256.0) % 256.0)).collect(),
+                ];
+                Ok((planes, rgb_names("terranium_r", "terranium_g", "terranium_b")))
             }
             Self::TerrainRgb { interval, baseval } => {
                 let data: Vec<f64> = bands[0].iter().map(|v| ((v - baseval) / interval).round_ties_even()).collect();
-                let (lo, hi) = data.iter().filter(|v| !v.is_nan()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+                let (lo, hi) = data
+                    .iter()
+                    .filter(|v| !v.is_nan())
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
                 if hi - lo > 256f64.powi(3) {
                     return Err(format!("Data of {} larger than 256 ** 3", hi - lo));
                 }
                 let part = |shift: u32| data.iter().map(|d| if d.is_nan() { *d } else { f64::from(((*d as i32) >> shift) & 0xFF) }).collect();
-                Ok((vec![part(16), part(8), part(0)], ["terrain_r", "terrain_g", "terrain_b"].map(String::from).to_vec()))
+                Ok((vec![part(16), part(8), part(0)], rgb_names("terrain_r", "terrain_g", "terrain_b")))
             }
             Self::Hillshade { azimuth, altitude, buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;
-                let (azimuth, altitude) = ((360.0 - azimuth).to_radians(), altitude.to_radians());
-                let shaded: Vec<f64> = down
+                let (az, alt) = ((360.0 - azimuth).to_radians(), altitude.to_radians());
+                let shaded = down
                     .iter()
                     .zip(&across)
                     .map(|(x, y)| {
                         let (x, y) = (x * z, y * z);
                         let slope = std::f64::consts::FRAC_PI_2 - (x * x + y * y).sqrt().atan();
-                        let aspect = (-x).atan2(y);
-                        let shade = altitude.sin() * slope.sin() + altitude.cos() * slope.cos() * (azimuth - aspect).cos();
+                        let shade = alt.sin() * slope.sin() + alt.cos() * slope.cos() * (az - (-x).atan2(y)).cos();
                         let v = 255.0 * (shade + 1.0) / 2.0;
                         if v < 0.0 { 0.0 } else { v.trunc() }
                     })
@@ -114,30 +119,21 @@ impl BandAlgorithm {
             }
             Self::MultidirectionalHillshade { altitude, buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;
-                let alt = altitude.to_radians();
-                let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
-                let shaded: Vec<f64> = down
+                let (sin_alt, cos_alt) = (altitude.to_radians().sin(), altitude.to_radians().cos());
+                let shaded = down
                     .iter()
                     .zip(&across)
                     .map(|(gy, gx)| {
-                        let nx = -gx * z;
-                        let ny = gy * z;
+                        let (nx, ny) = (-gx * z, gy * z);
                         let r_sq = nx * nx + ny * ny;
                         if !r_sq.is_finite() {
                             return f64::NAN;
                         }
                         let weighted_p = if r_sq > 1e-24 {
                             let s2 = std::f64::consts::FRAC_1_SQRT_2;
-                            let inv_r_sq = 1.0 / r_sq;
-                            let p0 = -s2 * (nx + ny);
-                            let p1 = -nx;
-                            let p2 = s2 * (ny - nx);
-                            let p3 = ny;
-                            let w0 = 1.0 - p0 * p0 * inv_r_sq;
-                            let w1 = 1.0 - p1 * p1 * inv_r_sq;
-                            let w2 = 1.0 - p2 * p2 * inv_r_sq;
-                            let w3 = 1.0 - p3 * p3 * inv_r_sq;
-                            0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
+                            let inv = 1.0 / r_sq;
+                            let ps = [-s2 * (nx + ny), -nx, s2 * (ny - nx), ny];
+                            0.5 * ps.iter().map(|&p| (1.0 - p * p * inv) * p).sum::<f64>()
                         } else {
                             0.0
                         };
@@ -148,25 +144,15 @@ impl BandAlgorithm {
                 one(crop(shaded, width, height, *buffer), "multidirectional_hillshade")
             }
             Self::ShadedRelief {
-                azimuth,
-                altitude,
-                buffer,
-                z,
-                blend_intensity,
-                multidirectional,
-                minz,
-                maxz,
-                cast_shadows,
-                ambient_svf,
-                shadow_radius,
-                penumbra_deg,
+                azimuth, altitude, buffer, z, blend_intensity, multidirectional,
+                minz, maxz, cast_shadows, ambient_svf, shadow_radius, penumbra_deg,
             } => {
                 if width < 2 || height < 2 {
                     return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
                 }
                 let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*minz as f32, *maxz as f32);
-                let alg = cogzilla_kernel::DemAlgorithm::ShadedRelief {
+                let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
                     altitude_deg: *altitude as f32,
                     z_factor: *z as f32,
@@ -178,74 +164,44 @@ impl BandAlgorithm {
                     penumbra_deg: *penumbra_deg as f32,
                 };
                 let plane = &bands[0];
-                let mut r_plane = Vec::with_capacity(len);
-                let mut g_plane = Vec::with_capacity(len);
-                let mut b_plane = Vec::with_capacity(len);
-                if alg.uses_horizon_lighting() {
+                let rgba: Vec<[u8; 4]> = if alg.uses_horizon_lighting() {
                     let r = alg.halo_pixels().max(1) as usize;
                     let padded = pad_f64_to_f32(plane, width, height, r);
-                    let dx_m = pixel.0.abs().max(1e-9) as f32;
-                    let dy_m = pixel.1.abs().max(1e-9) as f32;
-                    let rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                        &padded, width, height, r, dx_m, dy_m, *minz as f32, inv, lut, None, alg, false,
-                    );
-                    for px in rgba {
-                        if px[3] == 0 {
-                            r_plane.push(f64::NAN);
-                            g_plane.push(f64::NAN);
-                            b_plane.push(f64::NAN);
-                        } else {
-                            r_plane.push(f64::from(px[0]));
-                            g_plane.push(f64::from(px[1]));
-                            b_plane.push(f64::from(px[2]));
-                        }
-                    }
+                    cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &padded, width, height, r,
+                        pixel.0.abs().max(1e-9) as f32, pixel.1.abs().max(1e-9) as f32,
+                        *minz as f32, inv, lut, None, alg, false,
+                    )
                 } else {
-                    let at_opt = |r: isize, c: isize| -> f32 {
+                    let at = |r: isize, c: isize| -> f32 {
                         if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
                             plane[r as usize * width + c as usize] as f32
                         } else {
                             f32::NAN
                         }
                     };
-                    for r in 0..height as isize {
-                        for c in 0..width as isize {
-                            let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                                at_opt(r - 1, c),
-                                at_opt(r, c - 1),
-                                at_opt(r, c),
-                                at_opt(r, c + 1),
-                                at_opt(r + 1, c),
-                                *minz as f32,
-                                inv,
-                                lut,
-                                None,
-                                alg,
-                            );
-                            if px[3] == 0 {
-                                r_plane.push(f64::NAN);
-                                g_plane.push(f64::NAN);
-                                b_plane.push(f64::NAN);
-                            } else {
-                                r_plane.push(f64::from(px[0]));
-                                g_plane.push(f64::from(px[1]));
-                                b_plane.push(f64::from(px[2]));
-                            }
-                        }
+                    (0..height as isize)
+                        .flat_map(|r| (0..width as isize).map(move |c| {
+                            cogzilla_kernel::eval_shaded_relief_pixel(
+                                at(r - 1, c), at(r, c - 1), at(r, c), at(r, c + 1), at(r + 1, c),
+                                *minz as f32, inv, lut, None, alg,
+                            )
+                        }))
+                        .collect()
+                };
+                let mut out = [Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len)];
+                for px in rgba {
+                    let vals = if px[3] == 0 { [f64::NAN; 3] } else { [px[0], px[1], px[2]].map(f64::from) };
+                    for (dst, v) in out.iter_mut().zip(vals) {
+                        dst.push(v);
                     }
                 }
-                Ok((
-                    vec![
-                        crop(r_plane, width, height, *buffer),
-                        crop(g_plane, width, height, *buffer),
-                        crop(b_plane, width, height, *buffer),
-                    ],
-                    ["shaded_relief_r", "shaded_relief_g", "shaded_relief_b"].map(String::from).to_vec(),
-                ))
+                let planes = out.into_iter().map(|p| crop(p, width, height, *buffer)).collect();
+                Ok((planes, rgb_names("shaded_relief_r", "shaded_relief_g", "shaded_relief_b")))
             }
             Self::Slope { buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;
-                let slope: Vec<f64> = down
+                let slope = down
                     .iter()
                     .zip(&across)
                     .map(|(x, y)| {
@@ -257,7 +213,7 @@ impl BandAlgorithm {
             }
             Self::Aspect { buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;
-                let aspect: Vec<f64> = down
+                let aspect = down
                     .iter()
                     .zip(&across)
                     .map(|(y, x)| {
@@ -274,15 +230,8 @@ impl BandAlgorithm {
             Self::Curvature { kind, buffer, z } => {
                 let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
                 let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
-                let curv = eval_dem_3x3_f64(
-                    &bands[0],
-                    width,
-                    height,
-                    inv_dx,
-                    inv_dy,
-                    cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 },
-                );
-                one(crop(curv, width, height, *buffer), "curvature")
+                let alg = cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 };
+                one(crop(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, alg), width, height, *buffer), "curvature")
             }
             Self::Tri | Self::Roughness | Self::Tpi { radius: 1 } => {
                 let (alg, label) = match self {
@@ -293,55 +242,30 @@ impl BandAlgorithm {
                 one(eval_dem_3x3_f64(&bands[0], width, height, 1.0, 1.0, alg), label)
             }
             Self::Tpi { radius } => {
-                let r = *radius;
+                let padded = pad_f64_to_f32(&bands[0], width, height, *radius);
+                one(f32_plane_to_f64(cogzilla_kernel::eval_tpi_windowed(&padded, width, height, *radius)), "tpi")
+            }
+            Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } => {
+                let (r, alg, label) = match self {
+                    Self::Svf { radius, directions, z } => {
+                        let r = (*radius).clamp(8, 64);
+                        (r, cogzilla_raster::DemAlgorithm::Svf { radius: r as u8, directions: (*directions).clamp(4, 32) as u8, z_factor: *z as f32 }, "svf")
+                    }
+                    Self::Openness { kind, radius, directions, z } => {
+                        let r = (*radius).clamp(8, 64);
+                        (r, cogzilla_raster::DemAlgorithm::Openness { kind: *kind, radius: r as u8, directions: (*directions).clamp(4, 32) as u8, z_factor: *z as f32 }, "openness")
+                    }
+                    Self::Shadows { azimuth, altitude, radius, z, penumbra_deg } => {
+                        let r = (*radius).clamp(8, 64);
+                        (r, cogzilla_raster::DemAlgorithm::Shadows { azimuth_deg: *azimuth as f32, altitude_deg: *altitude as f32, radius: r as u8, z_factor: *z as f32, penumbra_deg: *penumbra_deg as f32 }, "shadows")
+                    }
+                    _ => unreachable!(),
+                };
                 let padded = pad_f64_to_f32(&bands[0], width, height, r);
-                let out_f32 = cogzilla_kernel::eval_tpi_windowed(&padded, width, height, r);
-                one(f32_plane_to_f64(out_f32), "tpi")
-            }
-            Self::Svf { radius, directions, z } => {
-                let r = (*radius).clamp(8, 64);
-                one(
-                    eval_horizon_f64(
-                        &bands[0], width, height, r, pixel,
-                        cogzilla_raster::DemAlgorithm::Svf {
-                            radius: r as u8,
-                            directions: (*directions).clamp(4, 32) as u8,
-                            z_factor: *z as f32,
-                        },
-                    ),
-                    "svf",
-                )
-            }
-            Self::Openness { kind, radius, directions, z } => {
-                let r = (*radius).clamp(8, 64);
-                one(
-                    eval_horizon_f64(
-                        &bands[0], width, height, r, pixel,
-                        cogzilla_raster::DemAlgorithm::Openness {
-                            kind: *kind,
-                            radius: r as u8,
-                            directions: (*directions).clamp(4, 32) as u8,
-                            z_factor: *z as f32,
-                        },
-                    ),
-                    "openness",
-                )
-            }
-            Self::Shadows { azimuth, altitude, radius, z, penumbra_deg } => {
-                let r = (*radius).clamp(8, 64);
-                one(
-                    eval_horizon_f64(
-                        &bands[0], width, height, r, pixel,
-                        cogzilla_raster::DemAlgorithm::Shadows {
-                            azimuth_deg: *azimuth as f32,
-                            altitude_deg: *altitude as f32,
-                            radius: r as u8,
-                            z_factor: *z as f32,
-                            penumbra_deg: *penumbra_deg as f32,
-                        },
-                    ),
-                    "shadows",
-                )
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded, width, height, r, pixel.0.abs().max(1e-9) as f32, pixel.1.abs().max(1e-9) as f32, alg,
+                );
+                one(f32_plane_to_f64(out_f32), label)
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
@@ -356,18 +280,17 @@ impl BandAlgorithm {
                         [0.0; 3]
                     } else {
                         let at = ((v.clamp(*minz, *maxz) - minz) / (maxz - minz) * 254.0 + 1.0).trunc();
-                        let c = lut[(at as i64).rem_euclid(256) as usize];
-                        c.map(f64::from)
+                        lut[(at as i64).rem_euclid(256) as usize].map(f64::from)
                     };
                     for (band, value) in out.iter_mut().zip(rgb) {
                         band.push(value);
                     }
                 }
-                Ok((out, ["contours_r", "contours_g", "contours_b"].map(String::from).to_vec()))
+                Ok((out, rgb_names("contours_r", "contours_g", "contours_b")))
             }
             Self::Speckle(alg) => {
                 let buf = alg.halo_pixels();
-                let out: Vec<Vec<f64>> = bands
+                let out = bands
                     .into_iter()
                     .map(|band| cogzilla_kernel::speckle_filter_plane_f64_cropped(&band, width, height, buf, *alg))
                     .collect();
@@ -381,23 +304,21 @@ impl BandAlgorithm {
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
                 for i in 0..len {
                     let (r, g, b) = (bands[0][i], bands[1][i], bands[2][i]);
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        for band in &mut out {
-                            band.push(f64::NAN);
-                        }
+                    let vals = if r.is_nan() && g.is_nan() && b.is_nan() {
+                        [f64::NAN; 3]
                     } else {
-                        let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_f32(
+                        cogzilla_kernel::lupton_rgb_f32(
                             if r.is_nan() { 0.0 } else { r as f32 },
                             if g.is_nan() { 0.0 } else { g as f32 },
                             if b.is_nan() { 0.0 } else { b as f32 },
                             &p,
-                        );
-                        out[0].push(f64::from(ru));
-                        out[1].push(f64::from(gu));
-                        out[2].push(f64::from(bu));
+                        ).map(f64::from)
+                    };
+                    for (band, v) in out.iter_mut().zip(vals) {
+                        band.push(v);
                     }
                 }
-                Ok((out, ["lupton_r", "lupton_g", "lupton_b"].map(String::from).to_vec()))
+                Ok((out, rgb_names("lupton_r", "lupton_g", "lupton_b")))
             }
             Self::Pansharpen { method, weights, hpm_ratio } => {
                 if n != 4 && n != 5 {
@@ -408,54 +329,28 @@ impl BandAlgorithm {
                 if let Some(r) = *hpm_ratio {
                     params = params.with_hpm_ratio(r);
                 }
+                let names = rgb_names("pansharpen_r", "pansharpen_g", "pansharpen_b");
                 if *method == PansharpenMethod::Hpm {
                     let halo = params.hpm_halo();
-                    let out_w = width.saturating_sub(2 * halo);
-                    let out_h = height.saturating_sub(2 * halo);
-                    let crop_f32 = |band: &[f64]| -> Vec<f32> {
-                        let mut out = Vec::with_capacity(out_w * out_h);
-                        for y in halo..halo + out_h {
-                            let row = y * width;
-                            for x in halo..halo + out_w {
-                                out.push(band[row + x] as f32);
-                            }
-                        }
-                        out
-                    };
-                    let r_ms = crop_f32(&bands[0]);
-                    let g_ms = crop_f32(&bands[1]);
-                    let b_ms = crop_f32(&bands[2]);
-                    let nir_ms = has_nir.then(|| crop_f32(&bands[3]));
-                    let pan_pad: Vec<f32> = bands[n - 1].iter().map(|&v| v as f32).collect();
-                    let out_len = out_w * out_h;
-                    let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_len], vec![f32::NAN; out_len], vec![f32::NAN; out_len]);
-                    cogzilla_kernel::pansharpen_hpm_strip(
-                        &r_ms, &g_ms, &b_ms, nir_ms.as_deref(), &pan_pad,
-                        out_w, out_h, halo, &params, &mut ro, &mut go, &mut bo,
-                    );
-                    return Ok((
-                        vec![
-                            ro.into_iter().map(f64::from).collect(),
-                            go.into_iter().map(f64::from).collect(),
-                            bo.into_iter().map(f64::from).collect(),
-                        ],
-                        ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec(),
-                    ));
+                    let (out_w, out_h) = (width.saturating_sub(2 * halo), height.saturating_sub(2 * halo));
+                    let crop_f32 = |band: Vec<f64>| crop(band, width, height, halo).into_iter().map(|v| v as f32).collect::<Vec<_>>();
+                    let mut it = bands.into_iter();
+                    let (r_ms, g_ms, b_ms) = (crop_f32(it.next().unwrap()), crop_f32(it.next().unwrap()), crop_f32(it.next().unwrap()));
+                    let nir_ms = has_nir.then(|| crop_f32(it.next().unwrap()));
+                    let pan_pad: Vec<f32> = it.next().unwrap().into_iter().map(|v| v as f32).collect();
+                    let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h]);
+                    cogzilla_kernel::pansharpen_hpm_strip(&r_ms, &g_ms, &b_ms, nir_ms.as_deref(), &pan_pad, out_w, out_h, halo, &params, &mut ro, &mut go, &mut bo);
+                    return Ok((vec![f32_plane_to_f64(ro), f32_plane_to_f64(go), f32_plane_to_f64(bo)], names));
                 }
-                let mut r_out = vec![f64::NAN; len];
-                let mut g_out = vec![f64::NAN; len];
-                let mut b_out = vec![f64::NAN; len];
+                let (mut r_out, mut g_out, mut b_out) = (vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]);
                 for i in 0..len {
-                    let nir = if has_nir { Some(bands[3][i] as f32) } else { None };
-                    let pan = bands[n - 1][i] as f32;
+                    let nir = has_nir.then(|| bands[3][i] as f32);
                     let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
-                        bands[0][i] as f32, bands[1][i] as f32, bands[2][i] as f32, nir, pan, &params,
+                        bands[0][i] as f32, bands[1][i] as f32, bands[2][i] as f32, nir, bands[n - 1][i] as f32, &params,
                     );
-                    r_out[i] = f64::from(ro);
-                    g_out[i] = f64::from(go);
-                    b_out[i] = f64::from(bo);
+                    (r_out[i], g_out[i], b_out[i]) = (f64::from(ro), f64::from(go), f64::from(bo));
                 }
-                Ok((vec![r_out, g_out, b_out], ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec()))
+                Ok((vec![r_out, g_out, b_out], names))
             }
         }
     }
@@ -467,8 +362,7 @@ pub fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Vec<f64>,
         return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
     }
     let at = |r: usize, c: usize| plane[r * width + c];
-    let mut down = vec![0.0; width * height];
-    let mut across = vec![0.0; width * height];
+    let (mut down, mut across) = (vec![0.0; width * height], vec![0.0; width * height]);
     for r in 0..height {
         for c in 0..width {
             down[r * width + c] = match r {
@@ -521,43 +415,17 @@ fn eval_dem_3x3_f64(
     let mut out = vec![f64::NAN; width * height];
     let at = |rr: usize, cc: usize, ok: bool| if ok { src[rr * width + cc] as f32 } else { f32::NAN };
     for r in 0..height {
-        let rm = r.saturating_sub(1);
-        let rp = (r + 1).min(height.saturating_sub(1));
+        let (rm, rp) = (r.saturating_sub(1), (r + 1).min(height.saturating_sub(1)));
         for c in 0..width {
-            let cm = c.saturating_sub(1);
-            let cp = (c + 1).min(width.saturating_sub(1));
+            let (cm, cp) = (c.saturating_sub(1), (c + 1).min(width.saturating_sub(1)));
             let stencil = cogzilla_kernel::DemStencil3x3::new(
-                at(rm, cm, r > 0 && c > 0),
-                at(rm, c, r > 0),
-                at(rm, cp, r > 0 && c + 1 < width),
-                at(r, cm, c > 0),
-                src[r * width + c] as f32,
-                at(r, cp, c + 1 < width),
-                at(rp, cm, r + 1 < height && c > 0),
-                at(rp, c, r + 1 < height),
-                at(rp, cp, r + 1 < height && c + 1 < width),
+                at(rm, cm, r > 0 && c > 0), at(rm, c, r > 0), at(rm, cp, r > 0 && c + 1 < width),
+                at(r, cm, c > 0), src[r * width + c] as f32, at(r, cp, c + 1 < width),
+                at(rp, cm, r + 1 < height && c > 0), at(rp, c, r + 1 < height), at(rp, cp, r + 1 < height && c + 1 < width),
             );
             let v = cogzilla_kernel::eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
             out[r * width + c] = if v.is_nan() { f64::NAN } else { f64::from(v) };
         }
     }
     out
-}
-
-fn eval_horizon_f64(
-    src: &[f64],
-    width: usize,
-    height: usize,
-    r: usize,
-    pixel: (f64, f64),
-    alg: cogzilla_raster::DemAlgorithm,
-) -> Vec<f64> {
-    let padded = pad_f64_to_f32(src, width, height, r);
-    let out_f32 = cogzilla_kernel::eval_horizon_plane(
-        &padded, width, height, r,
-        pixel.0.abs().max(1e-9) as f32,
-        pixel.1.abs().max(1e-9) as f32,
-        alg,
-    );
-    f32_plane_to_f64(out_f32)
 }
