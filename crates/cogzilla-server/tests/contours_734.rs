@@ -7,29 +7,11 @@
 
 mod common;
 
-use common::{TempDir, fixture, get, send, test_engine, write_tiled_f32_cog, write_zarr_v3_f32_4326};
+use common::{TempDir, fixture, get, send, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
 
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use hyper::StatusCode;
 use serde_json::Value;
-
-#[allow(clippy::too_many_arguments)]
-fn write_f32_cog_4326(
-    path: &std::path::Path,
-    width: u32,
-    height: u32,
-    origin_lon: f64,
-    origin_lat: f64,
-    px_w: f64,
-    px_h: f64,
-    val_at_center: impl Fn(f64, f64) -> f32,
-) {
-    write_tiled_f32_cog(
-        path, width, height, 64.min(width), 64.min(height), origin_lon, origin_lat, px_w, px_h,
-        |gx, gy| val_at_center(origin_lon + (gx as f64 + 0.5) * px_w, origin_lat - (gy as f64 + 0.5) * px_h),
-        None,
-    );
-}
 
 #[tokio::test]
 async fn analytical_gaussian_cog_contours_close_topologically_and_avoid_half_px_shift() {

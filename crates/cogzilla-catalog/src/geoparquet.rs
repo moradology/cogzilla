@@ -2597,31 +2597,30 @@ fn polys_bbox(polys: &[Polygon]) -> Option<[f64; 4]> {
     any.then_some(b)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub mod test_fixtures {
     use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, Repetition};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
 
-    fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
+    pub(super) fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
         cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
     }
 
-    fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
+    pub(super) fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
         wrap_v1(vals.len(), &raw, &comp)
     }
 
-    fn req_i64_page(vals: &[i64]) -> (Vec<u8>, usize, usize) {
+    pub(super) fn req_i64_page(vals: &[i64]) -> (Vec<u8>, usize, usize) {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
         let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
         wrap_v1(vals.len(), &raw, &comp)
     }
 
-    fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
+    pub(super) fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
         let mut raw = Vec::new();
         for s in vals {
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -2679,7 +2678,7 @@ mod tests {
         wrap_v1(reps.len(), &raw, &comp)
     }
 
-    fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec<(usize, usize)>) {
+    pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec<(usize, usize)>) {
         let mut pfile = Vec::from(*PARQUET_MAGIC);
 
         struct ColOut {
@@ -2855,20 +2854,21 @@ mod tests {
         (pfile, rg_spans)
     }
 
-    struct RichStacRow<'a> {
-        id: &'a str,
-        collection: &'a str,
-        bbox: [f64; 4],
-        datetime_ms: i64,
-        cloud_cover: f64,
-        platform: &'a str,
-        red_href: &'a str,
-        nir_href: &'a str,
+    #[derive(Debug)]
+    pub struct RichStacRow<'a> {
+        pub id: &'a str,
+        pub collection: &'a str,
+        pub bbox: [f64; 4],
+        pub datetime_ms: i64,
+        pub cloud_cover: f64,
+        pub platform: &'a str,
+        pub red_href: &'a str,
+        pub nir_href: &'a str,
     }
 
     /// Build a multi-RowGroup STAC-GeoParquet file with `STRUCT<red, nir>` assets, `TIMESTAMP(MILLIS)`,
     /// `eo:cloud_cover`, `platform`, `collection`, `id`, and explicit `ColumnOrder::TypeDefinedOrder`.
-    fn build_rich_stac_geoparquet(
+    pub fn build_rich_stac_geoparquet(
         rg_rows: &[Vec<RichStacRow<'_>>],
         pad_between_rgs: bool,
     ) -> (Vec<u8>, Vec<(usize, usize)>) {
@@ -3138,6 +3138,16 @@ mod tests {
         pfile.extend_from_slice(PARQUET_MAGIC);
         (pfile, rg_spans)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fixtures::*;
+    use super::*;
+    use cogzilla_parquet::compact::{CompactType, CompactWriter};
+    use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, Repetition};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn build_three_rg_stac_geoparquet(
         href_rg1: &str,
