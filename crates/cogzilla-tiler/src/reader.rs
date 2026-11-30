@@ -7,7 +7,6 @@ use std::sync::Arc;
 use cogzilla_io::{MaybeSend, MaybeSync};
 use cogzilla_kernel::OutputFormat;
 use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
@@ -139,6 +138,21 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
     encode_raster_buffer(&buf, plan)
 }
 
+/// Resolve the EPSG code to write into GeoTIFF GeoKeys for `geobox`.
+///
+/// Returns the exact EPSG code when known (`3857`, `4326`, `3395`, WGS84 UTM `326xx`/`327xx`,
+/// or an explicit [`GeoBox::epsg`]). Returns [`TilerError::BadRequest`] when the CRS has no
+/// known EPSG code rather than silently tagging a projected CRS as `EPSG:4326`.
+pub fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
+    geobox.epsg().ok_or_else(|| {
+        TilerError::BadRequest(format!(
+            "cannot encode GeoTIFF: GeoBox CRS {:?} has no known EPSG code for GeoKeys; \
+             construct the GeoBox with an EPSG code (e.g. GeoBox::with_epsg or GeoBox::from_bbox_epsg)",
+            geobox.crs
+        ))
+    })
+}
+
 /// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.
 /// Always reports [`RenderPath::Generic`].
 pub fn encode_raster_buffer(
@@ -161,10 +175,7 @@ pub fn encode_raster_buffer(
 
     match &plan.format {
         TilerOutputFormat::GeoTiff(opts) => {
-            let epsg = match &buf.geobox.crs {
-                CrsModel::Epsg3857 => 3857,
-                _ => 4326,
-            };
+            let epsg = geobox_geotiff_epsg(&buf.geobox)?;
             let nodata = buf.band_meta.first().and_then(|m| m.nodata);
             let mut raw_f32 = Vec::with_capacity(c * n * 4);
             for p in &plane_refs {
@@ -287,5 +298,159 @@ pub fn encode_raster_buffer(
             "vector tile rendering requires a specialized DatasetReader::render implementation"
                 .into(),
         )),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use cogzilla_codec::AlignedF32Slab;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+    use cogzilla_kernel::{ColormapName, ResampleMode};
+    use cogzilla_proj::CrsModel;
+
+    use crate::buffer::{BandMeta, RasterMask, RasterPlanes, RasterStorage};
+    use crate::cog::TilerContext;
+    use crate::cog_reader::CogReader;
+    use crate::ortho::OrthoOptions;
+
+    fn make_sf_wgs84_cog_bytes() -> Vec<u8> {
+        let w = 32u32;
+        let h = 32u32;
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (x as f32) * 1.5 + (y as f32) * 2.0 + 10.0;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            w,
+            h,
+            SampleType::Float32,
+            None,
+            [-123.0, 37.0, -122.0, 38.0],
+            4326,
+            false,
+            None,
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .to_vec()
+    }
+
+    fn geotiff_single_band_plan() -> RenderPlan {
+        RenderPlan {
+            style: RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+            },
+            format: TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+            resample: ResampleMode::Nearest,
+            unscale: false,
+            nodata_override: None,
+            return_mask: false,
+            buffer_px: 0,
+            custom_colormap: None,
+            color_formula: None,
+            ortho: OrthoOptions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
+
+        let utm_geobox = GeoBox::centered_utm(-122.4194, 37.7749, 16, 16, 100.0).unwrap();
+        assert_eq!(utm_geobox.epsg(), Some(32610));
+        let plan = geotiff_single_band_plan();
+
+        // 1. Direct CogReader::render -> GeoTIFF must carry EPSG:32610 (not 4326)
+        let rendered = reader.render(&utm_geobox, &plan).await.unwrap();
+        let parsed_render = cogzilla_tiff::parse_cog(&rendered.bytes).unwrap();
+        assert_eq!(parsed_render.geo_keys.projected_cs_type, Some(32610));
+        assert_eq!(parsed_render.geo_keys.geographic_type, None);
+
+        // 2. Generic encode_raster_buffer -> GeoTIFF must also carry EPSG:32610
+        let buf = reader.read(&utm_geobox, &ReadOpts::default()).await.unwrap();
+        let encoded = encode_raster_buffer(&buf, &plan).unwrap();
+        let parsed_generic = cogzilla_tiff::parse_cog(&encoded.bytes).unwrap();
+        assert_eq!(parsed_generic.geo_keys.projected_cs_type, Some(32610));
+        assert_eq!(parsed_generic.geo_keys.geographic_type, None);
+
+        // 3. Explicit non-UTM projected EPSG via GeoBox::from_bbox_epsg (Albers EPSG:5070)
+        let albers_geobox =
+            GeoBox::from_bbox_epsg([-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0], 5070, 8, 8)
+                .unwrap();
+        let mut slab = AlignedF32Slab::new_uninit(64);
+        slab.as_mut_slice().fill(42.0);
+        let albers_buf = RasterBuffer {
+            geobox: albers_geobox,
+            storage: RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F32(slab),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default()],
+        };
+        let albers_out = encode_raster_buffer(&albers_buf, &plan).unwrap();
+        let parsed_albers = cogzilla_tiff::parse_cog(&albers_out.bytes).unwrap();
+        assert_eq!(parsed_albers.geo_keys.projected_cs_type, Some(5070));
+        assert_eq!(parsed_albers.geo_keys.geographic_type, None);
+    }
+
+    #[tokio::test]
+    async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
+
+        // Construct an Albers GeoBox without attaching an EPSG code.
+        let untagged = GeoBox::from_bbox(
+            [-2_000_000.0, 1_500_000.0, -1_990_000.0, 1_510_000.0],
+            CrsModel::from_epsg(5070).unwrap(),
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(untagged.epsg(), None);
+        assert!(matches!(
+            geobox_geotiff_epsg(&untagged),
+            Err(TilerError::BadRequest(_))
+        ));
+
+        let plan = geotiff_single_band_plan();
+
+        // CogReader::render must fail instead of silently tagging EPSG:4326
+        let render_err = reader.render(&untagged, &plan).await;
+        assert!(
+            matches!(render_err, Err(TilerError::BadRequest(_))),
+            "expected BadRequest for untaggable CRS, got {render_err:?}"
+        );
+
+        // encode_raster_buffer must also fail instead of silently tagging EPSG:4326
+        let mut slab = AlignedF32Slab::new_uninit(64);
+        slab.as_mut_slice().fill(1.0);
+        let buf = RasterBuffer {
+            geobox: untagged,
+            storage: RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F32(slab),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default()],
+        };
+        let encode_err = encode_raster_buffer(&buf, &plan);
+        assert!(
+            matches!(encode_err, Err(TilerError::BadRequest(_))),
+            "expected BadRequest for untaggable CRS, got {encode_err:?}"
+        );
     }
 }
