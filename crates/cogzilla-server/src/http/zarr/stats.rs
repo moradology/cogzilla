@@ -212,12 +212,12 @@ pub(super) async fn handle_post_feature(
     let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
     let _spec = zarr_render_spec_from_query(q)?;
+    let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
     let (q_res, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q_res.coord_crs, q_res.dst_crs)?;
-    let (fmt, content_type) = parse_output_format(ext, q_res.common.format_param.as_deref());
     let encoded = render_zarr_via_reader(
         &reader, &dst_crs, dst_bounds, dst_epsg, out_w, out_h, q_res.shape_mask.then_some(&mask),
         &q_res, fmt, content_type,
