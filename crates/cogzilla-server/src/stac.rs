@@ -167,6 +167,7 @@ pub(crate) fn finalize_multi_epoch_expr(
     finalize_multi_epoch_expr_native(items, plan, assets, expr_raw, asset_as_band).map_err(Into::into)
 }
 
+#[cfg(feature = "pgstac")]
 pub(crate) fn inspect_temporal_window_expr(expr: &str, n_epochs: usize) -> Result<(EpochFootprintMode, Vec<usize>), EngineError> {
     cogzilla_tiler::stac::inspect_temporal_window_expr(expr, n_epochs).map_err(Into::into)
 }

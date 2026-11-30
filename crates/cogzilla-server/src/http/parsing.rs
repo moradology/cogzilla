@@ -3,10 +3,12 @@
 use cogzilla_tiler::server_core::parsing as core_parsing;
 
 pub(crate) use core_parsing::query_key;
+#[cfg(any(feature = "pgstac", test))]
+pub(super) use core_parsing::reads_whole_numbers;
 pub(super) use core_parsing::{
     filter_tile_template_query, normalize_mosaic_segs, parse_bbox4, parse_pixel_selection,
     parse_point_coord, parse_u8_like, parse_u16_like, parse_u32_like, parse_wxh_ext,
-    parse_y_scale_ext, percent_decode, percent_decode_opts, reads_whole_numbers,
+    parse_y_scale_ext, percent_decode, percent_decode_opts,
     resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range, route_applies_algorithm,
     route_supports_pixel_selection,
 };

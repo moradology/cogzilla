@@ -32,7 +32,7 @@ async fn render_general_stac_tile(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tile(
     engine: &Arc<TileEngine>, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery,
-    sub: &[&str], tms: &str, (zs, xs, ys): (&str, &str, &str), path: &str, raw_query: &str,
+    _sub: &[&str], tms: &str, (zs, xs, ys): (&str, &str, &str), path: &str, raw_query: &str,
     if_none_match: Option<&str>, stac_array: Option<ArrayAsked>, stac_has_typed_retype: bool,
     attach_resolved_stac_assets: &(dyn Fn(&mut Resp) + Sync),
 ) -> Resp {
@@ -147,6 +147,6 @@ pub(super) async fn handle_tile(
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
     }
     #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" { resp = pgstac::item_placed(resp, sub, raw_query); }
+    if stac_prefix != "stac" { resp = pgstac::item_placed(resp, _sub, raw_query); }
     resp
 }

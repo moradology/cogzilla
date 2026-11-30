@@ -5,17 +5,13 @@ use cogzilla_tiler::stac::tile_helpers;
 use super::*;
 
 pub(super) use cogzilla_tiler::stac::tile_helpers::{
-    expression_parts, names_in_expression, occurrences, substitute_band_tokens,
+    expression_parts, names_in_expression, occurrences,
 };
 
 pub(super) fn stac_asset_expr_nth<'a>(pq: &'a ParsedQuery, asset_name: &str, nth: usize) -> Option<&'a str> {
     let mut of_it = pq.asset_exprs.iter().filter(|(n, _)| n == asset_name).map(|(_, e)| e.as_str());
     let last = of_it.clone().next_back();
     of_it.nth(nth).or(last)
-}
-
-pub(super) fn compose_over_results(request: &str, results: &[String]) -> Result<String, EngineError> {
-    tile_helpers::compose_over_results(request, results).map_err(Into::into)
 }
 
 pub(super) fn stac_entry_options(pq: &ParsedQuery, names: &[String]) -> Vec<(Option<String>, Option<Vec<u16>>)> {

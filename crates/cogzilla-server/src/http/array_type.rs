@@ -2,6 +2,7 @@
 
 use cogzilla_kernel::ResampleMode;
 
+#[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::array_type::ArrayRule;
 
 use super::ParsedQuery;
