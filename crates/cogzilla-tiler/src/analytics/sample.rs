@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
-use cogzilla_catalog::pixel_selection::{Fold, Selection};
-use cogzilla_catalog::point_expr::Program as PointProgram;
+use cogzilla_kernel::pixel_selection::{Fold, Selection};
+use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;

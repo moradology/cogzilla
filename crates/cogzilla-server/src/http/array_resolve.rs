@@ -62,7 +62,7 @@ pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Opt
     };
     apply_asked(asked, &assets, rw.as_deref(), data)
 }
-pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], sel: cogzilla_catalog::pixel_selection::Selection, data: Bytes) -> Bytes {
+pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], sel: cogzilla_kernel::pixel_selection::Selection, data: Bytes) -> Bytes {
     tiler_ar::apply_mosaic_array_asked(asked, urls, sel, data, |cap| async move {
         let mut cogs = Vec::with_capacity(cap);
         for u in urls.iter().take(cap) { if let Ok(c) = engine.store.open_uri(u).await { cogs.push(c); } }

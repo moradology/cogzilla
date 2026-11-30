@@ -1,7 +1,7 @@
 //! Pure query/path/extension/bbox/dims/TileJSON parsers and route query validator
 //! shared across HTTP, Lambda, and WASM frontends.
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::OutputFormat;
 
 use crate::BandRequest;

@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_catalog::point_expr::Program;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::point_expr::Program;
 use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};

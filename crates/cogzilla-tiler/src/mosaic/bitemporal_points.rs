@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cogzilla_catalog::catalog::SceneCatalog;
-use cogzilla_catalog::pixel_selection::{Fold, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_io::CogStore;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
@@ -170,7 +170,7 @@ pub async fn query_temporal_mosaic_point_native(
         }
     }
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, None)?;
-    let prog = cogzilla_catalog::point_expr::Program::parse(&rewritten, stacked_row.len())
+    let prog = cogzilla_kernel::point_expr::Program::parse(&rewritten, stacked_row.len())
         .map_err(TilerError::BadRequest)?;
     let n_parts = prog.len();
     let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();

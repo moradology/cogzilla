@@ -5,8 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_catalog::point_expr::Program;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::point_expr::Program;
 use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};

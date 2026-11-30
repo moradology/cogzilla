@@ -441,8 +441,8 @@ pub fn mercator_bbox_to_wgs84(buf_bbox: [f64; 4]) -> [f64; 4] {
 pub fn parse_temporal_windows_native(
     has_percentile_rescale: bool,
     has_expr: bool,
-    windows: Vec<(String, Option<cogzilla_catalog::pixel_selection::Selection>)>,
-    default_selection: cogzilla_catalog::pixel_selection::Selection,
+    windows: Vec<(String, Option<cogzilla_kernel::pixel_selection::Selection>)>,
+    default_selection: cogzilla_kernel::pixel_selection::Selection,
 ) -> Result<Vec<crate::mosaic::bitemporal::TemporalWindow>, TilerError> {
     if has_percentile_rescale {
         return Err(TilerError::BadRequest(

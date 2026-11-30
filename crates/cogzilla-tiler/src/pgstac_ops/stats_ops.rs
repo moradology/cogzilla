@@ -2,8 +2,8 @@
 
 use std::borrow::Cow;
 
-use cogzilla_catalog::pixel_selection::{Fold, Selection};
-use cogzilla_catalog::point_expr::{Kind, Program};
+use cogzilla_kernel::pixel_selection::{Fold, Selection};
+use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_io::CogStore;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;

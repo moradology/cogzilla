@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};

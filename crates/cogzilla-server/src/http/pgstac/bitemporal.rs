@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_catalog::catalog::DatetimeRange;
-use cogzilla_catalog::pixel_selection::{Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::OutputFormat;
 use cogzilla_pgstac::mosaic_meta::{
     build_statistics_feature, build_statistics_response, collect_window_hrefs,

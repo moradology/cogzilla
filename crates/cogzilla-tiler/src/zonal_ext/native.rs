@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_io::zones::ZoneFeature;
 use cogzilla_proj::CrsModel;

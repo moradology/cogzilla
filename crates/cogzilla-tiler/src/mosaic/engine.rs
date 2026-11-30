@@ -26,8 +26,8 @@ pub const MOSAIC_SCENES_AHEAD: usize = 8;
 /// Maximum bands of one raster [`TilerContext::raster_planes`] reads for one tile.
 pub const MAX_PLANES_PER_RASTER: usize = 32;
 
-pub(crate) fn catalog_err_to_tiler(err: CatalogError) -> TilerError {
-    match err {
+pub(crate) fn catalog_err_to_tiler(err: impl Into<CatalogError>) -> TilerError {
+    match err.into() {
         CatalogError::Io(e) => TilerError::Io(e),
         CatalogError::NotFound(msg) => TilerError::NotFound(msg),
         CatalogError::BadRequest(msg)

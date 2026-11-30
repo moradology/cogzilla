@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
