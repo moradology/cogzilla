@@ -200,6 +200,11 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                     zp.tilesize = Some(sz);
                 }
             }
+            "scale" => {
+                if let Ok(sc) = percent_decode(v).trim().parse::<u32>() && (1..=4).contains(&sc) {
+                    zp.tilesize = Some(sc * 256);
+                }
+            }
             "coord_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.coord_crs_raw_epsg = Some(c); },
             "dst_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.dst_crs_raw_epsg = Some(c); },
             _ => {}

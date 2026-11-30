@@ -224,10 +224,7 @@ pub(super) fn build_tile_request_for_tms(
         webp_quality: pq.webp_quality,
         jpeg_quality: pq.jpeg_quality,
         pixel_selection: pq.pixel_selection,
-        has_explicit_tile_size: pq
-            .keys
-            .iter()
-            .any(|k| matches!(k.as_str(), "tile_size" | "tilesize" | "size" | "scale")),
+        has_explicit_tile_size: pq.has_explicit_tile_size(),
         tile_size: pq.tile_size,
         buffer: pq.buffer,
         reproject: pq.reproject,

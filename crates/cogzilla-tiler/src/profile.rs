@@ -523,6 +523,8 @@ pub fn discretize_native_profile(
     let mut lonlat_pts = Vec::new();
     let mut part_breaks = Vec::new();
     let mut t_breaks: Vec<f64> = Vec::with_capacity(128);
+    let max_candidate_cells = max_output_samples.saturating_mul(2).max(16);
+    let mut candidate_cells: usize = 0;
     let w_i = img_w as i64;
     let h_i = img_h as i64;
 
@@ -563,23 +565,38 @@ pub fn discretize_native_profile(
                     t_breaks.clear();
                     t_breaks.push(0.0);
                     t_breaks.push(1.0);
+                    let remaining = max_candidate_cells.saturating_sub(candidate_cells) as u128;
                     if dx != 0.0 {
                         let lo = (x0.min(x1).floor() as i64).max(0);
                         let hi = (x0.max(x1).ceil() as i64).min(w_i);
-                        for col in lo..=hi {
-                            let t = (col as f64 - x0) / dx;
-                            if t > 0.0 && t < 1.0 {
-                                t_breaks.push(t);
+                        if lo <= hi {
+                            if ((hi - lo) as u128) > remaining.saturating_add(2) {
+                                return Err(TilerError::BadRequest(format!(
+                                    "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                                )));
+                            }
+                            for col in lo..=hi {
+                                let t = (col as f64 - x0) / dx;
+                                if t > 0.0 && t < 1.0 {
+                                    t_breaks.push(t);
+                                }
                             }
                         }
                     }
                     if dy != 0.0 {
                         let lo = (y0.min(y1).floor() as i64).max(0);
                         let hi = (y0.max(y1).ceil() as i64).min(h_i);
-                        for row in lo..=hi {
-                            let t = (row as f64 - y0) / dy;
-                            if t > 0.0 && t < 1.0 {
-                                t_breaks.push(t);
+                        if lo <= hi {
+                            if ((hi - lo) as u128) > remaining.saturating_add(2) {
+                                return Err(TilerError::BadRequest(format!(
+                                    "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                                )));
+                            }
+                            for row in lo..=hi {
+                                let t = (row as f64 - y0) / dy;
+                                if t > 0.0 && t < 1.0 {
+                                    t_breaks.push(t);
+                                }
                             }
                         }
                     }
@@ -589,6 +606,12 @@ pub fn discretize_native_profile(
                         let tb = t_breaks[k + 1];
                         if tb - ta <= 1e-12 {
                             continue;
+                        }
+                        candidate_cells = candidate_cells.saturating_add(1);
+                        if candidate_cells > max_candidate_cells {
+                            return Err(TilerError::BadRequest(format!(
+                                "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                            )));
                         }
                         let t_mid = 0.5 * (ta + tb);
                         let mx = x0 + t_mid * dx;
@@ -611,6 +634,20 @@ pub fn discretize_native_profile(
                             }
                         }
                     }
+                } else {
+                    candidate_cells = candidate_cells.saturating_add(1);
+                    if candidate_cells > max_candidate_cells {
+                        return Err(TilerError::BadRequest(format!(
+                            "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                        )));
+                    }
+                }
+            } else {
+                candidate_cells = candidate_cells.saturating_add(1);
+                if candidate_cells > max_candidate_cells {
+                    return Err(TilerError::BadRequest(format!(
+                        "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                    )));
                 }
             }
             total_length_m += seg_len;
@@ -653,6 +690,8 @@ pub fn discretize_native_profile_zarr(
         );
     }
     let cell_m = geo.estimate_ground_m_per_px().max(1.0);
+    let max_candidate_steps = max_output_samples.saturating_mul(8).max(64);
+    let mut candidate_steps: usize = 0;
     let mut total_length_m = 0.0;
     let mut distances_m = Vec::new();
     let mut lonlat_pts = Vec::new();
@@ -691,7 +730,20 @@ pub fn discretize_native_profile_zarr(
             };
             if seg_len > 0.0 {
                 let target_step = (cell_m * 0.25).max(1.0);
-                let n_steps = ((seg_len / target_step).ceil() as usize).clamp(4, max_output_samples.saturating_mul(8).max(64));
+                let remaining = max_candidate_steps.saturating_sub(candidate_steps);
+                let raw_steps = (seg_len / target_step).ceil();
+                if !raw_steps.is_finite() || raw_steps > (remaining as f64) {
+                    return Err(TilerError::BadRequest(format!(
+                        "mode=native transect exceeds candidate-cell cap ({max_candidate_steps} steps for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                    )));
+                }
+                let n_steps = (raw_steps as usize).max(4);
+                if n_steps > remaining {
+                    return Err(TilerError::BadRequest(format!(
+                        "mode=native transect exceeds candidate-cell cap ({max_candidate_steps} steps for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                    )));
+                }
+                candidate_steps = candidate_steps.saturating_add(n_steps);
                 let step = seg_len / (n_steps as f64);
                 for k in 0..n_steps {
                     let d_mid = (k as f64 + 0.5) * step;
@@ -712,6 +764,13 @@ pub fn discretize_native_profile_zarr(
                             lonlat_pts.push((nlon, lat));
                         }
                     }
+                }
+            } else {
+                candidate_steps = candidate_steps.saturating_add(1);
+                if candidate_steps > max_candidate_steps {
+                    return Err(TilerError::BadRequest(format!(
+                        "mode=native transect exceeds candidate-cell cap ({max_candidate_steps} steps for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                    )));
                 }
             }
             total_length_m += seg_len;
@@ -878,5 +937,113 @@ mod tests {
         let linear_mid_lat = 0.5 * (47.6062 + 41.8781);
         assert!(mid_lat > linear_mid_lat + 1.2, "mid_lat={mid_lat}");
         assert!((prof.distances_m[1] - prof.length_m * 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn native_cog_profile_caps_off_raster_candidate_cells() {
+        // 100_000 x 100_000 EPSG:4326 raster covering [0..10, 0..10] deg.
+        let p2c = Affine2D {
+            a: 0.0001,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -0.0001,
+            f: 10.0,
+        };
+        let crs = CrsModel::Geographic;
+
+        // 1. Single off-raster segment spanning 100k X columns at lat = -1.0 (outside Y bounds).
+        let long_off_raster = vec![(0.0, -1.0), (10.0, -1.0)];
+        let err = discretize_native_profile(
+            &[long_off_raster],
+            false,
+            &crs,
+            &p2c,
+            100_000,
+            100_000,
+            128,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for huge off-raster COG segment, got {err:?}"
+        );
+
+        // 2. 10,000-vertex zigzag off-raster transect crossing 100 columns per segment.
+        let mut zigzag = Vec::with_capacity(MAX_PROFILE_INPUT_VERTICES);
+        for i in 0..MAX_PROFILE_INPUT_VERTICES {
+            let lon = if i % 2 == 0 { 0.0 } else { 0.01 }; // 100 columns at 0.0001 deg/px
+            zigzag.push((lon, -2.0));
+        }
+        let err_zig = discretize_native_profile(
+            &[zigzag],
+            false,
+            &crs,
+            &p2c,
+            100_000,
+            100_000,
+            256,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_zig, TilerError::BadRequest(_)),
+            "expected BadRequest for off-raster 10k-vertex COG transect, got {err_zig:?}"
+        );
+    }
+
+    #[test]
+    fn native_zarr_rectilinear_profile_caps_off_raster_steps() {
+        // Non-uniformly spaced 1D axes -> Rectilinear1D ZarrGeo covering [0..1, 0..1] deg.
+        let x_axis = cogzilla_zarr::RectilinearAxis::from_centers(
+            "lon",
+            &[0.0, 0.05, 0.15, 0.35, 0.65, 1.0],
+        )
+        .unwrap();
+        let y_axis = cogzilla_zarr::RectilinearAxis::from_centers(
+            "lat",
+            &[0.0, 0.1, 0.25, 0.5, 0.8, 1.0],
+        )
+        .unwrap();
+        let bounds = [x_axis.min_val, y_axis.min_val, x_axis.max_val, y_axis.max_val];
+        let geo = ZarrGeo {
+            crs: cogzilla_zarr::ZarrCrs {
+                model: CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: cogzilla_zarr::ZarrGrid::Rectilinear1D(cogzilla_zarr::RectilinearGrid {
+                x: x_axis,
+                y: y_axis,
+            }),
+            width: 6,
+            height: 6,
+            bounds,
+            x_dim: "lon".into(),
+            y_dim: "lat".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        };
+        assert!(geo.regular_affine().is_none(), "expected Rectilinear1D grid");
+
+        // 1. Single long off-raster segment far outside [0..1, 0..1].
+        let long_off = vec![(10.0, 10.0), (50.0, 10.0)];
+        let err = discretize_native_profile_zarr(&[long_off], false, &geo, 6, 6, 32).unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(_)),
+            "expected BadRequest for long off-raster Zarr segment, got {err:?}"
+        );
+
+        // 2. 10,000-vertex off-raster zigzag transect (must reject in O(cap) time).
+        let mut zigzag = Vec::with_capacity(MAX_PROFILE_INPUT_VERTICES);
+        for i in 0..MAX_PROFILE_INPUT_VERTICES {
+            let lon = if i % 2 == 0 { 20.0 } else { 20.5 };
+            zigzag.push((lon, 20.0));
+        }
+        let err_zig =
+            discretize_native_profile_zarr(&[zigzag], false, &geo, 6, 6, 64).unwrap_err();
+        assert!(
+            matches!(err_zig, TilerError::BadRequest(_)),
+            "expected BadRequest for 10k-vertex off-raster Zarr transect, got {err_zig:?}"
+        );
     }
 }

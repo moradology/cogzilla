@@ -55,6 +55,11 @@ pub struct VectorTilePlan {
     pub mvt_buffer: i32,
 }
 
+/// Hard cap on total padded sample cells (`sample_w * sample_h`) allocated for a single
+/// vector tile (`.mvt`, `.pbf`, `.geojson`). With `n_cells <= 256` and `buffer <= tile_size`,
+/// normal padded grids are at most `769 * 769 = 591,361` cells.
+pub const MAX_VECTOR_TILE_SAMPLE_CELLS: u64 = 1024 * 1024;
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_vector_tile_plan(
     tms_def: &TmsDef,
@@ -68,6 +73,19 @@ pub fn build_vector_tile_plan(
     raw_buffer: f32,
     fmt: VectorTileFormat,
 ) -> Result<VectorTilePlan, TilerError> {
+    if base_ts == 0 {
+        return Err(TilerError::BadRequest("tile_size must be >= 1".into()));
+    }
+    if !raw_buffer.is_finite() || raw_buffer < 0.0 {
+        return Err(TilerError::BadRequest(format!(
+            "invalid vector tile buffer {raw_buffer}: must be finite and >= 0"
+        )));
+    }
+    if f64::from(raw_buffer) > f64::from(base_ts) {
+        return Err(TilerError::BadRequest(format!(
+            "vector tile buffer ({raw_buffer}) cannot exceed tile_size ({base_ts})"
+        )));
+    }
     let mode = VectorExtractMode::from_tile_algorithm(algorithm)?;
     let n_cells = base_ts.clamp(16, 256);
     let Some(unbuffered_tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, 0.0, base_ts) else {
@@ -114,6 +132,13 @@ pub fn build_vector_tile_plan(
         }
         VectorExtractMode::Polygonize => (sampled_tb, total_cells, total_cells),
     };
+
+    let sample_cells = u64::from(sample_w).saturating_mul(u64::from(sample_h));
+    if sample_cells > MAX_VECTOR_TILE_SAMPLE_CELLS {
+        return Err(TilerError::BadRequest(format!(
+            "vector tile sample grid {sample_w}x{sample_h} ({sample_cells} cells) exceeds maximum ({MAX_VECTOR_TILE_SAMPLE_CELLS})"
+        )));
+    }
 
     Ok(VectorTilePlan {
         mode,
@@ -315,4 +340,132 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
     )
     .await?;
     encode_vector_tile_bytes(plan, values, tms_crs, dst_crs, fmt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default_spec() -> ContourExtractSpec {
+        ContourExtractSpec::from_opts(Some(10.0), None, None).unwrap()
+    }
+
+    #[test]
+    fn vector_tile_plan_rejects_buffer_larger_than_tile_size() {
+        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+        let coord = TileCoord { z: 8, x: 41, y: 90 };
+
+        // Issue #911: tile_size=1&buffer=256 previously asked for an 8209x8209 sample grid.
+        for fmt in [VectorTileFormat::Mvt, VectorTileFormat::GeoJson] {
+            let err = build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                1,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                true,
+                256.0,
+                fmt,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, TilerError::BadRequest(_)),
+                "expected BadRequest for tile_size=1&buffer=256 ({fmt:?}), got {err:?}"
+            );
+
+            let err2 = build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                64,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                true,
+                65.0,
+                fmt,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err2, TilerError::BadRequest(_)),
+                "expected BadRequest for buffer > tile_size ({fmt:?}), got {err2:?}"
+            );
+        }
+
+        // Also reject tile_size=0 and non-finite / negative buffers.
+        assert!(matches!(
+            build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                0,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                false,
+                0.0,
+                VectorTileFormat::Mvt,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                256,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                true,
+                -1.0,
+                VectorTileFormat::Mvt,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+        assert!(matches!(
+            build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                256,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                true,
+                f32::NAN,
+                VectorTileFormat::Mvt,
+            ),
+            Err(TilerError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn vector_tile_plan_allows_valid_buffers_within_sample_cap() {
+        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+        let coord = TileCoord { z: 8, x: 41, y: 90 };
+
+        for (ts, buf) in [(256, 0.0), (256, 4.0), (256, 16.0), (256, 256.0), (512, 16.0)] {
+            let plan = build_vector_tile_plan(
+                tms,
+                "WebMercatorQuad",
+                coord,
+                ts,
+                Some("contours"),
+                default_spec(),
+                ResampleMode::Bilinear,
+                true,
+                buf,
+                VectorTileFormat::Mvt,
+            )
+            .unwrap();
+            let cells = u64::from(plan.sample_w) * u64::from(plan.sample_h);
+            assert!(
+                cells <= MAX_VECTOR_TILE_SAMPLE_CELLS,
+                "ts={ts}, buf={buf}: {cells} > {MAX_VECTOR_TILE_SAMPLE_CELLS}"
+            );
+        }
+    }
 }
