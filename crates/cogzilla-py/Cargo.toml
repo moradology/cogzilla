@@ -30,7 +30,6 @@ cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false, featu
 cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-catalog = { path = "../cogzilla-catalog" }
-cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false, features = ["c-codecs"] }
 
 bytes.workspace = true
 futures-util.workspace = true

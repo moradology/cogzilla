@@ -22,7 +22,6 @@ cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-io = { path = "../cogzilla-io" }
-cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-zarr = { path = "../cogzilla-zarr" }
 cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
@@ -37,13 +36,11 @@ tokio.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
 tracing-subscriber.workspace = true
-reqwest.workspace = true
 mimalloc = { version = "0.1", default-features = false }
 
 [[example]]
@@ -61,7 +58,9 @@ required-features = ["pgstac"]
 [dev-dependencies]
 cogzilla-catalog = { path = "../cogzilla-catalog", features = ["test-fixtures"] }
 cogzilla-io = { path = "../cogzilla-io", features = ["test-util"] }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
 libdeflater.workspace = true
+reqwest.workspace = true
 tokio-postgres.workspace = true
 zune-jpeg.workspace = true
 

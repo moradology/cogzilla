@@ -498,9 +498,9 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     let tile = TileCoord { z: 8, x: 137, y: 73 };
     let (store, cog) = make_synthetic_dem_cog(tile);
 
-    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
     let mut gpu_ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     if let Some(gpu_arc) = gpu_ctx.gpu.take()
         && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
     {

@@ -13,7 +13,6 @@ name = "cogzilla-lambda"
 path = "src/main.rs"
 
 [dependencies]
-cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-server = { path = "../cogzilla-server", default-features = false }
 bytes.workspace = true
 lambda_http.workspace = true
