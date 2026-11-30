@@ -177,7 +177,7 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
                 cog = store.with_rpc(&cog, rpc);
             }
         }
-        return store.with_nodata(&cog, nodata);
+        return store.with_nodata(&cog, nodata.map(f64::from));
     }
 
     let resolved_rpc = if cog.index.rpc.is_none() {
