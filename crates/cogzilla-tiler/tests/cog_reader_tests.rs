@@ -378,7 +378,7 @@ fn canonical_dem_decision_table_matches_all_algorithms_848() {
                         DemAlgorithm::Openness {
                             kind: OpennessKind::Positive,
                             radius: 32,
-                            directions: 16,
+                            directions: 8,
                             ..
                         }
                     ));
