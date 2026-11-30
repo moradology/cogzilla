@@ -10,7 +10,7 @@ pub mod tile_cache;
 pub mod stats;
 
 pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
-pub use config::{Config, ConfigWarning};
+pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
 pub use cogzilla_catalog::catalog::{
     CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry,
@@ -24,17 +24,27 @@ pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};
 
 /// Boot a [`TileEngine`] from `boot_cfg` (or [`Config::global()`] when `None`), attach pgSTAC
 /// from environment variables, and register any `name=path` mosaic catalogs (JSON or
-/// STAC-GeoParquet) from `COGZILLA_MOSAIC` plus `extra_mosaics`.
+/// STAC-GeoParquet) from `mosaic_overrides` when non-empty, or `COGZILLA_MOSAIC` otherwise.
 ///
 /// When `strict` is `true` (CLI server), invalid pgSTAC settings or mosaic specs return `Err`.
 /// When `strict` is `false` (Lambda), invalid settings are logged as warnings and skipped.
 pub async fn boot_engine(
     boot_cfg: Option<EngineBootConfig>,
-    extra_mosaics: &[String],
+    mosaic_overrides: &[String],
     strict: bool,
 ) -> Result<std::sync::Arc<TileEngine>, String> {
     let cfg = Config::global();
-    let engine = TileEngine::boot(boot_cfg.unwrap_or_else(|| cfg.engine_boot_config()));
+    let boot = boot_cfg.unwrap_or_else(|| cfg.engine_boot_config());
+    if boot.disk_cache_mb == 0
+        && let Some(ref dir) = boot.disk_cache_dir
+    {
+        tracing::warn!(
+            dir = %dir.display(),
+            "disk cache directory is set, but disk cache size is 0 MiB; tier-2 disk cache is disabled (set --disk-cache-mb or {} > 0 to enable)",
+            config::DISK_CACHE_MB_ENV,
+        );
+    }
+    let engine = TileEngine::boot(boot);
 
     match engine.attach_pgstac_from_env() {
         Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
@@ -43,10 +53,15 @@ pub async fn boot_engine(
         Err(e) => tracing::warn!(error = %e, "invalid pgSTAC database settings; /searches disabled"),
     }
 
-    for spec in cfg.mosaics.iter().chain(extra_mosaics.iter()) {
+    let mosaics = if mosaic_overrides.is_empty() {
+        &cfg.mosaics
+    } else {
+        mosaic_overrides
+    };
+    for spec in mosaics {
         let Some((name, path)) = spec.split_once('=') else {
             if strict {
-                return Err(format!("Invalid --mosaic '{spec}', expected name=/path/to/catalog.json"));
+                return Err(format!("Invalid mosaic spec '{spec}', expected name=/path/to/catalog.json"));
             }
             tracing::warn!(spec = %spec, "ignoring invalid mosaic spec");
             continue;
@@ -89,4 +104,22 @@ pub async fn boot_engine(
     }
 
     Ok(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn boot_engine_invalid_mosaic_error_is_flag_neutral() {
+        let err = boot_engine(None, &["missing_equals".to_string()], true)
+            .await
+            .err()
+            .expect("strict boot should reject invalid mosaic spec");
+        assert!(
+            !err.contains("--mosaic"),
+            "error should not assume CLI flag source: {err}"
+        );
+        assert!(err.contains("missing_equals"), "unexpected error: {err}");
+    }
 }
