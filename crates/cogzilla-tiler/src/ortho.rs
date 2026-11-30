@@ -161,7 +161,7 @@ pub fn cog_web_mercator_zoom_range_with_ortho<S: CogBlockStore>(
     }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap();
+    let coarsest = cog.index.ifds.last().unwrap_or(full);
     let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
         .max(full.height as f64 / coarsest.height.max(1) as f64);
     Ok(crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
@@ -191,7 +191,7 @@ pub fn cog_tms_zoom_range_with_ortho<S: CogBlockStore>(
     }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap();
+    let coarsest = cog.index.ifds.last().unwrap_or(full);
     let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
         .max(full.height as f64 / coarsest.height.max(1) as f64);
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {

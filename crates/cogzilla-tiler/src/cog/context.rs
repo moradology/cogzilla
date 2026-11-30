@@ -165,6 +165,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             crs_cache: SyncMap::new(),
             next_cog_id: AtomicU64::new(1),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
             stats: Arc::new(EngineStats::default()),
             gpu,

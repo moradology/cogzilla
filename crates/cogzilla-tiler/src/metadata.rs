@@ -160,7 +160,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
                 full.height,
             )
         });
-        let coarsest = cog.index.ifds.last().unwrap();
+        let coarsest = cog.index.ifds.last().unwrap_or(full);
         let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
             .max(full.height as f64 / coarsest.height.max(1) as f64);
         let (minzoom, maxzoom) =
@@ -284,7 +284,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
     strict: bool,
 ) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap();
+    let coarsest = cog.index.ifds.last().unwrap_or(full);
     let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
         .max(full.height as f64 / coarsest.height.max(1) as f64);
 
@@ -677,8 +677,11 @@ pub fn build_wmts_capabilities_multi(
 
     for &(tms, minzoom, maxzoom) in tms_entries {
         let tms_esc = xml_escape(tms);
-        let tms_def = cogzilla_tms::lookup_tms(tms)
-            .unwrap_or_else(|| cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap());
+        let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
+            .or_else(|| cogzilla_tms::lookup_tms("WebMercatorQuad"))
+        else {
+            continue;
+        };
         let crs_urn = if use_epsg {
             format!("EPSG:{}", tms_def.epsg)
         } else {

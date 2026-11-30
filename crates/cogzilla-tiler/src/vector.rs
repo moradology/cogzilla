@@ -691,8 +691,8 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         )
         .await?;
         let mut out = Vec::with_capacity(expected_len);
-        for chunk in raw.chunks_exact(8) {
-            out.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+        for &chunk in raw.as_chunks::<8>().0 {
+            out.push(f64::from_le_bytes(chunk));
         }
         return Ok(out);
     }
@@ -737,8 +737,8 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         )));
     }
     let mut out = Vec::with_capacity(expected_len);
-    for chunk in raw.chunks_exact(4) {
-        out.push(f32::from_le_bytes(chunk.try_into().unwrap()) as f64);
+    for &chunk in raw.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(chunk) as f64);
     }
     Ok(out)
 }

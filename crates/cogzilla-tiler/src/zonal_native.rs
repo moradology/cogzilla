@@ -231,7 +231,10 @@ pub(crate) fn stitch_parallel<T: Sync, R: Send>(
                 .enumerate()
                 .map(|(i, item)| s.spawn(move || f(i, item)))
                 .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
         });
     }
     #[cfg(target_arch = "wasm32")]

@@ -320,7 +320,11 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     }
 
     let get_plane = |b1: u16| -> &[f32] {
-        planes.iter().find(|(k, _)| *k == b1).map(|(_, v)| v.as_slice()).unwrap()
+        planes
+            .iter()
+            .find(|(k, _)| *k == b1)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
     };
 
     let (dem_derived, dem_shaded_rgba) = eval_dem_planes(

@@ -451,7 +451,11 @@ pub fn finalize_multi_epoch_render(
     expr_orig: Option<&str>,
     asset_as_band: bool,
 ) -> Result<(ResolvedStacExpanded, bool), TilerError> {
-    let plan = raw.plan.expect("multi-epoch plan present");
+    let Some(plan) = raw.plan else {
+        return Err(TilerError::BadRequest(
+            "internal error: multi-epoch plan missing".into(),
+        ));
+    };
     let selection_opts = plan
         .selections
         .iter()

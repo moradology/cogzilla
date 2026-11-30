@@ -35,7 +35,7 @@ impl<'a> EvaluatedPlanes<'a> {
             .iter()
             .find(|(k, _)| *k == b1)
             .map(|(_, v)| v.as_slice())
-            .unwrap()
+            .unwrap_or(&[])
     }
 
     #[inline]

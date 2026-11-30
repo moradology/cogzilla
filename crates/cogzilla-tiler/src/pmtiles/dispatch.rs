@@ -321,11 +321,11 @@ pub async fn dispatch_raster_n<const N: usize>(
             }
             let mut rgba = vec![0u8; N * N * 4];
             let n_px = N * N;
+            let raw_chunks = raw.as_chunks::<4>().0;
             for i in 0..n_px {
                 let mut valid = true;
                 for ch in 0..3 {
-                    let off = (ch * n_px + i) * 4;
-                    let v = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+                    let v = f32::from_le_bytes(raw_chunks[ch * n_px + i]);
                     if v.is_nan() {
                         valid = false;
                         break;

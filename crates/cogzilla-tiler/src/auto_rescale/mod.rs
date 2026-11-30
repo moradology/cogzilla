@@ -145,7 +145,11 @@ impl AutoRescaleCache {
                         key: key.clone(),
                         cell: Arc::clone(&cell),
                     };
-                    let f = sample_fn.take().expect("singleflight owner runs once");
+                    let Some(f) = sample_fn.take() else {
+                        return Err(TilerError::BadRequest(
+                            "internal error: singleflight owner executed more than once".into(),
+                        ));
+                    };
                     let res = f().await;
                     return match res {
                         Ok(mut vals) => {

@@ -207,8 +207,8 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 )
                 .await?;
                 if plane_bytes.len() == n_px * 8 {
-                    for chunk in plane_bytes.chunks_exact(8) {
-                        vals.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+                    for &chunk in plane_bytes.as_chunks::<8>().0 {
+                        vals.push(f64::from_le_bytes(chunk));
                     }
                 } else {
                     vals.resize(vals.len() + n_px, f64::NAN);
