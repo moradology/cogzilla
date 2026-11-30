@@ -353,6 +353,12 @@ pub struct GcsTokenCache {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl std::fmt::Debug for GcsTokenCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsTokenCache").finish_non_exhaustive()
+    }
+}
+
 impl GcsTokenCache {
     async fn get_bearer(&self, client: &reqwest::Client) -> Option<String> {
         if let Ok(tok) = std::env::var("GS_OAUTH2_ACCESS_TOKEN")
@@ -460,6 +466,12 @@ enum CachedAzureToken {
 pub struct AzureTokenCache {
     cached: Mutex<Option<CachedAzureToken>>,
     refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for AzureTokenCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureTokenCache").finish_non_exhaustive()
+    }
 }
 
 pub async fn fetch_azure_imds_token_from(
@@ -645,6 +657,33 @@ pub struct GcsConfig {
     pub max_retries: u32,
 }
 
+impl Default for GcsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "https://storage.googleapis.com".to_string(),
+            no_sign: false,
+            bearer_token: None,
+            hmac_access_key: None,
+            hmac_secret_key: None,
+            user_project: None,
+            max_retries: 3,
+        }
+    }
+}
+
+impl std::fmt::Debug for GcsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsConfig")
+            .field("endpoint", &self.endpoint)
+            .field("no_sign", &self.no_sign)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_hmac_creds", &(self.hmac_access_key.is_some() && self.hmac_secret_key.is_some()))
+            .field("user_project", &self.user_project)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GcsConfig {
     pub fn from_env() -> Self {
         let endpoint = std::env::var("GS_ENDPOINT_URL")
@@ -701,6 +740,32 @@ pub struct AzureConfig {
     pub bearer_token: Option<String>,
     pub access_key: Option<String>,
     pub max_retries: u32,
+}
+
+impl Default for AzureConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_override: None,
+            no_sign: false,
+            sas_token: None,
+            bearer_token: None,
+            access_key: None,
+            max_retries: 3,
+        }
+    }
+}
+
+impl std::fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureConfig")
+            .field("endpoint_override", &self.endpoint_override)
+            .field("no_sign", &self.no_sign)
+            .field("has_sas_token", &self.sas_token.is_some())
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_access_key", &self.access_key.is_some())
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AzureConfig {

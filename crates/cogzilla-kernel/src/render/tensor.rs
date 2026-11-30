@@ -403,6 +403,14 @@ pub struct TarWriter<W: Write> {
     entries_written: u64,
 }
 
+impl<W: Write> std::fmt::Debug for TarWriter<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TarWriter")
+            .field("entries_written", &self.entries_written)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<W: Write> TarWriter<W> {
     pub fn new(inner: W) -> Self {
         Self {

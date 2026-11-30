@@ -414,6 +414,79 @@ pub enum CoalescedJob {
     },
 }
 
+impl std::fmt::Debug for CoalescedJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Colormap { mode, output, .. } => f
+                .debug_struct("CoalescedJob::Colormap")
+                .field("mode", mode)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::Terrain { mode, alg, output, .. } => f
+                .debug_struct("CoalescedJob::Terrain")
+                .field("mode", mode)
+                .field("alg", alg)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::TerrainFromExpr { mode, alg, output, .. } => f
+                .debug_struct("CoalescedJob::TerrainFromExpr")
+                .field("mode", mode)
+                .field("alg", alg)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::Expr { mode, output, .. } => f
+                .debug_struct("CoalescedJob::Expr")
+                .field("mode", mode)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::Rgb { mode, output, .. } => f
+                .debug_struct("CoalescedJob::Rgb")
+                .field("mode", mode)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::SarRgb { mode, .. } => f
+                .debug_struct("CoalescedJob::SarRgb")
+                .field("mode", mode)
+                .finish_non_exhaustive(),
+            Self::ExprRgb { mode, .. } => f
+                .debug_struct("CoalescedJob::ExprRgb")
+                .field("mode", mode)
+                .finish_non_exhaustive(),
+            Self::MultiBandF32 { mode, .. } => f
+                .debug_struct("CoalescedJob::MultiBandF32")
+                .field("mode", mode)
+                .finish_non_exhaustive(),
+            Self::ExprRgbF32 { mode, .. } => f
+                .debug_struct("CoalescedJob::ExprRgbF32")
+                .field("mode", mode)
+                .finish_non_exhaustive(),
+            Self::Speckle { mode, alg, output, .. } => f
+                .debug_struct("CoalescedJob::Speckle")
+                .field("mode", mode)
+                .field("alg", alg)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::Pansharpen { params, output, .. } => f
+                .debug_struct("CoalescedJob::Pansharpen")
+                .field("params", params)
+                .field("output", output)
+                .finish_non_exhaustive(),
+            Self::WithJpeg { inner, quality } => f
+                .debug_struct("CoalescedJob::WithJpeg")
+                .field("inner", inner)
+                .field("quality", quality)
+                .finish(),
+            Self::WithStats { inner, nodata, num_bins, hist_range } => f
+                .debug_struct("CoalescedJob::WithStats")
+                .field("inner", inner)
+                .field("nodata", nodata)
+                .field("num_bins", num_bins)
+                .field("hist_range", hist_range)
+                .finish(),
+        }
+    }
+}
+
 impl CoalescedJob {
     /// Conservative upper bound on `(staging_bytes, max_slot_storage_bytes)` required by this job.
     /// Used to guard `wgpu::Device::limits()` before submission and cap per-batch staging size.
@@ -3743,6 +3816,18 @@ pub struct GpuCoalescer {
     max_pending: usize,
     max_frame_staging_bytes: u64,
     max_slot_storage_bytes: u64,
+}
+
+impl std::fmt::Debug for GpuCoalescer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuCoalescer")
+            .field("batches_submitted", &self.batches_submitted.load(Ordering::Relaxed))
+            .field("jobs_executed", &self.jobs_executed.load(Ordering::Relaxed))
+            .field("max_batch_seen", &self.max_batch_seen.load(Ordering::Relaxed))
+            .field("pending_count", &self.pending_count.load(Ordering::Relaxed))
+            .field("max_pending", &self.max_pending)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuCoalescer {

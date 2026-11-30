@@ -20,6 +20,12 @@ pub struct SingleflightNotify {
     state: Mutex<(u64, Vec<std::task::Waker>)>,
 }
 
+impl std::fmt::Debug for SingleflightNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightNotify").finish_non_exhaustive()
+    }
+}
+
 impl SingleflightNotify {
     pub fn new() -> Self {
         Self {
@@ -81,6 +87,12 @@ pub struct SingleflightNotified<'a> {
     start_gen: u64,
 }
 
+impl std::fmt::Debug for SingleflightNotified<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightNotified").finish_non_exhaustive()
+    }
+}
+
 impl SingleflightNotified<'_> {
     pub fn enable(self: Pin<&mut Self>) -> bool {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -139,6 +151,12 @@ pub struct InFlightBlock {
     outcome: Mutex<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
 }
 
+impl std::fmt::Debug for InFlightBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightBlock").finish_non_exhaustive()
+    }
+}
+
 impl InFlightBlock {
     fn new() -> Self {
         Self {
@@ -193,6 +211,20 @@ pub struct SingleflightBlockCache {
     pub coalesced_waiters: AtomicU64,
 }
 
+impl std::fmt::Debug for SingleflightBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightBlockCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .field("coalesced_waiters", &self.coalesced_waiters.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
     /// Caller owns the miss and MUST call `complete(key, tile)`, `fail(key, err)`, or `abort(key)`!
@@ -440,6 +472,15 @@ pub struct InFlightGuard {
     done: bool,
 }
 
+impl std::fmt::Debug for InFlightGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightGuard")
+            .field("key", &self.key)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
 impl InFlightGuard {
     pub fn complete(mut self, tile: Arc<DecodedTile>) {
         self.done = true;
@@ -480,6 +521,18 @@ pub struct RawBlockCache {
     budget: ByteBudget,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
+}
+
+impl std::fmt::Debug for RawBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawBlockCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl RawBlockCache {

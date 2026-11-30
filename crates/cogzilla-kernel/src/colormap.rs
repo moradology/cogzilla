@@ -33,7 +33,7 @@ fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
 /// Custom TiTiler JSON `?colormap=` supporting discrete class maps (`{"10": [r,g,b,a], ...}`),
 /// linear continuous ramps (`?colormap_type=linear&colormap={"0":"#0000ff","255":"#ff0000"}`),
 /// and interval colormaps (`[[[min, max], [r,g,b,a]], ...]`).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum CustomColormap {
     Discrete {
         lut: Box<ColormapLut>,
@@ -284,6 +284,15 @@ pub struct ColormapLut {
     pub(crate) nodata_merged: u8,
 }
 
+impl std::fmt::Debug for ColormapLut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColormapLut")
+            .field("entries", &256usize)
+            .field("nodata_merged", &self.nodata_merged)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Where a byte value (rio-tiler's `rescale_u8`) goes in `ColormapLut::nodata_plte`: as
 /// arithmetic, not a table, so the loops that call it stay vectorised.
 #[inline(always)]
@@ -408,6 +417,16 @@ impl ColormapName {
     #[allow(non_upper_case_globals)]
     pub const Ndvi: Self = Self::Catalog(crate::colormap_catalog::lookup_catalog_index_const("rdylgn"));
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grayscale => "grayscale",
+            Self::Catalog(idx) => crate::colormap_catalog::COLORMAP_CATALOG_NAMES
+                .get(usize::from(idx))
+                .copied()
+                .unwrap_or("unknown"),
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         let lower = s.to_ascii_lowercase();
         let canonical = ALIASES
@@ -425,6 +444,24 @@ impl ColormapName {
                 LUT.get_or_init(|| ColormapLut::from_rgb_table(identity_grayscale_rgb()))
             }
         }
+    }
+}
+
+impl std::fmt::Display for ColormapName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ColormapName {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown colormap '{s}' (expected a rio-tiler colormap name such as viridis, magma, plasma, inferno, turbo, terrain, coolwarm, rdylgn)"
+            ))
+        })
     }
 }
 

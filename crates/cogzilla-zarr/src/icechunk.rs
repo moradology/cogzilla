@@ -896,6 +896,15 @@ pub struct IcechunkStore {
     manifests: Mutex<BoundedManifestCache>,
 }
 
+impl std::fmt::Debug for IcechunkStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcechunkStore")
+            .field("snapshot_id", &self.snapshot.snapshot_id)
+            .field("allowed_vcc_prefixes", &self.allowed_vcc_prefixes)
+            .finish_non_exhaustive()
+    }
+}
+
 impl IcechunkStore {
     /// Open a resolved `snapshot_id` (fetching `snapshots/<snapshot_id>` and optional `config.yaml`).
     pub async fn open_snapshot(

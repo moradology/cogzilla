@@ -88,6 +88,16 @@ pub struct ParquetRefStore<S> {
     row_groups: Mutex<BoundedCache<(String, usize), Arc<Vec<Option<ChunkLocation>>>>>,
 }
 
+impl<S> std::fmt::Debug for ParquetRefStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetRefStore")
+            .field("manifest_uri", &self.manifest_uri)
+            .field("record_size", &self.record_size)
+            .field("vars", &self.vars.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: ZarrStore> ParquetRefStore<S> {
     /// Construct a [`ParquetRefStore`] from an already-fetched `.zmetadata` JSON payload.
     pub fn from_zmetadata_bytes(

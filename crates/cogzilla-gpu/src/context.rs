@@ -57,6 +57,14 @@ pub struct GpuContext {
     pub info: GpuAdapterInfo,
 }
 
+impl std::fmt::Debug for GpuContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuContext")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuContext {
     /// Enumerate available GPU adapters (hardware adapters first, excluding software CPU renderers
     /// unless `allow_software` is true).

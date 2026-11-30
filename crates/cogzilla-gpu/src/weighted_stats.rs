@@ -176,6 +176,16 @@ pub struct GpuWeightedStatsReducer {
     staging_cap_bands: usize,
 }
 
+impl std::fmt::Debug for GpuWeightedStatsReducer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuWeightedStatsReducer")
+            .field("cov_cap_elems", &self.cov_cap_elems)
+            .field("raw_bands_cap_elems", &self.raw_bands_cap_elems)
+            .field("staging_cap_bands", &self.staging_cap_bands)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuWeightedStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);

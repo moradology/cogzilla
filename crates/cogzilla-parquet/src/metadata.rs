@@ -49,6 +49,16 @@ pub enum CompressionCodec {
 }
 
 impl CompressionCodec {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncompressed => "uncompressed",
+            Self::Snappy => "snappy",
+            Self::Gzip => "gzip",
+            Self::Brotli => "brotli",
+            Self::Zstd => "zstd",
+        }
+    }
+
     fn from_i32(v: i32) -> Result<Self, ParquetError> {
         match v {
             0 => Ok(Self::Uncompressed),
@@ -58,6 +68,29 @@ impl CompressionCodec {
             6 => Ok(Self::Zstd),
             other => Err(ParquetError::Unsupported(format!(
                 "Parquet compression codec {other}"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for CompressionCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CompressionCodec {
+    type Err = ParquetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "uncompressed" | "none" => Ok(Self::Uncompressed),
+            "snappy" => Ok(Self::Snappy),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" => Ok(Self::Brotli),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(ParquetError::Unsupported(format!(
+                "unknown Parquet compression codec '{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd)"
             ))),
         }
     }
@@ -415,6 +448,7 @@ impl FileMetaData {
 }
 
 /// Outcome of inspecting a suffix tail of a Parquet file.
+#[derive(Debug)]
 pub enum FooterParse {
     Complete(FileMetaData),
     NeedBytes { offset: u64, length: u64 },
@@ -1083,4 +1117,25 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
         rep_levels_byte_len: rep_len.max(0) as usize,
         is_compressed,
     })
+}
+
+#[cfg(test)]
+mod compression_codec_tests {
+    use super::*;
+
+    #[test]
+    fn compression_codec_display_and_from_str_roundtrip() {
+        for c in [
+            CompressionCodec::Uncompressed,
+            CompressionCodec::Snappy,
+            CompressionCodec::Gzip,
+            CompressionCodec::Brotli,
+            CompressionCodec::Zstd,
+        ] {
+            assert_eq!(c.to_string().parse::<CompressionCodec>().unwrap(), c);
+        }
+        assert_eq!("none".parse::<CompressionCodec>().unwrap(), CompressionCodec::Uncompressed);
+        let err = "lz4".parse::<CompressionCodec>().unwrap_err();
+        assert!(err.to_string().contains("zstd"));
+    }
 }

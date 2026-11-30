@@ -58,6 +58,29 @@ impl Compression {
     }
 }
 
+impl std::fmt::Display for Compression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Compression {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "none" => Ok(Self::None),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" => Ok(Self::Brotli),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(format!(
+                "unknown PMTiles compression '{s}' (expected one of: unknown, none, gzip, brotli, zstd)"
+            )),
+        }
+    }
+}
+
 /// Stored tile payload format (header byte 99).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TileType {
@@ -126,6 +149,30 @@ impl TileType {
             Self::Webp => Some("webp"),
             Self::Avif => Some("avif"),
             Self::Unknown | Self::Other(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for TileType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TileType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "mvt" => Ok(Self::Mvt),
+            "png" => Ok(Self::Png),
+            "jpeg" | "jpg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::Webp),
+            "avif" => Ok(Self::Avif),
+            _ => Err(format!(
+                "unknown PMTiles tile type '{s}' (expected one of: unknown, mvt, png, jpeg, webp, avif)"
+            )),
         }
     }
 }
@@ -431,5 +478,32 @@ mod tests {
         assert!(h.point_within_bounds(0.0, -cogzilla_proj::WEB_MERCATOR_MAX_LAT));
         assert!(!h.point_within_bounds(0.0, 85.051129));
         assert!(!h.point_within_bounds(0.0, -85.051129));
+    }
+
+    #[test]
+    fn compression_and_tile_type_display_from_str() {
+        for c in [
+            Compression::Unknown,
+            Compression::None,
+            Compression::Gzip,
+            Compression::Brotli,
+            Compression::Zstd,
+        ] {
+            assert_eq!(c.to_string().parse::<Compression>().unwrap(), c);
+        }
+        assert!("bogus".parse::<Compression>().unwrap_err().contains("gzip"));
+
+        for t in [
+            TileType::Unknown,
+            TileType::Mvt,
+            TileType::Png,
+            TileType::Jpeg,
+            TileType::Webp,
+            TileType::Avif,
+        ] {
+            assert_eq!(t.to_string().parse::<TileType>().unwrap(), t);
+        }
+        assert_eq!("jpg".parse::<TileType>().unwrap(), TileType::Jpeg);
+        assert!("bogus".parse::<TileType>().unwrap_err().contains("mvt"));
     }
 }

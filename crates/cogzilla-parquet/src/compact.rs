@@ -45,6 +45,7 @@ impl CompactType {
 }
 
 /// Bounds-checked slice cursor for Thrift `TCompactProtocol`.
+#[derive(Debug)]
 pub struct CompactReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -255,6 +256,7 @@ impl<'a> CompactReader<'a> {
 /// Minimal `TCompactProtocol` writer used across workspace unit tests for building spec-compliant
 /// Parquet test fixtures without external `arrow`/`parquet` dependencies.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct CompactWriter {
     pub buf: Vec<u8>,
 }

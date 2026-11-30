@@ -35,6 +35,17 @@ pub struct KerchunkStore<S> {
     unique_external_uris: usize,
 }
 
+impl<S> std::fmt::Debug for KerchunkStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KerchunkStore")
+            .field("refs", &self.refs.len())
+            .field("has_external_meta", &self.has_external_meta)
+            .field("has_v3_root", &self.has_v3_root)
+            .field("unique_external_uris", &self.unique_external_uris)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: ZarrStore> KerchunkStore<S> {
     /// Parse a Kerchunk v1 JSON manifest (`bytes`) opened from `manifest_uri` wrapping `inner`.
     pub fn from_json_bytes(

@@ -344,6 +344,17 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     metrics: ZoneReadMetrics,
 }
 
+impl<S: ByteStore> std::fmt::Debug for GeoparquetZoneSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoparquetZoneSource")
+            .field("uri", &self.uri)
+            .field("file_size", &self.file_size)
+            .field("primary_col", &self.primary_col)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl GeoparquetZoneSource<CogSource> {
     /// Open and validate a GeoParquet zone source via a 1-RTT speculative suffix read
@@ -871,6 +882,17 @@ pub struct GeoparquetFeatureStream<S: ByteStore = DefaultZoneStore> {
     buffered: VecDeque<ZoneFeature>,
     max_features: usize,
     yielded: usize,
+}
+
+impl<S: ByteStore> std::fmt::Debug for GeoparquetFeatureStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoparquetFeatureStream")
+            .field("reader", &self.reader)
+            .field("query_bbox", &self.query_bbox)
+            .field("yielded", &self.yielded)
+            .field("max_features", &self.max_features)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ByteStore> GeoparquetFeatureStream<S> {

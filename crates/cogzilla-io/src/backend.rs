@@ -76,7 +76,7 @@ impl IoError {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct IoMetrics {
     pub remote_range_requests: AtomicU64,
     pub remote_bytes_fetched: AtomicU64,
@@ -154,6 +154,37 @@ pub enum CogSource {
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
     },
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for CogSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalMmap { mmap } => f
+                .debug_struct("CogSource::LocalMmap")
+                .field("len", &mmap.len())
+                .finish_non_exhaustive(),
+            Self::RemoteS3 { bucket, key, .. } => f
+                .debug_struct("CogSource::RemoteS3")
+                .field("bucket", bucket)
+                .field("key", key)
+                .finish_non_exhaustive(),
+            Self::RemoteHttp { url, max_retries, .. } => f
+                .debug_struct("CogSource::RemoteHttp")
+                .field("url", url)
+                .field("max_retries", max_retries)
+                .finish_non_exhaustive(),
+            Self::RemoteGcs { bucket, key, .. } => f
+                .debug_struct("CogSource::RemoteGcs")
+                .field("bucket", bucket)
+                .field("key", key)
+                .finish_non_exhaustive(),
+            Self::RemoteAzure { target, .. } => f
+                .debug_struct("CogSource::RemoteAzure")
+                .field("target", target)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Strip `file://` / `file://localhost` for local paths, or reject any unrecognized `<scheme>://`

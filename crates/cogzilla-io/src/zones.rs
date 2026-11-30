@@ -864,6 +864,15 @@ pub enum ZoneSource<S: ByteStore = DefaultZoneStore> {
     Geoparquet(GeoparquetZoneSource<S>),
 }
 
+impl<S: ByteStore> std::fmt::Debug for ZoneSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fgb(s) => f.debug_tuple("ZoneSource::Fgb").field(s).finish(),
+            Self::Geoparquet(s) => f.debug_tuple("ZoneSource::Geoparquet").field(s).finish(),
+        }
+    }
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl ZoneSource<CogSource> {
     /// Open a cloud-native zone source by URI extension or magic-byte sniffing.
@@ -1009,6 +1018,15 @@ pub enum ZoneFeatureStream<S: ByteStore = DefaultZoneStore> {
     Geoparquet(GeoparquetFeatureStream<S>),
 }
 
+impl<S: ByteStore> std::fmt::Debug for ZoneFeatureStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fgb(s) => f.debug_tuple("ZoneFeatureStream::Fgb").field(s).finish(),
+            Self::Geoparquet(s) => f.debug_tuple("ZoneFeatureStream::Geoparquet").field(s).finish(),
+        }
+    }
+}
+
 impl<S: ByteStore> ZoneFeatureStream<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         match self {
@@ -1041,6 +1059,16 @@ pub struct FgbZoneSource<S: ByteStore = DefaultZoneStore> {
     validator: Option<RemoteValidator>,
     max_zones_bytes: u64,
     metrics: ZoneReadMetrics,
+}
+
+impl<S: ByteStore> std::fmt::Debug for FgbZoneSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FgbZoneSource")
+            .field("uri", &self.uri)
+            .field("max_zones_bytes", &self.max_zones_bytes)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1430,6 +1458,15 @@ pub struct FgbFeatureStream<S: ByteStore = DefaultZoneStore> {
     id_field: Option<String>,
     columns_filter: Option<Vec<String>>,
     plan: StreamPlan,
+}
+
+impl<S: ByteStore> std::fmt::Debug for FgbFeatureStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FgbFeatureStream")
+            .field("reader", &self.reader)
+            .field("id_field", &self.id_field)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ByteStore> FgbFeatureStream<S> {

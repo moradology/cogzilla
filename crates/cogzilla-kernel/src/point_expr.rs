@@ -23,6 +23,16 @@ pub struct Program {
     extended: bool,
 }
 
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let exprs: Vec<&str> = self.parts.iter().map(|(_, s, _, _)| s.as_str()).collect();
+        f.debug_struct("Program")
+            .field("parts", &exprs)
+            .field("extended", &self.extended)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Node {
     Num(f64),

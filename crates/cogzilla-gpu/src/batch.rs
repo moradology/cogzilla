@@ -24,6 +24,7 @@ struct BatchParams {
 }
 
 /// A single tile's separable 1D `(u_coords, v_coords)` inside a micro-batch.
+#[derive(Debug, Clone, Copy)]
 pub struct TileCoordSlice<'a> {
     pub u_coords: &'a [f32],
     pub v_coords: &'a [f32],
@@ -50,6 +51,16 @@ pub struct GpuTileBatcher {
     out_words_cap: usize,
     u_scratch: Vec<f32>,
     v_scratch: Vec<f32>,
+}
+
+impl std::fmt::Debug for GpuTileBatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTileBatcher")
+            .field("u_cap", &self.u_cap)
+            .field("v_cap", &self.v_cap)
+            .field("out_words_cap", &self.out_words_cap)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuTileBatcher {

@@ -133,6 +133,7 @@ impl Wkb<'_> {
 }
 
 /// The samples of a request and which of them a footprint has covered so far.
+#[derive(Debug)]
 pub struct Coverage {
     cols: usize,
     words_per_row: usize,

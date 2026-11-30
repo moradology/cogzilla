@@ -154,6 +154,14 @@ pub struct GpuSlabCache {
     inner: LruByteCache<SlabKey, GpuSlab>,
 }
 
+impl std::fmt::Debug for GpuSlabCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuSlabCache")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuSlabCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
@@ -219,6 +227,14 @@ pub struct MultiBandSlabKey {
 /// `CustomExpr` (NDVI/EVI/SAR) and 3-band `RGB` tile and `/cog/{preview,bbox}` requests.
 pub struct GpuMultiBandCache {
     inner: LruByteCache<MultiBandSlabKey, GpuMultiBandSlab>,
+}
+
+impl std::fmt::Debug for GpuMultiBandCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuMultiBandCache")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuMultiBandCache {

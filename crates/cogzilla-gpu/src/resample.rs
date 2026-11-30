@@ -9,6 +9,16 @@ pub struct GpuSlab {
     pub stride: u32,
 }
 
+impl std::fmt::Debug for GpuSlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuSlab")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuSlab {
     /// Allocate a `STORAGE` buffer with `mapped_at_creation: true` and invoke `fill` directly
     /// on the mapped `&mut [f32]` slice (`height * stride` floats) — eliminating intermediate

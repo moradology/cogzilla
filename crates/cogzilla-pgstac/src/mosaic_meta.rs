@@ -310,6 +310,7 @@ pub async fn register_temporal_window_search(
 }
 
 /// Validated raw mosaic query fields (independent of `cogzilla-kernel` / `cogzilla-catalog`).
+#[derive(Debug, Clone)]
 pub struct ValidatedMosaicRaw {
     pub assets: Vec<(String, Option<Vec<u16>>, Option<String>)>,
     pub asset_as_band: bool,

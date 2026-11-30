@@ -30,6 +30,12 @@ pub struct ParseOptions {
     pub max_depth: usize,
 }
 
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self::expr_vm()
+    }
+}
+
 impl ParseOptions {
     /// Options for [`crate::expr_vm::ExprProgram`] (tile rendering VM).
     pub const fn expr_vm() -> Self {

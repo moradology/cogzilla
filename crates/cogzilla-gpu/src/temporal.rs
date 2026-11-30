@@ -52,6 +52,14 @@ pub struct GpuTemporalGrid {
     pub total_state_elems: usize,
 }
 
+impl std::fmt::Debug for GpuTemporalGrid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTemporalGrid")
+            .field("total_state_elems", &self.total_state_elems)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 1-submit GPU temporal Welford reducer with streaming Chan-merge persistent VRAM state.
 pub struct GpuTemporalReducer {
     device: Arc<wgpu::Device>,
@@ -74,6 +82,16 @@ pub struct GpuTemporalReducer {
     out_cap_elems: usize,
     staging_buf: wgpu::Buffer,
     staging_cap_elems: usize,
+}
+
+impl std::fmt::Debug for GpuTemporalReducer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTemporalReducer")
+            .field("cube_cap_elems", &self.cube_cap_elems)
+            .field("state_cap_elems", &self.state_cap_elems)
+            .field("out_cap_elems", &self.out_cap_elems)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuTemporalReducer {

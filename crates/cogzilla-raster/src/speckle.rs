@@ -108,3 +108,36 @@ impl SpeckleAlgorithm {
         }
     }
 }
+
+impl std::fmt::Display for SpeckleAlgorithm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for SpeckleAlgorithm {
+    type Err = crate::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lee" => Ok(Self::Lee {
+                window: 7,
+                looks: 1.0,
+                to_db: false,
+            }),
+            "gamma_map" | "gammamap" => Ok(Self::GammaMap {
+                window: 7,
+                looks: 1.0,
+                to_db: false,
+            }),
+            "refined_lee" | "refinedlee" => Ok(Self::RefinedLee {
+                window: 7,
+                looks: 1.0,
+                to_db: false,
+            }),
+            _ => Err(crate::ParseEnumError(format!(
+                "unknown speckle algorithm '{s}' (expected one of: lee, gamma_map, refined_lee)"
+            ))),
+        }
+    }
+}
