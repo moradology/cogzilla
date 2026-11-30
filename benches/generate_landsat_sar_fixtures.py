@@ -2,6 +2,7 @@
 """Generate realistic USGS Landsat Collection 2 (uint16, 3 separate band COGs)
 and NASA/ASF OPERA RTC-S1 SAR (float32 linear power, separate VV & VH COGs) fixtures."""
 
+import json
 from pathlib import Path
 import numpy as np
 import rasterio
@@ -128,7 +129,55 @@ def main():
             overviews=[2, 4, 8, 16],
         )
 
-    print("Landsat C2 & OPERA RTC-S1 fixtures generated.")
+    # 3. STAC 1.0.0 Item referencing the 3 Landsat C2 band COGs with resolved paths
+    fixtures_abs = FIXTURES_DIR.resolve()
+    stac_bbox = [-123.00000000000001, 37.49487858304972, -122.29974823267558, 38.05069716439784]
+    stac_item = {
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "LC09_L2SP_044034_20250615_02_T1",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [stac_bbox[0], stac_bbox[1]],
+                [stac_bbox[2], stac_bbox[1]],
+                [stac_bbox[2], stac_bbox[3]],
+                [stac_bbox[0], stac_bbox[3]],
+                [stac_bbox[0], stac_bbox[1]],
+            ]],
+        },
+        "bbox": stac_bbox,
+        "properties": {"datetime": "2025-06-15T18:45:00Z"},
+        "links": [],
+        "assets": {
+            "red": {
+                "href": str(fixtures_abs / "landsat_c2_B4.tif"),
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                "title": "Red Band (B4)",
+                "roles": ["data"],
+            },
+            "green": {
+                "href": str(fixtures_abs / "landsat_c2_B3.tif"),
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                "title": "Green Band (B3)",
+                "roles": ["data"],
+            },
+            "blue": {
+                "href": str(fixtures_abs / "landsat_c2_B2.tif"),
+                "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                "title": "Blue Band (B2)",
+                "roles": ["data"],
+            },
+            "thumbnail": {
+                "href": "https://example.com/thumb.png",
+                "type": "image/png",
+                "roles": ["thumbnail"],
+            },
+        },
+    }
+    (FIXTURES_DIR / "landsat_c2_stac.json").write_text(json.dumps(stac_item, indent=2) + "\n")
+
+    print("Landsat C2, STAC Item & OPERA RTC-S1 fixtures generated.")
 
 
 if __name__ == "__main__":
