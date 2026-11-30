@@ -1,0 +1,12 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&quoted_fixture_uri(\"/mosaicjson/bounds\", &url)).await"
+---
+{
+  "bounds": [
+    -122.5,
+    37.5,
+    -122.0,
+    38.0
+  ]
+}

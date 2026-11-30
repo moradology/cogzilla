@@ -1,0 +1,51 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/mosaicjson/statistics?url={url}&max_size=128\")).await"
+---
+{
+  "b1": {
+    "count": 6156,
+    "description": "b1",
+    "histogram": [
+      [
+        144,
+        372,
+        630,
+        887,
+        1017,
+        1067,
+        918,
+        612,
+        356,
+        153
+      ],
+      [
+        718.1962891,
+        799.7042847,
+        881.2123413,
+        962.7203369,
+        1044.228394,
+        1125.736328,
+        1207.244385,
+        1288.752441,
+        1370.260498,
+        1451.768433,
+        1533.276489
+      ]
+    ],
+    "majority": 1147.685181,
+    "masked_pixels": 10228,
+    "max": 1533.276489,
+    "mean": 1126.329184,
+    "median": 1128.219727,
+    "min": 718.1962891,
+    "minority": 718.1962891,
+    "percentile_2": 791.3462524,
+    "percentile_98": 1460.53125,
+    "std": 170.060899,
+    "sum": 6933682.46,
+    "unique": 6152,
+    "valid_percent": 37.57,
+    "valid_pixels": 6156
+  }
+}

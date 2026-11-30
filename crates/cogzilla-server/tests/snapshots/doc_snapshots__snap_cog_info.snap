@@ -1,0 +1,72 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/cog/info?url={url}\")).await"
+---
+{
+  "band_descriptions": [
+    [
+      "b1",
+      "b1"
+    ],
+    [
+      "b2",
+      "b2"
+    ],
+    [
+      "b3",
+      "b3"
+    ]
+  ],
+  "band_metadata": [
+    [
+      "b1",
+      {}
+    ],
+    [
+      "b2",
+      {}
+    ],
+    [
+      "b3",
+      {}
+    ]
+  ],
+  "bounds": [
+    500000.0,
+    4150000.0,
+    561440.0,
+    4211440.0
+  ],
+  "colorinterp": [
+    "red",
+    "green",
+    "blue"
+  ],
+  "count": 3,
+  "crs": "http://HOST/def/crs/EPSG/0/32610",
+  "driver": "GTiff",
+  "dtype": "float32",
+  "height": 2048,
+  "maxzoom": 12,
+  "minzoom": 9,
+  "nodata_type": "Nodata",
+  "nodata_value": null,
+  "offsets": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "overviews": [],
+  "scales": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "wgs84_bounds": [
+    -123.0,
+    37.49487858,
+    -122.2997482,
+    38.05069716
+  ],
+  "width": 2048
+}

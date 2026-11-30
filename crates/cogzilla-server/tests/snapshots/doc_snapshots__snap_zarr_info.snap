@@ -1,0 +1,59 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/zarr/info?url={url}\")).await"
+---
+{
+  "attributes": {
+    "_ARRAY_DIMENSIONS": [
+      "y",
+      "x"
+    ]
+  },
+  "band_descriptions": [
+    [
+      "b1",
+      "temp"
+    ]
+  ],
+  "band_metadata": [
+    [
+      "b1",
+      {
+        "_ARRAY_DIMENSIONS": [
+          "y",
+          "x"
+        ]
+      }
+    ]
+  ],
+  "bounds": [
+    -122.5,
+    37.5,
+    -122.0,
+    38.0
+  ],
+  "colorinterp": [
+    "undefined"
+  ],
+  "count": 1,
+  "crs": "EPSG:4326",
+  "dimensions": [
+    "y",
+    "x"
+  ],
+  "driver": "Zarr",
+  "dtype": "float32",
+  "group": "",
+  "height": 128,
+  "nodata_type": "Nodata",
+  "nodata_value": "nan",
+  "non_spatial_dimensions": [],
+  "variable": "temp",
+  "wgs84_bounds": [
+    -122.5,
+    37.5,
+    -122.0,
+    38.0
+  ],
+  "width": 128
+}

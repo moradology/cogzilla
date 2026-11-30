@@ -1,0 +1,61 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/stac/info?url={url}&assets=temp_zarr\")).await"
+---
+{
+  "temp_zarr": {
+    "attributes": {
+      "_ARRAY_DIMENSIONS": [
+        "lat",
+        "lon"
+      ]
+    },
+    "band_descriptions": [
+      [
+        "b1",
+        "temp"
+      ]
+    ],
+    "band_metadata": [
+      [
+        "b1",
+        {
+          "_ARRAY_DIMENSIONS": [
+            "lat",
+            "lon"
+          ]
+        }
+      ]
+    ],
+    "bounds": [
+      10.0,
+      20.0,
+      12.0,
+      22.0
+    ],
+    "colorinterp": [
+      "undefined"
+    ],
+    "count": 1,
+    "crs": "EPSG:4326",
+    "dimensions": [
+      "lat",
+      "lon"
+    ],
+    "driver": "Zarr",
+    "dtype": "float32",
+    "group": "",
+    "height": 8,
+    "nodata_type": "Nodata",
+    "nodata_value": "nan",
+    "non_spatial_dimensions": [],
+    "variable": "temp",
+    "wgs84_bounds": [
+      10.0,
+      20.0,
+      12.0,
+      22.0
+    ],
+    "width": 8
+  }
+}

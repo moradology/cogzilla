@@ -1,0 +1,12 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/stac/bounds?url={url}\")).await"
+---
+{
+  "bounds": [
+    10.0,
+    20.0,
+    12.0,
+    22.0
+  ]
+}

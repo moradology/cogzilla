@@ -1,0 +1,12 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/cog/bounds?url={url}&crs=epsg:3857\")).await"
+---
+{
+  "bounds": [
+    -13692297.37,
+    4508312.805,
+    -13614345.7,
+    4586590.099
+  ]
+}

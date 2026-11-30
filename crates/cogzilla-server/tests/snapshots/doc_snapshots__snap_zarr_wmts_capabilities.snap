@@ -1,0 +1,88 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "xml_document(&format!(\"/zarr/WebMercatorQuad/WMTSCapabilities.xml?url={url}\")).await"
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://HOST/wmts/1.0"
+    xmlns:ows="http://HOST/ows/1.1"
+    xmlns:xlink="http://HOST/1999/xlink"
+    xmlns:xsi="http://HOST/2001/XMLSchema-instance"
+    xmlns:gml="http://HOST/gml"
+    xsi:schemaLocation="http://HOST/wmts/1.0 http://HOST/wmts/1.0/wmtsGetCapabilities_response.xsd"
+    version="1.0.0">
+    <ows:ServiceIdentification>
+        <ows:Title>data</ows:Title>
+        <ows:ServiceType>OGC WMTS</ows:ServiceType>
+        <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
+    </ows:ServiceIdentification>
+    <ows:OperationsMetadata>
+        <ows:Operation name="GetCapabilities">
+            <ows:DCP>
+                <ows:HTTP>
+                    <ows:Get xlink:href="http://HOST/zarr/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/geotiff_twin.zarr">
+                        <ows:Constraint name="GetEncoding">
+                            <ows:AllowedValues>
+                                <ows:Value>RESTful</ows:Value>
+                            </ows:AllowedValues>
+                        </ows:Constraint>
+                    </ows:Get>
+                </ows:HTTP>
+            </ows:DCP>
+        </ows:Operation>
+        <ows:Operation name="GetTile">
+            <ows:DCP>
+                <ows:HTTP>
+                    <ows:Get xlink:href="http://HOST/zarr/tiles/WebMercatorQuad">
+                        <ows:Constraint name="GetEncoding">
+                            <ows:AllowedValues>
+                                <ows:Value>RESTful</ows:Value>
+                            </ows:AllowedValues>
+                        </ows:Constraint>
+                    </ows:Get>
+                </ows:HTTP>
+            </ows:DCP>
+        </ows:Operation>
+    </ows:OperationsMetadata>
+    <Contents>
+        <Layer>
+            <ows:Title>data</ows:Title>
+            <ows:Identifier>data</ows:Identifier>
+            <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
+                <ows:LowerCorner>-123.06919392437445 36.93463743215874</ows:LowerCorner>
+                <ows:UpperCorner>-121.72172099819515 38.286654502781104</ows:UpperCorner>
+            </ows:WGS84BoundingBox>
+            <Style isDefault="true">
+                <ows:Identifier>default</ows:Identifier>
+            </Style>
+            <Format>image/png</Format>
+            <TileMatrixSetLink>
+                <TileMatrixSet>WebMercatorQuad</TileMatrixSet>
+                <TileMatrixSetLimits>
+                    <TileMatrixLimits>
+                        <TileMatrix>7</TileMatrix>
+                        <MinTileRow>49</MinTileRow>
+                        <MaxTileRow>49</MaxTileRow>
+                        <MinTileCol>20</MinTileCol>
+                        <MaxTileCol>20</MaxTileCol>
+                    </TileMatrixLimits>
+                </TileMatrixSetLimits>
+            </TileMatrixSetLink>
+            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/zarr/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/geotiff_twin.zarr"/>
+        </Layer>
+        <TileMatrixSet>
+            <ows:Title>WebMercatorQuad</ows:Title>
+            <ows:Identifier>WebMercatorQuad</ows:Identifier>
+            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
+            <TileMatrix>
+                <ows:Identifier>7</ows:Identifier>
+                <ScaleDenominator>4367830.187724</ScaleDenominator>
+                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <TileWidth>256</TileWidth>
+                <TileHeight>256</TileHeight>
+                <MatrixWidth>128</MatrixWidth>
+                <MatrixHeight>128</MatrixHeight>
+            </TileMatrix>
+        </TileMatrixSet>
+    </Contents>
+    <ServiceMetadataURL xlink:href="http://HOST/zarr/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/geotiff_twin.zarr"/>
+</Capabilities>

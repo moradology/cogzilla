@@ -1,0 +1,51 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/zarr/statistics?url={url}\")).await"
+---
+{
+  "b1": {
+    "count": 16384,
+    "description": "data",
+    "histogram": [
+      [
+        351,
+        975,
+        1677,
+        2250,
+        2875,
+        3003,
+        2250,
+        1677,
+        975,
+        351
+      ],
+      [
+        100.0,
+        176.2,
+        252.4,
+        328.6,
+        404.8,
+        481.0,
+        557.2,
+        633.4,
+        709.6,
+        785.8,
+        862.0
+      ]
+    ],
+    "majority": 481.0,
+    "masked_pixels": 0,
+    "max": 862.0,
+    "mean": 481.0,
+    "median": 481.0,
+    "min": 100.0,
+    "minority": 100.0,
+    "percentile_2": 175.0,
+    "percentile_98": 787.0,
+    "std": 156.7625593,
+    "sum": 7880704.0,
+    "unique": 255,
+    "valid_percent": 100.0,
+    "valid_pixels": 16384
+  }
+}
