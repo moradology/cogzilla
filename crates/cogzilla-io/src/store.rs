@@ -151,6 +151,198 @@ use crate::limiter::AimdLimiter;
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+/// Per-request source block and byte caps enforced by both `CogStore` and generic `ByteStore`
+/// pipelines so a hostile overview-less TIFF cannot force unbounded block decodes or transfers.
+const MAX_BLOCKS_PER_REQUEST: usize = 512;
+const MAX_DECODED_BYTES_PER_REQUEST: usize = 256 * 1024 * 1024;
+const MAX_COMPRESSED_TILE_BYTES: u32 = 64 * 1024 * 1024;
+const MAX_COMPRESSED_BYTES_PER_REQUEST: u64 = 256 * 1024 * 1024;
+
+#[inline]
+fn validate_block_request_caps(
+    ifd: &IfdMeta,
+    active_tile_indices: impl Iterator<Item = u32> + Clone,
+) -> Result<(), IoError> {
+    let active_blocks = active_tile_indices.clone().count();
+    if active_blocks > MAX_BLOCKS_PER_REQUEST {
+        return Err(IoError::Tiff(TiffError::Corrupt(
+            "request exceeds maximum 512 source blocks per operation",
+        )));
+    }
+    let bands_per_block = match ifd.planar_config {
+        PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
+        PlanarConfig::Planar => 1,
+    };
+    let bytes_per_sample = cogzilla_codec::decoded_bytes_per_sample(ifd.sample_type);
+    let per_block_bytes = (ifd.tile_width as usize)
+        .saturating_mul(ifd.tile_height as usize)
+        .saturating_mul(bands_per_block)
+        .saturating_mul(bytes_per_sample);
+    if active_blocks.saturating_mul(per_block_bytes) > MAX_DECODED_BYTES_PER_REQUEST {
+        return Err(IoError::Tiff(TiffError::Corrupt(
+            "request exceeds maximum 256 MiB decoded blocks per operation",
+        )));
+    }
+    let alpha_plane_cap = planar_alpha_plane(ifd);
+    let per_plane = (ifd.tiles_across as usize)
+        .saturating_mul(ifd.tiles_down as usize)
+        .max(1);
+    let mut total_compressed: u64 = 0;
+    for tidx in active_tile_indices {
+        let bc = ifd
+            .tile_byte_counts
+            .get(tidx as usize)
+            .copied()
+            .unwrap_or(0);
+        if bc > MAX_COMPRESSED_TILE_BYTES {
+            return Err(IoError::Tiff(TiffError::Corrupt(
+                "compressed tile exceeds 64 MiB limit",
+            )));
+        }
+        total_compressed = total_compressed.saturating_add(bc as u64);
+        if let Some(ref m) = ifd.mask_ifd {
+            let mbc = m
+                .tile_byte_counts
+                .get((tidx as usize) % per_plane)
+                .copied()
+                .unwrap_or(0);
+            if mbc > MAX_COMPRESSED_TILE_BYTES {
+                return Err(IoError::Tiff(TiffError::Corrupt(
+                    "compressed mask tile exceeds 64 MiB limit",
+                )));
+            }
+            total_compressed = total_compressed.saturating_add(mbc as u64);
+        }
+        if let Some(ap) = alpha_plane_cap
+            && let SidecarTileRange::Present(_, abc) = planar_alpha_tile_range(ifd, tidx, ap)
+        {
+            if abc > MAX_COMPRESSED_TILE_BYTES {
+                return Err(IoError::Tiff(TiffError::Corrupt(
+                    "compressed alpha tile exceeds 64 MiB limit",
+                )));
+            }
+            total_compressed = total_compressed.saturating_add(abc as u64);
+        }
+        if total_compressed > MAX_COMPRESSED_BYTES_PER_REQUEST {
+            return Err(IoError::Tiff(TiffError::Corrupt(
+                "request exceeds maximum 256 MiB compressed tiles per operation",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-fetched sidecar mask/alpha payload for a single decoded tile (zero-allocation view).
+struct SidecarBytes<'a> {
+    sparse_transparent: bool,
+    mask: Option<&'a [u8]>,
+    alpha: Option<&'a [u8]>,
+}
+
+/// Apply an internal 1-bit `mask_ifd` tile and/or planar alpha-plane tile (or sparse-transparent
+/// all-nodata shortcut) onto `tile`. Shared by both generic `ByteStore` and native `CogStore` paths.
+#[inline]
+fn apply_sidecar_bytes_to_tile(
+    tile: &mut DecodedTile,
+    ifd: &IfdMeta,
+    byte_order: cogzilla_tiff::ByteOrder,
+    tile_idx: Option<u32>,
+    rows: u32,
+    sidecar: SidecarBytes<'_>,
+) -> Result<(), IoError> {
+    if sidecar.sparse_transparent {
+        mark_tile_all_nodata(tile);
+        return Ok(());
+    }
+    if let (Some(mask_ifd), Some(mbytes)) = (ifd.mask_ifd.as_deref(), sidecar.mask) {
+        let mask_rows = tile_idx
+            .map(|tidx| {
+                let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                mask_ifd.block_height((tidx as usize) % per_plane)
+            })
+            .unwrap_or(mask_ifd.tile_height);
+        let mask = decode_mask_tile_rows(mbytes, mask_ifd, mask_rows)?;
+        apply_mask_to_tile(tile, &mask);
+    }
+    if let Some(abytes) = sidecar.alpha {
+        let alpha_tile = decode_tile_rows_unmasked(abytes, ifd, byte_order, None, rows)?;
+        if let Some(ab) = alpha_tile.bands.first() {
+            apply_alpha_band_to_tile(tile, ab);
+        }
+    }
+    Ok(())
+}
+
+/// Resolve internal `mask_ifd` and/or planar alpha-plane sidecar slices from a local mmap
+/// `CogSource` and apply them via [`apply_sidecar_bytes_to_tile`].
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[inline]
+fn apply_local_sidecar_to_tile(
+    tile: &mut DecodedTile,
+    cog_src: &CogSource,
+    ifd: &IfdMeta,
+    byte_order: cogzilla_tiff::ByteOrder,
+    tile_idx: u32,
+    rows: u32,
+    alpha_plane: Option<usize>,
+) -> Result<(), IoError> {
+    let mut sparse_transparent = false;
+    let mut mask: Option<&[u8]> = None;
+    if let Some(mask_ifd) = ifd.mask_ifd.as_deref()
+        && mask_ifd.tile_width == ifd.tile_width
+        && mask_ifd.tile_height == ifd.tile_height
+    {
+        let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+        let mask_idx = (tile_idx as usize) % per_plane;
+        match mask_tile_range(mask_ifd, mask_idx) {
+            SidecarTileRange::Present(moff, mlen) => {
+                let Some(mslice) = cog_src.local_slice(moff, mlen) else {
+                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: moff.saturating_add(mlen as u64),
+                        available: 0,
+                    }));
+                };
+                mask = Some(mslice);
+            }
+            SidecarTileRange::SparseTransparent => {
+                sparse_transparent = true;
+            }
+            SidecarTileRange::NotApplicable => {}
+        }
+    }
+    let mut alpha: Option<&[u8]> = None;
+    if !sparse_transparent
+        && let Some(ap) = alpha_plane
+    {
+        match planar_alpha_tile_range(ifd, tile_idx, ap) {
+            SidecarTileRange::Present(aoff, alen) => {
+                let Some(aslice) = cog_src.local_slice(aoff, alen) else {
+                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: aoff.saturating_add(alen as u64),
+                        available: 0,
+                    }));
+                };
+                alpha = Some(aslice);
+            }
+            SidecarTileRange::SparseTransparent => {
+                sparse_transparent = true;
+            }
+            SidecarTileRange::NotApplicable => {}
+        }
+    }
+    apply_sidecar_bytes_to_tile(
+        tile,
+        ifd,
+        byte_order,
+        Some(tile_idx),
+        rows,
+        SidecarBytes {
+            sparse_transparent,
+            mask,
+            alpha,
+        },
+    )
+}
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const DEFAULT_RANGE_GAP_KB: u64 = 32;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -625,6 +817,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
     let Some(ifd) = cog.index.ifds.get(ifd_idx) else {
         return Err(IoError::Tiff(TiffError::Corrupt("IFD index out of range")));
     };
+    validate_block_request_caps(ifd, tile_indices.iter().copied())?;
     let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
     let mut owned: Vec<(usize, Option<InFlightGuard>, u64, u32)> = Vec::new();
     let mut waiting: Vec<(usize, BlockKey, Arc<crate::cache::InFlightBlock>)> = Vec::new();
@@ -664,7 +857,9 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
 
     if !owned.is_empty() {
         let mask_ifd = if APPLY_MASK {
-            ifd.mask_ifd.as_deref()
+            ifd.mask_ifd
+                .as_deref()
+                .filter(|m| m.tile_width == ifd.tile_width && m.tile_height == ifd.tile_height)
         } else {
             None
         };
@@ -823,25 +1018,18 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             )
             .map_err(IoError::Codec)
             .and_then(|mut tile| {
-                if let (Some(mifd), Some(mraw)) = (mask_ifd, mask_bytes[oi].as_deref()) {
-                    let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-                    let mask_idx = (tile_idx as usize) % per_plane;
-                    let mask = decode_mask_tile_rows(mraw, mifd, mifd.block_height(mask_idx))
-                        .map_err(IoError::Codec)?;
-                    apply_mask_to_tile(&mut tile, &mask);
-                } else if let (Some(_), Some(araw)) = (alpha_plane, alpha_bytes[oi].as_deref()) {
-                    let alpha_tile = decode_tile_rows_unmasked(
-                        araw,
-                        ifd,
-                        cog.index.byte_order,
-                        None,
-                        actual_rows,
-                    )
-                    .map_err(IoError::Codec)?;
-                    if let Some(ab) = alpha_tile.bands.first() {
-                        apply_alpha_band_to_tile(&mut tile, ab);
-                    }
-                }
+                apply_sidecar_bytes_to_tile(
+                    &mut tile,
+                    ifd,
+                    cog.index.byte_order,
+                    Some(tile_idx),
+                    actual_rows,
+                    SidecarBytes {
+                        sparse_transparent: false,
+                        mask: mask_bytes[oi].as_deref(),
+                        alpha: alpha_bytes[oi].as_deref(),
+                    },
+                )?;
                 Ok(tile)
             });
 
@@ -2024,60 +2212,15 @@ impl CogStore {
                             cog.index.nodata_f64,
                             rows,
                         )?;
-                        if let Some(mask_ifd) = ifd.mask_ifd.as_deref()
-                            && mask_ifd.tile_width == ifd.tile_width
-                                && mask_ifd.tile_height == ifd.tile_height
-                            {
-                                let per_plane =
-                                    (ifd.tiles_across as usize) * (ifd.tiles_down as usize);
-                                let mask_idx = (tile_idx as usize) % per_plane.max(1);
-                                match mask_tile_range(mask_ifd, mask_idx) {
-                                    SidecarTileRange::Present(moff, mlen) => {
-                                        let Some(mslice) = cog_src.local_slice(moff, mlen) else {
-                                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                                required: moff.saturating_add(mlen as u64),
-                                                available: 0,
-                                            }));
-                                        };
-                                        let mask = decode_mask_tile_rows(
-                                            mslice,
-                                            mask_ifd,
-                                            mask_ifd.block_height(mask_idx),
-                                        )?;
-                                        apply_mask_to_tile(&mut decoded, &mask);
-                                    }
-                                    SidecarTileRange::SparseTransparent => {
-                                        mark_tile_all_nodata(&mut decoded);
-                                    }
-                                    SidecarTileRange::NotApplicable => {}
-                                }
-                            }
-                        if let Some(alpha_plane) = planar_alpha_plane(ifd) {
-                            match planar_alpha_tile_range(ifd, tile_idx, alpha_plane) {
-                                SidecarTileRange::Present(aoff, alen) => {
-                                    let Some(aslice) = cog_src.local_slice(aoff, alen) else {
-                                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                            required: aoff.saturating_add(alen as u64),
-                                            available: 0,
-                                        }));
-                                    };
-                                    let alpha_tile = decode_tile_rows(
-                                        aslice,
-                                        ifd,
-                                        cog.index.byte_order,
-                                        None,
-                                        rows,
-                                    )?;
-                                    if let Some(ab) = alpha_tile.bands.first() {
-                                        apply_alpha_band_to_tile(&mut decoded, ab);
-                                    }
-                                }
-                                SidecarTileRange::SparseTransparent => {
-                                    mark_tile_all_nodata(&mut decoded);
-                                }
-                                SidecarTileRange::NotApplicable => {}
-                            }
-                        }
+                        apply_local_sidecar_to_tile(
+                            &mut decoded,
+                            cog_src,
+                            ifd,
+                            cog.index.byte_order,
+                            tile_idx,
+                            rows,
+                            planar_alpha_plane(ifd),
+                        )?;
                         Ok(decoded)
                     })();
                     let decoded = match decode_res {
@@ -2195,71 +2338,12 @@ impl CogStore {
         ifd_idx: usize,
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        // Bound per-request block fan-out and cumulative decoded bytes so a hostile overview-less
-        // TIFF cannot force tens of thousands of simultaneous block decodes into RAM.
-        const MAX_BLOCKS_PER_REQUEST: usize = 512;
-        const MAX_DECODED_BYTES_PER_REQUEST: usize = 256 * 1024 * 1024;
         let ifd = &cog.index.ifds[ifd_idx];
-        let active_blocks = tile_indices.iter().filter(|o| o.is_some()).count();
-        if active_blocks > MAX_BLOCKS_PER_REQUEST {
-            return Err(IoError::Tiff(TiffError::Corrupt(
-                "request exceeds maximum 512 source blocks per operation",
-            )));
-        }
+        validate_block_request_caps(ifd, tile_indices.iter().flatten().copied())?;
         let bands_per_block = match ifd.planar_config {
-            cogzilla_tiff::PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
-            cogzilla_tiff::PlanarConfig::Planar => 1,
+            PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
+            PlanarConfig::Planar => 1,
         };
-        let bytes_per_sample = cogzilla_codec::decoded_bytes_per_sample(ifd.sample_type);
-        let per_block_bytes = (ifd.tile_width as usize)
-            .saturating_mul(ifd.tile_height as usize)
-            .saturating_mul(bands_per_block)
-            .saturating_mul(bytes_per_sample);
-        if active_blocks.saturating_mul(per_block_bytes) > MAX_DECODED_BYTES_PER_REQUEST {
-            return Err(IoError::Tiff(TiffError::Corrupt(
-                "request exceeds maximum 256 MiB decoded blocks per operation",
-            )));
-        }
-        // Cap compressed byte counts as well so a hostile TIFF with tiny decoded dimensions
-        // and huge/duplicate compressed tile_byte_counts cannot trigger multi-GiB transfers.
-        const MAX_COMPRESSED_TILE_BYTES: u32 = 64 * 1024 * 1024;
-        const MAX_COMPRESSED_BYTES_PER_REQUEST: u64 = 256 * 1024 * 1024;
-        let alpha_plane_cap = planar_alpha_plane(ifd);
-        let mut total_compressed: u64 = 0;
-        for tidx in tile_indices.iter().flatten() {
-            let bc = ifd.tile_byte_counts.get(*tidx as usize).copied().unwrap_or(0);
-            if bc > MAX_COMPRESSED_TILE_BYTES {
-                return Err(IoError::Tiff(TiffError::Corrupt(
-                    "compressed tile exceeds 64 MiB limit",
-                )));
-            }
-            total_compressed = total_compressed.saturating_add(bc as u64);
-            if let Some(ref m) = ifd.mask_ifd {
-                let per_plane = (ifd.tiles_across as usize).saturating_mul(ifd.tiles_down as usize).max(1);
-                let mbc = m.tile_byte_counts.get((*tidx as usize) % per_plane).copied().unwrap_or(0);
-                if mbc > MAX_COMPRESSED_TILE_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "compressed mask tile exceeds 64 MiB limit",
-                    )));
-                }
-                total_compressed = total_compressed.saturating_add(mbc as u64);
-            }
-            if let Some(ap) = alpha_plane_cap
-                && let SidecarTileRange::Present(_, abc) = planar_alpha_tile_range(ifd, *tidx, ap)
-            {
-                if abc > MAX_COMPRESSED_TILE_BYTES {
-                    return Err(IoError::Tiff(TiffError::Corrupt(
-                        "compressed alpha tile exceeds 64 MiB limit",
-                    )));
-                }
-                total_compressed = total_compressed.saturating_add(abc as u64);
-            }
-            if total_compressed > MAX_COMPRESSED_BYTES_PER_REQUEST {
-                return Err(IoError::Tiff(TiffError::Corrupt(
-                    "request exceeds maximum 256 MiB compressed tiles per operation",
-                )));
-            }
-        }
 
         // Fast path: if local or already warm in cache, zero async overhead!
         if APPLY_MASK
@@ -2518,66 +2602,18 @@ impl CogStore {
                                 slice, ifd, byte_order, nodata, rows,
                             )?;
                             if APPLY_MASK
-                                && let Some(mask_ifd) = ifd.mask_ifd.as_deref()
-                                && mask_ifd.tile_width == ifd.tile_width
-                                    && mask_ifd.tile_height == ifd.tile_height
-                                    && let Some(Some(tidx)) = tile_indices.get(orig_slot) {
-                                        let per_plane = (ifd.tiles_across as usize)
-                                            * (ifd.tiles_down as usize);
-                                        let mask_idx = (*tidx as usize) % per_plane.max(1);
-                                        match mask_tile_range(mask_ifd, mask_idx) {
-                                            SidecarTileRange::Present(moff, mlen) => {
-                                                let Some(mslice) =
-                                                    cog_source.local_slice(moff, mlen)
-                                                else {
-                                                    return Err(IoError::Tiff(
-                                                        TiffError::NeedMoreBytes {
-                                                            required: moff
-                                                                .saturating_add(mlen as u64),
-                                                            available: 0,
-                                                        },
-                                                    ));
-                                                };
-                                                let mask = decode_mask_tile_rows(
-                                                    mslice,
-                                                    mask_ifd,
-                                                    mask_ifd.block_height(mask_idx),
-                                                )?;
-                                                apply_mask_to_tile(&mut decoded, &mask);
-                                            }
-                                            SidecarTileRange::SparseTransparent => {
-                                                mark_tile_all_nodata(&mut decoded);
-                                            }
-                                            SidecarTileRange::NotApplicable => {}
-                                        }
-                                    }
-                            if let Some(ap) = alpha_plane
-                                && let Some(Some(tidx)) = tile_indices.get(orig_slot) {
-                                    match planar_alpha_tile_range(ifd, *tidx, ap) {
-                                        SidecarTileRange::Present(aoff, alen) => {
-                                            let Some(aslice) = cog_source.local_slice(aoff, alen)
-                                            else {
-                                                return Err(IoError::Tiff(
-                                                    TiffError::NeedMoreBytes {
-                                                        required: aoff
-                                                            .saturating_add(alen as u64),
-                                                        available: 0,
-                                                    },
-                                                ));
-                                            };
-                                            let alpha_tile = decode_tile_rows(
-                                                aslice, ifd, byte_order, None, rows,
-                                            )?;
-                                            if let Some(ab) = alpha_tile.bands.first() {
-                                                apply_alpha_band_to_tile(&mut decoded, ab);
-                                            }
-                                        }
-                                        SidecarTileRange::SparseTransparent => {
-                                            mark_tile_all_nodata(&mut decoded);
-                                        }
-                                        SidecarTileRange::NotApplicable => {}
-                                    }
-                                }
+                                && let Some(Some(tidx)) = tile_indices.get(orig_slot)
+                            {
+                                apply_local_sidecar_to_tile(
+                                    &mut decoded,
+                                    &cog_source,
+                                    ifd,
+                                    byte_order,
+                                    *tidx,
+                                    rows,
+                                    alpha_plane,
+                                )?;
+                            }
                             Ok(decoded)
                         })();
                         let decoded = match decode_res {
@@ -3368,57 +3404,23 @@ impl CogStore {
                                                         );
                                                     }
                                                 }
-                                                if sparse_transparent_by_slot[idx_in_span] {
-                                                    mark_tile_all_nodata(&mut decoded);
-                                                } else if let (Some(mask_ifd), Some(mbytes)) = (
-                                                    ifd.mask_ifd.as_deref(),
-                                                    mask_bytes_by_slot[idx_in_span].as_ref(),
+                                                if let Err(e) = apply_sidecar_bytes_to_tile(
+                                                    &mut decoded,
+                                                    ifd,
+                                                    byte_order,
+                                                    tile_indices.get(*orig_slot).and_then(|o| *o),
+                                                    rows,
+                                                    SidecarBytes {
+                                                        sparse_transparent:
+                                                            sparse_transparent_by_slot[idx_in_span],
+                                                        mask: mask_bytes_by_slot[idx_in_span]
+                                                            .as_deref(),
+                                                        alpha: alpha_bytes_by_slot[idx_in_span]
+                                                            .as_deref(),
+                                                    },
                                                 ) {
-                                                    let mask_rows = tile_indices
-                                                        .get(*orig_slot)
-                                                        .and_then(|o| *o)
-                                                        .map(|tidx| {
-                                                            let per_plane = (ifd.tiles_across
-                                                                as usize)
-                                                                * (ifd.tiles_down as usize);
-                                                            mask_ifd.block_height(
-                                                                (tidx as usize) % per_plane.max(1),
-                                                            )
-                                                        })
-                                                        .unwrap_or(mask_ifd.tile_height);
-                                                    match decode_mask_tile_rows(
-                                                        mbytes, mask_ifd, mask_rows,
-                                                    ) {
-                                                        Ok(mask) => {
-                                                            apply_mask_to_tile(&mut decoded, &mask);
-                                                        }
-                                                        Err(e) => {
-                                                            fetch_err = Some(IoError::Codec(e));
-                                                            continue;
-                                                        }
-                                                    }
-                                                }
-                                                if let Some(abytes) =
-                                                    alpha_bytes_by_slot[idx_in_span].as_ref()
-                                                {
-                                                    match decode_tile_rows(
-                                                        abytes, ifd, byte_order, None, rows,
-                                                    ) {
-                                                        Ok(alpha_tile) => {
-                                                            if let Some(ab) =
-                                                                alpha_tile.bands.first()
-                                                            {
-                                                                apply_alpha_band_to_tile(
-                                                                    &mut decoded,
-                                                                    ab,
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            fetch_err = Some(IoError::Codec(e));
-                                                            continue;
-                                                        }
-                                                    }
+                                                    fetch_err = Some(e);
+                                                    continue;
                                                 }
                                                 let arc = Arc::new(decoded);
                                                 if let Some(guard) = guard_opt.take() {
@@ -4215,15 +4217,10 @@ fn is_cloud_scheme(uri: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Build a minimal sparse 1-tile tiled TIFF on disk with the given tile size, bit depth,
-    /// and TIFF SampleFormat (1=uint, 2=int, 3=float). `TileByteCounts` is 0 so the file is
+    /// Build a minimal sparse 1-tile tiled TIFF in memory with the given tile size, bit depth,
+    /// and TIFF SampleFormat (1=uint, 2=int, 3=float). `TileByteCounts` is 0 so the buffer is
     /// ~200 bytes regardless of tile dimensions.
-    fn write_sparse_tiled_tiff(
-        path: &std::path::Path,
-        tile_dim: u32,
-        bits_per_sample: u16,
-        sample_format: u16,
-    ) {
+    fn build_sparse_tiled_tiff(tile_dim: u32, bits_per_sample: u16, sample_format: u16) -> Vec<u8> {
         let entries: [(u16, u16, u32, u32); 12] = [
             (256, 4, 1, tile_dim),              // ImageWidth
             (257, 4, 1, tile_dim),              // ImageLength
@@ -4250,7 +4247,17 @@ mod tests {
             buf.extend_from_slice(&val.to_le_bytes());
         }
         buf.extend_from_slice(&0u32.to_le_bytes());
-        std::fs::write(path, &buf).unwrap();
+        buf
+    }
+
+    fn write_sparse_tiled_tiff(
+        path: &std::path::Path,
+        tile_dim: u32,
+        bits_per_sample: u16,
+        sample_format: u16,
+    ) {
+        std::fs::write(path, build_sparse_tiled_tiff(tile_dim, bits_per_sample, sample_format))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -4341,5 +4348,78 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn generic_pipeline_enforces_block_count_and_decoded_bytes_caps() {
+        let store = crate::byte_store::MemoryByteStore::new();
+        store.insert("mem://u8.tif", build_sparse_tiled_tiff(256, 8, 1));
+        store.insert("mem://f64.tif", build_sparse_tiled_tiff(512, 64, 3));
+
+        let cache = Arc::new(SingleflightBlockCache::new(4 * 1024 * 1024));
+        let u8_cog = open_cog_with_store(&store, "mem://u8.tif", 1).await.unwrap();
+        let f64_cog = open_cog_with_store(&store, "mem://f64.tif", 2).await.unwrap();
+
+        // Exceeding MAX_BLOCKS_PER_REQUEST (512) must be rejected before any I/O.
+        let over_blocks = vec![0u32; MAX_BLOCKS_PER_REQUEST + 1];
+        let err = fetch_cog_blocks_with_store::<_, true>(
+            &store,
+            &cache,
+            None,
+            &u8_cog,
+            0,
+            &over_blocks,
+            4,
+        )
+        .await
+        .err()
+        .expect("expected 512 source block cap error");
+        assert!(
+            err.to_string().contains("512 source blocks"),
+            "unexpected error for >512 blocks: {err}"
+        );
+
+        // Exactly MAX_BLOCKS_PER_REQUEST (512) Uint8 256x256 blocks (32 MiB) must succeed.
+        let at_blocks = vec![0u32; MAX_BLOCKS_PER_REQUEST];
+        assert!(
+            fetch_cog_blocks_with_store::<_, true>(&store, &cache, None, &u8_cog, 0, &at_blocks, 4)
+                .await
+                .is_ok()
+        );
+
+        // 129 Float64 512x512 blocks = 258 MiB > 256 MiB decoded-bytes cap must be rejected.
+        let over_decoded = vec![0u32; 129];
+        let err = fetch_cog_blocks_with_store::<_, true>(
+            &store,
+            &cache,
+            None,
+            &f64_cog,
+            0,
+            &over_decoded,
+            4,
+        )
+        .await
+        .err()
+        .expect("expected 256 MiB decoded-bytes cap error");
+        assert!(
+            err.to_string().contains("256 MiB"),
+            "unexpected error for >256 MiB decoded bytes: {err}"
+        );
+
+        // 128 Float64 512x512 blocks = exactly 256 MiB must succeed.
+        let at_decoded = vec![0u32; 128];
+        assert!(
+            fetch_cog_blocks_with_store::<_, true>(
+                &store,
+                &cache,
+                None,
+                &f64_cog,
+                0,
+                &at_decoded,
+                4,
+            )
+            .await
+            .is_ok()
+        );
     }
 }
