@@ -1,33 +1,11 @@
-//! Thin tile rendering handler (`/stac/tiles/{tms}/{z}/{x}/{y}`) with TileCache & ETag.
+//! Thin tile rendering handler (`/stac/tiles/{tms}/{z}/{x}/{y}`) backed by
+//! [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`) with TileCache & ETag.
 
-use cogzilla_tiler::stac::route_ops::{
-    check_stac_tile_bounds_native, collect_cached_stac_urls, render_fast_stac_tile_native,
-};
-use cogzilla_tiler::stac::server_render::needs_general_stac_tile;
-use cogzilla_tiler::stac::tile_helpers::render_general_stac_tile_native;
+use cogzilla_tiler::stac::route_ops::{check_stac_tile_bounds_native, collect_cached_stac_urls};
+use cogzilla_tiler::{RenderPlan, RenderStyle, TilerOutputFormat};
+use cogzilla_tms::GeoBox;
 
 use super::*;
-
-#[allow(clippy::too_many_arguments)]
-async fn render_general_stac_tile(
-    engine: &TileEngine, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>, pq: &ParsedQuery,
-    tms: &str, coord: TileCoord, treq: &TileRequest, ct: &'static str, auto_fmt: bool,
-    item_auto_format: bool, stac_has_typed_retype: bool, ortho: &cogzilla_tiler::ortho::OrthoOptions,
-    auto_etag: Option<String>,
-) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let first_cog = assets[0].as_cog().map(|c| c.as_ref());
-    let (custom_lut, cf) = (resolve_custom_lut_opt(pq, first_cog, &treq.bands)?, pq.parse_color_formula()?);
-    let (data, out_dim, bbox, epsg, forced_png) = render_general_stac_tile_native(
-        &engine.tiler, assets, slot_bands, tms, coord, pq.buffer, treq, pq.nodata,
-        custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, item_auto_format, ortho,
-    ).await?;
-    if forced_png { return Ok((data, "image/png", auto_etag)); }
-    let (out_bytes, out_ct) = finalize_image_output(
-        data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg,
-        pq.jpeg_quality, pq.return_mask, geotiff_stage_options(pq, treq.format, ct, stac_has_typed_retype),
-    );
-    Ok((out_bytes, out_ct, auto_etag))
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tile(
@@ -106,34 +84,58 @@ pub(super) async fn handle_tile(
             )?;
             if auto_fmt { treq.format = OutputFormat::RawRgba; }
             else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.bands, st) { treq.format = OutputFormat::RawF32; }
+            let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.bands)?;
             let cf = pq_stac.parse_color_formula()?;
+            let tms_def = cogzilla_tms::lookup_tms(tms)
+                .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
-            if !all_cog {
-                return render_general_stac_tile(engine, &r.assets, slot_bands.as_deref(), &pq_stac, tms, coord, &treq, ct, auto_fmt, item_auto_format, stac_has_typed_retype, &ortho, None).await;
-            }
-            let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-            if needs_general_stac_tile(
-                tms, slot_bands.is_some(), pq_stac.buffer, pq_stac.nodata.is_some(),
-                pq_stac.custom_colormap_json.is_some(), pq_stac.return_mask,
-                pq_stac.color_formula.is_some(), has_embedded_palette(&pq_stac, &cogs[0], &treq.bands),
-                &treq, &cogs,
-            ) {
-                return render_general_stac_tile(engine, &r.assets, slot_bands.as_deref(), &pq_stac, tms, coord, &treq, ct, auto_fmt, item_auto_format, stac_has_typed_retype, &ortho, auto_etag).await;
-            }
-            if item_auto_format {
-                #[cfg(feature = "pgstac")]
-                { let (b, c) = pgstac::item_tile_auto_format(engine, &cogs, treq, &pq_stac).await?; return Ok((b, c, auto_etag)); }
-                #[cfg(not(feature = "pgstac"))]
-                { let _ = &auto_etag; unreachable!() }
-            }
-            let ts = treq.tile_size;
-            let (data, bbox, orig_fmt, auto_ct) = render_fast_stac_tile_native(
-                &engine.tiler, &cogs, treq, &ortho, cf.as_ref(), pq_stac.return_mask, auto_fmt, pq_stac.jpeg_quality,
+            let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms} matrix"));
+            let (geobox, buffer_px, out_dim, out_bbox) = if pq_stac.buffer.fract() == 0.0 {
+                let gb = GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
+                let buf_px = pq_stac.buffer as u32;
+                let (dim, bbox) = if buf_px == 0 {
+                    (treq.tile_size, gb.bounds())
+                } else {
+                    let p = gb.pad_pixels(buf_px)?;
+                    (p.width, p.bounds())
+                };
+                (gb, buf_px, dim, bbox)
+            } else {
+                let bbox = tms_def.tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size).ok_or_else(oob)?;
+                let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
+                (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?, 0, out_dim, bbox)
+            };
+
+            let plan = RenderPlan {
+                style: RenderStyle::from(treq.bands),
+                format: TilerOutputFormat::Raster(treq.format),
+                resample: treq.resample,
+                unscale: pq_stac.unscale,
+                nodata_override: pq_stac.nodata,
+                return_mask: pq_stac.return_mask || item_auto_format,
+                buffer_px,
+                custom_colormap: custom_lut,
+                color_formula: cf,
+                ortho,
+            };
+            let data = render_stac_with_plan(
+                engine, &r.items[0], r.names, &r.assets, slot_bands, &geobox, &plan,
             ).await?;
-            if let Some(out_ct) = auto_ct { return Ok((data, out_ct, auto_etag)); }
+            if item_auto_format
+                && !pq_stac.return_mask
+                && data.len() == (out_dim as usize).pow(2) * 4
+                && data.chunks_exact(4).any(|p| p[3] != 255)
+            {
+                let d = out_dim as usize;
+                return Ok((
+                    cogzilla_tiler::encode::encode_rgba_output(d, d, &data, OutputFormat::Png, false),
+                    "image/png",
+                    auto_etag,
+                ));
+            }
             let (out_bytes, out_ct) = finalize_image_output(
-                data, ct, orig_fmt, auto_fmt && cf.is_none() && pq_stac.return_mask, ts, ts, bbox, 3857,
-                pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_stage_options(&pq_stac, orig_fmt, ct, stac_has_typed_retype),
+                data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
+                pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
             );
             Ok((out_bytes, out_ct, auto_etag))
         })

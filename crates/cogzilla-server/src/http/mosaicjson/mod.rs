@@ -20,6 +20,35 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> CatalogFilterParams {
     }
 }
 
+pub(super) fn mosaic_query_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::MosaicQuery {
+    cogzilla_tiler::MosaicQuery {
+        cql2_filter: pq.filter.clone(),
+        cql2_filter_lang: pq.filter_lang.clone(),
+        datetime: pq.datetime.clone(),
+        collections: pq.collections.clone(),
+        assets: pq.assets.clone(),
+        pixel_selection: pq.pixel_selection,
+        quality_expr: pq.quality_expr.clone(),
+        scan_limit: pq.scan_limit,
+        sort_by_datetime: pq.sort_by_datetime,
+        ..cogzilla_tiler::MosaicQuery::default()
+    }
+}
+
+pub(super) fn mosaic_reader(
+    engine: &TileEngine,
+    mosaic: &ResolvedMosaic,
+    pq: &ParsedQuery,
+) -> cogzilla_tiler::MosaicReader<cogzilla_io::CogStore> {
+    cogzilla_tiler::MosaicReader::new(
+        Arc::clone(&engine.tiler),
+        mosaic.as_catalog(),
+        mosaic_query_from_pq(pq),
+    )
+    .with_bounds_wgs84(mosaic.effective_bounds_wgs84())
+    .with_zoom_range(mosaic.minzoom(), mosaic.maxzoom())
+}
+
 pub(super) fn catalog_query_from_pq(pq: &ParsedQuery, bbox_3857: [f64; 4], grid: Option<cogzilla_raster::coverage::SampleGrid>) -> cogzilla_catalog::catalog::CatalogQuery {
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }

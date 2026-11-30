@@ -1,12 +1,13 @@
-//! Thin registration, metadata, bbox, feature, point, and dynamic `/mosaic/tiles` handlers.
+//! Thin registration, metadata, bbox, feature, point, and dynamic `/mosaic/tiles` handlers
+//! backed by [`MosaicReader`](cogzilla_tiler::MosaicReader) (`DatasetReader`).
 
 use cogzilla_tiler::mosaic::catalog_ops::{
     build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
-    build_register_response_json, query_mosaic_point_assets, query_mosaic_point_native,
-    query_mosaic_tile_assets, resolve_catalog_from_register_spec, resolve_mosaic_bbox_grid,
-    resolve_mosaic_feature_grid, validate_catalog_name, validate_dynamic_mosaic_tile_urls,
-    validate_mosaicjson_bytes,
+    build_register_response_json, query_mosaic_point_assets, query_mosaic_tile_assets,
+    resolve_catalog_from_register_spec, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
+    validate_catalog_name, validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };
+use cogzilla_tiler::{DatasetReader, PointOpts};
 
 use super::*;
 
@@ -170,7 +171,8 @@ pub(super) async fn handle_mosaic_get(
         }
         ["info.geojson"] => {
             let mosaic = endpoint.resolve(engine).await?;
-            let (mut props, b) = (mosaic.info_json(), mosaic.effective_bounds_wgs84());
+            let reader = mosaic_reader(engine, &mosaic, pq);
+            let (mut props, b) = (mosaic.info_json(), reader.info().bounds_wgs84);
             apply_info_bounds_crs(&mut props, b, pq.bounds_crs.as_ref())?;
             Ok((Bytes::from(build_mosaic_info_geojson(b, props).to_string()), "application/geo+json"))
         }
@@ -178,7 +180,7 @@ pub(super) async fn handle_mosaic_get(
             let mosaic = endpoint.resolve(engine).await?;
             let wgs_bbox = match pq.bbox_param {
                 Some(b) => bbox_to_wgs84(resolve_input_bbox(b, pq.coord_crs.as_ref())?, pq.coord_crs.as_ref())?,
-                None => mosaic.effective_bounds_wgs84(),
+                None => mosaic_reader(engine, &mosaic, pq).info().bounds_wgs84,
             };
             let (_, grouped) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
@@ -196,7 +198,10 @@ pub(super) async fn handle_mosaic_get(
         ["tiles", tms] => {
             let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
-                Some(m) => (m.bounds_wgs84(), pq.minzoom.or_else(|| Some(m.minzoom())), pq.maxzoom.or_else(|| Some(m.maxzoom()))),
+                Some(m) => {
+                    let info = mosaic_reader(engine, &m, pq).info();
+                    (m.bounds_wgs84(), pq.minzoom.or(Some(info.minzoom)), pq.maxzoom.or(Some(info.maxzoom)))
+                }
                 None => (None, pq.minzoom, pq.maxzoom),
             };
             Ok((Bytes::from(build_ogc_tileset_json(host, forwarded_prefix, &prefix, tms_def, raw_query, bounds, minz, maxz).to_string()), "application/json"))
@@ -207,7 +212,28 @@ pub(super) async fn handle_mosaic_get(
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
             let (mx, my) = if pq.coord_crs_3857 { (x, y) } else { lonlat_deg_to_mercator(lon, lat) };
             let eff_pq = prepare_mosaic_pq(pq)?;
-            let body = query_mosaic_point_native(&engine.tiler, &mosaic, &filter_params_from_pq(pq), (x, y), (lon, lat), (mx, my), eff_pq.expr_raw.as_deref(), &pq.bidx, pq.unscale, pq.nodata).await?;
+            let reader = mosaic_reader(engine, &mosaic, &eff_pq);
+            let opts = PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho: cogzilla_tiler::ortho::OrthoOptions::default() };
+            let raw_pts = reader.point_assets(lon, lat, mx, my, &opts).await?;
+            let mut assets_out = Vec::with_capacity(raw_pts.len());
+            for ap in raw_pts {
+                let mut pt = serde_json::json!({
+                    "values": ap.values,
+                    "band_names": ap.band_names,
+                    "band_descriptions": ap.band_descriptions,
+                });
+                apply_point_filters(&mut pt, eff_pq.expr_raw.as_deref(), &pq.bidx)?;
+                let vals = pt["values"].clone();
+                let names = pt["band_names"].clone();
+                let descs = pt.get("band_descriptions").cloned().unwrap_or_else(|| names.clone());
+                assets_out.push(serde_json::json!({
+                    "name": ap.name,
+                    "values": vals,
+                    "band_names": names,
+                    "band_descriptions": descs,
+                }));
+            }
+            let body = serde_json::json!({ "coordinates": [x, y], "assets": assets_out });
             Ok((Bytes::from(body.to_string()), "application/json"))
         }
         ["point", coord, "assets"] => {
@@ -220,10 +246,11 @@ pub(super) async fn handle_mosaic_get(
             let explicit_tms = (sub.len() == 2).then_some(sub[0]);
             if let Some(tms) = explicit_tms && cogzilla_tms::lookup_tms(tms).is_none() { return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
             let mosaic = endpoint.resolve(engine).await?;
-            let (bounds, (minz, maxz)) = (mosaic.effective_bounds_wgs84(), resolve_zoom_range(mosaic.minzoom(), mosaic.maxzoom(), pq.minzoom, pq.maxzoom));
+            let reader = mosaic_reader(engine, &mosaic, pq);
+            let info = reader.info();
+            let (bounds, (minz, maxz)) = (info.bounds_wgs84, resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom));
             let (fmt, scale, tile_q, title) = (pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query), endpoint.wmts_title());
             let xml = if let Some(tms) = explicit_tms {
-                let reader = cogzilla_tiler::MosaicReader::new(Arc::clone(&engine.tiler), mosaic.as_catalog(), cogzilla_tiler::MosaicQuery::default()).with_bounds_wgs84(bounds);
                 super::dataset::serve_dataset_wmts_with_zooms(&reader, host, &prefix, tms, title, Some(minz), Some(maxz), fmt, scale, &tile_q, raw_query, pq.use_epsg)
             } else {
                 let entries: Vec<(&str, u8, u8)> = cogzilla_tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
@@ -233,7 +260,8 @@ pub(super) async fn handle_mosaic_get(
         }
         [_, "tilejson.json"] | ["tilejson.json"] => {
             let mosaic = endpoint.resolve(engine).await?;
-            let mut tj = build_mosaic_tilejson(mosaic.doc_version(), mosaic.effective_bounds_wgs84(), mosaic.minzoom(), mosaic.maxzoom());
+            let info = mosaic_reader(engine, &mosaic, pq).info();
+            let mut tj = build_mosaic_tilejson(mosaic.doc_version(), info.bounds_wgs84, info.minzoom, info.maxzoom);
             apply_tilejson_overrides(&mut tj, pq, host, &prefix, if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" }, raw_query);
             Ok((Bytes::from(tj.to_string()), "application/json"))
         }

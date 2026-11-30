@@ -31,7 +31,7 @@ use cogzilla_tiler::pgstac_ops::{
     compute_feature_stats_planes, compute_part_planes_dims, coords_in_degrees,
     grid_extent_wgs84_mercator, open_first_scene_cogs, parse_pixel_selection_with_quality,
     parse_tms_tile_addr, planes_read_all_exprs, point_expression, polygons_of_collection,
-    posted_geojson_3857_to_4326, python_float, render_crs_bbox_mosaic, render_item_tile_auto_rgba,
+    posted_geojson_3857_to_4326, python_float, render_crs_bbox_mosaic,
     render_web_mercator_mosaic_tile, resolve_item_bbox_placed, resolve_part_bboxes, rings_on_grid,
     sample_mosaic_points, tile_polygon_wgs84, tms_tile_limits, tms_tile_polygon_wgs84,
     tms_tilejson_extent, validate_renderer_assets, wants_planes_mosaic,
@@ -53,7 +53,7 @@ use super::{
 };
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
-use crate::stats::{PolygonMask, build_map_html, encode_rgba_output_colour};
+use crate::stats::{PolygonMask, build_map_html};
 
 mod bitemporal;
 mod collections;
@@ -74,7 +74,7 @@ use self::tile::{render_non_mercator_tms_tile, tile};
 pub(super) use self::items::{
     ItemExtent, ItemRoute, check_item_band_math_names, item_asset_options, item_drawn_placed,
     item_fixup, item_passes_over, item_passes_over_error, item_placed, item_preview_by_query,
-    item_route, item_tile_auto_format,
+    item_route,
 };
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};

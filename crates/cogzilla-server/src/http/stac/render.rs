@@ -1,12 +1,15 @@
-//! Thin raster rendering handlers (`/map`, `/preview`, `/bbox`, `/feature`) for `/stac/*`.
+//! Thin raster rendering handlers (`/map`, `/preview`, `/bbox`, `/feature`) for `/stac/*`,
+//! backed by [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`).
 
 use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
+use cogzilla_tiler::{RenderPlan, RenderStyle as TilerRenderStyle, TilerOutputFormat};
+use cogzilla_tms::GeoBox;
 
 use super::*;
 
-struct RenderStyle {
+struct PreparedStacStyle {
     bands: BandRequest,
     fmt: OutputFormat,
     ct: &'static str,
@@ -16,7 +19,7 @@ struct RenderStyle {
 
 async fn prepare_render_style(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>, ext: &str, auto_fmt: bool,
-) -> Result<RenderStyle, EngineError> {
+) -> Result<PreparedStacStyle, EngineError> {
     let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(assets);
@@ -25,22 +28,40 @@ async fn prepare_render_style(
     let fmt = if auto_fmt { OutputFormat::RawRgba } else { render_output_format(fmt, ct, pq, first_cog, &bands, st, slot_bands.is_none()) };
     if pq.unscale { apply_unscale_cogs(&mut bands, assets, slot_bands); }
     let (custom_lut, cf) = (resolve_custom_lut_opt(pq, first_cog, &bands)?, pq.parse_color_formula()?);
-    Ok(RenderStyle { bands, fmt, ct, custom_lut, cf })
+    Ok(PreparedStacStyle { bands, fmt, ct, custom_lut, cf })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn render_and_finalize(
-    engine: &TileEngine, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>,
-    render_bbox: [f64; 4], out_bbox: [f64; 4], dst_crs: &cogzilla_proj::CrsModel, native_preview: bool,
-    out_w: u32, out_h: u32, mask: Option<&PolygonMask>, resample: ResampleMode, style: &RenderStyle,
+    engine: &TileEngine, item: &Arc<StacItem>, names: Vec<String>, assets: &[StacRasterAsset],
+    slot_bands: Option<&[u16]>, render_bbox: [f64; 4], out_bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel, native_preview: bool, out_w: u32, out_h: u32,
+    mask: Option<&PolygonMask>, resample: ResampleMode, style: &PreparedStacStyle,
     pq: &ParsedQuery, ortho: &cogzilla_tiler::ortho::OrthoOptions, auto_fmt: bool, out_epsg: u16,
     stac_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let data = render_stac_raster_bbox_opt_with_ortho(
-        &engine.tiler, assets, slot_bands, render_bbox, dst_crs, native_preview, out_w, out_h, mask,
-        &style.bands, resample, style.fmt, pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
-        pq.return_mask, pq.unscale, ortho,
-    ).await?;
+    let data = if !native_preview && mask.is_none() {
+        let geobox = GeoBox::from_bbox(render_bbox, dst_crs.clone(), out_w, out_h)?;
+        let plan = RenderPlan {
+            style: TilerRenderStyle::from(&style.bands),
+            format: TilerOutputFormat::Raster(style.fmt),
+            resample,
+            unscale: pq.unscale,
+            nodata_override: pq.nodata,
+            return_mask: pq.return_mask,
+            buffer_px: 0,
+            custom_colormap: style.custom_lut.clone(),
+            color_formula: style.cf.clone(),
+            ortho: ortho.clone(),
+        };
+        render_stac_with_plan(engine, item, names, assets, slot_bands.map(<[u16]>::to_vec), &geobox, &plan).await?
+    } else {
+        render_stac_raster_bbox_opt_with_ortho(
+            &engine.tiler, assets, slot_bands, render_bbox, dst_crs, native_preview, out_w, out_h, mask,
+            &style.bands, resample, style.fmt, pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
+            pq.return_mask, pq.unscale, ortho,
+        ).await?
+    };
     let (data, ct) = finalize_image_output(
         data, style.ct, style.fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg,
         pq.jpeg_quality, pq.return_mask, geotiff_stage_options(pq, style.fmt, style.ct, stac_has_typed_retype),
@@ -70,7 +91,7 @@ pub(super) async fn handle_map(
     let ((out_w, out_h), ext) = (resolve_query_dims(def_w, def_h, pq.width, pq.height), pq.format_param.clone().unwrap_or_else(|| "png".into()));
     let style = prepare_render_style(engine, &mut pq, &r.assets, r.slot_bands.as_deref(), &ext, false).await?;
     let resample = primary_resample(engine, &pq, &r.assets[0], dst_epsg);
-    render_and_finalize(engine, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, None, resample, &style, &pq, &ortho, false, dst_epsg, stac_has_typed_retype, geo_meta).await
+    render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, None, resample, &style, &pq, &ortho, false, dst_epsg, stac_has_typed_retype, geo_meta).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -94,7 +115,7 @@ pub(super) async fn handle_preview(
     )?;
     let rs = if plan.use_primary_resample { primary_resample(engine, &pq, grid_asset, plan.out_epsg) } else { pq.resample };
     let eff_ortho = if plan.use_default_ortho { cogzilla_tiler::ortho::OrthoOptions::default() } else { ortho };
-    render_and_finalize(engine, &r.assets, r.slot_bands.as_deref(), plan.render_bbox, plan.out_bbox, &plan.dst_crs, plan.native_preview, plan.out_w, plan.out_h, None, rs, &style, &pq, &eff_ortho, auto_fmt, plan.out_epsg, stac_has_typed_retype, geo_meta).await
+    render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), plan.render_bbox, plan.out_bbox, &plan.dst_crs, plan.native_preview, plan.out_w, plan.out_h, None, rs, &style, &pq, &eff_ortho, auto_fmt, plan.out_epsg, stac_has_typed_retype, geo_meta).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,7 +135,7 @@ pub(super) async fn handle_bbox(
     let (dst_crs, out_bbox, epsg) = select_bbox_target(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.dst_crs.clone(), pq.coord_crs_epsg, pq.coord_crs_3857)?;
     let grid_asset = if explicit_dims.is_none() { target_grid_asset(&r.assets, &style.bands) } else { &r.assets[0] };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &dst_crs, wgs_bbox, out_bbox, effective_bbox_max_size(&pq), pq.width, pq.height, &ortho));
-    render_and_finalize(engine, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, None, primary_resample(engine, &pq, grid_asset, epsg), &style, &pq, &ortho, auto_fmt, epsg, stac_has_typed_retype, geo_meta).await
+    render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, None, primary_resample(engine, &pq, grid_asset, epsg), &style, &pq, &ortho, auto_fmt, epsg, stac_has_typed_retype, geo_meta).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -141,5 +162,5 @@ where
         None => (cogzilla_proj::CrsModel::Geographic, bbox, 4326u16),
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &dst_crs, bbox, out_bbox, effective_bbox_max_size(&pq), pq.width, pq.height, &ortho));
-    render_and_finalize(engine, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, pq.shape_mask.then_some(&mask), primary_resample(engine, &pq, grid_asset, out_epsg), &style, &pq, &ortho, auto_fmt, out_epsg, stac_has_typed_retype, geo_meta).await
+    render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, pq.shape_mask.then_some(&mask), primary_resample(engine, &pq, grid_asset, out_epsg), &style, &pq, &ortho, auto_fmt, out_epsg, stac_has_typed_retype, geo_meta).await
 }

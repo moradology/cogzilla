@@ -1,10 +1,13 @@
-//! Thin mosaic tile rendering and zonal statistics HTTP handlers.
+//! Thin mosaic tile rendering and zonal statistics HTTP handlers backed by
+//! [`MosaicReader`](cogzilla_tiler::MosaicReader) (`DatasetReader`).
 
 use cogzilla_tiler::mosaic::catalog_ops::{
     empty_mosaic_b1_stats, empty_mosaic_tile_bytes, empty_mosaic_tile_error,
     query_mosaic_tile_assets,
 };
 use cogzilla_tiler::mosaic::render_ops::{compute_mosaic_empty_mask_stats, freshen_mosaic_tile_urls};
+use cogzilla_tiler::{RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
+use cogzilla_tms::GeoBox;
 
 use super::*;
 
@@ -101,7 +104,36 @@ pub(super) async fn render_mosaic_endpoint_tile(
         *served_inner.lock().unwrap_or_else(|e| e.into_inner()) = flat_used.clone();
 
         let mut failed = Vec::new();
-        let b = render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?;
+        let b = if first_on_one_grid
+            && (!first_has_colormap || pq.colormap_explicit)
+            && pq.custom_colormap_json.is_none()
+            && pq.buffer == 0.0
+            && let Some(wm) = cogzilla_tms::lookup_tms("WebMercatorQuad")
+            && let Ok(geobox) = GeoBox::from_tms_tile(wm, z, x, y, Some(ts))
+        {
+            let reader = mosaic_reader(engine, &mosaic, pq);
+            let plan = RenderPlan {
+                style: RenderStyle::from(&treq.bands),
+                format: TilerOutputFormat::Raster(treq.format),
+                resample: treq.resample,
+                unscale: pq.unscale,
+                nodata_override: pq.nodata,
+                return_mask: pq.return_mask,
+                buffer_px: 0,
+                custom_colormap: None,
+                color_formula: pq.parse_color_formula()?,
+                ortho: pq.ortho_options(),
+            };
+            if let Some(report) = reader.try_render_fast_scenes(&scenes, &geobox, &plan).await? {
+                debug_assert_ne!(report.output.path, RenderPath::Generic);
+                failed = report.failed_assets;
+                report.output.bytes
+            } else {
+                render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?
+            }
+        } else {
+            render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, first_on_one_grid, &mut failed).await?
+        };
         if !failed.is_empty() { *failed_inner.lock().unwrap_or_else(|e| e.into_inner()) = failed; }
         let (data, ct) = finalize_image_output(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options());
         Ok((mosaic_array_in_its_type(engine, array_asked(pq, last_seg.as_ref()), &flat_used, pq.pixel_selection, data).await, ct))

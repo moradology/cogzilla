@@ -4,9 +4,55 @@ use cogzilla_tiler::stac::route_ops::{ResolvedStacExpanded, ResolvedStacRaw};
 use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
+use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
+use cogzilla_tms::GeoBox;
 
 use super::*;
 use crate::stac::resolve_stac_assets_poly;
+
+pub(super) type NativeStacReader = StacReader<cogzilla_io::CogStore, Arc<cogzilla_io::CogStore>>;
+
+pub(super) fn stac_reader_from_assets(
+    engine: &TileEngine,
+    item: &Arc<StacItem>,
+    names: Vec<String>,
+    assets: &[StacRasterAsset],
+    slot_bands: Option<Vec<u16>>,
+    rewritten_expr: Option<String>,
+) -> NativeStacReader {
+    let resolved = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+        cogzilla_tiler::stac::ResolvedAssets::AllCog(
+            assets.iter().filter_map(|a| a.as_cog().cloned()).collect(),
+        )
+    } else {
+        cogzilla_tiler::stac::ResolvedAssets::Mixed(
+            assets.iter().map(StacRasterAsset::to_tiler_asset).collect(),
+        )
+    };
+    NativeStacReader::from_opened(
+        Arc::clone(&engine.tiler),
+        Arc::clone(item),
+        names,
+        resolved,
+        slot_bands,
+        rewritten_expr,
+    )
+}
+
+pub(super) async fn render_stac_with_plan(
+    engine: &TileEngine,
+    item: &Arc<StacItem>,
+    names: Vec<String>,
+    assets: &[StacRasterAsset],
+    slot_bands: Option<Vec<u16>>,
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<Bytes, EngineError> {
+    let reader = stac_reader_from_assets(engine, item, names, assets, slot_bands, None);
+    let out = reader.render(geobox, plan).await?;
+    debug_assert_ne!(out.path, RenderPath::Generic);
+    Ok(out.bytes)
+}
 
 pub(super) async fn resolve_stac_poly(
     engine: &TileEngine, item: &StacItem, pq: &ParsedQuery, expr_raw: Option<&str>, nodata: Option<f32>, require_pinned: bool,
@@ -54,7 +100,10 @@ pub(super) fn asset_info_json(
     engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     let (mut info, wgs84) = match asset {
-        StacRasterAsset::Cog(cog) => (build_cog_info_with_ortho(&engine.tiler, cog, ortho)?, cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, cog, ortho)?),
+        StacRasterAsset::Cog(cog) => (
+            build_cog_info_with_ortho(&engine.tiler, cog, ortho)?,
+            CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog)).info_with_ortho(ortho)?.bounds_wgs84,
+        ),
         StacRasterAsset::Zarr(z) => (crate::http::zarr::build_zarr_asset_info_value(z), z.wgs84_bounds),
     };
     if bounds_crs.is_some() { apply_info_bounds_crs(&mut info, wgs84, bounds_crs)?; }

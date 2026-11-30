@@ -34,9 +34,24 @@ pub(super) async fn handle_point(
         return Ok((Bytes::from(pt_json.to_string()), "application/json"));
     }
 
-    let ordered = fanout_stac_point_queries(
-        &engine.tiler, raw.resolved.as_polymorphic(), (x, y), (lon, lat), pq.unscale, pq.nodata, &ortho, None,
-    ).await?;
+    let reader = stac_reader_from_assets(
+        engine, &raw.items[0], raw.names.clone(), &raw.resolved.as_polymorphic(),
+        None, raw.rewritten_expr.clone(),
+    );
+    let opts = cogzilla_tiler::PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho };
+    let ordered: Vec<Option<serde_json::Value>> = reader
+        .point_per_asset(lon, lat, &opts)
+        .await?
+        .into_iter()
+        .map(|pt| {
+            Some(serde_json::json!({
+                "coordinates": [x, y],
+                "values": pt.values,
+                "band_names": pt.band_names,
+                "band_descriptions": pt.band_names,
+            }))
+        })
+        .collect();
     let entry_opts = stac_entry_options(pq, &raw.names);
     let pt_json = assemble_single_epoch_stac_point(
         raw.names, ordered, entry_opts, stac_prefix,
