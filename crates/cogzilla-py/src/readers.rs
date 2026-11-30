@@ -4,23 +4,24 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{
-    CatalogQuery, GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog, SceneCatalog,
-    is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
+    CatalogError, CatalogQuery, GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog,
+    SceneCatalog, is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
 };
 use cogzilla_io::{ByteStore, MaybeSend};
 use cogzilla_kernel::ResampleMode;
-use cogzilla_tiler::stac_item_from_json;
 use cogzilla_tiler::{
     CogReader, DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput,
     MosaicQuery, MosaicReader, OrthoOptions, PointOpts, PointResult, RasterBuffer, ReadOpts,
-    RenderOptions, RenderPlan, StacReader, TilerContext, TilerError, ZarrOpenOpts, ZarrReader,
-    parse_resample_mode,
+    RenderOptions, RenderPlan, StacItem, StacReader, TilerContext, TilerError, ZarrOpenOpts,
+    ZarrReader, parse_resample_mode, stac_item_from_json,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 use cogzilla_zonal::StatsOptions;
 use futures_util::stream::{self, StreamExt};
+use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -309,16 +310,247 @@ impl DatasetReader for AnyReader {
     }
 }
 
+enum ReopenError {
+    Tiler(TilerError),
+    Catalog(CatalogError),
+    Context(String),
+}
+
+fn reopen_err(e: ReopenError) -> PyErr {
+    match e {
+        ReopenError::Tiler(te) => tiler_err(te),
+        ReopenError::Catalog(ce) => catalog_err(ce),
+        ReopenError::Context(msg) => CogzillaError::new_err(msg),
+    }
+}
+
+/// Re-open recipe retained on [`PyDatasetReader`] so a forked child process can lazily rebuild
+/// the reader against its fresh child-local `TilerContext` / `CogStore` instead of reusing
+/// pre-fork parent HTTP connection pools or caches.
+#[derive(Clone)]
+enum ReaderSource {
+    CogUri {
+        uri: String,
+    },
+    CogMemory {
+        bytes: Bytes,
+    },
+    Zarr {
+        url: String,
+        variable: Option<String>,
+        group: Option<String>,
+        sel: Vec<String>,
+    },
+    StacUri {
+        uri: String,
+        assets: Vec<String>,
+        expression: Option<String>,
+        nodata: Option<f64>,
+    },
+    StacItem {
+        item: Arc<StacItem>,
+        assets: Vec<String>,
+        expression: Option<String>,
+        nodata: Option<f64>,
+    },
+    Mosaic {
+        catalog: PyCatalog,
+        query: MosaicQuery,
+    },
+}
+
+async fn open_reader_from_source(
+    ctx: &ContextInner,
+    source: &ReaderSource,
+) -> Result<AnyReader, ReopenError> {
+    match source {
+        ReaderSource::CogUri { uri } => {
+            let tiler = ctx.tiler().map_err(ReopenError::Context)?;
+            let reader = CogReader::open(tiler, uri).await.map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Cog(Arc::new(reader)))
+        }
+        ReaderSource::CogMemory { bytes } => {
+            let mem_uri = "memory://cogzilla_py_buffer.tif";
+            let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes.clone());
+            let mut mem_tiler = TilerContext::new(py_store, ctx.cache_bytes);
+            mem_tiler.gpu = if ctx.gpu {
+                ctx.tiler().map_err(ReopenError::Context)?.gpu.clone()
+            } else {
+                None
+            };
+            let mem_tiler = Arc::new(mem_tiler);
+            let reader = CogReader::open(mem_tiler, mem_uri)
+                .await
+                .map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Cog(Arc::new(reader)))
+        }
+        ReaderSource::Zarr {
+            url,
+            variable,
+            group,
+            sel,
+        } => {
+            let tiler = ctx.tiler().map_err(ReopenError::Context)?;
+            let opts = if sel.is_empty() {
+                ZarrOpenOpts::default()
+            } else {
+                ZarrOpenOpts {
+                    sel: sel.clone(),
+                    ..ZarrOpenOpts::default_pinned()
+                }
+            };
+            let reader = ZarrReader::open(
+                &tiler.store,
+                &tiler.zarr_caches,
+                tiler.gpu.clone(),
+                Some(Arc::clone(&tiler.stats)),
+                url,
+                variable.as_deref(),
+                group.as_deref(),
+                &opts,
+            )
+            .await
+            .map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Zarr(reader))
+        }
+        ReaderSource::StacUri {
+            uri,
+            assets,
+            expression,
+            nodata,
+        } => {
+            let tiler = ctx.tiler().map_err(ReopenError::Context)?;
+            let reader = StacReader::open(
+                tiler,
+                uri,
+                assets,
+                expression.as_deref(),
+                nodata.map(|v| v as f32),
+            )
+            .await
+            .map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Stac {
+                reader: Arc::new(reader),
+                default_nodata: *nodata,
+            })
+        }
+        ReaderSource::StacItem {
+            item,
+            assets,
+            expression,
+            nodata,
+        } => {
+            let tiler = ctx.tiler().map_err(ReopenError::Context)?;
+            let reader = StacReader::from_item(
+                tiler,
+                Arc::clone(item),
+                assets,
+                expression.as_deref(),
+                nodata.map(|v| v as f32),
+            )
+            .await
+            .map_err(ReopenError::Tiler)?;
+            Ok(AnyReader::Stac {
+                reader: Arc::new(reader),
+                default_nodata: *nodata,
+            })
+        }
+        ReaderSource::Mosaic { catalog, query } => {
+            let tiler = ctx.tiler().map_err(ReopenError::Context)?;
+            let cat_inner = catalog.current_catalog_async().await?;
+            let reader = Arc::new(MosaicReader::<PyByteStore, dyn SceneCatalog>::new(
+                tiler,
+                cat_inner,
+                query.clone(),
+            ));
+            Ok(AnyReader::Mosaic(reader))
+        }
+    }
+}
+
+struct ReaderState {
+    pid: u32,
+    reader: AnyReader,
+}
+
 /// Shared base class for [`PyCogReader`], [`PyZarrReader`], [`PyStacReader`], and
-/// [`PyMosaicReader`], providing a uniform GIL-free API across all four dataset readers.
+/// [`PyMosaicReader`], providing a uniform GIL-free, `os.fork()`-safe API across all four
+/// dataset readers.
+///
+/// Each reader tracks the PID of the process that opened it. If a forked child process invokes any
+/// reader operation (`read`, `read_tile`, `render`, `render_tile`, `read_batch`, `point`,
+/// `statistics`, `info`, or `zonal_stats`), the reader lazily re-opens against the child's fresh
+/// `TilerContext` / `CogStore` rather than reusing pre-fork parent HTTP pools or caches.
+/// For PyTorch `DataLoader(num_workers > 0)`, `multiprocessing_context="spawn"` is recommended.
 #[pyclass(name = "DatasetReader", subclass)]
 #[derive(Clone)]
 pub struct PyDatasetReader {
     pub ctx: ContextInner,
-    pub reader: AnyReader,
+    state: Arc<Mutex<ReaderState>>,
+    source: Arc<ReaderSource>,
 }
 
 impl PyDatasetReader {
+    fn new_with_source(ctx: ContextInner, reader: AnyReader, source: ReaderSource) -> Self {
+        Self {
+            ctx,
+            state: Arc::new(Mutex::new(ReaderState {
+                pid: std::process::id(),
+                reader,
+            })),
+            source: Arc::new(source),
+        }
+    }
+
+    /// Return the active [`AnyReader`] for the current process, lazily re-opening against the
+    /// child's fresh `TilerContext` if `os.fork()` occurred since the reader was opened.
+    pub(crate) fn current_reader(&self, py: Python<'_>) -> PyResult<AnyReader> {
+        let current_pid = std::process::id();
+        {
+            let guard = self.state.lock();
+            if guard.pid == current_pid {
+                return Ok(guard.reader.clone());
+            }
+        }
+        let ctx = self.ctx.clone();
+        let source = Arc::clone(&self.source);
+        let fresh = self.ctx.run_gil_free(
+            py,
+            async move { open_reader_from_source(&ctx, &source).await },
+            reopen_err,
+        )?;
+        let mut guard = self.state.lock();
+        if guard.pid == current_pid {
+            return Ok(guard.reader.clone());
+        }
+        let old = std::mem::replace(
+            &mut *guard,
+            ReaderState {
+                pid: current_pid,
+                reader: fresh.clone(),
+            },
+        );
+        // Never drop pre-fork TilerContext / CogStore handles in a forked child.
+        std::mem::forget(old);
+        Ok(fresh)
+    }
+
+    /// Snapshot the currently stored [`AnyReader`] without I/O (used for `__repr__`).
+    pub(crate) fn snapshot_reader(&self) -> AnyReader {
+        self.state.lock().reader.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner_pid(&self) -> u32 {
+        self.state.lock().pid
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_fork_pid(&self) {
+        let mut guard = self.state.lock();
+        guard.pid = guard.pid.wrapping_add(1);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_geobox<'py>(
         &self,
@@ -334,8 +566,9 @@ impl PyDatasetReader {
         nodata: Option<f64>,
         ortho_dem: Option<String>,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let reader = self.current_reader(py)?;
         let plan = build_render_plan(
-            || self.reader.band_count(),
+            || reader.band_count(),
             bands,
             expression,
             format,
@@ -346,7 +579,6 @@ impl PyDatasetReader {
             nodata,
             ortho_dem,
         )?;
-        let reader = self.reader.clone();
         let out = self
             .ctx
             .run_gil_free(py, async move { reader.render(&gbox, &plan).await }, tiler_err)?;
@@ -357,7 +589,8 @@ impl PyDatasetReader {
 #[pymethods]
 impl PyDatasetReader {
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        info_to_pydict(py, &self.reader.info())
+        let reader = self.current_reader(py)?;
+        info_to_pydict(py, &reader.info())
     }
 
     #[pyo3(signature = (
@@ -382,7 +615,7 @@ impl PyDatasetReader {
         ortho_dem: Option<String>,
     ) -> PyResult<PyRasterArray> {
         let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
-        let reader = self.reader.clone();
+        let reader = self.current_reader(py)?;
         let gbox = geobox.inner.clone();
         let buf = self
             .ctx
@@ -421,7 +654,7 @@ impl PyDatasetReader {
     ) -> PyResult<PyRasterArray> {
         let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
         let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
-        let reader = self.reader.clone();
+        let reader = self.current_reader(py)?;
         let buf = self
             .ctx
             .run_gil_free(py, async move { reader.read(&gbox, &opts).await }, tiler_err)?;
@@ -537,7 +770,7 @@ impl PyDatasetReader {
     ) -> PyResult<Vec<PyRasterArray>> {
         let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
         let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
-        let reader = Arc::new(self.reader.clone());
+        let reader = Arc::new(self.current_reader(py)?);
         self.ctx.run_gil_free(
             py,
             read_batch_async(reader, gboxes, opts, max_concurrency),
@@ -560,7 +793,7 @@ impl PyDatasetReader {
             nodata_override: nodata.map(|v| v as f32),
             ortho: build_ortho_opts(ortho_dem),
         };
-        let reader = self.reader.clone();
+        let reader = self.current_reader(py)?;
         let res = self
             .ctx
             .run_gil_free(py, async move { reader.point(lon, lat, &opts).await }, tiler_err)?;
@@ -615,7 +848,7 @@ impl PyDatasetReader {
             stats: stats_opts,
             ortho: build_ortho_opts(ortho_dem),
         };
-        let reader = self.reader.clone();
+        let reader = self.current_reader(py)?;
         let res = self
             .ctx
             .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
@@ -651,14 +884,15 @@ pub struct PyCogReader;
 #[pymethods]
 impl PyCogReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Cog(r) = &slf.as_super().reader {
+        let reader = slf.as_super().snapshot_reader();
+        if let AnyReader::Cog(r) = &reader {
             let full = r.cog.index.full_res();
             return format!(
                 "CogReader(width={}, height={}, bands={})",
                 full.width, full.height, full.samples_per_pixel
             );
         }
-        let info = slf.as_super().reader.info();
+        let info = reader.info();
         format!(
             "CogReader(width={}, height={}, bands={})",
             info.width, info.height, info.band_count
@@ -672,7 +906,7 @@ pub struct PyZarrReader;
 #[pymethods]
 impl PyZarrReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        let info = slf.as_super().reader.info();
+        let info = slf.as_super().snapshot_reader().info();
         format!(
             "ZarrReader(width={}, height={}, bands={})",
             info.width, info.height, info.band_count
@@ -686,7 +920,7 @@ pub struct PyStacReader;
 #[pymethods]
 impl PyStacReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Stac { reader, .. } = &slf.as_super().reader {
+        if let AnyReader::Stac { reader, .. } = slf.as_super().snapshot_reader() {
             format!("StacReader(assets={:?})", reader.asset_names)
         } else {
             "StacReader()".to_string()
@@ -698,12 +932,83 @@ impl PyStacReader {
 // Catalog & MosaicReader
 // ---------------------------------------------------------------------------
 
+struct CatalogState {
+    pid: u32,
+    inner: Arc<dyn SceneCatalog>,
+}
+
 #[pyclass(name = "Catalog")]
 #[derive(Clone)]
 pub struct PyCatalog {
     pub ctx: ContextInner,
-    pub inner: Arc<dyn SceneCatalog>,
+    state: Arc<Mutex<CatalogState>>,
     pub uri: String,
+}
+
+impl PyCatalog {
+    fn new_with_inner(ctx: ContextInner, inner: Arc<dyn SceneCatalog>, uri: String) -> Self {
+        Self {
+            ctx,
+            state: Arc::new(Mutex::new(CatalogState {
+                pid: std::process::id(),
+                inner,
+            })),
+            uri,
+        }
+    }
+
+    async fn current_catalog_async(&self) -> Result<Arc<dyn SceneCatalog>, ReopenError> {
+        let current_pid = std::process::id();
+        {
+            let mut guard = self.state.lock();
+            if guard.pid == current_pid {
+                return Ok(Arc::clone(&guard.inner));
+            }
+            // In-memory JSON/MosaicJSON catalogs hold no CogStore or sockets.
+            if !is_geoparquet_catalog_uri(&self.uri) {
+                guard.pid = current_pid;
+                return Ok(Arc::clone(&guard.inner));
+            }
+        }
+        let cog_store = self.ctx.cog_store().map_err(ReopenError::Context)?;
+        let fresh: Arc<dyn SceneCatalog> = GeoparquetCatalog::open(
+            cog_store,
+            self.uri.clone(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .map_err(ReopenError::Catalog)?;
+        let mut guard = self.state.lock();
+        if guard.pid == current_pid {
+            return Ok(Arc::clone(&guard.inner));
+        }
+        let old = std::mem::replace(
+            &mut *guard,
+            CatalogState {
+                pid: current_pid,
+                inner: Arc::clone(&fresh),
+            },
+        );
+        std::mem::forget(old);
+        Ok(fresh)
+    }
+
+    fn current_catalog(&self, py: Python<'_>) -> PyResult<Arc<dyn SceneCatalog>> {
+        let current_pid = std::process::id();
+        {
+            let mut guard = self.state.lock();
+            if guard.pid == current_pid {
+                return Ok(Arc::clone(&guard.inner));
+            }
+            if !is_geoparquet_catalog_uri(&self.uri) {
+                guard.pid = current_pid;
+                return Ok(Arc::clone(&guard.inner));
+            }
+        }
+        let this = self.clone();
+        self.ctx
+            .run_gil_free(py, async move { this.current_catalog_async().await }, reopen_err)
+    }
 }
 
 #[pymethods]
@@ -747,7 +1052,7 @@ impl PyCatalog {
             scan_limit: limit,
             sort_by_datetime: None,
         };
-        let cat = Arc::clone(&self.inner);
+        let cat = self.current_catalog(py)?;
         let mut scenes = self
             .ctx
             .run_gil_free(py, async move { cat.query_scenes_3857_async(&q).await }, catalog_err)?;
@@ -818,6 +1123,7 @@ impl PyMosaicReader {
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
+        py: Python<'_>,
         catalog: &PyCatalog,
         assets: Option<Vec<String>>,
         pixel_selection: &str,
@@ -835,6 +1141,7 @@ impl PyMosaicReader {
             None => catalog.ctx.clone(),
         };
         let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+        let cat_inner = catalog.current_catalog(py)?;
         let query = MosaicQuery {
             cql2_filter: filter,
             datetime,
@@ -846,18 +1153,22 @@ impl PyMosaicReader {
         };
         let reader = Arc::new(MosaicReader::<PyByteStore, dyn SceneCatalog>::new(
             tiler,
-            Arc::clone(&catalog.inner),
-            query,
+            cat_inner,
+            query.clone(),
         ));
-        Ok(PyClassInitializer::from(PyDatasetReader {
-            ctx: context,
-            reader: AnyReader::Mosaic(reader),
-        })
+        Ok(PyClassInitializer::from(PyDatasetReader::new_with_source(
+            context,
+            AnyReader::Mosaic(reader),
+            ReaderSource::Mosaic {
+                catalog: catalog.clone(),
+                query,
+            },
+        ))
         .add_subclass(Self))
     }
 
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Mosaic(r) = &slf.as_super().reader {
+        if let AnyReader::Mosaic(r) = slf.as_super().snapshot_reader() {
             format!(
                 "MosaicReader(pixel_selection='{}', assets={:?})",
                 r.query.pixel_selection.name(),
@@ -884,39 +1195,25 @@ pub fn open_cog(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyCogReader>> {
     let context = resolve_context(ctx)?;
-    let reader = if let Ok(uri) = url_or_bytes.extract::<String>() {
-        let tiler = context.tiler().map_err(CogzillaError::new_err)?;
-        context.run_gil_free(
-            py,
-            async move { CogReader::open(tiler, &uri).await },
-            tiler_err,
-        )?
+    let source = if let Ok(uri) = url_or_bytes.extract::<String>() {
+        ReaderSource::CogUri { uri }
     } else {
         // Python buffer -> MemoryByteStore (zero-copy for `bytes` and full-span `memoryview(bytes)`,
         // copied for `bytearray` and sliced buffers), honouring `ctx`'s cache capacity and GPU setting.
         let bytes = py_buffer_to_bytes(url_or_bytes)?;
-        let mem_uri = "memory://cogzilla_py_buffer.tif";
-        let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes);
-        let mut mem_tiler = TilerContext::new(py_store, context.cache_bytes);
-        mem_tiler.gpu = if context.gpu {
-            context.tiler().map_err(CogzillaError::new_err)?.gpu.clone()
-        } else {
-            None
-        };
-        let mem_tiler = Arc::new(mem_tiler);
-        context.run_gil_free(
-            py,
-            async move { CogReader::open(mem_tiler, mem_uri).await },
-            tiler_err,
-        )?
+        ReaderSource::CogMemory { bytes }
     };
+    let ctx_clone = context.clone();
+    let src_clone = source.clone();
+    let reader = context.run_gil_free(
+        py,
+        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
+        reopen_err,
+    )?;
     Py::new(
         py,
-        PyClassInitializer::from(PyDatasetReader {
-            ctx: context,
-            reader: AnyReader::Cog(Arc::new(reader)),
-        })
-        .add_subclass(PyCogReader),
+        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
+            .add_subclass(PyCogReader),
     )
 }
 
@@ -932,40 +1229,23 @@ pub fn open_zarr(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyZarrReader>> {
     let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+    let source = ReaderSource::Zarr {
+        url,
+        variable,
+        group,
+        sel: sel.unwrap_or_default(),
+    };
+    let ctx_clone = context.clone();
+    let src_clone = source.clone();
     let reader = context.run_gil_free(
         py,
-        async move {
-            let sel_vec = sel.unwrap_or_default();
-            let opts = if sel_vec.is_empty() {
-                ZarrOpenOpts::default()
-            } else {
-                ZarrOpenOpts {
-                    sel: sel_vec,
-                    ..ZarrOpenOpts::default_pinned()
-                }
-            };
-            ZarrReader::open(
-                &tiler.store,
-                &tiler.zarr_caches,
-                tiler.gpu.clone(),
-                Some(Arc::clone(&tiler.stats)),
-                &url,
-                variable.as_deref(),
-                group.as_deref(),
-                &opts,
-            )
-            .await
-        },
-        tiler_err,
+        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
+        reopen_err,
     )?;
     Py::new(
         py,
-        PyClassInitializer::from(PyDatasetReader {
-            ctx: context,
-            reader: AnyReader::Zarr(reader),
-        })
-        .add_subclass(PyZarrReader),
+        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
+            .add_subclass(PyZarrReader),
     )
 }
 
@@ -981,40 +1261,35 @@ pub fn open_stac(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyStacReader>> {
     let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let req_assets = assets.unwrap_or_default();
-    let nodata_f32 = nodata.map(|v| v as f32);
-
-    let reader = if let Ok(uri) = item_url_or_dict.extract::<String>() {
-        context.run_gil_free(
-            py,
-            async move {
-                StacReader::open(tiler, &uri, &req_assets, expression.as_deref(), nodata_f32).await
-            },
-            tiler_err,
-        )?
+    let source = if let Ok(uri) = item_url_or_dict.extract::<String>() {
+        ReaderSource::StacUri {
+            uri,
+            assets: req_assets,
+            expression,
+            nodata,
+        }
     } else {
         let json_val = py_to_json(py, item_url_or_dict)?;
         let item = Arc::new(stac_item_from_json(&json_val, "memory://stac_item.json"));
-        context.run_gil_free(
-            py,
-            async move {
-                StacReader::from_item(tiler, item, &req_assets, expression.as_deref(), nodata_f32)
-                    .await
-            },
-            tiler_err,
-        )?
+        ReaderSource::StacItem {
+            item,
+            assets: req_assets,
+            expression,
+            nodata,
+        }
     };
+    let ctx_clone = context.clone();
+    let src_clone = source.clone();
+    let reader = context.run_gil_free(
+        py,
+        async move { open_reader_from_source(&ctx_clone, &src_clone).await },
+        reopen_err,
+    )?;
     Py::new(
         py,
-        PyClassInitializer::from(PyDatasetReader {
-            ctx: context,
-            reader: AnyReader::Stac {
-                reader: Arc::new(reader),
-                default_nodata: nodata,
-            },
-        })
-        .add_subclass(PyStacReader),
+        PyClassInitializer::from(PyDatasetReader::new_with_source(context, reader, source))
+            .add_subclass(PyStacReader),
     )
 }
 
@@ -1054,11 +1329,7 @@ pub fn open_catalog(
         }
     };
 
-    Ok(PyCatalog {
-        ctx: context,
-        inner: catalog,
-        uri: url,
-    })
+    Ok(PyCatalog::new_with_inner(context, catalog, url))
 }
 
 /// Concurrent Rust-side batch reader: reads either a list of `GeoBox`es from a single reader
@@ -1099,10 +1370,11 @@ pub fn read_batch(
                     "reader must be a CogReader, ZarrReader, StacReader, or MosaicReader",
                 )
             })?;
+        let active = ds.current_reader(py)?;
         let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
         ds.ctx.run_gil_free(
             py,
-            read_batch_async(Arc::new(ds.reader.clone()), gboxes, opts, max_concurrency),
+            read_batch_async(Arc::new(active), gboxes, opts, max_concurrency),
             tiler_err,
         )
     } else {
@@ -1124,7 +1396,7 @@ pub fn read_batch(
             if ctx_opt.is_none() {
                 ctx_opt = Some(ds.ctx.clone());
             }
-            pairs.push((ds.reader.clone(), gbox.inner));
+            pairs.push((ds.current_reader(py)?, gbox.inner));
         }
         let Some(ctx) = ctx_opt else {
             return Ok(Vec::new());
@@ -1369,9 +1641,18 @@ mod tests {
 
             // 4. MosaicReader from Catalog.
             let catalog = open_catalog(py, catalog_path.to_string_lossy().into_owned(), None).unwrap();
-            let mosaic_init =
-                PyMosaicReader::new(&catalog, Some(vec!["data".to_string()]), "first", None, None, None, 16, None)
-                    .unwrap();
+            let mosaic_init = PyMosaicReader::new(
+                py,
+                &catalog,
+                Some(vec!["data".to_string()]),
+                "first",
+                None,
+                None,
+                None,
+                16,
+                None,
+            )
+            .unwrap();
             let mosaic = Py::new(py, mosaic_init).unwrap();
             assert!(mosaic.bind(py).is_instance_of::<PyDatasetReader>());
             assert!(mosaic.bind(py).is_instance_of::<PyMosaicReader>());
@@ -1499,6 +1780,221 @@ mod tests {
             assert!(oob_err.is_instance_of::<crate::error::OutOfBoundsError>(py));
             assert!(oob_err.is_instance_of::<crate::error::CogzillaError>(py));
             assert!(!oob_err.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
+        Python::initialize();
+        let tmp = unique_temp_dir("fork_reopen");
+        let tif_path = tmp.join("sample.tif");
+        let raw_tif = make_minimal_geotiff(16, 16, 88);
+        std::fs::write(&tif_path, &raw_tif).unwrap();
+
+        let zarr_dir = tmp.join("temporal.zarr");
+        std::fs::create_dir_all(&zarr_dir).unwrap();
+        write_temporal_zarr_v2(&zarr_dir);
+
+        let catalog_path = tmp.join("catalog.json");
+        let catalog_json = serde_json::json!([
+            {
+                "id": "scene-1",
+                "href": tif_path.to_string_lossy(),
+                "bbox": [0.0, 0.0, 16.0, 16.0],
+                "assets": {
+                    "data": { "href": tif_path.to_string_lossy() }
+                }
+            }
+        ]);
+        std::fs::write(&catalog_path, catalog_json.to_string()).unwrap();
+
+        let disk_cache_dir = tmp.join("disk_cache");
+        std::fs::create_dir_all(&disk_cache_dir).unwrap();
+
+        Python::attach(|py| {
+            let ctx = PyContext {
+                inner: ContextInner::new(16, Some(disk_cache_dir.clone()), 4, false).unwrap(),
+            };
+            let (store_before, tiler_before) = ctx.inner.current_tiler().unwrap();
+            assert!(store_before.disk_cache.is_some());
+
+            // Open file-backed CogReader, ZarrReader, StacReader, and MosaicReader before fork.
+            let tif_uri = pyo3::types::PyString::new(py, tif_path.to_string_lossy().as_ref());
+            let cog = open_cog(py, tif_uri.as_any(), Some(&ctx)).unwrap();
+            let zarr = open_zarr(
+                py,
+                zarr_dir.to_string_lossy().into_owned(),
+                Some("temp".to_string()),
+                None,
+                Some(vec!["time=2".to_string()]),
+                Some(&ctx),
+            )
+            .unwrap();
+
+            let stac_item = PyDict::new(py);
+            stac_item.set_item("type", "Feature").unwrap();
+            stac_item.set_item("id", "item-1").unwrap();
+            stac_item.set_item("bbox", vec![0.0, 0.0, 16.0, 16.0]).unwrap();
+            let assets_dict = PyDict::new(py);
+            let data_asset = PyDict::new(py);
+            data_asset
+                .set_item("href", tif_path.to_string_lossy().as_ref())
+                .unwrap();
+            assets_dict.set_item("data", data_asset).unwrap();
+            stac_item.set_item("assets", assets_dict).unwrap();
+            let stac = open_stac(
+                py,
+                stac_item.as_any(),
+                Some(vec!["data".to_string()]),
+                None,
+                None,
+                Some(&ctx),
+            )
+            .unwrap();
+
+            let catalog =
+                open_catalog(py, catalog_path.to_string_lossy().into_owned(), Some(&ctx)).unwrap();
+            let mosaic_init = PyMosaicReader::new(
+                py,
+                &catalog,
+                Some(vec!["data".to_string()]),
+                "first",
+                None,
+                None,
+                None,
+                16,
+                Some(&ctx),
+            )
+            .unwrap();
+            let mosaic = Py::new(py, mosaic_init).unwrap();
+
+            // Record pre-fork handles.
+            let zarr_asset_before = match zarr.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Zarr(r) => Arc::as_ptr(&r.asset) as usize,
+                _ => panic!("expected ZarrReader"),
+            };
+            match cog.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Cog(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_before)),
+                _ => panic!("expected CogReader"),
+            }
+
+            // Simulate os.fork() in child process across context and all readers.
+            ctx.inner.simulate_fork_pid();
+            cog.bind(py).borrow().as_super().simulate_fork_pid();
+            zarr.bind(py).borrow().as_super().simulate_fork_pid();
+            stac.bind(py).borrow().as_super().simulate_fork_pid();
+            mosaic.bind(py).borrow().as_super().simulate_fork_pid();
+
+            let gbox = Py::new(
+                py,
+                PyGeoBox {
+                    inner: GeoBox::from_bbox(
+                        [0.0, 0.0, 16.0, 16.0],
+                        crate::geobox::parse_crs("EPSG:4326").unwrap(),
+                        8,
+                        8,
+                    )
+                    .unwrap(),
+                    crs_label: Some("EPSG:4326".to_string()),
+                },
+            )
+            .unwrap();
+            let zarr_gbox = Py::new(
+                py,
+                PyGeoBox {
+                    inner: GeoBox::from_bbox(
+                        [0.0, 0.0, 4.0, 4.0],
+                        crate::geobox::parse_crs("EPSG:4326").unwrap(),
+                        4,
+                        4,
+                    )
+                    .unwrap(),
+                    crs_label: Some("EPSG:4326".to_string()),
+                },
+            )
+            .unwrap();
+
+            // Invoke operations on each reader after simulated fork.
+            let cog_png: Vec<u8> = cog
+                .bind(py)
+                .call_method1("render", (gbox.bind(py),))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(cog_png.starts_with(b"\x89PNG"));
+            let cog_pt = cog.bind(py).call_method1("point", (8.0f64, 8.0f64)).unwrap();
+            let cog_vals: Vec<Option<f64>> = cog_pt.get_item("values").unwrap().extract().unwrap();
+            assert!((cog_vals[0].unwrap() - 88.0).abs() < 1e-4);
+
+            let zarr_pt = zarr.bind(py).call_method1("point", (2.0f64, 2.0f64)).unwrap();
+            let zarr_vals: Vec<Option<f64>> =
+                zarr_pt.get_item("values").unwrap().extract().unwrap();
+            assert!((zarr_vals[0].unwrap() - 30.0).abs() < 1e-4);
+            let zarr_png: Vec<u8> = zarr
+                .bind(py)
+                .call_method1("render", (zarr_gbox.bind(py),))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(zarr_png.starts_with(b"\x89PNG"));
+
+            let stac_stats = stac.bind(py).call_method0("statistics").unwrap();
+            let stac_dict = stac_stats.cast::<PyDict>().unwrap();
+            let stac_mean: f64 = stac_dict
+                .values()
+                .get_item(0)
+                .unwrap()
+                .get_item("mean")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!((stac_mean - 88.0).abs() < 1e-4);
+
+            let mosaic_info = mosaic.bind(py).call_method0("info").unwrap();
+            let mosaic_pt = mosaic
+                .bind(py)
+                .call_method1("point", (8.0f64, 8.0f64))
+                .unwrap();
+            let mosaic_vals: Vec<Option<f64>> =
+                mosaic_pt.get_item("values").unwrap().extract().unwrap();
+            assert!((mosaic_vals[0].unwrap() - 88.0).abs() < 1e-4);
+            assert!(mosaic_info.is_instance_of::<PyDict>());
+
+            // Verify every reader now uses the child's fresh TilerContext (with DiskBlockCache disabled).
+            let (store_after, tiler_after) = ctx.inner.current_tiler().unwrap();
+            assert!(!Arc::ptr_eq(&store_before, &store_after));
+            assert!(!Arc::ptr_eq(&tiler_before, &tiler_after));
+            assert!(
+                store_after.disk_cache.is_none(),
+                "DiskBlockCache must be disabled in forked child"
+            );
+
+            let cur_pid = std::process::id();
+            assert_eq!(cog.bind(py).borrow().as_super().owner_pid(), cur_pid);
+            assert_eq!(zarr.bind(py).borrow().as_super().owner_pid(), cur_pid);
+            assert_eq!(stac.bind(py).borrow().as_super().owner_pid(), cur_pid);
+            assert_eq!(mosaic.bind(py).borrow().as_super().owner_pid(), cur_pid);
+
+            match cog.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Cog(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
+                _ => panic!("expected CogReader"),
+            }
+            match zarr.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Zarr(r) => {
+                    assert_ne!(Arc::as_ptr(&r.asset) as usize, zarr_asset_before);
+                }
+                _ => panic!("expected ZarrReader"),
+            }
+            match stac.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Stac { reader, .. } => assert!(Arc::ptr_eq(&reader.ctx, &tiler_after)),
+                _ => panic!("expected StacReader"),
+            }
+            match mosaic.bind(py).borrow().as_super().snapshot_reader() {
+                AnyReader::Mosaic(r) => assert!(Arc::ptr_eq(&r.ctx, &tiler_after)),
+                _ => panic!("expected MosaicReader"),
+            }
         });
 
         let _ = std::fs::remove_dir_all(&tmp);
