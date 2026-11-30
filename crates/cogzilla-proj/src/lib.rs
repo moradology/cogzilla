@@ -16,7 +16,10 @@ pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,
 };
-pub use plan::{CoordPlan, GRID_DIM};
+pub use plan::{
+    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, fill_adaptive_grid,
+    fill_cell,
+};
 pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
