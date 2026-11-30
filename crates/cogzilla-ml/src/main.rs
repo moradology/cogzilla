@@ -388,8 +388,7 @@ async fn run(cli: Cli) -> Result<(), MlError> {
                 prefetch,
                 ..Default::default()
             };
-            let stdout = std::io::stdout();
-            let writer = BufWriter::new(stdout.lock());
+            let writer = BufWriter::new(std::io::stdout());
             let summary = run_pipe_with_store(store, &patches, &cfg, writer).await?;
             eprintln!(
                 "piped {} patches ({} skipped valid)",

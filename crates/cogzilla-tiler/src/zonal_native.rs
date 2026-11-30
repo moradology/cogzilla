@@ -248,15 +248,29 @@ pub(crate) fn stitch_parallel<T: Sync, R: Send>(
 ) -> Vec<R> {
     #[cfg(not(target_arch = "wasm32"))]
     if items.len() > 1 && n_px >= 65_536 {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(items.len());
+        let chunk_size = items.len().div_ceil(max_threads);
         return std::thread::scope(|s| {
             let handles: Vec<_> = items
-                .iter()
+                .chunks(chunk_size)
                 .enumerate()
-                .map(|(i, item)| s.spawn(move || f(i, item)))
+                .map(|(ci, chunk)| {
+                    let base = ci * chunk_size;
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .enumerate()
+                            .map(|(j, item)| f(base + j, item))
+                            .collect::<Vec<_>>()
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                 .collect()
         });
     }

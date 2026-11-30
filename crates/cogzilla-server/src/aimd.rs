@@ -206,32 +206,42 @@ impl AimdLimiter {
                 self.decrease_limit();
             }
         } else {
-            let lim = self.limit.load(Ordering::Relaxed);
-            let recovering_baseline = lim < self.initial_limit;
-            let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
-            if recovering_baseline || probing_under_load {
-                let now_ms = self.epoch.elapsed().as_millis() as i64;
-                // Do not increase immediately after a recent multiplicative decrease.
-                let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
-                let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
-                if now_ms - last_dec >= 100
-                    && now_ms - prev_inc >= 50
-                    && self
-                        .last_inc_ms
-                        .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    // True additive increase (+2 per 50 ms window): recovers back up to
-                    // `initial_limit` once overload subsides, or probes up to `max_limit`
-                    // under >=50% load.
-                    let cap = if probing_under_load {
-                        self.max_limit
-                    } else {
-                        self.initial_limit
-                    };
-                    let next = (lim + 2).min(cap);
-                    self.limit.store(next, Ordering::Relaxed);
-                }
+            self.increase_limit(prev_in_flight);
+        }
+    }
+
+    fn increase_limit(&self, prev_in_flight: usize) {
+        let lim = self.limit.load(Ordering::Relaxed);
+        let recovering_baseline = lim < self.initial_limit;
+        let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
+        if recovering_baseline || probing_under_load {
+            let now_ms = self.epoch.elapsed().as_millis() as i64;
+            // Do not increase immediately after a recent multiplicative decrease.
+            let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
+            let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
+            if now_ms - last_dec >= 100
+                && now_ms - prev_inc >= 50
+                && self
+                    .last_inc_ms
+                    .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                // True additive increase (+2 per 50 ms window): recovers back up to
+                // `initial_limit` once overload subsides, or probes up to `max_limit`
+                // under >=50% load.
+                let _ = self
+                    .limit
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
+                            self.max_limit
+                        } else if cur < self.initial_limit {
+                            self.initial_limit
+                        } else {
+                            return None;
+                        };
+                        let next = cur.saturating_add(2).min(cap);
+                        (next != cur).then_some(next)
+                    });
             }
         }
     }
@@ -245,9 +255,12 @@ impl AimdLimiter {
                 .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            let lim = self.limit.load(Ordering::Relaxed);
-            let next = ((lim as f64 * 0.85) as usize).max(self.min_limit);
-            self.limit.store(next, Ordering::Relaxed);
+            let _ = self
+                .limit
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
+                    (next != cur).then_some(next)
+                });
         }
     }
 
@@ -381,5 +394,49 @@ mod tests {
             16,
             "fast sequential requests should recover limit back to initial_limit (16) without exceeding it"
         );
+    }
+
+    #[test]
+    fn aimd_concurrent_increase_and_decrease_cas_safety() {
+        use std::sync::{Arc, Barrier};
+
+        let lim = Arc::new(AimdLimiter::new(true, 64, 8, 256, 50));
+        let threads = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let lim = Arc::clone(&lim);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..200 {
+                        // Reset cooldown timestamps on alternating iterations to force heavy
+                        // concurrent CAS contention between `increase_limit` and `decrease_limit`.
+                        if i % 4 == 0 {
+                            lim.last_inc_ms.store(-1000, Ordering::Relaxed);
+                            lim.last_dec_ms.store(-1000, Ordering::Relaxed);
+                        }
+                        if (tid + i) % 2 == 0 {
+                            lim.increase_limit(lim.current_limit());
+                        } else {
+                            lim.decrease_limit();
+                        }
+                        let cur = lim.current_limit();
+                        assert!(
+                            (8..=256).contains(&cur),
+                            "limit {cur} escaped bounds [8, 256] under concurrent CAS updates"
+                        );
+                    }
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_lim = lim.current_limit();
+        assert!((8..=256).contains(&final_lim));
+        assert_eq!(lim.snapshot().in_flight, 0);
     }
 }

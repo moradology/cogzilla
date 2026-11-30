@@ -3401,8 +3401,8 @@ impl WorkerState {
             if let Some(batch) = frame.in_flight.take() {
                 let map_res = batch
                     .map_rx
-                    .recv()
-                    .map_err(|e| GpuError::BufferMap(e.to_string()))
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|e| GpuError::BufferMap(format!("map callback failed: {e}")))
                     .and_then(|r| r.map_err(|e| GpuError::BufferMap(e.to_string())));
                 match map_res {
                     Err(e) => {

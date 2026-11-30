@@ -1639,15 +1639,18 @@ impl CogStore {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let _permit = self
+        let permit = self
             .heavy_cpu_sem
             .clone()
             .acquire_owned()
             .await
             .map_err(|e| IoError::Fs(std::io::Error::other(format!("heavy CPU semaphore closed: {e}"))))?;
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| IoError::Fs(std::io::Error::other(format!("heavy CPU task failed: {e}"))))
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| IoError::Fs(std::io::Error::other(format!("heavy CPU task failed: {e}"))))
     }
 
     /// Attach a persistent tier-2 compressed-block disk cache for remote S3/HTTP sources.
@@ -2581,12 +2584,13 @@ impl CogStore {
             let meta = decode_meta.clone();
             decode_set.spawn(async move {
                 let res: Result<DecodedTile, IoError> = async {
-                    let _permit = sem.acquire_owned().await.map_err(|e| {
+                    let permit = sem.acquire_owned().await.map_err(|e| {
                         IoError::Fs(std::io::Error::other(format!(
                             "heavy CPU semaphore closed: {e}"
                         )))
                     })?;
                     tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
                         let Some(slice) = src.local_slice(item.offset, item.count) else {
                             return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                                 required: item.offset.saturating_add(item.count as u64),
@@ -2891,12 +2895,13 @@ impl CogStore {
                 None
             };
             disk_set.spawn(async move {
-                let _permit = match &sem {
-                    Some(s) => s.acquire().await.ok(),
+                let permit = match sem {
+                    Some(s) => s.acquire_owned().await.ok(),
                     None => None,
                 };
                 let count = item.count;
                 let decoded_opt = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     let compressed = dc_c.read_verified_sync(key, &path)?;
                     if compressed.len() == count as usize
                         && let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
@@ -3020,14 +3025,18 @@ impl CogStore {
                 Ok(slice) => {
                     let rows = ctx.block_rows(item.slot);
                     let decode_res: Result<DecodedTile, IoError> = if ctx.heavy_block {
-                        let _permit = self.heavy_cpu_sem.acquire().await.map_err(|e| {
-                            IoError::Fs(std::io::Error::other(format!(
-                                "heavy CPU semaphore closed: {e}"
-                            )))
-                        })?;
+                        let permit = Arc::clone(&self.heavy_cpu_sem)
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| {
+                                IoError::Fs(std::io::Error::other(format!(
+                                    "heavy CPU semaphore closed: {e}"
+                                )))
+                            })?;
                         let m = clone_for_decode(ctx.ifd);
                         let s_clone = slice.clone();
                         tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
                             decode_tile_rows_for_mode::<APPLY_MASK>(
                                 &s_clone, &m, byte_order, nodata, rows,
                             )
@@ -3339,12 +3348,13 @@ impl CogStore {
                 };
                 let decode_res: Result<DecodedTile, IoError> = async {
                     if let Some(sem) = sem {
-                        let _permit = sem.acquire_owned().await.map_err(|e| {
+                        let permit = sem.acquire_owned().await.map_err(|e| {
                             IoError::Fs(std::io::Error::other(format!(
                                 "heavy CPU semaphore closed: {e}"
                             )))
                         })?;
                         let tile = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
                             decode_tile_rows_for_mode::<APPLY_MASK>(
                                 &slice, &m, byte_order, nodata, rows,
                             )
@@ -4825,5 +4835,56 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         server.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_heavy_cpu_holds_permit_until_blocking_closure_finishes_after_cancel() {
+        let store = Arc::new(CogStore::new(1024 * 1024));
+        let initial_permits = store.heavy_cpu_sem.available_permits();
+        assert!(initial_permits >= 1);
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let store_c = Arc::clone(&store);
+        let handle = tokio::spawn(async move {
+            store_c
+                .run_heavy_cpu(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .await
+        });
+
+        // Wait until the blocking closure is actively running on Tokio's blocking pool.
+        started_rx.await.unwrap();
+        assert_eq!(
+            store.heavy_cpu_sem.available_permits(),
+            initial_permits - 1,
+            "permit must be acquired while blocking closure runs"
+        );
+
+        // Cancel and drop the outer async task while the blocking closure is still blocked.
+        handle.abort();
+        let _ = handle.await;
+
+        // Permit MUST remain held until the blocking closure actually exits!
+        assert_eq!(
+            store.heavy_cpu_sem.available_permits(),
+            initial_permits - 1,
+            "permit must stay held after outer future cancellation while blocking work continues"
+        );
+
+        // Unblock the closure and verify the permit is released once the blocking work finishes.
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while store.heavy_cpu_sem.available_permits() != initial_permits {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "permit was not released after blocking closure completed"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.heavy_cpu_sem.available_permits(), initial_permits);
     }
 }
