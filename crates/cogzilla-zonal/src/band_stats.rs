@@ -64,6 +64,26 @@ pub enum BandStatsAcc {
     Floats64(Vec<f64>),
 }
 
+impl std::fmt::Debug for BandStatsAcc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HistU8(_) => f.debug_struct("BandStatsAcc::HistU8").finish_non_exhaustive(),
+            Self::HistU16(v) => f
+                .debug_struct("BandStatsAcc::HistU16")
+                .field("bins", &v.len())
+                .finish_non_exhaustive(),
+            Self::Floats(v) => f
+                .debug_struct("BandStatsAcc::Floats")
+                .field("len", &v.len())
+                .finish_non_exhaustive(),
+            Self::Floats64(v) => f
+                .debug_struct("BandStatsAcc::Floats64")
+                .field("len", &v.len())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl BandStatsAcc {
     pub fn for_sample_type(st: cogzilla_raster::SampleType, capacity_hint: usize) -> Self {
         match st {
@@ -975,6 +995,7 @@ impl BandStats {
 }
 
 /// Parameters for [`BandStatsAcc::finalize`].
+#[derive(Debug)]
 pub struct BandStatsFinalize<'a> {
     pub denom_pixels: usize,
     pub unscale: bool,

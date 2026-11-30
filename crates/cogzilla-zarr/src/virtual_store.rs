@@ -222,6 +222,14 @@ pub struct VirtualZarrStore<S, R> {
     pub remote: bool,
 }
 
+impl<S, R> std::fmt::Debug for VirtualZarrStore<S, R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualZarrStore")
+            .field("remote", &self.remote)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S, R> VirtualZarrStore<S, R> {
     pub fn new(inner: S, resolver: R, remote: bool) -> Self {
         Self {

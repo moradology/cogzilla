@@ -32,9 +32,10 @@ pub use coverage::SampleGrid;
 pub use tls::TlsVerify;
 
 /// Which lookup lists the items of a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Lookup {
     /// As configured (`COGZILLA_PGSTAC_LEAN`).
+    #[default]
     Configured,
     /// The lean lookup, on any pgSTAC version.
     Lean,
@@ -344,6 +345,15 @@ pub struct PgStac {
     /// Whether the installed pgSTAC is a version the lean lookup was checked against.
     lean_checked: tokio::sync::OnceCell<bool>,
     lean_warned: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for PgStac {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgStac")
+            .field("lean_mode", &self.lean_mode)
+            .field("cache_enabled", &self.items.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgStac {

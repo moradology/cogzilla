@@ -438,6 +438,7 @@ fn file_inode(_meta: &std::fs::Metadata) -> u64 {
 /// Source freshness metadata used to detect overwritten/deleted local files and replaced remote
 /// objects (`ETag` / `Last-Modified` / bounded TTL).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug)]
 pub enum SourceFreshness {
     Local {
         path: std::path::PathBuf,
@@ -480,6 +481,7 @@ impl SourceFreshness {
     }
 }
 
+#[derive(Debug)]
 pub struct CoarseBlockSample {
     pub ifd_idx: usize,
     pub tile_coords: Vec<(u32, u32)>,
@@ -571,6 +573,18 @@ pub struct OpenedCog {
     pub(crate) source: Option<CogSource>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) freshness: Option<SourceFreshness>,
+}
+
+impl std::fmt::Debug for OpenedCog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedCog")
+            .field("id", &self.id)
+            .field("source_id", &self.source_id)
+            .field("uri", &self.uri)
+            .field("ifds", &self.index.ifds.len())
+            .field("sparse_fill", &self.sparse_fill)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Per GDAL `SPARSE_OK` semantics, an unwritten sparse tile (`TileByteCounts == 0`) is filled
@@ -1241,6 +1255,20 @@ pub struct CogStore {
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).
     pub invalidation_epoch: Arc<AtomicU64>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl std::fmt::Debug for CogStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CogStore")
+            .field("cache", &self.cache)
+            .field("raw_cache", &self.raw_cache)
+            .field("disk_cache", &self.disk_cache.is_some())
+            .field("upstream_limiter", &self.upstream_limiter)
+            .field("remote_cache_ttl", &self.remote_cache_ttl)
+            .field("invalidation_epoch", &self.invalidation_epoch.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Build default outbound HTTP headers from standard GDAL environment variables:
@@ -4301,8 +4329,7 @@ mod tests {
         let err = store
             .get_blocks(&f64_cog, 0, &over_cap)
             .await
-            .err()
-            .expect("expected 256 MiB decoded-bytes cap error for 129 Float64 blocks");
+            .expect_err("expected 256 MiB decoded-bytes cap error for 129 Float64 blocks");
         assert!(
             err.to_string().contains("256 MiB"),
             "expected 256 MiB decoded-bytes cap error for 129 Float64 blocks, got: {err}"
@@ -4388,8 +4415,7 @@ mod tests {
             4,
         )
         .await
-        .err()
-        .expect("expected 512 source block cap error");
+        .expect_err("expected 512 source block cap error");
         assert!(
             err.to_string().contains("512 source blocks"),
             "unexpected error for >512 blocks: {err}"
@@ -4415,8 +4441,7 @@ mod tests {
             4,
         )
         .await
-        .err()
-        .expect("expected 256 MiB decoded-bytes cap error");
+        .expect_err("expected 256 MiB decoded-bytes cap error");
         assert!(
             err.to_string().contains("256 MiB"),
             "unexpected error for >256 MiB decoded bytes: {err}"
@@ -4533,5 +4558,31 @@ mod tests {
             }
             _ => panic!("expected RemoteAzure sources"),
         }
+    }
+
+    #[test]
+    fn cog_store_and_cloud_configs_debug_and_default() {
+        let store = CogStore::new(1024 * 1024);
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("CogStore"));
+        assert!(dbg.contains("invalidation_epoch"));
+
+        let gcs = crate::cloud::GcsConfig {
+            bearer_token: Some("super-secret-gcs-token".into()),
+            ..Default::default()
+        };
+        let gcs_dbg = format!("{gcs:?}");
+        assert!(gcs_dbg.contains("GcsConfig"));
+        assert!(gcs_dbg.contains("has_bearer_token: true"));
+        assert!(!gcs_dbg.contains("super-secret-gcs-token"));
+
+        let az = crate::cloud::AzureConfig {
+            access_key: Some("super-secret-az-key".into()),
+            ..Default::default()
+        };
+        let az_dbg = format!("{az:?}");
+        assert!(az_dbg.contains("AzureConfig"));
+        assert!(az_dbg.contains("has_access_key: true"));
+        assert!(!az_dbg.contains("super-secret-az-key"));
     }
 }

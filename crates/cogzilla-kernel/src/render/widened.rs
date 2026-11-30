@@ -436,6 +436,17 @@ pub struct WidenedSampler {
     grid: Option<std::cell::UnsafeCell<GridPlanes>>,
 }
 
+impl std::fmt::Debug for WidenedSampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidenedSampler")
+            .field("mode", &self.mode)
+            .field("scale_x", &self.scale_x)
+            .field("scale_y", &self.scale_y)
+            .field("width", &self.width)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Most output pixels for which [`WidenedSampler::with_grid`] keeps whole planes (16 MiB each).
 const WIDE_GRID_MAX_PIXELS: usize = 4 << 20;
 /// Most source bands whose planes one [`WidenedSampler`] keeps.

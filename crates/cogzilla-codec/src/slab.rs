@@ -73,6 +73,14 @@ pub struct AlignedF32Slab {
     len: usize,
 }
 
+impl std::fmt::Debug for AlignedF32Slab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedF32Slab")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
 unsafe impl Send for AlignedF32Slab {}
 unsafe impl Sync for AlignedF32Slab {}
 
@@ -206,6 +214,7 @@ impl BlockStats {
 /// Compact planar tile storage: keeps `uint8` (Sentinel-2 TCI, visual RGB) at 1 byte/px
 /// and `uint16` (Landsat C2, Sentinel-2 L2A) at 2 bytes/px, while storing `f32` and other
 /// numeric types in 64-byte-aligned `AlignedF32Slab`.
+#[derive(Debug)]
 pub enum BandData {
     F32(AlignedF32Slab),
     U16 {
@@ -568,6 +577,7 @@ impl BandData {
 }
 
 /// Single decoded planar tile band, with nodata values normalized to canonical `f32::NAN` on read.
+#[derive(Debug)]
 pub struct DecodedBand {
     pub data: BandData,
     pub width: u32,
@@ -576,6 +586,7 @@ pub struct DecodedBand {
 }
 
 /// Decoded COG internal tile (1 band for single-band/planar COGs, N bands for chunky multi-band COGs).
+#[derive(Debug)]
 pub struct DecodedTile {
     pub bands: Vec<DecodedBand>,
 }

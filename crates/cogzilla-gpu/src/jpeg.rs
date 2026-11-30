@@ -512,6 +512,15 @@ pub struct GpuJpegEncoder {
     out_cap_words: usize,
 }
 
+impl std::fmt::Debug for GpuJpegEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuJpegEncoder")
+            .field("src_cap_bytes", &self.src_cap_bytes)
+            .field("out_cap_words", &self.out_cap_words)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuJpegEncoder {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);

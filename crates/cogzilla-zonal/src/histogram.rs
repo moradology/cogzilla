@@ -55,6 +55,33 @@ impl HistDtype {
             Self::Float32
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Float32 => "float32",
+            Self::Float64 => "float64",
+        }
+    }
+}
+
+impl std::fmt::Display for HistDtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for HistDtype {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "float32" | "f32" => Ok(Self::Float32),
+            "float64" | "f64" => Ok(Self::Float64),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown histogram dtype '{s}' (expected one of: float32, float64)"
+            ))),
+        }
+    }
 }
 
 /// Whether `expr` holds a number written as a float (`0.5`, `.5`, `2.`, `1e3`), not counting the
@@ -179,6 +206,7 @@ pub fn bin_of(edges: &[f64], v: f64) -> Option<usize> {
 
 /// [`bin_of`] for values that arrive in ascending order: a pointer walks up the edges instead of
 /// searching them for each value.
+#[derive(Debug)]
 pub struct AscendingBins<'a> {
     edges: &'a [f64],
     bin: usize,
@@ -205,6 +233,7 @@ impl<'a> AscendingBins<'a> {
 
 /// [`bin_of`] for values in any order, as numpy finds it: a first guess from the edges' even
 /// spacing, then moved to the edges that hold the value (exact for any increasing edges).
+#[derive(Debug)]
 pub struct Binner<'a> {
     edges: &'a [f64],
     n: usize,
@@ -446,5 +475,35 @@ mod tests {
         assert_eq!(e[4], f64::from(f32::MAX));
         let e2 = bin_edges(4, None, Some((-1e100, 1e100)), Some((0.0, 1.0)), HistDtype::Float32);
         assert!(e2.iter().all(|v| v.is_finite()), "wide range edges must stay finite: {e2:?}");
+    }
+
+    #[test]
+    fn hist_dtype_and_burn_enums_display_from_str() {
+        for dt in [HistDtype::Float32, HistDtype::Float64] {
+            assert_eq!(dt.to_string().parse::<HistDtype>().unwrap(), dt);
+        }
+        assert!("bogus".parse::<HistDtype>().unwrap_err().to_string().contains("float32"));
+
+        for m in [
+            crate::burn::BurnMerge::Last,
+            crate::burn::BurnMerge::First,
+            crate::burn::BurnMerge::MaxClassId,
+            crate::burn::BurnMerge::MinClassId,
+        ] {
+            assert_eq!(m.to_string().parse::<crate::burn::BurnMerge>().unwrap(), m);
+        }
+        assert!(
+            "bogus"
+                .parse::<crate::burn::BurnMerge>()
+                .unwrap_err()
+                .to_string()
+                .contains("last")
+        );
+        let mode = crate::burn::BurnMode::Constant {
+            fill_value: 1,
+            background: 0,
+            all_touched: false,
+        };
+        assert_eq!(mode.to_string(), "constant");
     }
 }

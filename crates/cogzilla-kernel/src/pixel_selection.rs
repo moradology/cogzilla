@@ -40,6 +40,24 @@ pub enum Selection {
     QualityLow,
 }
 
+impl std::fmt::Display for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name())
+    }
+}
+
+impl std::str::FromStr for Selection {
+    type Err = PixelSelectionError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            PixelSelectionError(format!(
+                "unknown pixel selection method '{s}' (expected one of: first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, or p1..p99)"
+            ))
+        })
+    }
+}
+
 impl Selection {
     /// The methods by TiTiler's names plus cogzilla's cloud-resistant percentile/IQR,
     /// multi-band medoid, and streaming quality-score extensions.
@@ -212,6 +230,17 @@ pub struct Fold<T = f32> {
     /// Compiled quality-score program for `quality_high` or `quality_low`.
     quality_program: Option<crate::point_expr::Program>,
     state: State<T>,
+}
+
+impl<T> std::fmt::Debug for Fold<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fold")
+            .field("method", &self.method)
+            .field("bands", &self.bands)
+            .field("pixels", &self.pixels)
+            .field("scenes", &self.scenes)
+            .finish_non_exhaustive()
+    }
 }
 
 enum State<T> {

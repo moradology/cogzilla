@@ -470,6 +470,62 @@ pub enum CoordPlan<const N: usize> {
     },
 }
 
+impl<const N: usize> std::fmt::Debug for CoordPlan<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Separable1D {
+                src_min_col,
+                src_max_col,
+                src_min_row,
+                src_max_row,
+                all_in_bounds,
+                ..
+            } => f
+                .debug_struct("CoordPlan::Separable1D")
+                .field("n", &N)
+                .field("src_min_col", src_min_col)
+                .field("src_max_col", src_max_col)
+                .field("src_min_row", src_min_row)
+                .field("src_max_row", src_max_row)
+                .field("all_in_bounds", all_in_bounds)
+                .finish_non_exhaustive(),
+            Self::Grid2D {
+                src_min_col,
+                src_max_col,
+                src_min_row,
+                src_max_row,
+                all_in_bounds,
+                ..
+            } => f
+                .debug_struct("CoordPlan::Grid2D")
+                .field("n", &N)
+                .field("src_min_col", src_min_col)
+                .field("src_max_col", src_max_col)
+                .field("src_min_row", src_min_row)
+                .field("src_max_row", src_max_row)
+                .field("all_in_bounds", all_in_bounds)
+                .finish_non_exhaustive(),
+            Self::Exact2D {
+                u,
+                src_min_col,
+                src_max_col,
+                src_min_row,
+                src_max_row,
+                all_in_bounds,
+                ..
+            } => f
+                .debug_struct("CoordPlan::Exact2D")
+                .field("len", &u.len())
+                .field("src_min_col", src_min_col)
+                .field("src_max_col", src_max_col)
+                .field("src_min_row", src_min_row)
+                .field("src_max_row", src_max_row)
+                .field("all_in_bounds", all_in_bounds)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl<const N: usize> CoordPlan<N> {
     /// Build a coordinate plan for output XYZ `tile`, using a nonlinear `GcpPoly` when present
     /// or delegating directly to the zero-overhead affine path when `gcp_poly` is `None`.
@@ -1476,6 +1532,22 @@ mod rpc_plan_tests {
         assert!(!bounds.any_in);
         // Only the 4 top-level corners should be evaluated before skip_all_nan_cell returns.
         assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn coord_plan_debug_formats_concisely() {
+        let plan: CoordPlan<4> = CoordPlan::Separable1D {
+            u: Box::new([0.0, 1.0, 2.0, 3.0]),
+            v: Box::new([0.0, 1.0, 2.0, 3.0]),
+            src_min_col: 0,
+            src_max_col: 3,
+            src_min_row: 0,
+            src_max_row: 3,
+            all_in_bounds: true,
+        };
+        let dbg = format!("{plan:?}");
+        assert!(dbg.contains("CoordPlan::Separable1D"));
+        assert!(dbg.contains("all_in_bounds: true"));
     }
 }
 

@@ -12,6 +12,18 @@ pub struct GpuMultiBandSlab {
     pub num_bands: u32,
 }
 
+impl std::fmt::Debug for GpuMultiBandSlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuMultiBandSlab")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("band_stride", &self.band_stride)
+            .field("num_bands", &self.num_bands)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuMultiBandSlab {
     /// Allocate a `STORAGE` buffer with `mapped_at_creation: true` and invoke `fill` directly
     /// on the mapped `&mut [f32]` slice (`num_bands * band_stride` floats) — eliminating all

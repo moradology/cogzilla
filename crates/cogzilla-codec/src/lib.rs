@@ -387,6 +387,7 @@ pub enum DeflateWrapper {
 }
 
 /// Reusable thread-local byte buffer exposed by [`with_codec_scratch`].
+#[derive(Debug)]
 pub struct CodecScratch<'a> {
     buf: &'a mut Vec<u8>,
 }

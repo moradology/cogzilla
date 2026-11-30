@@ -48,3 +48,114 @@ pub use source::{
     band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
     has_intermediate_alpha,
 };
+
+#[cfg(test)]
+mod standard_traits_tests {
+    use super::*;
+    use crate::expr_ast::ParseOptions;
+    use crate::pixel_selection::Selection;
+
+    #[test]
+    fn named_enums_display_and_from_str_roundtrip() {
+        for expr in [
+            SpectralExpr::Db,
+            SpectralExpr::SarRgb,
+            SpectralExpr::NormalizedDiff,
+            SpectralExpr::Savi,
+            SpectralExpr::Ratio,
+            SpectralExpr::Diff,
+            SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
+        ] {
+            assert_eq!(expr.to_string().parse::<SpectralExpr>().unwrap(), expr);
+        }
+        assert!("bogus".parse::<SpectralExpr>().unwrap_err().to_string().contains("ndvi"));
+
+        for cm in [
+            ColormapName::Viridis,
+            ColormapName::Magma,
+            ColormapName::Plasma,
+            ColormapName::Inferno,
+            ColormapName::Turbo,
+            ColormapName::Terrain,
+            ColormapName::Coolwarm,
+            ColormapName::Ndvi,
+        ] {
+            assert_eq!(cm.to_string().parse::<ColormapName>().unwrap(), cm);
+        }
+        assert_eq!(ColormapName::Grayscale.to_string(), "grayscale");
+        assert!("not_a_colormap".parse::<ColormapName>().unwrap_err().to_string().contains("viridis"));
+
+        for sel in [
+            Selection::First,
+            Selection::Highest,
+            Selection::Lowest,
+            Selection::Mean,
+            Selection::Median,
+            Selection::Stdev,
+            Selection::Count,
+            Selection::LastBandLow,
+            Selection::LastBandHigh,
+            Selection::Percentile(90),
+            Selection::Iqr,
+            Selection::Medoid,
+            Selection::QualityHigh,
+            Selection::QualityLow,
+        ] {
+            assert_eq!(sel.to_string().parse::<Selection>().unwrap(), sel);
+        }
+        assert!("bogus".parse::<Selection>().unwrap_err().to_string().contains("median"));
+
+        for rm in [
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::CubicSpline,
+            ResampleMode::Lanczos,
+            ResampleMode::Average,
+            ResampleMode::Mode,
+            ResampleMode::Gauss,
+            ResampleMode::Rms,
+            ResampleMode::Min,
+            ResampleMode::Max,
+            ResampleMode::Med,
+            ResampleMode::Q1,
+            ResampleMode::Q3,
+            ResampleMode::Sum,
+        ] {
+            assert_eq!(rm.to_string().parse::<ResampleMode>().unwrap(), rm);
+        }
+        assert!("bogus".parse::<ResampleMode>().unwrap_err().to_string().contains("bilinear"));
+
+        for fmt in [
+            OutputFormat::Png,
+            OutputFormat::Webp { quality: Some(82.0) },
+            OutputFormat::Jpeg { quality: 85 },
+            OutputFormat::RawF32,
+            OutputFormat::RawF64,
+            OutputFormat::Npy,
+            OutputFormat::NpyF64,
+            OutputFormat::RawRgba,
+        ] {
+            assert_eq!(fmt.to_string().parse::<OutputFormat>().unwrap(), fmt);
+        }
+        assert!("bogus".parse::<OutputFormat>().unwrap_err().to_string().contains("png"));
+    }
+
+    #[test]
+    fn debug_and_default_on_kernel_handles() {
+        let lut_dbg = format!("{:?}", ColormapName::Viridis.lut());
+        assert!(lut_dbg.contains("ColormapLut"));
+
+        let blocks = [None];
+        let src = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
+        let src_dbg = format!("{src:?}");
+        assert!(src_dbg.contains("BandSource"));
+        assert!(src_dbg.contains("ifd_w: 256"));
+
+        assert_eq!(ParseOptions::default(), ParseOptions::expr_vm());
+    }
+}

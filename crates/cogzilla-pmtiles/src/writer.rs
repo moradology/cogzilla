@@ -14,6 +14,7 @@ use crate::header::{Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, xy
 use crate::hilbert::zxy_to_tile_id;
 
 /// Builder assembling a clustered PMTiles v3 binary archive in memory.
+#[derive(Debug)]
 pub struct PmTilesBuilder {
     tile_type: TileType,
     internal_compression: Compression,

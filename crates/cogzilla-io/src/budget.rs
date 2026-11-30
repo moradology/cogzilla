@@ -44,6 +44,7 @@ pub trait EvictTarget {
 }
 
 /// Lock-free byte budget, logical recency clock, and single-evictor controller.
+#[derive(Debug)]
 pub struct ByteBudget {
     current: AtomicU64,
     max: u64,
@@ -287,6 +288,17 @@ pub struct SingleflightLruCache<V> {
     inflight: SyncMap<Arc<str>, FlightLock>,
     budget: ByteBudget,
     max_entry_bytes: u64,
+}
+
+impl<V> std::fmt::Debug for SingleflightLruCache<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightLruCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("max_entry_bytes", &self.max_entry_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<V> SingleflightLruCache<V> {

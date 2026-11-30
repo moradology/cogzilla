@@ -59,6 +59,19 @@ pub struct DiskBlockCache {
     pub read_errors: AtomicU64,
 }
 
+impl std::fmt::Debug for DiskBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskBlockCache")
+            .field("dir", &self.dir)
+            .field("entries", &self.entries.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl DiskBlockCache {
     /// Open (or create) a persistent compressed-block cache in `dir` capped at `max_bytes`.
     /// Scans existing `*.cgz` files so restarts immediately reuse previously cached blocks.

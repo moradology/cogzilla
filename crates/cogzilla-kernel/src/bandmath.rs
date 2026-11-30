@@ -53,7 +53,41 @@ pub enum SpectralExpr {
     Bsi,
 }
 
+impl std::fmt::Display for SpectralExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SpectralExpr {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown spectral expression '{s}' (expected one of: db, sar_rgb, ndvi, savi, ratio, diff, evi, evi2, msavi, rvi, bsi)"
+            ))
+        })
+    }
+}
+
 impl SpectralExpr {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Db => "db",
+            Self::SarRgb => "sar_rgb",
+            Self::NormalizedDiff => "ndvi",
+            Self::Savi => "savi",
+            Self::Ratio => "ratio",
+            Self::Diff => "diff",
+            Self::Evi => "evi",
+            Self::Evi2 => "evi2",
+            Self::Msavi => "msavi",
+            Self::Rvi => "rvi",
+            Self::Bsi => "bsi",
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         if b.len() > 16 {

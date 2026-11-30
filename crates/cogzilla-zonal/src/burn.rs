@@ -30,6 +30,39 @@ pub enum BurnMerge {
     MinClassId,
 }
 
+impl BurnMerge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Last => "last",
+            Self::First => "first",
+            Self::MaxClassId => "max_class_id",
+            Self::MinClassId => "min_class_id",
+        }
+    }
+}
+
+impl std::fmt::Display for BurnMerge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BurnMerge {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "last" => Ok(Self::Last),
+            "first" => Ok(Self::First),
+            "max_class_id" | "max" => Ok(Self::MaxClassId),
+            "min_class_id" | "min" => Ok(Self::MinClassId),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown burn merge mode '{s}' (expected one of: last, first, max_class_id, min_class_id)"
+            ))),
+        }
+    }
+}
+
 /// Vector-to-raster label burning mode.
 #[derive(Debug, Clone)]
 pub enum BurnMode<'a> {
@@ -62,6 +95,23 @@ pub enum BurnMode<'a> {
         /// Defaults to [`DEFAULT_MAX_BURN_BYTES`].
         max_bytes: Option<usize>,
     },
+}
+
+impl BurnMode<'_> {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Constant { .. } => "constant",
+            Self::ClassId { .. } => "class_id",
+            Self::InstanceId { .. } => "instance_id",
+            Self::ExactFractional { .. } => "exact_fractional",
+        }
+    }
+}
+
+impl std::fmt::Display for BurnMode<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Output tensor produced by [`burn_zones_to_grid`] and [`burn_zone_iter_to_grid`].

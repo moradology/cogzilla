@@ -7,14 +7,17 @@ use crate::search_meta::{list_item_links, quote_plus, search_json};
 use crate::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParamError {
+    #[error("missing required parameter '{0}'")]
     Missing(&'static str),
+    #[error("invalid {loc} parameter '{name}': {msg}")]
     Invalid {
         loc: &'static str,
         name: &'static str,
         msg: String,
     },
+    #[error("invalid {loc} parameter '{name}': {msg}")]
     Literal {
         loc: &'static str,
         name: &'static str,
@@ -22,8 +25,11 @@ pub enum ParamError {
         input: String,
         expected: Option<&'static str>,
     },
+    #[error("{0}")]
     BadRequest(String),
+    #[error("not found")]
     NotFound,
+    #[error("{0}")]
     NotFoundMsg(String),
 }
 
@@ -735,4 +741,27 @@ pub fn build_list_searches_response(
         "links": links,
         "context": { "returned": searches.len(), "limit": limit, "matched": matched }
     })
+}
+
+#[cfg(test)]
+mod param_error_tests {
+    use super::*;
+
+    #[test]
+    fn param_error_implements_std_error_and_display() {
+        fn into_boxed(e: ParamError) -> Result<(), Box<dyn std::error::Error>> {
+            Err(e)?;
+            Ok(())
+        }
+
+        let err = into_boxed(ParamError::Missing("assets")).unwrap_err();
+        assert!(err.to_string().contains("assets"));
+
+        let err2 = into_boxed(ParamError::invalid("query", "limit", "too large")).unwrap_err();
+        assert!(err2.to_string().contains("limit"));
+        assert!(err2.to_string().contains("too large"));
+
+        assert_eq!(ParamError::NotFound.to_string(), "not found");
+        assert_eq!(crate::Lookup::default(), crate::Lookup::Configured);
+    }
 }

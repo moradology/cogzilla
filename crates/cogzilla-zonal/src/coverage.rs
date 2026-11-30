@@ -202,6 +202,7 @@ fn wgs84_zarr_quad_area_m2(geo: &cogzilla_zarr::ZarrGeo, col: f64, row: f64) -> 
 }
 
 /// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
+#[derive(Debug)]
 pub enum PixelAreaModel {
     /// Constant area per pixel (variation `< 1e-6` across the window, e.g. small UTM polygon).
     /// Allows skipping per-pixel area weighting in mean/std/quantiles (zero overhead).
@@ -1202,6 +1203,7 @@ pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
 }
 
 
+#[derive(Debug)]
 pub struct ProjectedMaskWindow {
     pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
     pub poly_area_px: f64,

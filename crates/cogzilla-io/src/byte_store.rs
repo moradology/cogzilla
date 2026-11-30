@@ -248,6 +248,20 @@ pub struct MemoryByteStore {
     bytes_read: Arc<AtomicU64>,
 }
 
+impl std::fmt::Debug for MemoryByteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let objects = self.objects.len();
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let objects = self.objects.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("MemoryByteStore")
+            .field("objects", &objects)
+            .field("requests", &self.requests.load(Ordering::Relaxed))
+            .field("bytes_read", &self.bytes_read.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl MemoryByteStore {
     pub fn new() -> Self {
         Self {

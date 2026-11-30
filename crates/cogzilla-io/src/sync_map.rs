@@ -16,6 +16,18 @@ pub struct SyncMap<K, V> {
     inner: std::sync::RwLock<std::collections::HashMap<K, V>>,
 }
 
+impl<K: Eq + Hash, V> std::fmt::Debug for SyncMap<K, V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let len = self.inner.len();
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let len = self.inner.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("SyncMap")
+            .field("len", &len)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<K: Eq + Hash, V> Default for SyncMap<K, V> {
     fn default() -> Self {
         Self::new()

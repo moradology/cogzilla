@@ -27,6 +27,24 @@ pub struct BandSource<'a> {
     mask_y: u32,
 }
 
+impl std::fmt::Debug for BandSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BandSource")
+            .field("ifd_w", &self.ifd_w)
+            .field("ifd_h", &self.ifd_h)
+            .field("tile_w", &self.tile_w)
+            .field("tile_h", &self.tile_h)
+            .field("tx0", &self.tx0)
+            .field("ty0", &self.ty0)
+            .field("grid_w", &self.grid_w)
+            .field("grid_h", &self.grid_h)
+            .field("all_nodata", &self.all_nodata)
+            .field("no_nodata", &self.no_nodata)
+            .field("is_complex", &self.is_complex)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> BandSource<'a> {
     pub fn new(
         ifd_w: u32,

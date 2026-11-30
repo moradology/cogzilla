@@ -5,7 +5,7 @@ use crate::ZonalError;
 /// Simple ray-casting / ALL_TOUCHED rasterizer for GeoJSON Feature masking
 /// (`POST /*/feature`, `POST /*/statistics`), supporting Polygon, MultiPolygon,
 /// LineString, MultiLineString, Point, MultiPoint, and GeometryCollection.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct PolygonMask {
     /// List of polygons; each polygon is `[outer_ring, hole1, ...]`, each ring is `Vec<(lon, lat)>`.
     pub polygons: Vec<Vec<Vec<(f64, f64)>>>,

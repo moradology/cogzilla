@@ -264,6 +264,12 @@ pub struct DynamicCredsCache {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl std::fmt::Debug for DynamicCredsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicCredsCache").finish_non_exhaustive()
+    }
+}
+
 impl Default for DynamicCredsCache {
     fn default() -> Self {
         Self {

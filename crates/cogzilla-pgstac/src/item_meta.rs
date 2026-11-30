@@ -55,6 +55,7 @@ pub fn urlencode_doseq(obj: &serde_json::Map<String, Value>) -> String {
 }
 
 /// One of an item's STAC renders, the way TiTiler presents it.
+#[derive(Debug, Clone)]
 pub struct ItemRender {
     pub name: String,
     pub params: serde_json::Map<String, Value>,

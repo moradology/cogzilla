@@ -265,6 +265,7 @@ impl ChunkWindow {
 }
 
 /// Decoded chunk blocks for a window, ready to borrow as a [`BandSource`] with zero copies.
+#[derive(Debug)]
 pub struct ZarrWindowBlocks {
     pub window: ChunkWindow,
     pub blocks: Vec<Option<DecodedBand>>,
@@ -500,6 +501,7 @@ pub async fn read_chunk_window_with_slices_and_caps(
 
 /// Decoded strided chunk sample across an array (at most `max_chunks`, e.g. 16), used for
 /// overview/multiscale-free percentile estimation (#730).
+#[derive(Debug)]
 pub struct ZarrSampledBlocks {
     pub tile_w: u32,
     pub blocks: Vec<Option<DecodedBand>>,
@@ -578,6 +580,7 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
 }
 
 /// Decoded sparse chunks for a Zarr 2-D/3-D band keyed by `(tx, ty)` chunk indices.
+#[derive(Debug)]
 pub struct ZarrSparseChunks {
     pub ifd_w: u32,
     pub ifd_h: u32,
@@ -936,6 +939,7 @@ pub struct TemporalSlabSlice {
 }
 
 /// Decoded chunk slab for a single temporal chunk `tz`, aligned 1:1 with `spatial_coords`.
+#[derive(Debug)]
 pub struct TimeseriesTzSlab {
     pub tz_pos: usize,
     pub tz: u64,
@@ -945,7 +949,7 @@ pub struct TimeseriesTzSlab {
 
 /// Unified N-D temporal chunk plan supporting 3-D and `?sel=`-pinned N-D arrays (including
 /// v3 `sharding_indexed` and arbitrary non-canonical axis orders via [`ArrangedDims`]) (#797).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct TemporalChunkPlan {
     pub rank: usize,
     pub time_axis: usize,
@@ -2277,8 +2281,7 @@ mod tests {
         let store = MemoryStore::new();
         let err = read_chunk_window(&store, "arr", &meta, 0, 0, 8, 8)
             .await
-            .err()
-            .expect("expected MissingChunk");
+            .expect_err("expected MissingChunk");
         assert!(matches!(err, ZarrError::MissingChunk { .. }), "{err}");
     }
 
@@ -2316,8 +2319,7 @@ mod tests {
             &store, "arr", &meta, None, 0, 0, 1024, 1024, 4, &caps,
         )
         .await
-        .err()
-        .expect("expected CapExceeded");
+        .expect_err("expected CapExceeded");
         assert!(
             matches!(err, ZarrError::CapExceeded { computed: 4096, cap: 16, .. }),
             "{err}"
@@ -2437,8 +2439,7 @@ mod tests {
             true,
         )
         .await
-        .err()
-        .expect("3 time chunks exceed cap=2");
+        .expect_err("3 time chunks exceed cap=2");
         assert!(matches!(err, ZarrError::CapExceeded { computed: 3, cap: 2, .. }));
         assert_eq!(store.get_count(), 0, "cap refusal must not fetch chunks");
 
@@ -2876,8 +2877,7 @@ mod tests {
             None,
         )
         .await
-        .err()
-        .expect("TheilSen > 256 slices must be rejected");
+        .expect_err("TheilSen > 256 slices must be rejected");
         assert!(matches!(err, ZarrError::InvalidSelection { .. }));
         assert_eq!(fresh_store.get_count(), 0);
     }
@@ -2996,8 +2996,7 @@ mod tests {
             &cap_100,
         )
         .await
-        .err()
-        .expect("widening inner codec should exceed 100-byte ZarrCaps");
+        .expect_err("widening inner codec should exceed 100-byte ZarrCaps");
         assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
 
         // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd

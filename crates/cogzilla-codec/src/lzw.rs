@@ -18,6 +18,12 @@ pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
 }
 
+impl std::fmt::Debug for LzwDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LzwDecoder").finish_non_exhaustive()
+    }
+}
+
 impl LzwDecoder {
     pub fn new() -> Self {
         let mut entries = [0u64; MAX_TABLE];
