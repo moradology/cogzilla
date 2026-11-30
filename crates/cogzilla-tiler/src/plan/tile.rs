@@ -1,0 +1,280 @@
+//! Tile request planning for a tile matrix set (TMS).
+
+use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_proj::TileCoord;
+use cogzilla_raster::SampleType;
+
+use crate::block_store::CogBlockStore;
+use crate::cog::TilerContext;
+use crate::encode::GEOTIFF_CONTENT_TYPE;
+use crate::error::TilerError;
+use crate::output::select::{OutputInputs, geotiff_render_format, parse_ext_format};
+use crate::plan::RenderStyle;
+use crate::plan::dims::resolve_resample;
+use crate::style::resolve::{StyleInputs, build_render_style};
+
+#[allow(clippy::too_many_arguments)]
+pub fn maybe_upgrade_multiband_default(
+    bands: RenderStyle,
+    fmt: OutputFormat,
+    ct: &str,
+    bidx_empty: bool,
+    has_expr: bool,
+    has_algorithm: bool,
+    has_rescale: bool,
+    colormap_explicit: bool,
+    has_custom_colormap: bool,
+    has_color_formula: bool,
+    default_bands: u16,
+) -> RenderStyle {
+    if matches!(
+        bands,
+        RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
+    ) {
+        return bands;
+    }
+    if bidx_empty
+        && !has_expr
+        && !has_algorithm
+        && (default_bands == 2 || (4..=15).contains(&default_bands))
+        && (matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
+            || (ct == GEOTIFF_CONTENT_TYPE
+                && !has_rescale
+                && !colormap_explicit
+                && !has_custom_colormap
+                && !has_color_formula))
+    {
+        return RenderStyle::MultiBand {
+            bands_1based: (1..=default_bands).collect(),
+        };
+    }
+    bands
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn keep_algorithm_bands(
+    bands: RenderStyle,
+    fmt: OutputFormat,
+    ct: &str,
+    bidx: &[u16],
+    algorithm: Option<&str>,
+    has_expr: bool,
+    is_shown: bool,
+    has_asset_exprs: bool,
+    default_bands: u16,
+) -> RenderStyle {
+    let array = fmt == OutputFormat::Npy || ct == GEOTIFF_CONTENT_TYPE;
+    let asked = if bidx.is_empty() {
+        usize::from(default_bands)
+    } else {
+        bidx.len()
+    };
+    if matches!(algorithm, Some("cast" | "ceil" | "floor"))
+        && !has_expr
+        && array
+        && !is_shown
+        && !has_asset_exprs
+        && (asked == 2 || (4..=15).contains(&asked))
+    {
+        let bands_1based = if bidx.is_empty() {
+            (1..=default_bands).collect()
+        } else {
+            bidx.to_vec()
+        };
+        return RenderStyle::MultiBand { bands_1based };
+    }
+    bands
+}
+
+/// Borrowed inputs for [`build_tile_request_for_tms`].
+#[derive(Debug)]
+pub struct TileInputs<'a> {
+    pub style: StyleInputs<'a>,
+    pub format_param: Option<&'a str>,
+    pub webp_quality: Option<f32>,
+    pub jpeg_quality: u8,
+    pub pixel_selection: Selection,
+    pub has_explicit_tile_size: bool,
+    pub tile_size: u32,
+    pub buffer: f32,
+    pub reproject: ResampleMode,
+    pub is_shown: bool,
+    pub has_asset_exprs: bool,
+    pub has_color_formula: bool,
+    pub return_mask: bool,
+}
+
+/// Resolved tile coordinate, dimensions, and [`RenderStyle`] produced by [`build_tile_request_for_tms`].
+#[derive(Debug, Clone)]
+pub struct ResolvedTileRequest {
+    pub tile: TileCoord,
+    pub tile_size: u32,
+    pub style: RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub unscale: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_tile_request_for_tms<S: CogBlockStore>(
+    tiler: Option<&TilerContext<S>>,
+    tile: TileCoord,
+    scale_opt: Option<u32>,
+    ext_opt: Option<&str>,
+    q: &TileInputs<'_>,
+    default_bands: u16,
+    sample_type: SampleType,
+    tms_id: &str,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    typed_arrays: bool,
+) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
+    let (cols, rows, target_epsg, base_tile_size) =
+        if let Some(tms_def) = cogzilla_tms::lookup_tms(tms_id) {
+            let Some(m) = tms_def.matrix(tile.z) else {
+                return Err(TilerError::NotFound(format!(
+                    "zoom level z={} is not defined for tile matrix set '{}'",
+                    tile.z, tms_id
+                )));
+            };
+            (m.matrix_width, m.matrix_height, tms_def.epsg, m.tile_width)
+        } else {
+            if tile.z > 30 {
+                return Err(TilerError::NotFound(format!(
+                    "zoom level z={} exceeds maximum supported zoom (30)",
+                    tile.z
+                )));
+            }
+            let rows = 1u64 << (tile.z as u32);
+            (rows, rows, 3857u16, 256u32)
+        };
+    if (tile.x as u64) >= cols || (tile.y as u64) >= rows {
+        return Err(TilerError::NotFound(format!(
+            "tile coordinate ({}, {}) out of range for {tms_id} z={} (expected x < {cols}, y < {rows})",
+            tile.x, tile.y, tile.z
+        )));
+    }
+    let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
+    let (format, content_type) = parse_ext_format(eff_ext, q.webp_quality, q.jpeg_quality)?;
+    let eff_default_bands = default_bands;
+    let bq = &q.style;
+    let style = build_render_style(bq, eff_default_bands, sample_type)?;
+    let style = maybe_upgrade_multiband_default(
+        style,
+        format,
+        content_type,
+        bq.bidx.is_empty(),
+        bq.expr_raw.is_some(),
+        bq.algorithm.is_some(),
+        bq.has_any_rescale,
+        bq.colormap_explicit,
+        bq.has_custom_colormap,
+        q.has_color_formula,
+        eff_default_bands,
+    );
+    let style = if typed_arrays {
+        keep_algorithm_bands(
+            style,
+            format,
+            content_type,
+            bq.bidx,
+            bq.algorithm,
+            bq.expr_raw.is_some(),
+            q.is_shown,
+            q.has_asset_exprs,
+            eff_default_bands,
+        )
+    } else {
+        style
+    };
+    let fmt_view = OutputInputs {
+        unscale: bq.unscale,
+        has_rescale: bq.has_any_rescale,
+        colormap_explicit: bq.colormap_explicit,
+        has_custom_colormap: bq.has_custom_colormap,
+        has_color_formula: q.has_color_formula,
+        is_shown: q.is_shown,
+        algorithm: bq.algorithm,
+        has_expr_raw: bq.expr_raw.is_some(),
+        buffer: q.buffer,
+        resample: bq.resample,
+        reproject: q.reproject,
+        return_mask: q.return_mask,
+        has_embedded_palette: false,
+    };
+    let format = geotiff_render_format(
+        format,
+        content_type,
+        &fmt_view,
+        source_cog,
+        &style,
+        sample_type,
+        false,
+    );
+    if !matches!(
+        format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    ) {
+        match style {
+            RenderStyle::MultiBand { ref bands_1based }
+                if !(q.pixel_selection.by_last_band()
+                    && matches!(bands_1based.len(), 2 | 4)) =>
+            {
+                return Err(TilerError::BadRequest(
+                    "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
+                        .into(),
+                ));
+            }
+            RenderStyle::ExprMulti { ref progs }
+                if !(q.pixel_selection.by_last_band() && matches!(progs.len(), 2 | 4)) =>
+            {
+                return Err(TilerError::BadRequest(format!(
+                    "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
+                    progs.len()
+                )));
+            }
+            _ => {}
+        }
+    }
+    let tile_size = match scale_opt {
+        Some(sc) if (1..=4).contains(&sc) => {
+            let sz = sc.saturating_mul(base_tile_size);
+            if sz > 4096 {
+                return Err(TilerError::BadRequest(format!(
+                    "scaled tile size {sz} exceeds maximum (4096) for {tms_id}"
+                )));
+            }
+            sz
+        }
+        Some(other) => {
+            return Err(TilerError::BadRequest(format!(
+                "invalid tile scale @{other}x (expected 1..=4)"
+            )));
+        }
+        None => {
+            if q.has_explicit_tile_size {
+                q.tile_size
+            } else {
+                base_tile_size
+            }
+        }
+    };
+    let buffered_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
+    if buffered_dim > 4096 {
+        return Err(TilerError::BadRequest(format!(
+            "buffered tile size {buffered_dim} (tile_size={tile_size}, buffer={}) exceeds maximum (4096) for {tms_id}",
+            q.buffer
+        )));
+    }
+    Ok((
+        ResolvedTileRequest {
+            tile,
+            tile_size,
+            style,
+            resample: resolve_resample(tiler, bq.resample, q.reproject, source_cog, target_epsg),
+            format,
+            unscale: bq.unscale,
+        },
+        content_type,
+    ))
+}

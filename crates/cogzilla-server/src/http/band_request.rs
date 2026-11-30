@@ -1,4 +1,4 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::band_request`] and [`cogzilla_tiler::server_core::dims`].
+//! Thin HTTP adapter over [`cogzilla_tiler::style::resolve`] and [`cogzilla_tiler::plan::dims`].
 
 use cogzilla_kernel::ResampleMode;
 use cogzilla_tiler::RenderStyle;
@@ -6,16 +6,16 @@ use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::http::query::ParsedQuery;
 #[cfg(test)]
 use crate::http::query::RescaleSpec;
-use cogzilla_tiler::server_core::band_request as core_band;
-use cogzilla_tiler::server_core::dims as core_dims;
+use cogzilla_tiler::plan::dims as core_dims;
+use cogzilla_tiler::style::resolve as core_style;
 
 #[cfg(test)]
 pub(super) use cogzilla_tiler::array_type::default_rescale_for_dtype;
 pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
 
 
-pub(super) fn to_band_query(pq: &ParsedQuery) -> core_band::BandQuery<'_> {
-    core_band::BandQuery {
+pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
+    core_style::StyleInputs {
         bidx: &pq.bidx,
         expr_raw: pq.expr_raw.as_deref(),
         expr_op_budget: pq.expr_op_budget,
@@ -95,7 +95,7 @@ pub(super) fn algorithm_over_expression(
     pq: &ParsedQuery,
     read: Option<cogzilla_raster::SampleType>,
 ) -> Result<Option<ParsedQuery>, EngineError> {
-    let Some(c) = core_band::compose_algorithm_over_expression(
+    let Some(c) = core_style::compose_algorithm_over_expression(
         pq.algorithm.as_deref(),
         pq.expr_raw.as_deref(),
         pq.band_math_type,
@@ -124,14 +124,14 @@ pub(super) fn build_render_style(
     default_bands: u16,
     sample_type: cogzilla_raster::SampleType,
 ) -> Result<RenderStyle, EngineError> {
-    let bq = to_band_query(pq);
-    core_band::build_render_style(&bq, default_bands, sample_type)
+    let inputs = to_style_inputs(pq);
+    core_style::build_render_style(&inputs, default_bands, sample_type)
 }
 
 pub(super) fn build_band_request_from_style(
     style: &RenderStyle,
 ) -> Result<BandRequest, EngineError> {
-    core_band::render_style_to_band_request(style)
+    core_style::render_style_to_band_request(style)
 }
 
 pub(super) fn resolve_resample(

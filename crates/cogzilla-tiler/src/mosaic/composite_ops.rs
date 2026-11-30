@@ -62,7 +62,7 @@ pub struct MosaicStatsOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-use crate::server_core::parsing::resolve_query_dims_f64;
+use crate::plan::dims::resolve_query_dims_f64;
 
 /// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
 /// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.

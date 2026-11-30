@@ -1,16 +1,20 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::parsing`].
+//! Thin HTTP adapter over [`cogzilla_tiler::server_core::parsing`], [`cogzilla_tiler::plan::dims`],
+//! and [`cogzilla_tiler::output::select`].
 
 use crate::http::query::ParsedQuery;
 use cogzilla_tiler::server_core::parsing as core_parsing;
 
 pub(crate) use core_parsing::query_key;
 #[cfg(any(feature = "pgstac", test))]
-pub(super) use core_parsing::reads_whole_numbers;
+pub(super) use cogzilla_tiler::plan::dims::reads_whole_numbers;
+pub(super) use cogzilla_tiler::output::select::parse_ext_format;
+pub(super) use cogzilla_tiler::plan::dims::{
+    resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
+};
 pub(super) use core_parsing::{
     apply_info_bounds_crs, filter_tile_template_query, normalize_mosaic_segs, parse_bbox4,
-    parse_ext_format, parse_pixel_selection, parse_point_coord, parse_u8_like, parse_u16_like,
+    parse_pixel_selection, parse_point_coord, parse_u8_like, parse_u16_like,
     parse_u32_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, percent_decode_opts,
-    resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
     route_applies_algorithm, route_supports_pixel_selection,
 };
 

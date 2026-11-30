@@ -1,20 +1,23 @@
-//! Server-oriented domain, rendering, formatting, OGC, HTML, and parsing logic
-//! extracted from `cogzilla-server` (enabled via the `server-compat` feature).
+//! Server-oriented HTTP/OGC/HTML/WMS/parsing glue extracted from `cogzilla-server`
+//! (enabled via the `server-compat` feature).
 
-#[cfg(feature = "server-compat")]
-pub use crate::algorithm_math;
-#[cfg(not(feature = "server-compat"))]
-pub(crate) use crate::algorithm_math;
-pub mod algorithm_params;
-pub mod band_request;
 pub mod dataset;
-pub mod dims;
-pub mod format;
 pub mod html;
 pub mod ogc;
-pub mod paint;
 pub mod parsing;
-pub mod point;
 pub mod statistics;
 pub mod wms;
-pub mod array_resolve;
+
+/// Join and redact a list of URLs/asset names for `x-assets` / `x-failed-assets` response headers.
+pub fn format_redacted_asset_header(items: &[String]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .iter()
+            .map(|u| cogzilla_io::redact_http_url(u))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}

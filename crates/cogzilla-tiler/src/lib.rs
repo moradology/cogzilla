@@ -98,7 +98,6 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
-pub(crate) mod plan;
 pub(crate) mod reader;
 pub(crate) mod zonal_native;
 
@@ -120,13 +119,16 @@ server_compat_mod!(
     mosaic,
     multi_cog,
     ortho,
+    output,
     pgstac_ops,
+    plan,
     pmtiles,
     point_batch,
     profile,
     server_core,
     stac,
     statistics,
+    style,
     vector,
     zarr,
     zonal_ext,

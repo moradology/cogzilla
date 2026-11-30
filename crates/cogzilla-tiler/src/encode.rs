@@ -1,5 +1,5 @@
 //! Canonical RGBA, 16-bit PNG, and NumPy array output encoders shared across
-//! `cog`, `gpu_backend`, `server_core`, and `pgstac_ops`.
+//! `cog`, `gpu_backend`, `output`, `plan`, and `pgstac_ops`.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::jpeg_fast::{encode_jpeg_gray, encode_jpeg_rgba, encode_jpeg_rgba_colour};
@@ -12,6 +12,9 @@ use cogzilla_kernel::{ColorFormula, OutputFormat};
 use cogzilla_raster::SampleType;
 
 use crate::error::TilerError;
+
+/// Canonical HTTP `Content-Type` for a GeoTIFF output.
+pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Canonical HTTP `Content-Type` for a raster [`OutputFormat`].
 pub const fn raster_content_type(format: OutputFormat) -> &'static str {

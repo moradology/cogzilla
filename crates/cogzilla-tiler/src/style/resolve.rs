@@ -14,7 +14,8 @@ use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
 use crate::stac::server_helpers::expression_parts;
 
-use super::{algorithm_math, algorithm_params};
+use crate::algorithm_math;
+use crate::algorithms::params as algorithm_params;
 
 /// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
 const MAX_EXPR_CACHE_ENTRIES: usize = 512;
@@ -36,13 +37,13 @@ pub(crate) fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
 
 /// Resolve a spectral preset name (`ndvi`, `ndwi`, `sar_rgb`, `db`, etc.), trimming
 /// surrounding whitespace so all callers match presets consistently.
-pub fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
+fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
     SpectralExpr::from_str_opt(raw.trim())
 }
 
 /// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,
 /// rejecting empty inputs or expressions exceeding `max_outputs`.
-pub fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
+fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
     let parts: Vec<&str> = expression_parts(raw).collect();
     if parts.is_empty() {
         return Err(TilerError::BadRequest("empty expression".into()));
@@ -153,7 +154,7 @@ impl std::ops::Deref for RescalePairs {
 
 /// Borrowed query parameters consumed by [`build_render_style`] and [`compose_algorithm_over_expression`].
 #[derive(Debug, Clone)]
-pub struct BandQuery<'a> {
+pub struct StyleInputs<'a> {
     pub bidx: &'a [u16],
     pub expr_raw: Option<&'a str>,
     pub expr_op_budget: usize,
@@ -253,7 +254,7 @@ pub fn compose_algorithm_over_expression(
 }
 
 pub fn build_render_style(
-    pq: &BandQuery<'_>,
+    pq: &StyleInputs<'_>,
     default_bands: u16,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
@@ -956,8 +957,8 @@ mod tests {
         assert!(compile_expr_cached("((b1 +", ExprProgram::MAX_OPS).is_err());
     }
 
-    fn base_query() -> BandQuery<'static> {
-        BandQuery {
+    fn base_query() -> StyleInputs<'static> {
+        StyleInputs {
             bidx: &[],
             expr_raw: None,
             expr_op_budget: ExprProgram::MAX_OPS,
@@ -1258,7 +1259,7 @@ mod tests {
             for unscale in [false, true] {
                 let mut direct = single_direct.clone();
                 if unscale && fmt == OutputFormat::RawRgba {
-                    crate::server_core::dims::apply_unscale_cogs(
+                    crate::plan::dims::apply_unscale_cogs(
                         &mut direct,
                         std::slice::from_ref(&cog),
                         None,
@@ -1327,7 +1328,7 @@ mod tests {
             for unscale in [false, true] {
                 let mut direct = rgb_direct.clone();
                 if unscale && fmt == OutputFormat::RawRgba {
-                    crate::server_core::dims::apply_unscale_cogs(
+                    crate::plan::dims::apply_unscale_cogs(
                         &mut direct,
                         std::slice::from_ref(&cog),
                         None,

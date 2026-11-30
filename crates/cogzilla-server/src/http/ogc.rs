@@ -1,14 +1,16 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::ogc`].
+//! Thin HTTP adapter over [`cogzilla_tiler::server_core::ogc`], [`cogzilla_tiler::plan::tile`],
+//! and [`cogzilla_tiler::statistics::options`].
 
 use crate::http::array_type;
 use bytes::Bytes;
 use cogzilla_kernel::{ExprProgram, OutputFormat};
 use cogzilla_proj::TileCoord;
 use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
+use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
+use cogzilla_tiler::statistics::options as core_stats_opts;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
-use crate::http::band_request::{build_render_style, to_band_query};
+use crate::http::band_request::{build_render_style, to_style_inputs};
 use crate::http::parsing::parse_ext_format;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::plain_resp;
@@ -16,12 +18,13 @@ use crate::stats::StatsOptions;
 use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use std::sync::Arc;
-use cogzilla_tiler::server_core::format::data_band_count;
+use cogzilla_tiler::output::select::data_band_count;
 use cogzilla_tiler::server_core::ogc as core_ogc;
 
+pub(super) use cogzilla_tiler::output::select::reads_type;
 pub(super) use core_ogc::{
     build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
-    percent_encode_component, reads_type, strip_null_object_fields, utc_now_rfc3339,
+    percent_encode_component, strip_null_object_fields, utc_now_rfc3339,
 };
 
 
@@ -58,7 +61,7 @@ fn maybe_upgrade_multiband_default(
     pq: &ParsedQuery,
     default_bands: u16,
 ) -> RenderStyle {
-    core_ogc::maybe_upgrade_multiband_default(
+    core_tile::maybe_upgrade_multiband_default(
         style,
         fmt,
         ct,
@@ -80,7 +83,7 @@ fn keep_algorithm_bands(
     pq: &ParsedQuery,
     default_bands: u16,
 ) -> RenderStyle {
-    core_ogc::keep_algorithm_bands(
+    core_tile::keep_algorithm_bands(
         style,
         fmt,
         ct,
@@ -323,8 +326,8 @@ pub(super) fn build_tile_request_for_tms(
     source_cog: Option<&cogzilla_io::OpenedCog>,
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
-    let view = core_ogc::TileQueryView {
-        band_query: to_band_query(pq),
+    let view = core_tile::TileInputs {
+        style: to_style_inputs(pq),
         format_param: pq.format_param.as_deref(),
         webp_quality: pq.webp_quality,
         jpeg_quality: pq.jpeg_quality,
@@ -338,7 +341,7 @@ pub(super) fn build_tile_request_for_tms(
         has_color_formula: pq.color_formula.is_some(),
         return_mask: pq.return_mask,
     };
-    let (treq, ct) = core_ogc::build_tile_request_for_tms(
+    let (treq, ct) = core_tile::build_tile_request_for_tms(
         engine.map(|e| e.tiler.as_ref()),
         tile,
         scale_opt,
@@ -360,8 +363,8 @@ pub(super) fn build_tile_request_for_tms(
     Ok((treq, ct))
 }
 
-fn stats_view(pq: &ParsedQuery) -> core_ogc::StatsQueryView<'_> {
-    core_ogc::StatsQueryView {
+fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
+    core_stats_opts::StatsInputs {
         resample: pq.resample,
         percentiles: &pq.percentiles,
         histogram_bins: pq.histogram_bins,
@@ -388,8 +391,8 @@ pub(super) fn compile_stats_parts(
     parts: Vec<(String, String)>,
     read: Option<cogzilla_raster::SampleType>,
 ) -> Result<(Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>), EngineError> {
-    let view = stats_view(pq);
-    core_ogc::compile_stats_parts(&view, parts, read)
+    let inputs = stats_inputs(pq);
+    core_stats_opts::compile_stats_parts(&inputs, parts, read)
 }
 
 pub(super) fn build_stats_options(
@@ -405,8 +408,8 @@ pub(super) fn build_stats_options_with_bands(
     default_bands: u16,
     read: Option<cogzilla_raster::SampleType>,
 ) -> Result<StatsOptions, EngineError> {
-    let view = stats_view(pq);
-    core_ogc::build_stats_options_with_bands(&view, allow_expr, default_bands, read)
+    let inputs = stats_inputs(pq);
+    core_stats_opts::build_stats_options_with_bands(&inputs, allow_expr, default_bands, read)
 }
 
 pub(super) use core_ogc::apply_point_filters;

@@ -58,7 +58,7 @@ pub fn push_redacted_asset_header(
     name: &'static str,
     items: &[String],
 ) {
-    if let Some(j) = cogzilla_tiler::server_core::array_resolve::format_redacted_asset_header(items)
+    if let Some(j) = cogzilla_tiler::server_core::format_redacted_asset_header(items)
         && let Ok(hv) = HeaderValue::from_str(&j)
     {
         headers.push((HeaderName::from_static(name), hv));

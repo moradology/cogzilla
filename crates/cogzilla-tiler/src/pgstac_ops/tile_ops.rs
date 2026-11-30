@@ -241,7 +241,7 @@ where
         let default_bands = if p.scenes[0].len() > 1 {
             p.scenes[0].len() as u16
         } else {
-            crate::server_core::format::data_band_count(full)
+            crate::output::select::data_band_count(full)
         };
         let (mut treq, content_type) = (cb.build_tile_request)(default_bands, full.sample_type, &first)?;
         treq.resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };

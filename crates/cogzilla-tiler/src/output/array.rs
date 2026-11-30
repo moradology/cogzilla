@@ -14,10 +14,10 @@ use cogzilla_raster::SampleType;
 
 use crate::plan::RenderStyle;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
-use crate::server_core::format::{
+use crate::output::select::{
     StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
 };
-use crate::server_core::paint::{self, Paint};
+use crate::style::paint::{self, Paint};
 
 /// What a `/cog`, `/stac`, or `/mosaicjson` array is decided by.
 #[derive(Debug, Clone)]
@@ -138,7 +138,7 @@ pub fn build_array_asked<Q: ArrayRuleQuery + Clone>(
 }
 
 /// Remap per-asset expression stages when resolved asset `names` differ from requested `entries`.
-pub fn remap_staged_own_exprs(
+fn remap_staged_own_exprs(
     entries: &[String],
     own: &[Option<String>],
     names: &[String],
@@ -355,7 +355,7 @@ pub fn apply_array_asked<Q, A: StacAssetLike>(
 }
 
 /// Selection-driven fixed dtype override for mosaic pixel selections (`Stdev`, `Iqr`, `Count`).
-pub fn mosaic_selection_override_type(
+fn mosaic_selection_override_type(
     selection: Selection,
     url_count: usize,
     data: &[u8],
@@ -405,18 +405,4 @@ where
     }
     let cogs = open_cogs(urls.len().min(64)).await;
     apply_array_asked(Some(asked), &cogs, None, data, geotiff_opts, paint_shown)
-}
-
-/// Join and redact a list of URLs/asset names for `x-assets` / `x-failed-assets` response headers.
-pub fn format_redacted_asset_header(items: &[String]) -> Option<String> {
-    if items.is_empty() {
-        return None;
-    }
-    Some(
-        items
-            .iter()
-            .map(|u| cogzilla_io::redact_http_url(u))
-            .collect::<Vec<_>>()
-            .join(","),
-    )
 }
