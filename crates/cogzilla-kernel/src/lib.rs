@@ -70,6 +70,9 @@ pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use expr_focal::SpatialOp;
 pub use expr_vm::{ExprProgram, ExprStage};
+pub use jpeg_fast::{
+    try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,
+};
 pub use render::{
     ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OpennessKind,
     OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,

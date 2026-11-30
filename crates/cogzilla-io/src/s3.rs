@@ -13,6 +13,57 @@ pub use crate::retry::{
     is_retryable_status, is_retryable_transport_error, retry_backoff_duration,
 };
 
+/// Structured diagnostic for a failed cloud credential or metadata token lookup.
+///
+/// Never embeds raw secret values, tokens, or unredacted URLs in [`detail`](Self::detail).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("credential fetch failed ({provider}/{stage}): {detail}")]
+pub struct CredentialError {
+    pub provider: &'static str,
+    pub stage: &'static str,
+    pub detail: String,
+}
+
+impl CredentialError {
+    pub fn new(provider: &'static str, stage: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            provider,
+            stage,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Format a `reqwest::Error` without its URL so query strings, SAS tokens, or credentials
+/// never leak into credential diagnostics.
+pub(crate) fn format_reqwest_error(e: reqwest::Error) -> String {
+    let clean = e.without_url();
+    if clean.is_timeout() {
+        format!("request timed out: {clean}")
+    } else if clean.is_connect() {
+        format!("connection failed: {clean}")
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Attach a prior dynamic credential lookup error to an anonymous 401/403 `IoError::HttpStatus`
+/// so callers see why credential acquisition fell back to anonymous access.
+pub(crate) fn attach_credential_diagnostic(
+    err: IoError,
+    cred_err: Option<CredentialError>,
+) -> IoError {
+    match (err, cred_err) {
+        (IoError::HttpStatus { status, url }, Some(ce)) if status == 401 || status == 403 => {
+            IoError::HttpStatus {
+                status,
+                url: format!("{url} ({ce})"),
+            }
+        }
+        (err, _) => err,
+    }
+}
+
 /// Resolved AWS credentials (static or temporary STS/IAM role).
 #[derive(Debug, Clone)]
 pub struct AwsCredentials {
@@ -257,7 +308,10 @@ enum CachedDynamicCreds {
     Creds(AwsCredentials),
     /// Negative-cache failed ECS/IMDSv2 probes so non-EC2 hosts reading public `s3://` buckets
     /// don't serialize every range fetch behind a 500ms timeout.
-    Unavailable(Instant),
+    Unavailable {
+        retry_after: Instant,
+        last_error: Option<CredentialError>,
+    },
 }
 
 /// Dynamic credential cache supporting ECS container metadata (`AWS_CONTAINER_CREDENTIALS_*`)
@@ -283,6 +337,16 @@ impl Default for DynamicCredsCache {
 }
 
 impl DynamicCredsCache {
+    /// Return the most recent dynamic credential fetch error recorded during negative caching,
+    /// if any.
+    pub fn last_error(&self) -> Option<CredentialError> {
+        let guard = self.cached.read();
+        match guard.as_ref() {
+            Some(CachedDynamicCreds::Unavailable { last_error, .. }) => last_error.clone(),
+            _ => None,
+        }
+    }
+
     /// Resolve active credentials: returns cached temporary creds if still fresh, otherwise
     /// singleflights an ECS container credentials or EC2 IMDSv2 refresh.
     pub async fn resolve_dynamic(&self, client: &reqwest::Client) -> Option<AwsCredentials> {
@@ -292,7 +356,7 @@ impl DynamicCredsCache {
                 Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
                     return Some(c.clone());
                 }
-                Some(CachedDynamicCreds::Unavailable(retry_after))
+                Some(CachedDynamicCreds::Unavailable { retry_after, .. })
                     if Instant::now() < *retry_after =>
                 {
                     return None;
@@ -309,7 +373,7 @@ impl DynamicCredsCache {
                 Some(CachedDynamicCreds::Creds(c)) if !c.is_expired_soon() => {
                     return Some(c.clone());
                 }
-                Some(CachedDynamicCreds::Unavailable(retry_after))
+                Some(CachedDynamicCreds::Unavailable { retry_after, .. })
                     if Instant::now() < *retry_after =>
                 {
                     return None;
@@ -317,6 +381,8 @@ impl DynamicCredsCache {
                 _ => {}
             }
         }
+
+        let mut last_error: Option<CredentialError> = None;
 
         // 1. ECS Task Role / EKS Pod Identity (AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or FULL_URI)
         let ecs_url = match std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") {
@@ -326,33 +392,61 @@ impl DynamicCredsCache {
                 .filter(|s| !s.trim().is_empty()),
         };
 
-        if let Some(url) = ecs_url
-            && let Some(creds) = fetch_ecs_credentials(client, &url).await {
+        if let Some(url) = ecs_url {
+            match fetch_ecs_credentials(client, &url).await {
+                Ok(creds) => {
+                    *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
+                    return Some(creds);
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        // 2. Web Identity Token / EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN)
+        match fetch_web_identity_credentials(client).await {
+            Ok(Some(creds)) => {
                 *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
                 return Some(creds);
             }
-
-        // 2. Web Identity Token / EKS IRSA (AWS_WEB_IDENTITY_TOKEN_FILE + AWS_ROLE_ARN)
-        if let Some(creds) = fetch_web_identity_credentials(client).await {
-            *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-            return Some(creds);
+            Ok(None) => {}
+            Err(err) => {
+                last_error = Some(err);
+            }
         }
 
         // 3. EC2 IMDSv2 (only when not explicitly disabled via AWS_EC2_METADATA_DISABLED=true)
-        if !env_truthy("AWS_EC2_METADATA_DISABLED")
-            && let Some(creds) = fetch_imds_v2_credentials(client).await {
-                *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
-                return Some(creds);
+        if !env_truthy("AWS_EC2_METADATA_DISABLED") {
+            match fetch_imds_v2_credentials(client).await {
+                Ok(creds) => {
+                    *self.cached.write() = Some(CachedDynamicCreds::Creds(creds.clone()));
+                    return Some(creds);
+                }
+                Err(err) => {
+                    if last_error.is_none() {
+                        last_error = Some(err);
+                    }
+                }
             }
+        }
 
         const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
-        eprintln!(
-            "cogzilla-io: warning: AWS dynamic credential lookup failed (ECS/web-identity/IMDSv2); backing off for {}s",
-            CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-        );
-        *self.cached.write() = Some(CachedDynamicCreds::Unavailable(
-            Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-        ));
+        if let Some(ref err) = last_error {
+            eprintln!(
+                "cogzilla-io: warning: AWS dynamic credential lookup failed ({err}); backing off for {}s",
+                CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+            );
+        } else {
+            eprintln!(
+                "cogzilla-io: warning: AWS dynamic credential lookup unavailable (no dynamic provider configured); backing off for {}s",
+                CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+            );
+        }
+        *self.cached.write() = Some(CachedDynamicCreds::Unavailable {
+            retry_after: Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+            last_error,
+        });
         None
     }
 }
@@ -360,30 +454,63 @@ impl DynamicCredsCache {
 fn read_container_auth_token(
     token_env: Option<&str>,
     token_file_env: Option<&str>,
-) -> Option<String> {
+) -> Result<Option<String>, CredentialError> {
     if let Some(tok) = token_env.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(tok.to_string());
+        return Ok(Some(tok.to_string()));
     }
-    let path = token_file_env.map(str::trim).filter(|s| !s.is_empty())?;
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let Some(path) = token_file_env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CredentialError::new(
+            "aws-ecs",
+            "token_file",
+            format!("failed to read container authorization token file: {}", e.kind()),
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CredentialError::new(
+            "aws-ecs",
+            "token_file",
+            "container authorization token file is empty",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
-pub async fn fetch_ecs_credentials(client: &reqwest::Client, url: &str) -> Option<AwsCredentials> {
+pub async fn fetch_ecs_credentials(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<AwsCredentials, CredentialError> {
     let mut req = client.get(url).timeout(Duration::from_secs(2));
     let tok_env = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN").ok();
     let tok_file = std::env::var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE").ok();
-    if let Some(tok) = read_container_auth_token(tok_env.as_deref(), tok_file.as_deref()) {
+    if let Some(tok) = read_container_auth_token(tok_env.as_deref(), tok_file.as_deref())? {
         req = req.header("Authorization", tok);
     }
-    let resp = req.send().await.ok()?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| CredentialError::new("aws-ecs", "request", format_reqwest_error(e)))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-ecs",
+            "status",
+            format!("ECS metadata endpoint returned HTTP {}", resp.status().as_u16()),
+        ));
     }
-    let body = resp.text().await.ok()?;
-    parse_aws_json_credentials(&body)
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| CredentialError::new("aws-ecs", "body", format_reqwest_error(e)))?;
+    parse_aws_json_credentials(&body).ok_or_else(|| {
+        CredentialError::new(
+            "aws-ecs",
+            "parse",
+            "malformed ECS JSON response (missing AccessKeyId or SecretAccessKey)",
+        )
+    })
 }
 
 /// Resolve the AWS STS endpoint URL for `AssumeRoleWithWebIdentity`, honouring
@@ -411,15 +538,38 @@ use cogzilla_raster::text::{percent_encode_component, percent_encode_path};
 
 /// Exchange an OIDC web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`) + IAM role ARN
 /// (`AWS_ROLE_ARN`) for temporary AWS credentials via STS `AssumeRoleWithWebIdentity` (EKS IRSA).
-pub async fn fetch_web_identity_credentials(client: &reqwest::Client) -> Option<AwsCredentials> {
+///
+/// Returns `Ok(None)` when neither `AWS_WEB_IDENTITY_TOKEN_FILE` nor `AWS_ROLE_ARN` is configured,
+/// `Ok(Some(creds))` on success, and `Err(CredentialError)` when configured but the exchange fails.
+pub async fn fetch_web_identity_credentials(
+    client: &reqwest::Client,
+) -> Result<Option<AwsCredentials>, CredentialError> {
     let token_file = std::env::var("AWS_WEB_IDENTITY_TOKEN_FILE")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty());
     let role_arn = std::env::var("AWS_ROLE_ARN")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty());
+    let (token_file, role_arn) = match (token_file, role_arn) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => {
+            return Err(CredentialError::new(
+                "aws-sts",
+                "config",
+                "AWS_WEB_IDENTITY_TOKEN_FILE is set but AWS_ROLE_ARN is missing",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(CredentialError::new(
+                "aws-sts",
+                "config",
+                "AWS_ROLE_ARN is set but AWS_WEB_IDENTITY_TOKEN_FILE is missing",
+            ));
+        }
+        (Some(tf), Some(ra)) => (tf, ra),
+    };
     let session_name = std::env::var("AWS_ROLE_SESSION_NAME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -442,6 +592,7 @@ pub async fn fetch_web_identity_credentials(client: &reqwest::Client) -> Option<
     );
     fetch_web_identity_credentials_from(client, &endpoint, &token_file, &role_arn, &session_name)
         .await
+        .map(Some)
 }
 
 pub async fn fetch_web_identity_credentials_from(
@@ -450,11 +601,21 @@ pub async fn fetch_web_identity_credentials_from(
     token_file: &str,
     role_arn: &str,
     session_name: &str,
-) -> Option<AwsCredentials> {
-    let token = std::fs::read_to_string(token_file).ok()?;
+) -> Result<AwsCredentials, CredentialError> {
+    let token = std::fs::read_to_string(token_file).map_err(|e| {
+        CredentialError::new(
+            "aws-sts",
+            "token_file",
+            format!("failed to read web identity token file: {}", e.kind()),
+        )
+    })?;
     let token = token.trim();
     if token.is_empty() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-sts",
+            "token_file",
+            "web identity token file is empty",
+        ));
     }
     let body = format!(
         "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
@@ -470,12 +631,25 @@ pub async fn fetch_web_identity_credentials_from(
         .body(body)
         .send()
         .await
-        .ok()?;
+        .map_err(|e| CredentialError::new("aws-sts", "request", format_reqwest_error(e)))?;
     if !resp.status().is_success() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-sts",
+            "status",
+            format!("STS returned HTTP {}", resp.status().as_u16()),
+        ));
     }
-    let xml = resp.text().await.ok()?;
-    parse_sts_xml_credentials(&xml)
+    let xml = resp
+        .text()
+        .await
+        .map_err(|e| CredentialError::new("aws-sts", "body", format_reqwest_error(e)))?;
+    parse_sts_xml_credentials(&xml).ok_or_else(|| {
+        CredentialError::new(
+            "aws-sts",
+            "parse",
+            "malformed STS XML response (missing AccessKeyId or SecretAccessKey)",
+        )
+    })
 }
 
 /// Minimal dependency-free XML parser for AWS STS `AssumeRoleWithWebIdentityResponse`
@@ -518,18 +692,28 @@ pub fn parse_sts_xml_credentials(xml: &str) -> Option<AwsCredentials> {
     })
 }
 
-async fn fetch_imds_v2_credentials(client: &reqwest::Client) -> Option<AwsCredentials> {
+async fn fetch_imds_v2_credentials(
+    client: &reqwest::Client,
+) -> Result<AwsCredentials, CredentialError> {
     let token_resp = client
         .put("http://169.254.169.254/latest/api/token")
         .header("X-aws-ec2-metadata-token-ttl-seconds", "21600")
         .timeout(Duration::from_millis(500))
         .send()
         .await
-        .ok()?;
+        .map_err(|e| {
+            CredentialError::new("aws-imds", "imds_token_request", format_reqwest_error(e))
+        })?;
     if !token_resp.status().is_success() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-imds",
+            "imds_token_status",
+            format!("IMDSv2 token endpoint returned HTTP {}", token_resp.status().as_u16()),
+        ));
     }
-    let imds_token = token_resp.text().await.ok()?;
+    let imds_token = token_resp.text().await.map_err(|e| {
+        CredentialError::new("aws-imds", "imds_token_body", format_reqwest_error(e))
+    })?;
 
     let role_resp = client
         .get("http://169.254.169.254/latest/meta-data/iam/security-credentials/")
@@ -537,15 +721,27 @@ async fn fetch_imds_v2_credentials(client: &reqwest::Client) -> Option<AwsCreden
         .timeout(Duration::from_millis(500))
         .send()
         .await
-        .ok()?;
+        .map_err(|e| {
+            CredentialError::new("aws-imds", "imds_role_request", format_reqwest_error(e))
+        })?;
     if !role_resp.status().is_success() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-imds",
+            "imds_role_status",
+            format!("IMDSv2 role endpoint returned HTTP {}", role_resp.status().as_u16()),
+        ));
     }
-    let role_text = role_resp.text().await.ok()?;
-    let role = role_text.lines().next()?.trim();
-    if role.is_empty() {
-        return None;
-    }
+    let role_text = role_resp.text().await.map_err(|e| {
+        CredentialError::new("aws-imds", "imds_role_body", format_reqwest_error(e))
+    })?;
+    let role = role_text
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CredentialError::new("aws-imds", "imds_role_parse", "empty IAM role name from IMDSv2")
+        })?;
 
     let creds_resp = client
         .get(format!(
@@ -555,12 +751,26 @@ async fn fetch_imds_v2_credentials(client: &reqwest::Client) -> Option<AwsCreden
         .timeout(Duration::from_millis(500))
         .send()
         .await
-        .ok()?;
+        .map_err(|e| {
+            CredentialError::new("aws-imds", "imds_creds_request", format_reqwest_error(e))
+        })?;
     if !creds_resp.status().is_success() {
-        return None;
+        return Err(CredentialError::new(
+            "aws-imds",
+            "imds_creds_status",
+            format!("IMDSv2 credentials endpoint returned HTTP {}", creds_resp.status().as_u16()),
+        ));
     }
-    let body = creds_resp.text().await.ok()?;
-    parse_aws_json_credentials(&body)
+    let body = creds_resp.text().await.map_err(|e| {
+        CredentialError::new("aws-imds", "imds_creds_body", format_reqwest_error(e))
+    })?;
+    parse_aws_json_credentials(&body).ok_or_else(|| {
+        CredentialError::new(
+            "aws-imds",
+            "parse",
+            "malformed IMDSv2 JSON response (missing AccessKeyId or SecretAccessKey)",
+        )
+    })
 }
 
 /// Minimal dependency-free JSON parser for AWS ECS / IMDSv2 credential responses
@@ -1093,10 +1303,21 @@ pub async fn list_s3_prefix(
                 tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
                 continue;
             }
-            return Err(IoError::HttpStatus {
-                status,
-                url: crate::error::redact_http_url(&url),
-            });
+            let cred_err = if !cfg.no_sign_request
+                && !cfg.has_credentials()
+                && resolved_dynamic.is_none()
+            {
+                dynamic_creds.and_then(|dc| dc.last_error())
+            } else {
+                None
+            };
+            return Err(attach_credential_diagnostic(
+                IoError::HttpStatus {
+                    status,
+                    url: crate::error::redact_http_url(&url),
+                },
+                cred_err,
+            ));
         }
         let body = crate::read_response_capped(resp, 4 * 1024 * 1024).await?;
         if let Some(p) = permit {
@@ -1330,10 +1551,21 @@ async fn fetch_s3_inner(
             && is_retryable_status(status) {
                 p.on_throttle();
             }
-        return Err(IoError::HttpStatus {
-            status,
-            url: crate::error::redact_http_url(&url),
-        });
+        let cred_err = if !cfg.no_sign_request
+            && !cfg.has_credentials()
+            && resolved_dynamic.is_none()
+        {
+            dynamic_creds.and_then(|dc| dc.last_error())
+        } else {
+            None
+        };
+        return Err(attach_credential_diagnostic(
+            IoError::HttpStatus {
+                status,
+                url: crate::error::redact_http_url(&url),
+            },
+            cred_err,
+        ));
     }
 }
 
@@ -1430,11 +1662,15 @@ mod uri_tests {
         let tok_path = std::env::temp_dir().join(format!("cgz_pod_id_tok_{}", std::process::id()));
         std::fs::write(&tok_path, "pod-identity-bearer-token\n").unwrap();
         assert_eq!(
-            read_container_auth_token(None, tok_path.to_str()).as_deref(),
+            read_container_auth_token(None, tok_path.to_str())
+                .unwrap()
+                .as_deref(),
             Some("pod-identity-bearer-token")
         );
         assert_eq!(
-            read_container_auth_token(Some("plain-token"), tok_path.to_str()).as_deref(),
+            read_container_auth_token(Some("plain-token"), tok_path.to_str())
+                .unwrap()
+                .as_deref(),
             Some("plain-token")
         );
         let _ = std::fs::remove_file(&tok_path);
@@ -1481,5 +1717,191 @@ mod uri_tests {
         assert_eq!(creds.session_token.as_deref(), Some("TOKIRSA"));
         srv.await.unwrap();
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn issue_939_credential_error_preserves_provider_stage_and_redacts_secrets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let client = reqwest::Client::new();
+
+        // 1. Missing web-identity token file -> aws-sts / token_file
+        let missing = std::env::temp_dir().join(format!(
+            "cgz_missing_irsa_token_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let err = fetch_web_identity_credentials_from(
+            &client,
+            "http://127.0.0.1:1/",
+            missing.to_str().unwrap(),
+            "arn:aws:iam::123456789012:role/test",
+            "sess",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.provider, "aws-sts");
+        assert_eq!(err.stage, "token_file");
+        assert!(err.detail.contains("NotFound") || err.detail.contains("not found"), "{err}");
+
+        // 2. Empty web-identity token file -> aws-sts / token_file
+        let empty_tok = std::env::temp_dir().join(format!(
+            "cgz_empty_irsa_token_{}",
+            std::process::id()
+        ));
+        std::fs::write(&empty_tok, "   \n").unwrap();
+        let err = fetch_web_identity_credentials_from(
+            &client,
+            "http://127.0.0.1:1/",
+            empty_tok.to_str().unwrap(),
+            "arn:aws:iam::123456789012:role/test",
+            "sess",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.provider, "aws-sts");
+        assert_eq!(err.stage, "token_file");
+        assert!(err.detail.contains("empty"), "{err}");
+        let _ = std::fs::remove_file(&empty_tok);
+
+        // 3. STS non-2xx status -> aws-sts / status (never leaks token or echoed secret body)
+        let secret_token = "SUPER_SECRET_OIDC_JWT_VALUE_939";
+        let secret_body_leak = "SUPER_SECRET_BODY_ECHO_939";
+        let tok_path = std::env::temp_dir().join(format!(
+            "cgz_irsa_err_tok_{}",
+            std::process::id()
+        ));
+        std::fs::write(&tok_path, secret_token).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Request 1: HTTP 403 from STS with secret in body
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = format!("<Error><Message>{secret_body_leak}</Message></Error>");
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: HTTP 200 with malformed STS XML containing a secret
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let bad_xml = format!("<Broken>{secret_body_leak}</Broken>");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                bad_xml.len(),
+                bad_xml
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 3: ECS metadata endpoint returns 500
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 4: ECS metadata endpoint returns 200 with malformed JSON
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let err_status = fetch_web_identity_credentials_from(
+            &client,
+            &format!("http://{addr}/sts"),
+            tok_path.to_str().unwrap(),
+            "arn:aws:iam::123456789012:role/test",
+            "sess",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status.provider, "aws-sts");
+        assert_eq!(err_status.stage, "status");
+        assert!(err_status.detail.contains("403"), "{err_status}");
+        assert!(!err_status.to_string().contains(secret_token));
+        assert!(!err_status.to_string().contains(secret_body_leak));
+
+        let err_xml = fetch_web_identity_credentials_from(
+            &client,
+            &format!("http://{addr}/sts"),
+            tok_path.to_str().unwrap(),
+            "arn:aws:iam::123456789012:role/test",
+            "sess",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_xml.provider, "aws-sts");
+        assert_eq!(err_xml.stage, "parse");
+        assert!(!err_xml.to_string().contains(secret_token));
+        assert!(!err_xml.to_string().contains(secret_body_leak));
+
+        let err_ecs_status = fetch_ecs_credentials(&client, &format!("http://{addr}/ecs"))
+            .await
+            .unwrap_err();
+        assert_eq!(err_ecs_status.provider, "aws-ecs");
+        assert_eq!(err_ecs_status.stage, "status");
+        assert!(err_ecs_status.detail.contains("500"), "{err_ecs_status}");
+
+        let err_ecs_parse = fetch_ecs_credentials(&client, &format!("http://{addr}/ecs"))
+            .await
+            .unwrap_err();
+        assert_eq!(err_ecs_parse.provider, "aws-ecs");
+        assert_eq!(err_ecs_parse.stage, "parse");
+
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&tok_path);
+
+        // 4. Subsequent anonymous S3 403 surfaces cached CredentialError in IoError::HttpStatus
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let s3_srv = tokio::spawn(async move {
+            let (mut sock, _) = s3_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let cache = Arc::new(DynamicCredsCache::default());
+        *cache.cached.write() = Some(CachedDynamicCreds::Unavailable {
+            retry_after: Instant::now() + Duration::from_secs(60),
+            last_error: Some(err_status.clone()),
+        });
+        assert_eq!(cache.last_error(), Some(err_status));
+
+        let cfg = S3Config {
+            endpoint_url: Some(format!("http://{s3_addr}")),
+            force_path_style: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let io_err = fetch_s3_object_capped(
+            &client,
+            "priv-bucket",
+            "scene.tif",
+            &cfg,
+            Some(&cache),
+            None,
+            1024,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        match &io_err {
+            IoError::HttpStatus { status, url } => {
+                assert_eq!(*status, 403);
+                assert!(url.contains("aws-sts/status"), "{url}");
+                assert!(url.contains("403"), "{url}");
+            }
+            other => panic!("expected HttpStatus 403, got {other:?}"),
+        }
+        s3_srv.await.unwrap();
     }
 }
