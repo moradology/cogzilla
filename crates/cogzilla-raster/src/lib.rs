@@ -415,6 +415,33 @@ pub struct Affine2D {
 }
 
 impl Affine2D {
+    /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
+    ///
+    /// Uses GDAL's pixel-corner convention where `(col, row) = (0.0, 0.0)` is the upper-left
+    /// corner of pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center:
+    /// - `x = pixel_w * col + row_rot * row + origin_x`
+    /// - `y = col_rot * col + pixel_h * row + origin_y`
+    #[inline(always)]
+    pub const fn from_gdal(gt: [f64; 6]) -> Self {
+        Self {
+            a: gt[1],
+            b: gt[2],
+            c: gt[0],
+            d: gt[4],
+            e: gt[5],
+            f: gt[3],
+        }
+    }
+
+    /// Convert this [`Affine2D`] to a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
+    /// pixel-corner convention).
+    #[inline(always)]
+    pub const fn to_gdal(&self) -> [f64; 6] {
+        [self.c, self.a, self.b, self.f, self.d, self.e]
+    }
+
     #[inline(always)]
     pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
         (
@@ -732,6 +759,23 @@ mod tests {
         assert_eq!(nan_aff.invert(), None);
         let inf_aff = Affine2D { a: 1.0, b: 0.0, c: f64::INFINITY, d: 0.0, e: 1.0, f: 0.0 };
         assert_eq!(inf_aff.invert(), None);
+    }
+
+    #[test]
+    fn affine2d_gdal_roundtrip_and_pixel_corner_convention() {
+        let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
+        let aff = Affine2D::from_gdal(gt);
+        assert_eq!(aff.to_gdal(), gt);
+        assert!(aff.is_axis_aligned());
+        assert_eq!(aff.forward(0.0, 0.0), (500_000.0, 4_500_000.0));
+        assert_eq!(aff.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+
+        // Rotated geotransform preserves row/col rotation slots.
+        let rot_gt = [100.0, 3.0, 4.0, -200.0, -4.0, 3.0];
+        let rot = Affine2D::from_gdal(rot_gt);
+        assert_eq!(rot.to_gdal(), rot_gt);
+        assert!(!rot.is_axis_aligned());
+        assert_eq!(rot.forward(1.0, 2.0), (111.0, -198.0));
     }
 
     #[test]

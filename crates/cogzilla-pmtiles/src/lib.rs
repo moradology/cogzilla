@@ -13,8 +13,9 @@ use thiserror::Error;
 pub use cogzilla_codec::TerrainEncoding;
 pub use directory::{
     DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
-    compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
-    encode_uncompressed_directory, lookup_entry, parse_directory, parse_uncompressed_directory,
+    TileLookupStep, compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
+    encode_uncompressed_directory, lookup_entry, lookup_entry_byte_range, lookup_tile_step,
+    parse_directory, parse_uncompressed_directory, resolve_dir_lookup,
 };
 pub use header::{
     Compression, PMTILES_HEADER_LEN, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
@@ -163,5 +164,97 @@ mod tests {
         let mut bad_dir = Vec::new();
         crate::directory::write_varint(&mut bad_dir, 10_000_000);
         assert!(parse_uncompressed_directory(&bad_dir).is_err());
+    }
+
+    #[test]
+    fn compression_other_one_normalizes_in_codec_helpers() {
+        let payload = b"hello pmtiles";
+        let encoded = compress_pmtiles_bytes(payload, Compression::Other(1)).unwrap();
+        assert_eq!(encoded, payload);
+        let decoded = decompress_pmtiles_bytes(&encoded, Compression::Other(1), 64).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(matches!(
+            decompress_pmtiles_bytes(payload, Compression::Other(99), 64),
+            Err(PmTilesError::UnsupportedCompression(Compression::Other(99)))
+        ));
+    }
+
+    #[test]
+    fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
+        let mut b = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None)
+            .with_max_root_bytes(16); // force leaf directories
+        for x in 0..8u32 {
+            for y in 0..8u32 {
+                b.add_tile(4, x, y, vec![x as u8, y as u8, 42]).unwrap();
+            }
+        }
+        let archive = b.build().unwrap();
+        let hdr = PmTilesHeader::parse(&archive).unwrap();
+        assert!(hdr.leaf_dirs_bytes > 0);
+        assert_ne!(hdr.leaf_dirs_offset, hdr.tile_data_offset);
+
+        let root = parse_directory(
+            &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
+            hdr.internal_compression,
+        )
+        .unwrap();
+
+        // Verify lookup_entry_byte_range directly on a leaf entry vs tile entry.
+        let leaf_entry = root.iter().find(|e| e.run_length == 0).expect("expected leaf entry");
+        assert_eq!(
+            lookup_entry_byte_range(&hdr, leaf_entry).unwrap(),
+            TileLookupStep::Leaf {
+                start: hdr.leaf_dirs_offset + leaf_entry.offset,
+                end: hdr.leaf_dirs_offset + leaf_entry.offset + leaf_entry.length,
+            }
+        );
+
+        // End-to-end lookup using lookup_tile_step never touches base offsets manually.
+        let tid = zxy_to_tile_id(4, 5, 3).unwrap();
+        let tile_range = match lookup_tile_step(&hdr, &root, tid).unwrap() {
+            TileLookupStep::Tile { start, end } => (start, end),
+            TileLookupStep::Leaf { start, end } => {
+                let leaf = parse_directory(
+                    &archive[start as usize..end as usize],
+                    hdr.internal_compression,
+                )
+                .unwrap();
+                match lookup_tile_step(&hdr, &leaf, tid).unwrap() {
+                    TileLookupStep::Tile { start, end } => (start, end),
+                    other => panic!("expected Tile in leaf, got {other:?}"),
+                }
+            }
+            TileLookupStep::Missing => panic!("expected tile (4, 5, 3)"),
+        };
+        assert_eq!(
+            &archive[tile_range.0 as usize..tile_range.1 as usize],
+            &[5u8, 3u8, 42u8]
+        );
+
+        // Out-of-bounds entry past tile_data_bytes is rejected safely.
+        let oob_entry = DirEntry {
+            tile_id: 0,
+            offset: hdr.tile_data_bytes,
+            length: 4,
+            run_length: 1,
+        };
+        assert!(matches!(
+            lookup_entry_byte_range(&hdr, &oob_entry),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Zero-length tile entry resolves to Missing.
+        let empty_tile = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 0,
+            run_length: 1,
+        };
+        assert_eq!(
+            lookup_entry_byte_range(&hdr, &empty_tile).unwrap(),
+            TileLookupStep::Missing
+        );
     }
 }

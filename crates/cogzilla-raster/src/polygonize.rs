@@ -23,12 +23,17 @@ pub struct PolygonizedClass {
 ///
 /// Non-finite (`NaN` / `±inf`) cells are treated as nodata and excluded. Finite values are
 /// rounded to `i64` class IDs and returned sorted ascending by `value`.
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
 pub fn polygonize_grid(
     grid: &ContourGrid,
     max_vertices: usize,
 ) -> Result<Vec<PolygonizedClass>, String> {
+    grid.validate_backing_slice(0)?;
     let w = grid.width;
     let h = grid.height;
+    if w == 0 || h == 0 {
+        return Ok(Vec::new());
+    }
     let max_verts = if max_vertices == 0 {
         usize::MAX
     } else {

@@ -402,6 +402,12 @@ pub fn lookup_tms(id: &str) -> Option<&'static TmsDef> {
     ALL_TMS.iter().find(|t| t.id == id)
 }
 
+/// Look up an OGC TileMatrixSet by its canonical identifier, returning
+/// [`TmsError::UnknownTileMatrixSet`] when `id` is not registered.
+pub fn lookup_tms_or_err(id: &str) -> Result<&'static TmsDef, TmsError> {
+    lookup_tms(id).ok_or_else(|| TmsError::UnknownTileMatrixSet(id.to_string()))
+}
+
 impl TmsDef {
     pub fn crs_model(&self) -> Result<CrsModel, TmsError> {
         CrsModel::from_epsg(self.epsg).map_err(|source| TmsError::UnsupportedCrs {
@@ -434,13 +440,17 @@ impl TmsDef {
         buffer: f32,
         tile_size: u32,
     ) -> Option<[f64; 4]> {
-        if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
+        if tile_size == 0
+            || !buffer.is_finite()
+            || (x as u64) >= m.matrix_width
+            || (y as u64) >= m.matrix_height
+        {
             return None;
         }
         let span_x = m.cell_size * (m.tile_width as f64);
         let span_y = m.cell_size * (m.tile_height as f64);
-        let pad_x = span_x * (buffer as f64 / tile_size.max(1) as f64);
-        let pad_y = span_y * (buffer as f64 / tile_size.max(1) as f64);
+        let pad_x = span_x * (buffer as f64 / tile_size as f64);
+        let pad_y = span_y * (buffer as f64 / tile_size as f64);
         let min_x = m.origin_x + (x as f64) * span_x - pad_x;
         let max_x = min_x + span_x + 2.0 * pad_x;
         let max_y = m.origin_y - (y as f64) * span_y + pad_y;
@@ -700,6 +710,26 @@ mod tests {
         // Unwrapped e > 180 crossing antimeridian
         let (c0b, c1b, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -20.0, 190.0, 0.0]);
         assert_eq!((c0b, c1b), (0, m1.matrix_width - 1));
+    }
+
+    #[test]
+    fn tile_bounds_rejects_zero_tile_size_and_non_finite_buffer() {
+        let tms = lookup_tms_or_err("WebMercatorQuad").unwrap();
+        assert_eq!(tms.tile_bounds(4, 3, 5, 64.0, 0), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, 0.0, 0), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, f32::NAN, 256), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, f32::INFINITY, 256), None);
+        assert!(tms.tile_bounds(4, 3, 5, 64.0, 256).is_some());
+    }
+
+    #[test]
+    fn lookup_tms_or_err_returns_typed_error_for_unknown_id() {
+        let wm = lookup_tms_or_err("WebMercatorQuad").unwrap();
+        assert_eq!(wm.epsg, 3857);
+        assert!(matches!(
+            lookup_tms_or_err("DoesNotExist"),
+            Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "DoesNotExist"
+        ));
     }
 }
 

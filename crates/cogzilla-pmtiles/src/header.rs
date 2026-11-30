@@ -24,6 +24,8 @@ pub enum Compression {
 }
 
 impl Compression {
+    /// Decode a PMTiles v3 compression wire byte (`0 = Unknown`, `1 = None`, `2 = Gzip`,
+    /// `3 = Brotli`, `4 = Zstd`, anything else = `Other(v)`).
     pub const fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Unknown,
@@ -32,6 +34,22 @@ impl Compression {
             3 => Self::Brotli,
             4 => Self::Zstd,
             other => Self::Other(other),
+        }
+    }
+
+    /// Alias for [`Self::from_u8`].
+    #[inline]
+    pub const fn from_byte(v: u8) -> Self {
+        Self::from_u8(v)
+    }
+
+    /// Canonicalize any `Other(v)` variant whose wire code corresponds to a known compression
+    /// (for example, `Compression::Other(1)` normalizes to `Compression::None`).
+    #[inline]
+    pub const fn normalize(self) -> Self {
+        match self {
+            Self::Other(v) => Self::from_u8(v),
+            known => known,
         }
     }
 
@@ -47,7 +65,7 @@ impl Compression {
     }
 
     pub const fn as_str(self) -> &'static str {
-        match self {
+        match self.normalize() {
             Self::Unknown => "unknown",
             Self::None => "none",
             Self::Gzip => "gzip",
@@ -505,5 +523,21 @@ mod tests {
         }
         assert_eq!("jpg".parse::<TileType>().unwrap(), TileType::Jpeg);
         assert!("bogus".parse::<TileType>().unwrap_err().contains("mvt"));
+    }
+
+    #[test]
+    fn compression_from_byte_and_other_normalization() {
+        assert_eq!(Compression::from_byte(0), Compression::Unknown);
+        assert_eq!(Compression::from_byte(1), Compression::None);
+        assert_eq!(Compression::from_byte(2), Compression::Gzip);
+        assert_eq!(Compression::from_byte(3), Compression::Brotli);
+        assert_eq!(Compression::from_byte(4), Compression::Zstd);
+        assert_eq!(Compression::from_byte(99), Compression::Other(99));
+
+        assert_eq!(Compression::Other(1).normalize(), Compression::None);
+        assert_eq!(Compression::Other(1).as_str(), "none");
+        assert_eq!(Compression::Other(2).normalize(), Compression::Gzip);
+        assert_eq!(Compression::Other(99).normalize(), Compression::Other(99));
+        assert_eq!(Compression::Other(99).as_str(), "other");
     }
 }
