@@ -21,6 +21,44 @@ use crate::plan::{RenderPath, RenderStyle};
 use super::context::band_scale_offset;
 use super::{TileDispatch, TilerContext, run_cpu_render, tile_fetch_range_for_plan};
 
+/// Resolve a DEM algorithm and its effective pixel size in metres for `tile` at size `tile_size`.
+///
+/// Algorithms whose derivatives are defined in ground metres (`curvature`, `svf`, `openness`,
+/// `shadows`, and shadow/SVF-enabled `shaded_relief`) use the tile-center ground spacing from
+/// [`cogzilla_proj::tile_ground_dxy_3857`], while Web Mercator-native algorithms use the raw
+/// EPSG:3857 pixel spacing.
+pub(super) fn resolve_dem_algorithm_and_pixel_size(
+    algorithm: cogzilla_kernel::DemAlgorithm,
+    tile: cogzilla_proj::TileCoord,
+    tile_size: u32,
+    tile_pixel_size_m: f64,
+) -> (cogzilla_kernel::DemAlgorithm, f32) {
+    let resolved = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+    let pixel_size_m = if resolved.uses_ground_meters() {
+        cogzilla_proj::tile_ground_dxy_3857(tile, tile_size).0 as f32
+    } else {
+        tile_pixel_size_m as f32
+    };
+    (resolved, pixel_size_m)
+}
+
+enum ElevationMode {
+    Terrain {
+        algorithm: cogzilla_kernel::DemAlgorithm,
+    },
+    Dem {
+        algorithm: cogzilla_kernel::DemAlgorithm,
+        pixel_size_m: f32,
+        style: SingleBandStyle,
+    },
+}
+
+struct ElevationDispatch<'a> {
+    band_1based: u16,
+    math: Option<&'a cogzilla_kernel::ExprProgram>,
+    mode: ElevationMode,
+}
+
 struct FetchedTileBands {
     tiles: Vec<Option<Arc<cogzilla_codec::DecodedTile>>>,
     planar: PlanarConfig,
@@ -184,6 +222,210 @@ impl<S: CogBlockStore> TilerContext<S> {
         })
     }
 
+    async fn render_elevation_tile<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_range: (u32, u32, u32, u32),
+        plan: &CoordPlan<N>,
+        req: TileDispatch<'_>,
+        elev: ElevationDispatch<'_>,
+    ) -> Result<(Bytes, RenderPath), TilerError> {
+        let ifd = &cog.index.ifds[ifd_idx];
+        let (tx0, tx1, ty0, ty1) = tile_range;
+        let grid_w = tx1 - tx0 + 1;
+        let grid_h = ty1 - ty0 + 1;
+        let band0 = elev.band_1based.saturating_sub(1);
+
+        let mut math_read = match elev.math {
+            Some(prog) => Some(
+                Box::pin(self.read_terrain_blocks(
+                    cog,
+                    ifd_idx,
+                    tile_range,
+                    elev.band_1based,
+                    Some(prog),
+                    req.unscale,
+                    self.gpu.is_some(),
+                ))
+                .await?,
+            ),
+            None => None,
+        };
+
+        if let Some(prog) = elev.math
+            && let Some(read) = math_read.as_mut()
+        {
+            if let Some(gpu) = self.gpu.as_ref() {
+                let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                let srcs: Vec<BandSource<'_>> = prog
+                    .used_bands
+                    .iter()
+                    .zip(&ref_vecs)
+                    .map(|(&b, refs)| {
+                        let (sc, off) = if req.unscale {
+                            band_scale_offset(cog, b)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        BandSource::new(
+                            ifd.width,
+                            ifd.height,
+                            ifd.tile_width,
+                            ifd.tile_height,
+                            tx0,
+                            ty0,
+                            grid_w,
+                            grid_h,
+                            refs,
+                        )
+                        .with_scale_offset(sc, off)
+                    })
+                    .collect();
+                let cache_key = crate::gpu::GpuBackend::multiband_key(
+                    cog.id,
+                    ifd_idx,
+                    &prog.used_bands,
+                    &srcs,
+                );
+                let gpu_bytes = match &elev.mode {
+                    ElevationMode::Terrain { algorithm } => {
+                        gpu.try_render_terrain_from_expr::<N>(
+                            cache_key,
+                            plan,
+                            &srcs,
+                            prog,
+                            *algorithm,
+                            req.resample,
+                            req.format,
+                        )
+                        .await
+                    }
+                    ElevationMode::Dem {
+                        algorithm,
+                        pixel_size_m,
+                        style,
+                    } => {
+                        gpu.try_render_dem_from_expr::<N>(
+                            cache_key,
+                            plan,
+                            &srcs,
+                            prog,
+                            *algorithm,
+                            *pixel_size_m,
+                            style,
+                        )
+                        .await
+                    }
+                };
+                if let Some(bytes) = gpu_bytes {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok((bytes, RenderPath::Gpu));
+                }
+            }
+            read.compute_math(cog, prog, req.unscale);
+        }
+
+        let fetched;
+        let fetched_refs;
+        let math_refs;
+        let src = if let Some(read) = &math_read {
+            math_refs = read.refs(elev.band_1based);
+            BandSource::new(
+                ifd.width,
+                ifd.height,
+                ifd.tile_width,
+                ifd.tile_height,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                &math_refs,
+            )
+        } else {
+            fetched = self
+                .fetch_tile_bands(cog, ifd_idx, tile_range, &[elev.band_1based], false, false)
+                .await?;
+            fetched_refs = fetched.band_refs();
+            fetched.make_source(
+                0,
+                ifd,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                &fetched_refs[0],
+                cog,
+                req.unscale,
+            )
+        };
+
+        if src.all_nodata() {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if elev.math.is_none()
+            && let Some(gpu) = self.gpu.as_ref()
+        {
+            let gpu_bytes = match &elev.mode {
+                ElevationMode::Terrain { algorithm } => {
+                    gpu.try_render_terrain::<N>(
+                        Some((cog.id, ifd_idx, band0)),
+                        tx0,
+                        ty0,
+                        plan,
+                        &src,
+                        *algorithm,
+                        req.resample,
+                        req.format,
+                    )
+                    .await
+                }
+                ElevationMode::Dem {
+                    algorithm,
+                    pixel_size_m,
+                    style,
+                } => {
+                    gpu.try_render_dem::<N>(
+                        Some((cog.id, ifd_idx, band0)),
+                        tx0,
+                        ty0,
+                        plan,
+                        &src,
+                        *algorithm,
+                        *pixel_size_m,
+                        style,
+                    )
+                    .await
+                }
+            };
+            if let Some(bytes) = gpu_bytes {
+                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, RenderPath::Gpu));
+            }
+        }
+
+        let bytes = match elev.mode {
+            ElevationMode::Terrain { algorithm } => {
+                run_cpu_render(N, req.resample, || {
+                    render_terrain_tile::<N>(plan, &src, algorithm, req.resample, req.format)
+                })
+                .await
+            }
+            ElevationMode::Dem {
+                algorithm,
+                pixel_size_m,
+                style,
+            } => {
+                run_cpu_render(N, style.resample, || {
+                    render_dem_algorithm::<N>(plan, &src, algorithm, pixel_size_m, &style)
+                })
+                .await
+            }
+        };
+        Ok((bytes, RenderPath::FusedCpu))
+    }
+
     pub(super) async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
@@ -304,130 +546,21 @@ impl<S: CogBlockStore> TilerContext<S> {
                 algorithm,
                 math,
             } => {
-                let band0 = band_1based.saturating_sub(1);
-                let mut math_read = match math {
-                    Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(
-                            cog,
-                            ifd_idx,
-                            tile_range,
-                            *band_1based,
-                            Some(prog),
-                            req.unscale,
-                            self.gpu.is_some(),
-                        ))
-                        .await?,
-                    ),
-                    None => None,
-                };
-                if let Some(prog) = math
-                    && let Some(read) = math_read.as_mut()
-                {
-                    if let Some(gpu) = self.gpu.as_ref() {
-                        let ref_vecs: Vec<_> =
-                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
-                        let srcs: Vec<BandSource<'_>> = prog
-                            .used_bands
-                            .iter()
-                            .zip(&ref_vecs)
-                            .map(|(&b, refs)| {
-                                let (sc, off) = if req.unscale {
-                                    band_scale_offset(cog, b)
-                                } else {
-                                    (1.0, 0.0)
-                                };
-                                BandSource::new(
-                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0,
-                                    ty0, grid_w, grid_h, refs,
-                                )
-                                .with_scale_offset(sc, off)
-                            })
-                            .collect();
-                        let cache_key = crate::gpu::GpuBackend::multiband_key(
-                            cog.id,
-                            ifd_idx,
-                            &prog.used_bands,
-                            &srcs,
-                        );
-                        if let Some(bytes) = gpu
-                            .try_render_terrain_from_expr::<N>(
-                                cache_key,
-                                &plan,
-                                &srcs,
-                                prog,
-                                *algorithm,
-                                req.resample,
-                                req.format,
-                            )
-                            .await
-                        {
-                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok((bytes, RenderPath::Gpu));
-                        }
-                    }
-                    read.compute_math(cog, prog, req.unscale);
-                }
-                let fetched;
-                let fetched_refs;
-                let math_refs;
-                let src = if let Some(read) = &math_read {
-                    math_refs = read.refs(*band_1based);
-                    BandSource::new(
-                        ifd.width,
-                        ifd.height,
-                        ifd.tile_width,
-                        ifd.tile_height,
-                        tx0,
-                        ty0,
-                        grid_w,
-                        grid_h,
-                        &math_refs,
-                    )
-                } else {
-                    fetched = self
-                        .fetch_tile_bands(cog, ifd_idx, tile_range, &[*band_1based], false, false)
-                        .await?;
-                    fetched_refs = fetched.band_refs();
-                    fetched.make_source(
-                        0,
-                        ifd,
-                        tx0,
-                        ty0,
-                        grid_w,
-                        grid_h,
-                        &fetched_refs[0],
-                        cog,
-                        req.unscale,
-                    )
-                };
-                if src.all_nodata() {
-                    self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                }
-                if math.is_none()
-                    && let Some(gpu) = self.gpu.as_ref()
-                    && let Some(bytes) = gpu
-                        .try_render_terrain::<N>(
-                            Some((cog.id, ifd_idx, band0)),
-                            tx0,
-                            ty0,
-                            &plan,
-                            &src,
-                            *algorithm,
-                            req.resample,
-                            req.format,
-                        )
-                        .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
-                Ok((
-                    run_cpu_render(N, req.resample, || {
-                        render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
-                    })
-                    .await,
-                    RenderPath::FusedCpu,
-                ))
+                self.render_elevation_tile::<N>(
+                    cog,
+                    ifd_idx,
+                    tile_range,
+                    &plan,
+                    req,
+                    ElevationDispatch {
+                        band_1based: *band_1based,
+                        math: math.as_ref(),
+                        mode: ElevationMode::Terrain {
+                            algorithm: *algorithm,
+                        },
+                    },
+                )
+                .await
             }
             RenderStyle::Dem {
                 band_1based,
@@ -436,9 +569,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                 colormap,
                 math,
             } => {
-                let band0 = band_1based.saturating_sub(1);
-                let pixel_size_m = tile_pixel_size_m as f32;
-                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let (resolved_algorithm, pixel_size_m) = resolve_dem_algorithm_and_pixel_size(
+                    *algorithm,
+                    req.tile,
+                    N as u32,
+                    tile_pixel_size_m,
+                );
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -446,140 +582,23 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                let mut math_read = match math {
-                    Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(
-                            cog,
-                            ifd_idx,
-                            tile_range,
-                            *band_1based,
-                            Some(prog),
-                            req.unscale,
-                            self.gpu.is_some(),
-                        ))
-                        .await?,
-                    ),
-                    None => None,
-                };
-                if let Some(prog) = math
-                    && let Some(read) = math_read.as_mut()
-                {
-                    if let Some(gpu) = self.gpu.as_ref() {
-                        let ref_vecs: Vec<_> =
-                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
-                        let srcs: Vec<BandSource<'_>> = prog
-                            .used_bands
-                            .iter()
-                            .zip(&ref_vecs)
-                            .map(|(&b, refs)| {
-                                let (sc, off) = if req.unscale {
-                                    band_scale_offset(cog, b)
-                                } else {
-                                    (1.0, 0.0)
-                                };
-                                BandSource::new(
-                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0,
-                                    ty0, grid_w, grid_h, refs,
-                                )
-                                .with_scale_offset(sc, off)
-                            })
-                            .collect();
-                        let cache_key = crate::gpu::GpuBackend::multiband_key(
-                            cog.id,
-                            ifd_idx,
-                            &prog.used_bands,
-                            &srcs,
-                        );
-                        if let Some(bytes) = gpu
-                            .try_render_dem_from_expr::<N>(
-                                cache_key,
-                                &plan,
-                                &srcs,
-                                prog,
-                                resolved_algorithm,
-                                pixel_size_m,
-                                &style,
-                            )
-                            .await
-                        {
-                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok((bytes, RenderPath::Gpu));
-                        }
-                    }
-                    read.compute_math(cog, prog, req.unscale);
-                }
-                let fetched;
-                let fetched_refs;
-                let math_refs;
-                let src = if let Some(read) = &math_read {
-                    math_refs = read.refs(*band_1based);
-                    BandSource::new(
-                        ifd.width,
-                        ifd.height,
-                        ifd.tile_width,
-                        ifd.tile_height,
-                        tx0,
-                        ty0,
-                        grid_w,
-                        grid_h,
-                        &math_refs,
-                    )
-                } else {
-                    fetched = self
-                        .fetch_tile_bands(cog, ifd_idx, tile_range, &[*band_1based], false, false)
-                        .await?;
-                    fetched_refs = fetched.band_refs();
-                    fetched.make_source(
-                        0,
-                        ifd,
-                        tx0,
-                        ty0,
-                        grid_w,
-                        grid_h,
-                        &fetched_refs[0],
-                        cog,
-                        req.unscale,
-                    )
-                };
-                if src.all_nodata() {
-                    self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                }
-                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
-                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
-                } else {
-                    tile_pixel_size_m as f32
-                };
-                if math.is_none()
-                    && let Some(gpu) = self.gpu.as_ref()
-                    && let Some(bytes) = gpu
-                        .try_render_dem::<N>(
-                            Some((cog.id, ifd_idx, band0)),
-                            tx0,
-                            ty0,
-                            &plan,
-                            &src,
-                            resolved_algorithm,
+                self.render_elevation_tile::<N>(
+                    cog,
+                    ifd_idx,
+                    tile_range,
+                    &plan,
+                    req,
+                    ElevationDispatch {
+                        band_1based: *band_1based,
+                        math: math.as_ref(),
+                        mode: ElevationMode::Dem {
+                            algorithm: resolved_algorithm,
                             pixel_size_m,
-                            &style,
-                        )
-                        .await
-                {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, RenderPath::Gpu));
-                }
-                Ok((
-                    run_cpu_render(N, style.resample, || {
-                        render_dem_algorithm::<N>(
-                            &plan,
-                            &src,
-                            resolved_algorithm,
-                            pixel_size_m,
-                            &style,
-                        )
-                    })
-                    .await,
-                    RenderPath::FusedCpu,
-                ))
+                            style,
+                        },
+                    },
+                )
+                .await
             }
             RenderStyle::Spectral {
                 expr,
