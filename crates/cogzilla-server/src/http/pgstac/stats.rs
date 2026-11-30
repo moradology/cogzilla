@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{Lookup, PgStac};
 use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
-use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
+use cogzilla_pgstac::search_meta::bbox_polygon;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, rings_on_grid};
@@ -9,7 +9,7 @@ use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
 use crate::engine::EngineError;
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
-use crate::http::pgstac::search::asset_hrefs;
+use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
 use crate::http::query::ParsedQuery;
 use crate::stats::PolygonMask;
@@ -66,10 +66,7 @@ async fn feature_statistics(
     }
     let items = pixel_items(ctx, pg, &search_box, hash, req.query.limits, &names, sampled, lookup).await.map_err(|e| db_error(&e))?;
     if items.is_empty() { return Ok(None); }
-    let mut scenes = Vec::with_capacity(items.len().min(MAX_SCENES_PER_TILE));
-    for item in items.iter().take(MAX_SCENES_PER_TILE) {
-        scenes.push((item_name(item), asset_hrefs(item, req.query.assets.iter().map(|a| a.name.as_str()))?));
-    }
+    let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
     let engine = ctx.engine;
     let computed: Result<Option<(Value, Vec<String>)>, EngineError> = async {
         let params = StatsPlanesParams {

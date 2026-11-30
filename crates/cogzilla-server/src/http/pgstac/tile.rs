@@ -1,7 +1,7 @@
 
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_kernel::pixel_selection::Selected;
-use cogzilla_pgstac::{MosaicItem, PgStac};
+use cogzilla_pgstac::PgStac;
 use cogzilla_pgstac::query_params::query_value;
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
@@ -13,21 +13,14 @@ use crate::http::array_type::ArrayRule;
 use crate::http::ogc::build_tile_request;
 use crate::http::paint::Paint;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
+use crate::http::pgstac::{Ctx, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
 use crate::http::pgstac::part::{part_image_of, run_crs_mosaic};
-use crate::http::pgstac::search::{asset_hrefs, tile_polygon, tms_tile_polygon};
+use crate::http::pgstac::search::{collect_scenes, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::validation::{TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math, planes_read_all, renderer_assets, tile_grid, wants_planes};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::to_http_response_cached;
 use hyper::StatusCode;
 use std::sync::Arc;
-fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<String>>, Resp> {
-    items
-        .iter()
-        .take(MAX_SCENES_PER_TILE)
-        .map(|item| asset_hrefs(item, names.iter().map(String::as_str)))
-        .collect()
-}
 
 /// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels without
 /// overflow or wraparound, enforcing `max_ts` (`COGZILLA_MAX_TILESIZE`).

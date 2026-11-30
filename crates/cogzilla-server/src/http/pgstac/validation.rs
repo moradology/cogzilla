@@ -2,8 +2,8 @@ use cogzilla_kernel::{ColormapName, ResampleMode};
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use cogzilla_pgstac::query_params::{own_error, parse_point_coords, query_value};
-use cogzilla_proj::TileCoord;
-use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, validate_renderer_assets, wants_planes_mosaic};
+use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
 use crate::http::Resp;
 use crate::http::parsing::percent_decode;
 use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, invalid_param, param_error};
@@ -216,4 +216,85 @@ pub(super) fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&s
         pq.rescale.push(RescaleSpec::Numeric(-1.0, 1.0));
     }
     true
+}
+
+/// Resolve input `coord_crs` on pgSTAC bbox/part routes (defaults to WGS84 / EPSG:4326).
+pub(super) fn resolve_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(CrsModel, u16), Resp> {
+    if pq.coord_crs_3857 {
+        Ok((CrsModel::Epsg3857, 3857))
+    } else if let (Some(crs), Some(epsg)) = (pq.coord_crs.clone(), pq.coord_crs_epsg) {
+        Ok((crs, epsg))
+    } else if let Some(raw) = query_value(pairs, "coord_crs") {
+        crate::http::parse_coord_crs_with_epsg(raw).map_err(|_| {
+            detail(
+                StatusCode::BAD_REQUEST,
+                format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+            )
+        })
+    } else {
+        Ok((CrsModel::Geographic, 4326))
+    }
+}
+
+/// Resolve output `dst_crs` on pgSTAC bbox/part routes, defaulting to `default`.
+pub(super) fn resolve_dst_crs(pairs: &[(String, String)], default: (CrsModel, u16)) -> Result<(CrsModel, u16), Resp> {
+    match query_value(pairs, "dst_crs") {
+        None => Ok(default),
+        Some(dst) => crate::http::parse_coord_crs_with_epsg(dst).map_err(|_| {
+            detail(
+                StatusCode::BAD_REQUEST,
+                format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes"),
+            )
+        }),
+    }
+}
+
+/// Reproject a pgSTAC part bbox from `(given_crs, given_epsg)` through WGS84 into `(drawn_crs, drawn_epsg)`.
+/// Returns `Ok(None)` when a posted mask covers a zero-area geometry (HTTP 204).
+pub(super) fn resolve_pg_part_bboxes(
+    bbox: [f64; 4],
+    given_epsg: u16,
+    given_crs: &CrsModel,
+    drawn_epsg: u16,
+    drawn_crs: &CrsModel,
+    has_mask: bool,
+) -> Result<Option<([f64; 4], [f64; 4])>, Resp> {
+    resolve_part_bboxes(
+        bbox,
+        given_epsg,
+        given_crs,
+        drawn_epsg,
+        drawn_crs,
+        has_mask,
+        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| e.to_string()),
+        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| e.to_string()),
+    )
+    .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))
+}
+
+/// Parse and validate a POST `/feature` path (`feature`, `feature.{ext}`, or `feature/{WxH}[.{ext}]`).
+pub(super) fn parse_feature_path<'a>(
+    rest: &'a [&'a str],
+    pairs: &[(String, String)],
+) -> Result<(PartSize, Option<&'a str>), Resp> {
+    match rest {
+        ["feature"] => Ok((part_size_from_query(pairs)?, None)),
+        [one] if one.starts_with("feature.") => Ok((part_size_from_query(pairs)?, one.strip_prefix("feature."))),
+        ["feature", dims] => path_size(dims, pairs),
+        _ => Err(detail(StatusCode::NOT_FOUND, "Not Found")),
+    }
+}
+
+/// Validate that a POST `/feature` request body is a GeoJSON `Feature` with an object `geometry`.
+pub(super) fn parse_feature_body(body: Option<&bytes::Bytes>) -> Result<serde_json::Value, Resp> {
+    let not_a_feature = || invalid_param("body", "body", "Input should be a valid GeoJSON Feature");
+    let Some(geojson) = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()) else {
+        return Err(not_a_feature());
+    };
+    if geojson.get("type").and_then(serde_json::Value::as_str) != Some("Feature")
+        || !geojson["geometry"].is_object()
+    {
+        return Err(not_a_feature());
+    }
+    Ok(geojson)
 }

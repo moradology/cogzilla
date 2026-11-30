@@ -15,7 +15,7 @@ use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{
     TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
-    compute_temporal_feature_stats, encode_raw_f32_or_npy, pad_degenerate_wgs84_bbox,
+    compute_temporal_feature_stats, pad_degenerate_wgs84_bbox,
     resolve_temporal_part_dims, resolve_temporal_tile_geom, temporal_window_cache_sig,
 };
 use hyper::StatusCode;
@@ -27,22 +27,22 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
 use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
-use crate::http::format::wrap_geotiff_fmt;
-use crate::http::geo::reproject_wgs84_bounds;
-use crate::http::ogc::{build_stats_options, build_tile_request};
+use crate::http::mosaic_bitemporal::encode_temporal_selected_output;
+use crate::http::ogc::build_tile_request;
 use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
-use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs};
+use crate::stats::{PolygonMask, extract_geojson_crs};
 
-use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped};
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
 use super::stats::stats_options;
 use super::tile::checked_tile_side;
 use super::validation::{
-    MosaicQuery, check_coord_crs, check_mosaic_query, format_error, in_degrees, parse_limits,
-    parse_lookup, part_grid, part_size_from_query, path_size, point_coords, point_query_error,
-    render_query_error, tile_bounds_error, tile_grid,
+    MosaicQuery, check_coord_crs, check_mosaic_query, format_error, in_degrees, parse_feature_body,
+    parse_feature_path, parse_limits, parse_lookup, part_grid, part_size_from_query, path_size,
+    point_coords, point_query_error, render_query_error, resolve_coord_crs, resolve_dst_crs,
+    resolve_pg_part_bboxes, tile_bounds_error, tile_grid,
 };
 use super::{
     Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail,
@@ -179,34 +179,6 @@ async fn composite_pg_windows_raster(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_pg_output(
-    selected: Selected,
-    w: u32,
-    h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    fmt: OutputFormat,
-    ct: &'static str,
-    auto_fmt: bool,
-    pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
-    if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
-        let data = encode_raw_f32_or_npy(&selected.values, selected.bands, w, h, matches!(fmt, OutputFormat::Npy), pq.return_mask);
-        return Ok((wrap_geotiff_fmt(data, ct, fmt, w, h, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
-    }
-    if !(selected.bands == 1 || selected.bands == 3) {
-        return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output", selected.bands)));
-    }
-    let dummy_bands = cogzilla_tiler::RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
-    let rgba = crate::http::mosaic_render::paint_selected(selected, (w as usize).saturating_mul(h as usize), &dummy_bands, pq, None)?;
-    if auto_fmt {
-        return Ok(crate::stats::encode_auto_image(w as usize, h as usize, &rgba, pq.jpeg_quality, pq.return_mask));
-    }
-    let enc = encode_rgba_output_colour(w as usize, h as usize, &Bytes::from(rgba), fmt, pq.return_mask);
-    Ok(crate::http::array_resolve::finalize_image_output(enc, ct, fmt, false, w, h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_pgstac_temporal_mosaic(
     ctx: &Ctx<'_>,
     pg: &PgStac,
@@ -290,7 +262,7 @@ async fn handle_temporal_tile(
         let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, tg.buf_bbox, &tg.dst_crs, tms_def.epsg, dim, dim, None).await?;
         if let Ok(mut g) = used_in.lock() { *g = used; }
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        encode_pg_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)
+        encode_temporal_selected_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)
     }).await;
 
     let mut resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
@@ -308,38 +280,51 @@ async fn handle_temporal_tile(
 }
 
 async fn handle_temporal_part(
-    ctx: &Ctx<'_>, pg: &PgStac, rec: &SearchRecord, rest: &[&str], body: Option<&Bytes>, pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>, pg: &PgStac, rec: &SearchRecord, rest: &[&str], body: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Result<Resp, Resp> {
-    let (geom, raw_bbox, mask_opt, size, ext_opt) = match rest {
+    let (raw_bbox, is_feature, mask_opt, size, ext_opt) = match rest {
         ["bbox", seg] => {
-            let (b, ext) = parse_bbox4(seg).ok_or_else(|| detail(StatusCode::NOT_FOUND, "Not Found"))?;
-            (bbox_polygon(b), b, None, part_size_from_query(pairs)?, Some(ext.ok_or_else(|| invalid_param("path", "format", "missing image format"))?))
+            let Some((b, ext)) = parse_bbox4(seg) else {
+                return Err(match seg.rsplit_once('.') {
+                    Some((numbers, ext)) if parse_bbox4(numbers).is_some() => {
+                        format_error(Some(ext)).unwrap_or_else(|| detail(StatusCode::NOT_FOUND, "Not Found"))
+                    }
+                    _ => detail(StatusCode::NOT_FOUND, "Not Found"),
+                });
+            };
+            let ext = ext.ok_or_else(|| invalid_param("path", "format", "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'"))?;
+            (b, false, None, part_size_from_query(pairs)?, Some(ext))
         }
         ["bbox", seg, dims] => {
             let Some((b, None)) = parse_bbox4(seg) else { return Err(detail(StatusCode::NOT_FOUND, "Not Found")); };
             let (size, ext) = path_size(dims, pairs)?;
-            (bbox_polygon(b), b, None, size, ext)
+            (b, false, None, size, ext)
         }
         [first, ..] if *first == "feature" || first.starts_with("feature.") => {
-            let ext = first.strip_prefix("feature.");
-            let (size, ext_opt) = if rest.len() == 2 { let (s, e) = path_size(rest[1], pairs)?; (s, e.or(ext)) } else { (part_size_from_query(pairs)?, ext) };
-            let geojson = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()).ok_or_else(|| invalid_param("body", "body", "Input should be valid GeoJSON"))?;
+            let (size, ext_opt) = parse_feature_path(rest, pairs)?;
+            let geojson = parse_feature_body(body)?;
             let body_crs = extract_geojson_crs(&geojson).map_err(|e| engine_error(&e.into()))?;
             let (mask, wgs_b) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref().or(body_crs.as_ref())).map_err(|e| engine_error(&e.into()))?;
-            (geojson["geometry"].clone(), wgs_b, pq.shape_mask.then_some(mask), size, ext_opt)
+            (wgs_b, true, pq.shape_mask.then_some(mask), size, ext_opt)
         }
         _ => return Err(detail(StatusCode::NOT_FOUND, "Not Found")),
     };
-    if let Some(r) = render_query_error(pairs) { return Err(r); }
+    if let Some(r) = format_error(ext_opt).or_else(|| render_query_error(pairs)) { return Err(r); }
+    pq.errors.retain(|e| !own_size_error(e));
+    let (given_crs, given_epsg) = if is_feature {
+        (CrsModel::Geographic, 4326)
+    } else {
+        resolve_coord_crs(&pq, pairs)?
+    };
+    let (dst_crs, dst_epsg) = resolve_dst_crs(pairs, (given_crs.clone(), given_epsg))?;
+    let Some((wgs_bbox, out_bbox)) = resolve_pg_part_bboxes(
+        raw_bbox, given_epsg, &given_crs, dst_epsg, &dst_crs, mask_opt.is_some(),
+    )? else { return Ok(no_content()); };
+    let geom = bbox_polygon(wgs_bbox);
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality).map_err(|e| engine_error(&e))?;
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
-    let (dst_crs, dst_epsg) = match query_value(pairs, "dst_crs") {
-        Some(dst) => crate::http::parse_coord_crs_with_epsg(dst).map_err(|_| bad_request(format!("unsupported dst_crs '{dst}'")))?,
-        None => (CrsModel::Geographic, 4326),
-    };
-    let out_bbox = if dst_epsg == 4326 { raw_bbox } else { reproject_wgs84_bounds(raw_bbox, &dst_crs).map_err(|e| engine_error(&e))? };
-    let per_win = query_window_items(pg, &rw, &geom, rw.query.limits, part_grid(size, raw_bbox), rw.query.lookup).await?;
+    let per_win = query_window_items(pg, &rw, &geom, rw.query.limits, part_grid(size, wgs_bbox), rw.query.lookup).await?;
     let first_cog = per_win.iter().find_map(|items| items.first()).and_then(|it| asset_hrefs(it, rw.asset_names.iter().map(String::as_str)).ok()).and_then(|hs| hs.into_iter().next());
     let (out_w, out_h) = resolve_temporal_part_dims(&ctx.engine.tiler, first_cog.as_deref(), size, out_bbox, &dst_crs, || {
         let (dw, dh) = aspect_preserving_dims(out_bbox, pq.max_size);
@@ -347,8 +332,13 @@ async fn handle_temporal_part(
     }).await;
     let (selected, used, _) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, out_bbox, &dst_crs, dst_epsg, out_w, out_h, mask_opt.as_ref()).await.map_err(|e| engine_error(&e))?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
-    let (bytes, ct) = encode_pg_output(selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq).map_err(|e| engine_error(&e))?;
-    let mut resp = placed(crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, ct), out_bbox, dst_epsg);
+    let (bytes, ct) = encode_temporal_selected_output(selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq).map_err(|e| engine_error(&e))?;
+    let mut resp = placed_as(
+        crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, ct),
+        out_bbox,
+        dst_epsg,
+        query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs")),
+    );
     attach_x_assets(&mut resp, &used);
     Ok(resp)
 }
@@ -360,10 +350,11 @@ async fn handle_temporal_stats(
     pq.errors.retain(|e| !error_parameter(e).is_some_and(|n| OWN.contains(&n)));
     let uncoloured: Vec<(String, String)> = pairs.iter().filter(|(k, _)| !matches!(k.as_str(), "colormap" | "colormap_name")).cloned().collect();
     check_coord_crs(&pq, pairs)?;
-    let rw = resolve_pg_windows(pg, rec, &pq, &uncoloured).await?;
     let size = part_size_from_query(pairs)?;
-    stats_options(pairs)?;
-    let stats_opts = build_stats_options(&pq, false).map_err(|e| engine_error(&e))?;
+    let (pg_stats_opts, _cover_scale) = stats_options(pairs)?;
+    let mut stats_opts = pg_stats_opts.to_zonal_options();
+    stats_opts.area_weighted = pq.area_weighted;
+    let rw = resolve_pg_windows(pg, rec, &pq, &uncoloured).await?;
     let (features, single) = parse_feature_or_fc_capped(
         body.map(Bytes::as_ref),
         crate::http::request_helpers::max_statistics_features(),

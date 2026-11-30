@@ -11,9 +11,7 @@ use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_raster::coverage::SampleGrid;
-use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
-};
+use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
@@ -129,7 +127,7 @@ fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
     {
         full.samples_per_pixel.saturating_sub(1).max(1)
     } else {
-        full.samples_per_pixel
+        full.samples_per_pixel.max(1)
     }
 }
 
@@ -388,14 +386,7 @@ pub async fn compute_temporal_mask_stats_native(
             Vec::new(),
         ));
     }
-    if bbox[2] <= bbox[0] {
-        bbox[0] -= 1e-4;
-        bbox[2] += 1e-4;
-    }
-    if bbox[3] <= bbox[1] {
-        bbox[1] -= 1e-4;
-        bbox[3] += 1e-4;
-    }
+    crate::pgstac_ops::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
     let window_urls = query_catalog_windows(catalog, windows, bbox_3857, None).await?;
     let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
@@ -415,28 +406,12 @@ pub async fn compute_temporal_mask_stats_native(
         apply_unscale_for_cog,
     )
     .await?;
-    let n_px = (out_w as usize).saturating_mul(out_h as usize);
-    let keys: Vec<String> = (1..=comp.selected.bands).map(|b| format!("b{b}")).collect();
-    let plane_refs: Vec<(&str, &str, &[f32])> = (0..comp.selected.bands)
-        .map(|b| {
-            let desc = comp
-                .expr_descs
-                .get(b)
-                .map(String::as_str)
-                .unwrap_or(keys[b].as_str());
-            (
-                keys[b].as_str(),
-                desc,
-                &comp.selected.values[b * n_px..(b + 1) * n_px],
-            )
-        })
-        .collect();
-    let stats = compute_exact_grid_polygon_stats_in_crs(
-        &plane_refs,
+    let stats = crate::pgstac_ops::compute_temporal_feature_stats(
+        &comp.selected,
+        &comp.expr_descs,
+        out_w,
+        out_h,
         bbox,
-        &CrsModel::Geographic,
-        out_w as usize,
-        out_h as usize,
         mask,
         stats_opts,
     );
@@ -506,22 +481,14 @@ pub fn encode_temporal_raw_f32_or_npy(
     is_npy: bool,
     return_mask: bool,
 ) -> bytes::Bytes {
-    let mut out = bytes::BytesMut::with_capacity(selected.values.len() * 4);
-    for v in &selected.values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    let raw = out.freeze();
-    if is_npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-            raw,
-            selected.bands,
-            out_w,
-            out_h,
-            return_mask,
-        )
-    } else {
-        raw
-    }
+    crate::pgstac_ops::encode_raw_f32_or_npy(
+        &selected.values,
+        selected.bands,
+        out_w,
+        out_h,
+        is_npy,
+        return_mask,
+    )
 }
 
 /// Resolved TMS geometry and per-window scene URLs for a temporal mosaic tile request.

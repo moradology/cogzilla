@@ -5,19 +5,18 @@ use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_pgstac::PgStac;
 use cogzilla_pgstac::query_params::{own_size_error, query_value};
 use cogzilla_pgstac::search_meta::bbox_polygon;
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic, resolve_part_bboxes};
+use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
 use crate::http::paint::Paint;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, no_content, pixel_items, placed_as, resolve_planes_kind};
-use crate::http::pgstac::search::asset_hrefs;
-use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, part_grid, part_size_from_query, path_size, planes_read_all, renderer_assets, wants_planes};
+use crate::http::pgstac::{Ctx, db_error, detail, engine_error, no_content, pixel_items, placed_as, resolve_planes_kind};
+use crate::http::pgstac::search::collect_scenes;
+use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets, resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes};
 use crate::http::query::ParsedQuery;
 use crate::stats::PolygonMask;
 use http_body_util::Full;
@@ -84,19 +83,8 @@ pub(super) async fn part_image_of(
         let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
         let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;
 
-        let (given_crs, given_epsg) = if pq.coord_crs_3857 {
-            (CrsModel::Epsg3857, 3857u16)
-        } else if let (Some(crs), Some(epsg)) = (pq.coord_crs.clone(), pq.coord_crs_epsg) {
-            (crs, epsg)
-        } else if let Some(raw) = query_value(pairs, "coord_crs") {
-            crate::http::parse_coord_crs_with_epsg(raw).map_err(|_| detail(StatusCode::BAD_REQUEST, format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase())))?
-        } else {
-            (CrsModel::Geographic, 4326u16)
-        };
-        let (drawn_crs, drawn_epsg) = match query_value(pairs, "dst_crs") {
-            None => (given_crs.clone(), given_epsg),
-            Some(dst) => crate::http::parse_coord_crs_with_epsg(dst).map_err(|_| detail(StatusCode::BAD_REQUEST, format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes")))?,
-        };
+        let (given_crs, given_epsg) = resolve_coord_crs(&pq, pairs)?;
+        let (drawn_crs, drawn_epsg) = resolve_dst_crs(pairs, (given_crs.clone(), given_epsg))?;
         let (mercator, arbitrary_crs) = (drawn_epsg == 3857, drawn_epsg != 4326 && drawn_epsg != 3857);
         if arbitrary_crs && custom.is_some() {
             return Err(detail(StatusCode::BAD_REQUEST, format!("custom JSON colormap is not supported with dst_crs 'epsg:{drawn_epsg}' on pgSTAC mosaic routes")));
@@ -106,11 +94,9 @@ pub(super) async fn part_image_of(
         if given_epsg != 4326 && mask.is_some() {
             return Err(detail(StatusCode::BAD_REQUEST, format!("coord_crs 'epsg:{given_epsg}' is not supported for a posted shape (use epsg:4326)")));
         }
-        let Some((in_degrees, bbox)) = resolve_part_bboxes(
+        let Some((in_degrees, bbox)) = resolve_pg_part_bboxes(
             bbox, given_epsg, &given_crs, drawn_epsg, &drawn_crs, mask.is_some(),
-            |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| e.to_string()),
-            |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| e.to_string()),
-        ).map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))? else { return Ok(no_content()); };
+        )? else { return Ok(no_content()); };
         let own_geometry = (given_epsg != 4326).then(|| bbox_polygon(in_degrees));
         let geometry = searched.or(own_geometry.as_ref()).unwrap_or(geometry);
         if mercator && mask.is_some() && !(planes_can && pq.algorithm.is_none()) {
@@ -126,8 +112,7 @@ pub(super) async fn part_image_of(
         let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
         let items = pixel_items(ctx, pg, geometry, hash, query.limits, &names, grid, query.lookup).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
-        let scenes: Vec<Vec<String>> = items.iter().take(MAX_SCENES_PER_TILE)
-            .map(|item| asset_hrefs(item, names.iter().map(String::as_str))).collect::<Result<_, _>>()?;
+        let scenes = collect_scenes(&items, &names)?;
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
@@ -190,16 +175,9 @@ pub(super) async fn feature_image(
     ctx: &Ctx<'_>, pg: &PgStac, hash: &str, rest: &[&str],
     body: Option<&Bytes>, pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
-    let (size, ext) = match rest {
-        ["feature"] => (part_size_from_query(pairs), None),
-        [one] => (part_size_from_query(pairs), one.strip_prefix("feature.")),
-        ["feature", dims] => match path_size(dims, pairs) { Ok((s, e)) => (Ok(s), e), Err(r) => return r },
-        _ => return detail(StatusCode::NOT_FOUND, "Not Found"),
-    };
-    let size = match size { Ok(s) => s, Err(r) => return r };
-    let not_a_feature = || invalid_param("body", "body", "Input should be a valid GeoJSON Feature");
-    let Some(geojson) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else { return not_a_feature(); };
-    if geojson.get("type").and_then(Value::as_str) != Some("Feature") || !geojson["geometry"].is_object() { return not_a_feature(); }
+    let (size, ext) = match parse_feature_path(rest, pairs) { Ok(v) => v, Err(r) => return r };
+    let geojson = match parse_feature_body(body) { Ok(g) => g, Err(r) => return r };
     let (mask, bbox) = match PolygonMask::from_geojson(&polygons_of_collection(&geojson)) { Ok(m) => m, Err(e) => return engine_error(&e.into()) };
-    part_image(ctx, pg, hash, &bbox_polygon(bbox), bbox, Some(&mask), size, ext, pq, pairs).await
+    let mask_opt = pq.shape_mask.then_some(&mask);
+    part_image(ctx, pg, hash, &bbox_polygon(bbox), bbox, mask_opt, size, ext, pq, pairs).await
 }

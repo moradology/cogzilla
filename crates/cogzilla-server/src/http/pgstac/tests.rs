@@ -1076,3 +1076,194 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         assert!(pt_per_win * windows <= MAX_SCENES_PER_POINT, "windows={windows}, pt_per_win={pt_per_win}");
     }
 }
+
+#[test]
+fn pgstac_temporal_bbox_coord_crs_parity() {
+    use validation::{resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes};
+
+    // EPSG:3857 bbox with no dst_crs: converts to WGS84 for STAC search and preserves 3857 output bbox.
+    let q_3857 = "assets=visual&coord_crs=epsg:3857";
+    let pq = crate::http::query::parse_query(Some(q_3857));
+    let pairs = query_pairs(q_3857);
+    let (given_crs, given_epsg) = resolve_coord_crs(&pq, &pairs).unwrap();
+    assert_eq!(given_epsg, 3857);
+    let (drawn_crs, drawn_epsg) = resolve_dst_crs(&pairs, (given_crs.clone(), given_epsg)).unwrap();
+    assert_eq!(drawn_epsg, 3857);
+    let ((w, s), (e, n)) = (lonlat_deg_to_mercator(10.0, 45.0), lonlat_deg_to_mercator(11.0, 46.0));
+    let (wgs, out) = resolve_pg_part_bboxes([w, s, e, n], given_epsg, &given_crs, drawn_epsg, &drawn_crs, false)
+        .unwrap()
+        .unwrap();
+    assert!((wgs[0] - 10.0).abs() < 1e-6 && (wgs[1] - 45.0).abs() < 1e-6);
+    assert!((wgs[2] - 11.0).abs() < 1e-6 && (wgs[3] - 46.0).abs() < 1e-6);
+    assert_eq!(out, [w, s, e, n]);
+
+    // EPSG:3857 coord_crs with explicit dst_crs=epsg:4326: output bbox is in WGS84 degrees.
+    let q_to_4326 = "assets=visual&coord_crs=epsg:3857&dst_crs=epsg:4326";
+    let pq2 = crate::http::query::parse_query(Some(q_to_4326));
+    let pairs2 = query_pairs(q_to_4326);
+    let (g2, g2_epsg) = resolve_coord_crs(&pq2, &pairs2).unwrap();
+    let (d2, d2_epsg) = resolve_dst_crs(&pairs2, (g2.clone(), g2_epsg)).unwrap();
+    assert_eq!((g2_epsg, d2_epsg), (3857, 4326));
+    let (wgs2, out2) = resolve_pg_part_bboxes([w, s, e, n], g2_epsg, &g2, d2_epsg, &d2, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wgs2, out2);
+
+    // Invalid coord_crs and dst_crs return 400 Bad Request.
+    let q_bad_coord = "assets=visual&coord_crs=epsg:999999";
+    let pq_bad = crate::http::query::parse_query(Some(q_bad_coord));
+    assert_eq!(
+        resolve_coord_crs(&pq_bad, &query_pairs(q_bad_coord)).unwrap_err().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        resolve_dst_crs(&query_pairs("dst_crs=not-a-crs"), (CrsModel::Geographic, 4326))
+            .unwrap_err()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[test]
+fn pgstac_temporal_and_nontemporal_histogram_options_parity() {
+    // Invalid histogram_bins and histogram_range must be rejected with 422 rather than silently defaulted.
+    for bad_q in [
+        "histogram_bins=abc",
+        "histogram_bins=0",
+        "histogram_bins=10,5",
+        "histogram_bins=-3",
+        "histogram_range=10,5",
+        "histogram_range=foo,bar",
+        "histogram_range=1,2,3",
+    ] {
+        let resp = stats_options(&query_pairs(bad_q)).unwrap_err();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "query={bad_q}");
+    }
+
+    // Valid options convert cleanly to cogzilla_zonal::StatsOptions with identical parameters.
+    let (opts, _) = stats_options(&query_pairs(
+        "categorical=true&c=1&c=2&p=5&p=95&histogram_bins=0,10,20&histogram_range=0,20",
+    ))
+    .unwrap();
+    let zonal = opts.to_zonal_options();
+    assert!(zonal.categorical);
+    assert_eq!(zonal.categories, Some(vec![1.0, 2.0]));
+    assert_eq!(zonal.percentiles, vec![5.0, 95.0]);
+    assert_eq!(zonal.histogram_edges, Some(vec![0.0, 10.0, 20.0]));
+    assert_eq!(zonal.histogram_range, Some((0.0, 20.0)));
+
+    let (opts_count, _) = stats_options(&query_pairs("histogram_bins=16")).unwrap();
+    let zonal_count = opts_count.to_zonal_options();
+    assert_eq!(zonal_count.histogram_bins, 16);
+    assert!(zonal_count.histogram_edges.is_none());
+}
+
+#[test]
+fn pgstac_feature_body_validation_and_shape_mask_parity() {
+    use validation::{parse_feature_body, parse_feature_path};
+
+    let valid_feature = Bytes::from_static(
+        br#"{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]},"properties":{}}"#,
+    );
+    assert!(parse_feature_body(Some(&valid_feature)).is_ok());
+
+    // Both temporal and non-temporal /feature share parse_feature_body and reject non-Feature / null geometry with 422.
+    let invalid_bodies: &[Option<&[u8]>] = &[
+        None,
+        Some(b""),
+        Some(b"not-json"),
+        Some(br#"{"type":"Feature","geometry":null,"properties":{}}"#),
+        Some(br#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#),
+        Some(br#"{"type":"FeatureCollection","features":[]}"#),
+        Some(br#"{"foo":"bar"}"#),
+    ];
+    for body in invalid_bodies {
+        let b = body.map(Bytes::copy_from_slice);
+        let resp = parse_feature_body(b.as_ref()).unwrap_err();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // Shared /feature path parsing.
+    assert!(parse_feature_path(&["feature"], &[]).is_ok());
+    assert_eq!(parse_feature_path(&["feature.png"], &[]).unwrap().1, Some("png"));
+    assert_eq!(parse_feature_path(&["feature", "64x64.png"], &[]).unwrap().1, Some("png"));
+    assert_eq!(
+        parse_feature_path(&["feature", "extra", "seg"], &[]).unwrap_err().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // shape_mask=false disables polygon masking on non-temporal pgSTAC /feature just like temporal routes.
+    let pq_default = crate::http::query::parse_query(Some("assets=visual"));
+    assert!(pq_default.shape_mask);
+    let pq_unmasked = crate::http::query::parse_query(Some("assets=visual&shape_mask=false"));
+    assert!(!pq_unmasked.shape_mask);
+    let geojson = parse_feature_body(Some(&valid_feature)).unwrap();
+    let (mask, _) = crate::stats::PolygonMask::from_geojson(&polygons_of_collection(&geojson)).unwrap();
+    assert!(pq_default.shape_mask.then_some(&mask).is_some());
+    assert!(pq_unmasked.shape_mask.then_some(&mask).is_none());
+}
+
+#[test]
+fn pgstac_bbox_assets_not_routed_to_temporal_part() {
+    use routes::is_temporal_mosaic_route;
+
+    // Asset discovery endpoints must NEVER route to temporal raster/part handlers.
+    assert!(!is_temporal_mosaic_route(&["bbox", "0,0,1,1", "assets"]));
+    assert!(!is_temporal_mosaic_route(&["tiles", "WebMercatorQuad", "0", "0", "0", "assets"]));
+    assert!(!is_temporal_mosaic_route(&["point", "0,0", "assets"]));
+    assert!(!is_temporal_mosaic_route(&["feature", "a", "b"]));
+
+    // Temporal raster/point/stats/feature endpoints DO route to temporal handlers.
+    assert!(is_temporal_mosaic_route(&["bbox", "0,0,1,1.png"]));
+    assert!(is_temporal_mosaic_route(&["bbox", "0,0,1,1", "256x256.png"]));
+    assert!(is_temporal_mosaic_route(&["tiles", "WebMercatorQuad", "0", "0", "0.png"]));
+    assert!(is_temporal_mosaic_route(&["point", "0,0"]));
+    assert!(is_temporal_mosaic_route(&["statistics"]));
+    assert!(is_temporal_mosaic_route(&["feature"]));
+    assert!(is_temporal_mosaic_route(&["feature.png"]));
+    assert!(is_temporal_mosaic_route(&["feature", "128x128.png"]));
+}
+
+#[test]
+fn temporal_output_encoder_colour_and_band_parity() {
+    use cogzilla_kernel::OutputFormat;
+
+    let pq = crate::http::query::parse_query(Some("rescale=0,255"));
+
+    // 1-band greyscale PNG encodes as PNG greyscale-alpha (color type 4) or greyscale (0).
+    let sel1 = Selected { bands: 1, values: vec![10.0, 20.0, 30.0, 40.0] };
+    let (png1, ct1) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
+        sel1, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+    )
+    .unwrap();
+    assert_eq!(ct1, "image/png");
+    assert_eq!(&png1[..8], b"\x89PNG\r\n\x1a\n");
+    // IHDR color type byte is at offset 25: 0 (grey) or 4 (grey+alpha).
+    assert!(matches!(png1[25], 0 | 4), "expected greyscale PNG, got color_type={}", png1[25]);
+
+    // 3-band PNG with identical RGB values still encodes as colour RGB/RGBA (color type 2 or 6).
+    let sel3 = Selected { bands: 3, values: vec![100.0; 12] };
+    let (png3, ct3) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
+        sel3, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+    )
+    .unwrap();
+    assert_eq!(ct3, "image/png");
+    assert!(matches!(png3[25], 2 | 6), "expected RGB/RGBA PNG, got color_type={}", png3[25]);
+
+    // 2-band visual output is rejected consistently.
+    let sel2 = Selected { bands: 2, values: vec![1.0; 8] };
+    assert!(crate::http::mosaic_bitemporal::encode_temporal_selected_output(
+        sel2, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+    )
+    .is_err());
+
+    // NPY output produces a valid NPY header.
+    let sel_npy = Selected { bands: 1, values: vec![1.5, 2.5, 3.5, 4.5] };
+    let (npy, ct_npy) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
+        sel_npy, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Npy, "application/x-binary", false, &pq,
+    )
+    .unwrap();
+    assert_eq!(ct_npy, "application/x-binary");
+    let (hdr_str, _) = parse_npy_hdr(&npy);
+    assert!(hdr_str.contains("'shape': (2, 2, 2)") || hdr_str.contains("'shape': (1, 2, 2)"), "hdr={hdr_str}");
+}
