@@ -9,7 +9,7 @@ homepage.workspace = true
 description = "Core dataset reading, tile rendering, orthorectification, vector extraction, and zonal statistics engine for cogzilla"
 
 [features]
-default = ["native", "gpu"]
+default = ["native"]
 native = ["native-io", "c-codecs", "mozjpeg"]
 native-io = [
     "cogzilla-io/native-io",

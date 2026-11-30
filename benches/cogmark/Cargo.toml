@@ -16,7 +16,7 @@ cogzilla-kernel = { path = "../../crates/cogzilla-kernel" }
 cogzilla-io = { path = "../../crates/cogzilla-io" }
 cogzilla-raster = { path = "../../crates/cogzilla-raster" }
 cogzilla-server = { path = "../../crates/cogzilla-server" }
-cogzilla-tiler = { path = "../../crates/cogzilla-tiler" }
+cogzilla-tiler = { path = "../../crates/cogzilla-tiler", features = ["gpu"] }
 cogzilla-tms = { path = "../../crates/cogzilla-tms" }
 bytes.workspace = true
 tokio.workspace = true
