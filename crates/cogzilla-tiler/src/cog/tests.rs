@@ -367,3 +367,232 @@ fn tolerate_asset_failure_surfaces_fatal_and_absorbs_non_fatal() {
     assert_eq!(tolerate_asset_failure::<u32>(Err(transient)).unwrap(), None);
     assert_eq!(tolerate_asset_failure(Ok(42u32)).unwrap(), Some(42));
 }
+
+#[test]
+fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
+    // z=8, x=137, y=73 is ~60.5°N where cos(lat) ≈ 0.49, so ground metres ≈ 0.5× Web Mercator metres.
+    let tile = TileCoord { z: 8, x: 137, y: 73 };
+    let (bx0, _, bx1, _) = tile_bounds_3857(tile);
+    let merc_px = (bx1 - bx0) / 256.0;
+    let ground_px = cogzilla_proj::tile_ground_dxy_3857(tile, 256).0 as f32;
+    assert!(
+        ground_px < (merc_px as f32) * 0.55,
+        "expected ~2x Mercator distortion at ~60°N: ground={ground_px}, merc={merc_px}"
+    );
+
+    // Algorithms with uses_ground_meters() == true must resolve to ground metres.
+    for alg in [
+        cogzilla_kernel::DemAlgorithm::Curvature {
+            kind: cogzilla_kernel::CurvatureKind::Mean,
+            z_factor: 1.0,
+        },
+        cogzilla_kernel::DemAlgorithm::Svf {
+            directions: 8,
+            radius: 16,
+            z_factor: 1.0,
+        },
+        cogzilla_kernel::DemAlgorithm::Shadows {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            radius: 16,
+            z_factor: 1.0,
+            penumbra_deg: 0.0,
+        },
+    ] {
+        let (resolved, px) =
+            super::render::resolve_dem_algorithm_and_pixel_size(alg, tile, 256, merc_px);
+        assert!(resolved.uses_ground_meters());
+        assert_eq!(px, ground_px);
+    }
+
+    // Web Mercator-native algorithms retain the Web Mercator pixel size.
+    for alg in [
+        cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+        cogzilla_kernel::DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        },
+    ] {
+        let (resolved, px) =
+            super::render::resolve_dem_algorithm_and_pixel_size(alg, tile, 256, merc_px);
+        assert!(!resolved.uses_ground_meters());
+        assert_eq!(px, merc_px as f32);
+    }
+}
+
+/// Build an in-memory 3×3-tile Float32 EPSG:3857 DEM COG centered on `tile` (which sits at
+/// internal tile `(1, 1)` with full neighbor tiles on all four sides for DEM stencils).
+fn make_synthetic_dem_cog(
+    tile: TileCoord,
+) -> (cogzilla_io::MemoryByteStore, OpenedCog) {
+    let mut ifd = make_aligned_ifd(tile, Compression::None, 256, 3, 3);
+    ifd.sample_type = SampleType::Float32;
+    ifd.samples_per_pixel = 1;
+    ifd.photometric = 1;
+
+    let tile_pixels = 256usize * 256usize;
+    let tile_bytes = tile_pixels * 4;
+    let mut raw = Vec::with_capacity(9 * tile_bytes);
+    let mut offsets = Vec::with_capacity(9);
+    let mut byte_counts = Vec::with_capacity(9);
+
+    let cx = 384.0f32;
+    let cy = 384.0f32;
+    for ty in 0..3u32 {
+        for tx in 0..3u32 {
+            offsets.push(raw.len() as u64);
+            byte_counts.push(tile_bytes as u32);
+            for py in 0..256u32 {
+                let gy = (ty * 256 + py) as f32;
+                for px in 0..256u32 {
+                    let gx = (tx * 256 + px) as f32;
+                    // Smooth quadratic bowl + linear ramp: non-zero first & second derivatives.
+                    let dx = gx - cx;
+                    let dy = gy - cy;
+                    let elev = 500.0 + 0.12 * (dx * dx + dy * dy) + 12.0 * dx - 8.0 * dy;
+                    raw.extend_from_slice(&elev.to_le_bytes());
+                }
+            }
+        }
+    }
+    ifd.tile_offsets = offsets.into_boxed_slice();
+    ifd.tile_byte_counts = byte_counts.into_boxed_slice();
+
+    let geo_keys = cogzilla_tiff::GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(3857),
+        ..cogzilla_tiff::GeoKeys::default()
+    };
+    let index = cogzilla_tiff::CogIndex {
+        byte_order: cogzilla_tiff::ByteOrder::Little,
+        is_bigtiff: false,
+        is_georeferenced: true,
+        has_geo_transform: true,
+        has_rpc: false,
+        rpc: None,
+        main_ifd_offset: 8,
+        ifd_offsets: vec![8],
+        gcp_residual_px: None,
+        geo_keys,
+        nodata: None,
+        nodata_f64: None,
+        scales: vec![1.0],
+        offsets: vec![0.0],
+        scales_f64: vec![1.0],
+        offsets_f64: vec![0.0],
+        band_metadata: vec![Vec::new()],
+        band_descriptions: vec![String::new()],
+        color_map: None,
+        ifds: vec![ifd].into(),
+    };
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://high_lat_dem.tif", raw);
+    let cog = OpenedCog::from_index(917_001, "mem://high_lat_dem.tif", index);
+    (store, cog)
+}
+
+#[tokio::test]
+async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
+    // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
+    let tile = TileCoord { z: 8, x: 137, y: 73 };
+    let (store, cog) = make_synthetic_dem_cog(tile);
+
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut gpu_ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
+    #[cfg(feature = "gpu")]
+    if let Some(gpu_arc) = gpu_ctx.gpu.take()
+        && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+    {
+        backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+        gpu_ctx.gpu = Some(Arc::new(backend));
+    }
+    let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    cpu_ctx.gpu = None;
+
+    let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    let cases = [
+        (
+            "curvature_mean",
+            cogzilla_kernel::DemAlgorithm::Curvature {
+                kind: cogzilla_kernel::CurvatureKind::Mean,
+                z_factor: 1.0,
+            },
+            (-1.0e-5f32, 1.0e-5f32),
+        ),
+        (
+            "slope",
+            cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+            (0.0f32, 90.0f32),
+        ),
+        (
+            "hillshade",
+            cogzilla_kernel::DemAlgorithm::Hillshade {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            },
+            (0.0f32, 255.0f32),
+        ),
+    ];
+
+    for (label, algorithm, rescale) in cases {
+        let style = crate::plan::RenderStyle::Dem {
+            band_1based: 1,
+            algorithm,
+            rescale,
+            colormap: ColormapName::Grayscale,
+            math: Some(prog.clone()),
+        };
+        let req = TileDispatch {
+            tile,
+            tile_size: 256,
+            style: &style,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+            unscale: false,
+        };
+
+        let (cpu_bytes, cpu_path) = cpu_ctx
+            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
+        assert_eq!(cpu_bytes.len(), 256 * 256 * 4);
+
+        // Verify the test signal is non-degenerate (not saturated to a single value).
+        let r_min = cpu_bytes.chunks_exact(4).map(|p| p[0]).min().unwrap();
+        let r_max = cpu_bytes.chunks_exact(4).map(|p| p[0]).max().unwrap();
+        assert!(
+            r_max > r_min || (r_min > 10 && r_max < 245),
+            "{label}: expected informative mid-range signal, got [{r_min}, {r_max}]"
+        );
+
+        // Gracefully skip GPU parity check when built without `--features gpu` or no adapter exists.
+        if gpu_ctx.gpu.is_none() {
+            continue;
+        }
+
+        let (gpu_bytes, gpu_path) = gpu_ctx
+            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            gpu_path,
+            crate::plan::RenderPath::Gpu,
+            "{label}: expected GPU dispatch for Dem+expr"
+        );
+        assert_eq!(gpu_bytes.len(), cpu_bytes.len());
+
+        let max_diff = gpu_bytes
+            .iter()
+            .zip(cpu_bytes.iter())
+            .map(|(&g, &c)| g.abs_diff(c))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "{label}: GPU vs CPU max RGBA diff {max_diff} > 2 at ~60°N with expression=b1"
+        );
+    }
+}
