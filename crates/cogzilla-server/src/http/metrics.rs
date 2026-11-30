@@ -311,7 +311,7 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     root.insert("gpu".into(), gpu.unwrap_or(serde_json::Value::Null));
 
     #[cfg(feature = "pgstac")]
-    let pgstac_val = snap.pgstac.map(|s| {
+    let pgstac_val = snap.pgstac.map_or(serde_json::Value::Null, |s| {
         serde_json::json!({
             "pool_size": s.pool_size,
             "pool_available": s.pool_available,
@@ -324,8 +324,8 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
         })
     });
     #[cfg(not(feature = "pgstac"))]
-    let pgstac_val: Option<serde_json::Value> = None;
-    root.insert("pgstac".into(), pgstac_val.unwrap_or(serde_json::Value::Null));
+    let pgstac_val = serde_json::Value::Null;
+    root.insert("pgstac".into(), pgstac_val);
     root.insert("zarr".into(), super::zarr::zarr_stats_json());
     root.insert("pmtiles".into(), super::pmtiles::pmtiles_stats_json());
 
