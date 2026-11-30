@@ -400,3 +400,293 @@ pub fn without_search_options(raw_query: &str, key_norm: impl Fn(&str) -> String
         .collect::<Vec<_>>()
         .join("&")
 }
+
+/// Extract the `rel == "self"` link href from a STAC item JSON document, or `""`.
+pub fn item_self_href(doc: &Value) -> &str {
+    doc.get("links")
+        .and_then(Value::as_array)
+        .and_then(|links| links.iter().find(|l| l["rel"] == "self"))
+        .and_then(|l| l["href"].as_str())
+        .unwrap_or("")
+}
+
+/// Build a [`crate::MosaicItem`] from a STAC item JSON document and its readable asset list.
+pub fn item_mosaic_item(
+    collection: &str,
+    item_id: &str,
+    doc: &Value,
+    readable: &[String],
+    self_href: &str,
+) -> crate::MosaicItem {
+    let assets: std::collections::BTreeMap<String, Value> = doc["assets"]
+        .as_object()
+        .map(|a| {
+            a.iter()
+                .filter(|(name, _)| readable.contains(name))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bbox = doc["bbox"].as_array().and_then(|b| match b.len() {
+        4 => Some([b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?]),
+        6 => Some([b[0].as_f64()?, b[1].as_f64()?, b[3].as_f64()?, b[4].as_f64()?]),
+        _ => None,
+    });
+    crate::MosaicItem {
+        id: item_id.to_string(),
+        collection: Some(collection.to_string()),
+        bbox,
+        assets,
+        self_href: (!self_href.is_empty()).then(|| self_href.to_string()),
+    }
+}
+
+/// Build the JSON body for `GET /collections/{c}/items/{i}/renders`.
+pub fn item_renders_list_doc(host: &str, base: &str, item_id: &str, doc: &Value) -> Value {
+    let renders: serde_json::Map<String, Value> = item_renders(doc)
+        .iter()
+        .map(|r| (r.name.clone(), item_render_json(host, base, item_id, r)))
+        .collect();
+    json!({
+        "renders": renders,
+        "links": [{
+            "href": format!("{host}{base}/renders"),
+            "rel": "self",
+            "type": "application/json",
+            "title": "List STAC Renders metadata"
+        }]
+    })
+}
+
+/// Validate that `assets` is non-empty and every requested asset is in `readable`.
+pub fn validate_item_readable_assets(
+    assets: &[String],
+    readable: &[String],
+) -> Result<(), crate::query_params::ParamError> {
+    if assets.is_empty() {
+        return Err(crate::query_params::ParamError::Missing("assets"));
+    }
+    for asset in assets {
+        let name = asset.split('|').next().unwrap_or(asset);
+        if !readable.iter().any(|r| r == name) {
+            let known: Vec<String> = readable.iter().map(|r| format!("'{r}'")).collect();
+            return Err(crate::query_params::ParamError::NotFoundMsg(format!(
+                "'{name}' is not valid, should be one of [{}]",
+                known.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strip search-only options and parameters this item route ignores before delegating to mosaic routes.
+pub fn filter_item_search_query(
+    raw_query: &str,
+    is_post: bool,
+    rest: &[&str],
+    key_norm: impl Fn(&str) -> String,
+) -> String {
+    let query = without_search_options(raw_query, &key_norm);
+    query
+        .split('&')
+        .filter(|part| {
+            let name = key_norm(part.split('=').next().unwrap_or(part));
+            let name = name.as_str();
+            !CHECKED_PARAMS.contains(&name) || item_route_reads(is_post, rest, name)
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Parse `preview/{w}x{h}.{ext}` when one or both dimensions are zero (delegating to query dims).
+pub fn parse_preview_zero_dims(
+    rest: &[&str],
+    max_part_side: u32,
+) -> Option<(Option<u32>, Option<u32>, String)> {
+    let ["preview", dims] = rest else { return None };
+    let (sides, ext) = dims.split_once('.')?;
+    let (w, h) = sides.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    if (w != 0 && h != 0) || w > max_part_side || h > max_part_side {
+        return None;
+    }
+    Some(((w != 0).then_some(w), (h != 0).then_some(h), format!("preview.{ext}")))
+}
+
+/// Parse `content-bbox` and `content-crs` header strings for titiler-pgstac respelling.
+pub fn parse_respelled_headers(bbox: &str, crs: &str) -> Option<([f64; 4], u16)> {
+    let epsg = if crs.contains("OGC/0/CRS84") || crs.contains("EPSG/0/4326") {
+        4326
+    } else if let Some(rest) = crs.split("EPSG/0/").nth(1) {
+        rest.trim_end_matches(['>', ' ']).parse::<u16>().ok()?
+    } else {
+        return None;
+    };
+    let numbers: Vec<f64> = bbox.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    match numbers[..] {
+        [w, s, e, n] => Some(([w, s, e, n], epsg)),
+        _ => None,
+    }
+}
+
+/// Parse per-asset `|bidx=` / `|expression=` options for `/collections/{c}/items/{i}/...`.
+#[allow(clippy::type_complexity)]
+pub fn check_item_asset_options(
+    rest: &[&str],
+    pairs: &[(String, String)],
+) -> Result<Option<(Vec<(String, Vec<u16>)>, Vec<u16>)>, crate::query_params::ParamError> {
+    use crate::query_params::{ParamError, parse_assets_raw};
+    if item_preview_route(rest) || matches!(rest, ["statistics"]) {
+        return Ok(None);
+    }
+    let mut specs = parse_assets_raw(pairs)?;
+    let mut dropped = false;
+    if let Some((name, _, _)) = specs.iter().find(|(_, _, expr)| expr.is_some()) {
+        if !matches!(rest, ["point", _]) {
+            return Err(ParamError::BadRequest(format!(
+                "assets={name}|expression= is not supported on this item route yet; use `expression`"
+            )));
+        }
+        for (_, indexes, _expr) in specs.iter_mut().filter(|(_, _, expr)| expr.is_some()) {
+            dropped |= indexes.take().is_some();
+        }
+    }
+    if !dropped && specs.iter().all(|(_, indexes, _)| indexes.is_none()) {
+        return Ok(None);
+    }
+    let by_asset = matches!(rest, ["info" | "info.geojson" | "asset_statistics"] | ["point", _]);
+    if specs.len() > 1 && !by_asset {
+        return Err(ParamError::BadRequest(
+            "`|bidx=` on several assets is not supported on this item route yet".into(),
+        ));
+    }
+    let own: Vec<u16> = pairs
+        .iter()
+        .filter(|(k, _)| k == "bidx")
+        .flat_map(|(_, v)| v.split(','))
+        .filter_map(|b| b.trim().parse().ok())
+        .collect();
+    Ok(Some((
+        specs
+            .into_iter()
+            .filter_map(|(name, indexes, _)| indexes.map(|i| (name, i)))
+            .collect(),
+        own,
+    )))
+}
+
+/// Mutate a `/stac` JSON response in-place to match titiler-pgstac's item response shapes.
+#[allow(clippy::too_many_arguments)]
+pub fn fixup_item_json_doc(
+    sub: &[&str],
+    extent: Option<([f64; 4], i64, i64)>,
+    pairs: &[(String, String)],
+    doc: &mut Value,
+    apply_point_math: impl FnOnce(&mut Value, &[(String, String)]) -> Result<(), String>,
+    apply_point_expr: impl FnOnce(&str, &[Value], &[String]) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String>,
+) -> Result<(), String> {
+    let strip = |assets: Option<&mut serde_json::Map<String, Value>>| {
+        for info in assets.into_iter().flat_map(|m| m.values_mut()) {
+            if let Some(info) = info.as_object_mut() {
+                for key in ["minzoom", "maxzoom", "wgs84_bounds"] {
+                    info.remove(key);
+                }
+            }
+        }
+    };
+    match sub {
+        ["info"] => strip(doc.as_object_mut()),
+        ["info.geojson"] => {
+            strip(doc.get_mut("properties").and_then(Value::as_object_mut));
+            if let Some(([w, s, e, n], _, _)) = extent {
+                doc["bbox"] = json!([w, s, e, n]);
+                doc["geometry"] = json!({
+                    "type": "Polygon",
+                    "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+                });
+            }
+        }
+        ["point", _] => {
+            if let Some(names) = doc.get_mut("band_names").and_then(Value::as_array_mut) {
+                for (i, name) in names.iter_mut().enumerate() {
+                    *name = json!(format!("b{}", i + 1));
+                }
+            }
+            apply_point_math(doc, pairs)?;
+            if let Some(expression) = crate::query_params::request_expression(pairs) {
+                let values = doc["values"].as_array().cloned().unwrap_or_default();
+                let descriptions: Vec<String> = doc["band_descriptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d.as_str().map(str::to_string))
+                    .collect();
+                let (values, names, described) = apply_point_expr(expression, &values, &descriptions)?;
+                doc["values"] = json!(values);
+                doc["band_names"] = json!(names);
+                doc["band_descriptions"] = json!(described);
+            }
+        }
+        [_, "tilejson.json"] => {
+            if let Some((wgs84, minzoom, maxzoom)) = extent {
+                doc["bounds"] = json!(wgs84);
+                if crate::query_params::query_value(pairs, "minzoom").is_none() {
+                    doc["minzoom"] = json!(minzoom);
+                }
+                if crate::query_params::query_value(pairs, "maxzoom").is_none() {
+                    doc["maxzoom"] = json!(maxzoom);
+                }
+                let minzoom_val = doc["minzoom"].clone();
+                doc["center"] = json!([
+                    (wgs84[0] + wgs84[2]) / 2.0,
+                    (wgs84[1] + wgs84[3]) / 2.0,
+                    minzoom_val
+                ]);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Check whether an item request should be delegated to the search mosaic routes (array output,
+/// asset math, or per-asset band selection across multiple assets).
+pub fn is_item_picture_by_asset(
+    rest: &[&str],
+    pairs: &[(String, String)],
+    has_bbox_ext: impl Fn(&str) -> bool,
+    has_wxh_ext: impl Fn(&str) -> bool,
+) -> bool {
+    let picture = match rest {
+        ["tiles", "WebMercatorQuad", _, _, _] => true,
+        ["bbox", seg] => has_bbox_ext(seg),
+        ["bbox", _, dims]
+            if matches!(
+                crate::query_params::parse_path_size(dims, pairs),
+                Ok(((_, _, _, false), Some(_)))
+            ) =>
+        {
+            return true;
+        }
+        ["bbox", _, dims] => has_wxh_ext(dims),
+        _ => false,
+    };
+    if !picture {
+        return false;
+    }
+    let format = rest
+        .last()
+        .and_then(|last| last.rsplit_once('.'))
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.contains(','))
+        .or_else(|| {
+            crate::query_params::query_value(pairs, "format")
+                .or_else(|| crate::query_params::query_value(pairs, "f"))
+        });
+    if matches!(format, Some("npy" | "tif" | "tiff")) {
+        return true;
+    }
+    let Ok(specs) = crate::query_params::parse_assets_raw(pairs) else { return false };
+    specs.iter().any(|(_, _, expr)| expr.is_some())
+        || (specs.len() > 1 && specs.iter().any(|(_, idx, _)| idx.is_some()))
+}

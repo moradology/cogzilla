@@ -1,0 +1,603 @@
+//! Portable (WASM-safe) TMS, CRS extent, polygon-mask, zonal statistics, and mosaic planning
+//! helpers shared by pgSTAC routes.
+
+use std::collections::BTreeMap;
+
+use cogzilla_catalog::catalog::CatalogScene;
+use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_catalog::point_expr::Program;
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_raster::Affine2D;
+use cogzilla_tms::{TileMatrixDef, TmsDef};
+use cogzilla_zonal::PolygonMask;
+use serde_json::{Value, json};
+
+use crate::zonal_grid::{Bins, GridShape, StatsOptions, band_statistics, shape_cover_counts};
+
+use super::warp_math::AssetSpec;
+
+/// Closed WGS84 GeoJSON Polygon for `[west, south, east, north]`.
+fn wgs84_bbox_polygon(b: [f64; 4]) -> Value {
+    json!({
+        "type": "Polygon",
+        "coordinates": [[[b[0], b[1]], [b[0], b[3]], [b[2], b[3]], [b[2], b[1]], [b[0], b[1]]]]
+    })
+}
+
+/// Convert an EPSG:3857 `[min_x, min_y, max_x, max_y]` bounding box to a closed WGS84 GeoJSON Polygon.
+pub fn bbox_3857_to_wgs84_polygon(bbox: [f64; 4]) -> Value {
+    let (w, s) = mercator_to_lonlat_deg(bbox[0], bbox[1]);
+    let (e, n) = mercator_to_lonlat_deg(bbox[2], bbox[3]);
+    wgs84_bbox_polygon([w, s, e, n])
+}
+
+/// The Web Mercator tile's outline in WGS84 as a GeoJSON polygon.
+pub fn tile_polygon_wgs84(tile: TileCoord) -> Value {
+    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    bbox_3857_to_wgs84_polygon([min_x, min_y, max_x, max_y])
+}
+
+/// WGS84 GeoJSON polygon covering a tile in any built-in TileMatrixSet.
+pub fn tms_tile_polygon_wgs84(
+    tms_def: &TmsDef,
+    matrix: &TileMatrixDef,
+    x: u32,
+    y: u32,
+) -> Option<Value> {
+    let [min_x, min_y, max_x, max_y] = tms_def.tile_bounds_for_matrix(matrix, x, y, 0.0, 256)?;
+    if tms_def.epsg == 4326 {
+        return Some(wgs84_bbox_polygon([
+            min_x.clamp(-180.0, 180.0),
+            min_y.clamp(-90.0, 90.0),
+            max_x.clamp(-180.0, 180.0),
+            max_y.clamp(-90.0, 90.0),
+        ]));
+    }
+    let dst_crs = tms_def.crs_model().ok()?;
+    let (mut w, mut s, mut e, mut n) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    const STEPS: usize = 8;
+    for i in 0..=STEPS {
+        let f = i as f64 / STEPS as f64;
+        let px_x = min_x + f * (max_x - min_x);
+        let px_y = min_y + f * (max_y - min_y);
+        for (px, py) in [(px_x, min_y), (px_x, max_y), (min_x, px_y), (max_x, px_y)] {
+            let (lon, lat) = dst_crs.to_lonlat_deg(px, py);
+            if lon.is_finite() && lat.is_finite() {
+                w = w.min(lon);
+                e = e.max(lon);
+                s = s.min(lat);
+                n = n.max(lat);
+            }
+        }
+    }
+    for &pole_lat in &[90.0_f64, -90.0_f64] {
+        let (px, py) = dst_crs.from_lonlat_deg(0.0, pole_lat);
+        if px.is_finite()
+            && py.is_finite()
+            && px >= min_x
+            && px <= max_x
+            && py >= min_y
+            && py <= max_y
+        {
+            w = -180.0;
+            e = 180.0;
+            if pole_lat > 0.0 {
+                n = 90.0;
+            } else {
+                s = -90.0;
+            }
+        }
+    }
+    if !w.is_finite() || !s.is_finite() || !e.is_finite() || !n.is_finite() {
+        return None;
+    }
+    Some(wgs84_bbox_polygon([
+        w.clamp(-180.0, 180.0),
+        s.clamp(-90.0, 90.0),
+        e.clamp(-180.0, 180.0),
+        n.clamp(-90.0, 90.0),
+    ]))
+}
+
+/// Compute `tileMatrixSetLimits` JSON entries for a non-WebMercator TMS.
+pub fn tms_tile_limits(
+    tms_def: &TmsDef,
+    minzoom: i64,
+    maxzoom: i64,
+    bounds: [f64; 4],
+) -> Vec<Value> {
+    let lo = minzoom.clamp(0, 30);
+    let hi = maxzoom.clamp(0, 30);
+    tms_def
+        .matrices
+        .iter()
+        .filter_map(|m| {
+            let z = m.id.parse::<i64>().ok()?;
+            if !(lo..=hi).contains(&z) {
+                return None;
+            }
+            let (c0, c1, r0, r1) = tms_def.tile_limits_for_wgs84_bounds(m, bounds);
+            Some(json!({
+                "tileMatrix": m.id,
+                "minTileRow": r0,
+                "maxTileRow": r1,
+                "minTileCol": c0,
+                "maxTileCol": c1,
+            }))
+        })
+        .collect()
+}
+
+/// Clamp `(minzoom, maxzoom)` and compute fallback WGS84 bounds for a non-WebMercator TMS TileJSON.
+pub fn tms_tilejson_extent(
+    tms_def: &TmsDef,
+    minzoom: i64,
+    maxzoom: i64,
+    has_meta_bounds: bool,
+    mut bounds: [f64; 4],
+    bbox_to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Option<[f64; 4]>,
+) -> (i64, i64, [f64; 4]) {
+    let tms_min = tms_def
+        .matrices
+        .iter()
+        .filter_map(|m| m.id.parse::<i64>().ok())
+        .min()
+        .unwrap_or(0);
+    let tms_max = tms_def
+        .matrices
+        .iter()
+        .filter_map(|m| m.id.parse::<i64>().ok())
+        .max()
+        .unwrap_or(24);
+    let minzoom = minzoom.clamp(tms_min, tms_max);
+    let maxzoom = maxzoom.clamp(minzoom, tms_max);
+    if !has_meta_bounds {
+        if tms_def.epsg == 4326 {
+            bounds = [-180.0, -90.0, 180.0, 90.0];
+        } else if let Some(m0) = tms_def.matrices.first()
+            && let Ok(crs) = tms_def.crs_model()
+        {
+            let x0 = m0.origin_x;
+            let y1 = m0.origin_y;
+            let x1 = x0 + m0.cell_size * (m0.tile_width as f64) * (m0.matrix_width as f64);
+            let y0 = y1 - m0.cell_size * (m0.tile_height as f64) * (m0.matrix_height as f64);
+            if let Some(wgs) = bbox_to_wgs84([x0, y0, x1, y1], &crs) {
+                bounds = [
+                    wgs[0].clamp(-180.0, 180.0),
+                    wgs[1].clamp(-90.0, 90.0),
+                    wgs[2].clamp(-180.0, 180.0),
+                    wgs[3].clamp(-90.0, 90.0),
+                ];
+            }
+        }
+    }
+    (minzoom, maxzoom, bounds)
+}
+
+/// Compute `(wgs84, mercator, minzoom, maxzoom)` for a projected grid (21 edge samples, rio-tiler rule).
+pub fn grid_extent_wgs84_mercator(
+    crs: &CrsModel,
+    bounds: [f64; 4],
+    width: f64,
+    height: f64,
+    edge_pts: &[(f64, f64)],
+) -> ([f64; 4], Option<[f64; 4]>, i64, i64) {
+    let lonlat: Vec<(f64, f64)> = edge_pts.iter().map(|&(x, y)| crs.to_lonlat_deg(x, y)).collect();
+    let span = |pts: &[(f64, f64)]| -> Option<[f64; 4]> {
+        if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+            return None;
+        }
+        Some(pts.iter().fold(
+            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            |a, p| [a[0].min(p.0), a[1].min(p.1), a[2].max(p.0), a[3].max(p.1)],
+        ))
+    };
+    let wgs84 = span(&lonlat).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+    let merc_pts: Vec<(f64, f64)> = if matches!(crs, CrsModel::Epsg3857) {
+        edge_pts.to_vec()
+    } else {
+        lonlat.iter().map(|&(lon, lat)| lonlat_deg_to_mercator(lon, lat)).collect()
+    };
+    let mercator = span(&merc_pts);
+    let pixel_to_crs = Affine2D {
+        a: (bounds[2] - bounds[0]) / width,
+        b: 0.0,
+        c: bounds[0],
+        d: 0.0,
+        e: -(bounds[3] - bounds[1]) / height,
+        f: bounds[3],
+    };
+    let (minzoom, maxzoom) =
+        crs.web_mercator_zoom_range(&pixel_to_crs, width as u32, height as u32, 1.0);
+    (wgs84, mercator, i64::from(minzoom), i64::from(maxzoom))
+}
+
+/// Project a WGS84 [`PolygonMask`] onto pixel coordinates of a grid over `bounds`.
+pub fn rings_on_grid(
+    mask: &PolygonMask,
+    bounds: [f64; 4],
+    (width, height): (usize, usize),
+    mercator: bool,
+) -> GridShape {
+    let (dx, dy) = (
+        (bounds[2] - bounds[0]) / width as f64,
+        (bounds[3] - bounds[1]) / height as f64,
+    );
+    let on_grid = |&(lon, lat): &(f64, f64)| {
+        let (across, up) = if mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) };
+        ((across - bounds[0]) / dx, (bounds[3] - up) / dy)
+    };
+    GridShape {
+        polygons: mask
+            .polygons
+            .iter()
+            .map(|p| p.iter().map(|r| r.iter().map(on_grid).collect()).collect())
+            .collect(),
+        lines: mask.lines.iter().map(|l| l.iter().map(on_grid).collect()).collect(),
+        points: mask.points.iter().map(on_grid).collect(),
+    }
+}
+
+/// Burn a WGS84 [`PolygonMask`] onto a grid, returning per-pixel hit counts (`scale = 1`).
+pub fn burn_polygon_counts(
+    mask: &PolygonMask,
+    bounds: [f64; 4],
+    out: (usize, usize),
+    mercator: bool,
+) -> Result<Vec<u32>, String> {
+    let shape = rings_on_grid(mask, bounds, out, mercator);
+    shape_cover_counts(&shape, out.0, out.1, 1)
+}
+
+/// Burn a WGS84 [`PolygonMask`] onto a grid using GDAL's all-touched rule.
+pub fn burn_polygon_mask(
+    mask: &PolygonMask,
+    bounds: [f64; 4],
+    out: (usize, usize),
+    mercator: bool,
+) -> Result<Vec<bool>, String> {
+    Ok(burn_polygon_counts(mask, bounds, out, mercator)?
+        .into_iter()
+        .map(|n| n > 0)
+        .collect())
+}
+
+/// Histogram options for a float32 band (matching numpy's float32 `linspace` edges).
+pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> StatsOptions {
+    let mut out = opts.clone();
+    let Bins::Count(count) = opts.bins else { return out };
+    if count == 0 {
+        return out;
+    }
+    let edges: Vec<f64> = match opts.range {
+        Some((lo, hi)) => (0..=count)
+            .map(|i| f64::from((lo + (hi - lo) * i as f64 / count as f64) as f32))
+            .collect(),
+        None => {
+            let (lo, hi) = band
+                .iter()
+                .filter(|v| v.is_finite())
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+                    (lo.min(v as f32), hi.max(v as f32))
+                });
+            if lo >= hi || lo.is_nan() || hi.is_nan() {
+                return out;
+            }
+            let step = (hi - lo) / count as f32;
+            (0..=count)
+                .map(|i| f64::from(if i == count { hi } else { i as f32 * step + lo }))
+                .collect()
+        }
+    };
+    out.bins = Bins::Edges(edges);
+    out
+}
+
+/// Mask and compute per-band zonal statistics over planes given a [`GridShape`] and [`StatsOptions`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_band_statistics_from_planes(
+    mut canvas: Vec<Vec<f64>>,
+    descriptions: &[String],
+    rings: &GridShape,
+    width: usize,
+    height: usize,
+    opts: &StatsOptions,
+    cover_scale: usize,
+    single: bool,
+) -> Result<Value, String> {
+    let inside = shape_cover_counts(rings, width, height, 1)?;
+    let cells = (cover_scale * cover_scale) as f32;
+    let coverage: Vec<f32> = shape_cover_counts(rings, width, height, cover_scale)?
+        .iter()
+        .map(|c| *c as f32 / cells)
+        .collect();
+    let mut out = serde_json::Map::new();
+    for (n, (band, description)) in canvas.iter_mut().zip(descriptions).enumerate() {
+        for (v, hit) in band.iter_mut().zip(&inside) {
+            if *hit == 0 {
+                *v = f64::NAN;
+            }
+        }
+        let stats = if single {
+            band_statistics(band, &coverage, description, &float32_bins(opts, band))
+        } else {
+            band_statistics(band, &coverage, description, opts)
+        };
+        out.insert(format!("b{}", n + 1), stats);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Whether a mosaic request must be composited via planes rather than the single-pass renderer.
+pub fn wants_planes_mosaic(
+    expr_raw: Option<&str>,
+    selection: Option<Selection>,
+    assets: &[AssetSpec],
+    max_assets_per_scene: usize,
+) -> bool {
+    let plain = |a: &AssetSpec| a.expression.is_none() && a.indexes.as_ref().is_none_or(|i| i == &[1]);
+    selection.is_some_and(Selection::by_last_band)
+        || expr_raw.is_some_and(|e| e.contains(';'))
+        || match assets {
+            [one] => match (&one.expression, &one.indexes) {
+                (Some(own), _) => expr_raw.is_some() || own.contains(';'),
+                (None, Some(indexes)) => expr_raw.is_some() || !matches!(indexes.len(), 1 | 3),
+                (None, None) => false,
+            },
+            several => {
+                several.len() > max_assets_per_scene
+                    || !several.iter().all(plain)
+                    || (several.len() == 2 && expr_raw.is_none())
+            }
+        }
+}
+
+/// Whether planes band math can parse every expression of the request.
+pub fn planes_read_all_exprs(expr_raw: Option<&String>, assets: &[AssetSpec]) -> bool {
+    let reads = |e: &String| Program::parse(e, usize::from(u16::MAX)).is_ok_and(|p| p.plain());
+    expr_raw.is_none_or(reads) && assets.iter().all(|a| a.expression.as_ref().is_none_or(reads))
+}
+
+/// Validate single-pass renderer asset constraints and return `(override_expr, override_bidx)`.
+pub fn validate_renderer_assets(
+    expr_raw: Option<&str>,
+    selection: Option<Selection>,
+    assets: &[AssetSpec],
+    max_assets_per_scene: usize,
+) -> Result<(Option<String>, Option<Vec<u16>>), String> {
+    let unsupported = |what: &str| format!("{what} is not supported by the renderer");
+    if assets.len() > max_assets_per_scene {
+        return Err(unsupported(&format!("more than {max_assets_per_scene} assets per item")));
+    }
+    if selection.is_some_and(Selection::by_last_band) {
+        return Err(unsupported("pixel_selection by the last band"));
+    }
+    match assets {
+        [one] => {
+            if let Some(expression) = &one.expression {
+                if expr_raw.is_some() {
+                    return Err(unsupported("an `expression` on top of an asset's own expression"));
+                }
+                if expression.contains(';') {
+                    return Err(unsupported("an asset expression with several results"));
+                }
+                Ok((Some(expression.clone()), None))
+            } else if let Some(indexes) = &one.indexes {
+                if expr_raw.is_some() {
+                    return Err(unsupported("an `expression` over bands chosen with `bidx`"));
+                }
+                if !matches!(indexes.len(), 1 | 3) {
+                    return Err(unsupported("`bidx` with a number of bands other than one or three"));
+                }
+                Ok((None, Some(indexes.clone())))
+            } else {
+                Ok((None, None))
+            }
+        }
+        several => {
+            let plain =
+                |a: &AssetSpec| a.expression.is_none() && a.indexes.as_ref().is_none_or(|i| i == &[1]);
+            if !several.iter().all(plain) {
+                return Err(unsupported("options other than `bidx=1` when several assets are given"));
+            }
+            Ok((None, None))
+        }
+    }
+}
+
+/// Convert raw item fields into a [`CatalogScene`] with asset hrefs resolved relative to `self_href`.
+pub fn mosaic_item_assets_to_catalog_scene(
+    id: &str,
+    collection: Option<&str>,
+    bbox: Option<[f64; 4]>,
+    raw_assets: &BTreeMap<String, Value>,
+    self_href: Option<&str>,
+) -> CatalogScene {
+    let mut assets = BTreeMap::new();
+    for (name, val) in raw_assets {
+        if let Some(raw_href) = val.get("href").and_then(Value::as_str) {
+            let resolved = match self_href {
+                Some(base) if !base.is_empty() => crate::stac::resolve_href(base, raw_href),
+                _ => raw_href.to_string(),
+            };
+            assets.insert(name.clone(), resolved);
+        }
+    }
+    CatalogScene {
+        id: Some(id.to_string()),
+        collection: collection.map(str::to_string),
+        bbox_wgs84: bbox,
+        assets,
+    }
+}
+
+/// Parse non-WebMercator TMS tile address `(z, x, y)`.
+/// Returns `Err("z" | "x")` for invalid integer path segments, `Ok(None)` when out-of-grid.
+pub fn parse_tms_tile_addr(
+    tms_def: &'static TmsDef,
+    zs: &str,
+    xs: &str,
+    y: u32,
+) -> Result<Option<(&'static TileMatrixDef, u32, u32)>, &'static str> {
+    let _z = zs.parse::<i32>().map_err(|_| "z")?;
+    let x = xs.parse::<u32>().map_err(|_| "x")?;
+    let Some(m) = tms_def.matrix_by_id(zs) else { return Ok(None) };
+    if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
+        return Ok(None);
+    }
+    Ok(Some((m, x, y)))
+}
+
+/// Validate `pixel_selection` + `quality_expr` pairing.
+/// Returns `Err((is_422_validation, message))`.
+pub fn parse_pixel_selection_with_quality(
+    raw_sel: Option<&str>,
+    quality_expr: Option<&str>,
+) -> Result<Option<Selection>, (bool, String)> {
+    let selection = match raw_sel {
+        None => None,
+        Some(name) => match Selection::parse(name) {
+            Some(Selection::First) => None,
+            Some(method) => Some(method),
+            None => {
+                return Err((
+                    true,
+                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'medoid', 'quality_high', 'quality_low', 'p1'..'p99', or 'percentile_1'..'percentile_99'".into(),
+                ));
+            }
+        },
+    };
+    if quality_expr.is_some() {
+        if selection.is_none_or(|s| !s.accepts_quality_expr()) {
+            let name = selection.map_or_else(|| "first".into(), Selection::name);
+            return Err((
+                false,
+                format!("quality_expr requires pixel_selection=quality_high or quality_low (got {name})"),
+            ));
+        }
+    } else if let Some(method) = selection
+        && method.requires_quality_expr()
+    {
+        return Err((
+            false,
+            format!("pixel_selection={} requires ?quality_expr=...", method.name()),
+        ));
+    }
+    Ok(selection)
+}
+
+/// Pad a degenerate (point or axis-aligned line) WGS84 bbox slightly so zonal grids have non-zero area.
+pub fn pad_degenerate_wgs84_bbox(wgs_b: &mut [f64; 4]) {
+    if wgs_b[2] <= wgs_b[0] {
+        wgs_b[0] -= 1e-4;
+        wgs_b[2] += 1e-4;
+    }
+    if wgs_b[3] <= wgs_b[1] {
+        wgs_b[1] -= 1e-4;
+        wgs_b[3] += 1e-4;
+    }
+}
+
+/// Reproject a part bbox from `(given_crs, given_epsg)` through WGS84 to `(drawn_crs, drawn_epsg)`.
+/// Returns `Ok(None)` when a posted mask covers a zero-area point/line (HTTP 204).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_part_bboxes(
+    bbox: [f64; 4],
+    given_epsg: u16,
+    given_crs: &CrsModel,
+    drawn_epsg: u16,
+    drawn_crs: &CrsModel,
+    has_mask: bool,
+    to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], String>,
+    reproj_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], String>,
+) -> Result<Option<([f64; 4], [f64; 4])>, String> {
+    let corners = |b: [f64; 4], to: fn(f64, f64) -> (f64, f64)| {
+        let ((w, s), (e, n)) = (to(b[0], b[1]), to(b[2], b[3]));
+        [w, s, e, n]
+    };
+    let in_degrees = match given_epsg {
+        4326 => bbox,
+        3857 => corners(bbox, mercator_to_lonlat_deg),
+        _ => to_wgs84(bbox, given_crs)?,
+    };
+    const MERCATOR_EDGE: f64 = 85.051_128_78;
+    if drawn_epsg == 3857
+        && given_epsg != 3857
+        && (in_degrees[1] < -MERCATOR_EDGE || in_degrees[3] > MERCATOR_EDGE)
+    {
+        return Err("the box reaches past the edge of Web Mercator, 85.05 degrees north or south".into());
+    }
+    let out_bbox = if drawn_epsg == given_epsg {
+        bbox
+    } else {
+        match drawn_epsg {
+            4326 => in_degrees,
+            3857 => corners(in_degrees, lonlat_deg_to_mercator),
+            _ => reproj_wgs84(in_degrees, drawn_crs)?,
+        }
+    };
+    if out_bbox.iter().any(|c| !c.is_finite()) || out_bbox[0] >= out_bbox[2] || out_bbox[1] >= out_bbox[3] {
+        if has_mask && out_bbox.iter().all(|c| c.is_finite()) && (out_bbox[0] == out_bbox[2] || out_bbox[1] == out_bbox[3]) {
+            return Ok(None);
+        }
+        return Err("the box has no area in the coordinate system asked for".into());
+    }
+    Ok(Some((in_degrees, out_bbox)))
+}
+
+/// Resolve `(bounds, epsg)` for an item `bbox` route's `Content-Bbox` / `Content-Crs` headers.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_item_bbox_placed(
+    bbox: [f64; 4],
+    coord_crs_raw: Option<&str>,
+    dst_crs_raw: Option<&str>,
+    parse_crs: impl Fn(&str) -> Option<(CrsModel, u16)>,
+    to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Option<[f64; 4]>,
+    reproj_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Option<[f64; 4]>,
+) -> Option<([f64; 4], u16)> {
+    let parse_sys = |raw: Option<&str>, default: (CrsModel, u16)| match raw {
+        None => Some(default),
+        Some(s) => parse_crs(s),
+    };
+    let (given_crs, given_epsg) = parse_sys(coord_crs_raw, (CrsModel::Geographic, 4326))?;
+    let (drawn_crs, drawn_epsg) = parse_sys(dst_crs_raw, (given_crs.clone(), given_epsg))?;
+    let bounds = if given_epsg == drawn_epsg {
+        bbox
+    } else {
+        let wgs_bbox = to_wgs84(bbox, &given_crs)?;
+        if drawn_epsg == 4326 { wgs_bbox } else { reproj_wgs84(wgs_bbox, &drawn_crs)? }
+    };
+    if bounds.iter().any(|c| !c.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+        return None;
+    }
+    Some((bounds, drawn_epsg))
+}
+
+/// Convert `(x, y)` in `coord_crs` to WGS84 `(lon, lat)` degrees.
+pub fn coords_in_degrees(
+    coord_crs_3857: bool,
+    coord_crs: Option<&CrsModel>,
+    raw_coord_crs: Option<&str>,
+    x: f64,
+    y: f64,
+    parse_crs: impl FnOnce(&str) -> Option<(CrsModel, u16)>,
+) -> Result<(f64, f64), String> {
+    let (lon, lat) = if coord_crs_3857 {
+        mercator_to_lonlat_deg(x, y)
+    } else if let Some(crs) = coord_crs {
+        crs.to_lonlat_deg(x, y)
+    } else if let Some(raw) = raw_coord_crs {
+        let (crs, epsg) = parse_crs(raw).ok_or_else(|| {
+            format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase())
+        })?;
+        if epsg == 4326 { (x, y) } else { crs.to_lonlat_deg(x, y) }
+    } else {
+        (x, y)
+    };
+    if !lon.is_finite() || !lat.is_finite() {
+        return Err("coordinates are outside the domain of coord_crs".into());
+    }
+    Ok((lon, lat))
+}

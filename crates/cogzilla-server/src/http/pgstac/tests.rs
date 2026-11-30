@@ -1,4 +1,7 @@
 use super::*;
+use crate::http::zonal;
+use cogzilla_pgstac::query_params::request_expression;
+use cogzilla_pgstac::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
 use crate::http::item_stack_names;
 
@@ -1916,4 +1919,57 @@ fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred(
     assert!(!wants_planes(&pq, &q));
     assert!(!planes_read_all(&pq, &q));
 }
+
+#[test]
+fn pgstac_catalog_single_item_bypass_resolves_relative_hrefs() {
+    use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
+    let mut assets = std::collections::BTreeMap::new();
+    assets.insert("red".into(), json!({"href": "B04.tif"}));
+    assets.insert("nir".into(), json!({"href": "https://example.com/B08.tif"}));
+    let item = MosaicItem {
+        id: "item-1".into(),
+        collection: Some("sentinel-2".into()),
+        bbox: Some([-122.5, 37.7, -122.3, 37.8]),
+        assets,
+        self_href: Some("https://stac.example.com/items/scene/item.json".into()),
+    };
+    let cat = PgStacCatalog::from_items(Arc::new(vec![item]));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let scenes = rt.block_on(cat.query_scenes_3857_async(&CatalogQuery::default())).unwrap();
+    assert_eq!(scenes.len(), 1);
+    assert_eq!(scenes[0].id.as_deref(), Some("item-1"));
+    assert_eq!(scenes[0].collection.as_deref(), Some("sentinel-2"));
+    assert_eq!(scenes[0].assets.get("red").map(String::as_str), Some("https://stac.example.com/items/scene/B04.tif"));
+    assert_eq!(scenes[0].assets.get("nir").map(String::as_str), Some("https://example.com/B08.tif"));
+}
+
+#[test]
+fn pgstac_catalog_compositing_constraints_disable_early_exit() {
+    let base = PgStacCatalog::from_items(Arc::new(vec![]));
+    assert!(base.effective_limits().exitwhenfull);
+    assert!(base.effective_limits().skipcovered);
+    assert!(base.allows_coverage_grid());
+
+    let median = PgStacCatalog::from_items(Arc::new(vec![]))
+        .with_compositing_constraints(Selection::Median, false);
+    assert!(!median.effective_limits().exitwhenfull);
+    assert!(!median.effective_limits().skipcovered);
+    assert!(!median.allows_coverage_grid());
+
+    let with_nodata = PgStacCatalog::from_items(Arc::new(vec![]))
+        .with_compositing_constraints(Selection::First, true);
+    assert!(!with_nodata.effective_limits().exitwhenfull);
+    assert!(!with_nodata.effective_limits().skipcovered);
+    assert!(!with_nodata.allows_coverage_grid());
+}
+
+#[test]
+fn pgstac_catalog_bbox_3857_polygon_is_closed_wgs84_ring() {
+    let poly = bbox_3857_to_wgs84_polygon([0.0, 0.0, 1_000_000.0, 1_000_000.0]);
+    assert_eq!(poly["type"], "Polygon");
+    let ring = poly["coordinates"][0].as_array().unwrap();
+    assert_eq!(ring.len(), 5);
+    assert_eq!(ring[0], ring[4]);
+}
+
 

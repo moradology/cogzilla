@@ -1,0 +1,549 @@
+//! Mosaic metadata document builders and parameter parsers for titiler-pgstac routes
+//! (WMTS, TileJSON, OGC Tilesets, `/info`, statistics GeoJSON assembly, and temporal window registration).
+
+use serde_json::{Value, json};
+
+use crate::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
+use crate::search_meta::{
+    bounding_box, encoded_query, info_links, is_doc_negotiation_param, quote_plus, render_wmts_xml,
+    search_json, unknown_asset_message,
+};
+use crate::{MosaicItem, PgStac, PgStacError, SearchRecord};
+
+/// Parsed WMTS request ready to render as XML.
+#[derive(Debug, Clone)]
+pub struct WmtsParsed {
+    pub tile_format: String,
+    pub media_type: &'static str,
+    pub use_epsg: bool,
+    pub layers: Vec<(String, String, (i64, i64))>,
+}
+
+/// Validate and parse WMTS parameters and assemble the layer list, then render XML.
+#[allow(clippy::too_many_arguments)]
+pub fn build_wmts_xml(
+    host: &str,
+    base: &str,
+    raw_query: &str,
+    title: &str,
+    bounds: [f64; 4],
+    minzoom: i64,
+    maxzoom: i64,
+    default_layers: Vec<(String, String)>,
+    pairs: &[(String, String)],
+    query_key_norm: impl Fn(&str) -> String,
+) -> Result<String, ParamError> {
+    const TMS: &str = "WebMercatorQuad";
+    let of_tiles: Vec<(String, String)> =
+        pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
+    if tile_bounds_error(&of_tiles).is_some() {
+        return Err(ParamError::BadRequest(
+            "a parameter of the tiles this document describes is not valid".into(),
+        ));
+    }
+    let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
+    let media_type = match tile_format {
+        "png" | "pngraw" => "image/png",
+        "jpeg" => "image/jpeg",
+        "jpg" => "image/jpg",
+        "webp" => "image/webp",
+        "npy" => "application/x-binary",
+        "tif" | "tiff" => "image/tiff; application=geotiff",
+        "jp2" => {
+            return Err(ParamError::BadRequest(format!(
+                "tile_format={tile_format} is not supported on pgSTAC routes (use png, pngraw, jpg, jpeg, webp, tif, tiff or npy)"
+            )));
+        }
+        _ => {
+            return Err(ParamError::invalid(
+                "query",
+                "tile_format",
+                "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'",
+            ));
+        }
+    };
+    let use_epsg = match query_value(pairs, "use_epsg").map(parse_bool_strict) {
+        None => false,
+        Some(Some(b)) => b,
+        Some(None) => {
+            return Err(ParamError::invalid(
+                "query",
+                "use_epsg",
+                "Input should be a valid boolean",
+            ));
+        }
+    };
+    let mut zoom_override = None;
+    for (_, v) in pairs.iter().filter(|(k, _)| k == "zooms") {
+        let parsed = v.split_once("::").and_then(|(tms, range)| {
+            let (lo, hi) = range.split_once(',')?;
+            Some((tms, lo.trim().parse::<i64>().ok()?, hi.trim().parse::<i64>().ok()?))
+        });
+        match parsed {
+            Some((TMS, lo, hi)) => zoom_override = Some((lo, hi)),
+            Some(_) => {}
+            None => {
+                return Err(ParamError::invalid(
+                    "query",
+                    "zooms",
+                    "Value error, invalid zooms: expected tileMatrixSetId::minzoom,maxzoom",
+                ));
+            }
+        }
+    }
+
+    let mut layers: Vec<(String, String, (i64, i64))> = default_layers
+        .into_iter()
+        .map(|(name, qs)| {
+            let qs: Vec<&str> = qs
+                .split('&')
+                .filter(|kv| kv.split_once('=').is_none_or(|(k, _)| query_key_norm(k) != "tilesize"))
+                .collect();
+            (name, qs.join("&"), (minzoom, maxzoom))
+        })
+        .collect();
+    const NOT_TILE_PARAMS: [&str; 10] = [
+        "tile_format", "use_epsg", "tilesize", "zooms", "service", "request", "acceptversions",
+        "sections", "updatesequence", "acceptformats",
+    ];
+    if query_value(pairs, "assets").is_some() {
+        let qs: Vec<String> = pairs
+            .iter()
+            .filter(|(k, _)| !NOT_TILE_PARAMS.contains(&k.to_ascii_lowercase().as_str()))
+            .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
+            .collect();
+        layers.push(("default".into(), qs.join("&"), zoom_override.unwrap_or((minzoom, maxzoom))));
+    }
+    if layers.is_empty() {
+        return Err(ParamError::BadRequest(
+            "Could not find any valid layers in metadata or construct one from Query Parameters."
+                .into(),
+        ));
+    }
+
+    Ok(render_wmts_xml(
+        host,
+        base,
+        raw_query,
+        title,
+        bounds,
+        tile_format,
+        media_type,
+        use_epsg,
+        &layers,
+    ))
+}
+
+/// Build the JSON body for `GET {base}/tiles/{tms}`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tileset_doc(
+    host: &str,
+    base: &str,
+    tms: &str,
+    crs_uri: &str,
+    limits: Vec<Value>,
+    bounds: [f64; 4],
+    pairs: &[(String, String)],
+) -> Value {
+    let qs = encoded_query(pairs);
+    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
+    json!({
+        "title": format!("tileset tiled using {tms} TileMatrixSet"),
+        "dataType": "map",
+        "crs": crs_uri,
+        "links": [
+            { "href": format!("{host}{base}/tiles/{tms}"), "rel": "self", "type": "application/json", "title": format!("Tileset tiled using {tms} TileMatrixSet") },
+            { "href": with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D")), "rel": "tile", "templated": true, "title": "Templated link for retrieving Raster tiles" },
+            { "href": format!("{host}/tileMatrixSets/{tms}"), "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": format!("Definition of '{tms}' tileMatrixSet") },
+            { "href": with_qs(format!("{host}{base}/{tms}/map.html")), "rel": "data", "type": "text/html", "title": format!("Map viewer for '{tms}' tileMatrixSet") }
+        ],
+        "tileMatrixSetLimits": limits,
+        "boundingBox": bounding_box(bounds),
+        "accessConstraints": "unclassified"
+    })
+}
+
+/// Build the JSON body for `GET {base}/tiles`.
+pub fn build_tilesets_doc<'a>(
+    host: &str,
+    base: &str,
+    tms_entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    bounds: [f64; 4],
+    pairs: &[(String, String)],
+) -> Value {
+    let qs = encoded_query(pairs);
+    let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
+    let list: Vec<Value> = tms_entries
+        .into_iter()
+        .map(|(tms, crs_uri)| {
+            json!({
+                "title": format!("tileset tiled using {tms} TileMatrixSet"),
+                "dataType": "map",
+                "crs": crs_uri,
+                "links": [
+                    { "href": with_qs(format!("{host}{base}/tiles/{tms}")), "rel": "self", "type": "application/json", "title": format!("Tileset tiled using {tms} TileMatrixSet") },
+                    { "href": with_qs(format!("{host}{base}/tiles/{tms}/%7Bz%7D/%7Bx%7D/%7By%7D")), "rel": "tile", "title": "Templated link for retrieving Raster tiles" },
+                    { "href": format!("{host}/tileMatrixSets/{tms}"), "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme", "type": "application/json", "title": format!("Definition of '{tms}' tileMatrixSet") }
+                ],
+                "boundingBox": bounding_box(bounds),
+                "accessConstraints": "unclassified"
+            })
+        })
+        .collect();
+    json!({ "tilesets": list })
+}
+
+/// Build the TileJSON 3.0.0 document for `GET {base}/{tms}/tilejson.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tilejson_doc(
+    host: &str,
+    base: &str,
+    tms: &str,
+    minzoom: i64,
+    maxzoom: i64,
+    bounds: [f64; 4],
+    pairs: &[(String, String)],
+) -> Value {
+    let dropped = ["tilematrixsetid", "tile_format", "tile_scale", "minzoom", "maxzoom"];
+    let mut qs: Vec<String> = pairs
+        .iter()
+        .filter(|(k, v)| {
+            !dropped.contains(&k.to_ascii_lowercase().as_str()) && !is_doc_negotiation_param(k, v)
+        })
+        .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
+        .collect();
+    if query_value(pairs, "tilesize").is_none() {
+        qs.push("tilesize=512".to_string());
+    }
+    let ext = match query_value(pairs, "tile_format") {
+        Some(f) if !f.is_empty() => format!(".{f}"),
+        _ => String::new(),
+    };
+    let tiles = format!("{host}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
+    let mut out = serde_json::Map::new();
+    out.insert("tilejson".into(), json!("3.0.0"));
+    out.insert("version".into(), json!("1.0.0"));
+    out.insert("scheme".into(), json!("xyz"));
+    out.insert("tiles".into(), json!([tiles]));
+    out.insert("minzoom".into(), json!(minzoom));
+    out.insert("maxzoom".into(), json!(maxzoom));
+    out.insert("bounds".into(), json!(bounds));
+    out.insert(
+        "center".into(),
+        json!([(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, minzoom]),
+    );
+    out.insert("raster_layers".into(), json!({}));
+    Value::Object(out)
+}
+
+/// Build the JSON body for `GET {base}/info`.
+pub fn build_info_doc(host: &str, base: &str, rec: &SearchRecord) -> Value {
+    let mut search = search_json(rec);
+    if let (true, Some(obj)) = (base.starts_with("/collections/"), search.as_object_mut()) {
+        obj.remove("_where");
+        obj.remove("orderby");
+    }
+    json!({ "search": search, "links": info_links(host, base, rec) })
+}
+
+/// Assemble one GeoJSON Feature with `statistics`, preserved properties, optional `used_assets`,
+/// and optional `id`/`bbox` fields in titiler-pgstac's key order.
+pub fn build_statistics_feature(
+    feature: &Value,
+    posted_geom: Option<&Value>,
+    stats: Value,
+    used_assets: Option<Vec<String>>,
+    copy_id_bbox: bool,
+) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("statistics".into(), stats);
+    for (k, v) in feature.get("properties").and_then(Value::as_object).into_iter().flatten() {
+        if k != "statistics" && k != "used_assets" {
+            properties.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(used) = used_assets {
+        properties.insert("used_assets".into(), json!(used));
+    }
+    let mut one = serde_json::Map::new();
+    one.insert("type".into(), json!("Feature"));
+    one.insert("geometry".into(), posted_geom.unwrap_or(&feature["geometry"]).clone());
+    one.insert("properties".into(), Value::Object(properties));
+    if copy_id_bbox {
+        for key in ["id", "bbox"] {
+            if let Some(v) = feature.get(key).filter(|v| !v.is_null()) {
+                one.insert(key.into(), v.clone());
+            }
+        }
+    }
+    Value::Object(one)
+}
+
+/// Wrap computed statistics features into either a single `Feature` or a `FeatureCollection`.
+pub fn build_statistics_response(mut out: Vec<Value>, single: bool) -> Value {
+    if single {
+        out.pop().unwrap_or(Value::Null)
+    } else {
+        json!({ "type": "FeatureCollection", "features": out })
+    }
+}
+
+/// Resolve each requested asset's href on a [`MosaicItem`], returning a 404 [`ParamError`] on unknown asset.
+pub fn resolve_asset_hrefs<'a>(
+    item: &MosaicItem,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, ParamError> {
+    names
+        .into_iter()
+        .map(|name| {
+            item.asset_href(name)
+                .map(|h| h.into_owned())
+                .ok_or_else(|| ParamError::NotFoundMsg(unknown_asset_message(name, item)))
+        })
+        .collect()
+}
+
+/// Register a derived temporal-window search in pgSTAC (cached by `twin|{hash}|{datetime}`).
+pub async fn register_temporal_window_search(
+    pg: &PgStac,
+    rec: &SearchRecord,
+    datetime: &str,
+) -> Result<String, PgStacError> {
+    let mut s_obj = rec.search.as_object().cloned().unwrap_or_default();
+    s_obj.insert("datetime".into(), Value::String(datetime.to_string()));
+    let key = format!("twin|{}|{datetime}", rec.hash);
+    let win_rec = pg
+        .register_search_cached(&key, &Value::Object(s_obj), &rec.metadata)
+        .await?;
+    Ok(win_rec.hash.clone())
+}
+
+/// Validated raw mosaic query fields (independent of `cogzilla-kernel` / `cogzilla-catalog`).
+pub struct ValidatedMosaicRaw {
+    pub assets: Vec<(String, Option<Vec<u16>>, Option<String>)>,
+    pub asset_as_band: bool,
+    pub limits: crate::SearchLimits,
+    pub lookup: crate::Lookup,
+}
+
+/// Validate the pure query-parameter portion of `check_mosaic_query`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_mosaic_query_raw(
+    has_assets: bool,
+    has_percentile_rescale: bool,
+    buffer: f32,
+    unscale: bool,
+    first_non_own_error: Option<&str>,
+    pairs: &[(String, String)],
+    max_assets_per_item: usize,
+    is_valid_colormap: impl Fn(&str) -> bool,
+) -> Result<ValidatedMosaicRaw, ParamError> {
+    if !has_assets {
+        return Err(ParamError::Missing("assets"));
+    }
+    if let Some(map) = query_value(pairs, "colormap")
+        && !map.is_empty()
+        && !map.trim_start().starts_with(['{', '['])
+    {
+        return Err(ParamError::BadRequest("Could not parse the colormap value.".into()));
+    }
+    if let Some(err) = crate::query_params::validate_colormap_name(pairs, is_valid_colormap) {
+        return Err(err);
+    }
+    if let Some(e) = first_non_own_error {
+        return Err(crate::query_params::classify_parse_error(e));
+    }
+    if has_percentile_rescale {
+        return Err(ParamError::BadRequest(
+            "rescale=auto / percentile rescale is not supported on multi-scene pgSTAC mosaic routes; supply numeric min,max".into(),
+        ));
+    }
+    for flag in ["unscale", "return_mask"] {
+        if query_value(pairs, flag).is_some_and(|v| parse_bool_strict(v).is_none()) {
+            return Err(ParamError::invalid("query", flag, "Input should be a valid boolean"));
+        }
+    }
+    let assets = crate::query_params::parse_assets_raw(pairs)?;
+    if assets.is_empty() {
+        return Err(ParamError::Missing("assets"));
+    }
+    let asset_as_band = match query_value(pairs, "asset_as_band") {
+        None => false,
+        Some(v) => parse_bool_strict(v)
+            .ok_or_else(|| ParamError::invalid("query", "asset_as_band", "Input should be a valid boolean"))?,
+    };
+    if assets.len() > max_assets_per_item {
+        return Err(ParamError::BadRequest(format!(
+            "at most {max_assets_per_item} assets per item are supported, got {}",
+            assets.len()
+        )));
+    }
+    if buffer > 0.0 {
+        return Err(ParamError::BadRequest("parameter 'buffer' is for tiles".into()));
+    }
+    if unscale && assets.len() > 1 {
+        return Err(ParamError::BadRequest(
+            "parameter 'unscale' is not supported with more than one asset yet".into(),
+        ));
+    }
+    Ok(ValidatedMosaicRaw {
+        assets,
+        asset_as_band,
+        limits: crate::query_params::parse_limits(pairs)?,
+        lookup: crate::query_params::parse_lookup(pairs)?,
+    })
+}
+
+/// Query pgSTAC items across all temporal windows, disabling early-exit for non-`First` windows.
+/// Returns `Ok(None)` when the footprint rule (`is_intersection`) finds no coverage (HTTP 204).
+#[allow(clippy::too_many_arguments)]
+pub async fn query_temporal_window_items(
+    pg: &PgStac,
+    windows: &[(String, bool)],
+    geometry: &Value,
+    base_limits: crate::SearchLimits,
+    asset_names: &[String],
+    grid: Option<crate::SampleGrid>,
+    lookup: crate::Lookup,
+    is_intersection: bool,
+    referenced_epochs: &[usize],
+) -> Result<Option<Vec<std::sync::Arc<Vec<MosaicItem>>>>, PgStacError> {
+    let mut per_win = Vec::with_capacity(windows.len());
+    for (search_hash, is_first) in windows {
+        let mut lim = base_limits;
+        let win_grid = if *is_first {
+            grid
+        } else {
+            lim.exitwhenfull = false;
+            lim.skipcovered = false;
+            None
+        };
+        let items = pg
+            .items_for_pixels(geometry, search_hash, lim, asset_names, win_grid, lookup)
+            .await?;
+        per_win.push(items);
+    }
+    let empty = if is_intersection {
+        referenced_epochs
+            .iter()
+            .any(|&ep| per_win.get(ep - 1).is_none_or(|v| v.is_empty()))
+    } else {
+        referenced_epochs
+            .iter()
+            .all(|&ep| per_win.get(ep - 1).is_none_or(|v| v.is_empty()))
+    };
+    if empty {
+        return Ok(None);
+    }
+    Ok(Some(per_win))
+}
+
+/// Collect `(item_name, asset_hrefs)` per temporal window, optionally failing on missing assets.
+#[allow(clippy::type_complexity)]
+pub fn extract_window_scenes(
+    per_win_items: &[std::sync::Arc<Vec<MosaicItem>>],
+    asset_names: &[String],
+    max_scenes: usize,
+    strict_assets: bool,
+) -> Result<Vec<Vec<(String, Vec<String>)>>, String> {
+    per_win_items
+        .iter()
+        .map(|items| {
+            let mut scenes = Vec::with_capacity(items.len().min(max_scenes));
+            for item in items.iter().take(max_scenes) {
+                match resolve_asset_hrefs(item, asset_names.iter().map(String::as_str)) {
+                    Ok(hrefs) => scenes.push((crate::search_meta::item_name(item), hrefs)),
+                    Err(_) if strict_assets => {
+                        return Err(format!(
+                            "missing requested asset on item '{}'",
+                            crate::search_meta::item_name(item)
+                        ));
+                    }
+                    Err(_) => continue,
+                }
+            }
+            Ok(scenes)
+        })
+        .collect()
+}
+
+/// Collect all asset hrefs across temporal windows for freshness checks.
+pub fn collect_window_hrefs(
+    per_win_items: &[std::sync::Arc<Vec<MosaicItem>>],
+    asset_names: &[String],
+    max_scenes: usize,
+) -> Vec<String> {
+    per_win_items
+        .iter()
+        .flat_map(|items| items.iter().take(max_scenes))
+        .filter_map(|it| resolve_asset_hrefs(it, asset_names.iter().map(String::as_str)).ok())
+        .flatten()
+        .collect()
+}
+
+/// Register derived pgSTAC searches for every temporal window datetime.
+pub async fn register_temporal_windows(
+    pg: &PgStac,
+    rec: &SearchRecord,
+    datetimes: &[&str],
+) -> Result<Vec<String>, PgStacError> {
+    let mut hashes = Vec::with_capacity(datetimes.len());
+    for dt in datetimes {
+        hashes.push(register_temporal_window_search(pg, rec, dt).await?);
+    }
+    Ok(hashes)
+}
+
+/// Pure path/format/size/query error check for `/collections/{c}/items/{i}/...` before DB lookup.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_item_path_errors(
+    is_post: bool,
+    rest: &[&str],
+    pairs: &[(String, String)],
+    pq_errors: &[String],
+    is_known_tms: impl Fn(&str) -> bool,
+    parse_y_ext: impl Fn(&str) -> Option<(u32, Option<&str>)>,
+    decode_seg: impl Fn(&str) -> String,
+) -> Option<ParamError> {
+    let unknown_tms = |tms: &str| {
+        (!is_known_tms(tms))
+            .then(|| ParamError::invalid("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
+    };
+    let of_path = match rest {
+        ["tiles", tms, zs, xs, ys] => unknown_tms(tms).or_else(|| match parse_y_ext(ys) {
+            None => Some(ParamError::invalid("path", "y", "Input should be a valid integer")),
+            Some((y, ext)) => crate::query_params::parse_zxy_raw(zs, xs, y)
+                .err()
+                .or_else(|| crate::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))),
+        }),
+        ["tiles", tms] | [tms, "tilejson.json" | "map.html"] => unknown_tms(tms),
+        ["point", at] => crate::query_params::parse_point_coords(&decode_seg(at)).err(),
+        ["bbox", _, dims] => match crate::query_params::parse_path_size(dims, pairs) {
+            Err(e @ ParamError::Invalid { .. }) => Some(e),
+            _ => crate::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
+        },
+        ["preview", dims] => crate::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
+        [one] if one.starts_with("preview.") => crate::query_params::validate_format_ext(one.strip_prefix("preview.")),
+        _ => None,
+    };
+    of_path.or_else(|| {
+        pq_errors.iter().find_map(|e| {
+            let name = crate::query_params::error_parameter(e)
+                .filter(|name| crate::item_meta::item_route_reads(is_post, rest, name))?;
+            if matches!(name, "max_size" | "width" | "height") {
+                let unread = pairs
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == name)
+                    .is_some_and(|(_, v)| !crate::query_params::py_whole(v));
+                let static_name = match name {
+                    "max_size" => "max_size",
+                    "width" => "width",
+                    _ => "height",
+                };
+                return unread.then(|| ParamError::invalid("query", static_name, "Input should be a valid value"));
+            }
+            e.starts_with("invalid ").then(|| crate::query_params::classify_parse_error(e))
+        })
+    })
+}
