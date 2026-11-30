@@ -159,9 +159,10 @@ fn widened_accumulate_fixed<const K: usize>(sl: &[f32], base: usize, stride: usi
     let mut col = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
         let off = base + j * stride;
-        let row: &[f32; K] = sl[off..off + K].try_into().unwrap();
-        for k in 0..K {
-            col[k] += row[k] * wyj;
+        if let Some(row) = sl[off..].first_chunk::<K>() {
+            for k in 0..K {
+                col[k] += row[k] * wyj;
+            }
         }
     }
     let mut acc = 0.0f32;
@@ -184,11 +185,12 @@ fn widened_accumulate_fixed_nan<const K: usize>(
     let mut colw = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
         let off = base + j * stride;
-        let row: &[f32; K] = sl[off..off + K].try_into().unwrap();
-        for k in 0..K {
-            let ok = !row[k].is_nan();
-            col[k] += if ok { row[k] * wyj } else { 0.0 };
-            colw[k] += if ok { wyj } else { 0.0 };
+        if let Some(row) = sl[off..].first_chunk::<K>() {
+            for k in 0..K {
+                let ok = !row[k].is_nan();
+                col[k] += if ok { row[k] * wyj } else { 0.0 };
+                colw[k] += if ok { wyj } else { 0.0 };
+            }
         }
     }
     let mut sum = 0.0f32;
@@ -1050,16 +1052,19 @@ fn h_pass_fixed_nan<const K: usize>(
     for (px, (out, wout)) in hs_row.iter_mut().zip(hw_row.iter_mut()).enumerate() {
         if col_ok[px] {
             let off = (cols.start[px] - gc0) as usize;
-            let a: &[f32; K] = seg[off..off + K].try_into().unwrap();
-            let b: &[f32; K] = cols.taps_padded(px).try_into().unwrap();
-            let (mut acc, mut wacc) = (0.0f32, 0.0f32);
-            for k in 0..K {
-                let ok = !a[k].is_nan();
-                acc += if ok { a[k] * b[k] } else { 0.0 };
-                wacc += if ok { b[k] } else { 0.0 };
+            if let (Some(a), Some(b)) = (
+                seg[off..].first_chunk::<K>(),
+                cols.taps_padded(px).first_chunk::<K>(),
+            ) {
+                let (mut acc, mut wacc) = (0.0f32, 0.0f32);
+                for k in 0..K {
+                    let ok = !a[k].is_nan();
+                    acc += if ok { a[k] * b[k] } else { 0.0 };
+                    wacc += if ok { b[k] } else { 0.0 };
+                }
+                *out = acc;
+                *wout = wacc;
             }
-            *out = acc;
-            *wout = wacc;
         }
     }
 }

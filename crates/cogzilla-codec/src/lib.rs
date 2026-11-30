@@ -1977,7 +1977,9 @@ fn apply_rgba_alpha_if_present(
         return;
     }
     let (before, rest) = bands.split_at_mut(alpha_idx);
-    let (alpha_band, after) = rest.split_first_mut().unwrap();
+    let Some((alpha_band, after)) = rest.split_first_mut() else {
+        return;
+    };
     for b in before.iter_mut().chain(after.iter_mut()) {
         apply_alpha_data_to_band(b, &alpha_band.data);
     }

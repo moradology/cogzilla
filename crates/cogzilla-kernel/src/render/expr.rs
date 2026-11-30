@@ -510,18 +510,22 @@ pub fn render_expr_vm<const N: usize>(
     let inv_range = 255.0 / range;
     let min_val = style.rescale_min;
 
-    let single_bands: Vec<Option<SingleBlockRef<'_>>> =
+    let single_bands: Vec<SingleBlockRef<'_>> =
         if all_clean && matches!(style.resample, ResampleMode::Bilinear | ResampleMode::Nearest) {
-            srcs[..nb].iter().map(SingleBlockRef::from_source).collect()
+            srcs[..nb]
+                .iter()
+                .map(SingleBlockRef::from_source)
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
-    let all_single = !single_bands.is_empty() && single_bands.iter().all(|s| s.is_some());
+    let all_single = !single_bands.is_empty();
     let nearest_x_idxs: Vec<[usize; N]> = if all_single && style.resample == ResampleMode::Nearest {
         if let CoordPlan::Separable1D { u, .. } = plan {
             single_bands
                 .iter()
-                .map(|b| b.unwrap().precompute_nearest_x(u))
+                .map(|b| b.precompute_nearest_x(u))
                 .collect()
         } else {
             Vec::new()
@@ -554,9 +558,7 @@ pub fn render_expr_vm<const N: usize>(
                 {
                     let vy = v[py];
                     for b in 0..nb {
-                        single_bands[b]
-                            .unwrap()
-                            .sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
+                        single_bands[b].sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
                     }
                     return;
                 }
@@ -579,7 +581,7 @@ pub fn render_expr_vm<const N: usize>(
                 {
                     let vy = v[py];
                     for b in 0..nb {
-                        single_bands[b].unwrap().sample_nearest_row_f32(
+                        single_bands[b].sample_nearest_row_f32(
                             &nearest_x_idxs[b],
                             vy,
                             &mut band_rows[b],

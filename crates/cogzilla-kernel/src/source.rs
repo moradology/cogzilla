@@ -57,10 +57,12 @@ impl<'a> BandSource<'a> {
         grid_h: u32,
         blocks: &'a [Option<&'a DecodedBand>],
     ) -> Self {
-        let expected_blocks = grid_w
+        let Some(expected_blocks) = grid_w
             .checked_mul(grid_h)
             .and_then(|n| usize::try_from(n).ok())
-            .expect("BandSource::new: grid_w * grid_h overflows");
+        else {
+            panic!("BandSource::new: grid_w * grid_h overflows");
+        };
         assert!(
             blocks.len() == expected_blocks,
             "BandSource::new: blocks.len() ({}) != grid_w * grid_h ({} * {} = {})",

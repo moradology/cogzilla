@@ -530,17 +530,27 @@ impl IfdBuilder {
     }
 }
 
-fn backpatch_u64s(buf: &mut [u8], at: u64, elem_bytes: usize, values: &[u64]) {
+fn backpatch_u64s(
+    buf: &mut [u8],
+    at: u64,
+    elem_bytes: usize,
+    values: &[u64],
+) -> Result<(), cogzilla_codec::CodecError> {
     let start = at as usize;
     for (idx, &v) in values.iter().enumerate() {
         let pos = start + idx * elem_bytes;
         if elem_bytes == 8 {
             buf[pos..pos + 8].copy_from_slice(&v.to_le_bytes());
         } else {
-            let v32 = u32::try_from(v).expect("Classic TIFF offset/bytecount exceeded u32::MAX");
+            let v32 = u32::try_from(v).map_err(|_| {
+                cogzilla_codec::CodecError::Unsupported(
+                    "Classic TIFF offset/bytecount exceeded u32::MAX".into(),
+                )
+            })?;
             buf[pos..pos + 4].copy_from_slice(&v32.to_le_bytes());
         }
     }
+    Ok(())
 }
 
 /// Build the `GeoKeyDirectory` `[u16; 16]` for `epsg`.
@@ -898,6 +908,7 @@ fn write_geotiff_placed_with_options(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     let effective = downgrade_unsupported_compression(options);
+    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_with_options
     try_write_geotiff_placed_with_options(spec, pixel_size, corner, effective, write_pixels)
         .expect("geotiff compression")
 }
@@ -948,8 +959,11 @@ fn try_write_geotiff_placed_with_options(
         if options.overviews && (spec.width > ts || spec.height > ts) {
             let mut prev_w = spec.width;
             let mut prev_h = spec.height;
-            let mut prev_data: &[u8] = &raw_pixels;
             while prev_w > ts || prev_h > ts {
+                let prev_data: &[u8] = match overview_buffers.last() {
+                    Some((_, _, buf)) => buf.as_slice(),
+                    None => &raw_pixels,
+                };
                 let next_w = prev_w.div_ceil(2).max(1);
                 let next_h = prev_h.div_ceil(2).max(1);
                 let next_buf = downsample_2x_raw(
@@ -965,7 +979,6 @@ fn try_write_geotiff_placed_with_options(
                 overview_buffers.push((next_w, next_h, next_buf));
                 prev_w = next_w;
                 prev_h = next_h;
-                prev_data = &overview_buffers.last().unwrap().2;
             }
         }
 
@@ -1063,8 +1076,8 @@ fn try_write_geotiff_placed_with_options(
         Ok(())
     })?;
 
-    backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets);
-    backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts);
+    backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets)?;
+    backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts)?;
     let _ = (plane_stride_hint(spec), row_stride_hint(spec));
     Ok(out.freeze())
 }
@@ -1130,6 +1143,7 @@ where
     F: FnMut(u32, u32, u16, &mut [u8]),
 {
     let effective = downgrade_unsupported_compression(options);
+    #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_tiled_with_options
     try_write_geotiff_tiled_with_options(spec, effective, fill_tile)
         .expect("geotiff tiled compression")
 }
@@ -1257,8 +1271,8 @@ where
 
             let patches = &patches_per_level[level];
             debug_assert_eq!(offsets.len(), patches.count);
-            backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets);
-            backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts);
+            backpatch_u64s(&mut out, patches.offsets_at, patches.elem_bytes, &offsets)?;
+            backpatch_u64s(&mut out, patches.counts_at, patches.elem_bytes, &counts)?;
         }
         Ok(())
     })?;
@@ -1283,6 +1297,8 @@ fn downsample_2x_raw(
     let src_plane_px = src_w * src_h;
     let dst_plane_px = dst_w * dst_h;
 
+    let (src_c4, _) = src.as_chunks::<4>();
+    let (src_c8, _) = src.as_chunks::<8>();
     let read_f64 = |idx: usize| -> f64 {
         let off = idx * bw;
         match sample {
@@ -1290,12 +1306,12 @@ fn downsample_2x_raw(
             GeoTiffSample::I8 => f64::from(src[off] as i8),
             GeoTiffSample::U16 => f64::from(u16::from_le_bytes([src[off], src[off + 1]])),
             GeoTiffSample::I16 => f64::from(i16::from_le_bytes([src[off], src[off + 1]])),
-            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(src[off..off + 4].try_into().unwrap())),
-            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(src[off..off + 4].try_into().unwrap())),
-            GeoTiffSample::U64 => u64::from_le_bytes(src[off..off + 8].try_into().unwrap()) as f64,
-            GeoTiffSample::I64 => i64::from_le_bytes(src[off..off + 8].try_into().unwrap()) as f64,
-            GeoTiffSample::F32 => f64::from(f32::from_le_bytes(src[off..off + 4].try_into().unwrap())),
-            GeoTiffSample::F64 => f64::from_le_bytes(src[off..off + 8].try_into().unwrap()),
+            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(src_c4[idx])),
+            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(src_c4[idx])),
+            GeoTiffSample::U64 => u64::from_le_bytes(src_c8[idx]) as f64,
+            GeoTiffSample::I64 => i64::from_le_bytes(src_c8[idx]) as f64,
+            GeoTiffSample::F32 => f64::from(f32::from_le_bytes(src_c4[idx])),
+            GeoTiffSample::F64 => f64::from_le_bytes(src_c8[idx]),
         }
     };
     let write_f64 = |dst: &mut [u8], idx: usize, v: f64| {
@@ -1362,7 +1378,8 @@ pub fn is_geotiff_compressed(bytes: &[u8]) -> bool {
     let u64_at = |at: usize| {
         bytes
             .get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(u64::from_le_bytes)
     };
     let Some(magic) = bytes.get(..4) else {
         return false;
@@ -1438,8 +1455,10 @@ fn write_geotiff_placed(
         .map(|band| (pixel_off + band * strip_bytes) as u64)
         .collect();
     let counts = vec![strip_bytes as u64; n_strips];
-    backpatch_u64s(&mut buf, patches.offsets_at, patches.elem_bytes, &offsets);
-    backpatch_u64s(&mut buf, patches.counts_at, patches.elem_bytes, &counts);
+    #[allow(clippy::expect_used)] // invariant: Classic TIFF fast path fits strip offsets/bytecounts in u32::MAX
+    backpatch_u64s(&mut buf, patches.offsets_at, patches.elem_bytes, &offsets)
+        .and_then(|()| backpatch_u64s(&mut buf, patches.counts_at, patches.elem_bytes, &counts))
+        .expect("invariant: Classic TIFF strip offsets/bytecounts fit in u32");
     let _ = (n_extra, nodata_count);
 
     write_pixels(&mut buf);
@@ -1691,11 +1710,14 @@ pub fn retype_f32_geotiff_with_options(
         let in_bytes = bands_us.checked_mul(pixels)?.checked_mul(src_bytes_per_sample)?;
         let start = *ifd.tile_offsets.first()? as usize;
         let samples = tif.get(start..start.checked_add(in_bytes)?)?;
-        return Some(write_geotiff_placed_with_options(
+        let (samples_f64, _) = samples.as_chunks::<8>();
+        let (samples_f32, _) = samples.as_chunks::<4>();
+        let effective = downgrade_unsupported_compression(options);
+        return try_write_geotiff_placed_with_options(
             &spec,
             pixel_size,
             corner,
-            options,
+            effective,
             |buf| {
                 write_typed_sample_stream(
                     buf,
@@ -1709,22 +1731,16 @@ pub fn retype_f32_geotiff_with_options(
                     mask_index_of,
                     |i| {
                         if is_f64 {
-                            let off = i * 8;
-                            f64::from_le_bytes(samples[off..off + 8].try_into().unwrap())
+                            f64::from_le_bytes(samples_f64[i])
                         } else {
-                            let off = i * 4;
-                            f64::from(f32::from_le_bytes([
-                                samples[off],
-                                samples[off + 1],
-                                samples[off + 2],
-                                samples[off + 3],
-                            ]))
+                            f64::from(f32::from_le_bytes(samples_f32[i]))
                         }
                     },
                     &prepare,
                 );
             },
-        ));
+        )
+        .ok();
     }
 
     // General path: decode any compressed / tiled / Predictor source via `cogzilla-codec`.
@@ -1765,11 +1781,12 @@ pub fn retype_f32_geotiff_with_options(
         }
     }
 
-    Some(write_geotiff_placed_with_options(
+    let effective = downgrade_unsupported_compression(options);
+    try_write_geotiff_placed_with_options(
         &spec,
         pixel_size,
         corner,
-        options,
+        effective,
         |buf| {
             write_typed_sample_stream(
                 buf,
@@ -1791,7 +1808,8 @@ pub fn retype_f32_geotiff_with_options(
                 &prepare,
             );
         },
-    ))
+    )
+    .ok()
 }
 
 /// Write a band-major CHW `f64` array directly as an uncompressed GeoTIFF in `kind`
