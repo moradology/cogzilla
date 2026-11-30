@@ -686,21 +686,15 @@ impl SceneCatalog for InMemoryCatalog {
     }
 }
 
-fn parse_bbox4_val(v: &serde_json::Value) -> Option<[f64; 4]> {
-    let arr = v.as_array()?;
-    let coords = match arr.len() {
-        4 => [arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?, arr[3].as_f64()?],
-        6 => [arr[0].as_f64()?, arr[1].as_f64()?, arr[3].as_f64()?, arr[4].as_f64()?],
-        _ => return None,
-    };
-    coords.iter().all(|x| x.is_finite()).then_some(coords)
+pub(crate) fn parse_bbox4(v: &serde_json::Value) -> Option<[f64; 4]> {
+    cogzilla_parquet::geoparquet::parse_bbox_json(v)
 }
 
 fn parse_entry_bbox(obj: &serde_json::Value) -> Option<[f64; 4]> {
-    if let Some(bb) = obj.get("bbox_3857").and_then(parse_bbox4_val) {
+    if let Some(bb) = obj.get("bbox_3857").and_then(parse_bbox4) {
         return Some(bb);
     }
-    if let Some(bb) = obj.get("bbox").and_then(parse_bbox4_val) {
+    if let Some(bb) = obj.get("bbox").and_then(parse_bbox4) {
         return Some(wgs84_bbox_to_3857(bb));
     }
     None
@@ -836,7 +830,7 @@ impl MosaicJsonCatalog {
                 [-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT]
             }
             Some(v) => {
-                let b = parse_bbox4_val(v).ok_or_else(|| {
+                let b = parse_bbox4(v).ok_or_else(|| {
                     "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
                         .to_string()
                 })?;

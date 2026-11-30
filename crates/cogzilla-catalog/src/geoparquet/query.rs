@@ -1,0 +1,915 @@
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
+use cogzilla_raster::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+
+use crate::CatalogError;
+use crate::catalog::{CatalogQuery, CatalogScene};
+use crate::cql2::{
+    ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue,
+    summary_from_parquet_stats,
+};
+use crate::datetime::{DatetimeRange, NS_PER_DAY};
+
+use super::decode::{
+    AssetSchema, decode_datetime_intervals_column, decoded_column_to_row_values,
+    extract_row_assets, polys_bbox,
+};
+use super::partitions::check_child_uri_allowed;
+use super::{
+    GeoparquetCatalog, MAX_CONCURRENT_FOOTER_OPENS, MAX_SCAN_LIMIT, OpenedPartition,
+    PartitionSource, QUERY_CACHE_CAP,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct QueryCacheKey {
+    min_x_mm: i64,
+    min_y_mm: i64,
+    max_x_mm: i64,
+    max_y_mm: i64,
+    cols: u32,
+    rows: u32,
+    mercator: bool,
+    assets: Vec<String>,
+    datetime: Option<DatetimeRange>,
+    collections: Vec<String>,
+    filter_canonical: Option<String>,
+    scan_limit: usize,
+    sort_by_datetime: bool,
+    epoch: u64,
+}
+
+struct SortedSceneCandidate {
+    ts_ns: Option<i128>,
+    seq: usize,
+    scene: CatalogScene,
+    polys: Option<Vec<Polygon>>,
+}
+
+impl SortedSceneCandidate {
+    #[inline]
+    fn order_key(&self) -> (Reverse<Option<i128>>, usize) {
+        (Reverse(self.ts_ns), self.seq)
+    }
+}
+
+impl PartialEq for SortedSceneCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.order_key() == other.order_key()
+    }
+}
+
+impl Eq for SortedSceneCandidate {}
+
+impl PartialOrd for SortedSceneCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortedSceneCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
+pub(super) struct BoundedQueryCache {
+    order: VecDeque<QueryCacheKey>,
+    map: HashMap<QueryCacheKey, Vec<CatalogScene>>,
+}
+
+impl BoundedQueryCache {
+    pub(super) fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &QueryCacheKey) -> Option<Vec<CatalogScene>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: QueryCacheKey, val: Vec<CatalogScene>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
+            e.insert(val);
+            return;
+        }
+        while self.map.len() >= QUERY_CACHE_CAP
+            && let Some(old) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
+impl GeoparquetCatalog {
+    pub async fn query_wgs84(
+        &self,
+        wgs84_bbox: [f64; 4],
+        grid: Option<SampleGrid>,
+    ) -> Result<Vec<String>, CatalogError> {
+        let scenes = self
+            .query_scenes_wgs84_with_opts(wgs84_bbox, grid, &CatalogQuery::default())
+            .await?;
+        let wanted = &self.opts.assets;
+        Ok(scenes
+            .into_iter()
+            .filter_map(|s| s.resolve_hrefs(wanted, true).and_then(|mut v| v.drain(..).next()))
+            .collect())
+    }
+
+    pub async fn query_scenes_wgs84_with_opts(
+        &self,
+        wgs84_bbox: [f64; 4],
+        grid: Option<SampleGrid>,
+        q: &CatalogQuery,
+    ) -> Result<Vec<CatalogScene>, CatalogError> {
+        let dt_range = q
+            .datetime
+            .as_deref()
+            .map(DatetimeRange::parse)
+            .transpose()
+            .map_err(CatalogError::BadRequest)?;
+        self.query_scenes_wgs84_with_opts_and_range(wgs84_bbox, grid, q, dt_range)
+            .await
+    }
+
+    pub(super) async fn query_scenes_wgs84_with_opts_and_range(
+        &self,
+        wgs84_bbox: [f64; 4],
+        grid: Option<SampleGrid>,
+        q: &CatalogQuery,
+        dt_range: Option<DatetimeRange>,
+    ) -> Result<Vec<CatalogScene>, CatalogError> {
+        let [west, south, east, north] = wgs84_bbox;
+        if !(west <= east
+            && south <= north
+            && [west, south, east, north].iter().all(|v| v.is_finite()))
+        {
+            return Ok(Vec::new());
+        }
+
+        let eff_assets: Vec<String> = if q.assets.is_empty() {
+            self.opts.assets.clone()
+        } else {
+            q.assets.clone()
+        };
+        let eff_collections: Vec<String> = if q.collections.is_empty() {
+            self.opts.collections.clone()
+        } else {
+            q.collections.clone()
+        };
+        let eff_scan_limit = q
+            .scan_limit
+            .unwrap_or(self.opts.scan_limit)
+            .clamp(1, MAX_SCAN_LIMIT);
+        let eff_sort_by_datetime = q.sort_by_datetime.unwrap_or(self.opts.sort_by_datetime);
+        let cql_filter = q
+            .filter
+            .as_deref()
+            .map(|f| Cql2Filter::parse(f, q.filter_lang.as_deref()))
+            .transpose()?;
+
+        let grid_spec = grid.unwrap_or(SampleGrid {
+            cols: 256,
+            rows: 256,
+            mercator_rows: true,
+        });
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let cache_key = QueryCacheKey {
+            min_x_mm: (west * 1_000_000.0).round() as i64,
+            min_y_mm: (south * 1_000_000.0).round() as i64,
+            max_x_mm: (east * 1_000_000.0).round() as i64,
+            max_y_mm: (north * 1_000_000.0).round() as i64,
+            cols: grid_spec.cols,
+            rows: grid_spec.rows,
+            mercator: grid_spec.mercator_rows,
+            assets: eff_assets.clone(),
+            datetime: dt_range,
+            collections: eff_collections.clone(),
+            filter_canonical: cql_filter.as_ref().map(|f| f.canonical_json().to_string()),
+            scan_limit: eff_scan_limit,
+            sort_by_datetime: eff_sort_by_datetime,
+            epoch,
+        };
+        if let Some(hit) = self
+            .query_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
+            return Ok(hit);
+        }
+
+        // Tier 1: Partition-level pruning (before opening any Parquet footers!)
+        let surviving_parts: Vec<&PartitionSource> = self
+            .partitions
+            .iter()
+            .filter(|part| {
+                partition_matches(
+                    part,
+                    wgs84_bbox,
+                    dt_range,
+                    &eff_collections,
+                    cql_filter.as_ref(),
+                )
+            })
+            .collect();
+
+        if surviving_parts.is_empty() {
+            self.query_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, Vec::new());
+            return Ok(Vec::new());
+        }
+
+        let tile_poly: Polygon = vec![vec![
+            (west, south),
+            (east, south),
+            (east, north),
+            (west, north),
+            (west, south),
+        ]];
+        let mut cover = Coverage::new(&[tile_poly], grid_spec);
+        let use_early_exit = !eff_sort_by_datetime && cover.is_some();
+
+        let mut collected: Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)> = Vec::new();
+        let mut scenes_fast: Vec<CatalogScene> = Vec::new();
+
+        let extra_props: Vec<String> = cql_filter
+            .as_ref()
+            .map(|f| f.referenced_properties().to_vec())
+            .unwrap_or_default();
+
+        if use_early_exit {
+            // Scan surviving partitions in controlled waves so full coverage exits before opening
+            // remaining partition footers.
+            let mut offset = 0usize;
+            let mut batch_size = 1usize;
+            'part_waves: while offset < surviving_parts.len() {
+                let end = (offset + batch_size).min(surviving_parts.len());
+                let wave = open_partitions_bounded(self, &surviving_parts[offset..end]).await?;
+                offset = end;
+                batch_size = MAX_CONCURRENT_FOOTER_OPENS;
+
+                for part in wave {
+                    let rg_indices = surviving_rgs_in_partition(
+                        &part,
+                        wgs84_bbox,
+                        dt_range,
+                        &eff_collections,
+                        cql_filter.as_ref(),
+                    );
+                    for rg_idx in rg_indices {
+                        let rows = self
+                            .scan_row_group(
+                                &part,
+                                rg_idx,
+                                wgs84_bbox,
+                                dt_range,
+                                &eff_collections,
+                                cql_filter.as_ref(),
+                                &extra_props,
+                                &eff_assets,
+                                eff_sort_by_datetime,
+                            )
+                            .await?;
+                        for (_, scene, polys_opt) in rows {
+                            if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
+                                if cov.add(polys) == 0 {
+                                    continue;
+                                }
+                                scenes_fast.push(scene);
+                                if cov.is_full() || scenes_fast.len() >= eff_scan_limit {
+                                    break 'part_waves;
+                                }
+                            } else {
+                                scenes_fast.push(scene);
+                                if scenes_fast.len() >= eff_scan_limit {
+                                    break 'part_waves;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.query_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, scenes_fast.clone());
+            return Ok(scenes_fast);
+        }
+
+        // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
+        let opened_parts = open_partitions_bounded(self, &surviving_parts).await?;
+        if eff_sort_by_datetime {
+            // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
+            // so the newest scene is never missed regardless of row order.
+            let heap_cap = if cover.is_some() {
+                eff_scan_limit.saturating_mul(4).max(eff_scan_limit)
+            } else {
+                eff_scan_limit
+            };
+            let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
+            let mut seq: usize = 0;
+
+            for part in opened_parts {
+                let rg_indices = surviving_rgs_in_partition(
+                    &part,
+                    wgs84_bbox,
+                    dt_range,
+                    &eff_collections,
+                    cql_filter.as_ref(),
+                );
+                for rg_idx in rg_indices {
+                    let rows = self
+                        .scan_row_group(
+                            &part,
+                            rg_idx,
+                            wgs84_bbox,
+                            dt_range,
+                            &eff_collections,
+                            cql_filter.as_ref(),
+                            &extra_props,
+                            &eff_assets,
+                            true,
+                        )
+                        .await?;
+                    for (ts_ns, scene, polys) in rows {
+                        let cand = SortedSceneCandidate {
+                            ts_ns,
+                            seq,
+                            scene,
+                            polys,
+                        };
+                        seq += 1;
+                        if top_k.len() < heap_cap {
+                            top_k.push(cand);
+                        } else if let Some(mut worst) = top_k.peek_mut()
+                            && cand < *worst
+                        {
+                            *worst = cand;
+                        }
+                    }
+                }
+            }
+
+            collected = top_k
+                .into_sorted_vec()
+                .into_iter()
+                .map(|c| (c.ts_ns, c.scene, c.polys))
+                .collect();
+        } else {
+            'unsorted: for part in opened_parts {
+                let rg_indices = surviving_rgs_in_partition(
+                    &part,
+                    wgs84_bbox,
+                    dt_range,
+                    &eff_collections,
+                    cql_filter.as_ref(),
+                );
+                for rg_idx in rg_indices {
+                    let rows = self
+                        .scan_row_group(
+                            &part,
+                            rg_idx,
+                            wgs84_bbox,
+                            dt_range,
+                            &eff_collections,
+                            cql_filter.as_ref(),
+                            &extra_props,
+                            &eff_assets,
+                            false,
+                        )
+                        .await?;
+                    for row in rows {
+                        collected.push(row);
+                        if collected.len() >= eff_scan_limit {
+                            break 'unsorted;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for (_, scene, polys_opt) in collected {
+            if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
+                if cov.add(polys) == 0 {
+                    continue;
+                }
+                out.push(scene);
+                if cov.is_full() || out.len() >= eff_scan_limit {
+                    break;
+                }
+            } else {
+                out.push(scene);
+                if out.len() >= eff_scan_limit {
+                    break;
+                }
+            }
+        }
+        self.query_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, out.clone());
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_row_group(
+        &self,
+        part: &OpenedPartition,
+        rg_idx: usize,
+        wgs84_bbox: [f64; 4],
+        dt_range: Option<DatetimeRange>,
+        collections: &[String],
+        cql_filter: Option<&Cql2Filter>,
+        extra_props: &[String],
+        wanted_assets: &[String],
+        need_datetime: bool,
+    ) -> Result<Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)>, CatalogError> {
+        let [west, south, east, north] = wgs84_bbox;
+        let rg = &part.meta.row_groups[rg_idx];
+        let n_rows = rg.num_rows.max(0) as usize;
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut leaf_indices = Vec::with_capacity(12);
+        if let Some(bb) = part.bbox_cols {
+            leaf_indices.extend([bb.xmin, bb.ymin, bb.xmax, bb.ymax]);
+        }
+        if let Some(gl) = part.geometry_leaf {
+            leaf_indices.push(gl);
+        }
+        if let Some(il) = part.id_leaf {
+            leaf_indices.push(il);
+        }
+        let project_datetime = need_datetime || dt_range.is_some();
+        if project_datetime {
+            if let Some(dl) = part.datetime_leaf {
+                leaf_indices.push(dl);
+            }
+            if let Some(sl) = part.start_datetime_leaf {
+                leaf_indices.push(sl);
+            }
+            if let Some(el) = part.end_datetime_leaf {
+                leaf_indices.push(el);
+            }
+        }
+        if !collections.is_empty()
+            && let Some(cl) = part.collection_leaf
+        {
+            leaf_indices.push(cl);
+        }
+        for prop in extra_props {
+            if let Some(&li) = part.prop_leaves.get(prop) {
+                leaf_indices.push(li);
+            }
+        }
+
+        // Asset projection: for StructHrefs, project only requested assets (or primary when empty)
+        let projected_struct_cols: Vec<(String, usize)> = match &part.asset_schema {
+            AssetSchema::Map { key_leaf, href_leaf } => {
+                leaf_indices.push(*key_leaf);
+                leaf_indices.push(*href_leaf);
+                Vec::new()
+            }
+            AssetSchema::StructHrefs(all) => {
+                if wanted_assets.is_empty() {
+                    all.clone()
+                } else {
+                    let mut chosen = Vec::with_capacity(wanted_assets.len());
+                    for w in wanted_assets {
+                        if let Some(pair) = all.iter().find(|(n, _)| n == w) {
+                            chosen.push(pair.clone());
+                        } else {
+                            return Err(CatalogError::BadRequest(format!(
+                                "requested asset '{w}' not present in GeoParquet 'assets' struct"
+                            )));
+                        }
+                    }
+                    chosen
+                }
+            }
+            AssetSchema::JsonString(li) | AssetSchema::DirectHref(li) => {
+                leaf_indices.push(*li);
+                Vec::new()
+            }
+        };
+        for &(_, li) in &projected_struct_cols {
+            leaf_indices.push(li);
+        }
+
+        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.file_size, &leaf_indices)
+            .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
+        let fetched = if ranges.is_empty() {
+            Vec::new()
+        } else {
+            self.io.fetch_uri_ranges(&part.uri, &ranges).await?
+        };
+        let mut col_map = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)
+            .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
+
+        let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
+
+        // Pre-decode CQL2 extra property columns into RowValues (before removing bbox/asset leaves)
+        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
+        if !extra_props.is_empty() {
+            for prop in extra_props {
+                if let Some(&li) = part.prop_leaves.get(prop)
+                    && let Some(dc) = col_map.get(&li)
+                {
+                    let leaf = &part.meta.leaves[li];
+                    let row_vals = decoded_column_to_row_values(dc, leaf, n_rows)
+                        .map_err(parse_err)?;
+                    cql_cols.insert(prop.clone(), row_vals);
+                }
+            }
+        }
+
+        let (xmins, ymins, xmaxs, ymaxs) = if let Some(bb) = part.bbox_cols {
+            (
+                col_map
+                    .remove(&bb.xmin)
+                    .map(|c| c.into_flat_f64())
+                    .transpose()
+                    .map_err(parse_err)?
+                    .unwrap_or_else(|| vec![None; n_rows]),
+                col_map
+                    .remove(&bb.ymin)
+                    .map(|c| c.into_flat_f64())
+                    .transpose()
+                    .map_err(parse_err)?
+                    .unwrap_or_else(|| vec![None; n_rows]),
+                col_map
+                    .remove(&bb.xmax)
+                    .map(|c| c.into_flat_f64())
+                    .transpose()
+                    .map_err(parse_err)?
+                    .unwrap_or_else(|| vec![None; n_rows]),
+                col_map
+                    .remove(&bb.ymax)
+                    .map(|c| c.into_flat_f64())
+                    .transpose()
+                    .map_err(parse_err)?
+                    .unwrap_or_else(|| vec![None; n_rows]),
+            )
+        } else {
+            (
+                vec![None; n_rows],
+                vec![None; n_rows],
+                vec![None; n_rows],
+                vec![None; n_rows],
+            )
+        };
+
+        let wkbs = match part.geometry_leaf.and_then(|li| col_map.remove(&li)) {
+            Some(dc) => dc.take_flat_bytes().map_err(parse_err)?,
+            None => vec![None; n_rows],
+        };
+
+        let ids = match part.id_leaf.and_then(|li| col_map.remove(&li)) {
+            Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
+            None => vec![None; n_rows],
+        };
+
+        let datetime_intervals: Vec<Option<(i128, i128)>> = if project_datetime {
+            let primary = match part
+                .datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
+                    decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?
+                }
+                None => vec![None; n_rows],
+            };
+            let starts = match part
+                .start_datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
+                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
+                }
+                None => None,
+            };
+            let ends = match part
+                .end_datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
+                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
+                }
+                None => None,
+            };
+            if starts.is_none() && ends.is_none() {
+                primary
+            } else {
+                (0..n_rows)
+                    .map(|row| {
+                        primary.get(row).copied().flatten().or_else(|| {
+                            let s = starts.as_ref().and_then(|v| v.get(row).copied().flatten());
+                            let e = ends.as_ref().and_then(|v| v.get(row).copied().flatten());
+                            match (s, e) {
+                                (Some((s_lo, _)), Some((_, e_hi))) => Some((s_lo, e_hi.max(s_lo))),
+                                (Some(s_iv), None) => Some(s_iv),
+                                (None, Some(e_iv)) => Some(e_iv),
+                                (None, None) => None,
+                            }
+                        })
+                    })
+                    .collect()
+            }
+        } else {
+            vec![None; n_rows]
+        };
+
+        let colls = match part.collection_leaf.and_then(|li| col_map.remove(&li)) {
+            Some(dc) => dc.into_flat_strings().map_err(parse_err)?,
+            None => vec![None; n_rows],
+        };
+
+        let row_assets = extract_row_assets(
+            &part.asset_schema,
+            &projected_struct_cols,
+            &mut col_map,
+            n_rows,
+            wanted_assets,
+        )
+        .map_err(CatalogError::BadRequest)?;
+
+        let mut out = Vec::new();
+        for row in 0..n_rows {
+            if !collections.is_empty()
+                && !colls
+                    .get(row)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(|c| collections.iter().any(|want| want == c))
+            {
+                continue;
+            }
+
+            if let Some(q_dt) = dt_range {
+                let Some(iv) = datetime_intervals.get(row).copied().flatten() else {
+                    continue;
+                };
+                if !q_dt.intersects(iv) {
+                    continue;
+                }
+            }
+
+            if let Some(filter) = cql_filter {
+                let matched = filter.eval_row(&|prop| {
+                    cql_cols
+                        .get(prop)
+                        .and_then(|col| col.get(row))
+                        .cloned()
+                });
+                if !matched {
+                    continue;
+                }
+            }
+
+            let mut item_polys: Option<Vec<Polygon>> = None;
+            let row_bbox = match (
+                xmins.get(row).copied().flatten(),
+                ymins.get(row).copied().flatten(),
+                xmaxs.get(row).copied().flatten(),
+                ymaxs.get(row).copied().flatten(),
+            ) {
+                (Some(x0), Some(y0), Some(x1), Some(y1)) => Some([x0, y0, x1, y1]),
+                _ => None,
+            };
+
+            if let Some([x0, y0, x1, y1]) = row_bbox {
+                if x1 < west || x0 > east || y1 < south || y0 > north {
+                    continue;
+                }
+            } else if let Some(Some(wkb)) = wkbs.get(row)
+                && let Some(polys) = polygons_from_wkb(wkb)
+            {
+                if let Some(pb) = polys_bbox(&polys)
+                    && (pb[2] < west || pb[0] > east || pb[3] < south || pb[1] > north)
+                {
+                    continue;
+                }
+                item_polys = Some(polys);
+            }
+
+            let assets_map = &row_assets[row];
+            if assets_map.is_empty() {
+                continue;
+            }
+            if !wanted_assets.is_empty()
+                && !matches!(part.asset_schema, AssetSchema::DirectHref(_))
+                && wanted_assets.iter().any(|w| !assets_map.contains_key(w))
+            {
+                continue;
+            }
+            for raw_href in assets_map.values() {
+                check_child_uri_allowed(self.is_remote, raw_href)?;
+            }
+
+            let polys = if item_polys.is_some() {
+                item_polys
+            } else if let Some(Some(wkb)) = wkbs.get(row) {
+                polygons_from_wkb(wkb).filter(|p| !p.is_empty())
+            } else {
+                row_bbox.map(|[x0, y0, x1, y1]| {
+                    vec![vec![vec![
+                        (x0, y0),
+                        (x1, y0),
+                        (x1, y1),
+                        (x0, y1),
+                        (x0, y0),
+                    ]]]
+                })
+            };
+
+            let scene = CatalogScene {
+                id: ids.get(row).cloned().flatten(),
+                collection: colls.get(row).cloned().flatten(),
+                bbox_wgs84: row_bbox,
+                assets: assets_map.clone(),
+            };
+            let sort_ts = datetime_intervals
+                .get(row)
+                .copied()
+                .flatten()
+                .map(|(lo, _)| lo);
+            out.push((sort_ts, scene, polys));
+        }
+
+        Ok(out)
+    }
+}
+
+async fn open_partitions_bounded<'a>(
+    cat: &'a GeoparquetCatalog,
+    parts: &[&'a PartitionSource],
+) -> Result<Vec<Arc<OpenedPartition>>, CatalogError> {
+    if parts.len() == 1 {
+        return Ok(vec![cat.ensure_partition_opened(parts[0]).await?]);
+    }
+    let mut results: Vec<Option<Arc<OpenedPartition>>> = vec![None; parts.len()];
+    let mut futs = FuturesUnordered::new();
+    let mut next = 0usize;
+    let make_fut = |idx: usize, part: &'a PartitionSource| async move {
+        let opened = cat.ensure_partition_opened(part).await?;
+        Ok::<_, CatalogError>((idx, opened))
+    };
+
+    while next < parts.len() && futs.len() < MAX_CONCURRENT_FOOTER_OPENS {
+        let idx = next;
+        next += 1;
+        futs.push(make_fut(idx, parts[idx]));
+    }
+
+    while let Some(res) = futs.next().await {
+        let (idx, opened) = res?;
+        results[idx] = Some(opened);
+        if next < parts.len() {
+            let nidx = next;
+            next += 1;
+            futs.push(make_fut(nidx, parts[nidx]));
+        }
+    }
+
+    Ok(results.into_iter().flatten().collect())
+}
+
+fn partition_matches(
+    part: &PartitionSource,
+    wgs84_bbox: [f64; 4],
+    dt_range: Option<DatetimeRange>,
+    collections: &[String],
+    cql_filter: Option<&Cql2Filter>,
+) -> bool {
+    let [west, south, east, north] = wgs84_bbox;
+    if let Some([px0, py0, px1, py1]) = part.bbox_wgs84
+        && (px1 < west || px0 > east || py1 < south || py0 > north)
+    {
+        return false;
+    }
+    if let (Some(q_dt), Some(p_dt)) = (dt_range, part.datetime_ns)
+        && !q_dt.intersects(p_dt)
+    {
+        return false;
+    }
+    if !collections.is_empty()
+        && let Some(ref p_cols) = part.collections
+        && !p_cols.iter().any(|c| collections.iter().any(|w| w == c))
+    {
+        return false;
+    }
+    if let Some(filter) = cql_filter {
+        let dec = filter.prune_with(&|prop| {
+            let norm = prop.strip_prefix("properties.").unwrap_or(prop);
+            if let Some(st) = part.properties_bounds.get(prop).or_else(|| part.properties_bounds.get(norm)) {
+                return Some(st.clone());
+            }
+            if matches!(norm, "datetime" | "properties.datetime")
+                && let Some((lo, hi)) = part.datetime_ns
+            {
+                return Some(ColumnStatSummary {
+                    bound: Some(PropertyBound::TimestampNs(lo, hi)),
+                    null_count: Some(0),
+                    num_rows: part.num_rows.map(|n| n as i64),
+                });
+            }
+            if norm == "collection"
+                && let Some(ref p_cols) = part.collections
+            {
+                return Some(ColumnStatSummary {
+                    bound: Some(PropertyBound::StrValues(p_cols.clone())),
+                    null_count: Some(0),
+                    num_rows: part.num_rows.map(|n| n as i64),
+                });
+            }
+            None
+        });
+        if dec == PruneDecision::DefiniteSkip {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn surviving_rgs_in_partition(
+    part: &OpenedPartition,
+    wgs84_bbox: [f64; 4],
+    dt_range: Option<DatetimeRange>,
+    collections: &[String],
+    cql_filter: Option<&Cql2Filter>,
+) -> Vec<usize> {
+    let [west, south, east, north] = wgs84_bbox;
+    part.meta
+        .row_groups
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, rg)| {
+            if let Some(Some(st)) = part.rg_stats.get(idx)
+                && (st.xmax < west || st.xmin > east || st.ymax < south || st.ymin > north)
+            {
+                return None;
+            }
+            if !collections.is_empty()
+                && let Some(cl) = part.collection_leaf
+                && let Some(cm) = rg.columns.get(cl).and_then(|c| c.meta_data.as_ref())
+                && let Some(st) = cm.statistics.as_ref()
+                && let Some((cmin, cmax)) =
+                    st.min_max_str(&part.meta.leaves[cl], part.meta.column_order(cl))
+                && !collections.iter().any(|w| w.as_str() >= cmin && w.as_str() <= cmax)
+            {
+                return None;
+            }
+            if let Some(q_dt) = dt_range
+                && let Some(dl) = part.datetime_leaf
+                && let Some(cm) = rg.columns.get(dl).and_then(|c| c.meta_data.as_ref())
+                && let Some(st) = cm.statistics.as_ref()
+            {
+                let summary = summary_from_parquet_stats(
+                    &part.meta.leaves[dl],
+                    part.meta.column_order(dl),
+                    st,
+                    rg.num_rows,
+                );
+                let has_fallback_cols =
+                    part.start_datetime_leaf.is_some() || part.end_datetime_leaf.is_some();
+                let datetime_has_no_nulls = summary.null_count == Some(0);
+                if (!has_fallback_cols || datetime_has_no_nulls)
+                    && let Some(PropertyBound::TimestampNs(lo, mut hi)) = summary.bound
+                {
+                    if part.meta.leaves[dl].is_date() {
+                        hi += NS_PER_DAY - 1;
+                    }
+                    if !q_dt.intersects((lo, hi)) {
+                        return None;
+                    }
+                }
+            }
+            if let Some(filter) = cql_filter {
+                let dec = filter.prune_row_group(&part.meta, rg, &|prop| {
+                    part.prop_leaves.get(prop).copied()
+                });
+                if dec == PruneDecision::DefiniteSkip {
+                    return None;
+                }
+            }
+            Some(idx)
+        })
+        .collect()
+}

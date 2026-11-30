@@ -12,10 +12,10 @@ description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet queryin
 default = ["native-io"]
 test-fixtures = []
 native-io = [
+    "cogzilla-codec/c-codecs",
     "cogzilla-io/native-io",
     "dep:ahash",
     "dep:tokio",
-    "dep:cogzilla-zarr",
 ]
 
 [dependencies]
@@ -29,7 +29,6 @@ thiserror.workspace = true
 futures-util.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cogzilla-zarr = { path = "../cogzilla-zarr", optional = true }
 ahash = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 
