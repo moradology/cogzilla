@@ -1,8 +1,7 @@
 //! Target-agnostic WASM rendering engine built directly on `cogzilla-tiler<WasmByteStore>`.
 //!
 //! Routes all COG, multi-COG, mosaic, and Zarr rendering through [`TilerContext`],
-//! [`CogReader`], [`MultiCogReader`], [`MosaicReader`], [`ZarrReader`], and
-//! `cogzilla_tiler::stac::multi_asset::render_mixed_raster_bbox_with_ortho`.
+//! [`CogReader`], [`MultiCogReader`], [`MosaicReader`], and [`ZarrReader`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,22 +11,17 @@ use bytes::Bytes;
 use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat};
-use cogzilla_proj::TileCoord;
 use cogzilla_tiler::{
-    CogReader, DatasetReader, MosaicQuery, MosaicReader, MultiCogReader, OpenedZarrAsset,
-    OrthoOptions, RenderPlan, RenderStyle, StacRasterAsset, TileRequest, TilerContext,
-    TilerOutputFormat, ZarrBandSelection, ZarrOpenOpts, ZarrReader, cogs_share_base_grid,
-    render_mixed_raster_bbox_with_ortho,
+    CogReader, DatasetReader, MosaicQuery, MosaicReader, MultiCogReader, RenderPlan, RenderStyle,
+    TilerContext, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
 };
-use cogzilla_zarr::{
-    CfTimeUnits, parse_sel_params, read_coord_1d_values, resolve_sel_indices_values,
-};
+use cogzilla_zarr::{CfTimeUnits, CoordValues, read_coord_1d_values};
 use futures_util::future::try_join_all;
 
 use crate::options::{
     CogMetadata, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions, build_render_plan,
-    parse_colormap, parse_pixel_selection, parse_resample, render_style_to_band_request,
-    resolve_render_style, resolve_tile_geobox, split_zarr_sel_shorthands,
+    parse_colormap, parse_pixel_selection, parse_resample, resolve_tile_geobox,
+    split_zarr_sel_shorthands,
 };
 use crate::store::WasmByteStore;
 
@@ -70,6 +64,7 @@ impl Default for WasmEngine {
 
 impl WasmEngine {
     pub fn new(store: WasmByteStore) -> Self {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let ctx = Arc::new(TilerContext::new(store, WASM_BLOCK_CACHE_BYTES));
         #[cfg(target_arch = "wasm32")]
         let tables = std::cell::RefCell::new(EngineTables::default());
@@ -255,59 +250,13 @@ impl WasmEngine {
                 .first()
                 .map(|c| c.index.full_res().samples_per_pixel)
                 .unwrap_or(1);
-            let style = resolve_render_style(opts, band_count, cogs.len())?;
-            let bands = render_style_to_band_request(&style)?;
-            let resample = parse_resample(opts.reproject.as_deref());
-            let is_web_mercator = opts
-                .tms
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|id| id.eq_ignore_ascii_case("WebMercatorQuad"));
-
-            let bytes = if is_web_mercator && cogs_share_base_grid(&cogs) {
-                let req = TileRequest {
-                    tile: TileCoord { z, x, y },
-                    tile_size: 256,
-                    bands,
-                    resample,
-                    format: OutputFormat::Png,
-                    unscale: false,
-                };
-                MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                    .render_tile(&req)
-                    .await
-                    .map_err(|e| e.to_string())?
-            } else {
-                // Cross-resolution multi-COG (e.g. 20m B11 + 10m B08, or 10m B08 + 10m B04 + 20m SCL)
-                // or non-WebMercator TMS via `cogzilla-tiler`'s mixed-resolution renderer.
-                let assets: Vec<StacRasterAsset> =
-                    cogs.into_iter().map(StacRasterAsset::Cog).collect();
-                render_mixed_raster_bbox_with_ortho(
-                    &self.ctx,
-                    &assets,
-                    geobox.bounds(),
-                    &geobox.crs,
-                    false,
-                    geobox.width as usize,
-                    geobox.height as usize,
-                    None,
-                    &bands,
-                    resample,
-                    OutputFormat::Png,
-                    None,
-                    None,
-                    None,
-                    true,
-                    false,
-                    None,
-                    &OrthoOptions::default(),
-                )
+            let plan = build_render_plan(opts, band_count, cogs.len())?;
+            let out = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
+                .render(&geobox, &plan)
                 .await
-                .map_err(|e| e.to_string())?
-            };
+                .map_err(|e| e.to_string())?;
             self.tiles_rendered.fetch_add(1, Ordering::Relaxed);
-            return Ok(bytes);
+            return Ok(out.bytes);
         }
 
         // 2. Single-COG path via `CogReader::render`.
@@ -343,17 +292,78 @@ impl WasmEngine {
             return Ok(existing);
         }
 
-        let var_opt = if var_trimmed.is_empty() {
-            None
-        } else {
-            Some(var_trimmed.as_str())
-        };
+        let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
+        let parsed_sel = split_zarr_sel_shorthands(sel);
+        let mut resolved_sel = parsed_sel.explicit_sel;
+
+        if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {
+            // Expand WASM `dim=latest` / `dim=first` shorthands to coordinate values and
+            // delegate all selector parsing and dimension pinning to `ZarrOpenOpts`.
+            let base_reader = ZarrReader::open(
+                &self.ctx.store,
+                &self.ctx.zarr_caches,
+                None,
+                Some(Arc::clone(&self.ctx.stats)),
+                &base_url,
+                var_opt,
+                None,
+                &ZarrOpenOpts {
+                    require_pinned: false,
+                    decode_times: true,
+                    ..ZarrOpenOpts::default()
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let group = base_reader
+                .hierarchy
+                .group(None)
+                .map_err(|e| format!("root group failed: {e}"))?;
+            for (dim, is_latest) in parsed_sel
+                .latest_dims
+                .iter()
+                .map(|d| (d.as_str(), true))
+                .chain(parsed_sel.first_dims.iter().map(|d| (d.as_str(), false)))
+            {
+                let coord_meta = group
+                    .array(dim)
+                    .ok_or_else(|| format!("dimension '{dim}' has no 1D coordinate array"))?;
+                let vals = read_coord_1d_values(
+                    &base_reader.asset.store,
+                    &group.child_prefix(dim),
+                    coord_meta,
+                )
+                .await
+                .map_err(|e| format!("read_coord_1d_values({dim}) failed: {e}"))?;
+                let val_str = match &vals {
+                    CoordValues::Numeric(nums) => {
+                        let v = if is_latest { nums.last() } else { nums.first() }
+                            .copied()
+                            .ok_or_else(|| format!("coordinate '{dim}' is empty"))?;
+                        match CfTimeUnits::from_meta(coord_meta)
+                            .map_err(|e| format!("CfTimeUnits({dim}) failed: {e}"))?
+                        {
+                            Some(cf) => cf.decode_to_iso(v),
+                            None => format!("{v}"),
+                        }
+                    }
+                    CoordValues::String(strs) => {
+                        if is_latest { strs.last() } else { strs.first() }
+                            .cloned()
+                            .ok_or_else(|| format!("coordinate '{dim}' is empty"))?
+                    }
+                };
+                resolved_sel.push(format!("{dim}={val_str}"));
+            }
+        }
+
         let open_opts = ZarrOpenOpts {
-            require_pinned: false,
+            sel: resolved_sel,
+            require_pinned: true,
             decode_times: true,
             ..ZarrOpenOpts::default()
         };
-        let base_reader = ZarrReader::open(
+        let reader = ZarrReader::open(
             &self.ctx.store,
             &self.ctx.zarr_caches,
             None,
@@ -366,72 +376,26 @@ impl WasmEngine {
         .await
         .map_err(|e| e.to_string())?;
 
-        // Resolve `dim=latest` / `dim=first` shorthands alongside `parse_sel_params` selectors.
-        let parsed_sel = split_zarr_sel_shorthands(sel);
-        let specs = parse_sel_params(&parsed_sel.explicit_sel)
-            .map_err(|e| format!("parse_sel_params failed: {e}"))?;
-        let group = base_reader
-            .hierarchy
-            .group(None)
-            .map_err(|e| format!("root group failed: {e}"))?;
-
-        let mut pinned: Vec<(usize, u64)> = Vec::new();
-        let mut time_steps = 1u64;
-        let mut selected_time_idx = 0u64;
-
-        for ns in &base_reader.asset.dims.non_spatial {
-            let dim_name = ns.name.as_deref().unwrap_or("");
-            let is_lead_time = dim_name.contains("lead");
-            let is_time = dim_name.contains("time") && !is_lead_time;
-            if is_time {
-                time_steps = ns.len;
-            }
-            let idx = if parsed_sel.latest_dims.iter().any(|d| d == dim_name) {
-                ns.len.saturating_sub(1)
-            } else if parsed_sel.first_dims.iter().any(|d| d == dim_name) {
-                0
-            } else if let Some(spec) = specs.iter().find(|sp| sp.dim == dim_name) {
-                if let Some(coord_meta) = group.array(dim_name) {
-                    let vals = read_coord_1d_values(
-                        &base_reader.asset.store,
-                        &group.child_prefix(dim_name),
-                        coord_meta,
-                    )
-                    .await
-                    .map_err(|e| format!("read_coord_1d_values({dim_name}) failed: {e}"))?;
-                    let cf = CfTimeUnits::from_meta(coord_meta)
-                        .map_err(|e| format!("CfTimeUnits({dim_name}) failed: {e}"))?;
-                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())
-                        .map_err(|e| format!("resolve_sel_indices({dim_name}) failed: {e}"))?;
-                    idxs.first().copied().unwrap_or(0) as u64
-                } else {
-                    spec.values
-                        .first()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0)
-                        .min(ns.len.saturating_sub(1))
-                }
-            } else if is_time {
-                // Default to latest init/analysis timestep when caller didn't pin time.
-                ns.len.saturating_sub(1)
-            } else {
-                0
-            };
-            if is_time {
-                selected_time_idx = idx;
-            }
-            pinned.push((ns.axis, idx));
-        }
-
-        let mut asset = (*base_reader.asset).clone();
-        asset.pinned = pinned.clone();
-        let reader = Arc::new(ZarrReader {
-            asset: Arc::new(OpenedZarrAsset { ..asset }),
-            hierarchy: Arc::clone(&base_reader.hierarchy),
-            selection: ZarrBandSelection::Single(pinned),
-            gpu: None,
-            stats: Some(Arc::clone(&self.ctx.stats)),
-        });
+        let (time_steps, selected_time_idx) = reader
+            .asset
+            .dims
+            .non_spatial
+            .iter()
+            .find(|ns| {
+                let name = ns.name.as_deref().unwrap_or("");
+                name.contains("time") && !name.contains("lead")
+            })
+            .map(|ns| {
+                let idx = reader
+                    .asset
+                    .pinned
+                    .iter()
+                    .find(|(axis, _)| *axis == ns.axis)
+                    .map(|(_, idx)| *idx)
+                    .unwrap_or(0);
+                (ns.len, idx)
+            })
+            .unwrap_or((1, 0));
 
         let info = reader.info();
         let meta = ZarrMetadata {
@@ -445,6 +409,7 @@ impl WasmEngine {
             time_steps,
             selected_time_idx,
         };
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
         let cached = Arc::new(CachedZarr { reader, meta });
         self.with_tables_mut(|t| {
             t.opened_zarr.insert(cache_key, Arc::clone(&cached));

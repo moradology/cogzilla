@@ -6,6 +6,8 @@
 //! the page), and routes all decoding, overview selection, algorithm dispatch, mosaic
 //! compositing, and PNG encoding through `cogzilla-tiler`.
 
+#![forbid(unsafe_code)]
+
 pub mod engine;
 pub mod options;
 pub mod store;
@@ -14,8 +16,7 @@ pub use engine::WasmEngine;
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
     build_dem_params, build_render_plan, parse_colormap, parse_pixel_selection, parse_resample,
-    render_style_to_band_request, resolve_render_style, resolve_tile_geobox,
-    split_zarr_sel_shorthands,
+    resolve_render_style, resolve_tile_geobox, split_zarr_sel_shorthands,
 };
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 

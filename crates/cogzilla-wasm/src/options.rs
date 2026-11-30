@@ -9,8 +9,8 @@ use cogzilla_kernel::{
     ColormapName, CurvatureKind, ExprProgram, OutputFormat, ResampleMode, SpectralExpr,
 };
 use cogzilla_tiler::{
-    AlgorithmId, BandRequest, DemParams, RenderPlan, RenderStyle, TilerOutputFormat,
-    lookup_algorithm, resolve_dem_spec,
+    AlgorithmId, DemParams, RenderPlan, RenderStyle, TilerOutputFormat, lookup_algorithm,
+    resolve_dem_spec,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 use serde::{Deserialize, Serialize};
@@ -366,98 +366,6 @@ pub fn resolve_render_style(
         rescale,
         colormap,
     })
-}
-
-/// Convert a [`RenderStyle`] into a [`BandRequest`] for [`cogzilla_tiler::MultiCogReader`] /
-/// mixed-resolution multi-asset rendering.
-pub fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRequest, String> {
-    match style {
-        RenderStyle::SingleBand {
-            band_1based,
-            rescale,
-            colormap,
-        } => Ok(BandRequest::Single {
-            band_1based: *band_1based,
-            rescale: *rescale,
-            colormap: *colormap,
-        }),
-        RenderStyle::Rgb {
-            bands_1based,
-            rescale_min,
-            rescale_max,
-        } => Ok(BandRequest::Rgb {
-            bands_1based: *bands_1based,
-            rescale_min: *rescale_min,
-            rescale_max: *rescale_max,
-        }),
-        RenderStyle::Spectral {
-            expr,
-            bands_1based,
-            rescale,
-            colormap,
-        } => Ok(BandRequest::Spectral {
-            expr: *expr,
-            bands_1based: *bands_1based,
-            rescale: *rescale,
-            colormap: *colormap,
-        }),
-        RenderStyle::SarRgb {
-            bands_1based,
-            rescale_min,
-            rescale_max,
-        } => Ok(BandRequest::SarRgb {
-            bands_1based: *bands_1based,
-            rescale_min: *rescale_min,
-            rescale_max: *rescale_max,
-        }),
-        RenderStyle::ExprVm {
-            prog,
-            rescale,
-            colormap,
-        } => Ok(BandRequest::CustomExpr {
-            prog: prog.clone(),
-            rescale: *rescale,
-            colormap: *colormap,
-        }),
-        RenderStyle::Dem {
-            band_1based,
-            algorithm,
-            rescale,
-            colormap,
-            math,
-        } => Ok(BandRequest::Dem {
-            band_1based: *band_1based,
-            algorithm: *algorithm,
-            rescale: *rescale,
-            colormap: *colormap,
-            math: math.clone(),
-        }),
-        RenderStyle::Terrain {
-            band_1based,
-            algorithm,
-            math,
-        } => Ok(BandRequest::Terrain {
-            band_1based: *band_1based,
-            algorithm: *algorithm,
-            math: math.clone(),
-        }),
-        RenderStyle::Speckle {
-            bands_1based,
-            algorithm,
-            post,
-            rescale_min,
-            rescale_max,
-            colormap,
-        } => Ok(BandRequest::Speckle {
-            bands_1based: bands_1based.clone(),
-            algorithm: *algorithm,
-            post: *post,
-            rescale_min: *rescale_min,
-            rescale_max: *rescale_max,
-            colormap: *colormap,
-        }),
-        other => Err(format!("unsupported multi-COG render style: {other:?}")),
-    }
 }
 
 /// Build a PNG [`RenderPlan`] from [`RenderOptions`].

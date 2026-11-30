@@ -369,6 +369,10 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
         make_synthetic_geotiff(32, 32, 1, 300.0),
     );
     store.insert_remote(
+        "https://example.test/b11_20m.tif",
+        make_synthetic_geotiff(16, 16, 1, 200.0),
+    );
+    store.insert_remote(
         "https://example.test/rgb1.tif",
         make_synthetic_geotiff(32, 32, 3, 40.0),
     );
@@ -415,6 +419,25 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
         .unwrap();
     assert!(sar_png.starts_with(PNG_MAGIC));
 
+    // 2b. Cross-resolution multi-COG (32x32 + 16x16) routed through MultiCogReader::render.
+    let mixed_res_png = engine
+        .render_tile(
+            "https://example.test/b08.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                extra_urls: vec!["https://example.test/b11_20m.tif".into()],
+                expression: Some("(b1-b2)/(b1+b2)".into()),
+                colormap_name: Some("rdylgn".into()),
+                rescale: Some([-1.0, 1.0]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(mixed_res_png.starts_with(PNG_MAGIC));
+
     // 3. Multi-scene mosaic via MosaicReader<WasmByteStore, InMemoryCatalog>.
     let mosaic_png = engine
         .render_tile(
@@ -433,7 +456,7 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
     assert!(mosaic_png.starts_with(PNG_MAGIC));
 
     let stats = engine.cache_stats();
-    assert_eq!(stats.tiles_rendered, 3);
+    assert_eq!(stats.tiles_rendered, 4);
     assert!(stats.remote_bytes_fetched > 0);
     assert!(stats.opened_cogs >= 4);
 }
@@ -551,6 +574,17 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
         .await
         .unwrap();
     assert_eq!(meta_first.selected_time_idx, 0);
+
+    // Direct `ZarrOpenOpts` selector without shorthands (1_700_021_600 = 2023-11-15T04:13:20Z).
+    let meta_explicit = engine
+        .open_zarr(
+            base,
+            "temperature_2m",
+            &["init_time=nearest::2023-11-15T04:13:20Z".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_explicit.selected_time_idx, 1);
 
     let png = engine
         .render_zarr_tile(
