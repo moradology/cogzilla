@@ -451,7 +451,6 @@ dependencies = [
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
- "cogzilla-zarr",
  "futures-util",
  "serde_json",
  "thiserror 2.0.21",
