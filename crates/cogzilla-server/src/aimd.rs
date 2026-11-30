@@ -229,19 +229,17 @@ impl AimdLimiter {
                 // True additive increase (+2 per 50 ms window): recovers back up to
                 // `initial_limit` once overload subsides, or probes up to `max_limit`
                 // under >=50% load.
-                let _ = self
-                    .limit
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
-                            self.max_limit
-                        } else if cur < self.initial_limit {
-                            self.initial_limit
-                        } else {
-                            return None;
-                        };
-                        let next = cur.saturating_add(2).min(cap);
-                        (next != cur).then_some(next)
-                    });
+                self.cas_update_limit(|cur| {
+                    let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
+                        self.max_limit
+                    } else if cur < self.initial_limit {
+                        self.initial_limit
+                    } else {
+                        return None;
+                    };
+                    let next = cur.saturating_add(2).min(cap);
+                    (next != cur).then_some(next)
+                });
             }
         }
     }
@@ -255,12 +253,23 @@ impl AimdLimiter {
                 .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         {
-            let _ = self
+            self.cas_update_limit(|cur| {
+                let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
+                (next != cur).then_some(next)
+            });
+        }
+    }
+
+    fn cas_update_limit(&self, f: impl Fn(usize) -> Option<usize>) {
+        let mut cur = self.limit.load(Ordering::Acquire);
+        while let Some(next) = f(cur) {
+            match self
                 .limit
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
-                    (next != cur).then_some(next)
-                });
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
