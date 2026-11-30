@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cogzilla_parquet::{DecodedColumn, FileMetaData, PhysicalType, TypedValues};
-use cogzilla_raster::coverage::Polygon;
+use crate::coverage::Polygon;
 use serde_json::Value;
 
 use crate::CatalogError;
@@ -372,7 +372,7 @@ pub(super) fn polys_bbox(polys: &[Polygon]) -> Option<[f64; 4]> {
     let mut any = false;
     for p in polys {
         for r in p {
-            for &(x, y) in r {
+            for &[x, y] in r {
                 b[0] = b[0].min(x);
                 b[1] = b[1].min(y);
                 b[2] = b[2].max(x);

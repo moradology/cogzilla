@@ -22,7 +22,15 @@ pub enum TemporalOp {
 impl TemporalOp {
     /// Parse a temporal reduction name, case-insensitive after trimming.
     pub fn from_str_opt(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let trimmed = raw.trim().as_bytes();
+        let mut buf = [0u8; 32];
+        if trimmed.len() > buf.len() {
+            return None;
+        }
+        for (dst, &src) in buf.iter_mut().zip(trimmed) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..trimmed.len()]).ok()? {
             "mean" => Some(Self::Mean),
             "std" | "stdev" => Some(Self::Std),
             "min" => Some(Self::Min),

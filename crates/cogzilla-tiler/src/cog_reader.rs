@@ -11,7 +11,8 @@ use cogzilla_io::{MaybeSend, OpenedCog};
 use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
-use cogzilla_raster::{ContourGrid, SampleType};
+use cogzilla_kernel::vector::ContourGrid;
+use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 

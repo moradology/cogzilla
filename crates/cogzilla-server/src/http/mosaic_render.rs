@@ -35,7 +35,7 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic:
 pub(super) fn catalog_query_from_pq(
     pq: &ParsedQuery,
     bbox_3857: [f64; 4],
-    grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    grid: Option<cogzilla_catalog::coverage::SampleGrid>,
 ) -> cogzilla_catalog::catalog::CatalogQuery {
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }

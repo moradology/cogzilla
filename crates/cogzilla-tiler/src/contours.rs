@@ -7,7 +7,7 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, TileCoord};
-use cogzilla_raster::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
+use cogzilla_kernel::vector::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
 use cogzilla_tms::TmsDef;
 
 use crate::block_store::CogBlockStore;

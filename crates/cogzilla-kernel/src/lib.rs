@@ -84,6 +84,7 @@ pub mod png_fast;
 pub mod point_expr;
 pub mod render;
 pub mod source;
+pub mod vector;
 pub mod webp_fast;
 
 pub use bytes::Bytes;

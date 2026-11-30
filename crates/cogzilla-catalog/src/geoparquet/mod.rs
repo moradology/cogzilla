@@ -10,7 +10,7 @@
 //! and CQL2 predicates (`Cql2Filter`) via `cogzilla_parquet::ColumnStats` +
 //! `ColumnOrder::TypeDefinedOrder`, projects only needed columns, extracts multi-asset
 //! [`CatalogScene`]s, enforces `cogzilla_io::check_uri_allowed` + remote-local SSRF guards
-//! on every manifest/partition/asset URI, and stops scanning once pixel [`cogzilla_raster::coverage::Coverage`] is full.
+//! on every manifest/partition/asset URI, and stops scanning once pixel [`crate::coverage::Coverage`] is full.
 
 mod decode;
 mod partitions;
@@ -32,7 +32,7 @@ use cogzilla_io::CogStore;
 pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_parquet::{BboxCols, FileMetaData, RowGroupBboxStat};
 use cogzilla_proj::mercator_to_lonlat_deg;
-use cogzilla_raster::coverage::SampleGrid;
+use crate::coverage::SampleGrid;
 use serde_json::Value;
 
 use crate::CatalogError;

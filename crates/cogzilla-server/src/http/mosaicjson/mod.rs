@@ -101,11 +101,11 @@ impl MosaicEndpoint {
     }
 }
 
-async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_raster::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
     tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await
 }
 
-async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_raster::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 

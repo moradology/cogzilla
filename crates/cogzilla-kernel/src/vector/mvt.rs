@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+use cogzilla_codec::{encode_varint_u32, encode_varint_u64};
+
 /// Default MVT 2.1 layer coordinate extent (`0..=4096`).
 pub const DEFAULT_MVT_EXTENT: u32 = 4096;
 
@@ -298,93 +300,23 @@ pub fn encode_mvt_tile(layers: &[MvtLayer]) -> Vec<u8> {
     out
 }
 
-/// Error returned when decoding an unsigned LEB128 varint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum VarintError {
-    /// Input ended before the terminating byte (MSB == 0).
-    UnexpectedEof,
-    /// Value exceeded the target integer bit width (e.g., > 64 bits or > 32 bits).
-    Overflow,
-}
-
-#[inline(always)]
-pub fn encode_varint_u64(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-#[inline(always)]
-pub fn encode_varint_u32(v: u32, out: &mut Vec<u8>) {
-    encode_varint_u64(u64::from(v), out);
-}
-
-/// Decode an unsigned LEB128 `u64` varint from `buf` starting at `*pos`, advancing `*pos`.
-/// Rejects truncated streams and 10th-byte overflow (`b > 1`).
-#[inline]
-pub fn decode_varint_u64(buf: &[u8], pos: &mut usize) -> Result<u64, VarintError> {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    for step in 0..10 {
-        let Some(&b) = buf.get(*pos) else {
-            return Err(VarintError::UnexpectedEof);
-        };
-        *pos += 1;
-        if step == 9 && b > 1 {
-            return Err(VarintError::Overflow);
-        }
-        out |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
-    }
-    Err(VarintError::Overflow)
-}
-
-/// Decode an unsigned LEB128 `u32` varint from `buf` starting at `*pos`, advancing `*pos`.
-/// Rejects truncated streams and 5th-byte overflow (`b > 0x0F`).
-#[inline]
-pub fn decode_varint_u32(buf: &[u8], pos: &mut usize) -> Result<u32, VarintError> {
-    let mut out = 0u32;
-    let mut shift = 0u32;
-    for step in 0..5 {
-        let Some(&b) = buf.get(*pos) else {
-            return Err(VarintError::UnexpectedEof);
-        };
-        *pos += 1;
-        if step == 4 && b > 0x0F {
-            return Err(VarintError::Overflow);
-        }
-        out |= u32::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
-    }
-    Err(VarintError::Overflow)
-}
-
 #[inline(always)]
 fn encode_tag(field_number: u32, wire_type: u32, out: &mut Vec<u8>) {
     encode_varint_u32((field_number << 3) | wire_type, out);
 }
 
 #[inline(always)]
-pub const fn zigzag_i32(v: i32) -> u32 {
+pub(crate) const fn zigzag_i32(v: i32) -> u32 {
     ((v << 1) ^ (v >> 31)) as u32
 }
 
 #[inline(always)]
-pub const fn zigzag_i64(v: i64) -> u64 {
+pub(crate) const fn zigzag_i64(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
 
 #[inline(always)]
-pub const fn command_integer(cmd: u32, count: u32) -> u32 {
+pub(crate) const fn command_integer(cmd: u32, count: u32) -> u32 {
     (cmd & 0x7) | (count << 3)
 }
 
@@ -488,7 +420,7 @@ fn clip_segment_rect(
 }
 
 /// Clip a polyline against `[min_x, min_y, max_x, max_y]`, splitting at exits into contiguous pieces.
-pub fn clip_polyline_rect(
+pub(crate) fn clip_polyline_rect(
     pts: &[[f64; 2]],
     min_x: f64,
     min_y: f64,
@@ -576,7 +508,7 @@ impl ClipEdge {
 
 /// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
 /// Returns an open ring (without duplicate closing vertex), or empty if clipped away.
-pub fn sutherland_hodgman_clip_ring(
+pub(crate) fn sutherland_hodgman_clip_ring(
     ring: &[[f64; 2]],
     min_x: f64,
     min_y: f64,
@@ -626,7 +558,7 @@ pub fn sutherland_hodgman_clip_ring(
 
 /// Sanitize a quantized integer polyline:
 /// deduplicate consecutive points and iteratively remove 180-degree backtracking spikes (`p[i-1] == p[i+1]`).
-pub fn sanitize_int_line(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
+pub(crate) fn sanitize_int_line(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
     let mut pts: Vec<[i32; 2]> = Vec::with_capacity(raw.len());
     for &p in raw {
         while pts.len() >= 2 && pts[pts.len() - 2] == p {
@@ -645,7 +577,7 @@ pub fn sanitize_int_line(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
 /// Sanitize a quantized integer polygon ring (open loop, without closing duplicate):
 /// deduplicate consecutive/wrap-around identical points, iteratively remove 180-degree spikes and
 /// collinear midpoints, and return empty if degenerate (`len < 3` or zero shoelace area).
-pub fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
+pub(crate) fn sanitize_int_ring(raw: &[[i32; 2]]) -> Vec<[i32; 2]> {
     let mut pts = raw.to_vec();
     loop {
         let mut changed = false;

@@ -11,7 +11,7 @@ use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geop
 use cogzilla_catalog::MosaicJsonCatalog;
 use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_raster::coverage::SampleGrid;
+use cogzilla_catalog::coverage::SampleGrid;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 

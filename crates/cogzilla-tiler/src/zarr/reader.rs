@@ -580,7 +580,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             .await
             .map_err(TilerError::Zarr)?;
             let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-            let grid = cogzilla_raster::ContourGrid::from_pixel_centers(
+            let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
                 dst_bounds,
                 out_w as usize,
                 out_h as usize,

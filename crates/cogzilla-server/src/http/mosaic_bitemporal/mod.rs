@@ -11,7 +11,8 @@ use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_proj::{CrsModel, TileCoord};
-use cogzilla_raster::{SampleType, coverage::SampleGrid};
+use cogzilla_catalog::coverage::SampleGrid;
+use cogzilla_raster::SampleType;
 use cogzilla_tiler::mosaic::bitemporal::{
     TemporalRasterOpts, TemporalWindow, cache_key_for_windows, composite_temporal_windows_raster,
     encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan, query_catalog_windows,

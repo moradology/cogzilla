@@ -1,5 +1,5 @@
 //! Vector GeoJSON and Mapbox Vector Tile (.mvt / .pbf) extraction bridge over
-//! `cogzilla_raster` (`march_contours`, `march_isobands`, `polygonize_grid`, and `mvt`, #734 / #788).
+//! `cogzilla_kernel::vector` (`march_contours`, `march_isobands`, `polygonize_grid`, and `mvt`, #734 / #788).
 //!
 //! Supports both:
 //! - Pixel-center `+0.5` bounding-box / preview grids (`GET /{cog,stac,zarr}/contours`)
@@ -10,12 +10,13 @@
 use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
+use cogzilla_kernel::vector::{
+    ContourGrid, DEFAULT_MVT_EXTENT, MvtLayer, MvtValue, encode_mvt_tile, march_contours,
+    march_isobands, orient_ring_y_up, polygonize_grid,
+};
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
-use cogzilla_raster::{
-    ContourGrid, DEFAULT_MVT_EXTENT, MvtLayer, MvtValue, SampleType, encode_mvt_tile,
-    march_contours, march_isobands, orient_ring_y_up, polygonize_grid,
-};
+use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};

@@ -272,7 +272,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         "maxzoom": maxzoom_val,
         "band_metadata": band_metadata,
         "band_descriptions": band_descriptions,
-        "dtype": full.sample_type.gdal_name(),
+        "dtype": full.sample_type.numpy_name(),
         "nodata_type": nodata_type,
         "colorinterp": desc.colorinterp,
         "scales": desc.scales,
@@ -522,7 +522,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
             "Width": full.width,
             "Height": full.height,
             "Tiled": !full.is_stripped,
-            "Dtype": full.sample_type.gdal_name(),
+            "Dtype": full.sample_type.numpy_name(),
             "Interleave": interleave,
             "AlphaBand": desc.has_alpha,
             "InternalMask": full.mask_ifd.is_some(),
@@ -706,7 +706,7 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     if let Some(obj) = tj.as_object_mut() {
         obj.insert("raster_layers".into(), serde_json::json!({}));
         obj.insert("band_descriptions".into(), serde_json::json!(band_descriptions));
-        obj.insert("data_type".into(), serde_json::json!(full.sample_type.gdal_name()));
+        obj.insert("data_type".into(), serde_json::json!(full.sample_type.numpy_name()));
     }
     Ok(tj)
 }

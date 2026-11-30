@@ -10,6 +10,7 @@ description = "Lightweight async PostgreSQL client for querying pgSTAC spatial c
 
 [dependencies]
 base64.workspace = true
+cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tms = { path = "../cogzilla-tms" }

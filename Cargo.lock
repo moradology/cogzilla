@@ -599,6 +599,7 @@ name = "cogzilla-pgstac"
 version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
+ "cogzilla-catalog",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tms",

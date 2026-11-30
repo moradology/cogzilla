@@ -1119,14 +1119,14 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 )
                 .await?;
                 let grid = if *corner_lattice {
-                    cogzilla_raster::ContourGrid::from_vertex_corners(
+                    cogzilla_kernel::vector::ContourGrid::from_vertex_corners(
                         tile_bbox,
                         grid_w as usize,
                         grid_h as usize,
                         grid_vals,
                     )
                 } else {
-                    cogzilla_raster::ContourGrid::from_pixel_centers(
+                    cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
                         tile_bbox,
                         grid_w as usize,
                         grid_h as usize,

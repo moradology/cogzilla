@@ -3,7 +3,7 @@
 //! Used by both `cogzilla-pgstac` and `cogzilla-server`'s serverless STAC-GeoParquet catalog
 //! (`#716`) to stop scanning scenes as soon as every sample in the tile or bbox is covered.
 
-pub type Ring = Vec<(f64, f64)>;
+pub type Ring = Vec<[f64; 2]>;
 /// An outer ring and its holes; a point is inside when it is inside an odd number of rings.
 pub type Polygon = Vec<Ring>;
 
@@ -113,7 +113,7 @@ impl Wkb<'_> {
                         let x = self.f64(little)?;
                         let y = self.f64(little)?;
                         self.take((dims - 2) * 8)?;
-                        ring.push((x, y));
+                        ring.push([x, y]);
                     }
                     polygon.push(ring);
                 }
@@ -153,11 +153,11 @@ impl Coverage {
     /// `None` when the area holds no sample: it is empty, or thinner than the grid.
     pub fn new(area: &[Polygon], grid: SampleGrid) -> Option<Self> {
         let points = || area.iter().flatten().flatten();
-        let fold = |f: fn(f64, f64) -> f64, pick: fn(&(f64, f64)) -> f64, start: f64| points().map(pick).fold(start, f);
-        let west = fold(f64::min, |p| p.0, f64::INFINITY);
-        let east = fold(f64::max, |p| p.0, f64::NEG_INFINITY);
-        let south = fold(f64::min, |p| p.1, f64::INFINITY);
-        let north = fold(f64::max, |p| p.1, f64::NEG_INFINITY);
+        let fold = |f: fn(f64, f64) -> f64, pick: fn(&[f64; 2]) -> f64, start: f64| points().map(pick).fold(start, f);
+        let west = fold(f64::min, |p| p[0], f64::INFINITY);
+        let east = fold(f64::max, |p| p[0], f64::NEG_INFINITY);
+        let south = fold(f64::min, |p| p[1], f64::INFINITY);
+        let north = fold(f64::max, |p| p[1], f64::NEG_INFINITY);
         let (cols, rows) = (grid.cols as usize, grid.rows as usize);
         let sized = cols > 0 && rows > 0 && grid.cols <= SampleGrid::MAX_SIDE && grid.rows <= SampleGrid::MAX_SIDE;
         // An empty area leaves the bounds infinite, and the comparisons false.
@@ -232,8 +232,8 @@ impl Coverage {
         let rows = self.row_lat.len();
         let mut touched: Option<(usize, usize)> = None;
         for polygon in polygons {
-            let lats = || polygon.iter().flatten().map(|p| p.1);
-            let lons = || polygon.iter().flatten().map(|p| p.0);
+            let lats = || polygon.iter().flatten().map(|p| p[1]);
+            let lons = || polygon.iter().flatten().map(|p| p[0]);
             let top = lats().fold(f64::NEG_INFINITY, f64::max);
             let bottom = lats().fold(f64::INFINITY, f64::min);
             let left = lons().fold(f64::INFINITY, f64::min);
@@ -258,8 +258,8 @@ impl Coverage {
                 self.crossings.clear();
                 for ring in polygon {
                     for (a, b) in ring.iter().zip(ring.iter().skip(1)) {
-                        if (a.1 <= lat) != (b.1 <= lat) {
-                            self.crossings.push(a.0 + (lat - a.1) * (b.0 - a.0) / (b.1 - a.1));
+                        if (a[1] <= lat) != (b[1] <= lat) {
+                            self.crossings.push(a[0] + (lat - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
                         }
                     }
                 }
@@ -308,11 +308,11 @@ fn is_box(area: &[Polygon], [west, south, east, north]: [f64; 4]) -> bool {
     let closed = ring.len() == 5 && ring.first() == ring.last();
     let corners = if closed { &ring[..4] } else { ring.as_slice() };
     corners.len() == 4
-        && corners.iter().all(|p| (p.0 == west || p.0 == east) && (p.1 == south || p.1 == north))
+        && corners.iter().all(|p| (p[0] == west || p[0] == east) && (p[1] == south || p[1] == north))
         && (0..4).all(|i| (0..i).all(|j| corners[i] != corners[j]))
         && (0..4).all(|i| {
             let (a, b) = (corners[i], corners[(i + 1) % 4]);
-            (a.0 == b.0) != (a.1 == b.1)
+            (a[0] == b[0]) != (a[1] == b[1])
         })
 }
 
@@ -321,7 +321,7 @@ mod tests {
     use super::*;
 
     fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Polygon {
-        vec![vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0), (x0, y0)]]
+        vec![vec![[x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]]]
     }
 
     fn grid(side: u32) -> SampleGrid {
@@ -367,9 +367,9 @@ mod tests {
     fn a_ring_through_the_corners_is_not_always_the_box() {
         let bounds = [0.0, 0.0, 10.0, 10.0];
         assert!(is_box(&[square(0.0, 0.0, 10.0, 10.0)], bounds));
-        let folded: Polygon = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 0.0)]];
+        let folded: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 0.0]]];
         assert!(!is_box(&[folded], bounds));
-        let bow_tie: Polygon = vec![vec![(0.0, 0.0), (10.0, 10.0), (10.0, 0.0), (0.0, 10.0), (0.0, 0.0)]];
+        let bow_tie: Polygon = vec![vec![[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]];
         assert!(!is_box(&[bow_tie], bounds));
     }
 
@@ -392,11 +392,11 @@ mod tests {
 
     #[test]
     fn a_request_that_is_not_a_box_counts_only_its_own_samples() {
-        let triangle: Polygon = vec![vec![(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (0.0, 0.0)]];
+        let triangle: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [0.0, 0.0]]];
         let mut cover = Coverage::new(&[triangle], grid(10)).unwrap();
         let wanted = cover.remaining;
         assert!((40..=55).contains(&wanted), "{wanted}");
-        let other: Polygon = vec![vec![(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (10.0, 0.0)]];
+        let other: Polygon = vec![vec![[10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [10.0, 0.0]]];
         assert_eq!(cover.add(&[other]), 0);
         assert_eq!(cover.add(&[square(-1.0, -1.0, 11.0, 11.0)]), wanted);
         assert!(cover.is_full());
@@ -405,8 +405,8 @@ mod tests {
     #[test]
     fn areas_with_no_sample_are_refused() {
         assert!(Coverage::new(&[], grid(10)).is_none());
-        assert!(Coverage::new(&[vec![vec![(0.0, 0.0), (10.0, 0.0), (0.0, 0.0)]]], grid(10)).is_none());
-        let thin: Polygon = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 1.0), (1.0, 1.0), (1.0, 10.0), (0.0, 10.0), (0.0, 0.0)]];
+        assert!(Coverage::new(&[vec![vec![[0.0, 0.0], [10.0, 0.0], [0.0, 0.0]]]], grid(10)).is_none());
+        let thin: Polygon = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 1.0], [1.0, 1.0], [1.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
         assert!(Coverage::new(std::slice::from_ref(&thin), grid(4)).is_none());
         assert!(Coverage::new(&[thin], grid(8)).is_some());
         assert!(Coverage::new(&[square(0.0, 0.0, 1.0, 1.0)], SampleGrid { cols: 5000, rows: 10, mercator_rows: false }).is_none());
@@ -433,13 +433,13 @@ mod tests {
         assert!(cover.is_full());
     }
 
-    fn wkb_polygon(code: u32, extra: usize, rings: &[&[(f64, f64)]]) -> Vec<u8> {
+    fn wkb_polygon(code: u32, extra: usize, rings: &[&[[f64; 2]]]) -> Vec<u8> {
         let mut out = vec![1u8];
         out.extend(code.to_le_bytes());
         out.extend((rings.len() as u32).to_le_bytes());
         for ring in rings {
             out.extend((ring.len() as u32).to_le_bytes());
-            for (x, y) in *ring {
+            for [x, y] in *ring {
                 out.extend(x.to_le_bytes());
                 out.extend(y.to_le_bytes());
                 out.extend(std::iter::repeat_n(0u8, extra * 8));
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn wkb_polygons_in_every_dimension() {
-        let ring: &[(f64, f64)] = &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 0.0)];
+        let ring: &[[f64; 2]] = &[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [0.0, 0.0]];
         let expect = vec![vec![ring.to_vec()]];
         assert_eq!(polygons_from_wkb(&wkb_polygon(3, 0, &[ring])), Some(expect.clone()));
         assert_eq!(polygons_from_wkb(&wkb_polygon(1003, 1, &[ring])), Some(expect.clone()));

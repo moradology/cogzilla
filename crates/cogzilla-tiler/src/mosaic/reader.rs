@@ -245,7 +245,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let wgs = geobox.bounds_wgs84();
         let bbox_3857 = wgs84_bbox_to_3857(wgs);
         let grid = if self.query.pixel_selection == Selection::First {
-            cogzilla_raster::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
+            cogzilla_catalog::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
         } else {
             None
         };

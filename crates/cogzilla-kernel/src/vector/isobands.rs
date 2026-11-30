@@ -1,15 +1,15 @@
 //! Pure-Rust saddle-consistent filled marching-squares isobands (`march_isobands`, #788).
 //!
 //! Uses the exact same `perturb_exact`, `interp_edge`, and bilinear center saddle decider
-//! (`0.25 * (tl + tr + br + bl) >= z`) as [`crate::contours::march_contours`] so filled bands
+//! (`0.25 * (tl + tr + br + bl) >= z`) as [`super::contours::march_contours`] so filled bands
 //! `[z_k, z_{k+1})` tile the valid domain with zero gaps and zero overlaps, and align
 //! identically with overlaid contour isolines.
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-use crate::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, perturb_exact};
-use crate::mvt::shoelace_2x_f64;
+use super::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, perturb_exact};
+use super::mvt::shoelace_2x_f64;
 
 /// Extracted filled polygon bands for interval `[min_elevation, max_elevation)`.
 #[derive(Debug, Clone, PartialEq)]
