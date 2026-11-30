@@ -11,12 +11,8 @@ pub mod cql2;
 pub mod datetime;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod geoparquet;
-/// Temporary compatibility re-export for `cogzilla-tiler/src/mosaic/reader.rs`
-/// (owned by `#869`); all other callers import [`cogzilla_kernel::pixel_selection`] directly.
-pub use cogzilla_kernel::pixel_selection;
 
-/// Error returned by catalog loading, CQL2 parsing, GeoParquet querying,
-/// and pixel-selection validation.
+/// Error returned by catalog loading, CQL2 parsing, and GeoParquet querying.
 #[derive(Debug, Error)]
 pub enum CatalogError {
     #[error("invalid JSON: {0}")]
@@ -33,12 +29,6 @@ pub enum CatalogError {
     Codec(#[from] cogzilla_codec::CodecError),
     #[error("I/O error: {0}")]
     Io(#[from] cogzilla_io::IoError),
-}
-
-impl From<cogzilla_kernel::pixel_selection::PixelSelectionError> for CatalogError {
-    fn from(err: cogzilla_kernel::pixel_selection::PixelSelectionError) -> Self {
-        Self::BadRequest(err.0)
-    }
 }
 
 impl CatalogError {

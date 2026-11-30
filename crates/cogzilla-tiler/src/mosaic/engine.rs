@@ -6,7 +6,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::CatalogError;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, empty_tile_bytes, encode_rgba_tile};
 use cogzilla_proj::CrsModel;
@@ -26,16 +25,8 @@ pub const MOSAIC_SCENES_AHEAD: usize = 8;
 /// Maximum bands of one raster [`TilerContext::raster_planes`] reads for one tile.
 pub const MAX_PLANES_PER_RASTER: usize = 32;
 
-pub(crate) fn catalog_err_to_tiler(err: impl Into<CatalogError>) -> TilerError {
-    match err.into() {
-        CatalogError::Io(e) => TilerError::Io(e),
-        CatalogError::NotFound(msg) => TilerError::NotFound(msg),
-        CatalogError::BadRequest(msg)
-        | CatalogError::InvalidJson(msg)
-        | CatalogError::InvalidCql2(msg) => TilerError::BadRequest(msg),
-        CatalogError::Parquet(e) => TilerError::BadRequest(e.to_string()),
-        CatalogError::Codec(e) => TilerError::BadRequest(e.to_string()),
-    }
+pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
+    err.into()
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -63,6 +63,12 @@ impl From<cogzilla_zonal::ZonalError> for TilerError {
     }
 }
 
+impl From<cogzilla_kernel::pixel_selection::PixelSelectionError> for TilerError {
+    fn from(err: cogzilla_kernel::pixel_selection::PixelSelectionError) -> Self {
+        Self::BadRequest(err.0)
+    }
+}
+
 impl TilerError {
     /// True when this error must never be swallowed by a per-asset fallback
     /// (e.g. an allowlist / SSRF refusal).

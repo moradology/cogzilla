@@ -17,7 +17,6 @@ native-io = [
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
-cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 serde_json.workspace = true

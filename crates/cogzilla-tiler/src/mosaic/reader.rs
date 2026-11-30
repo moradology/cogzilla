@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_kernel::ExprProgram;
 use cogzilla_proj::CrsModel;
