@@ -33,7 +33,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
 
 use crate::CatalogError;
-use crate::catalog::{CatalogQuery, CatalogScene, SceneCatalog};
+use crate::catalog::{
+    CatalogQuery, CatalogScene, DEFAULT_SCENE_ASSET_PRIORITY as DEFAULT_ASSET_PRIORITY, SceneCatalog,
+};
 use crate::cql2::{
     ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue, scale_ts_to_ns,
     summary_from_parquet_stats,
@@ -48,16 +50,6 @@ const MAX_SCAN_LIMIT: usize = 2000;
 const QUERY_CACHE_CAP: usize = 1024;
 const MAX_CONCURRENT_FOOTER_OPENS: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
-const DEFAULT_ASSET_PRIORITY: &[&str] = &[
-    "visual",
-    "data",
-    "rendered_preview",
-    "B04",
-    "red",
-    "image",
-    "cog",
-    "tif",
-];
 
 #[derive(Debug, Clone)]
 pub struct GeoparquetOptions {
@@ -1464,24 +1456,8 @@ fn parse_hive_partition_metadata(
 }
 
 fn parse_bbox4_json(v: &Value) -> Option<[f64; 4]> {
-    let arr = v.as_array()?;
-    let coords = match arr.len() {
-        4 => [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
-            arr[2].as_f64()?,
-            arr[3].as_f64()?,
-        ],
-        6 => [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
-            arr[3].as_f64()?,
-            arr[4].as_f64()?,
-        ],
-        _ => return None,
-    };
-    (coords.iter().all(|x| x.is_finite()) && coords[0] <= coords[2] && coords[1] <= coords[3])
-        .then_some(coords)
+    let coords = cogzilla_parquet::geoparquet::parse_bbox_json(v)?;
+    (coords[0] <= coords[2] && coords[1] <= coords[3]).then_some(coords)
 }
 
 fn parse_property_bound_value(prop: &str, v: &Value, num_rows: Option<i64>) -> Option<ColumnStatSummary> {

@@ -58,32 +58,7 @@ pub struct MosaicStatsOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-fn resolve_query_dims_f64(
-    default_w: f64,
-    default_h: f64,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-) -> (u32, u32) {
-    match (q_w, q_h) {
-        (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
-        (Some(w), None) => {
-            let w = w.clamp(1, 4096);
-            let h = ((w as f64 * (default_h / default_w.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
-            (w, h)
-        }
-        (None, Some(h)) => {
-            let h = h.clamp(1, 4096);
-            let w = ((h as f64 * (default_w / default_h.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
-            (w, h)
-        }
-        (None, None) => (
-            default_w.round().clamp(1.0, 4096.0) as u32,
-            default_h.round().clamp(1.0, 4096.0) as u32,
-        ),
-    }
-}
+use crate::server_core::parsing::resolve_query_dims_f64;
 
 /// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
 /// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.

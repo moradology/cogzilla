@@ -717,7 +717,7 @@ pub(crate) fn decode_sample_f64(
         SampleType::Float16 => {
             let off = elem_idx * 2;
             let bits = u16::from_ne_bytes([bytes[off], bytes[off + 1]]);
-            let v = half_to_f32(bits);
+            let v = half::f16::from_bits(bits).to_f32();
             if nd_f16 == Some(v) { f64::NAN } else { f64::from(v) }
         }
         SampleType::Float32 => {
@@ -809,31 +809,6 @@ pub(crate) fn decode_sample_f64(
         Some((scale, offset)) => raw * scale + offset,
         None => raw,
     }
-}
-
-#[inline]
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-    let out = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | (e << 23) | ((m & 0x03ff) << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(out)
 }
 
 #[cfg(test)]

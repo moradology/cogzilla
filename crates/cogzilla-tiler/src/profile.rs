@@ -62,37 +62,6 @@ impl DiscretizedProfile {
     }
 }
 
-fn percent_decode_simple(raw: &str) -> String {
-    let mut out = Vec::with_capacity(raw.len());
-    let b = raw.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Parse `samples=`, `step_m=`, `mode=`, and default `resampling=bilinear` for `POST /*/profile`.
 pub fn parse_profile_params(
     raw_query: &str,
@@ -105,8 +74,8 @@ pub fn parse_profile_params(
 
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = percent_decode_simple(k_raw);
-        let v = percent_decode_simple(v_raw);
+        let k = crate::server_core::parsing::percent_decode(k_raw);
+        let v = crate::server_core::parsing::percent_decode(v_raw);
         match k.as_str() {
             "samples" => {
                 let n: usize = v.trim().parse().map_err(|_| {

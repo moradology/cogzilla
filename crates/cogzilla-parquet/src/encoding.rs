@@ -657,20 +657,17 @@ pub fn decode_rle_hybrid(
 }
 
 fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
-    let mut out = 0u32;
-    let mut shift = 0u32;
-    for _ in 0..5 {
-        let &b = src
-            .first()
-            .ok_or_else(|| ParquetError::Format("unexpected EOF reading RLE varint".into()))?;
-        *src = &src[1..];
-        out |= ((b & 0x7f) as u32) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
+    let mut pos = 0usize;
+    let out = cogzilla_codec::decode_varint_u32(src, &mut pos).map_err(|e| match e {
+        cogzilla_codec::VarintError::UnexpectedEof => {
+            ParquetError::Format("unexpected EOF reading RLE varint".into())
         }
-        shift += 7;
-    }
-    Err(ParquetError::Format("RLE varint overflows u32".into()))
+        cogzilla_codec::VarintError::Overflow => {
+            ParquetError::Format("RLE varint overflows u32".into())
+        }
+    })?;
+    *src = &src[pos..];
+    Ok(out)
 }
 
 fn decode_plain_values(

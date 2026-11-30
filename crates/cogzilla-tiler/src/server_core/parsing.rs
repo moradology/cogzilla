@@ -24,27 +24,7 @@ pub fn query_key(k: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let h1 = (bytes[i + 1] as char).to_digit(16);
-            let h2 = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(a), Some(b)) = (h1, h2) {
-                out.push(((a << 4) | b) as u8);
-                i += 3;
-                continue;
-            }
-        } else if plus_as_space && bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    cogzilla_raster::text::percent_decode_lossy(input, plus_as_space)
 }
 
 pub fn parse_ext_format(

@@ -29,10 +29,7 @@ const ROWGROUP_COALESCE_GAP: u64 = 64 * 1024;
 const ROWGROUP_COALESCE_MAX_SPAN: u64 = 16 * 1024 * 1024;
 const MAX_WKB_DEPTH: u8 = 8;
 
-#[inline]
-fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
+use cogzilla_raster::bboxes_intersect;
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder

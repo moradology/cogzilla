@@ -190,25 +190,12 @@ fn normalize_remote_path(base_dir: &str, href: &str) -> String {
         Some(idx) => (&href[..idx], &href[idx..]),
         None => (href, ""),
     };
-    let mut segs: Vec<&str> = Vec::new();
-    let iter = if href_path.starts_with('/') {
-        "".split('/').chain(href_path.split('/'))
-    } else {
-        base_dir.split('/').chain(href_path.split('/'))
-    };
-    for seg in iter {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segs.pop();
-            }
-            s => segs.push(s),
-        }
-    }
-    if segs.is_empty() {
+    let dir = if href_path.starts_with('/') { "" } else { base_dir };
+    let norm = cogzilla_raster::text::normalize_path_segments(dir, href_path, true);
+    if norm.is_empty() {
         format!("/{suffix}")
     } else {
-        format!("/{}{suffix}", segs.join("/"))
+        format!("/{norm}{suffix}")
     }
 }
 

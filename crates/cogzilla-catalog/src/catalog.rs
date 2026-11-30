@@ -32,7 +32,7 @@ pub struct CatalogScene {
     pub assets: BTreeMap<String, String>,
 }
 
-const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
+pub(crate) const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
     "visual",
     "data",
     "rendered_preview",
@@ -278,7 +278,7 @@ fn cell_range(min_v: f64, max_v: f64, dim: usize) -> (usize, usize) {
 
 #[inline]
 fn bboxes_intersect(a: &[f64; 4], min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
-    a[0] <= max_x && a[2] >= min_x && a[1] <= max_y && a[3] >= min_y
+    cogzilla_raster::bboxes_intersect(*a, [min_x, min_y, max_x, max_y])
 }
 
 struct FlatGrid {
