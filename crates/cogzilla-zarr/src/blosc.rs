@@ -16,9 +16,9 @@ const BLOSC_DOSHUFFLE: u8 = 0x01;
 const BLOSC_MEMCPYED: u8 = 0x02;
 const BLOSC_DOBITSHUFFLE: u8 = 0x04;
 const BLOSC_DODELTA: u8 = 0x08;
-// Bit 4 (0x10) is set by c-blosc when a block is NOT split (e.g. zstd, zlib, or nosplit);
-// when bit 4 is clear AND BLOSC_DOSHUFFLE is set (blosclz/lz4), the block is split into
-// `typesize` streams.
+// Bit 4 (0x10) is set by c-blosc when a block is NOT split (e.g. zstd, zlib, or nosplit).
+// When it is clear (blosclz, lz4, lz4hc), each full block is split into `typesize` streams,
+// whichever shuffle mode was used: none, byte-shuffle or bitshuffle.
 const BLOSC_NON_SPLIT: u8 = 0x10;
 
 // Compressor codes stored in bits 5..7 of `flags`
@@ -145,7 +145,7 @@ pub fn decompress_blosc(
     let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0;
     let do_bitshuffle = (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
     let do_delta = (hdr.flags & BLOSC_DODELTA) != 0;
-    let split = do_shuffle && (hdr.flags & BLOSC_NON_SPLIT) == 0;
+    let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
 
     let mut out = vec![0u8; hdr.nbytes];
     let mut block_scratch = Vec::with_capacity(hdr.blocksize);
