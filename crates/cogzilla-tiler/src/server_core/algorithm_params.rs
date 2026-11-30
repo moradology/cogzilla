@@ -178,6 +178,7 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
             for item in arr {
                 let refused = match lax(ParamKind::Float, item) {
                     Err(refused) => Some(refused),
+                    Ok(Some(n)) if !n.is_finite() => Some(("Input should be a finite number".into(), "finite_number")),
                     Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
                     Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
                     Ok(_) => None,
@@ -206,6 +207,9 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
             },
             _ => match lax(*kind, v) {
                 Err(refused) => Some(refused),
+                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && !n.is_finite() => {
+                    Some(("Input should be a finite number".into(), "finite_number"))
+                }
                 Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
                     Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
                 }
@@ -221,6 +225,15 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
         if let Some((msg, kind)) = refused {
             let (value, ty) = python(v);
             errors.push(format!("{key}\n  {msg} [type={kind}, input_value={value}, input_type={ty}]"));
+        }
+    }
+    if def.id == crate::algorithms::AlgorithmId::Contours && errors.is_empty() {
+        let minz = params.get("minz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(-12_000.0);
+        let maxz = params.get("maxz").and_then(|v| lax(ParamKind::Float, v).ok().flatten()).unwrap_or(8_000.0);
+        if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
+            errors.push(format!(
+                "minz\n  Input minz ({minz}) must be finite and strictly less than maxz ({maxz}) [type=value_error]"
+            ));
         }
     }
     if errors.is_empty() {
@@ -339,5 +352,16 @@ mod tests {
         assert!(run("shadows", r#"{"penumbra_deg":12}"#).unwrap_err().contains("less_than_equal"));
         assert!(run("shaded_relief", r#"{"cast_shadows":true,"ambient_svf":0.4,"shadow_radius":32,"penumbra_deg":0.53}"#).is_ok());
         assert!(run("shaded_relief", r#"{"ambient_svf":1.5}"#).unwrap_err().contains("less_than_equal"));
+    }
+
+    #[test]
+    fn contours_rejects_inverted_equal_and_non_finite_bounds() {
+        assert!(run("contours", r#"{"minz":500,"maxz":500}"#).is_err());
+        assert!(run("contours", r#"{"minz":1000,"maxz":500}"#).is_err());
+        assert!(run("contours", r#"{"minz":9000}"#).is_err()); // >= default maxz 8000
+        assert!(run("contours", r#"{"maxz":-12000}"#).is_err()); // <= default minz -12000
+        assert!(run("contours", r#"{"increment":"NaN"}"#).unwrap_err().contains("finite_number"));
+        assert!(run("contours", r#"{"increment":"inf"}"#).unwrap_err().contains("finite_number"));
+        assert!(run("contours", r#"{"minz":100,"maxz":500}"#).is_ok());
     }
 }

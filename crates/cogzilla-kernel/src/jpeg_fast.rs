@@ -11,12 +11,28 @@ thread_local! {
     static JPEG_OUT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// JPEG maximum dimension per ITU-T T.81 / libjpeg `JPEG_MAX_DIMENSION`.
+#[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
+const JPEG_MAX_DIMENSION: usize = 65_500;
+
 #[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
 fn encode_mozjpeg(width: u32, height: u32, color: ColorSpace, pixels: &[u8], quality: u8) -> Bytes {
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 {
+    let channels: usize = match color {
+        ColorSpace::JCS_GRAYSCALE => 1,
+        ColorSpace::JCS_RGB => 3,
+        _ => return Bytes::new(),
+    };
+    if w == 0 || h == 0 || w > JPEG_MAX_DIMENSION || h > JPEG_MAX_DIMENSION {
         return Bytes::new();
     }
+    let Some(expected_len) = w.checked_mul(h).and_then(|px| px.checked_mul(channels)) else {
+        return Bytes::new();
+    };
+    if pixels.len() < expected_len {
+        return Bytes::new();
+    }
+    let pixels = &pixels[..expected_len];
     JPEG_OUT_SCRATCH.with(|cell| {
         let mut out = cell.borrow_mut();
         out.clear();
@@ -80,7 +96,18 @@ fn encode_jpeg_rgb_raw(width: u32, height: u32, rgb: &[u8], quality: u8) -> Byte
 /// Encode an RGB8 buffer to JPEG via SIMD `mozjpeg` (baseline fastest).
 /// Automatically emits 1-component `Luma` JPEG when all pixels have `r == g == b`.
 pub fn encode_jpeg_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Bytes {
-    let pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 {
+        return Bytes::new();
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return Bytes::new();
+    };
+    let Some(expected) = pixels.checked_mul(3) else {
+        return Bytes::new();
+    };
+    if rgb.len() < expected {
+        return Bytes::new();
+    }
     let is_gray = rgb
         .chunks_exact(3)
         .take(pixels)
@@ -129,7 +156,18 @@ pub fn encode_jpeg_rgba_colour(width: u32, height: u32, rgba: &[u8], quality: u8
 }
 
 fn encode_jpeg_rgba_as(width: u32, height: u32, rgba: &[u8], quality: u8, grey_if_grey: bool) -> Bytes {
-    let pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 {
+        return Bytes::new();
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return Bytes::new();
+    };
+    let Some(expected) = pixels.checked_mul(4) else {
+        return Bytes::new();
+    };
+    if rgba.len() < expected {
+        return Bytes::new();
+    }
     let is_gray = grey_if_grey
         && rgba
         .chunks_exact(4)
@@ -182,12 +220,17 @@ pub fn empty_black_jpeg(size: u32) -> Bytes {
                 .get_or_init(|| encode_jpeg_rgb(512, 512, &vec![0u8; 512 * 512 * 3], 85))
                 .clone()
         }
-        other => encode_jpeg_rgb(
-            other,
-            other,
-            &vec![0u8; (other as usize) * (other as usize) * 3],
-            85,
-        ),
+        0 => Bytes::new(),
+        other if other > 65_500 => Bytes::new(),
+        other => {
+            let Some(len) = (other as usize)
+                .checked_mul(other as usize)
+                .and_then(|px| px.checked_mul(3))
+            else {
+                return Bytes::new();
+            };
+            encode_jpeg_rgb(other, other, &vec![0u8; len], 85)
+        }
     }
 }
 
@@ -220,5 +263,17 @@ mod tests {
         let empty = empty_black_jpeg(256);
         assert!(empty.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(empty.ends_with(&[0xFF, 0xD9]));
+    }
+
+    #[test]
+    fn jpeg_encoders_reject_oversized_zero_and_short_buffers_without_panicking() {
+        assert!(encode_jpeg_rgb(0, 64, &[], 85).is_empty());
+        assert!(encode_jpeg_rgb(64, 0, &[], 85).is_empty());
+        assert!(encode_jpeg_rgb(70_000, 1, &[0u8; 3], 85).is_empty());
+        assert!(encode_jpeg_gray(70_000, 1, &[0u8; 1], 85).is_empty());
+        assert!(encode_jpeg_rgb(16, 16, &[0u8; 10], 85).is_empty());
+        assert!(encode_jpeg_gray(16, 16, &[0u8; 10], 85).is_empty());
+        assert!(empty_black_jpeg(0).is_empty());
+        assert!(empty_black_jpeg(70_000).is_empty());
     }
 }

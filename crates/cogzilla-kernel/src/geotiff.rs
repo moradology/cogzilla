@@ -676,20 +676,20 @@ fn encode_and_append_chunk(
                 tile_h,
                 bands_in_tile,
                 bw,
-            ),
+            )?,
             3 => match sample {
                 GeoTiffSample::F32 => cogzilla_codec::predictor::encode_predictor3_f32(
                     tile_buf,
                     tile_w,
                     tile_h,
                     bands_in_tile,
-                ),
+                )?,
                 GeoTiffSample::F64 => cogzilla_codec::predictor::encode_predictor3_f64(
                     tile_buf,
                     tile_w,
                     tile_h,
                     bands_in_tile,
-                ),
+                )?,
                 _ => {}
             },
             _ => {}
@@ -2306,9 +2306,11 @@ pub fn encode_geotiff_from_npy_with_options(
         bbox: bounds,
         epsg,
     };
-    Some(write_geotiff_with_options(&spec, options, |out| {
+    let effective = downgrade_unsupported_compression(options);
+    try_write_geotiff_with_options(&spec, effective, |out| {
         out.extend_from_slice(data);
-    }))
+    })
+    .ok()
 }
 
 /// Encode a CHW `f32` `.npy` array whose last plane is a continuous `0..=255` alpha mask
