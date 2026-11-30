@@ -40,21 +40,22 @@
 //! # Quick Start
 //!
 //! ```no_run
+//! # #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 //! # async fn demo() -> Result<(), cogzilla_tiler::TilerError> {
 //! use std::sync::Arc;
-//! use cogzilla_io::MemoryByteStore;
-//! use cogzilla_proj::CrsModel;
-//! use cogzilla_tms::GeoBox;
-//! use cogzilla_tiler::{CogReader, DatasetReader, ReadOpts, TilerContext};
+//! use cogzilla_tiler::{
+//!     CogReader, CogStore, CrsModel, DatasetReader, GeoBox, ReadOpts, RenderPlan, TilerContext,
+//! };
 //!
-//! let store = MemoryByteStore::new();
-//! // store.insert("mem://scene.tif", geotiff_bytes);
-//! let ctx = Arc::new(TilerContext::new(store, 64 * 1024 * 1024));
-//! let reader = CogReader::open(ctx, "mem://scene.tif").await?;
+//! let store = CogStore::new(64 * 1024 * 1024);
+//! let ctx = Arc::new(TilerContext::from_cog_store(store));
+//! let reader = CogReader::open(ctx, "https://example.com/scene.tif").await?;
 //! let info = reader.info();
 //! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 256, 256).unwrap();
 //! let buf = reader.read(&geobox, &ReadOpts::default()).await?;
 //! println!("read {} bands ({}x{})", buf.bands(), buf.width(), buf.height());
+//! let tile = reader.render(&geobox, &RenderPlan::default()).await?;
+//! println!("rendered {} bytes ({})", tile.bytes.len(), tile.content_type);
 //! # Ok(())
 //! # }
 //! ```
@@ -148,21 +149,38 @@ pub(crate) mod gpu {
 
 pub use bytes::Bytes;
 
+// Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
+// construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
+pub use cogzilla_catalog::{CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::CogStore;
+pub use cogzilla_io::{ByteStore, IoError, MemoryByteStore, RangeResponse};
+pub use cogzilla_kernel::pixel_selection::Selection;
+pub use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
+pub use cogzilla_proj::CrsModel;
+pub use cogzilla_raster::{
+    Affine2D, ComplexMode, CurvatureKind, OpennessKind, PansharpenMethod, SampleType,
+    SpeckleAlgorithm, TemporalOp,
+};
+pub use cogzilla_tms::{GeoBox, TmsDef, lookup_tms, lookup_tms_or_err};
+
 pub use crate::algorithms::{
-    ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams,
-    SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json, is_supported_algorithm,
-    list_algorithms_json, lookup_algorithm, resolve_dem_algorithm, resolve_dem_spec,
+    ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams, OutputDtype,
+    ParamDef, ParamDefault, ParamKind, SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json,
+    is_supported_algorithm, list_algorithms_json, lookup_algorithm, resolve_dem_algorithm,
+    resolve_dem_spec,
 };
 pub use crate::auto_rescale::AutoRescaleCache;
 pub use crate::block_store::CogBlockStore;
 pub use crate::buffer::{
     BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
-pub use crate::cog::{EngineStats, TilerContext};
+pub use crate::cog::{BandRequest, CatalogCaches, EngineStats, TileRequest, TilerContext};
 pub use crate::cog_reader::CogReader;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};
 pub use crate::gpu_impl::GpuBackend;
+pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};
 pub use crate::mosaic::{
     FoldGpuExt, MOSAIC_SCENES_AHEAD, MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec,
 };
@@ -180,16 +198,18 @@ pub use crate::plan::{
     RenderStyle, TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
-pub use crate::stac::assets::StacRasterAsset;
+pub use crate::stac::assets::{ResolvedAssets, StacRasterAsset};
 pub use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
 pub use crate::stac::{
-    AssetSpec, EpochFootprintMode, StacItem, StacMultiEpochReader, StacReader,
-    stac_item_from_json,
+    AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MultiEpochPlan, StacAssetMeta,
+    StacItem, StacMultiEpochReader, StacReader, StacZarrSlotOpts, stac_item_from_json,
 };
 pub use crate::zarr::{
-    ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrBandSelection, ZarrByteStore,
-    ZarrCacheStats, ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader,
-    build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
+    ByteStoreZarrAdapter, OpenedZarrAsset, TemporalPlan, TemporalRasterCube, TimeseriesPointSeries,
+    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrBandSelection, ZarrByteStore,
+    ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrOpenOpts,
+    ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
+    ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
 pub use crate::zonal_ext::{
     ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,

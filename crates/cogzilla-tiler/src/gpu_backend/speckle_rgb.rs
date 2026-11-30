@@ -419,7 +419,7 @@ impl GpuBackend {
     /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
     /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_render_pansharpen_dual(
+    pub(crate) fn try_render_pansharpen_dual(
         &self,
         ms_cache_key: Option<MultiBandSlabKey>,
         ms_coords: BboxCoordSource<'_>,

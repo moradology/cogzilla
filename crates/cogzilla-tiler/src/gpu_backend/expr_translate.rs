@@ -17,7 +17,7 @@ impl GpuBackend {
     /// Translate a slice of `cogzilla-kernel::expr_vm::Op` into GPU WGSL VM bytecode.
     /// Returns `None` if any op is unsupported by the GPU VM (e.g. `Median(n)`), causing seamless
     /// CPU fallback.
-    pub fn compile_ops_to_gpu(ops: &[Op]) -> Option<Vec<GpuInstr>> {
+    pub(crate) fn compile_ops_to_gpu(ops: &[Op]) -> Option<Vec<GpuInstr>> {
         if ops.is_empty() || ops.len() > 256 {
             return None;
         }
@@ -92,7 +92,7 @@ impl GpuBackend {
     }
 
     /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode.
-    pub fn compile_expr_to_gpu(prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
+    pub(crate) fn compile_expr_to_gpu(prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
         if prog.used_bands.len() > 8 || prog.halo_pixels() > 0 {
             return None;
         }
@@ -118,7 +118,7 @@ impl GpuBackend {
 
     /// Compile a built-in `SpectralExpr` (`Db`, `NormalizedDiff`, `Savi`, `Ratio`, `Diff`, `Evi`)
     /// directly into GPU VM bytecode via `SpectralExpr::to_ops()` (single source of truth).
-    pub fn compile_spectral_to_gpu(expr: SpectralExpr) -> Option<Vec<GpuInstr>> {
+    pub(crate) fn compile_spectral_to_gpu(expr: SpectralExpr) -> Option<Vec<GpuInstr>> {
         Self::compile_ops_to_gpu(expr.to_ops()?)
     }
 
@@ -303,7 +303,7 @@ impl GpuBackend {
 
     /// Compile 3 `ExprProgram`s (`[R, G, B]`) into a single packed GPU instruction buffer
     /// referencing a unified deduplicated `unique_bands` slice (`<= 8` bands, `<= 256` total ops).
-    pub fn compile_expr_rgb_to_gpu(
+    pub(crate) fn compile_expr_rgb_to_gpu(
         progs: &[ExprProgram; 3],
         unique_bands: &[u16],
     ) -> Option<(Vec<GpuInstr>, [u8; 3])> {

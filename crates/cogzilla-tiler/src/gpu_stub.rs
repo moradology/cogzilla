@@ -44,8 +44,14 @@ impl StubSlabCache {
 /// CPU-only stub for `GpuBackend`: [`Self::try_init`] always returns `None`.
 #[derive(Debug, Default)]
 pub struct GpuBackend {
+    #[cfg(feature = "server-compat")]
     pub slab_cache: StubSlabCache,
+    #[cfg(not(feature = "server-compat"))]
+    pub(crate) slab_cache: StubSlabCache,
+    #[cfg(feature = "server-compat")]
     pub multi_slab_cache: StubSlabCache,
+    #[cfg(not(feature = "server-compat"))]
+    pub(crate) multi_slab_cache: StubSlabCache,
 }
 
 impl GpuBackend {
@@ -72,12 +78,12 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn compile_expr_to_gpu(_prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
+    pub(crate) fn compile_expr_to_gpu(_prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
         None
     }
 
     #[inline(always)]
-    pub fn cog_slab_key(
+    pub(crate) fn cog_slab_key(
         _cog_id: u64,
         _ifd_idx: usize,
         _band0: u16,
@@ -87,7 +93,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn zarr_slab_key(
+    pub(crate) fn zarr_slab_key(
         _zarr: &ZarrGpuSourceKey<'_>,
         _band0: u16,
         _src: &BandSource<'_>,
@@ -96,7 +102,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn multiband_key(
+    pub(crate) fn multiband_key(
         _cog_id: u64,
         _ifd_idx: usize,
         _bands_1based: &[u16],
@@ -106,7 +112,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn zarr_multiband_key(
+    pub(crate) fn zarr_multiband_key(
         _zarr: &ZarrGpuSourceKey<'_>,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
@@ -127,7 +133,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub fn try_render_bbox(
+    pub(crate) fn try_render_bbox(
         &self,
         _coords: BboxCoordSource<'_>,
         _bands: &GpuBboxBands<'_>,
@@ -136,8 +142,18 @@ impl GpuBackend {
         None
     }
 
+    #[cfg(feature = "server-compat")]
     #[inline(always)]
     pub fn try_composite_mosaic(
+        &self,
+        _req: &MosaicCompositeRequest<'_>,
+    ) -> Option<MosaicCompositeResult> {
+        None
+    }
+
+    #[cfg(not(feature = "server-compat"))]
+    #[inline(always)]
+    pub(crate) fn try_composite_mosaic(
         &self,
         _req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
@@ -190,7 +206,7 @@ impl GpuBackend {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub fn try_reduce_weighted_zonal_expr_stats(
+    pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         _raw_bands: &[&[f32]],
         _exprs: &[(&[GpuInstr], u32)],
@@ -208,7 +224,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub async fn try_render_single_band_with_key<const N: usize>(
+    pub(crate) async fn try_render_single_band_with_key<const N: usize>(
         &self,
         _cache_key: Option<SlabKey>,
         _plan: &CoordPlan<N>,
@@ -219,7 +235,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+    pub(crate) async fn try_render_single_band_f32_with_key<const N: usize>(
         &self,
         _cache_key: Option<SlabKey>,
         _plan: &CoordPlan<N>,
@@ -261,7 +277,7 @@ impl GpuBackend {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub async fn try_render_dem_from_expr<const N: usize>(
+    pub(crate) async fn try_render_dem_from_expr<const N: usize>(
         &self,
         _cache_key: Option<MultiBandSlabKey>,
         _plan: &CoordPlan<N>,
@@ -291,7 +307,7 @@ impl GpuBackend {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub async fn try_render_terrain_from_expr<const N: usize>(
+    pub(crate) async fn try_render_terrain_from_expr<const N: usize>(
         &self,
         _cache_key: Option<MultiBandSlabKey>,
         _plan: &CoordPlan<N>,
@@ -389,7 +405,7 @@ impl GpuBackend {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub fn try_render_pansharpen_dual(
+    pub(crate) fn try_render_pansharpen_dual(
         &self,
         _ms_cache_key: Option<MultiBandSlabKey>,
         _ms_coords: BboxCoordSource<'_>,

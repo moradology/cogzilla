@@ -100,7 +100,7 @@ pub fn parse_output_format_with_quality(
     }
 }
 
-/// Resolve a SAR speckle filter name or alias using the authoritative [`crate::algorithms`]
+/// Resolve a SAR speckle filter name or alias using the authoritative [`crate::ALGORITHMS`]
 /// registry, overlaying any explicit `window`, `looks`, or `to_db` overrides on the registry
 /// defaults.
 pub fn parse_speckle_algorithm(
