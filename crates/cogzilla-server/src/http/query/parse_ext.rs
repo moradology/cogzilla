@@ -13,6 +13,17 @@ const EXPR_PLUS_MARKERS: &[&str] = &[
     "+%26", "%26+", "+%7c", "%7c+", "+%7e",
 ];
 
+pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, String> {
+    if !(1..=4).contains(&sc) {
+        return Err("expected scale in 1..=4".into());
+    }
+    let sz = sc.saturating_mul(256);
+    if sz > max_ts {
+        return Err(format!("scale={sc} produces tile size {sz} exceeding maximum {max_ts}"));
+    }
+    Ok(sz)
+}
+
 fn set_crs(dst: &mut Option<(cogzilla_proj::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_coord_crs_with_epsg(&percent_decode(v)) {
         Ok(pair) => *dst = Some(pair),
@@ -146,10 +157,16 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 _ => bad(&format!("expected a tile size from 1 to {max_ts}")),
             }
         }
-        "scale" => match parse_u32_like(v) {
-            Some(sc) if (1..=4).contains(&sc) => pq.tile_size = sc * 256,
-            _ => bad("expected scale in 1..=4"),
-        },
+        "scale" => {
+            let max_ts = crate::config::Config::global().max_tilesize;
+            match parse_u32_like(v) {
+                Some(sc) => match checked_scale_tilesize(sc, max_ts) {
+                    Ok(sz) => pq.tile_size = sz,
+                    Err(msg) => bad(&msg),
+                },
+                None => bad("expected scale in 1..=4"),
+            }
+        }
         "tile_scale" => match parse_u32_like(v) {
             Some(sc) if (1..=4).contains(&sc) => pq.tile_scale = Some(sc),
             _ => bad("expected tile_scale in 1..=4"),

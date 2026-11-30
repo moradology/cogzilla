@@ -247,6 +247,15 @@ pub fn parse_point_coords(decoded: &str) -> Result<(f64, f64), ParamError> {
 
 /// Parse a GeoJSON Feature or FeatureCollection body into `(features, is_single)`.
 pub fn parse_feature_or_fc(body: Option<&[u8]>) -> Result<(Vec<Value>, bool), ParamError> {
+    parse_feature_or_fc_capped(body, 0)
+}
+
+/// Parse a GeoJSON Feature or FeatureCollection body into `(features, is_single)`, rejecting
+/// collections exceeding `max_features` (when `max_features > 0`) before cloning features.
+pub fn parse_feature_or_fc_capped(
+    body: Option<&[u8]>,
+    max_features: usize,
+) -> Result<(Vec<Value>, bool), ParamError> {
     let bad = || ParamError::invalid("body", "body", "Input should be a GeoJSON Feature or FeatureCollection");
     let Some(geojson) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
         return Err(bad());
@@ -255,6 +264,10 @@ pub fn parse_feature_or_fc(body: Option<&[u8]>) -> Result<(Vec<Value>, bool), Pa
     match geojson.get("type").and_then(Value::as_str) {
         Some("Feature") if is_feature(&geojson) => Ok((vec![geojson], true)),
         Some("FeatureCollection") => match geojson.get("features").and_then(Value::as_array) {
+            Some(list) if max_features > 0 && list.len() > max_features => Err(ParamError::BadRequest(format!(
+                "FeatureCollection exceeds max {max_features} features (got {})",
+                list.len()
+            ))),
             Some(list) if list.iter().all(is_feature) => Ok((list.clone(), false)),
             _ => Err(bad()),
         },
@@ -366,23 +379,37 @@ pub fn parse_path_size<'a>(
     Ok((size, ext))
 }
 
+/// Maximum `width` / `height` accepted on pgSTAC part/statistics query parameters (matches `parse_ext.rs`).
+pub const MAX_PART_DIMENSION: u32 = 4096;
+
 /// Parse `width`, `height`, and `max_size` from query pairs.
 pub fn parse_part_size_from_query(
     pairs: &[(String, String)],
 ) -> Result<(Option<u32>, Option<u32>, Option<u32>), ParamError> {
-    let int = |name: &'static str| -> Result<Option<u32>, ParamError> {
+    let int = |name: &'static str, max: Option<u32>| -> Result<Option<u32>, ParamError> {
         match query_value(pairs, name) {
             None => Ok(None),
-            Some(v) => v
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(Some)
-                .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid integer")),
+            Some(v) => {
+                let n = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| ParamError::invalid("query", name, "Input should be a valid integer"))?;
+                if let Some(hi) = max
+                    && n > hi
+                {
+                    return Err(ParamError::invalid(
+                        "query",
+                        name,
+                        format!("Input should be less than or equal to {hi}"),
+                    ));
+                }
+                Ok(Some(n))
+            }
         }
     };
-    let (width, height) = (int("width")?, int("height")?);
-    let max_size = if width.is_some() || height.is_some() { None } else { int("max_size")? };
+    let (width, height) = (int("width", Some(MAX_PART_DIMENSION))?, int("height", Some(MAX_PART_DIMENSION))?);
+    let max_size = if width.is_some() || height.is_some() { None } else { int("max_size", None)? };
     Ok((max_size, width, height))
 }
 
@@ -766,5 +793,39 @@ mod param_error_tests {
 
         assert_eq!(ParamError::NotFound.to_string(), "not found");
         assert_eq!(crate::Lookup::default(), crate::Lookup::Configured);
+    }
+
+    #[test]
+    fn parse_feature_or_fc_capped_rejects_oversized_fc() {
+        let feat = json!({"type": "Feature", "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}, "properties": {}});
+        let fc = json!({"type": "FeatureCollection", "features": [feat.clone(), feat.clone(), feat]});
+        let bytes = serde_json::to_vec(&fc).unwrap();
+
+        let (feats, single) = parse_feature_or_fc_capped(Some(&bytes), 3).unwrap();
+        assert_eq!(feats.len(), 3);
+        assert!(!single);
+
+        let err = parse_feature_or_fc_capped(Some(&bytes), 2).unwrap_err();
+        assert!(matches!(err, ParamError::BadRequest(ref msg) if msg.contains("max 2 features") && msg.contains("got 3")));
+
+        // 0 means unlimited
+        assert_eq!(parse_feature_or_fc_capped(Some(&bytes), 0).unwrap().0.len(), 3);
+    }
+
+    #[test]
+    fn parse_part_size_from_query_rejects_width_height_over_4096() {
+        let pairs = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        assert_eq!(parse_part_size_from_query(&pairs("width", "4096")).unwrap(), (None, Some(4096), None));
+        assert_eq!(parse_part_size_from_query(&pairs("height", "4096")).unwrap(), (None, None, Some(4096)));
+
+        for key in ["width", "height"] {
+            let err = parse_part_size_from_query(&pairs(key, "4097")).unwrap_err();
+            assert!(
+                matches!(err, ParamError::Invalid { loc: "query", name, ref msg } if name == key && msg.contains("4096")),
+                "expected 4096 bound error for {key}=4097, got {err:?}"
+            );
+            let err_big = parse_part_size_from_query(&pairs(key, "100000")).unwrap_err();
+            assert!(matches!(err_big, ParamError::Invalid { loc: "query", name, .. } if name == key));
+        }
     }
 }

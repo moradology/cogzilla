@@ -1,11 +1,11 @@
 
-use cogzilla_pgstac::PgStac;
+use cogzilla_pgstac::{MosaicItem, PgStac};
 use cogzilla_pgstac::item_meta::asset_math_asked;
 use cogzilla_pgstac::query_params::{entry_selections, own_error, query_value};
 use cogzilla_pgstac::search_meta::item_name;
 use cogzilla_tiler::pgstac_ops::{AssetSpec, apply_point_asset_math, sample_mosaic_points};
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content};
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content};
 use crate::http::pgstac::search::asset_hrefs;
 use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error, query_pairs};
 use crate::http::query::{ParsedQuery, parse_bool};
@@ -33,6 +33,20 @@ pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, raw_query: &
 }
 
 const POINT_ITEMS_IN_FLIGHT: usize = 8;
+
+#[allow(clippy::type_complexity)]
+pub(super) fn collect_point_jobs(
+    items: &[MosaicItem],
+    specs: &[AssetSpec],
+) -> Result<Vec<(String, Vec<(AssetSpec, String)>)>, Resp> {
+    let mut jobs: Vec<(String, Vec<(AssetSpec, String)>)> =
+        Vec::with_capacity(items.len().min(MAX_SCENES_PER_POINT));
+    for item in items.iter().take(MAX_SCENES_PER_POINT) {
+        let hrefs = asset_hrefs(item, specs.iter().map(|spec| spec.name.as_str()))?;
+        jobs.push((item_name(item), specs.iter().cloned().zip(hrefs).collect()));
+    }
+    Ok(jobs)
+}
 
 pub(super) async fn point_values(
     ctx: &Ctx<'_>,
@@ -78,6 +92,7 @@ async fn point_values_inner(
     let expression = query_value(pairs, "expression").map(str::to_string);
     let (lon, lat) = in_degrees(pq, pairs, x, y)?;
     let mut limits = parse_limits(pairs)?;
+    limits.items_limit = limits.items_limit.min(MAX_SCENES_PER_POINT as i32);
     limits.exitwhenfull = false;
     limits.skipcovered = false;
     let point = json!({ "type": "Point", "coordinates": [lon, lat] });
@@ -90,11 +105,7 @@ async fn point_values_inner(
     if items.is_empty() {
         return Ok(no_content());
     }
-    let mut jobs: Vec<(String, Vec<(AssetSpec, String)>)> = Vec::with_capacity(items.len());
-    for item in items.iter() {
-        let hrefs = asset_hrefs(item, specs.iter().map(|spec| spec.name.as_str()))?;
-        jobs.push((item_name(item), specs.iter().cloned().zip(hrefs).collect()));
-    }
+    let jobs = collect_point_jobs(&items, &specs)?;
     let assets = sample_mosaic_points(
         Arc::clone(&ctx.engine.tiler),
         jobs,
