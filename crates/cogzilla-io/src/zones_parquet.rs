@@ -1470,7 +1470,8 @@ pub mod test_parquet_builder {
     }
 
     fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-        cogzilla_parquet::writer::compress_page(raw, codec, 3).unwrap()
+        cogzilla_parquet::writer::compress_page(raw, codec, 3)
+            .unwrap_or_else(|e| panic!("test fixture compress_page failed: {e}"))
     }
 
     fn write_data_page_v1(
@@ -1480,7 +1481,7 @@ pub mod test_parquet_builder {
         codec: CompressionCodec,
     ) -> (Vec<u8>, usize, usize) {
         cogzilla_parquet::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
-            .unwrap()
+            .unwrap_or_else(|e| panic!("test fixture encode_data_page_v1 failed: {e}"))
     }
 
     fn write_data_page_v2_uncompressed_rle_dict_bytes(
@@ -1548,12 +1549,14 @@ pub mod test_parquet_builder {
         (out, dict_total_len, total_uncomp, total_comp, strings.len())
     }
 
+    #[derive(Debug)]
     pub struct RowSpec {
         pub wkb: Vec<u8>,
         pub bbox: Option<[f64; 4]>,
         pub props: BTreeMap<String, ZoneValue>,
     }
 
+    #[derive(Debug)]
     pub struct GeoParquetBuildConfig<'a> {
         pub geom_col: &'a str,
         pub geo_json: Option<String>,

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Pure-Rust closed-form coordinate reference system (CRS) projections, EPSG lookups,
 //! geodesic math, and adaptive reprojection grids.

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! STAC/Mosaic spatial catalog indexing, partitioned STAC-GeoParquet querying,
 //! OGC CQL2-Text/JSON parsing & row-group pruning, and unified proleptic-Gregorian

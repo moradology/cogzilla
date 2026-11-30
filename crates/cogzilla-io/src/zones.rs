@@ -2210,9 +2210,11 @@ pub mod test_fgb_builder {
         if index_node_size > 0 && !encoded_feats.is_empty() {
             let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size);
             let b = usize::from(index_node_size.max(2));
-            let total_nodes = levels.last().unwrap().1 as usize;
+            let Some(&(leaf_start, total_nodes_u64)) = levels.last() else {
+                unreachable!("packed_rtree_level_bounds is non-empty for non-empty features");
+            };
+            let total_nodes = total_nodes_u64 as usize;
             let mut nodes: Vec<([f64; 4], u64)> = vec![([0.0; 4], 0); total_nodes];
-            let (leaf_start, _) = levels[levels.len() - 1];
             let mut rel_off = 0u64;
             for (i, (bbox, bytes)) in encoded_feats.iter().enumerate() {
                 nodes[leaf_start as usize + i] = (*bbox, rel_off);

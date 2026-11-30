@@ -1,3 +1,6 @@
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 //! Tile/chunk decompression and compression codecs (Deflate, Zstd, Brotli, LZW, JPEG, PNG, WebP,
 //! LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
 //!

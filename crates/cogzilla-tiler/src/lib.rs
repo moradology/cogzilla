@@ -64,6 +64,8 @@
 //! `stac_reader`, and `mosaic_reader`).
 
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 macro_rules! server_compat_mod {
     ($($name:ident),* $(,)?) => {
