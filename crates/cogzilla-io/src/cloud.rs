@@ -1008,7 +1008,7 @@ pub async fn list_gcs_prefix(
         },
         crate::retry::FetchSpec {
             range: None,
-            max_bytes: Some(4 * 1024 * 1024),
+            max_bytes: Some(crate::xml::RESPONSE_CAP),
             validator: None,
             max_retries: cfg.max_retries,
         },
@@ -1020,12 +1020,7 @@ pub async fn list_gcs_prefix(
         let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
         attach_credential_diagnostic(err, cred_err)
     })?;
-    let text = String::from_utf8_lossy(&body);
-    let mut keys = crate::s3::extract_xml_tag_values(&text, "Key");
-    keys.sort();
-    keys.dedup();
-    keys.truncate(capped);
-    Ok(keys)
+    crate::xml::bucket_listing_keys(&body, capped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1108,7 +1103,7 @@ pub async fn list_azure_prefix_with_cache(
         },
         crate::retry::FetchSpec {
             range: None,
-            max_bytes: Some(4 * 1024 * 1024),
+            max_bytes: Some(crate::xml::RESPONSE_CAP),
             validator: None,
             max_retries: cfg.max_retries,
         },
@@ -1120,12 +1115,7 @@ pub async fn list_azure_prefix_with_cache(
         let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
         attach_credential_diagnostic(err, cred_err)
     })?;
-    let text = String::from_utf8_lossy(&body);
-    let mut keys = crate::s3::extract_xml_tag_values(&text, "Name");
-    keys.sort();
-    keys.dedup();
-    keys.truncate(capped);
-    Ok(keys)
+    crate::xml::azure_listing_keys(&body, capped)
 }
 
 pub async fn fetch_gcs_range(

@@ -1,0 +1,20 @@
+<ListBucketResult>
+  <Name>my-bucket</Name>
+  <Contents>
+    <Key>cat.png</Key>
+    <Size>751832</Size>
+    <LastModified>2022-05-07T02:50:45.616Z</LastModified>
+    <ETag>"c4da329b38467509049e615c11b0c48a"</ETag>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>
+  <Contents>
+    <Key>todos.txt</Key>
+    <Size>278</Size>
+    <LastModified> 2022-05-07T21:37:17.150Z</LastModified>
+    <ETag>"29d911f495d1ba7cb3a4d7d15e63236a"</ETag>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>
+  <IsTruncated>false</IsTruncated>
+  <MaxKeys>1000</MaxKeys>
+  <KeyCount>2</KeyCount>
+</ListBucketResult>

@@ -83,6 +83,9 @@ pub mod s3;
 #[forbid(unsafe_code)]
 pub mod store;
 pub mod sync_map;
+#[forbid(unsafe_code)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod xml;
 pub mod zone_types;
 pub mod zones;
 pub mod zones_parquet;

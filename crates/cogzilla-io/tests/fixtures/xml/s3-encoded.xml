@@ -1,0 +1,6 @@
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>fixture</Name><MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>
+  <Contents><Key>tree%2Fcaf%C3%A9%20a%26b%2B.tif</Key></Contents>
+  <Contents><Key>tree%2Fliteral%2520.tif</Key></Contents>
+  <EncodingType>url</EncodingType><NextContinuationToken>byte%2F+&amp;tag=</NextContinuationToken>
+</ListBucketResult>
