@@ -210,6 +210,28 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// Human-readable variant name for diagnostics and unsupported-style error messages.
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::SingleBand { .. } => "SingleBand",
+            Self::Rgb { .. } => "Rgb",
+            Self::Spectral { .. } => "Spectral",
+            Self::SarRgb { .. } => "SarRgb",
+            Self::LuptonRgb { .. } => "LuptonRgb",
+            Self::ExprVm { .. } => "ExprVm",
+            Self::ExprRgb { .. } => "ExprRgb",
+            Self::ExprMulti { .. } => "ExprMulti",
+            Self::MultiBand { .. } => "MultiBand",
+            Self::Dem { .. } => "Dem",
+            Self::Terrain { .. } => "Terrain",
+            Self::Speckle { .. } => "Speckle",
+            Self::Complex { .. } => "Complex",
+            Self::ComplexCoherence { .. } => "ComplexCoherence",
+            Self::Pansharpen { .. } => "Pansharpen",
+            Self::Vector { .. } => "Vector",
+        }
+    }
+
     /// Internal algorithmic halo in pixels required for stencil/focal/horizon/speckle/pansharpen
     /// stages before cropping back to the exact `GeoBox` dimensions.
     pub fn halo_pixels(&self, pixel_size_m: f64) -> usize {

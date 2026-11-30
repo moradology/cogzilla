@@ -96,13 +96,15 @@ pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCa
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     pub fn new(ctx: Arc<TilerContext<S>>, catalog: Arc<C>, query: MosaicQuery) -> Self {
+        let minzoom = catalog.minzoom();
+        let maxzoom = catalog.maxzoom();
         Self {
             ctx,
             catalog,
             query,
             bounds_wgs84: None,
-            minzoom: 0,
-            maxzoom: 24,
+            minzoom,
+            maxzoom,
         }
     }
 
@@ -680,12 +682,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
-            bounds_wgs84: self.bounds_wgs84.unwrap_or([
-                -180.0,
-                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                180.0,
-                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-            ]),
+            bounds_wgs84: self
+                .bounds_wgs84
+                .or_else(|| self.catalog.bounds_wgs84())
+                .unwrap_or([
+                    -180.0,
+                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    180.0,
+                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                ]),
             minzoom: self.minzoom,
             maxzoom: self.maxzoom,
             width: 0,
@@ -887,7 +892,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
                 RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
                 RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
-                _ => BandSelection::All,
+                other => {
+                    return Err(TilerError::NotImplemented(format!(
+                        "MosaicReader fallback render does not support style {}",
+                        other.variant_name()
+                    )));
+                }
             };
             let read_opts = ReadOpts {
                 bands,
@@ -1077,14 +1087,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffReader<S, C> {
     fn info(&self) -> DatasetInfo {
         DatasetInfo {
-            bounds_wgs84: self.bounds_wgs84.unwrap_or([
-                -180.0,
-                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                180.0,
-                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-            ]),
-            minzoom: 0,
-            maxzoom: 24,
+            bounds_wgs84: self
+                .bounds_wgs84
+                .or_else(|| self.catalog.bounds_wgs84())
+                .unwrap_or([
+                    -180.0,
+                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    180.0,
+                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                ]),
+            minzoom: self.catalog.minzoom(),
+            maxzoom: self.catalog.maxzoom(),
             width: 0,
             height: 0,
             band_count: self
@@ -1345,5 +1358,55 @@ fn json_to_band_stats(v: &serde_json::Value) -> cogzilla_zonal::BandStats {
             .get("description")
             .and_then(|x| x.as_str())
             .map(str::to_string),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneEntry};
+    use cogzilla_io::MemoryByteStore;
+
+    #[test]
+    fn mosaic_reader_info_derives_bounds_and_zoom_from_catalog() {
+        let store = MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+
+        // 1. InMemoryCatalog exposes union WGS84 bounds — MosaicReader::info() must use them.
+        let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://a.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857([-122.5, 37.5, -122.0, 38.0]),
+            priority: 1,
+        }]));
+        let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), MosaicQuery::default());
+        let info = reader.info();
+        assert!((info.bounds_wgs84[0] - (-122.5)).abs() < 1e-5);
+        assert!((info.bounds_wgs84[1] - 37.5).abs() < 1e-5);
+        assert!((info.bounds_wgs84[2] - (-122.0)).abs() < 1e-5);
+        assert!((info.bounds_wgs84[3] - 38.0).abs() < 1e-5);
+
+        // 2. Explicit with_bounds_wgs84 still overrides catalog bounds.
+        let overridden = reader.with_bounds_wgs84([-10.0, 10.0, 10.0, 20.0]);
+        assert_eq!(overridden.info().bounds_wgs84, [-10.0, 10.0, 10.0, 20.0]);
+
+        // 3. MosaicJsonCatalog propagates bounds and zoom range.
+        let mj = Arc::new(
+            MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":14,"bounds":[-123.0,37.0,-122.0,38.0],"tiles":{"02301020":["mem://a.tif"]}}"#,
+            )
+            .unwrap(),
+        );
+        let mj_reader = MosaicReader::new(Arc::clone(&ctx), mj, MosaicQuery::default());
+        let mj_info = mj_reader.info();
+        assert_eq!(mj_info.bounds_wgs84, [-123.0, 37.0, -122.0, 38.0]);
+        assert_eq!(mj_info.minzoom, 8);
+        assert_eq!(mj_info.maxzoom, 14);
+
+        // 4. Empty catalog with no bounds falls back to WebMercator world bounds.
+        let empty = Arc::new(InMemoryCatalog::new(vec![]));
+        let empty_reader = MosaicReader::new(ctx, empty, MosaicQuery::default());
+        let empty_info = empty_reader.info();
+        assert_eq!(empty_info.bounds_wgs84[0], -180.0);
+        assert_eq!(empty_info.bounds_wgs84[2], 180.0);
     }
 }

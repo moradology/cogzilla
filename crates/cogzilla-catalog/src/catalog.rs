@@ -150,15 +150,32 @@ pub trait SceneCatalog: Send + Sync {
         >,
     > {
         Box::pin(async move {
-            let uris = self
-                .query_bbox_3857_async(
+            if q.filter.is_some() || !q.collections.is_empty() {
+                return Err(crate::CatalogError::BadRequest(
+                    "catalog backend does not support CQL2 / collection filtering".into(),
+                ));
+            }
+            let uris = if let Some(ref dt) = q.datetime {
+                let range = DatetimeRange::parse(dt).map_err(crate::CatalogError::BadRequest)?;
+                self.query_bbox_3857_in_datetime_async(
+                    q.bbox_3857[0],
+                    q.bbox_3857[1],
+                    q.bbox_3857[2],
+                    q.bbox_3857[3],
+                    &range,
+                    q.grid,
+                )
+                .await?
+            } else {
+                self.query_bbox_3857_async(
                     q.bbox_3857[0],
                     q.bbox_3857[1],
                     q.bbox_3857[2],
                     q.bbox_3857[3],
                     q.grid,
                 )
-                .await?;
+                .await?
+            };
             Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
         })
     }
@@ -1311,5 +1328,78 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn query_scenes_rejects_unsupported_filters_and_applies_datetime() {
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-06-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/june.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-09-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/sept.tif" } }
+                }
+            ]
+        }"#;
+        let mem_cat = InMemoryCatalog::from_json_str(fc).unwrap();
+        let mj_cat = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        let bb = wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+
+        // CQL2 filter must fail loudly instead of silently returning all scenes
+        let q_cql2 = CatalogQuery {
+            bbox_3857: bb,
+            filter: Some("eo:cloud_cover < 10".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            mem_cat.query_scenes_3857_async(&q_cql2).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_cql2).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+
+        // Collection filter must fail loudly instead of silently returning all scenes
+        let q_col = CatalogQuery {
+            bbox_3857: bb,
+            collections: vec!["sentinel-2-l2a".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            mem_cat.query_scenes_3857_async(&q_col).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_col).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+
+        // Datetime filter on InMemoryCatalog filters by scene timestamp instead of being ignored
+        let q_dt = CatalogQuery {
+            bbox_3857: bb,
+            datetime: Some("2024-06-01/2024-06-30".into()),
+            ..Default::default()
+        };
+        let june_scenes = mem_cat.query_scenes_3857_async(&q_dt).await.unwrap();
+        assert_eq!(june_scenes.len(), 1);
+        assert_eq!(june_scenes[0].primary_href(), Some("/june.tif"));
+
+        // Datetime filter on MosaicJsonCatalog fails loudly
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_dt).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
     }
 }
