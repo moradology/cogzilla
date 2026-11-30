@@ -1,20 +1,6 @@
-//! Per-context Zarr caches and observability metrics (`ZarrCaches`).
-//!
-//! Moves all 5 Zarr caches out of process-global `OnceLock` singletons into a per-[`crate::TilerContext`]
-//! [`ZarrCaches`] instance (full isolation across parallel `MemoryByteStore` unit tests and
-//! `wasm32`-clean with `Instant` TTL checks gated off `wasm32`):
-//! 1. [`ZarrRefCache`]: Icechunk immutable snapshot ID + TTL-bounded mutable branch/tag cache.
-//! 2. [`ZarrHierarchyCache`]: `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated store
-//!    hierarchy + virtual store + per-validator [`ZarrGeoCache`].
-//! 3. [`ZarrGeoCache`]: per-store-validator resolved `Arc<ZarrGeo>` (1D `Rectilinear1D` tables and
-//!    2D `CurvilinearGrid2D` 16x16-patch BVH spatial indexes) keyed by `(group_path, variable)`.
-//! 4. [`ZarrRemoteChunkCache`]: 128 MiB `ByteBudget`/`EvictTarget`-bounded + singleflight remote
-//!    chunk & byte-range cache + `size_cache` (up to 8,192 entries).
-//! 5. [`ZarrShardIndexCache`]: 16 MiB `ByteBudget`/`EvictTarget`-bounded + singleflight cache
-//!    dedicated to Zarr v3 `sharding_indexed` footers + `total_size`.
+//! Per-context Zarr caches (`ZarrCaches`): ref resolution, opened hierarchies, curvilinear BVHs,
+//! remote chunks, shard indexes, and observability metrics (#855).
 
-use std::borrow::Borrow;
-use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -27,249 +13,11 @@ use cogzilla_zarr::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Default byte budget for [`ZarrRemoteChunkCache`] (128 MiB).
+pub(crate) use super::cache_map::{FlightLock, Timestamp};
+use super::cache_map::{ZarrMap, new_flight_lock};
+
 pub const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
-/// Default byte budget for [`ZarrShardIndexCache`] (16 MiB).
 pub const MAX_ZARR_SHARD_INDEX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Target-agnostic monotonic timestamp (`std::time::Instant` on native, no-op on `wasm32`
-/// where `Instant::now()` panics at runtime).
-#[derive(Clone, Copy, Debug)]
-pub struct Timestamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    inner: std::time::Instant,
-}
-
-impl Timestamp {
-    #[inline]
-    pub fn now() -> Self {
-        Self {
-            #[cfg(not(target_arch = "wasm32"))]
-            inner: std::time::Instant::now(),
-        }
-    }
-
-    #[inline]
-    pub fn elapsed(&self) -> Duration {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.inner.elapsed()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Duration::ZERO
-        }
-    }
-}
-
-/// Target-agnostic concurrent map supporting iteration, `remove_if`, and `retain` for `EvictTarget`.
-struct ZarrMap<K, V> {
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    inner: dashmap::DashMap<K, V, ahash::RandomState>,
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    inner: std::sync::RwLock<std::collections::HashMap<K, V>>,
-}
-
-impl<K: Eq + Hash, V> Default for ZarrMap<K, V> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<K: Eq + Hash, V> ZarrMap<K, V> {
-    fn new() -> Self {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            Self {
-                inner: dashmap::DashMap::with_hasher(ahash::RandomState::new()),
-            }
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            Self {
-                inner: std::sync::RwLock::new(std::collections::HashMap::new()),
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.len()
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner.read().map(|g| g.len()).unwrap_or(0)
-        }
-    }
-
-    fn clear(&self) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.clear();
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            if let Ok(mut g) = self.inner.write() {
-                g.clear();
-            }
-        }
-    }
-
-    fn insert(&self, key: K, val: V) -> Option<V> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.insert(key, val)
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, val)
-        }
-    }
-
-    fn remove<Q>(&self, key: &Q) -> Option<(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.remove(key)
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove_entry(key)
-        }
-    }
-
-    fn remove_if<Q>(&self, key: &Q, pred: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.remove_if(key, pred)
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let should_remove = g.get_key_value(key).is_some_and(|(k, v)| pred(k, v));
-            if should_remove {
-                g.remove_entry(key)
-            } else {
-                None
-            }
-        }
-    }
-
-    fn with_value<Q, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<R>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.get(key).map(|r| f(r.value()))
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner.read().ok().and_then(|g| g.get(key).map(f))
-        }
-    }
-
-    fn with_value_mut<Q, R>(&self, key: &Q, f: impl FnOnce(&mut V) -> R) -> Option<R>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.get_mut(key).map(|mut r| f(r.value_mut()))
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner
-                .write()
-                .ok()
-                .and_then(|mut g| g.get_mut(key).map(f))
-        }
-    }
-
-    fn get_or_insert_with(&self, key: K, f: impl FnOnce() -> V) -> V
-    where
-        V: Clone,
-    {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.entry(key).or_insert_with(f).value().clone()
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            if let Ok(g) = self.inner.read()
-                && let Some(v) = g.get(&key)
-            {
-                return v.clone();
-            }
-            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            g.entry(key).or_insert_with(f).clone()
-        }
-    }
-
-    fn collect_candidates<T>(&self, mut f: impl FnMut(&K, &V) -> T) -> Vec<T> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner
-                .iter()
-                .map(|item| f(item.key(), item.value()))
-                .collect()
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            self.inner
-                .read()
-                .map(|g| g.iter().map(|(k, v)| f(k, v)).collect())
-                .unwrap_or_default()
-        }
-    }
-
-    fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            self.inner.retain(|k, v| f(k, v));
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            if let Ok(mut g) = self.inner.write() {
-                g.retain(|k, v| f(k, v));
-            }
-        }
-    }
-}
-
-/// Target-agnostic singleflight async lock (`tokio::sync::Mutex` on native-io, no-op on wasm32).
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) type FlightLock = Arc<tokio::sync::Mutex<()>>;
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub(crate) type FlightLock = Arc<()>;
-
-#[inline]
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn new_flight_lock() -> FlightLock {
-    Arc::new(tokio::sync::Mutex::new(()))
-}
-
-#[inline]
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-fn new_flight_lock() -> FlightLock {
-    Arc::new(())
-}
 
 /// Observability counters for Zarr reads, holes, decoded bytes, cap refusals, and geo cache hits.
 #[derive(Debug, Default)]
@@ -498,34 +246,34 @@ impl EvictTarget for ZarrHierarchyCache {
     }
 }
 
-struct ZarrChunkEntry {
+struct ByteCacheEntry<M> {
     bytes: Bytes,
+    meta: M,
     last_used: AtomicU64,
 }
 
-/// Bounded LRU remote Zarr chunk & shard-range cache backed by [`ByteBudget`] with per-key
-/// singleflight deduplication and a bounded `size_cache` (up to 8,192 entries).
-pub struct ZarrRemoteChunkCache {
-    map: ZarrMap<Arc<str>, ZarrChunkEntry>,
+/// Shared bounded LRU byte cache with per-key singleflight deduplication.
+struct SingleFlightByteCache<M: Copy> {
+    map: ZarrMap<Arc<str>, ByteCacheEntry<M>>,
     inflight: ZarrMap<Arc<str>, FlightLock>,
-    size_cache: ZarrMap<Arc<str>, Option<u64>>,
     budget: ByteBudget,
+    max_entry_bytes: u64,
 }
 
-impl ZarrRemoteChunkCache {
-    pub fn new(max_bytes: u64) -> Self {
+impl<M: Copy> SingleFlightByteCache<M> {
+    fn new(max_bytes: u64, max_entry_bytes: u64) -> Self {
         Self {
             map: ZarrMap::new(),
             inflight: ZarrMap::new(),
-            size_cache: ZarrMap::new(),
             budget: ByteBudget::new(max_bytes),
+            max_entry_bytes,
         }
     }
 
-    pub fn get(&self, uri: &str) -> Option<Bytes> {
-        self.map.with_value(uri, |entry| {
+    fn get(&self, key: &str) -> Option<(Bytes, M)> {
+        self.map.with_value(key, |entry| {
             self.budget.touch_hit(&entry.last_used);
-            entry.bytes.clone()
+            (entry.bytes.clone(), entry.meta)
         })
     }
 
@@ -539,30 +287,61 @@ impl ZarrRemoteChunkCache {
             .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
     }
 
-    pub async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
+    fn put(&self, key: Arc<str>, bytes: Bytes, meta: M, evict_to_exact_limit: bool) {
+        let len = bytes.len() as u64;
+        if len == 0 || len > self.max_entry_bytes || len > self.budget.max_bytes() {
+            return;
+        }
+        let mut now = self.budget.add(len);
+        let stamp = self.budget.touch();
+        if let Some(old) = self.map.insert(
+            key,
+            ByteCacheEntry {
+                bytes,
+                meta,
+                last_used: AtomicU64::new(stamp),
+            },
+        ) {
+            now = self.budget.sub(old.bytes.len() as u64);
+        }
+        if now > self.budget.max_bytes() {
+            if evict_to_exact_limit {
+                self.budget.evict_to_limit(self, self.budget.max_bytes());
+            } else {
+                self.budget.evict_to_budget(self);
+            }
+        }
+    }
+
+    async fn get_or_fetch<F, Fut>(
+        &self,
+        key: &str,
+        evict_to_exact_limit: bool,
+        fetch: F,
+    ) -> Result<Option<(Vec<u8>, M)>, ZarrError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
+        Fut: std::future::Future<Output = Result<Option<(Bytes, M)>, ZarrError>>,
     {
-        if let Some(cached) = self.get(key) {
-            return Ok(Some(cached.to_vec()));
+        if let Some((bytes, meta)) = self.get(key) {
+            return Ok(Some((bytes.to_vec(), meta)));
         }
         let arc_key: Arc<str> = Arc::from(key);
         let lock = self.acquire_lock(&arc_key);
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let _guard = lock.lock().await;
-        if let Some(cached) = self.get(key) {
+        if let Some((bytes, meta)) = self.get(key) {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             drop(_guard);
             self.release_lock(&arc_key, &lock);
-            return Ok(Some(cached.to_vec()));
+            return Ok(Some((bytes.to_vec(), meta)));
         }
         let res = fetch().await;
         let out = match res {
-            Ok(Some(bytes)) => {
+            Ok(Some((bytes, meta))) => {
                 let vec = bytes.to_vec();
-                self.put(Arc::clone(&arc_key), bytes);
-                Ok(Some(vec))
+                self.put(Arc::clone(&arc_key), bytes, meta, evict_to_exact_limit);
+                Ok(Some((vec, meta)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
@@ -571,6 +350,82 @@ impl ZarrRemoteChunkCache {
         drop(_guard);
         self.release_lock(&arc_key, &lock);
         out
+    }
+
+    fn clear(&self) {
+        let mut removed = 0u64;
+        self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes.len() as u64);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    fn current_bytes(&self) -> u64 {
+        self.budget.current_bytes_acquire()
+    }
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.map.len() == 0
+    }
+    fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+}
+
+impl<M: Copy> EvictTarget for SingleFlightByteCache<M> {
+    type Key = Arc<str>;
+
+    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
+        self.map
+            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
+    }
+
+    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
+            .map(|(_, v)| v.bytes.len() as u64)
+    }
+
+    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
+/// Bounded LRU remote Zarr chunk & shard-range cache backed by [`ByteBudget`] with per-key
+/// singleflight deduplication and a bounded `size_cache` (up to 8,192 entries).
+pub struct ZarrRemoteChunkCache {
+    inner: SingleFlightByteCache<()>,
+    size_cache: ZarrMap<Arc<str>, Option<u64>>,
+}
+
+impl ZarrRemoteChunkCache {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            inner: SingleFlightByteCache::new(max_bytes, 16 * 1024 * 1024),
+            size_cache: ZarrMap::new(),
+        }
+    }
+
+    pub fn get(&self, uri: &str) -> Option<Bytes> {
+        self.inner.get(uri).map(|(b, ())| b)
+    }
+
+    pub async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
+    {
+        self.inner
+            .get_or_fetch(key, false, || async { Ok(fetch().await?.map(|b| (b, ()))) })
+            .await
+            .map(|o| o.map(|(v, ())| v))
     }
 
     pub async fn get_or_fetch_size<F, Fut>(
@@ -586,13 +441,13 @@ impl ZarrRemoteChunkCache {
             return Ok(sz);
         }
         let arc_key: Arc<str> = Arc::from(format!("sz:{uri}"));
-        let lock = self.acquire_lock(&arc_key);
+        let lock = self.inner.acquire_lock(&arc_key);
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let _guard = lock.lock().await;
         if let Some(sz) = self.size_cache.with_value(uri, |v| *v) {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             drop(_guard);
-            self.release_lock(&arc_key, &lock);
+            self.inner.release_lock(&arc_key, &lock);
             return Ok(sz);
         }
         let res = fetch().await;
@@ -601,7 +456,7 @@ impl ZarrRemoteChunkCache {
         }
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         drop(_guard);
-        self.release_lock(&arc_key, &lock);
+        self.inner.release_lock(&arc_key, &lock);
         res
     }
 
@@ -613,137 +468,48 @@ impl ZarrRemoteChunkCache {
     }
 
     pub fn put(&self, uri: Arc<str>, bytes: Bytes) {
-        let len = bytes.len() as u64;
-        if len == 0 || len > 16 * 1024 * 1024 || len > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(len);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            uri,
-            ZarrChunkEntry {
-                bytes,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes.len() as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
-        }
+        self.inner.put(uri, bytes, (), false);
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.inner.clear();
         self.size_cache.clear();
     }
 
     pub fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
+        self.inner.current_bytes()
     }
-
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.inner.len()
     }
-
     pub fn is_empty(&self) -> bool {
-        self.map.len() == 0
+        self.inner.is_empty()
     }
-
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.inner.inflight_len()
     }
-}
-
-impl EvictTarget for ZarrRemoteChunkCache {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes.len() as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
-    }
-}
-
-struct ZarrShardIndexEntry {
-    bytes: Bytes,
-    total_size: u64,
-    last_used: AtomicU64,
 }
 
 /// Dedicated bounded LRU cache for Zarr v3 `sharding_indexed` footer bytes + shard sizes,
 /// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads can never evict tiny
 /// shard indexes.
 pub struct ZarrShardIndexCache {
-    map: ZarrMap<Arc<str>, ZarrShardIndexEntry>,
-    inflight: ZarrMap<Arc<str>, FlightLock>,
-    budget: ByteBudget,
+    inner: SingleFlightByteCache<u64>,
 }
 
 impl ZarrShardIndexCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            map: ZarrMap::new(),
-            inflight: ZarrMap::new(),
-            budget: ByteBudget::new(max_bytes),
+            inner: SingleFlightByteCache::new(max_bytes, u64::MAX),
         }
     }
 
     pub fn get(&self, key: &str) -> Option<(Bytes, u64)> {
-        self.map.with_value(key, |entry| {
-            self.budget.touch_hit(&entry.last_used);
-            (entry.bytes.clone(), entry.total_size)
-        })
-    }
-
-    fn acquire_lock(&self, key: &Arc<str>) -> FlightLock {
-        self.inflight
-            .get_or_insert_with(Arc::clone(key), new_flight_lock)
-    }
-
-    fn release_lock(&self, key: &Arc<str>, lock: &FlightLock) {
-        self.inflight
-            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+        self.inner.get(key)
     }
 
     pub fn put(&self, key: Arc<str>, bytes: Bytes, total_size: u64) {
-        let len = bytes.len() as u64;
-        if len == 0 || len > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(len);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            key,
-            ZarrShardIndexEntry {
-                bytes,
-                total_size,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes.len() as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_limit(self, self.budget.max_bytes());
-        }
+        self.inner.put(key, bytes, total_size, true);
     }
 
     pub async fn get_or_fetch<F, Fut>(
@@ -755,85 +521,23 @@ impl ZarrShardIndexCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<(Bytes, u64)>, ZarrError>>,
     {
-        if let Some((bytes, total_size)) = self.get(key) {
-            return Ok(Some((bytes.to_vec(), total_size)));
-        }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self.acquire_lock(&key_arc);
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let _guard = lock.lock().await;
-        if let Some((bytes, total_size)) = self.get(key) {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            self.release_lock(&key_arc, &lock);
-            return Ok(Some((bytes.to_vec(), total_size)));
-        }
-        let res = fetch().await;
-        let out = match res {
-            Ok(Some((bytes, total_size))) => {
-                let vec = bytes.to_vec();
-                self.put(Arc::clone(&key_arc), bytes, total_size);
-                Ok(Some((vec, total_size)))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        self.release_lock(&key_arc, &lock);
-        out
+        self.inner.get_or_fetch(key, true, fetch).await
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
+        self.inner.clear();
     }
-
     pub fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
+        self.inner.current_bytes()
     }
-
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.inner.len()
     }
-
     pub fn is_empty(&self) -> bool {
-        self.map.len() == 0
+        self.inner.is_empty()
     }
-
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
-    }
-}
-
-impl EvictTarget for ZarrShardIndexCache {
-    type Key = Arc<str>;
-
-    fn current_usage(&self) -> Option<u64> {
-        None
-    }
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes.len() as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+        self.inner.inflight_len()
     }
 }
 

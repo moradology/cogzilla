@@ -2,10 +2,13 @@
 
 mod coord_map;
 mod core;
+mod cpu_render;
 mod exact_f64;
 mod geom;
+mod gpu_dispatch;
 mod render;
 mod resolved_grid;
+mod sampler;
 
 pub use self::coord_map::BboxCoordMap;
 pub use self::core::select_ifd_for_bbox;
@@ -310,20 +313,22 @@ pub(super) enum BboxRenderOutput {
     Stats(serde_json::Value),
 }
 
-/// 1-pass fused GPU (with seamless CPU/2-pass fallback) native-preview band/expression statistics.
 #[allow(clippy::too_many_arguments)]
-pub async fn render_native_preview_stats<S: CogBlockStore>(
+async fn render_bbox_stats_core<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     bbox: [f64; 4],
+    native_preview: bool,
     width: u32,
     height: u32,
+    poly_mask: Option<&PolygonMask>,
     bands: &BandRequest,
     resample: ResampleMode,
     nodata_override: Option<f32>,
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
     match Box::pin(render_bbox_core_with_ortho(
@@ -331,10 +336,10 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
         cogs,
         bbox,
         &cogzilla_proj::CrsModel::Geographic,
-        true,
+        native_preview,
         width,
         height,
-        None,
+        poly_mask,
         bands,
         resample,
         OutputFormat::RawF32,
@@ -344,7 +349,7 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
         true,
         unscale,
         Some((stats_opts, description)),
-        &crate::ortho::OrthoOptions::default(),
+        ortho,
     ))
     .await?
     {
@@ -363,6 +368,40 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
             ))
         }
     }
+}
+
+/// 1-pass fused GPU (with seamless CPU/2-pass fallback) native-preview band/expression statistics.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_native_preview_stats<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+    description: &str,
+    stats_opts: &StatsOptions,
+) -> Result<serde_json::Value, EngineError> {
+    render_bbox_stats_core(
+        engine,
+        cogs,
+        bbox,
+        true,
+        width,
+        height,
+        None,
+        bands,
+        resample,
+        nodata_override,
+        unscale,
+        description,
+        stats_opts,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
 }
 
 /// 1-pass fused GPU (with seamless CPU/2-pass fallback) WGS84 bbox / polygon-masked statistics.
@@ -416,44 +455,23 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
-    let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
-    match Box::pin(render_bbox_core_with_ortho(
+    render_bbox_stats_core(
         engine,
         cogs,
         bbox,
-        &cogzilla_proj::CrsModel::Geographic,
         false,
         width,
         height,
         poly_mask,
         bands,
         resample,
-        OutputFormat::RawF32,
         nodata_override,
-        None,
-        None,
-        true,
         unscale,
-        Some((stats_opts, description)),
+        description,
+        stats_opts,
         ortho,
-    ))
-    .await?
-    {
-        BboxRenderOutput::Stats(val) => Ok(val),
-        BboxRenderOutput::Bytes(raw) => {
-            let pixels: Vec<f32> = raw
-                .chunks_exact(4)
-                .take(n_px)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            Ok(compute_f32_band_stats_with_context(
-                engine,
-                &pixels,
-                description,
-                stats_opts,
-            ))
-        }
-    }
+    )
+    .await
 }
 
 /// Three bands of band math painted as RGB: each channel's program evaluated a run of pixels
