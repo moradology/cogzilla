@@ -160,11 +160,18 @@ pub fn cog_native_epsg_and_bounds(cog: &cogzilla_io::OpenedCog) -> (Option<u16>,
     (epsg, [min_x, min_y, max_x, max_y])
 }
 
-pub fn coord_to_lonlat(
+/// Transform `(x, y)` from optional `coord_crs` (defaulting to WGS84 degrees) into
+/// raw finite WGS84 `(lon, lat)` degrees.
+pub(crate) fn raw_coord_to_wgs84(
     x: f64,
     y: f64,
     coord_crs: Option<&CrsModel>,
 ) -> Result<(f64, f64), TilerError> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(TilerError::BadRequest(format!(
+            "point coordinates ({x}, {y}) must be finite"
+        )));
+    }
     let (lon, lat) = match coord_crs {
         None => (x, y),
         Some(crs) if crs.is_wgs84_degrees() => (x, y),
@@ -175,6 +182,20 @@ pub fn coord_to_lonlat(
         return Err(TilerError::BadRequest(
             "point coordinates could not be transformed to WGS84".into(),
         ));
+    }
+    Ok((lon, lat))
+}
+
+pub fn coord_to_lonlat(
+    x: f64,
+    y: f64,
+    coord_crs: Option<&CrsModel>,
+) -> Result<(f64, f64), TilerError> {
+    let (lon, lat) = raw_coord_to_wgs84(x, y, coord_crs)?;
+    if lat.abs() > 90.0 {
+        return Err(TilerError::NotFound(format!(
+            "point ({x}, {y}) is outside dataset bounds"
+        )));
     }
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(TilerError::NotFound(format!(

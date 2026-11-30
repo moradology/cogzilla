@@ -263,6 +263,7 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
         IoError::HttpStatus { status: 404, .. } => HttpErrorClass::NotFound,
         IoError::HttpStatus { status: 408 | 504, .. } => HttpErrorClass::UpstreamTimeout,
         IoError::Codec(_)
+        | IoError::Transport(_)
         | IoError::HttpStatus { .. }
         | IoError::RangeNotSupported { .. }
         | IoError::SourceChanged { .. }
@@ -277,6 +278,7 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
             }
         }
         IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => HttpErrorClass::NotFound,
+        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => HttpErrorClass::UpstreamTimeout,
         _ => HttpErrorClass::Internal,
     }
 }

@@ -6,8 +6,9 @@ use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
 
 use super::{parse_coord_crs_with_epsg, query_key};
+use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type, wrap_geotiff_fmt};
+use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
 use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
@@ -165,16 +166,18 @@ pub(super) async fn handle_cog_wms(
                 &pq.ortho_options(),
             )
             .await?;
-            let data = wrap_geotiff_fmt(
+            let (data, ct) = finalize_image_output(
                 data,
                 ct,
                 fmt,
+                false,
                 out_w,
                 out_h,
                 bbox,
                 dst_epsg,
+                pq.jpeg_quality,
                 return_mask,
-                pq.geotiff_write_options(),
+                geotiff_stage_options(pq, fmt, ct, false),
             );
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
             Ok((data, ct))

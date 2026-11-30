@@ -364,12 +364,8 @@ pub async fn fetch_passthrough_tile_with_retry(
         Ok(r) => r,
         Err(e) if is_source_changed(&e) => {
             pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, url)
-                .await
-                .map_err(|re| TilerError::BadGateway(re.to_string()))?;
-            lookup_tile_byte_range(&fresh, z, x, y)
-                .await
-                .map_err(|re| TilerError::BadGateway(re.to_string()))?
+            let fresh = open_pmtiles(io, url).await?;
+            lookup_tile_byte_range(&fresh, z, x, y).await?
         }
         Err(e) => return Err(e),
     };
@@ -381,13 +377,8 @@ pub async fn fetch_passthrough_tile_with_retry(
         Ok(b) => b,
         Err(e) if is_source_changed(&e) => {
             pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, url)
-                .await
-                .map_err(|re| TilerError::BadGateway(re.to_string()))?;
-            let Some((f_off, f_len)) = lookup_tile_byte_range(&fresh, z, x, y)
-                .await
-                .map_err(|re| TilerError::BadGateway(re.to_string()))?
-            else {
+            let fresh = open_pmtiles(io, url).await?;
+            let Some((f_off, f_len)) = lookup_tile_byte_range(&fresh, z, x, y).await? else {
                 PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
                 return Err(TilerError::NoContent);
             };

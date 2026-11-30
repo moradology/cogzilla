@@ -97,8 +97,6 @@ fn scalar_band_request_for_contours(
     let bands = build_band_request_from_style(&style)?;
     match &bands {
         BandRequest::Single { .. }
-        | BandRequest::Complex { .. }
-        | BandRequest::ComplexCoherence { .. }
         | BandRequest::Spectral { .. }
         | BandRequest::CustomExpr { .. } => Ok(bands),
         other => Err(EngineError::BadRequest(format!(
@@ -211,7 +209,8 @@ async fn resolve_stac_contour_cogs(
     })
 }
 
-async fn render_stac_scalar_f32(
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_scalar_grid(
     engine: &TileEngine,
     stac: &StacContourCogs,
     bbox: [f64; 4],
@@ -223,6 +222,49 @@ async fn render_stac_scalar_f32(
     label: &str,
 ) -> Result<Vec<f64>, EngineError> {
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
+    if stac.cogs.len() == 1
+        && let BandRequest::Single { band_1based, .. } = &bands
+        && stac.cogs[0].index.full_res().sample_type.needs_f64()
+    {
+        let phys_band = stac
+            .slot_bands
+            .as_deref()
+            .and_then(|sb| sb.get(usize::from(*band_1based).saturating_sub(1)).copied())
+            .unwrap_or(*band_1based);
+        let raw = cogzilla_tiler::bbox::render_exact_f64_array_with_ortho(
+            &engine.tiler,
+            &stac.cogs[0],
+            bbox,
+            crs,
+            false,
+            w,
+            h,
+            None,
+            &[phys_band],
+            resample,
+            stac.pq.nodata,
+            stac.pq.unscale,
+            cogzilla_raster::SampleType::Float64,
+            false,
+            true,
+            true,
+            ortho,
+        )
+        .await?;
+        let expected_len = (w as usize).saturating_mul(h as usize);
+        if raw.len() != expected_len * 8 {
+            return Err(EngineError::BadRequest(format!(
+                "unexpected {label} f64 byte length {} (expected {})",
+                raw.len(),
+                expected_len * 8
+            )));
+        }
+        let mut out = Vec::with_capacity(expected_len);
+        for &chunk in raw.as_chunks::<8>().0 {
+            out.push(f64::from_le_bytes(chunk));
+        }
+        return Ok(out);
+    }
     let raw = render_stac_bbox_opt_with_ortho(
         engine, &stac.cogs, stac.slot_bands.as_deref(), bbox, crs, false, w, h, None,
         &cogzilla_tiler::RenderStyle::from(&bands), resample, OutputFormat::RawF32, stac.pq.nodata, None, None, true, stac.pq.unscale, ortho,
@@ -252,7 +294,7 @@ pub(super) async fn handle_stac_contours(
     let stac = resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
-    let values = render_stac_scalar_f32(engine, &stac, dst_bbox, &dst_crs, out_w, out_h, vector_resample(&stac.pq, mode), &ortho, "STAC scalar contour").await?;
+    let values = render_stac_scalar_grid(engine, &stac, dst_bbox, &dst_crs, out_w, out_h, vector_resample(&stac.pq, mode), &ortho, "STAC scalar contour").await?;
     encode_pixel_center_contours(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt)
 }
 
@@ -305,7 +347,7 @@ pub(super) async fn handle_stac_vector_tile(
     if !passes {
         return Err(EngineError::NotFound("tile is outside STAC asset bounds".into()));
     }
-    let values = render_stac_scalar_f32(engine, &stac, plan.render_bbox, &tms_crs, plan.sample_w, plan.sample_h, plan.resample, &ortho, "STAC scalar vector tile").await?;
+    let values = render_stac_scalar_grid(engine, &stac, plan.render_bbox, &tms_crs, plan.sample_w, plan.sample_h, plan.resample, &ortho, "STAC scalar vector tile").await?;
     encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
 }
 
@@ -380,5 +422,120 @@ mod tests {
                 "expected BadRequest for {qs}, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
+        // At 1024.0, f32 ULP is 2^-13 (~1.22e-4), so 1024.0 + {0, 1e-5, 2e-5, 3e-5} all
+        // truncate to 1024.0_f32 (producing zero contours at increment=1e-5). Exact f64
+        // preserves all distinct elevations and yields contours at 1024.00001 and 1024.00002.
+        let base = 1024.0_f64;
+        let step = 1e-5_f64;
+        let w = 4u32;
+        let h = 4u32;
+        let mut grid_vals = Vec::with_capacity((w * h) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                let v = base + f64::from(x) * step;
+                assert_eq!(v as f32, base as f32, "test value must collapse under f32");
+                grid_vals.push(v);
+            }
+        }
+        let bbox = [0.0, 0.0, 4.0, 4.0];
+        let tiff_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+            &grid_vals,
+            1,
+            w,
+            h,
+            cogzilla_raster::SampleType::Float64,
+            bbox,
+            4326,
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_stac_f64_contours_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cog_path = dir.join("dem_f64.tif");
+        std::fs::write(&cog_path, &tiff_bytes).unwrap();
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let cog = engine
+            .store
+            .open_uri(&cog_path.to_string_lossy())
+            .await
+            .unwrap();
+        let stac = StacContourCogs {
+            cogs: vec![cog],
+            slot_bands: None,
+            pq: parse_query(Some("increment=0.00001")),
+            slot_epochs: vec![1],
+            referenced_epochs: vec![1],
+            footprint_mode: crate::stac::EpochFootprintMode::Union,
+        };
+        let values = render_stac_scalar_grid(
+            &engine,
+            &stac,
+            bbox,
+            &CrsModel::Geographic,
+            w,
+            h,
+            ResampleMode::Nearest,
+            &cogzilla_tiler::ortho::OrthoOptions::default(),
+            "test STAC f64 contour",
+        )
+        .await
+        .unwrap();
+        assert_eq!(values, grid_vals);
+
+        let spec = ContourExtractSpec::from_opts(Some(step), None, None).unwrap();
+        let (gj_bytes, ct) = encode_pixel_center_contours(
+            bbox,
+            &CrsModel::Geographic,
+            w,
+            h,
+            values,
+            VectorExtractMode::Contours,
+            &spec,
+            VectorTileFormat::GeoJson,
+        )
+        .unwrap();
+        assert_eq!(ct, "application/geo+json");
+        let fc: serde_json::Value = serde_json::from_slice(&gj_bytes).unwrap();
+        let elevs: Vec<f64> = fc["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["properties"]["elevation"].as_f64().unwrap())
+            .collect();
+        assert!(
+            elevs.iter().any(|&e| (e - (base + step)).abs() < 1e-12)
+                && elevs.iter().any(|&e| (e - (base + 2.0 * step)).abs() < 1e-12),
+            "expected f64 contours at 1024.00001 and 1024.00002, got {elevs:?}"
+        );
+
+        // Complex sample types must be rejected consistently with vector.rs.
+        let mut complex_ifd = stac.cogs[0].index.full_res().clone();
+        complex_ifd.sample_type = cogzilla_raster::SampleType::CFloat32;
+        let mut complex_index = stac.cogs[0].index.clone();
+        complex_index.ifds = vec![complex_ifd].into();
+        let complex_cog = Arc::new(OpenedCog::from_index(999, "mem://complex.tif", complex_index));
+        let err = scalar_band_request_for_contours(
+            &parse_query(Some("complex_mode=magnitude")),
+            &[complex_cog],
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EngineError::BadRequest(_)),
+            "expected BadRequest for complex band in contours, got {err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -478,8 +478,7 @@ async fn handle_tile(
             )
             .await?;
             let final_bytes = finalize_pmtiles_output(
-                out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857,
-                pq.return_mask, pq.geotiff_write_options(),
+                out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857, pq,
             );
             Ok((final_bytes, content_type))
         }

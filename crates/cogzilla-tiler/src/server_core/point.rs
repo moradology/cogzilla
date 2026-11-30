@@ -39,11 +39,7 @@ pub async fn query_point_with_ortho<S: CogBlockStore>(
     nodata_override: Option<f32>,
     ortho: &OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-        return Err(TilerError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    };
+    let (norm_lon, lat) = crate::geo::coord_to_lonlat(lon, lat, None)?;
     let sampled = crate::point_batch::sample_cog_points_at_ifd_with_ortho(
         tiler,
         cog,
