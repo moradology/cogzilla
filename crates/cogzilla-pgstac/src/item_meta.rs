@@ -517,10 +517,9 @@ pub fn parse_preview_zero_dims(
 pub fn parse_respelled_headers(bbox: &str, crs: &str) -> Option<([f64; 4], u16)> {
     let epsg = if crs.contains("OGC/0/CRS84") || crs.contains("EPSG/0/4326") {
         4326
-    } else if let Some(rest) = crs.split("EPSG/0/").nth(1) {
-        rest.trim_end_matches(['>', ' ']).parse::<u16>().ok()?
     } else {
-        return None;
+        let rest = crs.split("EPSG/0/").nth(1)?;
+        rest.trim_end_matches(['>', ' ']).parse::<u16>().ok()?
     };
     let numbers: Vec<f64> = bbox.split(',').filter_map(|n| n.trim().parse().ok()).collect();
     match numbers[..] {

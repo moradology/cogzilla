@@ -103,6 +103,7 @@ jobs:
       - run: cargo test -p cogzilla-server --test pgstac_api --locked
         env:
           COGZILLA_TEST_DATABASE_URL: postgresql://username:password@127.0.0.1:5432/postgis
+          RUST_MIN_STACK: "16777216"
 
   clippy:
     name: Clippy
