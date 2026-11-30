@@ -8,7 +8,8 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
@@ -20,7 +21,7 @@ use super::sampler::BboxSampler;
 use super::BboxRenderOutput;
 
 fn validate_and_collect_planar_bands(
-    bands: &BandRequest,
+    bands: &RenderStyle,
     max_bands: u16,
     is_single_planar: bool,
 ) -> Result<Vec<u16>, TilerError> {
@@ -39,31 +40,31 @@ fn validate_and_collect_planar_bands(
         Ok(())
     };
     match bands {
-        BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } => {
+        RenderStyle::Dem { math: Some(prog), .. } | RenderStyle::Terrain { math: Some(prog), .. } => {
             for &b in &prog.used_bands {
                 check_band(b)?;
             }
         }
-        BandRequest::Single { band_1based, .. }
-        | BandRequest::Terrain { band_1based, .. }
-        | BandRequest::Dem { band_1based, .. }
-        | BandRequest::Complex { band_1based, .. } => check_band(*band_1based)?,
-        BandRequest::Spectral { expr, bands_1based, .. } => {
+        RenderStyle::SingleBand { band_1based, .. }
+        | RenderStyle::Terrain { band_1based, .. }
+        | RenderStyle::Dem { band_1based, .. }
+        | RenderStyle::Complex { band_1based, .. } => check_band(*band_1based)?,
+        RenderStyle::Spectral { expr, bands_1based, .. } => {
             for &b in &bands_1based[..expr.required_bands()] {
                 check_band(b)?;
             }
         }
-        BandRequest::SarRgb { bands_1based, .. }
-        | BandRequest::ComplexCoherence { bands_1based, .. } => {
+        RenderStyle::SarRgb { bands_1based, .. }
+        | RenderStyle::ComplexCoherence { bands_1based, .. } => {
             check_band(bands_1based[0])?;
             check_band(bands_1based[1])?;
         }
-        BandRequest::Rgb { bands_1based, .. } | BandRequest::LuptonRgb { bands_1based, .. } => {
+        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
             for &b in bands_1based {
                 check_band(b)?;
             }
         }
-        BandRequest::Pansharpen {
+        RenderStyle::Pansharpen {
             bands_1based,
             band_count,
             ..
@@ -72,28 +73,37 @@ fn validate_and_collect_planar_bands(
                 check_band(b)?;
             }
         }
-        BandRequest::CustomExpr { prog, .. } => {
+        RenderStyle::ExprVm { prog, .. } => {
             for &b in &prog.used_bands {
                 check_band(b)?;
             }
         }
-        BandRequest::CustomExprRgb { progs, .. } => {
+        RenderStyle::ExprRgb { progs, .. } => {
             for prog in progs {
                 for &b in &prog.used_bands {
                     check_band(b)?;
                 }
             }
         }
-        BandRequest::CustomExprMulti { progs } => {
+        RenderStyle::ExprMulti { progs } => {
             for prog in progs {
                 for &b in &prog.used_bands {
                     check_band(b)?;
                 }
             }
         }
-        BandRequest::MultiBand { bands_1based } | BandRequest::Speckle { bands_1based, .. } => {
+        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
             for &b in bands_1based {
                 check_band(b)?;
+            }
+        }
+        RenderStyle::Vector { band_1based, math, .. } => {
+            if let Some(prog) = math {
+                for &b in &prog.used_bands {
+                    check_band(b)?;
+                }
+            } else {
+                check_band(*band_1based)?;
             }
         }
     }
@@ -110,7 +120,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     w: usize,
     h: usize,
     _poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -171,9 +181,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     };
 
     let zero_band_expr = match bands {
-        BandRequest::CustomExpr { prog, .. } => prog.used_bands.is_empty(),
-        BandRequest::CustomExprRgb { progs, .. } => progs.iter().all(|p| p.used_bands.is_empty()),
-        BandRequest::CustomExprMulti { progs } => progs.iter().all(|p| p.used_bands.is_empty()),
+        RenderStyle::ExprVm { prog, .. } => prog.used_bands.is_empty(),
+        RenderStyle::ExprRgb { progs, .. } => progs.iter().all(|p| p.used_bands.is_empty()),
+        RenderStyle::ExprMulti { progs } => progs.iter().all(|p| p.used_bands.is_empty()),
         _ => false,
     };
 
@@ -289,13 +299,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
     let render_cpu = move |coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
-                           bands: &BandRequest,
+                           bands: &RenderStyle,
                            custom_lut: Option<&CustomColormap>,
                            color_formula: Option<&ColorFormula>,
                            fused_stats: Option<(&StatsOptions, &str)>|
           -> BboxRenderOutput {
         let apply_source_unscale = unscale
-            && (crate::cog::needs_source_unscale(bands, format)
+            && (bands.needs_source_unscale(format)
                 || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
         let sampler = BboxSampler::new(
             w,

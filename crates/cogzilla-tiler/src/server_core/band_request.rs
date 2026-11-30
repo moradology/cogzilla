@@ -1,13 +1,13 @@
-//! Pure [`BandRequest`] builder and algorithm-over-expression composition.
+//! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
-use crate::BandRequest;
 use crate::algorithms::{AlgorithmId, AlgorithmKind, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
 use crate::error::TilerError;
 use crate::helpers::default_rescale_for_dtype;
+use crate::plan::RenderStyle;
 use crate::stac::server_helpers::expression_parts;
 
 use super::{algorithm_math, algorithm_params};
@@ -113,11 +113,11 @@ pub fn compose_algorithm_over_expression(
     }))
 }
 
-pub fn build_band_request(
+pub fn build_render_style(
     pq: &BandQuery,
     default_bands: u16,
     sample_type: SampleType,
-) -> Result<BandRequest, TilerError> {
+) -> Result<RenderStyle, TilerError> {
     if let Some(ref err) = pq.complex_mode_error {
         return Err(TilerError::BadRequest(err.clone()));
     }
@@ -140,7 +140,7 @@ pub fn build_band_request(
             next.rescale_vals = Ok(vec![range]);
             next.has_any_rescale = true;
         }
-        return build_band_request(&next, default_bands, sample_type);
+        return build_render_style(&next, default_bands, sample_type);
     }
     let rescale_vals = pq
         .rescale_vals
@@ -175,7 +175,7 @@ pub fn build_band_request(
         };
         if let Some((algorithm, defaults)) = resolve_dem_spec(def.id, &pq.dem_params) {
             if defaults.is_direct_terrain {
-                return Ok(BandRequest::Terrain {
+                return Ok(RenderStyle::Terrain {
                     band_1based,
                     algorithm,
                     math: dem_math,
@@ -187,7 +187,7 @@ pub fn build_band_request(
             } else {
                 defaults.colormap.unwrap_or(pq.colormap)
             };
-            return Ok(BandRequest::Dem {
+            return Ok(RenderStyle::Dem {
                 band_1based,
                 algorithm,
                 rescale,
@@ -299,7 +299,7 @@ pub fn build_band_request(
                     let r = rescale_vals.first().copied().unwrap_or((0.0, 0.5));
                     ([r.0; 3], [r.1; 3])
                 };
-                return Ok(BandRequest::Speckle {
+                return Ok(RenderStyle::Speckle {
                     bands_1based,
                     algorithm,
                     post,
@@ -333,7 +333,7 @@ pub fn build_band_request(
                 let minimum = algorithm_params::float3(params_map, "minimum")
                     .or_else(|| algorithm_params::float3(params_map, "min"))
                     .unwrap_or([0.0; 3]);
-                return Ok(BandRequest::LuptonRgb {
+                return Ok(RenderStyle::LuptonRgb {
                     bands_1based: bands,
                     params: cogzilla_kernel::LuptonParams {
                         q,
@@ -399,7 +399,7 @@ pub fn build_band_request(
                         )));
                     }
                 };
-                return Ok(BandRequest::Pansharpen {
+                return Ok(RenderStyle::Pansharpen {
                     bands_1based,
                     band_count: bands.len() as u8,
                     params,
@@ -448,7 +448,7 @@ pub fn build_band_request(
                     let r0 = rescale_vals.first().copied().unwrap_or(dr);
                     let r1 = rescale_vals.get(1).copied().unwrap_or(r0);
                     let r2 = rescale_vals.get(2).copied().unwrap_or(r0);
-                    return Ok(BandRequest::CustomExprRgb {
+                    return Ok(RenderStyle::ExprRgb {
                         progs: [p0, p1, p2],
                         rescale_min: [r0.0, r1.0, r2.0],
                         rescale_max: [r0.1, r1.1, r2.1],
@@ -475,7 +475,7 @@ pub fn build_band_request(
                 };
                 let prog = ExprProgram::compile(&expr_str).map_err(TilerError::BadRequest)?;
                 let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
-                return Ok(BandRequest::CustomExpr {
+                return Ok(RenderStyle::ExprVm {
                     prog,
                     rescale,
                     colormap: pq.colormap,
@@ -504,7 +504,7 @@ pub fn build_band_request(
                         )));
                     }
                 };
-                return Ok(BandRequest::SarRgb {
+                return Ok(RenderStyle::SarRgb {
                     bands_1based: bs,
                     rescale_min: rmin,
                     rescale_max: rmax,
@@ -531,7 +531,7 @@ pub fn build_band_request(
                 .first()
                 .copied()
                 .unwrap_or_else(|| preset.default_rescale());
-            return Ok(BandRequest::Spectral {
+            return Ok(RenderStyle::Spectral {
                 expr: preset,
                 bands_1based: bs,
                 rescale,
@@ -573,7 +573,7 @@ pub fn build_band_request(
                     )));
                 }
             };
-            return Ok(BandRequest::CustomExprRgb {
+            return Ok(RenderStyle::ExprRgb {
                 progs: [p0, p1, p2],
                 rescale_min: rmin,
                 rescale_max: rmax,
@@ -597,7 +597,7 @@ pub fn build_band_request(
                         .map_err(TilerError::BadRequest)?,
                 );
             }
-            return Ok(BandRequest::CustomExprMulti { progs });
+            return Ok(RenderStyle::ExprMulti { progs });
         }
         if rescale_vals.len() > 1 {
             return Err(TilerError::BadRequest(format!(
@@ -608,7 +608,7 @@ pub fn build_band_request(
         let prog = ExprProgram::compile_with_limit(parts[0], pq.expr_op_budget)
             .map_err(TilerError::BadRequest)?;
         let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
-        return Ok(BandRequest::CustomExpr {
+        return Ok(RenderStyle::ExprVm {
             prog,
             rescale,
             colormap: pq.colormap,
@@ -639,7 +639,7 @@ pub fn build_band_request(
                 )));
             }
             let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
-            return Ok(BandRequest::ComplexCoherence {
+            return Ok(RenderStyle::ComplexCoherence {
                 bands_1based: bs,
                 window: pq.speckle_window,
                 rescale,
@@ -667,7 +667,7 @@ pub fn build_band_request(
             } else {
                 pq.colormap
             };
-            return Ok(BandRequest::Complex {
+            return Ok(RenderStyle::Complex {
                 band_1based,
                 mode,
                 rescale,
@@ -687,7 +687,7 @@ pub fn build_band_request(
                 pq.bidx.len()
             )));
         }
-        return Ok(BandRequest::MultiBand {
+        return Ok(RenderStyle::MultiBand {
             bands_1based: pq.bidx.clone(),
         });
     }
@@ -719,7 +719,7 @@ pub fn build_band_request(
                 )));
             }
         };
-        Ok(BandRequest::Rgb {
+        Ok(RenderStyle::Rgb {
             bands_1based: bs,
             rescale_min: rmin,
             rescale_max: rmax,
@@ -734,10 +734,17 @@ pub fn build_band_request(
         let b = pq.bidx.first().copied().unwrap_or(1);
         let default_range = default_rescale_for_dtype(sample_type, true);
         let rescale = rescale_vals.first().copied().unwrap_or(default_range);
-        Ok(BandRequest::Single {
+        Ok(RenderStyle::SingleBand {
             band_1based: b,
             rescale,
             colormap: pq.colormap,
         })
     }
+}
+
+/// Legacy compatibility conversion from [`RenderStyle`] to [`crate::cog::BandRequest`].
+pub fn render_style_to_band_request(
+    style: &RenderStyle,
+) -> Result<crate::cog::BandRequest, TilerError> {
+    crate::cog_reader::render_style_to_band_request(style)
 }

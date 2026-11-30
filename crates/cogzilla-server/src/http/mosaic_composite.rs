@@ -21,7 +21,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
-        |db, st| build_band_request_for_output(pq, db, st, fmt, ct),
+        |db, st| build_style_for_output(pq, db, st, fmt, ct),
         |cog, bands, st| geotiff_render_format(fmt, ct, pq, Some(cog), bands, st, false),
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
@@ -48,7 +48,7 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     };
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
-        |db, st| build_band_request_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
+        |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
         |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
     ).await
 }

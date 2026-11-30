@@ -23,9 +23,11 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::bbox::{render_crs_bbox_with_ortho, render_native_preview};
+use crate::bbox::{render_crs_bbox_style_with_ortho, render_native_preview_style};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::plan::RenderStyle;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::ortho::OrthoOptions;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -322,7 +324,7 @@ pub async fn render_stac_raster_bbox_opt_with_ortho(
     out_w: u32,
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     fmt: OutputFormat,
     nodata: Option<f32>,
@@ -362,7 +364,7 @@ pub async fn render_stac_bbox_opt_with_ortho(
     out_w: u32,
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     fmt: OutputFormat,
     nodata: Option<f32>,
@@ -379,13 +381,13 @@ pub async fn render_stac_bbox_opt_with_ortho(
         )
         .await
     } else if native_preview {
-        render_native_preview(
+        render_native_preview_style(
             tiler, cogs, bbox, out_w, out_h, bands, resample, fmt, nodata, custom_lut, cf,
             return_mask, unscale,
         )
         .await
     } else {
-        render_crs_bbox_with_ortho(
+        render_crs_bbox_style_with_ortho(
             tiler, cogs, bbox, dst_crs, out_w, out_h, poly_mask, bands, resample, fmt, nodata,
             custom_lut, cf, return_mask, unscale, ortho,
         )
@@ -422,46 +424,6 @@ pub fn resolve_tms_tile_target(
     }
 }
 
-/// Render a general (non-fast-path) STAC tile, returning `(raw_or_png_bytes, out_dim, bbox, epsg, forced_png)`.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(clippy::too_many_arguments)]
-pub async fn render_general_stac_tile_native(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
-    slot_bands: Option<&[u16]>,
-    tms: &str,
-    coord: cogzilla_proj::TileCoord,
-    buffer: f32,
-    treq: &crate::cog::TileRequest,
-    nodata: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    cf: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    item_auto_format: bool,
-    ortho: &OrthoOptions,
-) -> Result<(Bytes, u32, [f64; 4], u16, bool), TilerError> {
-    let out_dim = (treq.tile_size as f32 + 2.0 * buffer).round() as u32;
-    let (bbox, dst_crs, epsg) = resolve_tms_tile_target(tms, coord, buffer, treq.tile_size)?;
-    let data = render_stac_raster_bbox_opt_with_ortho(
-        tiler, assets, slot_bands, bbox, &dst_crs, false, out_dim, out_dim, None, &treq.bands,
-        treq.resample, treq.format, nodata, custom_lut, cf, return_mask, unscale, ortho,
-    )
-    .await?;
-    if item_auto_format
-        && !return_mask
-        && data.len() == (out_dim as usize).pow(2) * 4
-        && data.chunks_exact(4).any(|p| p[3] != 255)
-    {
-        let d = out_dim as usize;
-        return Ok((
-            crate::encode::encode_rgba_output(d, d, &data, OutputFormat::Png, false),
-            out_dim, bbox, epsg, true,
-        ));
-    }
-    Ok((data, out_dim, bbox, epsg, false))
-}
-
 /// Render a single-epoch STAC spatial/DEM algorithm preview for `GET /stac/statistics`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
@@ -470,7 +432,7 @@ pub async fn eval_single_epoch_spatial_alg_stats_native(
     assets: &[NativeStacAsset],
     all_cog: bool,
     dem_slots: Option<&[u16]>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     bbox: [f64; 4],
     out_w: u32,
     out_h: u32,
@@ -485,7 +447,7 @@ pub async fn eval_single_epoch_spatial_alg_stats_native(
         && crate::stac::server_ops::is_single_band_fast_stats(bands)
     {
         let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        let stat = crate::bbox::render_native_preview_stats(
+        let stat = crate::bbox::render_native_preview_stats_style(
             tiler, &cogs, bbox, out_w, out_h, bands, resample, nodata, unscale, alg_name, stats_opts,
         )
         .await?;

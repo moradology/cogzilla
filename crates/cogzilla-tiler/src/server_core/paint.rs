@@ -13,7 +13,7 @@
 use cogzilla_kernel::{ColorFormula, ColormapName};
 
 use cogzilla_kernel::pixel_selection::Selected;
-use crate::BandRequest;
+use crate::plan::RenderStyle;
 
 /// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double
 /// precision: clip to the range, take the share of it, scale to 255, drop the fraction.
@@ -57,24 +57,24 @@ pub enum Paint {
 
 impl Paint {
     /// `None` for a request whose pixels are not values put through a rescale (a terrain encoding).
-    pub fn of(bands: &BandRequest) -> Option<Self> {
+    pub fn of(bands: &RenderStyle) -> Option<Self> {
         Some(match bands {
-            BandRequest::Single { rescale, colormap, .. }
-            | BandRequest::Complex { rescale, colormap, .. }
-            | BandRequest::ComplexCoherence { rescale, colormap, .. }
-            | BandRequest::Spectral { rescale, colormap, .. }
-            | BandRequest::CustomExpr { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
-            BandRequest::Dem { algorithm, rescale, colormap, .. } => {
+            RenderStyle::SingleBand { rescale, colormap, .. }
+            | RenderStyle::Complex { rescale, colormap, .. }
+            | RenderStyle::ComplexCoherence { rescale, colormap, .. }
+            | RenderStyle::Spectral { rescale, colormap, .. }
+            | RenderStyle::ExprVm { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
+            RenderStyle::Dem { algorithm, rescale, colormap, .. } => {
                 if algorithm.is_colorized_rgba() {
                     return None;
                 }
                 Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap }
             }
-            BandRequest::Rgb { rescale_min, rescale_max, .. }
-            | BandRequest::SarRgb { rescale_min, rescale_max, .. }
-            | BandRequest::Pansharpen { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
-            BandRequest::LuptonRgb { params, .. } => Self::Lupton(*params),
-            BandRequest::Speckle {
+            RenderStyle::Rgb { rescale_min, rescale_max, .. }
+            | RenderStyle::SarRgb { rescale_min, rescale_max, .. }
+            | RenderStyle::Pansharpen { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
+            RenderStyle::LuptonRgb { params, .. } => Self::Lupton(*params),
+            RenderStyle::Speckle {
                 post,
                 bands_1based,
                 rescale_min,
@@ -90,10 +90,11 @@ impl Paint {
                     Self::Gray { min: rescale_min[0], max: rescale_max[0], colormap: *colormap }
                 }
             }
-            BandRequest::Terrain { .. }
-            | BandRequest::CustomExprRgb { .. }
-            | BandRequest::CustomExprMulti { .. }
-            | BandRequest::MultiBand { .. } => return None,
+            RenderStyle::Terrain { .. }
+            | RenderStyle::ExprRgb { .. }
+            | RenderStyle::ExprMulti { .. }
+            | RenderStyle::MultiBand { .. }
+            | RenderStyle::Vector { .. } => return None,
         })
     }
 
@@ -341,11 +342,11 @@ mod tests {
 
     #[test]
     fn a_request_names_its_own_paint() {
-        let gray = Paint::of(&BandRequest::Single { band_1based: 1, rescale: (0.0, 100.0), colormap: ColormapName::Grayscale }).unwrap();
+        let gray = Paint::of(&RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 100.0), colormap: ColormapName::Grayscale }).unwrap();
         assert_eq!(gray, Paint::Gray { min: 0.0, max: 100.0, colormap: ColormapName::Grayscale });
-        let rgb = Paint::of(&BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 1.0, 2.0], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
+        let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 1.0, 2.0], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
         assert_eq!(rgb, Paint::Rgb { min: [0.0, 1.0, 2.0], max: [255.0, 100.0, 10.0] });
-        assert!(Paint::of(&BandRequest::MultiBand { bands_1based: vec![1, 2] }).is_none());
+        assert!(Paint::of(&RenderStyle::MultiBand { bands_1based: vec![1, 2] }).is_none());
     }
 
     /// The picture a pixel at a time, by `rescale_byte` and nothing else.

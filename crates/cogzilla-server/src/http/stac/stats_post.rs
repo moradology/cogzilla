@@ -123,7 +123,7 @@ where
         async move {
             let dem_bands = if is_dem_alg {
                 let db = if assets_c.len() > 1 { assets_c.len() as u16 } else { assets_c[0].band_count() };
-                let mut bands = build_band_request(&pq_c, db, assets_c[0].sample_type())?;
+                let mut bands = build_render_style(&pq_c, db, assets_c[0].sample_type())?;
                 if pq_c.unscale { apply_unscale_cogs(&mut bands, &assets_c, dem_slots_c.as_deref()); }
                 Some(bands)
             } else { None };

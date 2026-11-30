@@ -9,7 +9,7 @@ use cogzilla_kernel::geotiff::{
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_raster::SampleType;
 
-use crate::BandRequest;
+use crate::plan::RenderStyle;
 use crate::array_type::{astype, wider_type};
 use crate::stac::server_helpers::expression_parts;
 
@@ -96,9 +96,9 @@ pub fn widest_sample_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
 /// Return the COG whose resolution, CRS, and bounds anchor the output target grid.
 pub fn target_grid_cog<'a>(
     cogs: &'a [Arc<cogzilla_io::OpenedCog>],
-    bands: &BandRequest,
+    bands: &RenderStyle,
 ) -> &'a Arc<cogzilla_io::OpenedCog> {
-    if let BandRequest::Pansharpen {
+    if let RenderStyle::Pansharpen {
         bands_1based,
         band_count,
         ..
@@ -136,7 +136,7 @@ pub fn wants_f32_geotiff(
     ct: &str,
     q: &FormatQueryView<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: SampleType,
 ) -> bool {
     if ct != GEOTIFF_CONTENT_TYPE {
@@ -146,8 +146,8 @@ pub fn wants_f32_geotiff(
         return false;
     }
     match bands {
-        BandRequest::Terrain { .. } => false,
-        BandRequest::Dem { algorithm, .. } => {
+        RenderStyle::Terrain { .. } => false,
+        RenderStyle::Dem { algorithm, .. } => {
             if let Some(name) = q.algorithm
                 && let Some(def) = crate::algorithms::lookup_algorithm(name)
             {
@@ -160,24 +160,24 @@ pub fn wants_f32_geotiff(
                     | cogzilla_kernel::DemAlgorithm::Contours { .. }
             )
         }
-        BandRequest::Single { .. } => {
+        RenderStyle::SingleBand { .. } => {
             q.unscale
                 || (source_cog.is_none_or(|c| c.index.color_map.is_none())
                     && !matches!(sample_type, SampleType::Uint8))
         }
-        BandRequest::Rgb { .. } | BandRequest::Pansharpen { .. } => {
+        RenderStyle::Rgb { .. } | RenderStyle::Pansharpen { .. } => {
             q.unscale || !matches!(sample_type, SampleType::Uint8)
         }
-        BandRequest::CustomExpr { .. }
-        | BandRequest::CustomExprRgb { .. }
-        | BandRequest::CustomExprMulti { .. }
-        | BandRequest::MultiBand { .. }
-        | BandRequest::Speckle { .. }
-        | BandRequest::Complex { .. }
-        | BandRequest::ComplexCoherence { .. }
-        | BandRequest::Spectral { .. }
-        | BandRequest::SarRgb { .. } => true,
-        BandRequest::LuptonRgb { .. } => false,
+        RenderStyle::ExprVm { .. }
+        | RenderStyle::ExprRgb { .. }
+        | RenderStyle::ExprMulti { .. }
+        | RenderStyle::MultiBand { .. }
+        | RenderStyle::Speckle { .. }
+        | RenderStyle::Complex { .. }
+        | RenderStyle::ComplexCoherence { .. }
+        | RenderStyle::Spectral { .. }
+        | RenderStyle::SarRgb { .. } => true,
+        RenderStyle::LuptonRgb { .. } | RenderStyle::Vector { .. } => false,
     }
 }
 
@@ -186,7 +186,7 @@ pub fn geotiff_render_format(
     ct: &str,
     q: &FormatQueryView<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
@@ -201,7 +201,7 @@ pub fn geotiff_render_format(
         && matches!(q.reproject, ResampleMode::Nearest | ResampleMode::Bilinear)
         && matches!(
             bands,
-            BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
         );
     if wants_f32_geotiff(ct, q, source_cog, bands, sample_type) {
         if can_exact_f64 {
@@ -233,7 +233,7 @@ pub fn wants_u16_png(
     fmt: OutputFormat,
     ct: &str,
     q: &FormatQueryView<'_>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: SampleType,
 ) -> bool {
     fmt == OutputFormat::Png
@@ -247,8 +247,8 @@ pub fn wants_u16_png(
         && q.algorithm.is_none()
         && !q.has_expr_raw
         && !q.has_embedded_palette
-        && matches!(bands, BandRequest::Single { .. } | BandRequest::Rgb { .. })
-        && (crate::mosaic::value_bands(bands) + usize::from(q.return_mask)) <= 4
+        && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+        && (bands.output_bands() + usize::from(q.return_mask)) <= 4
 }
 
 pub fn render_output_format(
@@ -256,7 +256,7 @@ pub fn render_output_format(
     ct: &str,
     q: &FormatQueryView<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: SampleType,
     allow_f64: bool,
 ) -> OutputFormat {

@@ -456,7 +456,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 }
             };
             if let Some(out_fmt) = raster_fmt
-                && let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style)
+                && !matches!(plan.style, RenderStyle::Vector { .. })
             {
                 let bytes = render_mixed_raster_bbox_with_ortho(
                     &ctx,
@@ -467,7 +467,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     target_geobox.width as usize,
                     target_geobox.height as usize,
                     None,
-                    &band_req,
+                    &plan.style,
                     plan.resample,
                     out_fmt,
                     plan.nodata_override,

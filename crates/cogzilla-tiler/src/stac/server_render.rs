@@ -1,15 +1,10 @@
 //! Pure (wasm32-clean) STAC rendering, tile routing, and GeoJSON feature-stats helpers.
 
-use std::sync::Arc;
-
-use cogzilla_io::OpenedCog;
-use cogzilla_kernel::OutputFormat;
 use cogzilla_proj::CrsModel;
 use serde_json::{Value, json};
 
-use crate::cog::{BandRequest, TileRequest};
 use crate::error::TilerError;
-use crate::multi_cog::cogs_share_base_grid;
+use crate::plan::RenderStyle;
 use crate::stac::item::{AssetFormat, StacItem};
 use crate::stac::server_helpers::{normalize_http_origin, reproject_wgs84_bounds};
 
@@ -23,53 +18,6 @@ pub fn collect_zarr_asset_urls<'a>(items: impl Iterator<Item = &'a StacItem>) ->
                 .map(|a| a.href.clone())
         })
         .collect()
-}
-
-/// Decide whether a pure-COG STAC tile request must use the general bbox/CRS renderer instead of
-/// the fast WebMercator multi-COG tile path.
-#[allow(clippy::too_many_arguments)]
-pub fn needs_general_stac_tile(
-    tms: &str,
-    has_slot_bands: bool,
-    buffer: f32,
-    has_nodata: bool,
-    has_custom_colormap: bool,
-    return_mask: bool,
-    has_color_formula: bool,
-    has_embedded_palette: bool,
-    treq: &TileRequest,
-    cogs: &[Arc<OpenedCog>],
-) -> bool {
-    tms != "WebMercatorQuad"
-        || has_slot_bands
-        || buffer > 0.0
-        || has_nodata
-        || has_custom_colormap
-        || (!return_mask
-            && (matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64)
-                || cogs
-                    .iter()
-                    .any(|c| cogzilla_io::ifd_has_alpha_or_mask(c.index.full_res()))))
-        || (has_color_formula
-            && !matches!(
-                treq.bands,
-                BandRequest::Rgb { .. }
-                    | BandRequest::SarRgb { .. }
-                    | BandRequest::LuptonRgb { .. }
-                    | BandRequest::CustomExprRgb { .. }
-                    | BandRequest::Terrain { .. }
-                    | BandRequest::Pansharpen { .. }
-            ))
-        || matches!(
-            treq.bands,
-            BandRequest::CustomExprRgb { .. }
-                | BandRequest::CustomExprMulti { .. }
-                | BandRequest::MultiBand { .. }
-                | BandRequest::Pansharpen { .. }
-        )
-        || (treq.tile_size != 256 && treq.tile_size != 512)
-        || has_embedded_palette
-        || !cogs_share_base_grid(cogs)
 }
 
 /// Select `(dst_crs, out_bbox, epsg)` for a `/bbox` request.
@@ -117,12 +65,12 @@ pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
 }
 
 /// Select the primary grid asset index for pansharpen or default asset 0.
-pub fn target_grid_asset_index(asset_count: usize, bands: &BandRequest) -> usize {
-    if let BandRequest::Pansharpen {
+pub fn target_grid_asset_index(asset_count: usize, style: &RenderStyle) -> usize {
+    if let RenderStyle::Pansharpen {
         bands_1based,
         band_count,
         ..
-    } = bands
+    } = style
         && asset_count > 1
     {
         let last_idx = usize::from(*band_count).saturating_sub(1).min(4);

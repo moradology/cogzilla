@@ -114,13 +114,19 @@ pub(super) fn algorithm_over_expression(
     Ok(Some(composed))
 }
 
-pub(super) fn build_band_request(
+pub(super) fn build_render_style(
     pq: &ParsedQuery,
     default_bands: u16,
     sample_type: cogzilla_raster::SampleType,
-) -> Result<BandRequest, EngineError> {
+) -> Result<RenderStyle, EngineError> {
     let bq = to_band_query(pq);
-    core_band::build_band_request(&bq, default_bands, sample_type)
+    core_band::build_render_style(&bq, default_bands, sample_type)
+}
+
+pub(super) fn build_band_request_from_style(
+    style: &RenderStyle,
+) -> Result<BandRequest, EngineError> {
+    core_band::render_style_to_band_request(style)
 }
 
 pub(super) fn resolve_resample(

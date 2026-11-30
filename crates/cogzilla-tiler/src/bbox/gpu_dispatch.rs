@@ -6,7 +6,7 @@ use cogzilla_kernel::{
     OutputFormat, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
 };
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::gpu::{
     BboxCoordSource, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput, GpuBboxResult,
     MultiBandSlabKey, SlabKey,
@@ -259,13 +259,13 @@ impl<'a> GpuBboxDispatcher<'a> {
 
     pub fn try_stats(
         &self,
-        bands: &BandRequest,
+        bands: &RenderStyle,
         stats_out: &GpuBboxOutput<'_>,
     ) -> Option<GpuBandStats> {
         let res = match bands {
-            BandRequest::Single { band_1based, .. } => self.dispatch_single(*band_1based, stats_out),
-            BandRequest::CustomExpr { prog, .. } => self.dispatch_expr(prog, stats_out),
-            BandRequest::Dem {
+            RenderStyle::SingleBand { band_1based, .. } => self.dispatch_single(*band_1based, stats_out),
+            RenderStyle::ExprVm { prog, .. } => self.dispatch_expr(prog, stats_out),
+            RenderStyle::Dem {
                 band_1based,
                 algorithm,
                 math,
@@ -275,10 +275,10 @@ impl<'a> GpuBboxDispatcher<'a> {
                 let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
                 self.dispatch_dem(*band_1based, resolved, dx_m, dy_m, math.as_ref(), stats_out)
             }
-            BandRequest::Spectral {
+            RenderStyle::Spectral {
                 expr, bands_1based, ..
             } => self.dispatch_spectral(*expr, &bands_1based[..expr.required_bands()], stats_out),
-            BandRequest::Speckle {
+            RenderStyle::Speckle {
                 bands_1based,
                 algorithm,
                 post,
@@ -294,13 +294,13 @@ impl<'a> GpuBboxDispatcher<'a> {
         res.and_then(GpuBboxResult::into_stats)
     }
 
-    pub fn try_f32(&self, bands: &BandRequest) -> Option<Bytes> {
+    pub fn try_f32(&self, bands: &RenderStyle) -> Option<Bytes> {
         let f32_out = GpuBboxOutput::F32 {
             resample: self.sampler.resample,
         };
         let res = match bands {
-            BandRequest::Single { band_1based, .. } => self.dispatch_single(*band_1based, &f32_out),
-            BandRequest::Dem {
+            RenderStyle::SingleBand { band_1based, .. } => self.dispatch_single(*band_1based, &f32_out),
+            RenderStyle::Dem {
                 band_1based,
                 algorithm,
                 rescale,
@@ -331,23 +331,23 @@ impl<'a> GpuBboxDispatcher<'a> {
                     self.dispatch_dem(*band_1based, resolved, dx_m, dy_m, math.as_ref(), &f32_out)
                 }
             }
-            BandRequest::Terrain {
+            RenderStyle::Terrain {
                 band_1based,
                 algorithm,
                 math,
             } if self.custom_lut.is_none() && self.color_formula.is_none() => {
                 self.dispatch_terrain(*band_1based, *algorithm, math.as_ref(), &f32_out)
             }
-            BandRequest::CustomExpr { prog, .. } => self.dispatch_expr(prog, &f32_out),
-            BandRequest::Spectral {
+            RenderStyle::ExprVm { prog, .. } => self.dispatch_expr(prog, &f32_out),
+            RenderStyle::Spectral {
                 expr, bands_1based, ..
             } => self.dispatch_spectral(*expr, &bands_1based[..expr.required_bands()], &f32_out),
-            BandRequest::Rgb { bands_1based, .. } => {
+            RenderStyle::Rgb { bands_1based, .. } => {
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
                     self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
                 })
             }
-            BandRequest::LuptonRgb {
+            RenderStyle::LuptonRgb {
                 bands_1based,
                 params,
             } if self.custom_lut.is_none() => {
@@ -365,15 +365,15 @@ impl<'a> GpuBboxDispatcher<'a> {
                     )
                 })
             }
-            BandRequest::MultiBand { bands_1based }
+            RenderStyle::MultiBand { bands_1based }
                 if !bands_1based.is_empty() && bands_1based.len() <= 8 =>
             {
                 self.with_band_srcs(bands_1based, |cache_key, srcs| {
                     self.render(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
                 })
             }
-            BandRequest::CustomExprRgb { progs, .. } => self.dispatch_expr_rgb(progs, &f32_out),
-            BandRequest::Speckle {
+            RenderStyle::ExprRgb { progs, .. } => self.dispatch_expr_rgb(progs, &f32_out),
+            RenderStyle::Speckle {
                 bands_1based,
                 algorithm,
                 post,
@@ -381,7 +381,7 @@ impl<'a> GpuBboxDispatcher<'a> {
             } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
                 self.dispatch_speckle(bands_1based, *algorithm, *post, &f32_out)
             }
-            BandRequest::Pansharpen {
+            RenderStyle::Pansharpen {
                 bands_1based,
                 band_count,
                 params,
@@ -401,7 +401,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         res.and_then(GpuBboxResult::into_bytes)
     }
 
-    pub fn try_rgba(&self, bands: &BandRequest) -> Option<Bytes> {
+    pub fn try_rgba(&self, bands: &RenderStyle) -> Option<Bytes> {
         let with_lut = |rescale: (f32, f32),
                         colormap: ColormapName,
                         lut_cf: Option<&ColorFormula>,
@@ -428,14 +428,14 @@ impl<'a> GpuBboxDispatcher<'a> {
             }
         };
         let res = match bands {
-            BandRequest::Single {
+            RenderStyle::SingleBand {
                 band_1based,
                 rescale,
                 colormap,
             } => with_lut(*rescale, *colormap, self.color_formula, &|out| {
                 self.dispatch_single(*band_1based, out)
             }),
-            BandRequest::Dem {
+            RenderStyle::Dem {
                 band_1based,
                 algorithm,
                 rescale,
@@ -473,7 +473,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     },
                 )
             }
-            BandRequest::Terrain {
+            RenderStyle::Terrain {
                 band_1based,
                 algorithm,
                 math,
@@ -487,21 +487,21 @@ impl<'a> GpuBboxDispatcher<'a> {
                     return_mask: self.return_mask,
                 },
             ),
-            BandRequest::CustomExpr {
+            RenderStyle::ExprVm {
                 prog,
                 rescale,
                 colormap,
             } => with_lut(*rescale, *colormap, self.color_formula, &|out| {
                 self.dispatch_expr(prog, out)
             }),
-            BandRequest::CustomExprRgb {
+            RenderStyle::ExprRgb {
                 progs,
                 rescale_min,
                 rescale_max,
             } if self.custom_lut.is_none() => {
                 styled_rgb(*rescale_min, *rescale_max)(&|out| self.dispatch_expr_rgb(progs, out))
             }
-            BandRequest::Rgb {
+            RenderStyle::Rgb {
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -513,7 +513,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     })
                 })
             }
-            BandRequest::SarRgb {
+            RenderStyle::SarRgb {
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -525,7 +525,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     })
                 })
             }
-            BandRequest::LuptonRgb {
+            RenderStyle::LuptonRgb {
                 bands_1based,
                 params,
             } if self.custom_lut.is_none() => {
@@ -543,7 +543,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     )
                 })
             }
-            BandRequest::Spectral {
+            RenderStyle::Spectral {
                 expr,
                 bands_1based,
                 rescale,
@@ -551,7 +551,7 @@ impl<'a> GpuBboxDispatcher<'a> {
             } => with_lut(*rescale, *colormap, self.color_formula, &|out| {
                 self.dispatch_spectral(*expr, &bands_1based[..expr.required_bands()], out)
             }),
-            BandRequest::Speckle {
+            RenderStyle::Speckle {
                 bands_1based,
                 algorithm,
                 post,
@@ -578,7 +578,7 @@ impl<'a> GpuBboxDispatcher<'a> {
                     None
                 }
             }
-            BandRequest::Pansharpen {
+            RenderStyle::Pansharpen {
                 bands_1based,
                 band_count,
                 params,

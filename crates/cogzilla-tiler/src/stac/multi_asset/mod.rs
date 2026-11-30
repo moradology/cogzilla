@@ -16,10 +16,11 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
-use crate::bbox::render_bbox_impl_with_ortho;
+use crate::bbox::render_bbox_style_impl_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::{BandRequest, TilerContext, block_in_place_if_multithread};
+use crate::cog::{TilerContext, block_in_place_if_multithread};
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::{BandSelection, ReadOpts};
@@ -192,19 +193,19 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteSt
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
             let single_band = match complex_mode {
-                Some(mode) => BandRequest::Complex {
+                Some(mode) => RenderStyle::Complex {
                     band_1based: src_band,
                     mode,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 },
-                None => BandRequest::Single {
+                None => RenderStyle::SingleBand {
                     band_1based: src_band,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 },
             };
-            let raw = Box::pin(render_bbox_impl_with_ortho(
+            let raw = Box::pin(render_bbox_style_impl_with_ortho(
                 ctx, &single_cog, eff_bbox, eff_crs, native_preview, w as u32, h as u32, poly_mask,
                 &single_band, resample, OutputFormat::RawF32, nodata_override, None, None,
                 return_mask, sub_unscale, ortho,
@@ -234,7 +235,7 @@ pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::zarr::ZarrByteSto
     poly_mask: Option<&PolygonMask>,
     ortho: &OrthoOptions,
 ) -> Result<Vec<bool>, TilerError> {
-    let mask_band = BandRequest::CustomExpr {
+    let mask_band = RenderStyle::ExprVm {
         prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
@@ -257,13 +258,13 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    mask_band: &BandRequest,
+    mask_band: &RenderStyle,
     ortho: &OrthoOptions,
 ) -> Result<Vec<bool>, TilerError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
-            let raw = Box::pin(render_bbox_impl_with_ortho(
+            let raw = Box::pin(render_bbox_style_impl_with_ortho(
                 ctx, &single_cog, eff_bbox, eff_crs, false, w as u32, h as u32, poly_mask,
                 mask_band, ResampleMode::Nearest, OutputFormat::RawF32, None, None, None, false,
                 false, ortho,
@@ -296,7 +297,7 @@ pub async fn resolve_expr_footprint_mask_with_mode<
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    mask_band: &BandRequest,
+    mask_band: &RenderStyle,
     ortho: &OrthoOptions,
     mode: EpochFootprintMode,
     cache: &mut Vec<(usize, Vec<bool>)>,
@@ -354,7 +355,7 @@ pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::zarr::ZarrB
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    mask_band: &BandRequest,
+    mask_band: &RenderStyle,
     ortho: &OrthoOptions,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
@@ -559,7 +560,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::zarr::ZarrByte
     Ok(f32_planes_to_raster_buffer(geobox.clone(), out_planes, band_meta))
 }
 
-pub(super) fn collect_needed_bands(bands: &BandRequest, max_b: u16) -> Result<Vec<u16>, TilerError> {
+pub(super) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Vec<u16>, TilerError> {
     let mut needed: Vec<u16> = Vec::new();
     let mut push_slice = |slice: &[u16]| -> Result<(), TilerError> {
         for &b in slice {
@@ -575,36 +576,43 @@ pub(super) fn collect_needed_bands(bands: &BandRequest, max_b: u16) -> Result<Ve
         Ok(())
     };
     match bands {
-        BandRequest::Terrain { math: Some(prog), .. }
-        | BandRequest::Dem { math: Some(prog), .. }
-        | BandRequest::CustomExpr { prog, .. } => push_slice(&prog.used_bands)?,
-        BandRequest::Single { band_1based, .. }
-        | BandRequest::Complex { band_1based, .. }
-        | BandRequest::Terrain { band_1based, .. }
-        | BandRequest::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
-        BandRequest::ComplexCoherence { bands_1based, .. }
-        | BandRequest::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
-        BandRequest::Spectral { expr, bands_1based, .. } => {
+        RenderStyle::Terrain { math: Some(prog), .. }
+        | RenderStyle::Dem { math: Some(prog), .. }
+        | RenderStyle::ExprVm { prog, .. } => push_slice(&prog.used_bands)?,
+        RenderStyle::SingleBand { band_1based, .. }
+        | RenderStyle::Complex { band_1based, .. }
+        | RenderStyle::Terrain { band_1based, .. }
+        | RenderStyle::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
+        RenderStyle::ComplexCoherence { bands_1based, .. }
+        | RenderStyle::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
+        RenderStyle::Spectral { expr, bands_1based, .. } => {
             push_slice(&bands_1based[..expr.required_bands()])?;
         }
-        BandRequest::Rgb { bands_1based, .. } | BandRequest::LuptonRgb { bands_1based, .. } => {
+        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
             push_slice(bands_1based)?;
         }
-        BandRequest::CustomExprRgb { progs, .. } => {
+        RenderStyle::ExprRgb { progs, .. } => {
             for p in progs {
                 push_slice(&p.used_bands)?;
             }
         }
-        BandRequest::CustomExprMulti { progs } => {
+        RenderStyle::ExprMulti { progs } => {
             for p in progs {
                 push_slice(&p.used_bands)?;
             }
         }
-        BandRequest::MultiBand { bands_1based } | BandRequest::Speckle { bands_1based, .. } => {
+        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
             push_slice(bands_1based)?;
         }
-        BandRequest::Pansharpen { bands_1based, band_count, .. } => {
+        RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
             push_slice(&bands_1based[..usize::from(*band_count)])?;
+        }
+        RenderStyle::Vector { band_1based, math, .. } => {
+            if let Some(prog) = math {
+                push_slice(&prog.used_bands)?;
+            } else {
+                push_slice(&[*band_1based])?;
+            }
         }
     }
     Ok(needed)

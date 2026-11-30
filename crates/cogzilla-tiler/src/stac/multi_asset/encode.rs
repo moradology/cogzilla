@@ -8,7 +8,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat};
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 
@@ -90,7 +91,7 @@ fn put_expr_plane_bytes(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
     ctx: &TilerContext<S>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
     w: usize,
     h: usize,
@@ -100,11 +101,11 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
     let npix = w * h;
     let mut out = BytesMut::with_capacity(npix * 4);
     let nb: usize = match bands {
-        BandRequest::Single { band_1based, .. } | BandRequest::Complex { band_1based, .. } => {
+        RenderStyle::SingleBand { band_1based, .. } | RenderStyle::Complex { band_1based, .. } => {
             put_f32_slice(&mut out, ev.get_plane(*band_1based));
             1
         }
-        BandRequest::Dem { band_1based, .. } => {
+        RenderStyle::Dem { band_1based, .. } => {
             if let Some(srgba) = ev.dem_shaded_rgba {
                 put_rgb_f32_iter(&mut out, npix, |i| {
                     if srgba[i * 4 + 3] == 0 {
@@ -119,7 +120,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                 1
             }
         }
-        BandRequest::Terrain { band_1based, algorithm, .. } => {
+        RenderStyle::Terrain { band_1based, algorithm, .. } => {
             let p = ev.terrain_plane(*band_1based);
             put_rgb_f32_iter(&mut out, npix, |i| {
                 if p[i].is_nan() {
@@ -131,13 +132,13 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             });
             3
         }
-        BandRequest::Rgb { bands_1based, .. } => {
+        RenderStyle::Rgb { bands_1based, .. } => {
             for &b in bands_1based {
                 put_f32_slice(&mut out, ev.get_plane(b));
             }
             3
         }
-        BandRequest::Spectral { bands_1based, expr, .. } => {
+        RenderStyle::Spectral { bands_1based, expr, .. } => {
             let nb = expr.required_bands();
             let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| ev.get_plane(b)).collect();
             let mut vals = [0.0f32; 4];
@@ -156,7 +157,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             }
             1
         }
-        BandRequest::LuptonRgb { bands_1based, params } => {
+        RenderStyle::LuptonRgb { bands_1based, params } => {
             let (p0, p1, p2) = (
                 ev.get_plane(bands_1based[0]),
                 ev.get_plane(bands_1based[1]),
@@ -185,7 +186,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             });
             3
         }
-        BandRequest::SarRgb { bands_1based, .. } => {
+        RenderStyle::SarRgb { bands_1based, .. } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
             put_rgb_f32_iter(&mut out, npix, |i| {
                 let vv = cogzilla_kernel::fast_db_from_power(p0[i]);
@@ -194,7 +195,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             });
             3
         }
-        BandRequest::CustomExpr { prog, .. } => {
+        RenderStyle::ExprVm { prog, .. } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
                 put_f32_slice(&mut out, &outs[0][..npix]);
             } else {
@@ -202,7 +203,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             }
             1
         }
-        BandRequest::CustomExprRgb { progs, .. } => {
+        RenderStyle::ExprRgb { progs, .. } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
                 for ch_plane in outs {
                     put_f32_slice(&mut out, &ch_plane[..npix]);
@@ -214,7 +215,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             }
             3
         }
-        BandRequest::CustomExprMulti { progs } => {
+        RenderStyle::ExprMulti { progs } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
                 for p_plane in outs {
                     put_f32_slice(&mut out, &p_plane[..npix]);
@@ -227,25 +228,25 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             }
             progs.len().max(1)
         }
-        BandRequest::MultiBand { bands_1based } => {
+        RenderStyle::MultiBand { bands_1based } => {
             for &b1 in bands_1based {
                 put_f32_slice(&mut out, ev.get_plane(b1));
             }
             bands_1based.len().max(1)
         }
-        BandRequest::Speckle { .. } => {
+        RenderStyle::Speckle { .. } => {
             let outs = ev.speckle_outputs.unwrap_or(&[]);
             for plane in outs {
                 put_f32_slice(&mut out, &plane[..npix]);
             }
             outs.len().max(1)
         }
-        BandRequest::ComplexCoherence { .. } => {
+        RenderStyle::ComplexCoherence { .. } => {
             let p = ev.speckle_outputs.and_then(|s| s.first()).map(|p| &p[..npix]).unwrap_or(&[]);
             put_f32_slice(&mut out, p);
             1
         }
-        BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
+        RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => unreachable!("handled by render_pansharpen_strips / vector pipeline"),
     };
     Ok(wrap_raw_or_npy(out.freeze(), nb, w, h, format, return_mask))
 }
@@ -297,7 +298,7 @@ fn paint_rgb_planes(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     ctx: &TilerContext<S>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
     w: usize,
     h: usize,
@@ -310,13 +311,13 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
         && matches!(
             bands,
-            BandRequest::Single { .. }
-                | BandRequest::Complex { .. }
-                | BandRequest::ComplexCoherence { .. }
-                | BandRequest::Dem { .. }
-                | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral { .. }
-                | BandRequest::Speckle { .. }
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Complex { .. }
+                | RenderStyle::ComplexCoherence { .. }
+                | RenderStyle::Dem { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
         )
     {
         color_formula.map(|cf| {
@@ -347,15 +348,15 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
 
     let mut rgba = vec![0u8; npix * 4];
     match bands {
-        BandRequest::Single { band_1based, rescale: (rmin, rmax), colormap }
-        | BandRequest::Complex { band_1based, rescale: (rmin, rmax), colormap, .. } => {
+        RenderStyle::SingleBand { band_1based, rescale: (rmin, rmax), colormap }
+        | RenderStyle::Complex { band_1based, rescale: (rmin, rmax), colormap, .. } => {
             paint_single_plane(&mut rgba, ev.get_plane(*band_1based), *rmin, *rmax, *colormap, &map_color);
         }
-        BandRequest::ComplexCoherence { rescale: (rmin, rmax), colormap, .. } => {
+        RenderStyle::ComplexCoherence { rescale: (rmin, rmax), colormap, .. } => {
             let p = ev.speckle_outputs.and_then(|s| s.first()).map(|p| &p[..npix]).unwrap_or(&[]);
             paint_single_plane(&mut rgba, p, *rmin, *rmax, *colormap, &map_color);
         }
-        BandRequest::Dem { band_1based, rescale: (rmin, rmax), colormap, .. } => {
+        RenderStyle::Dem { band_1based, rescale: (rmin, rmax), colormap, .. } => {
             if let Some(srgba) = ev.dem_shaded_rgba {
                 rgba.copy_from_slice(srgba);
             } else {
@@ -363,7 +364,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 paint_single_plane(&mut rgba, p, *rmin, *rmax, *colormap, &map_color);
             }
         }
-        BandRequest::Rgb { bands_1based, rescale_min, rescale_max } => {
+        RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } => {
             let planes = [
                 ev.get_plane(bands_1based[0]),
                 ev.get_plane(bands_1based[1]),
@@ -371,7 +372,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             ];
             paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
         }
-        BandRequest::Terrain { band_1based, algorithm, .. } => {
+        RenderStyle::Terrain { band_1based, algorithm, .. } => {
             for (i, &v) in ev.terrain_plane(*band_1based).iter().enumerate() {
                 if !v.is_nan() {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
@@ -379,7 +380,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::Spectral { bands_1based, expr, rescale, colormap } => {
+        RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {
             let nb = expr.required_bands();
             let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| ev.get_plane(b)).collect();
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
@@ -403,7 +404,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::LuptonRgb { bands_1based, params } => {
+        RenderStyle::LuptonRgb { bands_1based, params } => {
             let (p0, p1, p2) = (
                 ev.get_plane(bands_1based[0]),
                 ev.get_plane(bands_1based[1]),
@@ -431,7 +432,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::SarRgb { bands_1based, rescale_min, rescale_max } => {
+        RenderStyle::SarRgb { bands_1based, rescale_min, rescale_max } => {
             let (p0, p1) = (ev.get_plane(bands_1based[0]), ev.get_plane(bands_1based[1]));
             let inv = inv3(*rescale_min, *rescale_max);
             for i in 0..npix {
@@ -445,7 +446,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::CustomExpr { prog, rescale, colormap } => {
+        RenderStyle::ExprVm { prog, rescale, colormap } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
                 paint_single_plane(&mut rgba, &outs[0][..npix], rescale.0, rescale.1, *colormap, &map_color);
             } else {
@@ -468,7 +469,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::CustomExprRgb { progs, rescale_min, rescale_max } => {
+        RenderStyle::ExprRgb { progs, rescale_min, rescale_max } => {
             if let Some(outs) = ev.custom_expr_halo_outs {
                 paint_rgb_planes(&mut rgba, [&outs[0], &outs[1], &outs[2]], *rescale_min, *rescale_max, npix, true);
             } else {
@@ -499,19 +500,19 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 }
             }
         }
-        BandRequest::CustomExprMulti { progs } => {
+        RenderStyle::ExprMulti { progs } => {
             return Err(TilerError::BadRequest(format!(
                 "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
                 progs.len()
             )));
         }
-        BandRequest::MultiBand { bands_1based } => {
+        RenderStyle::MultiBand { bands_1based } => {
             return Err(TilerError::BadRequest(format!(
                 "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
                 bands_1based.len()
             )));
         }
-        BandRequest::Speckle { rescale_min, rescale_max, colormap, .. } => {
+        RenderStyle::Speckle { rescale_min, rescale_max, colormap, .. } => {
             let outs = ev.speckle_outputs.unwrap_or(&[]);
             if outs.len() == 1 {
                 paint_single_plane(&mut rgba, &outs[0][..npix], rescale_min[0], rescale_max[0], *colormap, &map_color);
@@ -524,7 +525,7 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                 )));
             }
         }
-        BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
+        RenderStyle::Pansharpen { .. } | RenderStyle::Vector { .. } => unreachable!("handled by render_pansharpen_strips / vector pipeline"),
     }
     if cf_single_lut.is_none()
         && let Some(cf) = color_formula

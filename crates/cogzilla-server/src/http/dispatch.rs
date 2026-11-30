@@ -138,52 +138,54 @@ async fn handle_registered_tile(
         let pq = &pq_tile;
         let (mut treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, pq, db, st, false, Some(&cogs[0]))?;
         if pq.unscale {
-            apply_unscale_cogs(&mut treq.bands, &cogs, None);
+            apply_unscale_cogs(&mut treq.style, &cogs, None);
         }
-        let needs_general_path = pq.nodata.is_some()
-            || pq.custom_colormap_json.is_some()
-            || pq.buffer > 0.0
-            || (!pq.return_mask && matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64))
-            || (pq.color_formula.is_some()
-                && !matches!(treq.bands, BandRequest::Rgb { .. } | BandRequest::SarRgb { .. } | BandRequest::LuptonRgb { .. } | BandRequest::CustomExprRgb { .. } | BandRequest::Terrain { .. } | BandRequest::Pansharpen { .. }))
-            || (treq.tile_size != 256 && treq.tile_size != 512)
-            || (matches!(treq.bands, BandRequest::CustomExprRgb { .. } | BandRequest::CustomExprMulti { .. } | BandRequest::MultiBand { .. } | BandRequest::Pansharpen { .. })
-                && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
-            || matches!(treq.bands, BandRequest::Speckle { .. })
-            || has_embedded_palette(pq, &cogs[0], &treq.bands)
-            || !crate::engine::cogs_share_base_grid(&cogs);
-        let (raw_data, out_fmt, out_dim, out_bbox) = if needs_general_path {
-            let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.bands)?;
-            let cf = pq.parse_color_formula()?;
+        let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
+        let cf = pq.parse_color_formula()?;
+        let tms_def = cogzilla_tms::lookup_tms("WebMercatorQuad")
+            .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
+        let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside WebMercatorQuad matrix"));
+        let (geobox, buffer_px, out_dim, out_bbox) = if pq.buffer.fract() == 0.0 {
+            let gb = cogzilla_tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
+            let buf_px = pq.buffer as u32;
+            let (dim, bbox) = if buf_px == 0 {
+                (treq.tile_size, gb.bounds())
+            } else {
+                let p = gb.pad_pixels(buf_px)?;
+                (p.width, p.bounds())
+            };
+            (gb, buf_px, dim, bbox)
+        } else {
             let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
             let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
-            let data = render_mercator_bbox_with_ortho(
-                &engine.tiler, &cogs, bbox_3857, out_dim, out_dim, &treq.bands,
-                treq.resample, treq.format, pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
-                &cogzilla_tiler::ortho::OrthoOptions::default(),
-            ).await?;
-            (data, treq.format, out_dim, bbox_3857)
-        } else if (pq.color_formula.is_some() || !pq.return_mask)
-            && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
-        {
-            let cf = pq.parse_color_formula()?;
-            let orig_format = treq.format;
-            treq.format = OutputFormat::RawRgba;
-            let raw = engine.tiler.render_multi_cog_tile(&cogs, &treq).await?;
-            let dim = treq.tile_size as usize;
-            let data = if let Some(cf) = cf {
-                let mut buf = raw.to_vec();
-                cf.apply_buffer_in_place(&mut buf, 4);
-                encode_rgba_output(dim, dim, &buf, orig_format, pq.return_mask)
-            } else {
-                encode_rgba_output(dim, dim, &raw, orig_format, pq.return_mask)
-            };
-            let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
-            (data, orig_format, treq.tile_size, [min_x, min_y, max_x, max_y])
+            (cogzilla_tms::GeoBox::from_bbox(bbox_3857, cogzilla_proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
+        };
+        let out_fmt = treq.format;
+        let plan = RenderPlan {
+            style: treq.style,
+            format: TilerOutputFormat::Raster(out_fmt),
+            resample: treq.resample,
+            unscale: pq.unscale,
+            nodata_override: pq.nodata,
+            return_mask: pq.return_mask,
+            buffer_px,
+            custom_colormap: custom_lut,
+            color_formula: cf,
+            ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
+        };
+        let raw_data = if cogs.len() == 1 {
+            use cogzilla_tiler::DatasetReader;
+            cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
+                .render(&geobox, &plan)
+                .await?
+                .bytes
         } else {
-            let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
-            let b = engine.tiler.render_multi_cog_tile(&cogs, &treq).await?;
-            (b, treq.format, treq.tile_size, [min_x, min_y, max_x, max_y])
+            let _ = crate::engine::cogs_share_base_grid;
+            use cogzilla_tiler::DatasetReader;
+            cogzilla_tiler::MultiCogReader::new(Arc::clone(&engine.tiler), cogs)
+                .render(&geobox, &plan)
+                .await?
+                .bytes
         };
         let data = wrap_geotiff_fmt(raw_data, ct, out_fmt, out_dim, out_dim, out_bbox, 3857, pq.return_mask, pq.geotiff_write_options());
         Ok((data, ct, auto_etag))

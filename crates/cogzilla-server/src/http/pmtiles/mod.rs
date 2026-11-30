@@ -28,7 +28,7 @@ use super::html::append_vary_accept;
 use super::query::{ParsedQuery, PmTilesParams};
 use super::{
     GEOTIFF_CONTENT_TYPE, apply_point_filters, apply_tilejson_overrides, attach_tile_geo_headers,
-    build_band_request, cache_control_header, etag_matches, geotiff_render_format,
+    cache_control_header, etag_matches, geotiff_render_format,
     parse_ext_format, parse_point_coord, parse_u8_like, parse_u32_like, parse_y_scale_ext,
     percent_decode, plain_resp, reproject_wgs84_bounds, wrap_geotiff_fmt,
 };

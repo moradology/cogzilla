@@ -14,7 +14,8 @@ use cogzilla_zonal::{
 };
 use serde_json::{Map, Value};
 
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::engine::catalog_err_to_tiler;
@@ -74,12 +75,12 @@ pub async fn render_mosaic_scenes_bbox_composite(
     opts: &MosaicBboxCompositeOpts<'_>,
     fmt: OutputFormat,
     ct: &'static str,
-    build_bands: impl Fn(u16, SampleType) -> Result<BandRequest, TilerError>,
-    resolve_scene_fmt: impl Fn(&OpenedCog, &BandRequest, SampleType) -> OutputFormat,
-    apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &BandRequest) -> Result<Option<CustomColormap>, TilerError>,
+    build_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
+    resolve_scene_fmt: impl Fn(&OpenedCog, &RenderStyle, SampleType) -> OutputFormat,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &BandRequest, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
     wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Bytes,
 ) -> Result<(Bytes, Vec<String>), TilerError> {
     if scenes.is_empty() {
@@ -93,7 +94,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
     let method = opts.pixel_selection;
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let mut eff_fmt: Option<OutputFormat> = None;
-    let mut first_bands: Option<BandRequest> = None;
+    let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormap> = None;
     let mut acc_rgba: Option<Vec<u8>> = None;
     let mut fold: Option<Fold> = None;
@@ -121,7 +122,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
         let is_f32_out = matches!(scene_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
         if !is_f32_out {
             match bands {
-                BandRequest::MultiBand { ref bands_1based }
+                RenderStyle::MultiBand { ref bands_1based }
                     if !(method.by_last_band() && matches!(bands_1based.len(), 2 | 4)) =>
                 {
                     return Err(TilerError::BadRequest(
@@ -129,7 +130,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
                             .into(),
                     ));
                 }
-                BandRequest::CustomExprMulti { ref progs }
+                RenderStyle::ExprMulti { ref progs }
                     if !(method.by_last_band() && matches!(progs.len(), 2 | 4)) =>
                 {
                     return Err(TilerError::BadRequest(format!(
@@ -148,9 +149,9 @@ pub async fn render_mosaic_scenes_bbox_composite(
             && !opts.has_expr
             && !opts.has_algorithm
             && data_bands >= 2
-            && matches!(bands, BandRequest::Single { .. } | BandRequest::Rgb { .. })
+            && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
         {
-            bands = BandRequest::MultiBand {
+            bands = RenderStyle::MultiBand {
                 bands_1based: (1..=data_bands).collect(),
             };
         }
@@ -314,7 +315,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
             }
             return Ok((wrap_output(raw, final_fmt, true), used_assets));
         }
-        let fallback_bands = BandRequest::Single {
+        let fallback_bands = RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 255.0),
             colormap: opts.colormap,
@@ -361,7 +362,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
     poly_mask: Option<&PolygonMask>,
     opts: &MosaicStatsOpts<'_>,
     stats_opts: &StatsOptions,
-    build_expr_bands: impl Fn(u16, SampleType) -> Result<BandRequest, TilerError>,
+    build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_fallback_dims: impl Fn(&OpenedCog, [f64; 4], u32) -> (u32, u32),
 ) -> Result<(Value, Vec<String>), TilerError> {
     if scenes.is_empty() {
@@ -432,7 +433,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
     let mut first_sample_type: Option<SampleType> = None;
     let mut selected_bidx: Vec<u16> = Vec::new();
     let mut band_descs: Vec<String> = Vec::new();
-    let mut expr_bands_tmpl: Option<BandRequest> = None;
+    let mut expr_bands_tmpl: Option<RenderStyle> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
@@ -594,7 +595,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
         let total_px = (out_w as usize).saturating_mul(out_h as usize);
         let bands = expr_bands_tmpl
             .clone()
-            .unwrap_or_else(|| BandRequest::MultiBand {
+            .unwrap_or_else(|| RenderStyle::MultiBand {
                 bands_1based: selected_bidx.clone(),
             });
         let raw = match render_scene_crs_bbox(

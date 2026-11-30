@@ -186,6 +186,17 @@ pub struct TileRequest {
     pub unscale: bool,
 }
 
+/// Zero-copy internal XYZ tile dispatch parameters operating directly on [`crate::plan::RenderStyle`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileDispatch<'a> {
+    pub tile: TileCoord,
+    pub tile_size: u32,
+    pub style: &'a crate::plan::RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub unscale: bool,
+}
+
 /// Returns `true` when `?unscale=true` must be applied per-sample in `BandSource` (rather than
 /// being zero-cost folded into `Single`/`Rgb` rescale bounds): raw float output (`.npy`), DEM
 /// algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.

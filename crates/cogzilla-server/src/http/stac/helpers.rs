@@ -81,19 +81,19 @@ pub(super) fn primary_resample(engine: &TileEngine, pq: &ParsedQuery, asset: &St
     match asset { StacRasterAsset::Cog(cog) => resolve_resample(Some(engine), pq, Some(cog), dst_epsg), StacRasterAsset::Zarr(_) => pq.resample }
 }
 
-pub(super) fn target_grid_asset<'a>(assets: &'a [StacRasterAsset], bands: &BandRequest) -> &'a StacRasterAsset {
-    &assets[target_grid_asset_index(assets.len(), bands)]
+pub(super) fn target_grid_asset<'a>(assets: &'a [StacRasterAsset], style: &RenderStyle) -> &'a StacRasterAsset {
+    &assets[target_grid_asset_index(assets.len(), style)]
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn build_resolved_band_request_for_assets(
+pub(super) async fn build_resolved_style_for_assets(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>,
     data_bands: u16, st: cogzilla_raster::SampleType, fmt: OutputFormat, ct: &str,
-) -> Result<BandRequest, EngineError> {
+) -> Result<RenderStyle, EngineError> {
     if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
         let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        build_resolved_band_request_for_output(engine, pq, &cogs, slot_bands, data_bands, st, fmt, ct).await
-    } else { build_band_request_for_output(pq, data_bands, st, fmt, ct) }
+        build_resolved_style_for_output(engine, pq, &cogs, slot_bands, data_bands, st, fmt, ct).await
+    } else { build_style_for_output(pq, data_bands, st, fmt, ct) }
 }
 
 pub(super) fn asset_info_json(

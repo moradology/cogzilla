@@ -17,9 +17,10 @@ use cogzilla_zonal::{
 use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::render_crs_bbox_with_ortho;
+use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::ortho::OrthoOptions;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
@@ -130,9 +131,9 @@ fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
     }
 }
 
-fn reads_whole_numbers(unscale: bool, bands: &BandRequest, st: SampleType) -> bool {
+fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, st: SampleType) -> bool {
     !unscale
-        && matches!(bands, BandRequest::MultiBand { .. })
+        && matches!(bands, RenderStyle::MultiBand { .. })
         && matches!(
             st,
             SampleType::Uint8
@@ -157,7 +158,7 @@ pub async fn composite_temporal_windows_raster(
     poly_mask: Option<&PolygonMask>,
     empty_err: fn() -> TilerError,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
+    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<TemporalComposite, TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(opts.expr_raw, windows.len())?;
     check_windows_availability(window_urls, &referenced_epochs, mode, empty_err)?;
@@ -205,7 +206,7 @@ pub async fn composite_temporal_windows_raster(
             let full = cogs[0].index.full_res();
             let db = data_band_count(full).max(1);
             let mut scene_bands = if opts.bidx.is_empty() {
-                BandRequest::MultiBand {
+                RenderStyle::MultiBand {
                     bands_1based: (1..=db).collect(),
                 }
             } else {
@@ -217,7 +218,7 @@ pub async fn composite_temporal_windows_raster(
                         )));
                     }
                 }
-                BandRequest::MultiBand {
+                RenderStyle::MultiBand {
                     bands_1based: opts.bidx.to_vec(),
                 }
             };
@@ -225,7 +226,7 @@ pub async fn composite_temporal_windows_raster(
                 apply_unscale_for_cog(&mut scene_bands, &cogs);
             }
             let resample = resolve_resample_for_cog(&cogs[0]);
-            let raw = match render_crs_bbox_with_ortho(
+            let raw = match render_crs_bbox_style_with_ortho(
                 ctx,
                 &cogs,
                 bbox,
@@ -377,7 +378,7 @@ pub async fn compute_temporal_mask_stats_native(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
+    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     if mask.is_empty() {
         let mut empty = compute_f32_band_stats(&[], "b1", stats_opts);
@@ -454,7 +455,7 @@ pub async fn compute_temporal_global_stats_native(
     height: Option<u32>,
     stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
-    apply_unscale_for_cog: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
+    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
     let window_urls = query_catalog_windows(catalog, windows, bbox_3857, None).await?;

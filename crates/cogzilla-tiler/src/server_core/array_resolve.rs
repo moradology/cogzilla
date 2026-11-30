@@ -12,7 +12,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_raster::SampleType;
 
-use crate::BandRequest;
+use crate::plan::RenderStyle;
 use crate::array_type::{ArrayRule, ArrayRuleQuery};
 use crate::server_core::format::{
     StacAssetLike, array_in_its_type, array_in_its_type_rounded, may_be_f32_array,
@@ -167,7 +167,7 @@ pub fn remap_staged_own_exprs(
 pub fn shown_array_bytes(
     spec: &ShownPaintSpec<'_>,
     data: &[u8],
-    resolve_custom: impl FnOnce(&BandRequest) -> Option<Option<CustomColormap>>,
+    resolve_custom: impl FnOnce(&RenderStyle) -> Option<Option<CustomColormap>>,
 ) -> Option<Bytes> {
     let (shape, start) = f32_npy_shape(data)?;
     let [planes, height, width] = shape[..] else {
@@ -198,13 +198,13 @@ pub fn shown_array_bytes(
     };
     let r0 = spec.rescale_ranges.first().copied();
     let request = if bands == 1 && !spec.has_expr {
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             band_1based: 1,
             rescale: r0.unwrap_or((0.0, 255.0)),
             colormap: spec.colormap,
         }
     } else {
-        BandRequest::MultiBand {
+        RenderStyle::MultiBand {
             bands_1based: (1..=bands as u16).collect(),
         }
     };
@@ -253,13 +253,13 @@ pub fn shown_array_bytes(
     let three = selected.bands >= 3;
     let paint = match (Paint::of(&request), &request) {
         (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, BandRequest::MultiBand { .. }) if three && spec.has_rescale => {
+        (_, RenderStyle::MultiBand { .. }) if three && spec.has_rescale => {
             let a = r0.unwrap_or((0.0, 255.0));
             let b = spec.rescale_ranges.get(1).copied().unwrap_or(a);
             let c = spec.rescale_ranges.get(2).copied().unwrap_or(a);
             Paint::Rgb { min: [a.0, b.0, c.0], max: [a.1, b.1, c.1] }
         }
-        (_, BandRequest::MultiBand { .. }) if !three && spec.has_rescale => {
+        (_, RenderStyle::MultiBand { .. }) if !three && spec.has_rescale => {
             let (min, max) = r0.unwrap_or((0.0, 255.0));
             Paint::Gray { min, max, colormap: spec.colormap }
         }

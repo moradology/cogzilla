@@ -18,7 +18,8 @@ use cogzilla_tiler::vector::{
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
 use super::{
-    ParsedQuery, apply_unscale_cogs, build_band_request_for_output, data_band_count,
+    ParsedQuery, apply_unscale_cogs, build_band_request_from_style, build_style_for_output,
+    data_band_count,
     expand_stac_asset_bidx, open_query_urls, render_stac_bbox_opt_with_ortho,
     resolve_bbox_query_dims_with_ortho, resolve_input_bbox, tile_intersects_cog_with_ortho,
     widest_sample_type,
@@ -88,10 +89,11 @@ fn scalar_band_request_for_contours(
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let mut pq_scalar = pq.clone();
     pq_scalar.algorithm = None;
-    let mut bands = build_band_request_for_output(&pq_scalar, db, widest_sample_type(cogs), OutputFormat::RawF32, "application/octet-stream")?;
+    let mut style = build_style_for_output(&pq_scalar, db, widest_sample_type(cogs), OutputFormat::RawF32, "application/octet-stream")?;
     if pq.unscale {
-        apply_unscale_cogs(&mut bands, cogs, slot_bands);
+        apply_unscale_cogs(&mut style, cogs, slot_bands);
     }
+    let bands = build_band_request_from_style(&style)?;
     match &bands {
         BandRequest::Single { .. }
         | BandRequest::Complex { .. }
@@ -190,7 +192,7 @@ async fn render_stac_scalar_f32(
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
     let raw = render_stac_bbox_opt_with_ortho(
         engine, &stac.cogs, stac.slot_bands.as_deref(), bbox, crs, false, w, h, None,
-        &bands, resample, OutputFormat::RawF32, stac.pq.nodata, None, None, true, stac.pq.unscale, ortho,
+        &cogzilla_tiler::RenderStyle::from(&bands), resample, OutputFormat::RawF32, stac.pq.nodata, None, None, true, stac.pq.unscale, ortho,
     ).await?;
     decode_scalar_f32_bytes(&raw, w, h, label)
 }

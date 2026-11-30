@@ -201,7 +201,9 @@ use self::wms::handle_cog_wms;
 use self::wms::{build_wms_capabilities, parse_wms_format};
 
 use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
-use crate::engine::{BandRequest, EngineError, TileEngine, TileRequest};
+use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
+use cogzilla_tiler::{RenderPlan, RenderStyle, TilerOutputFormat};
+use crate::engine::{BandRequest, EngineError, TileEngine};
 use self::paint::Paint;
 #[cfg(test)]
 use cogzilla_kernel::pixel_selection::Fold;
@@ -211,10 +213,7 @@ use crate::stac::{
     list_colormaps_json, list_tms_json,
 };
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
-use cogzilla_tiler::bbox::{
-    render_crs_bbox_with_ortho, render_mercator_bbox_with_ortho, render_native_preview,
-    render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
-};
+use cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho;
 use cogzilla_tiler::metadata::{
     build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
     build_tilejson_with_ortho,

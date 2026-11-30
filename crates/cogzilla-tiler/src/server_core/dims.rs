@@ -2,7 +2,7 @@
 
 use cogzilla_kernel::ResampleMode;
 
-use crate::BandRequest;
+use crate::plan::RenderStyle;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::geo::{native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64};
@@ -14,7 +14,7 @@ use super::parsing::{resolve_query_dims, resolve_query_dims_f64};
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
 pub fn apply_unscale_cogs<A: StacAssetLike>(
-    bands: &mut BandRequest,
+    bands: &mut RenderStyle,
     cogs: &[A],
     slot_bands: Option<&[u16]>,
 ) {
@@ -40,14 +40,14 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
         }
     };
     match bands {
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             band_1based,
             rescale,
             ..
         } => {
             *rescale = adj(*band_1based, rescale.0, rescale.1);
         }
-        BandRequest::Rgb {
+        RenderStyle::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,

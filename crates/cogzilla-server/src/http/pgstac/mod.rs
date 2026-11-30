@@ -47,10 +47,11 @@ use super::query::{looks_like_rfc3339_datetime as looks_like_datetime, parse_boo
 #[allow(unused_imports)]
 use super::zonal::{Bins, GridShape, StatsOptions, band_statistics, shape_cover_counts};
 use super::{
-    ParsedQuery, RescaleSpec, Resp, apply_unscale_cogs, build_band_request, build_tile_request,
+    ParsedQuery, RescaleSpec, Resp, apply_unscale_cogs, build_render_style, build_tile_request,
     parse_bbox4, parse_ext_format, parse_y_scale_ext, percent_decode, read_limited_body,
     to_http_response_cached,
 };
+use cogzilla_tiler::RenderStyle;
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
 use crate::stats::{PolygonMask, build_map_html};

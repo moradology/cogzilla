@@ -37,7 +37,7 @@ async fn render_cogs_with_plan(
 
 struct PreparedCogRender {
     cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
-    bands: BandRequest,
+    style: RenderStyle,
     fmt: OutputFormat,
     ct: &'static str,
     auto_fmt: bool,
@@ -54,7 +54,7 @@ impl PreparedCogRender {
     ) -> Result<Bytes, EngineError> {
         let geobox = GeoBox::from_bbox(bbox, crs, w, h)?;
         let plan = RenderPlan {
-            style: RenderStyle::from(&self.bands), format: TilerOutputFormat::Raster(self.fmt),
+            style: self.style.clone(), format: TilerOutputFormat::Raster(self.fmt),
             resample, unscale: pq.unscale, nodata_override: pq.nodata, return_mask: pq.return_mask,
             buffer_px: 0, custom_colormap: self.custom_lut.clone(), color_formula: self.cf.clone(),
             ortho: self.ortho.clone(),
@@ -71,14 +71,14 @@ async fn prepare_cog_render(
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let (raw_fmt, ct) = parse_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(&cogs);
-    let mut bands = build_resolved_band_request_for_output(engine, pq, &cogs, None, db, st, raw_fmt, ct).await?;
-    let fmt = if auto_fmt { OutputFormat::RawRgba } else { render_output_format(raw_fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1) };
+    let mut style = build_resolved_style_for_output(engine, pq, &cogs, None, db, st, raw_fmt, ct).await?;
+    let fmt = if auto_fmt { OutputFormat::RawRgba } else { render_output_format(raw_fmt, ct, pq, Some(&cogs[0]), &style, st, cogs.len() == 1) };
     if pq.unscale {
-        apply_unscale_cogs(&mut bands, &cogs, None);
+        apply_unscale_cogs(&mut style, &cogs, None);
     }
-    let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
+    let custom_lut = resolve_custom_lut(pq, &cogs[0], &style)?;
     let cf = pq.parse_color_formula()?;
-    Ok(PreparedCogRender { cogs, bands, fmt, ct, auto_fmt, custom_lut, cf, ortho })
+    Ok(PreparedCogRender { cogs, style, fmt, ct, auto_fmt, custom_lut, cf, ortho })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -303,10 +303,10 @@ async fn render_cog_raster_tile(
         engine, TileCoord { z, x, y }, sc, ext, &mut pq, &cogs, None, db, st, tms, true,
     ).await?;
     if pq.unscale {
-        apply_unscale_cogs(&mut treq.bands, &cogs, None);
+        apply_unscale_cogs(&mut treq.style, &cogs, None);
     }
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-        treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.bands, st, true);
+        treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
     let ortho = pq.ortho_options();
     let mut any_intersects = false;
@@ -324,10 +324,10 @@ async fn render_cog_raster_tile(
     let auto_fmt = ext.is_none() && pq.format_param.is_none();
     if auto_fmt {
         treq.format = OutputFormat::RawRgba;
-    } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.bands, st) {
+    } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
         treq.format = OutputFormat::RawF32;
     }
-    let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.bands)?;
+    let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
     let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
@@ -350,7 +350,7 @@ async fn render_cog_raster_tile(
     };
 
     let plan = RenderPlan {
-        style: RenderStyle::from(treq.bands), format: TilerOutputFormat::Raster(treq.format),
+        style: treq.style, format: TilerOutputFormat::Raster(treq.format),
         resample: treq.resample, unscale: pq.unscale, nodata_override: pq.nodata,
         return_mask: pq.return_mask, buffer_px, custom_colormap: custom_lut, color_formula: cf, ortho,
     };
@@ -487,7 +487,7 @@ async fn handle_cog_preview(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
-    let grid_cog = target_grid_cog(&r.cogs, &r.bands);
+    let grid_cog = target_grid_cog(&r.cogs, &r.style);
     let full = grid_cog.index.full_res();
     let is_georef = grid_cog.index.is_georeferenced;
     if !is_georef && pq.dst_crs.is_some() {
@@ -518,7 +518,7 @@ async fn handle_cog_preview(
             if r.ct == GEOTIFF_CONTENT_TYPE {
                 return Err(EngineError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
             }
-            let d = render_native_preview(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.bands, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if (r.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
             let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
@@ -528,7 +528,7 @@ async fn handle_cog_preview(
             let d = r.render_bbox(engine, pq, nat_bbox, crs_opt.unwrap(), out_w, out_h, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
-            let d = render_native_preview(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.bands, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
@@ -544,7 +544,7 @@ async fn handle_cog_bbox(
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
-    let grid_cog = target_grid_cog(&r.cogs, &r.bands);
+    let grid_cog = target_grid_cog(&r.cogs, &r.style);
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
     let bbox_max = effective_bbox_max_size(pq);
     let target_dst = resolve_bbox_dst_crs(pq).filter(|(_, e)| *e != 4326 && *e != 3857).or_else(|| pq.dst_crs.clone());
@@ -581,7 +581,7 @@ where
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
-    let grid_cog = target_grid_cog(&r.cogs, &r.bands);
+    let grid_cog = target_grid_cog(&r.cogs, &r.style);
     let eff_dst = resolve_bbox_dst_crs(pq);
     let (dst_crs, out_bbox, out_epsg) = if let Some((dst_crs, dst_epsg)) = eff_dst {
         let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) { mask.raw_bbox }
@@ -596,9 +596,9 @@ where
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, bbox, out_bbox, effective_bbox_max_size(pq), pq.width, pq.height, &r.ortho)
     });
     let data = if pq.shape_mask && matches!(dst_crs, cogzilla_proj::CrsModel::Geographic) {
-        render_wgs84_bbox_with_ortho(&engine.tiler, &r.cogs, out_bbox, out_w, out_h, Some(&mask), &r.bands, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else if pq.shape_mask {
-        render_crs_bbox_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.bands, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
         r.render_bbox(engine, pq, out_bbox, dst_crs, out_w, out_h, resample).await?
     };
@@ -607,11 +607,11 @@ where
 
 fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_io::OpenedCog>]) -> Result<BandRequest, EngineError> {
     let full = cogs[0].index.full_res();
-    let mut bands = build_band_request(pq, data_band_count(full), full.sample_type)?;
+    let mut style = build_render_style(pq, data_band_count(full), full.sample_type)?;
     if pq.unscale {
-        apply_unscale_cogs(&mut bands, cogs, None);
+        apply_unscale_cogs(&mut style, cogs, None);
     }
-    Ok(bands)
+    build_band_request_from_style(&style)
 }
 
 async fn handle_cog_statistics<B>(

@@ -12,7 +12,7 @@ use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::{BandRequest, TileRequest, TilerContext, block_in_place_if_multithread};
+use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::cog_reader::CogReader;
 use crate::error::TilerError;
 use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, catalog_err_to_tiler};
@@ -465,26 +465,23 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(geobox) else {
             return Ok(None);
         };
-        let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style) else {
-            return Ok(None);
-        };
-        if matches!(band_req, BandRequest::Speckle { .. })
+        if matches!(plan.style, RenderStyle::Vector { .. } | RenderStyle::Speckle { .. })
             || (matches!(
-                band_req,
-                BandRequest::CustomExprRgb { .. }
-                    | BandRequest::CustomExprMulti { .. }
-                    | BandRequest::MultiBand { .. }
-                    | BandRequest::Pansharpen { .. }
+                plan.style,
+                RenderStyle::ExprRgb { .. }
+                    | RenderStyle::ExprMulti { .. }
+                    | RenderStyle::MultiBand { .. }
+                    | RenderStyle::Pansharpen { .. }
             ) && !matches!(fmt, OutputFormat::RawF64 | OutputFormat::NpyF64))
             || (plan.color_formula.is_some()
                 && !matches!(
-                    band_req,
-                    BandRequest::Rgb { .. }
-                        | BandRequest::SarRgb { .. }
-                        | BandRequest::LuptonRgb { .. }
-                        | BandRequest::CustomExprRgb { .. }
-                        | BandRequest::Terrain { .. }
-                        | BandRequest::Pansharpen { .. }
+                    plan.style,
+                    RenderStyle::Rgb { .. }
+                        | RenderStyle::SarRgb { .. }
+                        | RenderStyle::LuptonRgb { .. }
+                        | RenderStyle::ExprRgb { .. }
+                        | RenderStyle::Terrain { .. }
+                        | RenderStyle::Pansharpen { .. }
                 ))
         {
             return Ok(None);
@@ -496,7 +493,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     bytes: cogzilla_kernel::empty_tile_bytes(
                         geobox.width,
                         fmt,
-                        band_req.output_bands(),
+                        plan.style.output_bands(),
                     ),
                     content_type: crate::encode::raster_content_type(fmt),
                     path: RenderPath::FusedCpu,
@@ -513,17 +510,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     | OutputFormat::Npy
                     | OutputFormat::NpyF64
             );
-        let req = TileRequest {
+        let dispatch = TileDispatch {
             tile,
             tile_size: geobox.width,
-            bands: band_req,
+            style: &plan.style,
             resample: plan.resample,
             format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
             unscale: plan.unscale,
         };
         let (raw, failed_assets) = self
             .ctx
-            .render_mosaic_scenes_with_report(scenes, &req)
+            .render_mosaic_scenes_style_with_report(scenes, dispatch)
             .await?;
         let bytes = if needs_rgba_post {
             let dim = geobox.width as usize;
@@ -832,13 +829,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 && !plan.ortho.is_explicitly_requested()
                 && let Some(fmt) = raster_fmt
                 && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&target_geobox)
-                && let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style)
                 && !matches!(
-                    band_req,
-                    BandRequest::CustomExprRgb { .. }
-                        | BandRequest::CustomExprMulti { .. }
-                        | BandRequest::Pansharpen { .. }
-                        | BandRequest::MultiBand { .. }
+                    plan.style,
+                    RenderStyle::ExprRgb { .. }
+                        | RenderStyle::ExprMulti { .. }
+                        | RenderStyle::Pansharpen { .. }
+                        | RenderStyle::MultiBand { .. }
+                        | RenderStyle::Vector { .. }
                 )
             {
                 let scene_hrefs = self.catalog_scene_hrefs(&target_geobox).await?;
@@ -847,25 +844,25 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                         bytes: cogzilla_kernel::empty_tile_bytes(
                             target_geobox.width,
                             fmt,
-                            band_req.output_bands(),
+                            plan.style.output_bands(),
                         ),
                         content_type: crate::encode::raster_content_type(fmt),
                         path: RenderPath::FusedCpu,
                     });
                 }
-                let req = TileRequest {
+                let dispatch = TileDispatch {
                     tile,
                     tile_size: target_geobox.width,
-                    bands: band_req,
+                    style: &plan.style,
                     resample: plan.resample,
                     format: fmt,
                     unscale: plan.unscale,
                 };
                 let (bytes, path) = self
                     .ctx
-                    .render_mosaic_scenes_with_path(
+                    .render_mosaic_scenes_style_with_path(
                         &scene_hrefs,
-                        &req,
+                        dispatch,
                         self.query.tolerate_asset_failure,
                     )
                     .await?;

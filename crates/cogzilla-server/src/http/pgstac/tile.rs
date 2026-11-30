@@ -132,11 +132,13 @@ pub(super) async fn tile(
                 numeric_rescales: || pq.numeric_rescales(),
                 first_numeric_rescale: || pq_ref.first_numeric_rescale(),
                 build_tile_request: |default_bands, st, first: &Arc<cogzilla_io::OpenedCog>| {
-                    build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))
+                    let (treq, ct) = build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))?;
+                    let bands = crate::http::build_band_request_from_style(&treq.style)?;
+                    Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
                 },
-                has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::has_embedded_palette(pq_ref, first, bands),
-                reads_whole_numbers: |bands: &BandRequest, st| crate::http::reads_whole_numbers(pq_ref.unscale, bands, st),
-                paint_selected: |bands: &BandRequest, sel: &Selected, pixels| Paint::of(bands).map(|p| p.rgba(sel, pixels)),
+                has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::has_embedded_palette(pq_ref, first, &RenderStyle::from(bands)),
+                reads_whole_numbers: |bands: &BandRequest, st| crate::http::reads_whole_numbers(pq_ref.unscale, &RenderStyle::from(bands), st),
+                paint_selected: |bands: &BandRequest, sel: &Selected, pixels| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
                 wrap_geotiff: |made, ct, fmt, d, lies| crate::http::wrap_geotiff_fmt(made, ct, fmt, d, d, lies, 3857, pq.return_mask, pq.geotiff_write_options()),
                 resolve_array_kind: |reads: &[SampleType], is_band_math| {
                     let rule = if is_band_math { ArrayRule::Math { unscale: pq_ref.unscale } } else { ArrayRule::Data { unscale: pq_ref.unscale, resampled: false } };

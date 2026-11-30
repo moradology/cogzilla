@@ -22,7 +22,8 @@ use hyper::StatusCode;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use cogzilla_tiler::RenderStyle;
+use crate::engine::{EngineError, TileEngine};
 use crate::http::{
     ParsedQuery, Resp, apply_unscale_cogs, aspect_preserving_dims, attach_tile_geo_headers,
     attach_x_assets, build_stats_options, build_tile_request, parse_ext_format,
@@ -148,8 +149,14 @@ async fn composite_pg_windows_raster(
     };
     composite_windows_raster(
         &engine.tiler, &windows, &params,
-        |req, cogs| apply_unscale_cogs(req, cogs, None),
-        |req, st| reads_whole_numbers(pq.unscale, req, st),
+        |req, cogs| {
+            let mut style = RenderStyle::from(&*req);
+            apply_unscale_cogs(&mut style, cogs, None);
+            if let Ok(b) = crate::http::build_band_request_from_style(&style) {
+                *req = b;
+            }
+        },
+        |req, st| reads_whole_numbers(pq.unscale, &RenderStyle::from(req), st),
     )
     .await
 }
@@ -173,7 +180,7 @@ fn encode_pg_output(
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output", selected.bands)));
     }
-    let dummy_bands = BandRequest::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
+    let dummy_bands = cogzilla_tiler::RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
     let rgba = crate::http::paint_selected(selected, (w as usize).saturating_mul(h as usize), &dummy_bands, pq, None)?;
     if auto_fmt {
         return Ok(crate::http::encode_auto_image(w as usize, h as usize, &rgba, pq.jpeg_quality, pq.return_mask));

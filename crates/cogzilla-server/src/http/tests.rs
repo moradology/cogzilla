@@ -2,8 +2,8 @@ use super::*;
 use http_body_util::BodyExt;
 use tokio::net::TcpListener;
 
-fn single(rescale: (f32, f32), colormap: ColormapName) -> BandRequest {
-    BandRequest::Single { band_1based: 1, rescale, colormap }
+fn single(rescale: (f32, f32), colormap: ColormapName) -> RenderStyle {
+    RenderStyle::SingleBand { band_1based: 1, rescale, colormap }
 }
 
 fn selected(bands: usize, values: &[f32]) -> Selected {
@@ -50,7 +50,7 @@ fn a_pixel_selection_is_painted_by_rio_tilers_rules() {
     let grey = single((0.0, 255.0), ColormapName::Grayscale);
     assert_eq!(paint_selected(selected(1, &[33.0, 244.0, nan]), 3, &grey, &pq, None).unwrap(), [33, 33, 33, 255, 244, 244, 244, 255, 0, 0, 0, 0]);
     assert_eq!(paint_selected(selected(1, &[0.3]), 1, &single((0.0, 0.3), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255]);
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert_eq!(paint_selected(selected(3, &[10.0, nan, nan, 20.0, 20.0, nan, 30.0, nan, nan]), 3, &rgb, &pq, None).unwrap(), [10, 20, 30, 255, 0, 20, 0, 255, 0, 0, 0, 0]);
     assert_eq!(paint_selected(selected(1, &[f32::INFINITY, f32::NEG_INFINITY]), 2, &grey, &pq, None).unwrap(), [255, 255, 255, 255, 0, 0, 0, 255]);
     assert_eq!(paint_selected(selected(1, &[2.0, 3.0, 4.0]), 3, &single((3.0, 3.0), ColormapName::Grayscale), &pq, None).unwrap(), [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
@@ -81,7 +81,7 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
     assert_eq!([rgba[0], rgba[8]], [0, 255]);
     assert!((126..=128).contains(&rgba[4]), "{}", rgba[4]);
 
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert_eq!(paint_selected(selected(3, &[1.0, 2.0, 3.0]), 1, &rgb, &pq, Some(&own)).unwrap(), [1, 2, 3, 255]);
 }
 
@@ -124,7 +124,7 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
     let pq = parse_query(None);
     assert_eq!(paint_selected(selected(1, &[0.0, 51.0, 255.0, f32::NAN]), 4, &single((255.0, 0.0), ColormapName::Grayscale), &pq, None).unwrap(), [255, 255, 255, 255, 204, 204, 204, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
     assert_eq!(paint_selected(selected(1, &[0.0]), 1, &single((255.0, 0.0), ColormapName::Viridis), &pq, None).unwrap()[..3], ColormapName::Viridis.lut().rgb[255]);
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 100.0, 0.0], rescale_max: [100.0, 0.0, 100.0] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0, 100.0, 0.0], rescale_max: [100.0, 0.0, 100.0] };
     assert_eq!(paint_selected(selected(3, &[20.0, 20.0, 20.0]), 1, &rgb, &pq, None).unwrap(), [51, 204, 51, 255]);
 }
 
@@ -132,15 +132,15 @@ fn a_pixel_selection_keeps_a_range_given_upside_down() {
 fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
     let pq = parse_query(None);
     let prog = || ExprProgram::compile("b1").unwrap();
-    let math = BandRequest::CustomExprRgb { progs: [prog(), prog(), prog()], rescale_min: [0.0; 3], rescale_max: [100.0, 200.0, 400.0] };
+    let math = RenderStyle::ExprRgb { progs: [prog(), prog(), prog()], rescale_min: [0.0; 3], rescale_max: [100.0, 200.0, 400.0] };
     assert_eq!(paint_selected(selected(3, &[100.0, 100.0, 100.0]), 1, &math, &pq, None).unwrap(), [255, 127, 63, 255]);
-    let terrain = BandRequest::Terrain { band_1based: 1, algorithm: DemAlgorithm::Terrarium, math: None };
+    let terrain = RenderStyle::Terrain { band_1based: 1, algorithm: DemAlgorithm::Terrarium, math: None };
     assert_eq!(paint_selected(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain, &pq, None).unwrap(), [128, 7, 255, 255]);
-    let four = BandRequest::MultiBand { bands_1based: vec![1, 2, 3, 4] };
+    let four = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] };
     assert_eq!(paint_selected(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(), [1, 2, 3, 255]);
-    let two = BandRequest::MultiBand { bands_1based: vec![1, 2] };
+    let two = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
     assert_eq!(paint_selected(selected(2, &[64.0, 200.0]), 1, &two, &parse_query(Some("colormap_name=viridis")), None).unwrap()[..3], ColormapName::Viridis.lut().rgb[64]);
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [4000.0; 3] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [4000.0; 3] };
     assert_eq!(paint_selected(selected(1, &[2.0]), 1, &rgb, &pq, None).unwrap(), [2, 2, 2, 255]);
     assert_eq!(paint_selected(selected(3, &[1.0, 2.0, 3.0]), 1, &single((0.0, 4000.0), ColormapName::Viridis), &pq, None).unwrap(), [1, 2, 3, 255]);
 }
@@ -156,7 +156,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     assert_eq!((&rgba[..3], &rgba[3..]), (&ColormapName::Viridis.lut().rgb[usize::from(levels[64])][..], &[255, 0, 0, 0, 0][..]));
     assert_eq!(paint_selected(selected(1, &[64.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &pq, None).unwrap(), [levels[64], levels[64], levels[64], 255]);
 
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert_eq!(paint_selected(selected(3, &[64.0, 0.0, 255.0]), 1, &rgb, &pq, None).unwrap(), [levels[64], 0, 255, 255]);
 
     let classes = CustomColormap::from_json_str(r#"{"64": [1, 2, 3, 255]}"#, false).unwrap();
@@ -192,9 +192,9 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
         parse_query(Some("return_mask=false")),
     );
     let s1 = single((0.0, 65535.0), ColormapName::Grayscale);
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [65535.0; 3] };
-    let two_b = BandRequest::MultiBand { bands_1based: vec![1, 2] };
-    let four_b = BandRequest::MultiBand { bands_1based: vec![1, 2, 3, 4] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [65535.0; 3] };
+    let two_b = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+    let four_b = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] };
     for (pq, br, st, want) in [
         (&pq_plain, &s1, T::Uint16, true),
         (&pq_plain, &rgb, T::Uint16, true),
@@ -260,8 +260,8 @@ fn pixel_selection_names_keep_their_aliases_and_any_case() {
 fn mean_and_median_are_cast_back_only_for_a_raster_s_own_whole_numbers() {
     use cogzilla_raster::SampleType as T;
     let s = single((0.0, 255.0), ColormapName::Grayscale);
-    let rgb = BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
-    let multi = BandRequest::MultiBand { bands_1based: vec![1, 2] };
+    let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
+    let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
     for bands in [&s, &rgb, &multi] {
         for kind in [T::Uint8, T::Int8, T::Uint16, T::Int16, T::Uint32, T::Int32] {
             assert!(reads_whole_numbers(false, bands, kind) && !reads_whole_numbers(true, bands, kind), "{bands:?} {kind:?}");
@@ -270,7 +270,7 @@ fn mean_and_median_are_cast_back_only_for_a_raster_s_own_whole_numbers() {
             assert!(!reads_whole_numbers(false, bands, kind), "{bands:?} {kind:?}");
         }
     }
-    let math = build_band_request(&parse_query(Some("expression=b1/2")), 1, T::Uint8).unwrap();
+    let math = build_render_style(&parse_query(Some("expression=b1/2")), 1, T::Uint8).unwrap();
     assert!(!reads_whole_numbers(false, &math, T::Uint8));
 }
 
@@ -287,9 +287,9 @@ fn the_median_budget_is_64_mib_of_held_scenes() {
 fn colormap_param_sets_explicit_for_hillshade_and_stac_bbox_accepts_coord_crs() {
     let pq = parse_query(Some("algorithm=hillshade&colormap=terrain"));
     assert!(pq.colormap_explicit);
-    match build_band_request(&pq, 1, cogzilla_raster::SampleType::Float32).unwrap() {
-        BandRequest::Dem { colormap, .. } => assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap()),
-        other => panic!("expected BandRequest::Dem, got {other:?}"),
+    match build_render_style(&pq, 1, cogzilla_raster::SampleType::Float32).unwrap() {
+        RenderStyle::Dem { colormap, .. } => assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap()),
+        other => panic!("expected RenderStyle::Dem, got {other:?}"),
     }
     assert!(validate_query(&["stac", "bbox", "0,0,1000,1000.png"], &parse_query(Some("url=foo.json&coord_crs=EPSG:3857"))).is_ok());
 }
@@ -383,13 +383,13 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!((&shd["outputs"]["dtype"], &shd["parameters"]["azimuth"]["default"], &shd["parameters"]["altitude"]["default"], &shd["parameters"]["penumbra_deg"]["default"]), (&serde_json::json!("float32"), &serde_json::json!(315.0), &serde_json::json!(25.0), &serde_json::json!(0.53)));
     for alg_name in ["svf", "openness", "shadows"] {
         let pq_alg = parse_query(Some(&format!("algorithm={alg_name}")));
-        let req_alg = build_band_request(&pq_alg, 1, T::Float32).unwrap();
+        let req_alg = build_render_style(&pq_alg, 1, T::Float32).unwrap();
         assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &pq_alg, None, &req_alg, T::Float32));
     }
     let sr_pq = parse_query(Some("algorithm=shaded_relief&rescale=0,4400&colormap_name=terrain"));
     assert!(matches!(array_asked(&sr_pq, Some(&"tile.npy")), Some(ArrayAsked::Typed(..))));
     assert_eq!(array_type::ArrayRule::of(&sr_pq).unwrap().kind(&[T::Float32], None), Some(T::Uint8));
-    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &parse_query(Some("algorithm=shaded_relief")), None, &build_band_request(&sr_pq, 1, T::Float32).unwrap(), T::Float32));
+    assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &parse_query(Some("algorithm=shaded_relief")), None, &build_render_style(&sr_pq, 1, T::Float32).unwrap(), T::Float32));
     assert_eq!((&get_algorithm_json("curvature").unwrap()["outputs"]["dtype"], &get_algorithm_json("curvature").unwrap()["parameters"]["kind"]["default"]), (&serde_json::json!("float32"), &serde_json::json!("mean")));
     assert_eq!((&get_algorithm_json("tri").unwrap()["outputs"]["dtype"], &get_algorithm_json("roughness").unwrap()["outputs"]["min"]), (&serde_json::json!("float32"), &serde_json::json!([0.0])));
     assert_eq!((&get_algorithm_json("tpi").unwrap()["parameters"]["radius"]["default"], &get_algorithm_json("tpi").unwrap()["parameters"]["radius"]["maximum"]), (&serde_json::json!(1), &serde_json::json!(32)));

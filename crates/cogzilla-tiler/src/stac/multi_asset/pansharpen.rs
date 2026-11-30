@@ -10,9 +10,10 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join;
 
-use crate::bbox::{render_bbox_impl_with_ortho, resolve_cog_grid_for_bbox};
+use crate::bbox::{render_bbox_style_impl_with_ortho, resolve_cog_grid_for_bbox};
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
@@ -252,7 +253,7 @@ pub(super) async fn render_pansharpen_strips<S: CogBlockStore>(
         let mut band_strips: Vec<Vec<f32>> = Vec::with_capacity(count);
         for (slot_idx, &b1) in bands_1based[..count].iter().enumerate() {
             let single_cog = [cogs[(b1 - 1) as usize].clone()];
-            let single_band = BandRequest::Single {
+            let single_band = RenderStyle::SingleBand {
                 band_1based: slot_band_at(asset_bands, b1),
                 rescale: (0.0, 1.0),
                 colormap: ColormapName::Grayscale,
@@ -265,7 +266,7 @@ pub(super) async fn render_pansharpen_strips<S: CogBlockStore>(
             } else {
                 (sub_bbox, w, sh, poly_mask)
             };
-            let raw = Box::pin(render_bbox_impl_with_ortho(
+            let raw = Box::pin(render_bbox_style_impl_with_ortho(
                 ctx, &single_cog, slot_bbox, eff_crs, false, slot_w as u32, slot_h as u32,
                 slot_poly, &single_band, slot_resample, OutputFormat::RawF32, nodata_override,
                 None, None, return_mask, unscale, &OrthoOptions::default(),

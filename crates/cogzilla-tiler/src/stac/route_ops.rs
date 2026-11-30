@@ -3,19 +3,17 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use cogzilla_io::{CogStore, OpenedCog};
-use cogzilla_kernel::{ColorFormula, OutputFormat, ResampleMode, expr_vm::ExprProgram};
+use cogzilla_kernel::{ResampleMode, expr_vm::ExprProgram};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
-use crate::cog::{BandRequest, TileRequest, TilerContext};
-use crate::encode::{encode_auto_image, encode_rgba_output};
+use crate::cog::TilerContext;
 use crate::error::TilerError;
-use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::multi_cog::cogs_share_base_grid;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
+use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
@@ -182,46 +180,6 @@ pub fn check_stac_tile_bounds_native(
 }
 
 /// Fast-path multi-COG tile render with optional color-formula / `return_mask=false` RGBA pass.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_fast_stac_tile_native(
-    tiler: &TilerContext<CogStore>,
-    cogs: &[Arc<OpenedCog>],
-    mut treq: TileRequest,
-    ortho: &OrthoOptions,
-    cf: Option<&ColorFormula>,
-    return_mask: bool,
-    auto_fmt: bool,
-    jpeg_quality: u8,
-) -> Result<(Bytes, [f64; 4], OutputFormat, Option<&'static str>), TilerError> {
-    let bbox = web_mercator_buffered_3857_bbox(treq.tile.z, treq.tile.x, treq.tile.y, 0.0, treq.tile_size);
-    if (cf.is_some() || !return_mask)
-        && !matches!(
-            treq.format,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        )
-    {
-        let (orig_format, dim) = (treq.format, treq.tile_size as usize);
-        treq.format = OutputFormat::RawRgba;
-        let raw = tiler.render_multi_cog_tile_with_ortho(cogs, &treq, ortho).await?;
-        let buf = match cf {
-            Some(cf) => {
-                let mut b = raw.to_vec();
-                cf.apply_buffer_in_place(&mut b, 4);
-                Bytes::from(b)
-            }
-            None => raw,
-        };
-        if auto_fmt {
-            let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, jpeg_quality, return_mask);
-            return Ok((out_bytes, bbox, orig_format, Some(out_ct)));
-        }
-        return Ok((encode_rgba_output(dim, dim, &buf, orig_format, return_mask), bbox, orig_format, None));
-    }
-    let orig_format = treq.format;
-    let data = tiler.render_multi_cog_tile_with_ortho(cogs, &treq, ortho).await?;
-    Ok((data, bbox, orig_format, None))
-}
-
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
 /// per-asset fanout + merge).
 #[allow(clippy::too_many_arguments)]
@@ -234,7 +192,7 @@ pub async fn eval_stac_post_polygon_stats_native(
     post_slots: Option<&[u16]>,
     dem_slots: Option<&[u16]>,
     expr_progs: Option<Vec<(String, ExprProgram)>>,
-    dem_bands: Option<&BandRequest>,
+    dem_bands: Option<&RenderStyle>,
     alg_name: &str,
     mask: Arc<PolygonMask>,
     poly_bbox: [f64; 4],
@@ -251,7 +209,7 @@ pub async fn eval_stac_post_polygon_stats_native(
     bidx: &[u16],
     stats_opts: &StatsOptions,
     ortho: &OrthoOptions,
-    apply_unscale: impl Fn(&mut BandRequest),
+    apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     if let Some(bands) = dem_bands {
         return eval_post_dem_polygon_stats_native(

@@ -11,8 +11,9 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::wider_type;
-use crate::bbox::render_crs_bbox_with_ortho;
-use crate::cog::{BandRequest, TileRequest, TilerContext, block_in_place_if_multithread};
+use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
@@ -25,7 +26,7 @@ use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 /// per-scene planes in order to compute exact per-pixel medians.
 pub const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-pub fn default_raw_band_count(bands: &BandRequest, pixel_selection: Selection) -> usize {
+pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -> usize {
     if pixel_selection == Selection::Count {
         return 1;
     }
@@ -37,11 +38,11 @@ pub fn default_raw_band_count(bands: &BandRequest, pixel_selection: Selection) -
     }
 }
 
-pub fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: SampleType) -> bool {
+pub fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, sample_type: SampleType) -> bool {
     !unscale
         && matches!(
             bands,
-            BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
         )
         && !matches!(
             sample_type,
@@ -147,7 +148,7 @@ pub async fn render_scene_crs_bbox(
     out_w: u32,
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     fmt: OutputFormat,
     nodata: Option<f32>,
@@ -180,7 +181,7 @@ pub async fn render_scene_crs_bbox(
         )
         .await;
     }
-    render_crs_bbox_with_ortho(
+    render_crs_bbox_style_with_ortho(
         tiler,
         cogs,
         bbox,
@@ -217,17 +218,28 @@ pub struct MosaicTileRenderOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
+/// Tile target & styling parameters for [`render_mosaic_scenes_styled`].
+#[derive(Debug, Clone)]
+pub struct MosaicTileSpec {
+    pub tile: cogzilla_proj::TileCoord,
+    pub tile_size: u32,
+    pub style: RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub unscale: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_mosaic_scenes_pixel_selection(
     tiler: &TilerContext<CogStore>,
     scenes: &[Vec<String>],
-    treq: TileRequest,
+    treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     failed_out: &mut Vec<String>,
-    apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &BandRequest) -> Result<Option<CustomColormap>, TilerError>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &BandRequest, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<Bytes, TilerError> {
     let scenes = &scenes[..scenes.len().min(64)];
     let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
@@ -261,15 +273,15 @@ pub async fn render_mosaic_scenes_pixel_selection(
             }
         };
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-        let mut scene_bands = treq.bands.clone();
+        let mut scene_bands = treq.style.clone();
         if method.by_last_band()
             && opts.bidx_empty
             && !opts.has_expr
             && !opts.has_algorithm
             && data_bands >= 2
-            && matches!(scene_bands, BandRequest::Single { .. } | BandRequest::Rgb { .. })
+            && matches!(scene_bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
         {
-            scene_bands = BandRequest::MultiBand {
+            scene_bands = RenderStyle::MultiBand {
                 bands_1based: (1..=data_bands).collect(),
             };
         }
@@ -363,7 +375,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
         let selected = gpu_selected
             .or_else(|| fold.and_then(Fold::finish))
             .unwrap_or_else(|| {
-                let bands = default_raw_band_count(&treq.bands, method);
+                let bands = default_raw_band_count(&treq.style, method);
                 Selected {
                     bands,
                     values: vec![f32::NAN; bands * n_px],
@@ -388,7 +400,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
             return Ok(raw);
         }
 
-        let rgba = paint_fn(selected, n_px, &treq.bands, first_lut.as_ref())?;
+        let rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
         #[cfg(feature = "gpu")]
         if let Some(gpu) = tiler.accelerated() {
             return Ok(gpu.encode_rgba_output(
@@ -413,15 +425,15 @@ pub async fn render_mosaic_scenes_pixel_selection(
 pub async fn render_mosaic_scenes_styled(
     tiler: &TilerContext<CogStore>,
     scenes: &[Vec<String>],
-    mut treq: TileRequest,
+    mut treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     first_has_colormap: bool,
     first_on_one_grid: bool,
     failed_out: &mut Vec<String>,
-    apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &BandRequest) -> Result<Option<CustomColormap>, TilerError>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
     resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &BandRequest, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<Bytes, TilerError> {
     if opts.pixel_selection != Selection::First {
         return render_mosaic_scenes_pixel_selection(
@@ -444,22 +456,22 @@ pub async fn render_mosaic_scenes_styled(
         || matches!(treq.format, OutputFormat::Npy)
         || (opts.color_formula.is_some()
             && !matches!(
-                treq.bands,
-                BandRequest::Rgb { .. }
-                    | BandRequest::SarRgb { .. }
-                    | BandRequest::LuptonRgb { .. }
-                    | BandRequest::CustomExprRgb { .. }
-                    | BandRequest::Terrain { .. }
-                    | BandRequest::Pansharpen { .. }
+                treq.style,
+                RenderStyle::Rgb { .. }
+                    | RenderStyle::SarRgb { .. }
+                    | RenderStyle::LuptonRgb { .. }
+                    | RenderStyle::ExprRgb { .. }
+                    | RenderStyle::Terrain { .. }
+                    | RenderStyle::Pansharpen { .. }
             ))
         || (matches!(
-            treq.bands,
-            BandRequest::CustomExprRgb { .. }
-                | BandRequest::CustomExprMulti { .. }
-                | BandRequest::MultiBand { .. }
-                | BandRequest::Pansharpen { .. }
+            treq.style,
+            RenderStyle::ExprRgb { .. }
+                | RenderStyle::ExprMulti { .. }
+                | RenderStyle::MultiBand { .. }
+                | RenderStyle::Pansharpen { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
-        || matches!(treq.bands, BandRequest::Speckle { .. })
+        || matches!(treq.style, RenderStyle::Speckle { .. })
         || (treq.tile_size != 256 && treq.tile_size != 512);
     if !needs_bbox_mosaic
         && !opts.colormap_explicit
@@ -498,7 +510,7 @@ pub async fn render_mosaic_scenes_styled(
                         continue;
                     }
                 };
-                let mut scene_bands = treq.bands.clone();
+                let mut scene_bands = treq.style.clone();
                 if opts.unscale {
                     apply_unscale(&mut scene_bands, &cogs);
                 }
@@ -586,7 +598,7 @@ pub async fn render_mosaic_scenes_styled(
             {
                 return Err(err);
             }
-            let default_nb = default_raw_band_count(&treq.bands, opts.pixel_selection);
+            let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, acc) =
                 acc_f32.unwrap_or_else(|| (default_nb, vec![f32::NAN; default_nb * n_px]));
             let mut out = BytesMut::with_capacity(acc.len() * 4);
@@ -623,7 +635,7 @@ pub async fn render_mosaic_scenes_styled(
                     continue;
                 }
             };
-            let mut scene_bands = treq.bands.clone();
+            let mut scene_bands = treq.style.clone();
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -697,7 +709,15 @@ pub async fn render_mosaic_scenes_styled(
     {
         let orig_format = treq.format;
         treq.format = OutputFormat::RawRgba;
-        let (raw, failed) = tiler.render_mosaic_scenes_with_report(scenes, &treq).await?;
+        let dispatch = TileDispatch {
+            tile: treq.tile,
+            tile_size: treq.tile_size,
+            style: &treq.style,
+            resample: treq.resample,
+            format: treq.format,
+            unscale: treq.unscale,
+        };
+        let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = opts.color_formula {
@@ -709,7 +729,15 @@ pub async fn render_mosaic_scenes_styled(
         };
         Ok(data)
     } else {
-        let (raw, failed) = tiler.render_mosaic_scenes_with_report(scenes, &treq).await?;
+        let dispatch = TileDispatch {
+            tile: treq.tile,
+            tile_size: treq.tile_size,
+            style: &treq.style,
+            resample: treq.resample,
+            format: treq.format,
+            unscale: treq.unscale,
+        };
+        let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
         failed_out.extend(failed);
         Ok(raw)
     }
