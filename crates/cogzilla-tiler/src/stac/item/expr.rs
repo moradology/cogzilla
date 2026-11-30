@@ -110,40 +110,55 @@ fn scan_digits_boundary(expr: &str, start: usize) -> Option<(&str, usize)> {
     (j > start && !bytes.get(j).is_some_and(|&c| is_ident_byte(c))).then_some((&expr[start..j], j))
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+}
+
 /// Match longest-prefix `(idx, name)` from `sorted` (sorted by descending length) at `offset` in
-/// `expr`, either as an exact identifier or followed by `_b<digits>` (or `_[bB]<digits>` when
-/// `case_insensitive_b` is true). Returns `(idx, name, Option<digits_str>, next_offset)`.
+/// `expr`, either as an exact identifier or followed by `_[bB]<digits>`.
+///
+/// Matches exact-case first (so distinct assets differing only in ASCII case remain unambiguous),
+/// then falls back to ASCII case-insensitive matching (so `Red` / `RED` / `red` all match asset
+/// `red`, consistently across single-epoch and multi-epoch STAC expressions). Returns
+/// `(idx, canonical_name, Option<digits_str>, next_offset)`.
 fn match_asset_or_band<'a>(
     expr: &'a str,
     offset: usize,
     sorted: &[(usize, &'a str)],
-    case_insensitive_b: bool,
 ) -> Option<(usize, &'a str, Option<&'a str>, usize)> {
     let bytes = expr.as_bytes();
     let rest = &expr[offset..];
-    if let Some(&(idx, name)) = sorted.iter().find(|&&(_, name)| {
-        rest.starts_with(name)
-            && !bytes
-                .get(offset + name.len())
-                .is_some_and(|&c| is_ident_byte(c))
-    }) {
-        return Some((idx, name, None, offset + name.len()));
-    }
-    for &(idx, name) in sorted {
-        if !rest.starts_with(name) {
-            continue;
-        }
-        let b_off = offset + name.len();
-        let is_b = if case_insensitive_b {
-            matches!(bytes.get(b_off + 1), Some(b'b' | b'B'))
-        } else {
-            bytes.get(b_off + 1) == Some(&b'b')
+    for exact_case in [true, false] {
+        let prefix_matches = |name: &str| {
+            if exact_case {
+                rest.starts_with(name)
+            } else {
+                starts_with_ignore_ascii_case(rest, name)
+            }
         };
-        if bytes.get(b_off) == Some(&b'_')
-            && is_b
-            && let Some((digits, next_i)) = scan_digits_boundary(expr, b_off + 2)
-        {
-            return Some((idx, name, Some(digits), next_i));
+        if let Some(&(idx, name)) = sorted.iter().find(|&&(_, name)| {
+            prefix_matches(name)
+                && !bytes
+                    .get(offset + name.len())
+                    .is_some_and(|&c| is_ident_byte(c))
+                && !is_call_at(bytes, offset + name.len())
+        }) {
+            return Some((idx, name, None, offset + name.len()));
+        }
+        for &(idx, name) in sorted {
+            if !prefix_matches(name) {
+                continue;
+            }
+            let b_off = offset + name.len();
+            if bytes.get(b_off) == Some(&b'_')
+                && matches!(bytes.get(b_off + 1), Some(b'b' | b'B'))
+                && let Some((digits, next_i)) = scan_digits_boundary(expr, b_off + 2)
+            {
+                return Some((idx, name, Some(digits), next_i));
+            }
         }
     }
     None
@@ -192,8 +207,7 @@ pub fn select_stac_asset_names(
             let mut i = 0usize;
             while i < bytes.len() {
                 if is_ident_start(bytes, i)
-                    && let Some((_, matched, _, next_i)) =
-                        match_asset_or_band(expr, i, &known, false)
+                    && let Some((_, matched, _, next_i)) = match_asset_or_band(expr, i, &known)
                 {
                     if seen.insert(matched) {
                         names.push(matched.to_string());
@@ -259,7 +273,7 @@ pub fn rewrite_stac_expr_with(
     while i < bytes.len() {
         if is_ident_start(bytes, i) {
             if let Some((asset_1based, matched, digits, next_i)) =
-                match_asset_or_band(expr, i, &ordered, false)
+                match_asset_or_band(expr, i, &ordered)
             {
                 let band_k = match digits {
                     None => Some(None),
@@ -361,7 +375,7 @@ pub(crate) fn scan_and_rewrite_multi_epoch_expr(
         "epoch",
         |epoch, _, after_off| {
             if let Some((_, asset, digits, next_i)) =
-                match_asset_or_band(expr, after_off, &per_epoch_sorted[epoch - 1], true)
+                match_asset_or_band(expr, after_off, &per_epoch_sorted[epoch - 1])
             {
                 let band = match digits {
                     None => None,
@@ -422,7 +436,10 @@ pub(crate) fn scan_and_rewrite_multi_epoch_expr(
                     "multi-epoch STAC expression must qualify band '{ident}' with an epoch prefix (e.g. t1_{ident}, t2_{ident})"
                 )));
             }
-            if items.iter().any(|it| it.assets.contains_key(ident)) {
+            if items
+                .iter()
+                .any(|it| it.assets.keys().any(|k| k.eq_ignore_ascii_case(ident)))
+            {
                 return Err(TilerError::BadRequest(format!(
                     "multi-epoch STAC expression must qualify asset '{ident}' with an epoch prefix (e.g. t1_{ident}, t2_{ident})"
                 )));
@@ -532,7 +549,7 @@ pub fn rewrite_temporal_window_expr(
         let win_nb = window_bands[epoch - 1];
         if !sorted_assets.is_empty()
             && let Some((a_1based, name, digits, next_i)) =
-                match_asset_or_band(expr, after_off, &sorted_assets, true)
+                match_asset_or_band(expr, after_off, &sorted_assets)
         {
             let slot = match digits {
                 None => {
@@ -588,4 +605,58 @@ pub fn rewrite_temporal_window_expr(
             &expr[tok_start..end]
         )))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stac::item::stac_item_from_json;
+
+    #[test]
+    fn single_epoch_rewrite_is_case_insensitive() {
+        let names = vec!["red".to_string(), "nir".to_string()];
+        assert_eq!(
+            rewrite_stac_expr("(NIR - Red) / (nir + RED)", &names).unwrap(),
+            "(b2 - b1) / (b2 + b1)"
+        );
+        assert_eq!(
+            rewrite_stac_expr("RED_B1 + Red_b1 + red_B1", &names).unwrap(),
+            "b1 + b1 + b1"
+        );
+        // Single multi-band asset supports `_bK` and `_BK` case-insensitively.
+        let single = vec!["visual".to_string()];
+        assert_eq!(
+            rewrite_stac_expr("VISUAL_B1;Visual_b2;visual_B3", &single).unwrap(),
+            "b1;b2;b3"
+        );
+    }
+
+    #[test]
+    fn select_stac_asset_names_is_case_insensitive_and_deduplicates() {
+        let item = stac_item_from_json(
+            &serde_json::json!({
+                "type": "Feature",
+                "id": "test-item",
+                "bbox": [0.0, 0.0, 1.0, 1.0],
+                "assets": {
+                    "red": { "href": "https://example.com/red.tif", "type": "image/tiff; application=geotiff" },
+                    "nir": { "href": "https://example.com/nir.tif", "type": "image/tiff; application=geotiff" },
+                    "max": { "href": "https://example.com/max.tif", "type": "image/tiff; application=geotiff" }
+                }
+            }),
+            "https://example.com/item.json",
+        );
+
+        let selected =
+            select_stac_asset_names(&item, &[], Some("max(NIR, Red) - RED + nir_B1")).unwrap();
+        // `max(...)` is a function call, not the `max` asset; `Red`/`RED` and `NIR`/`nir_B1`
+        // deduplicate to canonical asset keys.
+        assert_eq!(selected, vec!["nir".to_string(), "red".to_string()]);
+    }
+
+    #[test]
+    fn exact_case_match_wins_when_both_cases_exist() {
+        let names = vec!["red".to_string(), "RED".to_string()];
+        assert_eq!(rewrite_stac_expr("RED - red", &names).unwrap(), "b2 - b1");
+    }
 }

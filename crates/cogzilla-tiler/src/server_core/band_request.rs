@@ -33,6 +33,28 @@ pub(crate) fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
     (n >= 1).then_some(usize::from(n))
 }
 
+/// Resolve a spectral preset name (`ndvi`, `ndwi`, `sar_rgb`, `db`, etc.), trimming
+/// surrounding whitespace so all callers match presets consistently.
+pub fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
+    SpectralExpr::from_str_opt(raw.trim())
+}
+
+/// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,
+/// rejecting empty inputs or expressions exceeding `max_outputs`.
+pub fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, TilerError> {
+    let parts: Vec<&str> = expression_parts(raw).collect();
+    if parts.is_empty() {
+        return Err(TilerError::BadRequest("empty expression".into()));
+    }
+    if parts.len() > max_outputs {
+        return Err(TilerError::BadRequest(format!(
+            "multi-band tile expression count ({}) exceeds maximum of {max_outputs}",
+            parts.len()
+        )));
+    }
+    Ok(parts)
+}
+
 /// Compile `expr` with `max_ops`, reusing a bounded process-wide cache of compiled
 /// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
 fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
@@ -128,7 +150,7 @@ pub fn compose_algorithm_over_expression(
     let (Some(alg), Some(expr)) = (algorithm, expr_raw) else {
         return Ok(None);
     };
-    if SpectralExpr::from_str_opt(expr).is_some() {
+    if resolve_expression_preset(expr).is_some() {
         return Ok(None);
     }
     let parts: Vec<(String, String)> = expression_parts(expr)
@@ -203,7 +225,7 @@ pub fn build_render_style(
             .expr_raw
             .as_deref()
             .filter(|_| def.kind == AlgorithmKind::Dem)
-            .filter(|expr| SpectralExpr::from_str_opt(expr).is_none())
+            .filter(|expr| resolve_expression_preset(expr).is_none())
             .and_then(|expr| expression_parts(expr).next())
         {
             Some(first) => {
@@ -289,7 +311,7 @@ pub fn build_render_style(
                 };
                 let post = match pq.expr_raw.as_deref() {
                     Some(raw) => {
-                        let Some(preset) = SpectralExpr::from_str_opt(raw) else {
+                        let Some(preset) = resolve_expression_preset(raw) else {
                             return Err(TilerError::BadRequest(format!(
                                 "algorithm '{}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'",
                                 def.name
@@ -547,7 +569,7 @@ pub fn build_render_style(
         }
     }
     if let Some(raw_expr) = &pq.expr_raw {
-        if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
+        if let Some(preset) = resolve_expression_preset(raw_expr) {
             if preset == SpectralExpr::SarRgb {
                 let bs = if pq.bidx.len() >= 2 {
                     [pq.bidx[0], pq.bidx[1]]
@@ -601,14 +623,7 @@ pub fn build_render_style(
                 colormap: pq.colormap,
             });
         }
-        let parts: Vec<&str> = raw_expr
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
-            return Err(TilerError::BadRequest("empty expression".into()));
-        }
+        let parts = split_expression_outputs(raw_expr, 15)?;
         if parts.len() == 3 {
             if pq.colormap_explicit || pq.has_custom_colormap {
                 return Err(TilerError::BadRequest(
@@ -677,12 +692,6 @@ pub fn build_render_style(
                 rescale_max: rmax,
             });
         } else if parts.len() != 1 {
-            if parts.len() > 15 {
-                return Err(TilerError::BadRequest(format!(
-                    "multi-band tile expression count ({}) exceeds maximum of 15",
-                    parts.len()
-                )));
-            }
             if pq.colormap_explicit || pq.has_custom_colormap {
                 return Err(TilerError::BadRequest(
                     "colormap cannot be applied to multi-band expression output".into(),
@@ -1298,5 +1307,26 @@ mod tests {
                 assert_eq!(a, b, "Rgb vs ExprRgb mismatch for {fmt:?} unscale={unscale}");
             }
         }
+    }
+
+    #[test]
+    fn split_expression_outputs_and_resolve_preset() {
+        assert_eq!(
+            split_expression_outputs("b1;b2;b3", 15).unwrap(),
+            vec!["b1", "b2", "b3"]
+        );
+        assert_eq!(
+            split_expression_outputs(" (b2-b1)/(b2+b1) ; ; b3*2 ; ", 15).unwrap(),
+            vec!["(b2-b1)/(b2+b1)", "b3*2"]
+        );
+        assert!(split_expression_outputs("  ; ; ", 15).is_err());
+        assert!(split_expression_outputs("b1;b2;b3;b4", 3).is_err());
+
+        assert_eq!(
+            resolve_expression_preset("  NDVI  "),
+            Some(SpectralExpr::NormalizedDiff)
+        );
+        assert_eq!(resolve_expression_preset("sar_rgb"), Some(SpectralExpr::SarRgb));
+        assert_eq!(resolve_expression_preset("b1 + b2"), None);
     }
 }

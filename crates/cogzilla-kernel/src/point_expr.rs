@@ -320,10 +320,14 @@ impl Program {
 
     /// Result `part` for one pixel; a band with no value is NaN, and so is what uses it.
     ///
-    /// Where every band read has a value and the arithmetic has none to give, the result
-    /// is a number all the same, as in rio-tiler, which passes it through numpy's
-    /// `nan_to_num`: zero for `0/0`, and the largest number there is, of either sign, for
-    /// a division by zero.
+    /// # Division-by-zero / non-finite policy
+    ///
+    /// Where every band read has a finite value and the arithmetic produces a non-finite
+    /// result (`1/0`, `-1/0`, `0/0`, `sqrt(-1)`), this evaluator intentionally applies
+    /// NumPy's `nan_to_num` (`0/0` -> `0.0`, `+inf` -> `f64::MAX`, `-inf` -> `f64::MIN`)
+    /// to preserve rio-tiler / TiTiler Differential Oracle parity. By contrast, tile
+    /// rendering (`crate::expr_vm` and `common_expr_vm.wgsl`) returns `NaN` when
+    /// `|denom| < 1e-12` so divide-by-zero pixels render as transparent/nodata.
     pub fn eval(&self, part: usize, bands: &[f64]) -> f64 {
         let (tree, _, reads, _) = &self.parts[part];
         let v = tree.eval(bands);
@@ -856,5 +860,23 @@ mod tests {
         assert!(run("b1 b1", &[Some(1.0)]).is_err());
         assert!(run("where(b1)", &[Some(1.0)]).is_err());
         assert!(run(";", &[Some(1.0)]).is_err());
+    }
+
+    #[test]
+    fn round_uses_ties_to_even() {
+        for (input, expected) in [
+            (-2.5, -2.0),
+            (-1.5, -2.0),
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+        ] {
+            let (out, _) = run("round(b1)", &[Some(input)]).unwrap();
+            assert_eq!(
+                out,
+                vec![Some(expected)],
+                "point_expr round({input}) expected {expected}"
+            );
+        }
     }
 }
