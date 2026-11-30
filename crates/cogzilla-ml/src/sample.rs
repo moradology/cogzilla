@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cogzilla_catalog::cql2::Cql2Filter;
-use cogzilla_io::ByteStore;
+use cogzilla_io::{ByteStore, TileByteReq};
 use cogzilla_parquet::{
-    FooterParse, SPECULATIVE_FOOTER_BYTES, decode_column_chunk, find_bbox_cols,
-    is_geoparquet_path, parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
+    SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, find_bbox_cols, footer_tail_range,
+    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -349,16 +349,15 @@ async fn read_catalog_scenes<S: ByteStore>(
         .get_size(uri)
         .await?
         .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
-    let tail_len = SPECULATIVE_FOOTER_BYTES.min(total_size);
-    let tail_start = total_size.saturating_sub(tail_len);
+    let (tail_start, tail_len) = footer_tail_range(total_size, SPECULATIVE_FOOTER_BYTES);
     let tail = store.get_range(uri, tail_start, tail_len).await?;
-    let meta = match parse_footer_from_tail(&tail.bytes, total_size)? {
-        FooterParse::Complete(m) => m,
-        FooterParse::NeedBytes { offset, length } => {
-            let full = store.get_range(uri, offset, length).await?;
-            parse_file_metadata(&full.bytes)?
-        }
-    };
+    let meta = parse_footer_with_fetch(
+        &tail.bytes,
+        total_size,
+        |offset, length| async move { Ok::<_, MlError>(store.get_range(uri, offset, length).await?.bytes) },
+        MlError::Parquet,
+    )
+    .await?;
 
     let geo = parse_geo_metadata(&meta)?;
     let covering = geo
@@ -390,19 +389,55 @@ async fn read_catalog_scenes<S: ByteStore>(
             continue;
         }
 
-        let xmins = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.xmin], rg).await?;
-        let ymins = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.ymin], rg).await?;
-        let xmaxs = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.xmax], rg).await?;
-        let ymaxs = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.ymax], rg).await?;
-        let ids = if let Some(l) = id_leaf {
-            read_str_col(store, uri, total_size, l, rg).await?
-        } else {
-            vec![None; xmins.len()]
+        let mut leaves = vec![
+            bbox_cols.xmin,
+            bbox_cols.ymin,
+            bbox_cols.xmax,
+            bbox_cols.ymax,
+        ];
+        if let Some(l) = id_leaf {
+            leaves.push(l.leaf_index);
+        }
+        if let Some(l) = dt_leaf {
+            leaves.push(l.leaf_index);
+        }
+        let planned = plan_row_group_leaves(&meta, rg_idx, total_size, &leaves)?;
+        let reqs: Vec<TileByteReq> = planned
+            .iter()
+            .enumerate()
+            .map(|(slot, p)| {
+                let len = u32::try_from(p.length).map_err(|_| {
+                    MlError::InvalidArgument("Parquet column chunk exceeds 4 GiB span".into())
+                })?;
+                Ok(TileByteReq {
+                    slot,
+                    offset: p.offset,
+                    len,
+                })
+            })
+            .collect::<Result<_, MlError>>()?;
+        let fetched = store.get_ranges(uri, &reqs, 4).await?;
+        let mut cols = decode_row_group_leaves(&meta, rg_idx, &planned, &fetched)?;
+
+        let take_f64 = |li: usize,
+                        map: &mut std::collections::HashMap<usize, cogzilla_parquet::DecodedColumn>|
+         -> Result<Vec<Option<f64>>, MlError> {
+            let dc = map
+                .remove(&li)
+                .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
+            Ok(dc.into_flat_f64()?)
         };
-        let dts = if let Some(l) = dt_leaf {
-            read_str_col(store, uri, total_size, l, rg).await.unwrap_or_else(|_| vec![None; xmins.len()])
-        } else {
-            vec![None; xmins.len()]
+        let xmins = take_f64(bbox_cols.xmin, &mut cols)?;
+        let ymins = take_f64(bbox_cols.ymin, &mut cols)?;
+        let xmaxs = take_f64(bbox_cols.xmax, &mut cols)?;
+        let ymaxs = take_f64(bbox_cols.ymax, &mut cols)?;
+        let ids = match id_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
+            Some(dc) => dc.into_flat_strings()?,
+            None => vec![None; xmins.len()],
+        };
+        let dts = match dt_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
+            Some(dc) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; xmins.len()]),
+            None => vec![None; xmins.len()],
         };
 
         for i in 0..xmins.len() {
@@ -427,40 +462,6 @@ async fn read_catalog_scenes<S: ByteStore>(
         }
     }
     Ok(scenes)
-}
-
-async fn read_f64_col<S: ByteStore>(
-    store: &S,
-    uri: &str,
-    total_size: u64,
-    leaf: &cogzilla_parquet::LeafColumn,
-    rg: &cogzilla_parquet::RowGroupMetaData,
-) -> Result<Vec<Option<f64>>, MlError> {
-    let cm = rg.columns[leaf.leaf_index]
-        .meta_data
-        .as_ref()
-        .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
-    let (s, e) = cm.byte_range(total_size)?;
-    let rr = store.get_range(uri, s, e - s).await?;
-    let dc = decode_column_chunk(leaf, cm, &rr.bytes)?;
-    Ok(dc.into_flat_f64()?)
-}
-
-async fn read_str_col<S: ByteStore>(
-    store: &S,
-    uri: &str,
-    total_size: u64,
-    leaf: &cogzilla_parquet::LeafColumn,
-    rg: &cogzilla_parquet::RowGroupMetaData,
-) -> Result<Vec<Option<String>>, MlError> {
-    let cm = rg.columns[leaf.leaf_index]
-        .meta_data
-        .as_ref()
-        .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
-    let (s, e) = cm.byte_range(total_size)?;
-    let rr = store.get_range(uri, s, e - s).await?;
-    let dc = decode_column_chunk(leaf, cm, &rr.bytes)?;
-    Ok(dc.into_flat_strings()?)
 }
 
 fn wgs84_bbox_to_crs(crs: &CrsModel, wgs: [f64; 4]) -> Result<[f64; 4], MlError> {

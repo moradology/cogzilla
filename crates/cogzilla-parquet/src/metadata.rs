@@ -996,8 +996,8 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
             }
             (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
-            (5, CompactType::Struct) => data_hdr = Some(read_data_page_header(&mut r)?),
-            (7, CompactType::Struct) => dict_hdr = Some(read_dict_page_header(&mut r)?),
+            (5, CompactType::Struct) => data_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
+            (7, CompactType::Struct) => dict_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
             (8, CompactType::Struct) => v2_hdr = Some(read_data_page_header_v2(&mut r)?),
             (_, w) => r.skip_value(w)?,
         }
@@ -1042,21 +1042,9 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
     ))
 }
 
-fn read_data_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
-    let mut last = 0i16;
-    let mut num_values = 0i32;
-    let mut encoding = Encoding::Plain;
-    while let Some((fid, wire)) = r.read_field_header(&mut last)? {
-        match (fid, wire) {
-            (1, CompactType::I32) => num_values = r.read_i32()?,
-            (2, CompactType::I32) => encoding = Encoding::from_i32(r.read_i32()?)?,
-            (_, w) => r.skip_value(w)?,
-        }
-    }
-    Ok((num_values.max(0) as usize, encoding))
-}
-
-fn read_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
+/// Both `DataPageHeader` and `DictionaryPageHeader` carry `(1: num_values, 2: encoding)` as their
+/// first two i32 fields; all other fields are skipped.
+fn read_v1_or_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
     let mut last = 0i16;
     let mut num_values = 0i32;
     let mut encoding = Encoding::Plain;
