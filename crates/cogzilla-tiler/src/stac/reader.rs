@@ -44,6 +44,19 @@ fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     }
 }
 
+fn asset_dataset_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
+    ctx: &Arc<TilerContext<S>>,
+    asset: &StacRasterAsset<Z>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<DatasetInfo, TilerError> {
+    match asset {
+        StacRasterAsset::Cog(cog) => {
+            CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info_with_ortho(ortho)
+        }
+        StacRasterAsset::Zarr(z) => Ok(z.dataset_info()),
+    }
+}
+
 fn compute_assets_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: &[StacRasterAsset<Z>],
@@ -51,11 +64,36 @@ fn compute_assets_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     fallback_bbox: Option<[f64; 4]>,
     mode: EpochFootprintMode,
 ) -> DatasetInfo {
+    let infos: Vec<DatasetInfo> = assets.iter().map(|a| asset_dataset_info(ctx, a)).collect();
+    combine_asset_infos(infos, names, fallback_bbox, mode)
+}
+
+fn compute_assets_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
+    ctx: &Arc<TilerContext<S>>,
+    assets: &[StacRasterAsset<Z>],
+    names: &[String],
+    fallback_bbox: Option<[f64; 4]>,
+    mode: EpochFootprintMode,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<DatasetInfo, TilerError> {
+    let infos: Vec<DatasetInfo> = assets
+        .iter()
+        .map(|a| asset_dataset_info_with_ortho(ctx, a, ortho))
+        .collect::<Result<_, _>>()?;
+    Ok(combine_asset_infos(infos, names, fallback_bbox, mode))
+}
+
+fn combine_asset_infos(
+    infos: Vec<DatasetInfo>,
+    names: &[String],
+    fallback_bbox: Option<[f64; 4]>,
+    mode: EpochFootprintMode,
+) -> DatasetInfo {
     let mut bounds: Option<[f64; 4]> = None;
     let mut first_info: Option<DatasetInfo> = None;
+    let n_assets = infos.len();
 
-    for asset in assets {
-        let info = asset_dataset_info(ctx, asset);
+    for info in infos {
         let ab = info.bounds_wgs84;
         if first_info.is_none() {
             first_info = Some(info);
@@ -75,7 +113,7 @@ fn compute_assets_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     match first_info {
         Some(base) => DatasetInfo {
             bounds_wgs84,
-            band_count: assets.len() as u16,
+            band_count: n_assets as u16,
             band_descriptions: names.to_vec(),
             ..base
         },
@@ -147,16 +185,81 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
 
 /// Single-item STAC dataset reader supporting homogeneous COG, mixed-resolution COG+COG,
 /// and mixed COG+Zarr assets.
-pub struct StacReader<S: CogBlockStore + ZarrByteStore> {
+pub struct StacReader<S: CogBlockStore, Z: ZarrByteStore = S> {
     pub ctx: Arc<TilerContext<S>>,
     pub item: Arc<StacItem>,
     pub asset_names: Vec<String>,
-    pub assets: ResolvedAssets<S>,
+    pub assets: ResolvedAssets<Z>,
     pub slot_bands: Option<Vec<u16>>,
     pub rewritten_expr: Option<String>,
 }
 
-impl<S: CogBlockStore + ZarrByteStore> StacReader<S> {
+impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
+    /// Construct a [`StacReader`] from already-opened raster assets (preserving server caches,
+    /// Zarr selection options, and expanded per-slot band indices).
+    pub fn from_opened(
+        ctx: Arc<TilerContext<S>>,
+        item: Arc<StacItem>,
+        asset_names: Vec<String>,
+        assets: ResolvedAssets<Z>,
+        slot_bands: Option<Vec<u16>>,
+        rewritten_expr: Option<String>,
+    ) -> Self {
+        Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr }
+    }
+
+    /// Return the rewritten `b1..bN` expression, if an asset-named expression was supplied.
+    pub fn rewritten_expr(&self) -> Option<&str> {
+        self.rewritten_expr.as_deref()
+    }
+
+    /// Compute dataset metadata applying explicit RPC00B orthorectification options to COG assets.
+    pub fn info_with_ortho(
+        &self,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<DatasetInfo, TilerError> {
+        let poly = self.assets.as_polymorphic();
+        compute_assets_info_with_ortho(
+            &self.ctx,
+            &poly,
+            &self.asset_names,
+            self.item.bbox,
+            EpochFootprintMode::Union,
+            ortho,
+        )
+    }
+
+    /// Sample every asset concurrently at `(lon, lat)`, preserving all bands of each asset
+    /// (needed by HTTP `/stac/point/{lon},{lat}` when assets are multi-band COGs).
+    pub async fn point_per_asset(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> Result<Vec<PointResult>, TilerError> {
+        let poly = self.assets.as_polymorphic();
+        let futs = poly.into_iter().map(|asset| {
+            let ctx = Arc::clone(&self.ctx);
+            let opts = opts.clone();
+            async move {
+                match asset {
+                    StacRasterAsset::Cog(cog) => {
+                        CogReader::from_opened(ctx, cog).point(lon, lat, &opts).await
+                    }
+                    StacRasterAsset::Zarr(z) => {
+                        query_zarr_point_value(
+                            &z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
+                        )
+                        .await
+                    }
+                }
+            }
+        });
+        try_join_all(futs).await
+    }
+}
+
+impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
     /// Load a STAC Item from `item_uri` and open its requested raster assets.
     pub async fn open(
         ctx: Arc<TilerContext<S>>,
@@ -199,14 +302,9 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S> {
         .await?;
         Ok(Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr })
     }
-
-    /// Return the rewritten `b1..bN` expression, if an asset-named expression was supplied.
-    pub fn rewritten_expr(&self) -> Option<&str> {
-        self.rewritten_expr.as_deref()
-    }
 }
 
-impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacReader<S> {
+impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
     fn info(&self) -> DatasetInfo {
         let poly = self.assets.as_polymorphic();
         compute_assets_info(&self.ctx, &poly, &self.asset_names, self.item.bbox, EpochFootprintMode::Union)

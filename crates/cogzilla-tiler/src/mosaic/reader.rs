@@ -63,6 +63,24 @@ impl Default for MosaicQuery {
     }
 }
 
+/// Result of a fast-path [`MosaicReader::try_render_fast_scenes`] call, including any failed
+/// asset URLs for HTTP `X-Failed-Assets` reporting.
+#[derive(Debug, Clone)]
+pub struct MosaicRenderReport {
+    pub output: EncodedOutput,
+    pub failed_assets: Vec<String>,
+}
+
+/// Per-scene point sample returned by [`MosaicReader::point_assets`] (for TiTiler
+/// `/mosaicjson/point/{lon},{lat}` parity).
+#[derive(Debug, Clone)]
+pub struct MosaicAssetPoint {
+    pub name: String,
+    pub values: Vec<Option<f64>>,
+    pub band_names: Vec<String>,
+    pub band_descriptions: Vec<String>,
+}
+
 /// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a
 /// [`MosaicQuery`], supporting `MOSAIC_SCENES_AHEAD` short-circuiting, full `Fold` stack reducers
 /// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Percentile`, `Medoid`, `Iqr`,
@@ -72,6 +90,8 @@ pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCa
     pub catalog: Arc<C>,
     pub query: MosaicQuery,
     pub bounds_wgs84: Option<[f64; 4]>,
+    pub minzoom: u8,
+    pub maxzoom: u8,
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
@@ -81,11 +101,19 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             catalog,
             query,
             bounds_wgs84: None,
+            minzoom: 0,
+            maxzoom: 24,
         }
     }
 
     pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
         self.bounds_wgs84 = Some(bounds);
+        self
+    }
+
+    pub fn with_zoom_range(mut self, minzoom: u8, maxzoom: u8) -> Self {
+        self.minzoom = minzoom;
+        self.maxzoom = maxzoom;
         self
     }
 
@@ -406,6 +434,250 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let (buf, count, _) = self.composite_geobox(geobox, opts).await?;
         Ok((buf, count))
     }
+
+    /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`, preserving
+    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`,
+    /// `!return_mask`, and `X-Failed-Assets` reporting. Returns `Ok(None)` when the request
+    /// requires the general pixel-selection / bbox fold renderer.
+    pub async fn try_render_fast_scenes(
+        &self,
+        scenes: &[Vec<String>],
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        use cogzilla_kernel::OutputFormat;
+
+        if self.query.pixel_selection != Selection::First
+            || self.query.quality_expr.is_none().then_some(()).is_none()
+            || plan.buffer_px != 0
+            || plan.nodata_override.is_some()
+            || plan.custom_colormap.is_some()
+            || plan.ortho.is_explicitly_requested()
+            || (geobox.width != 256 && geobox.width != 512)
+        {
+            return Ok(None);
+        }
+        let fmt = match plan.format {
+            TilerOutputFormat::Raster(f) if !matches!(f, OutputFormat::Npy) => f,
+            TilerOutputFormat::Auto => OutputFormat::Png,
+            _ => return Ok(None),
+        };
+        let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(geobox) else {
+            return Ok(None);
+        };
+        let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style) else {
+            return Ok(None);
+        };
+        if matches!(band_req, BandRequest::Speckle { .. })
+            || (matches!(
+                band_req,
+                BandRequest::CustomExprRgb { .. }
+                    | BandRequest::CustomExprMulti { .. }
+                    | BandRequest::MultiBand { .. }
+                    | BandRequest::Pansharpen { .. }
+            ) && !matches!(fmt, OutputFormat::RawF64 | OutputFormat::NpyF64))
+            || (plan.color_formula.is_some()
+                && !matches!(
+                    band_req,
+                    BandRequest::Rgb { .. }
+                        | BandRequest::SarRgb { .. }
+                        | BandRequest::LuptonRgb { .. }
+                        | BandRequest::CustomExprRgb { .. }
+                        | BandRequest::Terrain { .. }
+                        | BandRequest::Pansharpen { .. }
+                ))
+        {
+            return Ok(None);
+        }
+
+        if scenes.is_empty() {
+            return Ok(Some(MosaicRenderReport {
+                output: EncodedOutput {
+                    bytes: cogzilla_kernel::empty_tile_bytes(
+                        geobox.width,
+                        fmt,
+                        band_req.output_bands(),
+                    ),
+                    content_type: crate::encode::raster_content_type(fmt),
+                    path: RenderPath::FusedCpu,
+                },
+                failed_assets: Vec::new(),
+            }));
+        }
+
+        let needs_rgba_post = (plan.color_formula.is_some() || !plan.return_mask)
+            && !matches!(
+                fmt,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
+        let req = TileRequest {
+            tile,
+            tile_size: geobox.width,
+            bands: band_req,
+            resample: plan.resample,
+            format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
+            unscale: plan.unscale,
+        };
+        let (raw, failed_assets) = self
+            .ctx
+            .render_mosaic_scenes_with_report(scenes, &req)
+            .await?;
+        let bytes = if needs_rgba_post {
+            let dim = geobox.width as usize;
+            if let Some(cf) = plan.color_formula.as_ref() {
+                let mut buf = raw.to_vec();
+                cf.apply_buffer_in_place(&mut buf, 4);
+                crate::encode::encode_rgba_output(dim, dim, &buf, fmt, plan.return_mask)
+            } else {
+                crate::encode::encode_rgba_output(dim, dim, &raw, fmt, plan.return_mask)
+            }
+        } else {
+            raw
+        };
+        Ok(Some(MosaicRenderReport {
+            output: EncodedOutput {
+                bytes,
+                content_type: crate::encode::raster_content_type(fmt),
+                path: RenderPath::FusedCpu,
+            },
+            failed_assets,
+        }))
+    }
+
+    /// Sample each intersecting scene at `(lon, lat)` (with pre-computed WebMercator `(mx, my)`),
+    /// returning per-scene point values via [`CogReader::point`] (for TiTiler `/mosaicjson/point`
+    /// parity).
+    pub async fn point_assets(
+        &self,
+        lon: f64,
+        lat: f64,
+        mx: f64,
+        my: f64,
+        opts: &PointOpts,
+    ) -> Result<Vec<MosaicAssetPoint>, TilerError> {
+        let cq = CatalogQuery {
+            bbox_3857: [mx, my, mx, my],
+            grid: None,
+            assets: self.query.assets.clone(),
+            datetime: self.query.datetime.clone(),
+            collections: self.query.collections.clone(),
+            filter: self.query.cql2_filter.clone(),
+            filter_lang: self.query.cql2_filter_lang.clone(),
+            scan_limit: self.query.scan_limit,
+            sort_by_datetime: self.query.sort_by_datetime,
+        };
+        let scenes = self
+            .catalog
+            .query_scenes_3857_async(&cq)
+            .await
+            .map_err(catalog_err_to_tiler)?;
+
+        let mut out = Vec::new();
+        let mut opened_any = false;
+        let mut last_open_err: Option<TilerError> = None;
+
+        for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
+            let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
+                continue;
+            };
+            if hrefs.is_empty() {
+                continue;
+            }
+            if hrefs.len() == 1 {
+                let reader = match CogReader::open(Arc::clone(&self.ctx), &hrefs[0]).await {
+                    Ok(r) => {
+                        opened_any = true;
+                        r
+                    }
+                    Err(e) if e.is_fatal() => return Err(e),
+                    Err(TilerError::Io(io)) => {
+                        last_open_err = Some(crate::error::asset_fetch_error(&hrefs[0], io));
+                        continue;
+                    }
+                    Err(e) => {
+                        last_open_err = Some(e);
+                        continue;
+                    }
+                };
+                match reader.point(lon, lat, opts).await {
+                    Ok(pt) => {
+                        let band_descriptions = pt.band_names.clone();
+                        out.push(MosaicAssetPoint {
+                            name: scene_meta.id.unwrap_or_else(|| hrefs[0].clone()),
+                            values: pt.values,
+                            band_names: pt.band_names,
+                            band_descriptions,
+                        });
+                    }
+                    Err(TilerError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut combined_vals = Vec::with_capacity(hrefs.len());
+                let mut combined_names = Vec::with_capacity(hrefs.len());
+                let mut combined_descs = Vec::with_capacity(hrefs.len());
+                let mut skip_scene = false;
+                for (bi, href) in hrefs.iter().enumerate() {
+                    let reader = match CogReader::open(Arc::clone(&self.ctx), href).await {
+                        Ok(r) => {
+                            opened_any = true;
+                            r
+                        }
+                        Err(e) if e.is_fatal() => return Err(e),
+                        Err(TilerError::Io(io)) => {
+                            last_open_err = Some(crate::error::asset_fetch_error(href, io));
+                            skip_scene = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_open_err = Some(e);
+                            skip_scene = true;
+                            break;
+                        }
+                    };
+                    match reader.point(lon, lat, opts).await {
+                        Ok(pt) => {
+                            combined_vals.push(pt.values.first().copied().flatten());
+                            combined_names.push(format!("b{}", bi + 1));
+                            let desc = self
+                                .query
+                                .assets
+                                .get(bi)
+                                .cloned()
+                                .unwrap_or_else(|| format!("b{}", bi + 1));
+                            combined_descs.push(desc);
+                        }
+                        Err(TilerError::NotFound(_)) => {
+                            skip_scene = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if skip_scene {
+                    continue;
+                }
+                out.push(MosaicAssetPoint {
+                    name: scene_meta.id.unwrap_or_else(|| hrefs.join(",")),
+                    values: combined_vals,
+                    band_names: combined_names,
+                    band_descriptions: combined_descs,
+                });
+            }
+        }
+        if out.is_empty() {
+            if !opened_any
+                && let Some(err) = last_open_err
+            {
+                return Err(err);
+            }
+            return Err(TilerError::NoContent);
+        }
+        Ok(out)
+    }
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
@@ -417,8 +689,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 180.0,
                 cogzilla_proj::WEB_MERCATOR_MAX_LAT,
             ]),
-            minzoom: 0,
-            maxzoom: 24,
+            minzoom: self.minzoom,
+            maxzoom: self.maxzoom,
             width: 0,
             height: 0,
             band_count: 1,

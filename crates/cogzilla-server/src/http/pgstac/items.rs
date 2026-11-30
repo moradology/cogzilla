@@ -61,15 +61,6 @@ pub(super) async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, rea
     Ok(grid_extent(&crs, grid))
 }
 
-pub(in crate::http) async fn item_tile_auto_format(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_io::OpenedCog>], treq: crate::engine::TileRequest, pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
-    let dim = treq.tile_size as usize;
-    let (rgba, opaque) = render_item_tile_auto_rgba(&engine.tiler, cogs, treq, pq.color_formula.as_deref()).await?;
-    let (format, content_type) = parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?;
-    Ok((encode_rgba_output_colour(dim, dim, &rgba, format, pq.return_mask), content_type))
-}
-
 pub(super) fn respelled(resp: Resp) -> Resp {
     let read = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (Some(bbox), Some(crs)) = (read("content-bbox"), read("content-crs")) else { return resp };
