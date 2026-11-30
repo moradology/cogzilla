@@ -32,16 +32,64 @@ pub struct CatalogScene {
     pub assets: BTreeMap<String, String>,
 }
 
-pub(crate) const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
+/// Canonical raster-first default asset key priority shared across JSON and GeoParquet catalogs.
+pub const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
     "visual",
     "data",
-    "rendered_preview",
-    "B04",
-    "red",
     "image",
     "cog",
+    "B04",
+    "red",
     "tif",
 ];
+
+#[inline]
+fn is_raster_tiff_asset(href: &str, mime_type: Option<&str>) -> bool {
+    if let Some(mt) = mime_type {
+        let lower = mt.to_ascii_lowercase();
+        if lower.contains("geotiff") || lower.contains("image/tiff") {
+            return true;
+        }
+    }
+    let path_part = href.split(['?', '#']).next().unwrap_or(href);
+    let lower = path_part.to_ascii_lowercase();
+    lower.ends_with(".tif") || lower.ends_with(".tiff")
+}
+
+/// Select the canonical primary asset href from `(key, href, optional_mime_type)` entries:
+/// 1. First matching key in [`DEFAULT_SCENE_ASSET_PRIORITY`] (raster-first order).
+/// 2. First GeoTIFF / `.tif` / `.tiff` asset (preferring rasters over PNG previews such as
+///    `rendered_preview`).
+/// 3. `"rendered_preview"` fallback if no raster asset exists.
+/// 4. First remaining non-empty asset href.
+pub(crate) fn select_primary_asset_href<'a>(
+    assets: &[(&'a str, &'a str, Option<&'a str>)],
+) -> Option<&'a str> {
+    for &preferred in DEFAULT_SCENE_ASSET_PRIORITY {
+        if let Some(&(_, href, _)) = assets
+            .iter()
+            .find(|&&(k, h, _)| k == preferred && !h.is_empty())
+        {
+            return Some(href);
+        }
+    }
+    if let Some(&(_, href, _)) = assets
+        .iter()
+        .find(|&&(_, h, mt)| !h.is_empty() && is_raster_tiff_asset(h, mt))
+    {
+        return Some(href);
+    }
+    if let Some(&(_, href, _)) = assets
+        .iter()
+        .find(|&&(k, h, _)| k == "rendered_preview" && !h.is_empty())
+    {
+        return Some(href);
+    }
+    assets
+        .iter()
+        .find(|&&(_, h, _)| !h.is_empty())
+        .map(|&(_, h, _)| h)
+}
 
 impl CatalogScene {
     /// Wrap a single asset URI into a `CatalogScene` under the default `"data"` key.
@@ -81,12 +129,12 @@ impl CatalogScene {
     }
 
     pub fn primary_href(&self) -> Option<&str> {
-        for p in DEFAULT_SCENE_ASSET_PRIORITY {
-            if let Some(h) = self.assets.get(*p) {
-                return Some(h.as_str());
-            }
-        }
-        self.assets.values().next().map(String::as_str)
+        let entries: Vec<(&str, &str, Option<&str>)> = self
+            .assets
+            .iter()
+            .map(|(k, h)| (k.as_str(), h.as_str(), None))
+            .collect();
+        select_primary_asset_href(&entries)
     }
 }
 
@@ -381,7 +429,15 @@ impl std::fmt::Debug for InMemoryCatalog {
     }
 }
 
-use crate::datetime::{NS_PER_SEC, extract_json_datetime_interval};
+use crate::datetime::extract_json_datetime_interval;
+
+/// Map a UTC nanosecond timestamp to an `i64` priority key that preserves full
+/// nanosecond ordering for all years `1677..=2262` and strictly outranks `i64::MIN`
+/// (used for undated scenes, matching `Option<i128>` ordering in `GeoparquetCatalog`).
+#[inline]
+fn utc_ns_to_priority(ns: i128) -> i64 {
+    ns.clamp((i64::MIN as i128) + 1, i64::MAX as i128) as i64
+}
 
 impl InMemoryCatalog {
     pub fn new(entries: Vec<SceneEntry>) -> Self {
@@ -501,11 +557,12 @@ impl InMemoryCatalog {
                     .to_string();
                 let bbox_3857 = parse_entry_bbox(item)
                     .ok_or_else(|| format!("catalog entry {i} missing valid bbox or bbox_3857"))?;
+                let dt = extract_json_datetime_interval(item);
                 let priority = item
                     .get("priority")
                     .and_then(|v| v.as_i64())
-                    .unwrap_or((arr.len() - i) as i64);
-                let dt = extract_json_datetime_interval(item);
+                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                    .unwrap_or(i64::MIN);
                 entries.push((
                     SceneEntry {
                         uri,
@@ -519,24 +576,19 @@ impl InMemoryCatalog {
         }
 
         if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
-            for (i, feat) in features.iter().enumerate() {
+            for feat in features {
                 let Some(bbox_3857) = parse_entry_bbox(feat) else {
                     continue;
                 };
                 let Some(uri) = extract_stac_feature_uri(feat) else {
                     continue;
                 };
+                let dt = extract_json_datetime_interval(feat);
                 let priority = feat
                     .get("properties")
                     .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
-                    .or_else(|| {
-                        feat.get("properties")
-                            .and_then(|p| p.get("datetime").and_then(|v| v.as_str()))
-                            .and_then(|s| parse_iso_datetime_bounds_ns(s).ok())
-                            .and_then(|(lo, _)| i64::try_from(lo.div_euclid(NS_PER_SEC)).ok())
-                    })
-                    .unwrap_or((features.len() - i) as i64);
-                let dt = extract_json_datetime_interval(feat);
+                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                    .unwrap_or(i64::MIN);
                 entries.push((
                     SceneEntry {
                         uri,
@@ -663,34 +715,16 @@ fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
         return Some(u.to_string());
     }
     let assets = feat.get("assets")?.as_object()?;
-    for preferred in ["visual", "data", "image", "cog", "B04"] {
-        if let Some(href) = assets
-            .get(preferred)
-            .and_then(|a| a.get("href"))
-            .and_then(|v| v.as_str())
-        {
-            return Some(href.to_string());
-        }
-    }
-    for asset in assets.values() {
-        let Some(href) = asset.get("href").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let is_tiff_mime = asset
-            .get("type")
-            .and_then(|v| v.as_str())
-            .is_some_and(|t| {
-                let tl = t.to_ascii_lowercase();
-                tl.contains("geotiff") || tl.contains("image/tiff")
-            });
-        let path_part = href.split(['?', '#']).next().unwrap_or(href).to_ascii_lowercase();
-        if is_tiff_mime || path_part.ends_with(".tif") || path_part.ends_with(".tiff") {
-            return Some(href.to_string());
-        }
-    }
-    assets
-        .values()
-        .find_map(|a| a.get("href").and_then(|v| v.as_str()).map(|s| s.to_string()))
+    let mut entries: Vec<(&str, &str, Option<&str>)> = assets
+        .iter()
+        .filter_map(|(k, v)| {
+            let href = v.get("href").and_then(|h| h.as_str())?;
+            let mime = v.get("type").and_then(|t| t.as_str());
+            Some((k.as_str(), href, mime))
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(k, _, _)| k);
+    select_primary_asset_href(&entries).map(str::to_string)
 }
 
 /// Encode an XYZ WebMercator tile `(z, x, y)` into a Bing/Mercantile quadkey string.

@@ -12,7 +12,8 @@
 //! [`CatalogScene`]s, enforces `cogzilla_io::check_uri_allowed` + remote-local SSRF guards
 //! on every manifest/partition/asset URI, and stops scanning once pixel [`Coverage`] is full.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +100,40 @@ struct QueryCacheKey {
     epoch: u64,
 }
 
+struct SortedSceneCandidate {
+    ts_ns: Option<i128>,
+    seq: usize,
+    scene: CatalogScene,
+    polys: Option<Vec<Polygon>>,
+}
+
+impl SortedSceneCandidate {
+    #[inline]
+    fn order_key(&self) -> (Reverse<Option<i128>>, usize) {
+        (Reverse(self.ts_ns), self.seq)
+    }
+}
+
+impl PartialEq for SortedSceneCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.order_key() == other.order_key()
+    }
+}
+
+impl Eq for SortedSceneCandidate {}
+
+impl PartialOrd for SortedSceneCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SortedSceneCandidate {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
 struct BoundedQueryCache {
     order: VecDeque<QueryCacheKey>,
     map: HashMap<QueryCacheKey, Vec<CatalogScene>>,
@@ -147,6 +182,8 @@ struct OpenedPartition {
     rg_stats: Vec<Option<RowGroupBboxStat>>,
     geometry_leaf: Option<usize>,
     datetime_leaf: Option<usize>,
+    start_datetime_leaf: Option<usize>,
+    end_datetime_leaf: Option<usize>,
     collection_leaf: Option<usize>,
     id_leaf: Option<usize>,
     asset_schema: AssetSchema,
@@ -310,6 +347,14 @@ async fn open_parquet_partition(
         .leaf_by_path(&["datetime"])
         .or_else(|| meta.leaf_by_path(&["properties", "datetime"]))
         .map(|l| l.leaf_index);
+    let start_datetime_leaf = meta
+        .leaf_by_path(&["start_datetime"])
+        .or_else(|| meta.leaf_by_path(&["properties", "start_datetime"]))
+        .map(|l| l.leaf_index);
+    let end_datetime_leaf = meta
+        .leaf_by_path(&["end_datetime"])
+        .or_else(|| meta.leaf_by_path(&["properties", "end_datetime"]))
+        .map(|l| l.leaf_index);
     let collection_leaf = meta
         .leaf_by_path(&["collection"])
         .or_else(|| meta.leaf_by_path(&["properties", "collection"]))
@@ -348,6 +393,8 @@ async fn open_parquet_partition(
         rg_stats,
         geometry_leaf,
         datetime_leaf,
+        start_datetime_leaf,
+        end_datetime_leaf,
         collection_leaf,
         id_leaf,
         asset_schema,
@@ -715,45 +762,94 @@ impl GeoparquetCatalog {
 
         // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
         let opened_parts = open_partitions_bounded(self, &surviving_parts).await?;
-        for part in opened_parts {
-            let rg_indices = surviving_rgs_in_partition(
-                &part,
-                wgs84_bbox,
-                dt_range,
-                &eff_collections,
-                cql_filter.as_ref(),
-            );
-            for rg_idx in rg_indices {
-                let rows = self
-                    .scan_row_group(
-                        &part,
-                        rg_idx,
-                        wgs84_bbox,
-                        dt_range,
-                        &eff_collections,
-                        cql_filter.as_ref(),
-                        &extra_props,
-                        &eff_assets,
-                        eff_sort_by_datetime,
-                    )
-                    .await?;
-                for row in rows {
-                    collected.push(row);
-                    if collected.len() >= eff_scan_limit * 4 {
-                        break;
+        if eff_sort_by_datetime {
+            // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
+            // so the newest scene is never missed regardless of row order.
+            let heap_cap = if cover.is_some() {
+                eff_scan_limit.saturating_mul(4).max(eff_scan_limit)
+            } else {
+                eff_scan_limit
+            };
+            let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
+            let mut seq: usize = 0;
+
+            for part in opened_parts {
+                let rg_indices = surviving_rgs_in_partition(
+                    &part,
+                    wgs84_bbox,
+                    dt_range,
+                    &eff_collections,
+                    cql_filter.as_ref(),
+                );
+                for rg_idx in rg_indices {
+                    let rows = self
+                        .scan_row_group(
+                            &part,
+                            rg_idx,
+                            wgs84_bbox,
+                            dt_range,
+                            &eff_collections,
+                            cql_filter.as_ref(),
+                            &extra_props,
+                            &eff_assets,
+                            true,
+                        )
+                        .await?;
+                    for (ts_ns, scene, polys) in rows {
+                        let cand = SortedSceneCandidate {
+                            ts_ns,
+                            seq,
+                            scene,
+                            polys,
+                        };
+                        seq += 1;
+                        if top_k.len() < heap_cap {
+                            top_k.push(cand);
+                        } else if let Some(mut worst) = top_k.peek_mut()
+                            && cand < *worst
+                        {
+                            *worst = cand;
+                        }
                     }
                 }
-                if collected.len() >= eff_scan_limit * 4 {
-                    break;
+            }
+
+            collected = top_k
+                .into_sorted_vec()
+                .into_iter()
+                .map(|c| (c.ts_ns, c.scene, c.polys))
+                .collect();
+        } else {
+            'unsorted: for part in opened_parts {
+                let rg_indices = surviving_rgs_in_partition(
+                    &part,
+                    wgs84_bbox,
+                    dt_range,
+                    &eff_collections,
+                    cql_filter.as_ref(),
+                );
+                for rg_idx in rg_indices {
+                    let rows = self
+                        .scan_row_group(
+                            &part,
+                            rg_idx,
+                            wgs84_bbox,
+                            dt_range,
+                            &eff_collections,
+                            cql_filter.as_ref(),
+                            &extra_props,
+                            &eff_assets,
+                            false,
+                        )
+                        .await?;
+                    for row in rows {
+                        collected.push(row);
+                        if collected.len() >= eff_scan_limit {
+                            break 'unsorted;
+                        }
+                    }
                 }
             }
-            if collected.len() >= eff_scan_limit * 4 {
-                break;
-            }
-        }
-
-        if eff_sort_by_datetime {
-            collected.sort_by_key(|b| std::cmp::Reverse(b.0));
         }
 
         let mut out = Vec::new();
@@ -811,10 +907,16 @@ impl GeoparquetCatalog {
             leaf_indices.push(il);
         }
         let project_datetime = need_datetime || dt_range.is_some();
-        if project_datetime
-            && let Some(dl) = part.datetime_leaf
-        {
-            leaf_indices.push(dl);
+        if project_datetime {
+            if let Some(dl) = part.datetime_leaf {
+                leaf_indices.push(dl);
+            }
+            if let Some(sl) = part.start_datetime_leaf {
+                leaf_indices.push(sl);
+            }
+            if let Some(el) = part.end_datetime_leaf {
+                leaf_indices.push(el);
+            }
         }
         if !collections.is_empty()
             && let Some(cl) = part.collection_leaf
@@ -934,16 +1036,54 @@ impl GeoparquetCatalog {
             None => vec![None; n_rows],
         };
 
-        let datetimes_ns: Vec<Option<i128>> = if project_datetime {
-            match part
+        let datetime_intervals: Vec<Option<(i128, i128)>> = if project_datetime {
+            let primary = match part
                 .datetime_leaf
                 .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
             {
                 Some((li, dc)) => {
                     let leaf = &part.meta.leaves[li];
-                    decode_datetime_ns_column(dc, leaf, n_rows).map_err(parse_err)?
+                    decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?
                 }
                 None => vec![None; n_rows],
+            };
+            let starts = match part
+                .start_datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
+                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
+                }
+                None => None,
+            };
+            let ends = match part
+                .end_datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
+                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
+                }
+                None => None,
+            };
+            if starts.is_none() && ends.is_none() {
+                primary
+            } else {
+                (0..n_rows)
+                    .map(|row| {
+                        primary.get(row).copied().flatten().or_else(|| {
+                            let s = starts.as_ref().and_then(|v| v.get(row).copied().flatten());
+                            let e = ends.as_ref().and_then(|v| v.get(row).copied().flatten());
+                            match (s, e) {
+                                (Some((s_lo, _)), Some((_, e_hi))) => Some((s_lo, e_hi.max(s_lo))),
+                                (Some(s_iv), None) => Some(s_iv),
+                                (None, Some(e_iv)) => Some(e_iv),
+                                (None, None) => None,
+                            }
+                        })
+                    })
+                    .collect()
             }
         } else {
             vec![None; n_rows]
@@ -975,10 +1115,10 @@ impl GeoparquetCatalog {
             }
 
             if let Some(q_dt) = dt_range {
-                let Some(ts_ns) = datetimes_ns.get(row).copied().flatten() else {
+                let Some(iv) = datetime_intervals.get(row).copied().flatten() else {
                     continue;
                 };
-                if !q_dt.contains_instant(ts_ns) {
+                if !q_dt.intersects(iv) {
                     continue;
                 }
             }
@@ -1057,7 +1197,12 @@ impl GeoparquetCatalog {
                 bbox_wgs84: row_bbox,
                 assets: assets_map.clone(),
             };
-            out.push((datetimes_ns.get(row).copied().flatten(), scene, polys));
+            let sort_ts = datetime_intervals
+                .get(row)
+                .copied()
+                .flatten()
+                .map(|(lo, _)| lo);
+            out.push((sort_ts, scene, polys));
         }
 
         Ok(out)
@@ -1309,10 +1454,18 @@ fn surviving_rgs_in_partition(
                     st,
                     rg.num_rows,
                 );
-                if let Some(PropertyBound::TimestampNs(lo, hi)) = summary.bound
-                    && !q_dt.intersects((lo, hi))
+                let has_fallback_cols =
+                    part.start_datetime_leaf.is_some() || part.end_datetime_leaf.is_some();
+                let datetime_has_no_nulls = summary.null_count == Some(0);
+                if (!has_fallback_cols || datetime_has_no_nulls)
+                    && let Some(PropertyBound::TimestampNs(lo, mut hi)) = summary.bound
                 {
-                    return None;
+                    if part.meta.leaves[dl].is_date() {
+                        hi += NS_PER_DAY - 1;
+                    }
+                    if !q_dt.intersects((lo, hi)) {
+                        return None;
+                    }
                 }
             }
             if let Some(filter) = cql_filter {
@@ -2142,17 +2295,27 @@ fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, CatalogError>
     ))
 }
 
-fn decode_datetime_ns_column(
+fn parse_datetime_interval_str(s: &str) -> Option<(i128, i128)> {
+    let r = DatetimeRange::parse(s).ok()?;
+    match (r.start_ns, r.end_ns) {
+        (Some(lo), Some(hi)) => Some((lo, hi.max(lo))),
+        (Some(lo), None) => Some((lo, lo)),
+        (None, Some(hi)) => Some((hi, hi)),
+        (None, None) => None,
+    }
+}
+
+fn decode_datetime_intervals_column(
     dc: DecodedColumn,
     leaf: &cogzilla_parquet::LeafColumn,
     n_rows: usize,
-) -> Result<Vec<Option<i128>>, cogzilla_parquet::ParquetError> {
+) -> Result<Vec<Option<(i128, i128)>>, cogzilla_parquet::ParquetError> {
     match dc.values {
         TypedValues::ByteArray(_) => {
             let strs = dc.into_flat_strings()?;
             Ok(strs
                 .into_iter()
-                .map(|s| s.and_then(|v| parse_rfc3339_to_utc_ns(&v).map(|(ns, _)| ns)))
+                .map(|s| s.and_then(|v| parse_datetime_interval_str(&v)))
                 .collect())
         }
         TypedValues::Int64(_) | TypedValues::Int32(_) => {
@@ -2164,20 +2327,23 @@ fn decode_datetime_ns_column(
                 .map(|v| {
                     v.map(|n| {
                         if let Some((unit, _)) = unit_opt {
-                            scale_ts_to_ns(n, unit)
+                            let ns = scale_ts_to_ns(n, unit);
+                            (ns, ns)
                         } else if is_date {
-                            (n as i128) * NS_PER_DAY
+                            let start = (n as i128) * NS_PER_DAY;
+                            (start, start + NS_PER_DAY - 1)
                         } else {
                             // Heuristic fallback for untagged legacy epoch integers:
                             // >= 1e16 -> ns, >= 1e13 -> us, else ms.
                             let abs = n.unsigned_abs();
-                            if abs >= 10_000_000_000_000_000 {
+                            let ns = if abs >= 10_000_000_000_000_000 {
                                 n as i128
                             } else if abs >= 10_000_000_000_000 {
                                 (n as i128) * 1_000
                             } else {
                                 (n as i128) * 1_000_000
-                            }
+                            };
+                            (ns, ns)
                         }
                     })
                 })
@@ -3854,6 +4020,601 @@ mod tests {
             .await
             .unwrap();
         assert!(uris_miss.is_empty(), "expected empty, got {uris_miss:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    fn nullable_str_page(vals: &[Option<&str>]) -> (Vec<u8>, usize, usize) {
+        let num_groups = vals.len().div_ceil(8).max(1);
+        let mut def_rle = Vec::with_capacity(1 + num_groups);
+        def_rle.push(((num_groups as u8) << 1) | 1);
+        for g in 0..num_groups {
+            let mut byte = 0u8;
+            for b in 0..8 {
+                let idx = g * 8 + b;
+                if idx < vals.len() && vals[idx].is_some() {
+                    byte |= 1 << b;
+                }
+            }
+            def_rle.push(byte);
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&def_rle);
+        for s in vals.iter().flatten() {
+            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            raw.extend_from_slice(s.as_bytes());
+        }
+        let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
+        wrap_v1(vals.len(), &raw, &comp)
+    }
+
+    struct ParityRow<'a> {
+        id: &'a str,
+        bbox: [f64; 4],
+        datetime: Option<&'a str>,
+        start_datetime: Option<&'a str>,
+        end_datetime: Option<&'a str>,
+        assets_json: &'a str,
+    }
+
+    fn build_parity_stac_geoparquet(row_groups: &[Vec<ParityRow<'_>>]) -> Vec<u8> {
+        let mut pfile = Vec::from(*PARQUET_MAGIC);
+        struct ColOut {
+            pt: PhysicalType,
+            path: Vec<&'static str>,
+            off: i64,
+            uncomp: usize,
+            comp: usize,
+            nvals: usize,
+            min_v: Option<Vec<u8>>,
+            max_v: Option<Vec<u8>>,
+        }
+        let mut all_rg_cols: Vec<(usize, Vec<ColOut>)> = Vec::with_capacity(row_groups.len());
+        let mut total_rows = 0i64;
+        let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+
+        for rg_rows in row_groups {
+            let n = rg_rows.len();
+            total_rows += n as i64;
+            let mut cols = Vec::new();
+            let mut xmins = Vec::with_capacity(n);
+            let mut ymins = Vec::with_capacity(n);
+            let mut xmaxs = Vec::with_capacity(n);
+            let mut ymaxs = Vec::with_capacity(n);
+            let mut ids = Vec::with_capacity(n);
+            let mut dts = Vec::with_capacity(n);
+            let mut starts = Vec::with_capacity(n);
+            let mut ends = Vec::with_capacity(n);
+            let mut assets = Vec::with_capacity(n);
+
+            for r in rg_rows {
+                overall_bbox[0] = overall_bbox[0].min(r.bbox[0]);
+                overall_bbox[1] = overall_bbox[1].min(r.bbox[1]);
+                overall_bbox[2] = overall_bbox[2].max(r.bbox[2]);
+                overall_bbox[3] = overall_bbox[3].max(r.bbox[3]);
+                xmins.push(r.bbox[0]);
+                ymins.push(r.bbox[1]);
+                xmaxs.push(r.bbox[2]);
+                ymaxs.push(r.bbox[3]);
+                ids.push(r.id);
+                dts.push(r.datetime);
+                starts.push(r.start_datetime);
+                ends.push(r.end_datetime);
+                assets.push(r.assets_json);
+            }
+
+            for (name, vals) in [
+                ("xmin", &xmins),
+                ("ymin", &ymins),
+                ("xmax", &xmaxs),
+                ("ymax", &ymaxs),
+            ] {
+                let off = pfile.len() as i64;
+                let (pg, u, c) = req_f64_page(vals);
+                pfile.extend_from_slice(&pg);
+                let lo = vals.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                cols.push(ColOut {
+                    pt: PhysicalType::Double,
+                    path: vec!["bbox", name],
+                    off,
+                    uncomp: u,
+                    comp: c,
+                    nvals: n,
+                    min_v: Some(lo.to_le_bytes().to_vec()),
+                    max_v: Some(hi.to_le_bytes().to_vec()),
+                });
+            }
+
+            for (name, vals) in [("id", &ids), ("assets", &assets)] {
+                let off = pfile.len() as i64;
+                let (pg, u, c) = req_str_page(vals);
+                pfile.extend_from_slice(&pg);
+                cols.push(ColOut {
+                    pt: PhysicalType::ByteArray,
+                    path: vec![name],
+                    off,
+                    uncomp: u,
+                    comp: c,
+                    nvals: n,
+                    min_v: None,
+                    max_v: None,
+                });
+            }
+
+            for (name, vals) in [
+                ("datetime", &dts),
+                ("start_datetime", &starts),
+                ("end_datetime", &ends),
+            ] {
+                let off = pfile.len() as i64;
+                let (pg, u, c) = nullable_str_page(vals);
+                pfile.extend_from_slice(&pg);
+                cols.push(ColOut {
+                    pt: PhysicalType::ByteArray,
+                    path: vec![name],
+                    off,
+                    uncomp: u,
+                    comp: c,
+                    nvals: n,
+                    min_v: None,
+                    max_v: None,
+                });
+            }
+
+            all_rg_cols.push((n, cols));
+        }
+
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        // 11 schema elements: root, bbox(4), id, assets, datetime, start_datetime, end_datetime
+        fmd.write_list_header(CompactType::Struct, 11);
+        let write_group = |w: &mut CompactWriter, name: &str, rep: Repetition, kids: i32| {
+            let mut l = 0;
+            w.write_i32_field(&mut l, 3, rep as i32);
+            w.write_str_field(&mut l, 4, name);
+            w.write_i32_field(&mut l, 5, kids);
+            w.write_stop();
+        };
+        let write_leaf = |w: &mut CompactWriter, pt: PhysicalType, rep: Repetition, name: &str| {
+            let mut l = 0;
+            w.write_i32_field(&mut l, 1, pt as i32);
+            w.write_i32_field(&mut l, 3, rep as i32);
+            w.write_str_field(&mut l, 4, name);
+            w.write_stop();
+        };
+        write_group(&mut fmd, "schema", Repetition::Required, 6);
+        write_group(&mut fmd, "bbox", Repetition::Required, 4);
+        for c in ["xmin", "ymin", "xmax", "ymax"] {
+            write_leaf(&mut fmd, PhysicalType::Double, Repetition::Required, c);
+        }
+        write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Required, "id");
+        write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Required, "assets");
+        write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "datetime");
+        write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "start_datetime");
+        write_leaf(&mut fmd, PhysicalType::ByteArray, Repetition::Optional, "end_datetime");
+
+        fmd.write_i64_field(&mut fl, 3, total_rows);
+
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
+        for (nrows, cols) in &all_rg_cols {
+            let mut rl = 0;
+            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+            fmd.write_list_header(CompactType::Struct, cols.len());
+            for c in cols {
+                let mut cl = 0;
+                fmd.write_i64_field(&mut cl, 2, c.off);
+                fmd.write_field_hdr(&mut cl, 3, CompactType::Struct);
+                let mut ml = 0;
+                fmd.write_i32_field(&mut ml, 1, c.pt as i32);
+                fmd.write_field_hdr(&mut ml, 2, CompactType::List);
+                fmd.write_list_header(CompactType::I32, 1);
+                fmd.write_i32(Encoding::Plain as i32);
+                fmd.write_field_hdr(&mut ml, 3, CompactType::List);
+                fmd.write_list_header(CompactType::Binary, c.path.len());
+                for seg in &c.path {
+                    fmd.write_binary(seg.as_bytes());
+                }
+                fmd.write_i32_field(&mut ml, 4, CompressionCodec::Zstd as i32);
+                fmd.write_i64_field(&mut ml, 5, c.nvals as i64);
+                fmd.write_i64_field(&mut ml, 6, c.uncomp as i64);
+                fmd.write_i64_field(&mut ml, 7, c.comp as i64);
+                fmd.write_i64_field(&mut ml, 9, c.off);
+                if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
+                    fmd.write_field_hdr(&mut ml, 12, CompactType::Struct);
+                    let mut sl = 0;
+                    fmd.write_binary_field(&mut sl, 5, mx);
+                    fmd.write_binary_field(&mut sl, 6, mn);
+                    fmd.write_stop();
+                }
+                fmd.write_stop();
+                fmd.write_stop();
+            }
+            fmd.write_i64_field(&mut rl, 2, 1024);
+            fmd.write_i64_field(&mut rl, 3, *nrows as i64);
+            fmd.write_stop();
+        }
+
+        let geo = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "bbox": overall_bbox,
+                    "covering": { "bbox": {
+                        "xmin": ["bbox", "xmin"], "ymin": ["bbox", "ymin"],
+                        "xmax": ["bbox", "xmax"], "ymax": ["bbox", "ymax"]
+                    }}
+                }
+            }
+        })
+        .to_string();
+        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut kl = 0;
+        fmd.write_str_field(&mut kl, 1, "geo");
+        fmd.write_str_field(&mut kl, 2, &geo);
+        fmd.write_stop();
+
+        fmd.write_field_hdr(&mut fl, 7, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 9);
+        for _ in 0..9 {
+            let mut ol = 0;
+            fmd.write_field_hdr(&mut ol, 1, CompactType::Struct);
+            fmd.write_stop();
+            fmd.write_stop();
+        }
+        fmd.write_stop();
+
+        pfile.extend_from_slice(&fmd.buf);
+        pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+        pfile.extend_from_slice(PARQUET_MAGIC);
+        pfile
+    }
+
+    #[tokio::test]
+    async fn json_and_geoparquet_backend_parity_assets_utc_order_and_datetime_filters() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cogzilla_backend_parity_934_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let bbox_wgs = [-122.5, 37.5, -122.1, 37.9];
+        let bbox_3857 = crate::catalog::wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+        let io = Arc::new(CogStore::new(4 * 1024 * 1024));
+
+        // 1) Asset priority parity: {rendered_preview: png, analytic: tif} selects analytic.tif in BOTH backends.
+        let assets_preview_vs_tif = serde_json::json!({
+            "rendered_preview": { "href": "https://cdn.example/preview.png", "type": "image/png" },
+            "analytic": { "href": "https://cdn.example/analytic.tif", "type": "image/tiff; application=geotiff" }
+        })
+        .to_string();
+        let fc_assets = format!(
+            r#"{{
+                "type": "FeatureCollection",
+                "features": [{{
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": {{ "datetime": "2024-06-15T12:00:00Z" }},
+                    "assets": {assets_preview_vs_tif}
+                }}]
+            }}"#
+        );
+        let json_cat_assets = crate::InMemoryCatalog::from_json_str(&fc_assets).unwrap();
+        let pq_assets = tmp_dir.join("assets.parquet");
+        std::fs::write(
+            &pq_assets,
+            build_parity_stac_geoparquet(&[vec![ParityRow {
+                id: "s1",
+                bbox: bbox_wgs,
+                datetime: Some("2024-06-15T12:00:00Z"),
+                start_datetime: None,
+                end_datetime: None,
+                assets_json: &assets_preview_vs_tif,
+            }]]),
+        )
+        .unwrap();
+        let gp_cat_assets = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            pq_assets.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        let json_hrefs = json_cat_assets
+            .query_bbox_3857_async(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3], None)
+            .await
+            .unwrap();
+        let gp_hrefs = gp_cat_assets
+            .query_bbox_3857_async(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3], None)
+            .await
+            .unwrap();
+        assert_eq!(json_hrefs, vec!["https://cdn.example/analytic.tif"]);
+        assert_eq!(gp_hrefs, json_hrefs);
+
+        // 2) UTC-timestamp ranking parity:
+        //    2024-06-01T10:00:00+02:00 (08:00Z) vs 2024-06-01T09:00:00Z -> newest is 09:00Z in BOTH backends.
+        let assets_tz = r#"{"visual":{"href":"https://cdn.example/tz_0800z.tif"}}"#;
+        let assets_utc = r#"{"visual":{"href":"https://cdn.example/utc_0900z.tif"}}"#;
+        let fc_utc = format!(
+            r#"{{
+                "type": "FeatureCollection",
+                "features": [
+                    {{
+                        "type": "Feature",
+                        "bbox": [-122.5, 37.5, -122.1, 37.9],
+                        "properties": {{ "datetime": "2024-06-01T10:00:00+02:00" }},
+                        "assets": {assets_tz}
+                    }},
+                    {{
+                        "type": "Feature",
+                        "bbox": [-122.5, 37.5, -122.1, 37.9],
+                        "properties": {{ "datetime": "2024-06-01T09:00:00Z" }},
+                        "assets": {assets_utc}
+                    }}
+                ]
+            }}"#
+        );
+        let json_cat_utc = crate::InMemoryCatalog::from_json_str(&fc_utc).unwrap();
+        let pq_utc = tmp_dir.join("utc_order.parquet");
+        std::fs::write(
+            &pq_utc,
+            build_parity_stac_geoparquet(&[vec![
+                ParityRow {
+                    id: "tz",
+                    bbox: bbox_wgs,
+                    datetime: Some("2024-06-01T10:00:00+02:00"),
+                    start_datetime: None,
+                    end_datetime: None,
+                    assets_json: assets_tz,
+                },
+                ParityRow {
+                    id: "utc",
+                    bbox: bbox_wgs,
+                    datetime: Some("2024-06-01T09:00:00Z"),
+                    start_datetime: None,
+                    end_datetime: None,
+                    assets_json: assets_utc,
+                },
+            ]]),
+        )
+        .unwrap();
+        let gp_cat_utc = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            pq_utc.to_string_lossy().to_string(),
+            GeoparquetOptions {
+                sort_by_datetime: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let json_utc_hits = json_cat_utc.query_bbox_3857(
+            bbox_3857[0],
+            bbox_3857[1],
+            bbox_3857[2],
+            bbox_3857[3],
+        );
+        let gp_utc_scenes = gp_cat_utc
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857,
+                sort_by_datetime: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let gp_utc_hits: Vec<String> = gp_utc_scenes
+            .iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        assert_eq!(
+            json_utc_hits,
+            vec![
+                "https://cdn.example/utc_0900z.tif".to_string(),
+                "https://cdn.example/tz_0800z.tif".to_string(),
+            ]
+        );
+        // GeoParquet coverage early-exits after the newest scene covers the tile, so verify
+        // newest scene is first and matches JSON's newest scene.
+        assert_eq!(gp_utc_hits[0], json_utc_hits[0]);
+
+        // 3) Partial datetime filter (`datetime=2024-06`) & `start_datetime`/`end_datetime` fallback
+        //    when `datetime` is null match identically between JSON and GeoParquet.
+        let assets_may = r#"{"visual":{"href":"https://cdn.example/may.tif"}}"#;
+        let assets_june_range = r#"{"visual":{"href":"https://cdn.example/june_range.tif"}}"#;
+        let assets_june_partial = r#"{"visual":{"href":"https://cdn.example/june_partial.tif"}}"#;
+        let fc_dt = format!(
+            r#"{{
+                "type": "FeatureCollection",
+                "features": [
+                    {{
+                        "type": "Feature",
+                        "bbox": [-122.5, 37.5, -122.1, 37.9],
+                        "properties": {{ "datetime": "2024-05-15T12:00:00Z" }},
+                        "assets": {assets_may}
+                    }},
+                    {{
+                        "type": "Feature",
+                        "bbox": [-122.5, 37.5, -122.1, 37.9],
+                        "properties": {{
+                            "datetime": null,
+                            "start_datetime": "2024-06-10T00:00:00Z",
+                            "end_datetime": "2024-06-20T00:00:00Z"
+                        }},
+                        "assets": {assets_june_range}
+                    }},
+                    {{
+                        "type": "Feature",
+                        "bbox": [-122.5, 37.5, -122.1, 37.9],
+                        "properties": {{ "datetime": "2024-06" }},
+                        "assets": {assets_june_partial}
+                    }}
+                ]
+            }}"#
+        );
+        let json_cat_dt = crate::InMemoryCatalog::from_json_str(&fc_dt).unwrap();
+        let pq_dt = tmp_dir.join("dt_parity.parquet");
+        std::fs::write(
+            &pq_dt,
+            build_parity_stac_geoparquet(&[vec![
+                ParityRow {
+                    id: "may",
+                    bbox: bbox_wgs,
+                    datetime: Some("2024-05-15T12:00:00Z"),
+                    start_datetime: None,
+                    end_datetime: None,
+                    assets_json: assets_may,
+                },
+                ParityRow {
+                    id: "june_range",
+                    bbox: bbox_wgs,
+                    datetime: None,
+                    start_datetime: Some("2024-06-10T00:00:00Z"),
+                    end_datetime: Some("2024-06-20T00:00:00Z"),
+                    assets_json: assets_june_range,
+                },
+                ParityRow {
+                    id: "june_partial",
+                    bbox: bbox_wgs,
+                    datetime: Some("2024-06"),
+                    start_datetime: None,
+                    end_datetime: None,
+                    assets_json: assets_june_partial,
+                },
+            ]]),
+        )
+        .unwrap();
+        let gp_cat_dt = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            pq_dt.to_string_lossy().to_string(),
+            GeoparquetOptions {
+                sort_by_datetime: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let q_june = CatalogQuery {
+            bbox_3857,
+            datetime: Some("2024-06".into()),
+            sort_by_datetime: Some(true),
+            ..Default::default()
+        };
+        let json_june: Vec<String> = json_cat_dt
+            .query_scenes_3857_async(&q_june)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        let gp_june: Vec<String> = gp_cat_dt
+            .query_scenes_3857_async(&q_june)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        // Both exclude May; june_range (2024-06-10) ranks ahead of june_partial (2024-06-01).
+        assert_eq!(
+            json_june,
+            vec![
+                "https://cdn.example/june_range.tif".to_string(),
+                "https://cdn.example/june_partial.tif".to_string(),
+            ]
+        );
+        assert_eq!(gp_june[0], json_june[0]);
+
+        // Also test a narrow window hitting ONLY the start_datetime/end_datetime fallback scene.
+        let q_mid_june = CatalogQuery {
+            bbox_3857,
+            datetime: Some("2024-06-15T00:00:00Z".into()),
+            sort_by_datetime: Some(true),
+            ..Default::default()
+        };
+        let json_mid: Vec<String> = json_cat_dt
+            .query_scenes_3857_async(&q_mid_june)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        let gp_mid: Vec<String> = gp_cat_dt
+            .query_scenes_3857_async(&q_mid_june)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| s.primary_href().map(str::to_string))
+            .collect();
+        assert_eq!(json_mid[0], "https://cdn.example/june_range.tif");
+        assert_eq!(gp_mid[0], json_mid[0]);
+
+        // 4) GeoParquet sorted scan MUST NOT truncate at scan_limit * 4 before sorting:
+        //    place 12 matching rows across 3 row groups with scan_limit = 2, where the newest
+        //    scene is the 12th row (index 11 > 2 * 4 = 8).
+        let mut rg0 = Vec::new();
+        let mut rg1 = Vec::new();
+        let mut rg2 = Vec::new();
+        let owned_ids: Vec<String> = (0..12).map(|i| format!("row_{i:02}")).collect();
+        let owned_dts: Vec<String> = (0..12)
+            .map(|i| format!("2024-06-{:02}T12:00:00Z", i + 1))
+            .collect();
+        let owned_assets: Vec<String> = (0..12)
+            .map(|i| format!(r#"{{"visual":{{"href":"https://cdn.example/row_{i:02}.tif"}}}}"#))
+            .collect();
+        for i in 0..12 {
+            let row = ParityRow {
+                id: &owned_ids[i],
+                bbox: bbox_wgs,
+                datetime: Some(&owned_dts[i]),
+                start_datetime: None,
+                end_datetime: None,
+                assets_json: &owned_assets[i],
+            };
+            if i < 4 {
+                rg0.push(row);
+            } else if i < 8 {
+                rg1.push(row);
+            } else {
+                rg2.push(row);
+            }
+        }
+        let pq_topk = tmp_dir.join("topk_sorted.parquet");
+        std::fs::write(&pq_topk, build_parity_stac_geoparquet(&[rg0, rg1, rg2])).unwrap();
+        let gp_cat_topk = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            pq_topk.to_string_lossy().to_string(),
+            GeoparquetOptions {
+                scan_limit: 2,
+                sort_by_datetime: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let topk_scenes = gp_cat_topk
+            .query_scenes_3857_async(&CatalogQuery {
+                bbox_3857,
+                scan_limit: Some(2),
+                sort_by_datetime: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            topk_scenes[0].primary_href(),
+            Some("https://cdn.example/row_11.tif"),
+            "newest scene past scan_limit*4 must never be missed"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
