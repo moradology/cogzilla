@@ -2,7 +2,11 @@
 name = "cogzilla-proj"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-unsafe coordinate reference system (CRS), EPSG, ellipsoid, geodesic, Web Mercator, and RPC projection engine"
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }

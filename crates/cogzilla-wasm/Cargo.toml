@@ -2,7 +2,10 @@
 name = "cogzilla-wasm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 description = "Serverless browser/WASM Cloud Optimized GeoTIFF and Zarr tile renderer powered by cogzilla-tiler"
 
 [lib]

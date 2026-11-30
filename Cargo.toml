@@ -27,7 +27,10 @@ members = [
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
+repository = "https://github.com/moradology/cogzilla"
+homepage = "https://github.com/moradology/cogzilla"
 
 [workspace.lints.clippy]
 # SIMD kernels, raster resamplers, and multi-band tile helpers routinely take

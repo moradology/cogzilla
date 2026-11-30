@@ -2,7 +2,11 @@
 name = "cogzilla-tiff"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-unsafe Cloud Optimized GeoTIFF (COG), BigTIFF, GeoKeys, GCP, and RPC metadata parser"
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }

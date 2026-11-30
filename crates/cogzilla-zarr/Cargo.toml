@@ -2,7 +2,11 @@
 name = "cogzilla-zarr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
 
 [features]
 default = ["c-codecs"]

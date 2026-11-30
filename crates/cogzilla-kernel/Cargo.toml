@@ -2,7 +2,11 @@
 name = "cogzilla-kernel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SIMD raster resampling, band math expression VM, colormaps, terrain algorithms, and fast tile encoders"
 
 [features]
 default = ["c-codecs", "mozjpeg"]

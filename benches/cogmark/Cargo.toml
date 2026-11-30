@@ -2,7 +2,11 @@
 name = "cogmark"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "End-to-end tile rendering and HTTP serving benchmark harness for cogzilla"
 
 [dependencies]
 cogzilla-tiff = { path = "../../crates/cogzilla-tiff" }
