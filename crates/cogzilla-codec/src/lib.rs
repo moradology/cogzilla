@@ -152,14 +152,18 @@ pub fn compress_zstd_into(src: &[u8], level: i32, out: &mut Vec<u8>) -> Result<(
             if st.zstd_cctx.is_null() {
                 // SAFETY: allocates a ZSTD_CCtx or returns null on OOM.
                 let ctx = unsafe { zstd_sys::ZSTD_createCCtx() };
-                assert!(!ctx.is_null(), "failed to allocate ZSTD_CCtx");
+                if ctx.is_null() {
+                    return Err(CodecError::ZstdHeader("failed to allocate ZSTD_CCtx"));
+                }
                 st.zstd_cctx = ctx;
             }
             run(st.zstd_cctx)
         } else {
             // SAFETY: re-entrant fallback allocates and frees a local ZSTD_CCtx.
             let ctx = unsafe { zstd_sys::ZSTD_createCCtx() };
-            assert!(!ctx.is_null(), "failed to allocate ZSTD_CCtx");
+            if ctx.is_null() {
+                return Err(CodecError::ZstdHeader("failed to allocate ZSTD_CCtx"));
+            }
             let res = run(ctx);
             unsafe {
                 zstd_sys::ZSTD_freeCCtx(ctx);
@@ -1123,7 +1127,7 @@ pub fn decode_raster_tile(
         img.channels as usize,
         false,
         None,
-    );
+    )?;
     if apply_alpha_mask && img.channels == 4 {
         let alpha_stats = bands[3].stats;
         let has_zero = !alpha_stats.no_nodata || alpha_stats.min <= 0.0;
@@ -1365,7 +1369,7 @@ fn decode_tile_rows_exact_impl(
             Predictor::None,
             recon_nodata,
             recon_nodata_f64,
-        );
+        )?;
         apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
         return Ok(DecodedTile { bands });
     }
@@ -1789,7 +1793,7 @@ fn decode_tile_rows_exact_impl(
             eff_predictor,
             recon_nodata,
             recon_nodata_f64,
-        );
+        )?;
 
         apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
         let mut tile = DecodedTile { bands };
@@ -1980,7 +1984,7 @@ fn reconstruct_bands(
     pred: Predictor,
     recon_nodata: Option<f32>,
     recon_nodata_f64: Option<f64>,
-) -> Vec<DecodedBand> {
+) -> Result<Vec<DecodedBand>, CodecError> {
     let horiz = pred == Predictor::HorizontalInt;
     match (ifd.sample_type, pred, raw) {
         (SampleType::Float32, Predictor::None, r) => predictor::reconstruct_predictor1(

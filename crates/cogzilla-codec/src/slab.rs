@@ -601,7 +601,7 @@ mod tests {
                 prev = val;
             }
         }
-        let bands = reconstruct_u16(&raw_u16, w, h, 1, ByteOrder::Little, true, Some(0.0));
+        let bands = reconstruct_u16(&raw_u16, w, h, 1, ByteOrder::Little, true, Some(0.0)).unwrap();
         assert_eq!(bands.len(), 1);
         assert!(matches!(bands[0].data, BandData::U16 { .. }));
         assert_eq!(bands[0].data.byte_len(), (w * h * 2) as usize); // 2 B/px (2x less than f32)
@@ -615,7 +615,7 @@ mod tests {
         // 16x2 u8 tile with nodata = 255
         let mut raw_u8 = vec![42u8; (w * h) as usize];
         raw_u8[0] = 255;
-        let bands8 = reconstruct_u8(&raw_u8, w, h, 1, false, Some(255.0));
+        let bands8 = reconstruct_u8(&raw_u8, w, h, 1, false, Some(255.0)).unwrap();
         assert!(matches!(bands8[0].data, BandData::U8 { .. }));
         assert_eq!(bands8[0].data.byte_len(), (w * h) as usize); // 1 B/px (4x less than f32)
         assert!(bands8[0].data.get_f32(0).is_nan());
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn chunky_3band_u8_uses_shared_interleaved_rgb_slab() {
         let raw: Vec<u8> = (0..24u8).collect();
-        let bands = crate::predictor::reconstruct_u8(&raw, 4, 2, 3, false, None);
+        let bands = crate::predictor::reconstruct_u8(&raw, 4, 2, 3, false, None).unwrap();
         assert_eq!(bands.len(), 3);
         let ptrs: Vec<*const u8> = bands
             .iter()
@@ -661,7 +661,7 @@ mod tests {
             10, 20, 30, 1, 2, 3, 1, 2, 3, 1, 2, 3,
             5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7,
         ];
-        let b_p2 = crate::predictor::reconstruct_u8(&p2, 4, 2, 3, true, None);
+        let b_p2 = crate::predictor::reconstruct_u8(&p2, 4, 2, 3, true, None).unwrap();
         assert_eq!(b_p2[0].data.get_f32(3), 13.0);
         assert_eq!(b_p2[1].data.get_f32(3), 26.0);
         assert_eq!(b_p2[2].data.get_f32(3), 39.0);
