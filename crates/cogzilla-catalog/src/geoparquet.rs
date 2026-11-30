@@ -20,9 +20,12 @@ use std::sync::{Arc, Mutex};
 
 use cogzilla_io::CogStore;
 use cogzilla_parquet::{
-    DecodedColumn, FileMetaData, FooterParse, PhysicalType, SPECULATIVE_FOOTER_BYTES,
-    TypedValues, decode_column_chunk, parse_file_metadata, parse_footer_from_tail,
+    BboxCols, DecodedColumn, FileMetaData, FooterParse, PhysicalType, RowGroupBboxStat,
+    SPECULATIVE_FOOTER_BYTES, TypedValues, aggregate_rg_bounds, decode_column_chunk,
+    extract_rg_bbox_stat_with_meta, find_bbox_cols, parse_file_metadata, parse_footer_from_tail,
+    parse_geo_metadata,
 };
+pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_proj::mercator_to_lonlat_deg;
 use cogzilla_raster::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
 use cogzilla_zarr::is_local_or_non_remote_uri;
@@ -82,22 +85,6 @@ enum AssetSchema {
     StructHrefs(Vec<(String, usize)>),
     JsonString(usize),
     DirectHref(usize),
-}
-
-#[derive(Debug, Clone, Copy)]
-struct BboxCols {
-    xmin: usize,
-    ymin: usize,
-    xmax: usize,
-    ymax: usize,
-}
-
-#[derive(Debug, Clone)]
-struct RowGroupBboxStat {
-    xmin: f64,
-    ymin: f64,
-    xmax: f64,
-    ymax: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -290,8 +277,23 @@ async fn open_parquet_partition(
         }
     };
 
-    let (bounds_from_geo, covering_bbox, geom_col_name) = parse_geo_metadata(&meta)?;
-    let bbox_cols = find_bbox_cols(&meta, covering_bbox.as_ref());
+    let geo_meta = parse_geo_metadata(&meta)
+        .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
+    let geom_col_name = geo_meta
+        .as_ref()
+        .map(|g| g.primary_column.clone())
+        .unwrap_or_else(|| "geometry".to_string());
+    let primary_geo = geo_meta.as_ref().and_then(|g| g.primary());
+    if let Some(crs) = primary_geo.and_then(|c| c.crs.as_ref())
+        && !crs.is_wgs84()
+    {
+        return Err(CatalogError::BadRequest(format!(
+            "GeoParquet column {geom_col_name:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
+        )));
+    }
+    let bounds_from_geo = primary_geo.and_then(|c| c.bbox);
+    let covering_bbox = primary_geo.and_then(|c| c.covering_bbox.as_ref());
+    let bbox_cols = find_bbox_cols(&meta, covering_bbox);
     let geometry_leaf = meta
         .leaf_by_path(&[geom_col_name.as_str()])
         .filter(|l| l.physical_type == PhysicalType::ByteArray)
@@ -313,7 +315,7 @@ async fn open_parquet_partition(
     let rg_stats: Vec<Option<RowGroupBboxStat>> = meta
         .row_groups
         .iter()
-        .map(|rg| extract_rg_bbox_stat(rg, bbox_cols, &meta))
+        .map(|rg| extract_rg_bbox_stat_with_meta(rg, bbox_cols, &meta))
         .collect();
 
     let bounds_wgs84 = bounds_from_geo.or_else(|| aggregate_rg_bounds(&rg_stats));
@@ -1173,12 +1175,6 @@ impl SceneCatalog for GeoparquetCatalog {
     fn len(&self) -> usize {
         self.total_rows.unwrap_or(self.partitions.len())
     }
-}
-
-pub fn is_geoparquet_path(uri: &str) -> bool {
-    let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
-    let lower = base.to_ascii_lowercase();
-    lower.ends_with(".parquet") || lower.ends_with(".geoparquet") || lower.ends_with(".parq")
 }
 
 /// Returns `true` for URIs that point directly to GeoParquet files, Iceberg `metadata.json`,
@@ -2160,148 +2156,6 @@ fn sum_partition_rows(parts: &[PartitionSource]) -> Option<usize> {
     Some(total)
 }
 
-fn parse_geo_metadata(
-    meta: &FileMetaData,
-) -> Result<(Option<[f64; 4]>, Option<[Vec<String>; 4]>, String), CatalogError> {
-    let Some(geo_raw) = meta.key_value_metadata.get("geo") else {
-        return Ok((None, None, "geometry".to_string()));
-    };
-    let val: Value = serde_json::from_str(geo_raw).map_err(|e| {
-        CatalogError::BadRequest(format!("invalid GeoParquet 'geo' metadata JSON: {e}"))
-    })?;
-    let primary = val
-        .get("primary_column")
-        .and_then(Value::as_str)
-        .unwrap_or("geometry")
-        .to_string();
-
-    let Some(col) = val.get("columns").and_then(|c| c.get(&primary)) else {
-        return Ok((None, None, primary));
-    };
-
-    if let Some(crs) = col.get("crs")
-        && !crs.is_null()
-        && !is_wgs84_crs(crs)
-    {
-        return Err(CatalogError::BadRequest(format!(
-            "GeoParquet column {primary:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
-        )));
-    }
-
-    let bounds = col.get("bbox").and_then(Value::as_array).and_then(|arr| {
-        if arr.len() >= 4 {
-            Some([
-                arr[0].as_f64()?,
-                arr[1].as_f64()?,
-                arr[2].as_f64()?,
-                arr[3].as_f64()?,
-            ])
-        } else {
-            None
-        }
-    });
-
-    let covering = col
-        .get("covering")
-        .and_then(|c| c.get("bbox"))
-        .and_then(Value::as_object)
-        .and_then(|bb| {
-            let get_path = |k: &str| -> Option<Vec<String>> {
-                Some(
-                    bb.get(k)?
-                        .as_array()?
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                )
-            };
-            Some([
-                get_path("xmin")?,
-                get_path("ymin")?,
-                get_path("xmax")?,
-                get_path("ymax")?,
-            ])
-        });
-
-    Ok((bounds, covering, primary))
-}
-
-fn is_wgs84_crs(crs: &Value) -> bool {
-    if let Some(s) = crs.as_str() {
-        let up = s.to_ascii_uppercase();
-        return up.contains("4326") || up.contains("CRS84") || up.contains("WGS 84");
-    }
-    if let Some(id) = crs.get("id") {
-        let auth = id.get("authority").and_then(Value::as_str).unwrap_or("");
-        let code_u64 = id.get("code").and_then(Value::as_u64);
-        let code_str = id.get("code").and_then(Value::as_str).unwrap_or("");
-        if (auth.eq_ignore_ascii_case("EPSG") && code_u64 == Some(4326))
-            || (auth.eq_ignore_ascii_case("OGC") && code_str.eq_ignore_ascii_case("CRS84"))
-        {
-            return true;
-        }
-    }
-    crs.get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|n| {
-            let up = n.to_ascii_uppercase();
-            up.contains("WGS 84") || up.contains("CRS84")
-        })
-}
-
-fn find_bbox_cols(meta: &FileMetaData, covering: Option<&[Vec<String>; 4]>) -> Option<BboxCols> {
-    if let Some(paths) = covering {
-        let find_path = |p: &[String]| {
-            let refs: Vec<&str> = p.iter().map(String::as_str).collect();
-            meta.leaf_by_path(&refs).map(|l| l.leaf_index)
-        };
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            find_path(&paths[0]),
-            find_path(&paths[1]),
-            find_path(&paths[2]),
-            find_path(&paths[3]),
-        ) {
-            return Some(BboxCols {
-                xmin,
-                ymin,
-                xmax,
-                ymax,
-            });
-        }
-    }
-
-    for prefix in ["bbox", "bounds"] {
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            meta.leaf_by_path(&[prefix, "xmin"]),
-            meta.leaf_by_path(&[prefix, "ymin"]),
-            meta.leaf_by_path(&[prefix, "xmax"]),
-            meta.leaf_by_path(&[prefix, "ymax"]),
-        ) {
-            return Some(BboxCols {
-                xmin: xmin.leaf_index,
-                ymin: ymin.leaf_index,
-                xmax: xmax.leaf_index,
-                ymax: ymax.leaf_index,
-            });
-        }
-    }
-
-    if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-        meta.leaf_by_path(&["xmin"]),
-        meta.leaf_by_path(&["ymin"]),
-        meta.leaf_by_path(&["xmax"]),
-        meta.leaf_by_path(&["ymax"]),
-    ) {
-        return Some(BboxCols {
-            xmin: xmin.leaf_index,
-            ymin: ymin.leaf_index,
-            xmax: xmax.leaf_index,
-            ymax: ymax.leaf_index,
-        });
-    }
-    None
-}
-
 fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, CatalogError> {
     // 1) Parquet MAP<STRING, STRUCT<href: STRING, ...>>
     if let (Some(kl), Some(hl)) = (
@@ -2358,45 +2212,6 @@ fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, CatalogError>
         "GeoParquet schema has no recognizable 'assets' (MAP, STRUCT, JSON) or 'href'/'url' column"
             .into(),
     ))
-}
-
-fn extract_rg_bbox_stat(
-    rg: &cogzilla_parquet::RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    meta: &FileMetaData,
-) -> Option<RowGroupBboxStat> {
-    let bb = bbox_cols?;
-    let stat_for = |li: usize| -> Option<(f64, f64)> {
-        let cm = rg.columns.get(li)?.meta_data.as_ref()?;
-        let st = cm.statistics.as_ref()?;
-        let leaf = meta.leaves.get(li)?;
-        st.min_max_f64(leaf, meta.column_order(li))
-    };
-    let (xmin, _) = stat_for(bb.xmin)?;
-    let (ymin, _) = stat_for(bb.ymin)?;
-    let (_, xmax) = stat_for(bb.xmax)?;
-    let (_, ymax) = stat_for(bb.ymax)?;
-    (xmin.is_finite() && ymin.is_finite() && xmax.is_finite() && ymax.is_finite()).then_some(
-        RowGroupBboxStat {
-            xmin,
-            ymin,
-            xmax,
-            ymax,
-        },
-    )
-}
-
-fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
-    for st in stats.iter().flatten() {
-        b[0] = b[0].min(st.xmin);
-        b[1] = b[1].min(st.ymin);
-        b[2] = b[2].max(st.xmax);
-        b[3] = b[3].max(st.ymax);
-        any = true;
-    }
-    any.then_some(b)
 }
 
 fn decode_datetime_ns_column(
@@ -3794,4 +3609,276 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+    fn build_minimal_geoparquet(
+        geo_json: Option<&str>,
+        legacy_stats: bool,
+        all_null_rg: bool,
+    ) -> Vec<u8> {
+        let mut pfile = Vec::from(*PARQUET_MAGIC);
+        let vals = [(-122.5f64, "xmin"), (37.0, "ymin"), (-122.0, "xmax"), (38.0, "ymax")];
+        let mut col_meta = Vec::new();
+        for (val, name) in vals {
+            let off = pfile.len() as i64;
+            let (pg, u, c) = req_f64_page(&[val]);
+            pfile.extend_from_slice(&pg);
+            col_meta.push((PhysicalType::Double, vec!["bbox", name], off, u, c, Some(val)));
+        }
+        let href_off = pfile.len() as i64;
+        let (hpg, hu, hc) = req_str_page(&["https://cdn.example/scene.tif"]);
+        pfile.extend_from_slice(&hpg);
+        col_meta.push((PhysicalType::ByteArray, vec!["href"], href_off, hu, hc, None));
+
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0;
+        fmd.write_i32_field(&mut fl, 1, 2); // version
+        // schema: root(2 kids: bbox, href), bbox(4 kids), xmin, ymin, xmax, ymax, href -> 7 elements
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 7);
+        let mut l = 0;
+        fmd.write_str_field(&mut l, 4, "schema");
+        fmd.write_i32_field(&mut l, 5, 2);
+        fmd.write_stop();
+        let mut l = 0;
+        fmd.write_i32_field(&mut l, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut l, 4, "bbox");
+        fmd.write_i32_field(&mut l, 5, 4);
+        fmd.write_stop();
+        for name in ["xmin", "ymin", "xmax", "ymax"] {
+            let mut l = 0;
+            fmd.write_i32_field(&mut l, 1, PhysicalType::Double as i32);
+            fmd.write_i32_field(&mut l, 3, Repetition::Optional as i32);
+            fmd.write_str_field(&mut l, 4, name);
+            fmd.write_stop();
+        }
+        let mut l = 0;
+        fmd.write_i32_field(&mut l, 1, PhysicalType::ByteArray as i32);
+        fmd.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        fmd.write_str_field(&mut l, 4, "href");
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut fl, 3, 1); // num_rows
+
+        // row_groups: 1
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut rl = 0;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, col_meta.len());
+        for (pt, path, off, u, c, val_opt) in &col_meta {
+            let mut cc = 0;
+            fmd.write_i64_field(&mut cc, 2, *off);
+            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+            let mut cm = 0;
+            fmd.write_i32_field(&mut cm, 1, *pt as i32);
+            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+            fmd.write_list_header(CompactType::I32, 1);
+            fmd.write_i32(Encoding::Plain as i32);
+            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+            fmd.write_list_header(CompactType::Binary, path.len());
+            for seg in path {
+                fmd.write_binary(seg.as_bytes());
+            }
+            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
+            fmd.write_i64_field(&mut cm, 5, 1);
+            fmd.write_i64_field(&mut cm, 6, *u as i64);
+            fmd.write_i64_field(&mut cm, 7, *c as i64);
+            fmd.write_i64_field(&mut cm, 9, *off);
+            if let Some(v) = val_opt {
+                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
+                let mut sl = 0;
+                let bytes = v.to_le_bytes();
+                if legacy_stats {
+                    // Legacy fields 1 (max) and 2 (min)
+                    fmd.write_binary_field(&mut sl, 1, &bytes);
+                    fmd.write_binary_field(&mut sl, 2, &bytes);
+                    fmd.write_i64_field(&mut sl, 3, if all_null_rg { 1 } else { 0 });
+                } else {
+                    fmd.write_i64_field(&mut sl, 3, if all_null_rg { 1 } else { 0 });
+                    fmd.write_binary_field(&mut sl, 5, &bytes);
+                    fmd.write_binary_field(&mut sl, 6, &bytes);
+                }
+                fmd.write_stop();
+            }
+            fmd.write_stop();
+            fmd.write_stop();
+        }
+        fmd.write_i64_field(&mut rl, 2, 128);
+        fmd.write_i64_field(&mut rl, 3, 1);
+        fmd.write_stop();
+
+        if let Some(geo) = geo_json {
+            fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+            fmd.write_list_header(CompactType::Struct, 1);
+            let mut kl = 0;
+            fmd.write_str_field(&mut kl, 1, "geo");
+            fmd.write_str_field(&mut kl, 2, geo);
+            fmd.write_stop();
+        }
+        fmd.write_stop();
+
+        let meta_len = fmd.buf.len() as u32;
+        pfile.extend_from_slice(&fmd.buf);
+        pfile.extend_from_slice(&meta_len.to_le_bytes());
+        pfile.extend_from_slice(PARQUET_MAGIC);
+        pfile
+    }
+
+    #[tokio::test]
+    async fn catalog_handles_3d_bbox_and_rejects_projected_utm_crs_and_unsafe_rg_stats() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cogzilla_gp_issue_872_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let io = Arc::new(CogStore::new(4 * 1024 * 1024));
+
+        // 1. 6-element 3D bbox [xmin, ymin, zmin, xmax, ymax, zmax] yields [xmin, ymin, xmax, ymax]
+        let geo_3d = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "crs": "EPSG:4326",
+                    "bbox": [-120.5, 35.25, 100.0, -119.5, 36.75, 2500.0]
+                }
+            }
+        })
+        .to_string();
+        let path_3d = tmp_dir.join("bbox3d.parquet");
+        std::fs::write(&path_3d, build_minimal_geoparquet(Some(&geo_3d), false, false)).unwrap();
+        let cat_3d = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_3d.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cat_3d.bounds_wgs84(),
+            Some([-120.5, 35.25, -119.5, 36.75]),
+            "3D bbox must extract [xmin, ymin, xmax, ymax], not [xmin, ymin, zmin, xmax]"
+        );
+
+        // 2. OGC:CRS84 is accepted
+        let geo_crs84 = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "crs": {
+                        "type": "GeographicCRS",
+                        "name": "WGS 84 (CRS84)",
+                        "id": { "authority": "OGC", "code": "CRS84" }
+                    }
+                }
+            }
+        })
+        .to_string();
+        let path_crs84 = tmp_dir.join("crs84.parquet");
+        std::fs::write(
+            &path_crs84,
+            build_minimal_geoparquet(Some(&geo_crs84), false, false),
+        )
+        .unwrap();
+        assert!(
+            GeoparquetCatalog::open(
+                Arc::clone(&io),
+                path_crs84.to_string_lossy().to_string(),
+                GeoparquetOptions::default(),
+            )
+            .await
+            .is_ok()
+        );
+
+        // 3. ProjectedCRS "WGS 84 / UTM zone 33N" without EPSG id MUST be rejected
+        let geo_utm_projjson = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "crs": {
+                        "type": "ProjectedCRS",
+                        "name": "WGS 84 / UTM zone 33N"
+                    }
+                }
+            }
+        })
+        .to_string();
+        let path_utm_proj = tmp_dir.join("utm_projjson.parquet");
+        std::fs::write(
+            &path_utm_proj,
+            build_minimal_geoparquet(Some(&geo_utm_projjson), false, false),
+        )
+        .unwrap();
+        let err_proj = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_utm_proj.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .err()
+        .expect("ProjectedCRS WGS 84 / UTM zone 33N must be rejected");
+        assert!(
+            matches!(err_proj, CatalogError::BadRequest(_)),
+            "expected BadRequest, got {err_proj:?}"
+        );
+
+        // 4. Raw string "WGS 84 / UTM zone 33N" MUST also be rejected
+        let geo_utm_str = serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "crs": "WGS 84 / UTM zone 33N"
+                }
+            }
+        })
+        .to_string();
+        let path_utm_str = tmp_dir.join("utm_str.parquet");
+        std::fs::write(
+            &path_utm_str,
+            build_minimal_geoparquet(Some(&geo_utm_str), false, false),
+        )
+        .unwrap();
+        let err_str = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_utm_str.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .err()
+        .expect("raw string WGS 84 / UTM zone 33N must be rejected");
+        assert!(
+            matches!(err_str, CatalogError::BadRequest(_)),
+            "expected BadRequest, got {err_str:?}"
+        );
+
+        // 5. Legacy min/max stats and all-null row groups must NOT produce RG bbox bounds
+        let path_legacy = tmp_dir.join("legacy_stats.parquet");
+        std::fs::write(&path_legacy, build_minimal_geoparquet(None, true, false)).unwrap();
+        let cat_legacy = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_legacy.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cat_legacy.bounds_wgs84(), None);
+
+        let path_null = tmp_dir.join("all_null_rg.parquet");
+        std::fs::write(&path_null, build_minimal_geoparquet(None, false, true)).unwrap();
+        let cat_null = GeoparquetCatalog::open(
+            Arc::clone(&io),
+            path_null.to_string_lossy().to_string(),
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cat_null.bounds_wgs84(), None);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
