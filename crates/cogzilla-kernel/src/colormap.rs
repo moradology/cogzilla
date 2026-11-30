@@ -271,6 +271,32 @@ impl CustomColormap {
 pub use crate::colormap_catalog::ColormapLut;
 pub(crate) use crate::colormap_catalog::nodata_index;
 
+impl ColormapLut {
+    /// Closest-color-neighbor 256-entry RGB palette for indexed PNGs with transparent nodata
+    /// at index 0, and the colormap entry (`1..=255`) merged into its predecessor.
+    #[inline]
+    pub fn nodata_plte(&self) -> (&[u8; 768], u8) {
+        (&self.nodata_plte, self.nodata_merged)
+    }
+}
+
+/// Build the closest-color-neighbor nodata PNG palette (`[u8; 768]`) and merged entry index
+/// directly from a 256-entry RGB table, matching [`ColormapLut::nodata_plte`] bit-for-bit.
+pub fn build_nodata_plte(rgb: &[[u8; 3]; 256]) -> ([u8; 768], u8) {
+    let step = |i: usize| -> u32 {
+        (0..3)
+            .map(|k| u32::from(rgb[i - 1][k].abs_diff(rgb[i][k])).pow(2))
+            .sum()
+    };
+    let nodata_merged = (1..256).min_by_key(|i| step(*i)).unwrap_or(1) as u8;
+    let mut nodata_plte = [0u8; 768];
+    for v in (0..=255u8).filter(|v| *v != nodata_merged) {
+        let at = usize::from(nodata_index(v, nodata_merged)) * 3;
+        nodata_plte[at..at + 3].copy_from_slice(&rgb[usize::from(v)]);
+    }
+    (nodata_plte, nodata_merged)
+}
+
 const fn identity_grayscale_rgb() -> [[u8; 3]; 256] {
     let mut table = [[0u8; 3]; 256];
     let mut i = 0usize;

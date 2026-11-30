@@ -105,14 +105,6 @@ fn map_resample_on(mode: ResampleMode, coords: &BboxCoordSource<'_>) -> Option<G
     Some(gpu_mode)
 }
 
-fn multiband_policy_op(mode: GpuColormapMode) -> GpuOp {
-    match mode {
-        GpuColormapMode::Lanczos3 => GpuOp::FusedColormapLanczos3,
-        GpuColormapMode::Cubic => GpuOp::DemHornCubic,
-        GpuColormapMode::Bilinear | GpuColormapMode::Nearest => GpuOp::FusedColormapBilinear,
-    }
-}
-
 fn dem_policy_op(alg: DemAlgorithm, mode: GpuColormapMode) -> GpuOp {
     if matches!(alg, DemAlgorithm::Tpi { radius: 2..=32, .. }) {
         GpuOp::TpiWindowed
@@ -152,14 +144,7 @@ fn styled_pixel_output(
 }
 
 fn build_plte_nodata(rgb: &[[u8; 3]; 256]) -> [u8; 768] {
-    let mut plte = [0u8; 768];
-    for i in 1..256 {
-        let src_idx = ((i - 1) * 255 + 127) / 254;
-        plte[i * 3] = rgb[src_idx][0];
-        plte[i * 3 + 1] = rgb[src_idx][1];
-        plte[i * 3 + 2] = rgb[src_idx][2];
-    }
-    plte
+    cogzilla_kernel::colormap::build_nodata_plte(rgb).0
 }
 
 fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 3]; 256]) -> Bytes {

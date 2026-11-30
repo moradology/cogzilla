@@ -139,6 +139,7 @@ impl GpuColorFormula {
     }
 
     /// Build Gamma + Sigmoidal LUT + optional LCH Saturation directly.
+    #[cfg(test)]
     pub fn from_gamma_sigmoidal_sat(
         gamma: Option<f32>,
         sigmoidal: Option<(f32, f32)>,

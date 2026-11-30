@@ -147,7 +147,7 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
-            multiband_policy_op(gpu_mode),
+            gpu_mode.to_policy_op(),
             dst_w * dst_h,
             coord_upload_bytes,
             readback_bytes,
@@ -277,7 +277,7 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
-            multiband_policy_op(gpu_mode),
+            gpu_mode.to_policy_op(),
             dst_w * dst_h,
             coord_upload_bytes,
             dst_w * dst_h * 4,
