@@ -8,10 +8,13 @@ repository.workspace = true
 homepage.workspace = true
 description = "Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer"
 
+[features]
+default = ["c-codecs"]
+c-codecs = ["cogzilla-codec/c-codecs"]
+
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

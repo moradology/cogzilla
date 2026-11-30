@@ -18,7 +18,13 @@ native-io = [
     "dep:dashmap",
     "dep:ahash",
 ]
-c-codecs = ["cogzilla-kernel/c-codecs", "cogzilla-codec/c-codecs", "cogzilla-zarr/c-codecs"]
+c-codecs = [
+    "cogzilla-kernel/c-codecs",
+    "cogzilla-codec/c-codecs",
+    "cogzilla-zarr/c-codecs",
+    "cogzilla-pmtiles/c-codecs",
+    "cogzilla-catalog/c-codecs",
+]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio"]
 server-compat = ["native-io"]
@@ -33,7 +39,7 @@ cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
-cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles", default-features = false }
 cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
 bytes.workspace = true

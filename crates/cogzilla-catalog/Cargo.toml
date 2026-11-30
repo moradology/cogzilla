@@ -9,10 +9,10 @@ homepage.workspace = true
 description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet querying, and OGC CQL2 filtering"
 
 [features]
-default = ["native-io"]
+default = ["native-io", "c-codecs"]
 test-fixtures = []
+c-codecs = ["cogzilla-codec/c-codecs"]
 native-io = [
-    "cogzilla-codec/c-codecs",
     "cogzilla-io/native-io",
     "dep:ahash",
     "dep:tokio",

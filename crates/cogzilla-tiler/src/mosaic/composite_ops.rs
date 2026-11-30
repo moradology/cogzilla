@@ -309,13 +309,13 @@ pub async fn render_mosaic_scenes_bbox_composite(
         return Ok((wrap_output(data, final_fmt, false), used_assets));
     }
     let acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
-    #[cfg(feature = "gpu")]
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     let data = if let Some(gpu) = tiler.accelerated() {
         gpu.encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, opts.return_mask)
     } else {
         encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, opts.return_mask)
     };
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
     let data = encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, opts.return_mask);
     Ok((wrap_output(data, final_fmt, false), used_assets))
 }

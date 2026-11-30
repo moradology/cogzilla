@@ -482,7 +482,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
         }
 
         let rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
-        #[cfg(feature = "gpu")]
+        #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if let Some(gpu) = tiler.accelerated() {
             return Ok(gpu.encode_rgba_output(
                 out_dim as usize,

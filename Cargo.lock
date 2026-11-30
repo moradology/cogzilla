@@ -553,7 +553,6 @@ name = "cogzilla-lambda"
 version = "0.14.0"
 dependencies = [
  "bytes",
- "cogzilla-io",
  "cogzilla-server",
  "lambda_http",
  "tokio",
@@ -573,10 +572,8 @@ dependencies = [
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
- "cogzilla-tiff",
  "cogzilla-tiler",
  "cogzilla-tms",
- "cogzilla-zarr",
  "cogzilla-zonal",
  "futures-util",
  "serde",
@@ -623,7 +620,6 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-proj",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -650,7 +646,6 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiler",
  "cogzilla-tms",
- "cogzilla-zarr",
  "cogzilla-zonal",
  "futures-util",
  "half",
@@ -695,7 +690,6 @@ dependencies = [
  "libdeflater",
  "mimalloc",
  "reqwest",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -748,7 +742,6 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -763,7 +756,6 @@ dependencies = [
  "cogzilla-kernel",
  "cogzilla-proj",
  "cogzilla-raster",
- "cogzilla-tiff",
  "cogzilla-tiler",
  "cogzilla-tms",
  "cogzilla-zarr",
@@ -774,7 +766,6 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
@@ -808,7 +799,6 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-zarr",
- "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
