@@ -254,3 +254,150 @@ def test_stress_arc_ownership_no_crash():
         assert int(view[0, 0, 0]) == 19
         del view
     gc.collect()
+
+
+def _make_wkb_polygon(ring: list[tuple[float, float]]) -> bytes:
+    """Build a little-endian WKB Polygon with a single exterior ring."""
+    buf = bytearray()
+    buf += struct.pack("<BII", 1, 3, 1)  # NDR, wkbPolygon=3, numRings=1
+    buf += struct.pack("<I", len(ring))
+    for x, y in ring:
+        buf += struct.pack("<2d", x, y)
+    return bytes(buf)
+
+
+def test_dlpack_versioned_readonly_legacy_copy_and_uint16_dtype():
+    """Verify DLPack 1.0 zero-copy READ_ONLY, copy=True dtype preservation, and legacy isolation."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=16, height=16)
+    src = np.full((2, 16, 16), 1234, dtype=np.uint16)
+    arr = cogzilla.RasterArray.from_numpy(src, gbox)
+    assert arr.dtype == "uint16"
+    assert arr.data.dtype == np.uint16
+    assert arr.data.flags["WRITEABLE"] is False
+
+    # 1. Versioned DLPack 1.0 (default np.from_dlpack): zero-copy, READ_ONLY, preserves uint16.
+    dl_ro = np.from_dlpack(arr)
+    assert dl_ro.dtype == np.uint16
+    assert dl_ro.shape == (2, 16, 16)
+    assert dl_ro.ctypes.data == arr.data.ctypes.data
+    assert dl_ro.flags["WRITEABLE"] is False
+    assert int(dl_ro[0, 5, 5]) == 1234
+    with pytest.raises((ValueError, TypeError)):
+        dl_ro[0, 5, 5] = 9999
+
+    # 2. np.from_dlpack(arr, copy=True): preserves uint16, writable, isolated from arr.data.
+    dl_copy = np.from_dlpack(arr, copy=True)
+    assert dl_copy.dtype == np.uint16
+    assert dl_copy.shape == (2, 16, 16)
+    assert dl_copy.ctypes.data != arr.data.ctypes.data
+    assert dl_copy.flags["WRITEABLE"] is True
+    assert int(dl_copy[0, 5, 5]) == 1234
+    dl_copy[0, 5, 5] = 4321
+    assert int(dl_copy[0, 5, 5]) == 4321
+    assert int(arr.data[0, 5, 5]) == 1234
+
+    # 3. Legacy DLPack (max_version=None): returns isolated writable copy that never mutates arr.data.
+    class _LegacyDlPackAdapter:
+        def __dlpack__(self, **kwargs):
+            return arr.__dlpack__(max_version=None)
+
+        def __dlpack_device__(self):
+            return arr.__dlpack_device__()
+
+    dl_legacy = np.from_dlpack(_LegacyDlPackAdapter())
+    assert dl_legacy.dtype == np.uint16
+    assert dl_legacy.shape == (2, 16, 16)
+    assert dl_legacy.ctypes.data != arr.data.ctypes.data
+    assert int(dl_legacy[0, 0, 0]) == 1234
+    # Simulate a legacy consumer (e.g. PyTorch t.div_(255)) mutating the legacy DLManagedTensor
+    # data pointer in-place: must only modify the isolated copy, NEVER arr.data!
+    import ctypes
+
+    ctypes.c_uint16.from_address(dl_legacy.ctypes.data).value = 5555
+    assert int(dl_legacy[0, 0, 0]) == 5555
+    assert int(arr.data[0, 0, 0]) == 1234
+
+
+def test_burn_zones_arrow_c_stream_soundness():
+    """Verify burn_zones with PyArrow tables: WKB + int/str, pa.null(), pa.dictionary(), and non-struct."""
+    pa = pytest.importorskip("pyarrow")
+
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=16, height=16)
+    poly_left = _make_wkb_polygon([(1.0, 1.0), (7.0, 1.0), (7.0, 15.0), (1.0, 15.0), (1.0, 1.0)])
+    poly_right = _make_wkb_polygon([(9.0, 1.0), (15.0, 1.0), (15.0, 15.0), (9.0, 15.0), (9.0, 1.0)])
+
+    # 1. Real pyarrow.Table with WKB binary + integer attribute
+    tbl_int = pa.table(
+        {
+            "geometry": pa.array([poly_left, poly_right], type=pa.binary()),
+            "class_id": pa.array([7, 13], type=pa.int32()),
+        }
+    )
+    burned_int = cogzilla.burn_zones(gbox, tbl_int, attribute="class_id", mode="class_id")
+    assert burned_int.shape == (16, 16)
+    assert int(burned_int[8, 4]) == 7
+    assert int(burned_int[8, 12]) == 13
+    assert int(burned_int[0, 0]) == 0
+
+    # 2. Real pyarrow.Table with WKB binary + string attribute + class_map
+    tbl_str = pa.table(
+        {
+            "geometry": pa.array([poly_left, poly_right], type=pa.binary()),
+            "landcover": pa.array(["forest", "water"], type=pa.string()),
+        }
+    )
+    burned_str = cogzilla.burn_zones(
+        gbox,
+        tbl_str,
+        attribute="landcover",
+        mode="class_id",
+        class_map={"forest": 21, "water": 42},
+    )
+    assert int(burned_str[8, 4]) == 21
+    assert int(burned_str[8, 12]) == 42
+
+    # 3. All-None (pa.null()) attribute column (n_buffers == 0): must not crash; skips null attrs.
+    tbl_null = pa.table(
+        {
+            "geometry": pa.array([poly_left, poly_right], type=pa.binary()),
+            "class_id": pa.array([None, None], type=pa.null()),
+        }
+    )
+    burned_null = cogzilla.burn_zones(gbox, tbl_null, attribute="class_id", mode="class_id")
+    assert burned_null.shape == (16, 16)
+    assert np.all(burned_null == 0)
+
+    # 4. Dictionary-encoded (categorical) attribute column: must resolve categories, not raw codes!
+    dict_str = pa.array(["forest", "water"], type=pa.dictionary(pa.int8(), pa.string()))
+    tbl_dict_str = pa.table(
+        {
+            "geometry": pa.array([poly_left, poly_right], type=pa.binary()),
+            "landcover": dict_str,
+        }
+    )
+    burned_dict_str = cogzilla.burn_zones(
+        gbox,
+        tbl_dict_str,
+        attribute="landcover",
+        mode="class_id",
+        class_map={"forest": 31, "water": 62},
+    )
+    assert int(burned_dict_str[8, 4]) == 31
+    assert int(burned_dict_str[8, 12]) == 62
+
+    dict_int = pa.array([100, 200], type=pa.dictionary(pa.int8(), pa.int32()))
+    tbl_dict_int = pa.table(
+        {
+            "geometry": pa.array([poly_left, poly_right], type=pa.binary()),
+            "class_id": dict_int,
+        }
+    )
+    burned_dict_int = cogzilla.burn_zones(gbox, tbl_dict_int, attribute="class_id", mode="class_id")
+    assert int(burned_dict_int[8, 4]) == 100
+    assert int(burned_dict_int[8, 12]) == 200
+
+    # 5. Non-struct Arrow stream (e.g., ChunkedArray of binary with top-level format 'z') -> ValueError
+    non_struct = pa.chunked_array([pa.array([poly_left], type=pa.binary())])
+    assert hasattr(non_struct, "__arrow_c_stream__")
+    with pytest.raises(ValueError, match=r"\+s"):
+        cogzilla.burn_zones(gbox, non_struct, attribute="class_id", mode="class_id")

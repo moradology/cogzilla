@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use cogzilla_kernel::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
 use cogzilla_tiler::{
-    RasterBuffer, RasterPlanes, RasterStorage, RenderPlan, RenderStyle, TilerOutputFormat,
-    encode_raster_buffer,
+    BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage, RenderPlan, RenderStyle,
+    TilerOutputFormat, encode_raster_buffer,
 };
+use numpy::{PyArrayMethods, PyReadonlyArray3};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
@@ -54,6 +55,108 @@ impl PyRasterArray {
 
 #[pymethods]
 impl PyRasterArray {
+    /// Construct a [`PyRasterArray`] from a 3D `(C, H, W)` contiguous NumPy array and [`PyGeoBox`].
+    #[classmethod]
+    fn from_numpy(
+        _cls: &Bound<'_, pyo3::types::PyType>,
+        data: &Bound<'_, PyAny>,
+        geobox: &PyGeoBox,
+    ) -> PyResult<Self> {
+        let gbox = geobox.inner.clone();
+        let expected_h = gbox.height as usize;
+        let expected_w = gbox.width as usize;
+
+        macro_rules! try_extract {
+            ($ty:ty, $variant:ident) => {
+                if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, $ty>>() {
+                    let dims = arr.dims();
+                    if dims[1] != expected_h || dims[2] != expected_w {
+                        return Err(PyValueError::new_err(format!(
+                            "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
+                            dims[1], dims[2]
+                        )));
+                    }
+                    let slice = arr.as_slice().map_err(|_| {
+                        PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
+                    })?;
+                    let bands = dims[0];
+                    return Ok(Self::from_buffer(RasterBuffer {
+                        geobox: gbox,
+                        storage: RasterStorage::ContiguousChw {
+                            bands,
+                            data: RasterPlanes::$variant(slice.to_vec()),
+                        },
+                        mask: RasterMask::AllValid,
+                        band_meta: vec![BandMeta::default(); bands],
+                    }));
+                }
+            };
+        }
+
+        try_extract!(u8, U8);
+        try_extract!(i8, I8);
+        try_extract!(u16, U16);
+        try_extract!(i16, I16);
+        try_extract!(u32, U32);
+        try_extract!(i32, I32);
+        try_extract!(u64, U64);
+        try_extract!(i64, I64);
+        try_extract!(f64, F64);
+
+        if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, f32>>() {
+            let dims = arr.dims();
+            if dims[1] != expected_h || dims[2] != expected_w {
+                return Err(PyValueError::new_err(format!(
+                    "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
+                    dims[1], dims[2]
+                )));
+            }
+            let slice = arr.as_slice().map_err(|_| {
+                PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
+            })?;
+            let bands = dims[0];
+            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(slice.len());
+            slab.as_mut_slice().copy_from_slice(slice);
+            return Ok(Self::from_buffer(RasterBuffer {
+                geobox: gbox,
+                storage: RasterStorage::ContiguousChw {
+                    bands,
+                    data: RasterPlanes::F32(slab),
+                },
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default(); bands],
+            }));
+        }
+
+        if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, bool>>() {
+            let dims = arr.dims();
+            if dims[1] != expected_h || dims[2] != expected_w {
+                return Err(PyValueError::new_err(format!(
+                    "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
+                    dims[1], dims[2]
+                )));
+            }
+            let slice = arr.as_slice().map_err(|_| {
+                PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
+            })?;
+            let bands = dims[0];
+            let raw: Vec<u8> = slice.iter().map(|&b| u8::from(b)).collect();
+            return Ok(Self::from_buffer(RasterBuffer {
+                geobox: gbox,
+                storage: RasterStorage::ContiguousChw {
+                    bands,
+                    data: RasterPlanes::Bool(raw),
+                },
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default(); bands],
+            }));
+        }
+
+        Err(PyValueError::new_err(
+            "expected a 3D (C, H, W) NumPy array with dtype bool/int/uint/float32/float64",
+        ))
+    }
+
     /// Zero-copy `(C, H, W)` read-only NumPy array backed by `Arc<RasterBuffer>`.
     #[getter]
     fn data(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -175,7 +278,9 @@ impl PyRasterArray {
         Ok(PyBytes::new(py, &encoded.bytes))
     }
 
-    /// DLPack Array API protocol: export zero-copy `PyCapsule("dltensor")`.
+    /// DLPack Array API protocol: export `PyCapsule("dltensor_versioned")` (DLPack >= 1.0,
+    /// zero-copy `READ_ONLY` or writable copy when `copy=True`) or legacy `PyCapsule("dltensor")`
+    /// (uniquely-owned typed copy when `max_version` is `None` or `< (1, 0)`).
     #[pyo3(signature = (*, stream=None, max_version=None, dl_device=None, copy=None))]
     fn __dlpack__(
         &self,
@@ -185,8 +290,8 @@ impl PyRasterArray {
         dl_device: Option<(i32, i32)>,
         copy: Option<bool>,
     ) -> PyResult<Py<PyAny>> {
-        let _ = (stream, max_version);
-        raster_buffer_to_dlpack(py, Arc::clone(&self.buf), dl_device, copy)
+        let _ = stream;
+        raster_buffer_to_dlpack(py, Arc::clone(&self.buf), max_version, dl_device, copy)
     }
 
     /// DLPack Array API protocol: returns `(1, 0)` (`kDLCPU`, device 0).
