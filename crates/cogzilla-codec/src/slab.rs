@@ -87,6 +87,13 @@ unsafe impl Send for AlignedF32Slab {}
 unsafe impl Sync for AlignedF32Slab {}
 
 impl AlignedF32Slab {
+    /// Allocate an aligned slab of `len` `f32` elements whose initial contents are unspecified.
+    ///
+    /// Despite the `new_uninit` name, this method is safe and never exposes uninitialized memory
+    /// or undefined behavior: fresh allocations are zero-initialized, while slabs popped from the
+    /// internal recycle pool contain initialized `f32` values left over from a previous tile.
+    /// Callers must overwrite all elements before relying on their values; use
+    /// [`AlignedF32Slab::filled`] when a specific initial value is required.
     pub fn new_uninit(len: usize) -> Self {
         if len == 0 {
             return Self {

@@ -1,14 +1,19 @@
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! Tile/chunk decompression and compression codecs (Deflate, Zstd, Brotli, LZW, JPEG, PNG, WebP,
-//! LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
+//! Tile/chunk decompression and general-purpose compression codecs (Deflate, Gzip, Zstd, Brotli,
+//! LZW, JPEG, PNG, WebP, LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
+//!
+//! Use [`CompressionCodec`] for a unified compress/decompress API with consistent argument order
+//! and [`CodecError`] reporting, or [`decode_tile`] to decode compressed GeoTIFF tiles.
+//! [`ByteOrder`] and [`IfdMeta`] are re-exported from `cogzilla-tiff` so callers can invoke
+//! [`decode_tile`] without adding a direct dependency on `cogzilla-tiff`.
 //!
 //! # Example
 //!
 //! ```
 //! use cogzilla_codec::{
-//!     DeflateWrapper, compress_zlib, decode_varint_u64, encode_varint_u64, inflate_to_vec,
+//!     CompressionCodec, decode_varint_u64, encode_varint_u64,
 //! };
 //!
 //! let mut buf = Vec::new();
@@ -16,8 +21,8 @@
 //! let mut pos = 0;
 //! assert_eq!(decode_varint_u64(&buf, &mut pos), Ok(300));
 //!
-//! let compressed = compress_zlib(b"cogzilla-tile-payload")?;
-//! let restored = inflate_to_vec(&compressed, 64, DeflateWrapper::Zlib)?;
+//! let compressed = CompressionCodec::Deflate.compress(b"cogzilla-tile-payload", 6)?;
+//! let restored = CompressionCodec::Deflate.decompress(&compressed, 64)?;
 //! assert_eq!(restored, b"cogzilla-tile-payload");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -31,13 +36,208 @@ pub mod slab;
 use std::cell::RefCell;
 
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::{ByteOrder, Compression, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor};
+use cogzilla_tiff::{Compression, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
 pub use cogzilla_raster::{VarintError, decode_varint_u32, decode_varint_u64, encode_varint_u64};
+pub use cogzilla_tiff::{ByteOrder, IfdMeta};
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
+
+/// Unified general-purpose compression codec with consistent argument order and [`CodecError`]
+/// error reporting across all supported algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompressionCodec {
+    /// RFC 1950 zlib-wrapped deflate stream.
+    Deflate,
+    /// RFC 1952 gzip stream.
+    Gzip,
+    /// Zstandard frame (compression requires the `c-codecs` feature on non-`wasm32` targets).
+    Zstd,
+    /// RFC 7932 Brotli stream.
+    Brotli,
+}
+
+impl CompressionCodec {
+    /// Compress `data` at the requested compression `level`.
+    ///
+    /// Out-of-range levels are clamped to each codec's valid range (`0..=12` for libdeflater /
+    /// `0..=9` for pure-Rust deflate & gzip, `0..=11` for Brotli; Zstd accepts its native range).
+    pub fn compress(&self, data: &[u8], level: i32) -> Result<Vec<u8>, CodecError> {
+        match self {
+            Self::Deflate => compress_deflate_level(data, level, false),
+            Self::Gzip => compress_deflate_level(data, level, true),
+            Self::Zstd => {
+                let mut out = Vec::new();
+                compress_zstd_into(data, level, &mut out)?;
+                Ok(out)
+            }
+            Self::Brotli => {
+                use std::io::Write;
+                let quality = level.clamp(0, 11) as u32;
+                let mut out = Vec::with_capacity(data.len() / 2);
+                {
+                    let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
+                    writer
+                        .write_all(data)
+                        .map_err(|e| CodecError::Deflate(format!("brotli compress error: {e}")))?;
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Decompress `data`, rejecting any payload whose decompressed size exceeds `max_bytes`.
+    pub fn decompress(&self, data: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
+        match self {
+            Self::Deflate => decompress_deflate_capped(data, max_bytes, DeflateWrapper::Zlib),
+            Self::Gzip => decompress_deflate_capped(data, max_bytes, DeflateWrapper::Gzip),
+            Self::Zstd => decompress_zstd_limited(data, max_bytes),
+            Self::Brotli => brotli_to_vec(data, max_bytes),
+        }
+    }
+}
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+fn compress_deflate_level(data: &[u8], level: i32, gzip: bool) -> Result<Vec<u8>, CodecError> {
+    let lvl = libdeflater::CompressionLvl::new(level.clamp(0, 12)).unwrap_or_default();
+    let mut comp = libdeflater::Compressor::new(lvl);
+    let bound = if gzip {
+        comp.gzip_compress_bound(data.len())
+    } else {
+        comp.zlib_compress_bound(data.len())
+    };
+    let mut out = vec![0u8; bound];
+    let n = if gzip {
+        comp.gzip_compress(data, &mut out)
+            .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e:?}")))?
+    } else {
+        comp.zlib_compress(data, &mut out)
+            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e:?}")))?
+    };
+    out.truncate(n);
+    Ok(out)
+}
+
+#[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+fn compress_deflate_level(data: &[u8], level: i32, gzip: bool) -> Result<Vec<u8>, CodecError> {
+    use std::io::Write;
+    let lvl = flate2::Compression::new(level.clamp(0, 9) as u32);
+    if gzip {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), lvl);
+        enc.write_all(data)
+            .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
+        enc.finish()
+            .map_err(|e| CodecError::Deflate(format!("gzip compress finish error: {e}")))
+    } else {
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), lvl);
+        enc.write_all(data)
+            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e}")))?;
+        enc.finish()
+            .map_err(|e| CodecError::Deflate(format!("zlib compress finish error: {e}")))
+    }
+}
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+fn decompress_deflate_capped(
+    src: &[u8],
+    max_bytes: usize,
+    wrapper: DeflateWrapper,
+) -> Result<Vec<u8>, CodecError> {
+    validate_deflate_header(src, wrapper)?;
+    let max_initial = src.len().saturating_mul(16).max(65_536);
+    let hint = if matches!(wrapper, DeflateWrapper::Gzip) {
+        u32::from_le_bytes([
+            src[src.len() - 4],
+            src[src.len() - 3],
+            src[src.len() - 2],
+            src[src.len() - 1],
+        ]) as usize
+    } else {
+        src.len().saturating_mul(4)
+    };
+    let min_cap = 4096usize.min(max_bytes);
+    let mut cap = hint
+        .min(max_initial)
+        .max(src.len().saturating_mul(2))
+        .clamp(min_cap, max_bytes);
+    loop {
+        let mut out = vec![0u8; cap];
+        let res = CODEC_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            match wrapper {
+                DeflateWrapper::Gzip => state.deflate.gzip_decompress(src, &mut out),
+                DeflateWrapper::Zlib => state.deflate.zlib_decompress(src, &mut out),
+                DeflateWrapper::Raw => state.deflate.deflate_decompress(src, &mut out),
+            }
+        });
+        match res {
+            Ok(n) => {
+                out.truncate(n);
+                return Ok(out);
+            }
+            Err(libdeflater::DecompressionError::InsufficientSpace) => {
+                if cap >= max_bytes {
+                    return Err(CodecError::SizeMismatch {
+                        expected: max_bytes,
+                        got: max_bytes.saturating_add(1),
+                    });
+                }
+                cap = cap.saturating_mul(2).max(1).min(max_bytes);
+            }
+            Err(e) => {
+                return Err(CodecError::Deflate(format!(
+                    "libdeflater {wrapper:?} error: {e:?}"
+                )));
+            }
+        }
+    }
+}
+
+#[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+fn decompress_deflate_capped(
+    src: &[u8],
+    max_bytes: usize,
+    wrapper: DeflateWrapper,
+) -> Result<Vec<u8>, CodecError> {
+    use std::io::Read;
+    validate_deflate_header(src, wrapper)?;
+    let mut out = Vec::with_capacity(src.len().min(max_bytes));
+    let mut buf = [0u8; 8192];
+    let mut read_capped = |reader: &mut dyn Read| -> Result<(), CodecError> {
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| CodecError::Deflate(format!("flate2 {wrapper:?} error: {e}")))?;
+            if n == 0 {
+                return Ok(());
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(CodecError::SizeMismatch {
+                    expected: max_bytes,
+                    got: out.len().saturating_add(n),
+                });
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    };
+    match wrapper {
+        DeflateWrapper::Gzip => {
+            let mut dec = flate2::read::GzDecoder::new(src);
+            read_capped(&mut dec)?;
+        }
+        DeflateWrapper::Zlib => {
+            let mut dec = flate2::read::ZlibDecoder::new(src);
+            read_capped(&mut dec)?;
+        }
+        DeflateWrapper::Raw => {
+            let mut dec = flate2::read::DeflateDecoder::new(src);
+            read_capped(&mut dec)?;
+        }
+    }
+    Ok(out)
+}
 
 /// Decode TIFF PackBits (compression code 32773) RLE stream into `dst`.
 fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
@@ -3255,6 +3455,56 @@ mod tests {
         for bad in ["", "   ", "png", "dem", "terrain_rgb"] {
             assert_eq!(TerrainEncoding::parse(bad), None, "bad={bad:?}");
             assert!(bad.parse::<TerrainEncoding>().is_err(), "bad={bad:?}");
+        }
+    }
+
+    #[test]
+    fn compression_codec_roundtrip_and_max_bytes_rejection() {
+        let payload = b"cogzilla unified CompressionCodec payload -- repeated text ".repeat(32);
+
+        let codecs: &[(CompressionCodec, i32)] = &[
+            (CompressionCodec::Deflate, 6),
+            (CompressionCodec::Gzip, 6),
+            #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+            (CompressionCodec::Zstd, 3),
+            (CompressionCodec::Brotli, 4),
+        ];
+
+        for &(codec, level) in codecs {
+            let compressed = codec.compress(&payload, level).unwrap();
+            assert!(!compressed.is_empty(), "{codec:?} produced empty stream");
+
+            // Exact and larger caps succeed.
+            assert_eq!(
+                codec.decompress(&compressed, payload.len()).unwrap(),
+                payload,
+                "{codec:?} exact-cap roundtrip"
+            );
+            assert_eq!(
+                codec.decompress(&compressed, payload.len() * 4).unwrap(),
+                payload,
+                "{codec:?} generous-cap roundtrip"
+            );
+
+            // Smaller cap and zero cap reject with CodecError.
+            let err_small: CodecError = codec.decompress(&compressed, 16).unwrap_err();
+            assert!(
+                !err_small.to_string().is_empty(),
+                "{codec:?} small-cap error should have display text"
+            );
+            let err_zero: CodecError = codec.decompress(&compressed, 0).unwrap_err();
+            assert!(
+                !err_zero.to_string().is_empty(),
+                "{codec:?} zero-cap error should have display text"
+            );
+        }
+
+        #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+        {
+            assert!(matches!(
+                CompressionCodec::Zstd.compress(&payload, 3),
+                Err(CodecError::Unsupported(_))
+            ));
         }
     }
 }
