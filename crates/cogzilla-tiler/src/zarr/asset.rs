@@ -78,7 +78,7 @@ impl ZarrOpenOpts {
     }
 }
 
-/// Contiguous `(T, C, H, W)` spatiotemporal raster cube returned by [`crate::ZarrReader::read_cube`].
+/// Contiguous `(T, C, H, W)` spatiotemporal raster cube for multidimensional Zarr reads.
 #[derive(Debug)]
 pub struct TemporalRasterCube {
     pub geobox: GeoBox,

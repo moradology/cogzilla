@@ -63,7 +63,8 @@ fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> Rast
 
 
 /// High-level Zarr dataset reader implementing [`DatasetReader`],
-/// multidimensional [`Self::read_cube`] `(T, C, H, W)`, and chunk-amortized timeseries APIs (#855).
+/// multidimensional Zarr reads, and chunk-amortized [`Self::timeseries_at_points`] /
+/// [`Self::timeseries_over_zones`] APIs (#855).
 #[derive(Clone)]
 pub struct ZarrReader<S: ByteStore> {
     pub asset: Arc<OpenedZarrAsset<S>>,

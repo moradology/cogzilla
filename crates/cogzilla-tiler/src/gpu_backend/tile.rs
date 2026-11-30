@@ -91,7 +91,7 @@ impl GpuBackend {
     }
 
     /// Attempt GPU-accelerated single-band tile rendering with an explicit [`SlabKey`].
-    pub async fn try_render_single_band_with_key<const N: usize>(
+    pub(crate) async fn try_render_single_band_with_key<const N: usize>(
         &self,
         cache_key: Option<SlabKey>,
         plan: &CoordPlan<N>,
@@ -109,7 +109,7 @@ impl GpuBackend {
     }
 
     /// Attempt GPU-accelerated raw float32 tile rendering with an explicit [`SlabKey`].
-    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+    pub(crate) async fn try_render_single_band_f32_with_key<const N: usize>(
         &self,
         cache_key: Option<SlabKey>,
         plan: &CoordPlan<N>,
@@ -177,7 +177,7 @@ impl GpuBackend {
 
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> DEM` tile rendering (non-blocking async coalesced).
     #[allow(clippy::too_many_arguments)]
-    pub async fn try_render_dem_from_expr<const N: usize>(
+    pub(crate) async fn try_render_dem_from_expr<const N: usize>(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         plan: &CoordPlan<N>,
@@ -235,7 +235,7 @@ impl GpuBackend {
 
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> Terrain` tile rendering (non-blocking async coalesced).
     #[allow(clippy::too_many_arguments)]
-    pub async fn try_render_terrain_from_expr<const N: usize>(
+    pub(crate) async fn try_render_terrain_from_expr<const N: usize>(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         plan: &CoordPlan<N>,

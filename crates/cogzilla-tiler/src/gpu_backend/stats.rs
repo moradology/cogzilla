@@ -117,7 +117,7 @@ impl GpuBackend {
     /// expressions sharing `1..=8` raw input bands, analytical coverage `covs`, and normalized
     /// per-row areas `row_areas`.
     #[allow(clippy::too_many_arguments)]
-    pub fn try_reduce_weighted_zonal_expr_stats(
+    pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         raw_bands: &[&[f32]],
         exprs: &[(&[GpuInstr], u32)],

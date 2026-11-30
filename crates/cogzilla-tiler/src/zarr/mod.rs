@@ -108,7 +108,7 @@ pub fn clear_zarr_caches<S: CogBlockStore>(ctx: &TilerContext<S>) {
 }
 
 impl<S: CogBlockStore + ZarrByteStore> TilerContext<S> {
-    /// Open a [`ZarrReader<S>`] backed by this context's store, [`ZarrCaches`], and [`GpuBackend`].
+    /// Open a [`ZarrReader<S>`] backed by this context's store, [`ZarrCaches`], and [`crate::GpuBackend`].
     pub async fn open_zarr(
         &self,
         uri: &str,

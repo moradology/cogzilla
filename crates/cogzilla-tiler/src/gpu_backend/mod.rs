@@ -488,7 +488,7 @@ impl GpuBackend {
 
     /// Build a cache key for a single-COG `GpuSlab` (folding any `scale_offset` / `nodata_override`
     /// into `dataset_id` and preserving full 32-bit `tx0`/`ty0`/`grid_w`/`grid_h`).
-    pub fn cog_slab_key(
+    pub(crate) fn cog_slab_key(
         cog_id: u64,
         ifd_idx: usize,
         band0: u16,
@@ -512,7 +512,7 @@ impl GpuBackend {
     /// Build a collision-free cache key for a Zarr `GpuSlab` keyed on store URL, validator,
     /// array path, slice selection, `lon_wrap_shift`, `scale_offset`, `nodata_override`, and
     /// full 32-bit chunk window.
-    pub fn zarr_slab_key(
+    pub(crate) fn zarr_slab_key(
         zarr: &ZarrGpuSourceKey<'_>,
         band0: u16,
         src: &BandSource<'_>,
@@ -908,7 +908,7 @@ impl GpuBackend {
     /// Build a cache key for a single-COG multi-band `GpuMultiBandSlab` when all band sources
     /// share identical tile-grid geometry (folding any per-band `scale_offset` / `nodata_override`
     /// into `dataset_id` and preserving full 32-bit `tx0`/`ty0`/`grid_w`/`grid_h`).
-    pub fn multiband_key(
+    pub(crate) fn multiband_key(
         cog_id: u64,
         ifd_idx: usize,
         bands_1based: &[u16],
@@ -955,7 +955,7 @@ impl GpuBackend {
     }
 
     /// Build a collision-free cache key for a Zarr multi-band `GpuMultiBandSlab`.
-    pub fn zarr_multiband_key(
+    pub(crate) fn zarr_multiband_key(
         zarr: &ZarrGpuSourceKey<'_>,
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],

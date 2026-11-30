@@ -65,7 +65,7 @@ impl GpuBackend {
     /// Replaces the 18 per-(band-shape × output-mode) `try_render_bbox_*` entry points with one
     /// `(bands, out)` dispatch table. Every filled cell delegates to its specialized fused GPU
     /// kernel; unfilled cells return `None` to fall back cleanly to the CPU path.
-    pub fn try_render_bbox(
+    pub(crate) fn try_render_bbox(
         &self,
         coords: BboxCoordSource<'_>,
         bands: &GpuBboxBands<'_>,
