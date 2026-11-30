@@ -1394,3 +1394,311 @@ pub fn project_mask_to_ifd(
     })
 }
 
+impl PolygonMask {
+    /// Rasterize the polygon onto a `(w, h)` grid covering `bbox` in `dst_crs` using GDAL's
+    /// `ALL_TOUCHED=TRUE` semantics: a pixel is `true` if its center is inside the polygon OR
+    /// any polygon ring edge intersects the pixel cell `[px, px+1] x [py, py+1]`.
+    pub fn rasterize_all_touched(
+        &self,
+        w: usize,
+        h: usize,
+        bbox: [f64; 4],
+        dst_crs: &cogzilla_proj::CrsModel,
+    ) -> Vec<bool> {
+        let mut mask = vec![false; w * h];
+        if w == 0 || h == 0 {
+            return mask;
+        }
+        let dlx = (bbox[2] - bbox[0]) / (w as f64);
+        let dly = (bbox[3] - bbox[1]) / (h as f64);
+        if !dlx.is_finite() || !dly.is_finite() || dlx <= 0.0 || dly <= 0.0 {
+            return mask;
+        }
+        let wrap_hi = self.bbox[2] > 180.0;
+        let wrap_lo = self.bbox[0] < -180.0;
+        if !self.polygons.is_empty() {
+            let is_wgs84_geo = dst_crs.is_wgs84_degrees();
+            let is_merc = matches!(
+                dst_crs,
+                cogzilla_proj::CrsModel::Epsg3857 | cogzilla_proj::CrsModel::WorldMercator
+            );
+            let project_pt = |lon: f64, lat: f64, lon_shift: f64| -> (f64, f64) {
+                let (ax, ay) = if lon_shift != 0.0 && is_wgs84_geo {
+                    (lon + lon_shift, lat)
+                } else {
+                    dst_crs.from_lonlat_deg(lon + lon_shift, lat)
+                };
+                ((ax - bbox[0]) / dlx, (bbox[3] - ay) / dly)
+            };
+            let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(self.polygons.len());
+            let mut push_poly = |poly: &Vec<Vec<(f64, f64)>>, lon_shift: f64| {
+                let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(poly.len());
+                for (ring_idx, ring) in poly.iter().enumerate() {
+                    let mut rpx: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
+                    if is_wgs84_geo {
+                        for &(lon, lat) in ring {
+                            let (px, py) = project_pt(lon, lat, lon_shift);
+                            if px.is_finite() && py.is_finite() {
+                                rpx.push((px, py));
+                            }
+                        }
+                    } else if ring.len() >= 3 {
+                        // Adaptive midpoint densification for curved projected CRSs (Polar Stereo,
+                        // LCC, LAEA, Albers, wide UTM) so straight lon/lat chords stay within 0.15 px.
+                        fn push_densified(
+                            a: (f64, f64),
+                            pa: (f64, f64),
+                            b: (f64, f64),
+                            pb: (f64, f64),
+                            depth: u8,
+                            project: &impl Fn(f64, f64) -> (f64, f64),
+                            out: &mut Vec<(f64, f64)>,
+                        ) {
+                            if depth < 6 {
+                                let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+                                let pm = project(mid.0, mid.1);
+                                if pm.0.is_finite() && pm.1.is_finite() {
+                                    let lin_x = 0.5 * (pa.0 + pb.0);
+                                    let lin_y = 0.5 * (pa.1 + pb.1);
+                                    let err2 = (pm.0 - lin_x).powi(2) + (pm.1 - lin_y).powi(2);
+                                    if err2 > 0.0225 {
+                                        push_densified(a, pa, mid, pm, depth + 1, project, out);
+                                        out.push(pm);
+                                        push_densified(mid, pm, b, pb, depth + 1, project, out);
+                                    }
+                                }
+                            }
+                        }
+                        let proj = |lon: f64, lat: f64| project_pt(lon, lat, lon_shift);
+                        for i in 0..ring.len() {
+                            let a = ring[i];
+                            let b = ring[(i + 1) % ring.len()];
+                            let pa = proj(a.0, a.1);
+                            let pb = proj(b.0, b.1);
+                            if pa.0.is_finite() && pa.1.is_finite() {
+                                rpx.push(pa);
+                                if pb.0.is_finite() && pb.1.is_finite() {
+                                    push_densified(a, pa, b, pb, 0, &proj, &mut rpx);
+                                }
+                            }
+                        }
+                    }
+                    if rpx.len() >= 3 {
+                        rings_px.push(rpx);
+                    } else if ring_idx == 0 {
+                        // Never promote a hole ring to exterior when the outer ring is clipped away.
+                        return;
+                    }
+                }
+                if !rings_px.is_empty() {
+                    polys_px.push(rings_px);
+                }
+            };
+            for poly in &self.polygons {
+                push_poly(poly, 0.0);
+                if is_wgs84_geo || is_merc {
+                    if (is_wgs84_geo && bbox[2] > 180.0) || wrap_lo {
+                        push_poly(poly, 360.0);
+                    }
+                    if (is_wgs84_geo && bbox[0] < -180.0) || wrap_hi {
+                        push_poly(poly, -360.0);
+                    }
+                }
+            }
+            if !polys_px.is_empty() {
+                let cov = rasterize_exact_coverage(&polys_px, &[], &[], 0, 0, w, h);
+                for (m, &c) in mask.iter_mut().zip(cov.iter()) {
+                    if c > 0.0 {
+                        *m = true;
+                    }
+                }
+            }
+        }
+        let mut mark_segment = |ax: f64, ay: f64, bx: f64, by: f64| {
+            let x0 = (ax - bbox[0]) / dlx;
+            let y0 = (bbox[3] - ay) / dly;
+            let x1 = (bx - bbox[0]) / dlx;
+            let y1 = (bbox[3] - by) / dly;
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                return;
+            }
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let mut t0 = 0.0f64;
+            let mut t1 = 1.0f64;
+            for (p, q) in [
+                (-dx, x0),
+                (dx, w as f64 - x0),
+                (-dy, y0),
+                (dy, h as f64 - y0),
+            ] {
+                if p.abs() < 1e-15 {
+                    if q < 0.0 {
+                        return;
+                    }
+                } else {
+                    let r = q / p;
+                    if p < 0.0 {
+                        if r > t1 {
+                            return;
+                        }
+                        if r > t0 {
+                            t0 = r;
+                        }
+                    } else {
+                        if r < t0 {
+                            return;
+                        }
+                        if r < t1 {
+                            t1 = r;
+                        }
+                    }
+                }
+            }
+            let sx = (x0 + t0 * dx).clamp(0.0, w as f64);
+            let sy = (y0 + t0 * dy).clamp(0.0, h as f64);
+            let ex = (x0 + t1 * dx).clamp(0.0, w as f64);
+            let ey = (y0 + t1 * dy).clamp(0.0, h as f64);
+            let mut ix = (sx.floor() as isize).clamp(0, w as isize - 1);
+            let mut iy = (sy.floor() as isize).clamp(0, h as isize - 1);
+            let end_x = (ex.floor() as isize).clamp(0, w as isize - 1);
+            let end_y = (ey.floor() as isize).clamp(0, h as isize - 1);
+            mask[iy as usize * w + ix as usize] = true;
+            let sdx = ex - sx;
+            let sdy = ey - sy;
+            let step_x: isize = match end_x.cmp(&ix) {
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+            };
+            let step_y: isize = match end_y.cmp(&iy) {
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+            };
+            let mut t_max_x = if step_x > 0 {
+                ((ix + 1) as f64 - sx) / sdx
+            } else if step_x < 0 {
+                (ix as f64 - sx) / sdx
+            } else {
+                f64::INFINITY
+            };
+            let mut t_max_y = if step_y > 0 {
+                ((iy + 1) as f64 - sy) / sdy
+            } else if step_y < 0 {
+                (iy as f64 - sy) / sdy
+            } else {
+                f64::INFINITY
+            };
+            let t_delta_x = if step_x != 0 {
+                (1.0 / sdx).abs()
+            } else {
+                f64::INFINITY
+            };
+            let t_delta_y = if step_y != 0 {
+                (1.0 / sdy).abs()
+            } else {
+                f64::INFINITY
+            };
+            let max_steps = (w + h) * 2 + 4;
+            for _ in 0..max_steps {
+                if ix == end_x && iy == end_y {
+                    break;
+                }
+                if t_max_x < t_max_y {
+                    ix += step_x;
+                    t_max_x += t_delta_x;
+                } else if t_max_y < t_max_x {
+                    iy += step_y;
+                    t_max_y += t_delta_y;
+                } else {
+                    ix += step_x;
+                    iy += step_y;
+                    t_max_x += t_delta_x;
+                    t_max_y += t_delta_y;
+                }
+                if ix < 0 || ix >= w as isize || iy < 0 || iy >= h as isize {
+                    break;
+                }
+                mask[iy as usize * w + ix as usize] = true;
+            }
+        };
+        for line in &self.lines {
+            for seg in line.windows(2) {
+                let (ax, ay) = dst_crs.from_lonlat_deg(seg[0].0, seg[0].1);
+                let (bx, by) = dst_crs.from_lonlat_deg(seg[1].0, seg[1].1);
+                mark_segment(ax, ay, bx, by);
+            }
+        }
+        const EDGE_EPS: f64 = 1e-9;
+        for &(lon, lat) in &self.points {
+            let (px_crs, py_crs) = dst_crs.from_lonlat_deg(lon, lat);
+            let fx = (px_crs - bbox[0]) / dlx;
+            let fy = (bbox[3] - py_crs) / dly;
+            if fx.is_finite()
+                && fy.is_finite()
+                && fx >= -EDGE_EPS
+                && fx <= (w as f64) + EDGE_EPS
+                && fy >= -EDGE_EPS
+                && fy <= (h as f64) + EDGE_EPS
+            {
+                let ix = (fx.floor() as isize).clamp(0, (w as isize) - 1);
+                let iy = (fy.floor() as isize).clamp(0, (h as isize) - 1);
+                mask[iy as usize * w + ix as usize] = true;
+            }
+        }
+        mask
+    }
+
+    /// Rasterize the polygon into a compact 1-bit-per-pixel `Vec<u32>` mask (64× smaller than
+    /// `Exact2D` `f32` coords) and return `(mask_bits, covered_pixel_count)`.
+    pub fn rasterize_all_touched_bits(
+        &self,
+        w: usize,
+        h: usize,
+        bbox: [f64; 4],
+        dst_crs: &cogzilla_proj::CrsModel,
+    ) -> (Vec<u32>, usize) {
+        let bools = self.rasterize_all_touched(w, h, bbox, dst_crs);
+        let n = bools.len();
+        let n_words = n.div_ceil(32);
+        let mut words = vec![0u32; n_words];
+        let pack_chunk = |word_start: usize, dst: &mut [u32]| -> usize {
+            let mut covered = 0usize;
+            for (i, w_out) in dst.iter_mut().enumerate() {
+                let base = (word_start + i) * 32;
+                let end = (base + 32).min(n);
+                let mut acc = 0u32;
+                for (bit, &b) in bools[base..end].iter().enumerate() {
+                    if b {
+                        acc |= 1u32 << bit;
+                    }
+                }
+                *w_out = acc;
+                covered += acc.count_ones() as usize;
+            }
+            covered
+        };
+        let covered = if n_words >= 4096 {
+            let threads = std::thread::available_parallelism()
+                .map(|p| p.get().clamp(2, 8))
+                .unwrap_or(4);
+            let words_per = n_words.div_ceil(threads);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = words
+                    .chunks_mut(words_per)
+                    .enumerate()
+                    .map(|(ci, chunk)| {
+                        let w0 = ci * words_per;
+                        s.spawn(move || pack_chunk(w0, chunk))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+            })
+        } else {
+            pack_chunk(0, &mut words)
+        };
+        (words, covered)
+    }
+}
+

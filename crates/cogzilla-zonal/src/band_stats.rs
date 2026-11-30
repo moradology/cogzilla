@@ -1612,7 +1612,7 @@ impl BandStatsAcc {
                     description,
                     opts,
                     eff_dtype,
-                    crate::reducers::sort_f32_radix,
+                    sort_f32_radix,
                 )
             }
             Self::Floats64(vals) => Self::finalize_sorted(
@@ -1625,6 +1625,68 @@ impl BandStatsAcc {
             ),
         }
     }
+}
+
+#[inline(always)]
+pub(crate) fn f32_to_sortable_u32(v: f32) -> u32 {
+    let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+    let mask = ((bits as i32) >> 31) as u32 | 0x8000_0000;
+    bits ^ mask
+}
+
+#[inline(always)]
+pub(crate) fn sortable_u32_to_f32(k: u32) -> f32 {
+    let mask = (((k ^ 0x8000_0000) as i32) >> 31) as u32 | 0x8000_0000;
+    f32::from_bits(k ^ mask)
+}
+
+/// 4-pass 8-bit LSD radix sort keyed by an order-preserving `u32` (skips uniform byte passes).
+#[inline]
+pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(&T) -> u32) {
+    let n = data.len();
+    if n < 1024 {
+        data.sort_unstable_by_key(|x| key(x));
+        return;
+    }
+    let mut tmp = vec![T::default(); n];
+    let mut in_tmp = false;
+    for shift in [0u32, 8, 16, 24] {
+        let (src, dst): (&[T], &mut [T]) = if in_tmp {
+            (&tmp, data)
+        } else {
+            (data, &mut tmp)
+        };
+        let mut counts = [0usize; 256];
+        for item in src {
+            counts[((key(item) >> shift) & 0xFF) as usize] += 1;
+        }
+        if counts[((key(&src[0]) >> shift) & 0xFF) as usize] == n {
+            continue;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let v = *c;
+            *c = sum;
+            sum += v;
+        }
+        for &item in src {
+            let b = ((key(&item) >> shift) & 0xFF) as usize;
+            let pos = counts[b];
+            counts[b] = pos + 1;
+            dst[pos] = item;
+        }
+        in_tmp = !in_tmp;
+    }
+    if in_tmp {
+        data.copy_from_slice(&tmp);
+    }
+}
+
+/// Sort finite `f32` slices in ascending numerical order using 4-pass 8-bit LSD radix sort
+/// (`O(N)`, skipping uniform byte passes). For slices shorter than 1,024 elements, falls back
+/// to `sort_unstable_by_key`.
+pub fn sort_f32_radix(data: &mut [f32]) {
+    radix_sort_by_u32(data, |&v| f32_to_sortable_u32(v));
 }
 
 #[cfg(test)]

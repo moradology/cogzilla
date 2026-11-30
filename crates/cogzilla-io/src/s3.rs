@@ -8,7 +8,10 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
-use crate::backend::IoError;
+use crate::error::IoError;
+pub use crate::retry::{
+    is_retryable_status, is_retryable_transport_error, retry_backoff_duration,
+};
 
 /// Resolved AWS credentials (static or temporary STS/IAM role).
 #[derive(Debug, Clone)]
@@ -893,32 +896,9 @@ pub fn sign_s3_get_with_query(
     out
 }
 
-/// Check if an HTTP status code is transient and safe to retry (`429`, `500`, `502`, `503`, `504`).
-#[inline]
-pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-/// Transport-level failures worth retrying for an idempotent (ranged) `GET`: connect/read timeouts,
-/// connections dropped before or during the response, and truncated or undecodable bodies.
-pub fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
-}
-
-/// Compute exponential backoff delay with deterministic jitter (100ms -> 250ms -> 600ms...).
-pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
-    if let Some(secs) = retry_after_secs {
-        return Duration::from_secs(secs.min(10));
-    }
-    let base_ms = 100u64.saturating_mul(1u64 << attempt.min(5));
-    // Lightweight jitter from current subsec nanos
-    let jitter = (time::OffsetDateTime::now_utc().nanosecond() as u64) % 50;
-    Duration::from_millis((base_ms + jitter).min(4000))
-}
-
 /// Execute a robust GET request against an S3 object (optional `Range` header), gated per-attempt
 /// by an optional [`crate::limiter::AimdLimiter`], with a hard streaming byte cap (`max_bytes`)
-/// to prevent OOM and unified [`crate::backend::IoMetrics`] accounting (counting each upstream
+/// to prevent OOM and unified [`crate::error::IoMetrics`] accounting (counting each upstream
 /// attempt uniformly with HTTP, GCS, and Azure).
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_s3_object_capped(
@@ -930,7 +910,7 @@ pub async fn fetch_s3_object_capped(
     range_header: Option<&str>,
     max_bytes: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<bytes::Bytes, IoError> {
     Ok(fetch_s3_inner(
         client,
@@ -959,7 +939,7 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     range_header: &str,
     max_bytes: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
     fetch_s3_inner(
         client,
@@ -1007,7 +987,7 @@ pub async fn list_s3_prefix(
     dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     max_keys: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<Vec<String>, IoError> {
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
@@ -1085,7 +1065,7 @@ pub async fn list_s3_prefix(
             }
             Err(e) => {
                 drop(permit);
-                return Err(crate::backend::io_error_from_reqwest(e));
+                return Err(crate::error::io_error_from_reqwest(e));
             }
         };
         let status = resp.status().as_u16();
@@ -1113,7 +1093,7 @@ pub async fn list_s3_prefix(
             }
             return Err(IoError::HttpStatus {
                 status,
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         let body = crate::read_response_capped(resp, 4 * 1024 * 1024).await?;
@@ -1140,7 +1120,7 @@ async fn fetch_s3_inner(
     range_header: Option<&str>,
     max_bytes: Option<usize>,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
@@ -1243,27 +1223,27 @@ async fn fetch_s3_inner(
                 }))
         {
             return Err(IoError::RangeNotSupported {
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         if status == 206
             && let Some(rng) = range_header
-            && let Some(req_start) = crate::backend::parse_range_header_start(rng)
-            && !crate::backend::validate_content_range_start(&resp, req_start)
+            && let Some(req_start) = crate::error::parse_range_header_start(rng)
+            && !crate::error::validate_content_range_start(&resp, req_start)
         {
             return Err(IoError::RangeNotSupported {
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         if status == 200 || status == 206 {
             let content_range_total = if status == 206 {
-                crate::backend::parse_content_range_total(&resp)
+                crate::error::parse_content_range_total(&resp)
             } else {
                 None
             };
             // The body can still fail after a good status line (connection reset mid-transfer).
             let body_res = if let Some(cap) = max_bytes {
-                crate::cloud::read_response_capped(resp, cap).await
+                crate::retry::read_response_capped(resp, cap).await
             } else {
                 resp.bytes().await.map_err(IoError::Http)
             };
@@ -1285,7 +1265,7 @@ async fn fetch_s3_inner(
                 }
                 Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
                     return Err(IoError::RangeNotSupported {
-                        url: crate::backend::redact_http_url(&url),
+                        url: crate::error::redact_http_url(&url),
                     });
                 }
                 Err(IoError::Http(e))
@@ -1350,7 +1330,7 @@ async fn fetch_s3_inner(
             }
         return Err(IoError::HttpStatus {
             status,
-            url: crate::backend::redact_http_url(&url),
+            url: crate::error::redact_http_url(&url),
         });
     }
 }

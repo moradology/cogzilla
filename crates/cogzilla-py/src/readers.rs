@@ -31,7 +31,7 @@ use crate::ffi_buffer::py_buffer_to_bytes;
 use crate::geobox::PyGeoBox;
 use crate::raster::PyRasterArray;
 use crate::store::PyByteStore;
-use crate::zonal::{PyTable, json_to_py, py_to_json};
+use crate::table::{PyTable, json_to_py, py_to_json};
 
 /// Parse a resampling algorithm name (e.g. `"nearest"`, `"bilinear"`, `"cubic"`, `"lanczos"`).
 pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {

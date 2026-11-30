@@ -25,6 +25,7 @@ pub mod geobox;
 pub mod raster;
 pub mod readers;
 pub mod store;
+pub mod table;
 pub mod zonal;
 
 use cogzilla_kernel::ResampleMode;
