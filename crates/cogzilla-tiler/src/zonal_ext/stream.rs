@@ -93,7 +93,7 @@ impl Default for ZoneStreamOptions {
 /// Parse an EPSG / OGC CRS string (`EPSG:3857`, `OGC:CRS84`, `http://www.opengis.net/def/crs/EPSG/0/4326`, etc.).
 pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     let s = raw.trim();
-    if let Ok((model, _)) = cogzilla_zonal::parse_coord_crs_with_epsg(s) {
+    if let Ok((model, _)) = CrsModel::from_user_str(s) {
         return Ok(model);
     }
     if let Ok(code) = s.parse::<u16>() {
@@ -276,7 +276,7 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
         return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
     if let Some(wkt) = meta.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return match extract_epsg_from_wkt(wkt) {
+        return match cogzilla_proj::extract_epsg_from_wkt(wkt) {
             Some(code) => non_wgs84_epsg(code, "FlatGeobuf WKT CRS"),
             None => Err(TilerError::BadRequest(
                 "FlatGeobuf contains WKT CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
@@ -285,23 +285,6 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
         };
     }
     Ok(None)
-}
-
-fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
-    for pat in [r#"ID["EPSG","#, r#"AUTHORITY["EPSG","#] {
-        if let Some(pos) = wkt.rfind(pat) {
-            let rest = &wkt[pos + pat.len()..];
-            let digits: String = rest
-                .trim_start_matches(|c: char| c == '"' || c.is_ascii_whitespace())
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(code) = digits.parse::<u16>() {
-                return Some(code);
-            }
-        }
-    }
-    None
 }
 
 /// Evaluate a batch of [`ZoneFeature`]s using `compute`, returning structured [`ZoneStatsRecord`]s
