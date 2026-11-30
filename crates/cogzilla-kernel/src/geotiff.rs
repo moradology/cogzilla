@@ -2,7 +2,7 @@
 //!
 //! Unparameterized requests default to [`GeoTiffWriteOptions::default`], writing an uncompressed,
 //! single-strip Classic TIFF (`II*\0`) via a zero-scratch direct `BytesMut` path. With
-//! [`GeoTiffWriteOptions`], the same [`GeoTiffSpec`] / [`IfdBuilder`] pipeline emits DEFLATE
+//! [`GeoTiffWriteOptions`], the same [`GeoTiffSpec`] / `IfdBuilder` pipeline emits DEFLATE
 //! (`Compression = 8`, RFC 1950 zlib) or ZSTD (`Compression = 50000`) with SIMD forward
 //! Predictors 2 & 3, tiled COG layouts (e.g. `256×256` / `512×512`) with edge padding and
 //! optional `2×` downsampled overview IFDs, and automatic BigTIFF (`43`) upgrade past 4 GiB.

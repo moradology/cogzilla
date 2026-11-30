@@ -9,16 +9,14 @@ use cogzilla_proj::CoordPlan;
 pub use cogzilla_raster::SpeckleAlgorithm;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
-use crate::jpeg_fast::encode_jpeg_rgba;
 use crate::png_fast::{encode_filtered_png, filter_sub_rgba_row};
 use crate::source::BandSource;
-use crate::webp_fast::encode_webp_rgba;
 
 use super::dem::sample_halo_plane_into;
 use super::expr::render_plane_single;
 use super::{
-    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes, rescale_u8,
-    safe_rescale_denom,
+    OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, empty_tile_bytes,
+    encode_rgba_or_rgb_tail, rescale_u8, safe_rescale_denom,
 };
 
 #[inline(always)]
@@ -792,12 +790,7 @@ fn encode_rgb_planes<const N: usize>(
                         buf[off + 3] = 255;
                     }
                 }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => encode_jpeg_rgba(N as u32, N as u32, buf, quality),
-                    OutputFormat::Webp { quality } => encode_webp_rgba(N as u32, N as u32, buf, quality),
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
             })
         }
     }

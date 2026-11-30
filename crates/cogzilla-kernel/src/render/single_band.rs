@@ -7,19 +7,18 @@ use cogzilla_codec::BandData;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{ColormapLut, nodata_index};
-use crate::jpeg_fast::{encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
 use crate::source::BandSource;
-use crate::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef,
-    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes, fast_floor_i32,
-    for_each_pixel_in_row, plan_separable_conv_scale, render_eval_fn, render_plane_single,
-    rescale_u8, rgb_to_rgba_bytes, safe_rescale_denom, sample_bilinear, sample_cubic,
-    sample_general_unwidened, sample_val, widened_plane, widened_plane_separable_into_with_tables,
+    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
+    encode_rgba_or_rgb_tail, fast_floor_i32, for_each_pixel_in_row, plan_separable_conv_scale,
+    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
+    sample_cubic, sample_general_unwidened, sample_val, widened_plane,
+    widened_plane_separable_into_with_tables,
 };
 
 thread_local! {
@@ -688,10 +687,27 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
     }
 }
 
-/// Encode a single-band tile from a row-producing closure `sample_row(py, &mut row_f32)`.
-#[inline]
-fn render_single_from_rows<const N: usize, const CLEAN: bool>(
+/// Encode raw little-endian `f32` rows from a monomorphized row-producing closure.
+#[inline(always)]
+fn encode_single_band_raw_rows<const N: usize>(
+    mut sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Bytes {
+    let mut out = Vec::with_capacity(N * N * 4);
+    let mut row_f32 = [0.0f32; N];
+    for py in 0..N {
+        sample_row(py, &mut row_f32);
+        extend_f32_slice_le(&mut out, &row_f32);
+    }
+    Bytes::from(out)
+}
+
+/// Encode a styled single-band `N x N` tile using caller-provided scratch buffers and a
+/// monomorphized row-producing closure `sample_row(py, &mut row_f32)`.
+#[inline(always)]
+pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: bool>(
     style: &SingleBandStyle,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
     mut sample_row: impl FnMut(usize, &mut [f32; N]),
 ) -> Bytes {
     let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
@@ -700,165 +716,148 @@ fn render_single_from_rows<const N: usize, const CLEAN: bool>(
 
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = Vec::with_capacity(N * N * 4);
-            let mut row_f32 = [0.0f32; N];
-            for py in 0..N {
-                sample_row(py, &mut row_f32);
-                extend_f32_slice_le(&mut out, &row_f32);
-            }
-            Bytes::from(out)
+            encode_single_band_raw_rows::<N>(sample_row)
         }
         OutputFormat::Png => {
             let lut: &ColormapLut = style.colormap.lut();
             let mut row_f32 = [0.0f32; N];
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let stride = 1 + N;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
+            let stride = 1 + N;
+            let total = N * stride;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            if row_buf.len() < N {
+                row_buf.resize(N, 0);
+            }
+            if CLEAN {
+                for py in 0..N {
+                    sample_row(py, &mut row_f32);
+                    let row_idx = &mut row_buf[..N];
+                    for px in 0..N {
+                        row_idx[px] = rescale_u8(row_f32[px], inv_range, min_val);
+                    }
+                    filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
                 }
-                if sc.row_buf.len() < N {
-                    sc.row_buf.resize(N, 0);
-                }
-                if CLEAN {
-                    for py in 0..N {
-                        sample_row(py, &mut row_f32);
-                        let row_idx = &mut sc.row_buf[..N];
-                        for px in 0..N {
-                            row_idx[px] = rescale_u8(row_f32[px], inv_range, min_val);
-                        }
-                        filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                    }
-                    if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                        encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total])
-                    } else {
-                        let plte = build_plte_opaque(lut);
-                        encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total])
-                    }
-                } else if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                    let ga_stride = 1 + N * 2;
-                    let ga_total = N * ga_stride;
-                    if sc.img_buf.len() < ga_total {
-                        sc.img_buf.resize(ga_total, 0);
-                    }
-                    if sc.row_buf.len() < N * 2 {
-                        sc.row_buf.resize(N * 2, 0);
-                    }
-                    for py in 0..N {
-                        sample_row(py, &mut row_f32);
-                        let row_ga = &mut sc.row_buf[..N * 2];
-                        for px in 0..N {
-                            let val = row_f32[px];
-                            let off = px * 2;
-                            if val.is_nan() {
-                                row_ga[off] = 0;
-                                row_ga[off + 1] = 0;
-                            } else {
-                                row_ga[off] = rescale_u8(val, inv_range, min_val);
-                                row_ga[off + 1] = 255;
-                            }
-                        }
-                        filter_sub_ga_row(
-                            row_ga,
-                            &mut sc.img_buf[py * ga_stride..(py + 1) * ga_stride],
-                        );
-                    }
-                    encode_filtered_png(N as u32, N as u32, 4, &sc.img_buf[..ga_total])
+                if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
+                    encode_filtered_png(N as u32, N as u32, 0, &img_buf[..total])
                 } else {
-                    let (plte, merged) = build_plte_nodata(lut);
-                    for py in 0..N {
-                        sample_row(py, &mut row_f32);
-                        let row_idx = &mut sc.row_buf[..N];
-                        for px in 0..N {
-                            let val = row_f32[px];
-                            if val.is_nan() {
-                                row_idx[px] = 0;
-                            } else {
-                                row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
-                            }
-                        }
-                        filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                    }
-                    encode_indexed_png(
-                        N as u32,
-                        N as u32,
-                        plte,
-                        Some(&[0u8]),
-                        &sc.img_buf[..total],
-                    )
+                    let plte = build_plte_opaque(lut);
+                    encode_indexed_png(N as u32, N as u32, plte, None, &img_buf[..total])
                 }
-            })
+            } else if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
+                let ga_stride = 1 + N * 2;
+                let ga_total = N * ga_stride;
+                if img_buf.len() < ga_total {
+                    img_buf.resize(ga_total, 0);
+                }
+                if row_buf.len() < N * 2 {
+                    row_buf.resize(N * 2, 0);
+                }
+                for py in 0..N {
+                    sample_row(py, &mut row_f32);
+                    let row_ga = &mut row_buf[..N * 2];
+                    for px in 0..N {
+                        let val = row_f32[px];
+                        let off = px * 2;
+                        if val.is_nan() {
+                            row_ga[off] = 0;
+                            row_ga[off + 1] = 0;
+                        } else {
+                            row_ga[off] = rescale_u8(val, inv_range, min_val);
+                            row_ga[off + 1] = 255;
+                        }
+                    }
+                    filter_sub_ga_row(row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
+                }
+                encode_filtered_png(N as u32, N as u32, 4, &img_buf[..ga_total])
+            } else {
+                let (plte, merged) = build_plte_nodata(lut);
+                for py in 0..N {
+                    sample_row(py, &mut row_f32);
+                    let row_idx = &mut row_buf[..N];
+                    for px in 0..N {
+                        let val = row_f32[px];
+                        if val.is_nan() {
+                            row_idx[px] = 0;
+                        } else {
+                            row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
+                        }
+                    }
+                    filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
+                }
+                encode_indexed_png(N as u32, N as u32, plte, Some(&[0u8]), &img_buf[..total])
+            }
         }
         OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
             let mut row_f32 = [0.0f32; N];
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                if CLEAN {
-                    let total = N * N * 3;
-                    if sc.img_buf.len() < total {
-                        sc.img_buf.resize(total, 0);
-                    }
-                    let buf = &mut sc.img_buf[..total];
-                    for py in 0..N {
-                        sample_row(py, &mut row_f32);
-                        let row_off = py * N * 3;
-                        for px in 0..N {
-                            let idx = rescale_u8(row_f32[px], inv_range, min_val) as usize;
-                            let rgb = unsafe { *lut.rgb.get_unchecked(idx) };
-                            let off = row_off + px * 3;
-                            buf[off] = rgb[0];
-                            buf[off + 1] = rgb[1];
-                            buf[off + 2] = rgb[2];
-                        }
-                    }
-                    match style.format {
-                        OutputFormat::Jpeg { quality } => {
-                            encode_jpeg_rgb(N as u32, N as u32, buf, quality)
-                        }
-                        OutputFormat::Webp { quality } => {
-                            encode_webp_rgb(N as u32, N as u32, buf, quality)
-                        }
-                        OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
-                        _ => unreachable!(),
-                    }
-                } else {
-                    let total = N * N * 4;
-                    if sc.img_buf.len() < total {
-                        sc.img_buf.resize(total, 0);
-                    }
-                    let buf = &mut sc.img_buf[..total];
-                    for py in 0..N {
-                        sample_row(py, &mut row_f32);
-                        let row_off = py * N * 4;
-                        for px in 0..N {
-                            let val = row_f32[px];
-                            let px_u32 = if val.is_nan() {
-                                0
-                            } else {
-                                let idx = rescale_u8(val, inv_range, min_val) as usize;
-                                unsafe { *lut.rgba_u32.get_unchecked(idx) }
-                            };
-                            let off = row_off + px * 4;
-                            buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
-                        }
-                    }
-                    match style.format {
-                        OutputFormat::Jpeg { quality } => {
-                            encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                        }
-                        OutputFormat::Webp { quality } => {
-                            encode_webp_rgba(N as u32, N as u32, buf, quality)
-                        }
-                        OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                        _ => unreachable!(),
+            if CLEAN {
+                let total = N * N * 3;
+                if img_buf.len() < total {
+                    img_buf.resize(total, 0);
+                }
+                let buf = &mut img_buf[..total];
+                for py in 0..N {
+                    sample_row(py, &mut row_f32);
+                    let row_off = py * N * 3;
+                    for px in 0..N {
+                        let idx = rescale_u8(row_f32[px], inv_range, min_val) as usize;
+                        let rgb = unsafe { *lut.rgb.get_unchecked(idx) };
+                        let off = row_off + px * 3;
+                        buf[off] = rgb[0];
+                        buf[off + 1] = rgb[1];
+                        buf[off + 2] = rgb[2];
                     }
                 }
-            })
+                encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
+            } else {
+                let total = N * N * 4;
+                if img_buf.len() < total {
+                    img_buf.resize(total, 0);
+                }
+                let buf = &mut img_buf[..total];
+                for py in 0..N {
+                    sample_row(py, &mut row_f32);
+                    let row_off = py * N * 4;
+                    for px in 0..N {
+                        let val = row_f32[px];
+                        let px_u32 = if val.is_nan() {
+                            0
+                        } else {
+                            let idx = rescale_u8(val, inv_range, min_val) as usize;
+                            unsafe { *lut.rgba_u32.get_unchecked(idx) }
+                        };
+                        let off = row_off + px * 4;
+                        buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
+                    }
+                }
+                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
+            }
         }
+    }
+}
+
+/// Encode a styled single-band `N x N` tile from a monomorphized row-producing closure
+/// `sample_row(py, &mut row_f32)`, borrowing thread-local [`SCRATCH`] buffers.
+#[inline(always)]
+pub(super) fn render_single_from_rows<const N: usize, const CLEAN: bool>(
+    style: &SingleBandStyle,
+    sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Bytes {
+    match style.format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            encode_single_band_raw_rows::<N>(sample_row)
+        }
+        _ => SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let sc = &mut *guard;
+            encode_single_band_rows_with_scratch::<N, CLEAN>(
+                style,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                sample_row,
+            )
+        }),
     }
 }
 
@@ -1057,16 +1056,7 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
                                 }
                             }
                         }
-                        match style.format {
-                            OutputFormat::Jpeg { quality } => {
-                                encode_jpeg_rgb(N as u32, N as u32, buf, quality)
-                            }
-                            OutputFormat::Webp { quality } => {
-                                encode_webp_rgb(N as u32, N as u32, buf, quality)
-                            }
-                            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
-                            _ => unreachable!(),
-                        }
+                        encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
                     });
                 }
             }
@@ -1076,90 +1066,11 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
     if BILINEAR && CLEAN
         && let (CoordPlan::Separable1D { u, v, .. }, Some(blk)) =
             (plan, SingleBlockRef::from_source(src))
-        {
-            match style.format {
-                OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                    let mut out = Vec::with_capacity(N * N * 4);
-                    let mut row_f32 = [0.0f32; N];
-                    for py in 0..N {
-                        blk.sample_bilinear_row_f32(u, v[py], &mut row_f32);
-                        extend_f32_slice_le(&mut out, &row_f32);
-                    }
-                    return Bytes::from(out);
-                }
-                OutputFormat::Png => {
-                    let lut: &ColormapLut = style.colormap.lut();
-                    let plte = build_plte_opaque(lut);
-                    return SCRATCH.with(|cell| {
-                        let mut guard = cell.borrow_mut();
-                        let sc = &mut *guard;
-                        let stride = 1 + N;
-                        let total = N * stride;
-                        if sc.img_buf.len() < total {
-                            sc.img_buf.resize(total, 0);
-                        }
-                        if sc.row_buf.len() < N {
-                            sc.row_buf.resize(N, 0);
-                        }
-                        if sc.f32_row.len() < N {
-                            sc.f32_row.resize(N, 0.0);
-                        }
-                        for py in 0..N {
-                            blk.sample_bilinear_row_f32(u, v[py], &mut sc.f32_row[..N]);
-                            let row_idx = &mut sc.row_buf[..N];
-                            for px in 0..N {
-                                row_idx[px] = rescale_u8(sc.f32_row[px], inv_range, min_val);
-                            }
-                            filter_sub_u8_row(
-                                row_idx,
-                                &mut sc.img_buf[py * stride..(py + 1) * stride],
-                            );
-                        }
-                        if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                            encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total])
-                        } else {
-                            encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total])
-                        }
-                    });
-                }
-                OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-                    let lut: &ColormapLut = style.colormap.lut();
-                    return SCRATCH.with(|cell| {
-                        let mut guard = cell.borrow_mut();
-                        let sc = &mut *guard;
-                        let total = N * N * 3;
-                        if sc.img_buf.len() < total {
-                            sc.img_buf.resize(total, 0);
-                        }
-                        if sc.f32_row.len() < N {
-                            sc.f32_row.resize(N, 0.0);
-                        }
-                        for py in 0..N {
-                            blk.sample_bilinear_row_f32(u, v[py], &mut sc.f32_row[..N]);
-                            let row_off = py * N * 3;
-                            for px in 0..N {
-                                let idx = rescale_u8(sc.f32_row[px], inv_range, min_val) as usize;
-                                let rgb = unsafe { *lut.rgb.get_unchecked(idx) };
-                                let off = row_off + px * 3;
-                                sc.img_buf[off] = rgb[0];
-                                sc.img_buf[off + 1] = rgb[1];
-                                sc.img_buf[off + 2] = rgb[2];
-                            }
-                        }
-                        match style.format {
-                            OutputFormat::Jpeg { quality: jq } => {
-                                encode_jpeg_rgb(N as u32, N as u32, &sc.img_buf[..total], jq)
-                            }
-                            OutputFormat::Webp { quality: wq } => {
-                                encode_webp_rgb(N as u32, N as u32, &sc.img_buf[..total], wq)
-                            }
-                            OutputFormat::RawRgba => rgb_to_rgba_bytes(&sc.img_buf[..total]),
-                            _ => unreachable!(),
-                        }
-                    });
-                }
-            }
-        }
+    {
+        return render_single_from_rows::<N, true>(style, |py, row_f32| {
+            blk.sample_bilinear_row_f32(u, v[py], row_f32);
+        });
+    }
 
     // Multi-block / general separable row-run fast path: splits each row into contiguous
     // same-block runs once per tile and dispatches directly onto typed block slices.
