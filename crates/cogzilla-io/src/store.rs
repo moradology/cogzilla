@@ -564,6 +564,9 @@ pub struct OpenedCog {
     pub index: CogIndex,
     /// HTTP cache validators (`ETag` / `Last-Modified`) captured when opening a remote source.
     pub validator: Option<crate::backend::RemoteValidator>,
+    /// Lazily-computed WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds cached per opened COG
+    /// so warm tile requests avoid repeating the 68-point inverse-projection edge walk (#955).
+    wgs84_bounds: std::sync::OnceLock<[f64; 4]>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) source: Option<CogSource>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -599,11 +602,19 @@ impl OpenedCog {
             uri: uri.into(),
             index,
             validator: None,
+            wgs84_bounds: std::sync::OnceLock::new(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             source: None,
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             freshness: None,
         }
+    }
+
+    /// Return the cached WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds for this opened
+    /// COG, computing them once via `compute` on the first call (#955).
+    #[inline]
+    pub fn cached_wgs84_bounds(&self, compute: impl FnOnce() -> [f64; 4]) -> [f64; 4] {
+        *self.wgs84_bounds.get_or_init(compute)
     }
 
     pub fn with_validator(mut self, validator: Option<crate::backend::RemoteValidator>) -> Self {
@@ -1577,6 +1588,7 @@ impl CogStore {
             uri: uri.clone(),
             index,
             validator: None,
+            wgs84_bounds: std::sync::OnceLock::new(),
             source: Some(source),
             freshness: Some(SourceFreshness::Local {
                 path: path.as_ref().to_path_buf(),
@@ -1639,6 +1651,12 @@ impl CogStore {
             uri: cog.uri.clone(),
             index,
             validator: cog.validator.clone(),
+            wgs84_bounds: cog
+                .wgs84_bounds
+                .get()
+                .copied()
+                .map(std::sync::OnceLock::from)
+                .unwrap_or_default(),
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
@@ -1668,6 +1686,7 @@ impl CogStore {
             uri: cog.uri.clone(),
             index,
             validator: cog.validator.clone(),
+            wgs84_bounds: std::sync::OnceLock::new(),
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         })
@@ -2088,6 +2107,7 @@ impl CogStore {
                     uri: uri.to_string(),
                     index,
                     validator,
+                    wgs84_bounds: std::sync::OnceLock::new(),
                     source: Some(source),
                     freshness: Some(freshness),
                 }))

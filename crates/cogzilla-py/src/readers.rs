@@ -114,7 +114,7 @@ pub fn build_read_opts(
 
 #[allow(clippy::too_many_arguments)]
 fn build_render_plan(
-    info: &DatasetInfo,
+    band_count: impl FnOnce() -> u16,
     bands: Option<Vec<u16>>,
     expression: Option<&str>,
     format: &str,
@@ -171,7 +171,7 @@ fn build_render_plan(
         } else {
             RenderStyle::MultiBand { bands_1based: b }
         }
-    } else if info.band_count >= 3 {
+    } else if band_count() >= 3 {
         RenderStyle::Rgb {
             bands_1based: [1, 2, 3],
             rescale_min: [rmin; 3],
@@ -277,6 +277,19 @@ pub enum AnyReader {
         default_nodata: Option<f64>,
     },
     Mosaic(Arc<MosaicReader<PyByteStore, dyn SceneCatalog>>),
+}
+
+impl AnyReader {
+    /// Fast band count lookup without computing full `DatasetInfo` (bounds, zoom range,
+    /// band descriptions) on every `render_tile` / `render_geobox` call (#955).
+    fn band_count(&self) -> u16 {
+        match self {
+            Self::Cog(r) => r.cog.index.full_res().samples_per_pixel,
+            Self::Zarr(r) => r.info().band_count,
+            Self::Stac { reader, .. } => reader.info().band_count,
+            Self::Mosaic(r) => r.info().band_count,
+        }
+    }
 }
 
 impl DatasetReader for AnyReader {
@@ -417,9 +430,16 @@ impl PyDatasetReader {
         nodata: Option<f64>,
         ortho_dem: Option<String>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let info = self.reader.info();
         let plan = build_render_plan(
-            &info, bands, expression, format, resample, rescale, colormap, unscale, nodata,
+            || self.reader.band_count(),
+            bands,
+            expression,
+            format,
+            resample,
+            rescale,
+            colormap,
+            unscale,
+            nodata,
             ortho_dem,
         )?;
         let reader = self.reader.clone();
@@ -709,6 +729,13 @@ pub struct PyCogReader;
 #[pymethods]
 impl PyCogReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
+        if let AnyReader::Cog(r) = &slf.as_super().reader {
+            let full = r.cog.index.full_res();
+            return format!(
+                "CogReader(width={}, height={}, bands={})",
+                full.width, full.height, full.samples_per_pixel
+            );
+        }
         let info = slf.as_super().reader.info();
         format!(
             "CogReader(width={}, height={}, bands={})",

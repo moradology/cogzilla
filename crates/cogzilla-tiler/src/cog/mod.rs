@@ -296,7 +296,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
     cog_cache: SyncMap<String, Arc<OpenedCog>>,
-    crs_cache: SyncMap<u64, CrsModel>,
+    crs_cache: SyncMap<u64, Arc<CrsModel>>,
     next_cog_id: AtomicU64,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
