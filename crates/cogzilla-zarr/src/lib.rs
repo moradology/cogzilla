@@ -1,37 +1,43 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
-//! Zarr v2 and v3 array metadata, for serving Zarr the way cogzilla already serves COGs.
+//! Pure-Rust Zarr v2 and v3 hierarchy, metadata, codec, georeferencing, and chunk-window reader
+//! for serving Zarr stores through cogzilla's format-agnostic render core.
 //!
 //! # Architecture
 //!
-//! cogzilla's render core is already format-agnostic. Everything downstream of a decoded block —
-//! resampling, statistics, colour maps, expressions, terrain — reaches it through
-//! [`cogzilla_kernel::BandSource`], whose constructor takes pure geometry plus decoded blocks:
+//! cogzilla's render core is format-agnostic: everything downstream of decoded blocks —
+//! resampling, statistics, colour maps, expressions, terrain — consumes
+//! [`cogzilla_kernel::BandSource`]. A Zarr array maps directly onto that seam: an N-D array
+//! (`rank >= 2`) cut into regular or sharded chunks, where an unwritten chunk with a fill value
+//! is represented as `None` and handled by the kernel's sparse all-nodata fast path.
 //!
-//! ```text
-//! BandSource::new(ifd_w, ifd_h, tile_w, tile_h, tx0, ty0, grid_w, grid_h,
-//!                 blocks: &[Option<&DecodedBand>])
-//! ```
+//! # Capabilities
 //!
-//! There is no TIFF type in that signature. A Zarr array is the same shape of thing: an array of
-//! samples cut into a regular grid of chunks, where a chunk that was never written is simply
-//! absent — which the kernel already represents as `None` and treats as all-nodata.
-//!
-//! So this crate's job is only to answer four questions and then get out of the way:
-//!
-//! 1. what shape is the array, in what dtype, cut into what chunks ([`ArrayMeta`]);
-//! 2. which object holds chunk `(i, j, ..)` ([`ChunkKeyEncoding::key`]);
-//! 3. how is that object's byte payload decoded (the codec chain, [`CodecSpec`]);
-//! 4. where on the Earth does the array sit (CRS and affine, from CF or GeoZarr attributes).
-//!
-//! Points 1 and 2 are implemented here. Points 3 and 4 land in the follow-up PRs listed in
-//! `docs/zarr-integration.md`; the types they will fill in are already named so that the chunk
-//! reader, the codec chain and the georeferencing can be written against a settled surface.
-//!
-//! Fetching is **not** this crate's job either: `cogzilla-io` already does S3, GCS, Azure and HTTP
-//! with the credential chain, concurrency limiting, caching and eviction. A Zarr chunk is one more
-//! object to ask it for.
+//! - **Metadata & hierarchies** ([`ArrayMeta`], [`ZarrHierarchy`], [`GroupView`]): parses Zarr v2
+//!   (`.zarray`, `.zattrs`, `.zgroup`, consolidated `.zmetadata`) and Zarr v3 (`zarr.json` with
+//!   inline `consolidated_metadata` or unconsolidated group walking), plus multiscale pyramids
+//!   ([`MultiscalePyramid`]).
+//! - **Stores & virtual manifests** ([`ZarrStore`], [`MemoryStore`], [`FsStore`]): pluggable async
+//!   store trait with built-in local filesystem and in-memory implementations, plus virtual
+//!   reference stores for Kerchunk JSON ([`KerchunkStore`]), Kerchunk Parquet
+//!   ([`ParquetRefStore`]), and Icechunk repositories ([`IcechunkStore`]). Remote object-store
+//!   transport (S3, GCS, Azure, HTTP) is provided by `cogzilla-io`.
+//! - **Sharding & codec pipeline** ([`ShardingConfig`], [`ShardIndexCache`],
+//!   [`decode_chunk_bytes`]): decodes Zarr v3 `sharding_indexed` inner chunks alongside v2/v3
+//!   codec and filter chains ([`SUPPORTED_CODECS`], including `bytes`, `transpose`, `blosc`,
+//!   `zstd`, `gzip`, `zlib`, `lz4`, `bz2`, `crc32c`, `fletcher32`, `shuffle`, `bitround`,
+//!   `delta`, `fixedscaleoffset`, `quantize`, `pcodec`, and string dtypes).
+//! - **Georeferencing & grids** ([`ZarrCrs`], [`resolve_crs`], [`ZarrGeo`], [`ZarrGrid`],
+//!   [`resolve_geo`]): resolves CF grid-mapping / WKT / PROJJSON CRS metadata and supports
+//!   regular affine, 1-D rectilinear ([`RectilinearGrid`]), and 2-D curvilinear
+//!   ([`CurvilinearGrid2D`]) coordinate grids.
+//! - **N-D selection, window reads & temporal reductions** ([`select_variable`], [`arrange_dims`],
+//!   [`parse_sel_params`], [`ChunkWindowRequest`], [`TemporalWindowRequest`], [`TemporalOp`]):
+//!   slices arbitrary `rank >= 2` arrays with `?sel=` pinning, reads spatial chunk windows into
+//!   [`ZarrWindowBlocks`] for [`cogzilla_kernel::BandSource`], and streams single-pass temporal
+//!   reductions (with optional [`TemporalCubeGpu`] offload), all guarded by pre-fetch
+//!   [`ZarrCaps`] and [`MAX_DECODED_CHUNK_BYTES`] safety caps.
 
 pub mod blosc;
 mod codec_primitives;
@@ -79,16 +85,16 @@ pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
-    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_CURVILINEAR_COORD_BYTES,
-    DEFAULT_MAX_DECODED_WINDOW_BYTES, DEFAULT_MAX_TIMESERIES_CHUNKS, MAX_CURVILINEAR_COORD_BYTES,
-    TemporalChunkPlan, TemporalCubeGpu, TemporalGpuSession, TemporalSlabSlice, TimeseriesTzSlab,
-    ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
-    read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
+    ChunkWindow, ChunkWindowRequest, DEFAULT_MAX_CHUNKS_PER_REQUEST,
+    DEFAULT_MAX_CURVILINEAR_COORD_BYTES, DEFAULT_MAX_DECODED_WINDOW_BYTES,
+    DEFAULT_MAX_TIMESERIES_CHUNKS, MAX_CURVILINEAR_COORD_BYTES, TemporalChunkPlan,
+    TemporalCubeGpu, TemporalGpuSession, TemporalSlabSlice, TemporalWindowRequest,
+    TimeseriesTzSlab, ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks,
+    read_chunk_window, read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
     read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
     read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_temporal_window_nd_with_caps_and_gpu,
-    read_temporal_window_with_caps, read_temporal_window_with_caps_and_gpu,
-    read_timeseries_tz_slab, stream_timeseries_chunks,
+    read_temporal_window_nd_with_caps_and_gpu, read_temporal_window_with_caps,
+    read_temporal_window_with_caps_and_gpu, read_timeseries_tz_slab, stream_timeseries_chunks,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, CoordValues, SelDimSpec, SelMethod, parse_sel_params,
@@ -331,9 +337,8 @@ pub fn parse_v3_dtype(s: &str) -> Result<SampleType, ZarrError> {
         .ok_or_else(|| ZarrError::UnsupportedSampleType(s.to_string()))
 }
 
-/// One entry of the codec chain, kept as its name plus its untouched configuration so that the
-/// decoder PR can interpret `blosc`, `zstd`, `gzip`, `zlib`, `lz4`, `transpose`, `bytes` and
-/// `sharding_indexed` without this crate having to know about them yet.
+/// One entry of a Zarr v2/v3 codec or filter chain, preserving its name and JSON configuration
+/// for [`decode_chunk_bytes`] and [`ShardingConfig`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodecSpec {
     pub name: String,
@@ -444,8 +449,8 @@ pub struct ArrayMeta {
     /// v3 `dimension_names`, or the `_ARRAY_DIMENSIONS` attribute that xarray writes in v2. This is
     /// what lets `?sel=time=...` name a dimension.
     pub dimension_names: Option<Vec<Option<String>>>,
-    /// `.zattrs` in v2, the `attributes` object in v3. Carries the CF and GeoZarr georeferencing
-    /// that the CRS work will read.
+    /// `.zattrs` in v2, the `attributes` object in v3. Carries CF and GeoZarr georeferencing
+    /// consumed by [`resolve_crs`] and [`resolve_geo`].
     pub attributes: BTreeMap<String, Value>,
     /// True when a v2 array declares `"order": "F"` (Fortran / column-major memory order).
     pub order_f: bool,
