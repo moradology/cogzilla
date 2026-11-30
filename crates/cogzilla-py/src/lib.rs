@@ -6,7 +6,7 @@
 //!   zero-copy for contiguous homogeneous planes, packed `f32` copy for heterogeneous storage) and
 //!   Python buffer -> `Bytes` (zero-copy for `bytes` and full-span `memoryview(bytes)`; copies
 //!   `bytearray` and sliced/other buffers).
-//! - [`dlpack`]: Pure-C-ABI `DLManagedTensor` (`__dlpack__` / `__dlpack_device__`).
+//! - [`dlpack`]: DLPack export built on `dlpark` (`__dlpack__` / `__dlpack_device__`).
 //! - [`arrow_ffi`]: Pure-C-ABI `ArrowSchema` / `ArrowArray` / `ArrowArrayStream`
 //!   (`__arrow_c_stream__`, zero `arrow-rs` crate dependencies).
 //!
