@@ -823,6 +823,10 @@ fn eval_ops_scalar(
                     sp -= 1;
                     stack[sp - 1] *= stack[sp];
                 }
+                // Tile-rendering division-by-zero policy: near-zero denominators (`|d| < 1e-12`)
+                // yield `NaN` (transparent/nodata pixel) matching `common_expr_vm.wgsl`.
+                // Note: `point_expr::Program` intentionally uses IEEE-754 `f64` division +
+                // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
                 Op::Div => {
                     sp -= 1;
                     let d = stack[sp];
@@ -1091,8 +1095,10 @@ fn eval_ops_scalar(
                 Op::Floor => {
                     stack[sp - 1] = stack[sp - 1].floor();
                 }
+                // Round-half-to-even (banker's rounding), matching NumPy `np.round()`,
+                // WGSL `round()` (spec §17.4.37), and `point_expr` (`f64::round_ties_even`).
                 Op::Round => {
-                    stack[sp - 1] = stack[sp - 1].round();
+                    stack[sp - 1] = stack[sp - 1].round_ties_even();
                 }
                 Op::Trunc => {
                     stack[sp - 1] = stack[sp - 1].trunc();
@@ -1713,7 +1719,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Round => {
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
-                        s[i] = s[i].round();
+                        s[i] = s[i].round_ties_even();
                     }
                 }
                 Op::Trunc => {
@@ -2705,5 +2711,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn round_uses_ties_to_even_scalar_and_row() {
+        let prog = ExprProgram::compile("round(b1)").unwrap();
+        let cases: [(f32, f32); 5] = [
+            (-2.5, -2.0),
+            (-1.5, -2.0),
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                prog.eval(&[input]),
+                expected,
+                "scalar round({input}) expected {expected}"
+            );
+        }
+
+        let row_in = [-2.5f32, -1.5, 0.5, 1.5, 2.5];
+        let mut row_out = [0.0f32; 5];
+        prog.eval_row(&[row_in], &mut row_out);
+        assert_eq!(row_out, [-2.0, -2.0, 0.0, 2.0, 2.0]);
     }
 }

@@ -708,12 +708,26 @@ mod tests {
         assert!(vm_nan.is_nan());
         assert_eq!(pt_nan, 0.0);
 
-        // Intentional divergence 2: `round` on exact half-way values.
-        // - expr_vm uses standard f32::round (round half away from zero, matching WGSL): 2.5 -> 3.0.
-        // - point_expr uses f64::round_ties_even (numpy banker's rounding): 2.5 -> 2.0.
-        let (vm_half, pt_half) = eval_both("round(b1)", &[2.5]);
-        assert_eq!(vm_half, 3.0);
-        assert_eq!(pt_half, 2.0);
+        // Unified `round` on exact half-way values (#932):
+        // Both `expr_vm` (`f32::round_ties_even`), `point_expr` (`f64::round_ties_even`),
+        // and WGSL `round()` (spec §17.4.37) use round-half-to-even (matching NumPy).
+        for (input, expected) in [
+            (-2.5, -2.0),
+            (-1.5, -2.0),
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+        ] {
+            let (vm_half, pt_half) = eval_both("round(b1)", &[input]);
+            assert_eq!(
+                vm_half as f64, expected,
+                "expr_vm round({input}) expected {expected}, got {vm_half}"
+            );
+            assert_eq!(
+                pt_half, expected,
+                "point_expr round({input}) expected {expected}, got {pt_half}"
+            );
+        }
 
         // Shared syntax rejections via the unified `expr_ast` parser:
         let rejected = [
