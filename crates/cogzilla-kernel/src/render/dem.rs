@@ -858,14 +858,19 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
     min_val: f32,
     out_idx: &mut [u8],
 ) {
-    let zenith = (90.0 - altitude_deg).to_radians();
-    let az = azimuth_deg.to_radians();
-    let sun_e = az.sin() * zenith.sin();
-    let sun_n = az.cos() * zenith.sin();
-    let sun_u = zenith.cos();
-    // The centred difference halves the step across two pixels.
-    let neg_z_scale = -0.5 * z_factor;
-    let pos_z_scale = 0.5 * z_factor;
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let (sun_e, sun_n, sun_u, neg_z_scale, pos_z_scale) = {
+        let zenith = (90.0 - altitude_deg).to_radians();
+        let az = azimuth_deg.to_radians();
+        // The centred difference halves the step across two pixels.
+        (
+            az.sin() * zenith.sin(),
+            az.cos() * zenith.sin(),
+            zenith.cos(),
+            -0.5 * z_factor,
+            0.5 * z_factor,
+        )
+    };
     #[allow(unused_assignments, unused_mut)]
     let mut start_px = 0usize;
 
