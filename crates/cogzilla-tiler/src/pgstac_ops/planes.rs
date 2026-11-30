@@ -15,7 +15,7 @@ use cogzilla_zonal::PolygonMask;
 
 use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::helpers::{default_rescale_for_dtype, wider_type};
+use crate::array_type::{default_rescale_for_dtype, wider_type};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 
 use super::encoding::{

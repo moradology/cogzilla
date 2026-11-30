@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::helpers::wider_type;
+use crate::array_type::wider_type;
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_codec::{DecodedBand, DecodedTile, TerrainEncoding};
+use cogzilla_codec::{DecodedBand, TerrainEncoding};
 use cogzilla_kernel::{
     ColorFormula, CustomColormap, OutputFormat, ResampleMode, apply_continuous_alpha_to_rgba,
     has_intermediate_alpha,
@@ -27,6 +27,103 @@ use crate::cog::{BandRequest, EngineStats};
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+
+struct PmTilesGrid<T> {
+    tile_px: u32,
+    tile_size: u32,
+    out_dim: u32,
+    grid_w: u32,
+    grid_h: u32,
+    gx_center: u32,
+    gy_center: u32,
+    items: Vec<Option<Arc<T>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid>(
+    center: Arc<T>,
+    center_w: u32,
+    center_h: u32,
+    x: u32,
+    y: u32,
+    n_tiles: u32,
+    needs_neighbors: bool,
+    params: &PmTilesRenderParams<'_>,
+    mut fetch_neighbor: Fetch,
+    is_valid_neighbor: Valid,
+) -> Result<PmTilesGrid<T>, TilerError>
+where
+    Fetch: FnMut(u32, u32) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Arc<T>>, TilerError>>,
+    Valid: Fn(&T, u32) -> bool,
+{
+    let tile_px = center_w.max(1);
+    if center_h != tile_px {
+        return Err(TilerError::BadRequest(format!(
+            "PMTiles tile dimensions {center_w}x{center_h} are not square",
+        )));
+    }
+    let tile_size = resolve_pmtiles_tile_size(
+        tile_px,
+        params.scale_opt,
+        params.has_explicit_ts,
+        params.requested_tile_size,
+        params.max_ts,
+    )?;
+    let out_dim = (tile_size as f32 + 2.0 * params.buffer).round() as u32;
+    if out_dim == 0 || out_dim > 4096 {
+        return Err(TilerError::BadRequest(format!(
+            "buffered tile size {out_dim} out of allowed range 1..=4096"
+        )));
+    }
+
+    let (tx0, tx1, ty0, ty1) = if needs_neighbors {
+        (
+            x.saturating_sub(1),
+            (x + 1).min(n_tiles - 1),
+            y.saturating_sub(1),
+            (y + 1).min(n_tiles - 1),
+        )
+    } else {
+        (x, x, y, y)
+    };
+    let grid_w = tx1 - tx0 + 1;
+    let grid_h = ty1 - ty0 + 1;
+    let gx_center = x - tx0;
+    let gy_center = y - ty0;
+
+    let mut items: Vec<Option<Arc<T>>> = vec![None; (grid_w * grid_h) as usize];
+    let mut futs = Vec::new();
+    for ny in ty0..=ty1 {
+        for nx in tx0..=tx1 {
+            let slot = ((ny - ty0) * grid_w + (nx - tx0)) as usize;
+            if nx == x && ny == y {
+                items[slot] = Some(Arc::clone(&center));
+            } else {
+                let fut = fetch_neighbor(nx, ny);
+                futs.push(async move { (slot, fut.await) });
+            }
+        }
+    }
+    for (slot, res) in join_all(futs).await {
+        if let Some(item) = res?
+            && is_valid_neighbor(&item, tile_px)
+        {
+            items[slot] = Some(item);
+        }
+    }
+
+    Ok(PmTilesGrid {
+        tile_px,
+        tile_size,
+        out_dim,
+        grid_w,
+        grid_h,
+        gx_center,
+        gy_center,
+        items,
+    })
+}
 
 /// Request parameters for rendering a decoded PMTiles tile.
 #[derive(Debug)]
@@ -97,67 +194,32 @@ where
             PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
             return Err(TilerError::NoContent);
         };
-        let tile_px = center_band.width.max(1);
-        if center_band.height != tile_px {
-            return Err(TilerError::BadRequest(format!(
-                "PMTiles tile dimensions {}x{} are not square",
-                center_band.width, center_band.height
-            )));
-        }
-
-        let tile_size = resolve_pmtiles_tile_size(
+        let (center_w, center_h) = (center_band.width, center_band.height);
+        let PmTilesGrid {
             tile_px,
-            params.scale_opt,
-            params.has_explicit_ts,
-            params.requested_tile_size,
-            params.max_ts,
-        )?;
-        let out_dim = (tile_size as f32 + 2.0 * params.buffer).round() as u32;
-        if out_dim == 0 || out_dim > 4096 {
-            return Err(TilerError::BadRequest(format!(
-                "buffered tile size {out_dim} out of allowed range 1..=4096"
-            )));
-        }
-
-        let (tx0, tx1, ty0, ty1) = if needs_neighbors {
-            (
-                x.saturating_sub(1),
-                (x + 1).min(n_tiles - 1),
-                y.saturating_sub(1),
-                (y + 1).min(n_tiles - 1),
-            )
-        } else {
-            (x, x, y, y)
-        };
-        let grid_w = tx1 - tx0 + 1;
-        let grid_h = ty1 - ty0 + 1;
-        let gx_center = x - tx0;
-        let gy_center = y - ty0;
-
-        let mut grid_bands: Vec<Option<Arc<DecodedBand>>> = vec![None; (grid_w * grid_h) as usize];
-        let mut futs = Vec::new();
-        for ny in ty0..=ty1 {
-            for nx in tx0..=tx1 {
-                let slot = ((ny - ty0) * grid_w + (nx - tx0)) as usize;
-                if nx == x && ny == y {
-                    grid_bands[slot] = Some(Arc::clone(&center_band));
-                } else {
-                    let arch = Arc::clone(archive);
-                    futs.push(async move {
-                        let res = fetch_and_decode_elevation(&arch, z, nx, ny, encoding).await;
-                        (slot, res)
-                    });
-                }
-            }
-        }
-        for (slot, res) in join_all(futs).await {
-            if let Some(b) = res?
-                && b.width == tile_px
-                && b.height == tile_px
-            {
-                grid_bands[slot] = Some(b);
-            }
-        }
+            tile_size,
+            out_dim,
+            grid_w,
+            grid_h,
+            gx_center,
+            gy_center,
+            items: grid_bands,
+        } = assemble_pmtiles_grid(
+            center_band,
+            center_w,
+            center_h,
+            x,
+            y,
+            n_tiles,
+            needs_neighbors,
+            params,
+            |nx, ny| {
+                let arch = Arc::clone(archive);
+                async move { fetch_and_decode_elevation(&arch, z, nx, ny, encoding).await }
+            },
+            |b, px| b.width == px && b.height == px,
+        )
+        .await?;
 
         let (bands, eff_fmt) = resolve_plan(1, SampleType::Float32)?;
 
@@ -291,68 +353,33 @@ where
             "decoded raster tile has 0 bands".into(),
         ));
     }
-    let tile_px = center_tile.bands[0].width.max(1);
-    if center_tile.bands[0].height != tile_px {
-        return Err(TilerError::BadRequest(format!(
-            "PMTiles tile dimensions {}x{} are not square",
-            center_tile.bands[0].width, center_tile.bands[0].height
-        )));
-    }
-    let tile_size = resolve_pmtiles_tile_size(
+    let (center_w, center_h) = (center_tile.bands[0].width, center_tile.bands[0].height);
+    let PmTilesGrid {
         tile_px,
-        params.scale_opt,
-        params.has_explicit_ts,
-        params.requested_tile_size,
-        params.max_ts,
-    )?;
-    let out_dim = (tile_size as f32 + 2.0 * params.buffer).round() as u32;
-    if out_dim == 0 || out_dim > 4096 {
-        return Err(TilerError::BadRequest(format!(
-            "buffered tile size {out_dim} out of allowed range 1..=4096"
-        )));
-    }
-
-    let (tx0, tx1, ty0, ty1) = if needs_neighbors {
-        (
-            x.saturating_sub(1),
-            (x + 1).min(n_tiles - 1),
-            y.saturating_sub(1),
-            (y + 1).min(n_tiles - 1),
-        )
-    } else {
-        (x, x, y, y)
-    };
-    let grid_w = tx1 - tx0 + 1;
-    let grid_h = ty1 - ty0 + 1;
-    let gx_center = x - tx0;
-    let gy_center = y - ty0;
-
-    let mut grid_tiles: Vec<Option<Arc<DecodedTile>>> = vec![None; (grid_w * grid_h) as usize];
-    let mut futs = Vec::new();
-    for ny in ty0..=ty1 {
-        for nx in tx0..=tx1 {
-            let slot = ((ny - ty0) * grid_w + (nx - tx0)) as usize;
-            if nx == x && ny == y {
-                grid_tiles[slot] = Some(Arc::clone(&center_tile));
-            } else {
-                let arch = Arc::clone(archive);
-                let rm = params.return_mask;
-                futs.push(async move {
-                    let res = fetch_and_decode_raster(&arch, z, nx, ny, rm).await;
-                    (slot, res)
-                });
-            }
-        }
-    }
-    for (slot, res) in join_all(futs).await {
-        if let Some(t) = res?
-            && t.bands.len() == n_channels
-            && t.bands[0].width == tile_px
-            && t.bands[0].height == tile_px
-        {
-            grid_tiles[slot] = Some(t);
-        }
-    }
+        tile_size,
+        out_dim,
+        grid_w,
+        grid_h,
+        gx_center,
+        gy_center,
+        items: grid_tiles,
+    } = assemble_pmtiles_grid(
+        center_tile,
+        center_w,
+        center_h,
+        x,
+        y,
+        n_tiles,
+        needs_neighbors,
+        params,
+        |nx, ny| {
+            let arch = Arc::clone(archive);
+            let rm = params.return_mask;
+            async move { fetch_and_decode_raster(&arch, z, nx, ny, rm).await }
+        },
+        |t, px| t.bands.len() == n_channels && t.bands[0].width == px && t.bands[0].height == px,
+    )
+    .await?;
 
     let data_bands: u16 = if n_channels == 4 { 3 } else { n_channels as u16 };
     let (bands, eff_fmt) = resolve_plan(data_bands, SampleType::Uint8)?;

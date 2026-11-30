@@ -18,7 +18,7 @@ use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_sty
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
-use crate::helpers::tile_box_intersects_cog;
+use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::stac::item::EpochFootprintMode;

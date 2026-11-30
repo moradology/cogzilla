@@ -20,7 +20,7 @@ use cogzilla_tiler::server_core::format::data_band_count;
 use cogzilla_tiler::server_core::ogc as core_ogc;
 
 #[allow(unused_imports)]
-pub(crate) use cogzilla_tiler::helpers::array_type_range;
+pub(crate) use cogzilla_tiler::array_type::array_type_range;
 pub(super) use core_ogc::{
     build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
     percent_encode_component, reads_type, strip_null_object_fields, utc_now_rfc3339,

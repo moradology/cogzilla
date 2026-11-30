@@ -10,7 +10,7 @@ use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
-use crate::helpers::default_rescale_for_dtype;
+use crate::array_type::default_rescale_for_dtype;
 use crate::server_core::algorithm_math;
 use crate::server_core::band_request::compose_algorithm_over_expression;
 

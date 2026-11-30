@@ -116,7 +116,6 @@ server_compat_mod!(
     contours,
     encode,
     geo,
-    helpers,
     metadata,
     mosaic,
     multi_cog,

@@ -360,6 +360,39 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
+    pub(crate) fn fold_unscale(&mut self, mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32)) {
+        let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
+            let (sc, off) = scale_offset_for_band(b1);
+            if ((sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9) || sc.abs() < 1e-12 {
+                (mn, mx)
+            } else {
+                ((mn - off) / sc, (mx - off) / sc)
+            }
+        };
+        match self {
+            Self::SingleBand {
+                band_1based,
+                rescale,
+                ..
+            } => {
+                *rescale = adj(*band_1based, rescale.0, rescale.1);
+            }
+            Self::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } => {
+                for k in 0..3 {
+                    let (mn, mx) = adj(bands_1based[k], rescale_min[k], rescale_max[k]);
+                    rescale_min[k] = mn;
+                    rescale_max[k] = mx;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Human-readable variant name for diagnostics and unsupported-style error messages.
     pub fn variant_name(&self) -> &'static str {
         match self {

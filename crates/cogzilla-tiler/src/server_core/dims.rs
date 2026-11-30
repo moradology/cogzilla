@@ -21,45 +21,18 @@ pub fn apply_unscale_cogs<A: StacAssetLike>(
     if cogs.is_empty() {
         return;
     }
-    let adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
+    bands.fold_unscale(|b1| {
         let i = b1.saturating_sub(1) as usize;
-        let (sc, off) = if cogs.len() > 1 {
+        if cogs.len() > 1 {
             let slot = i.min(cogs.len() - 1);
-            let c = &cogs[slot];
             let band = slot_bands
                 .and_then(|s| s.get(slot))
                 .map_or(0, |b| usize::from(b.saturating_sub(1)));
-            c.asset_scale_offset(band)
+            cogs[slot].asset_scale_offset(band)
         } else {
             cogs[0].asset_scale_offset(i)
-        };
-        if (sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9 || sc.abs() < 1e-12 {
-            (mn, mx)
-        } else {
-            ((mn - off) / sc, (mx - off) / sc)
         }
-    };
-    match bands {
-        RenderStyle::SingleBand {
-            band_1based,
-            rescale,
-            ..
-        } => {
-            *rescale = adj(*band_1based, rescale.0, rescale.1);
-        }
-        RenderStyle::Rgb {
-            bands_1based,
-            rescale_min,
-            rescale_max,
-        } => {
-            for k in 0..3 {
-                let (mn, mx) = adj(bands_1based[k], rescale_min[k], rescale_max[k]);
-                rescale_min[k] = mn;
-                rescale_max[k] = mx;
-            }
-        }
-        _ => {}
-    }
+    });
 }
 
 /// Compute native-resolution `(width, height)` for `dst_bbox` capped at `max_dim`,

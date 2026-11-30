@@ -19,7 +19,7 @@ use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ort
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
-use crate::helpers::native_bbox_dims_in_crs;
+use crate::geo::native_bbox_dims_in_crs;
 
 use self::cpu::compute_statistics_cpu;
 use self::polygon_mask::{
