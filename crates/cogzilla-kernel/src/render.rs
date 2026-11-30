@@ -4,7 +4,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, GRID_DIM};
 
 use crate::colormap::{ColormapLut, ColormapName};
-use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgba};
+use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
     empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
     filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
@@ -94,7 +94,7 @@ fn build_plte_nodata(lut: &ColormapLut) -> (&[u8; 768], u8) {
 }
 
 use crate::source::BandSource;
-use crate::webp_fast::{empty_transparent_webp, encode_webp_rgba};
+use crate::webp_fast::{empty_transparent_webp, encode_webp_rgb, encode_webp_rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResampleMode {
@@ -1849,6 +1849,32 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
         out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
     }
     Bytes::from(out)
+}
+
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) tile buffer for the
+/// `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
+#[inline]
+pub(super) fn encode_rgba_or_rgb_tail(
+    size: u32,
+    buf: &[u8],
+    is_rgb: bool,
+    format: OutputFormat,
+) -> Bytes {
+    if is_rgb {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(size, size, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgb(size, size, buf, quality),
+            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
+            _ => unreachable!(),
+        }
+    } else {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgba(size, size, buf, quality),
+            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.

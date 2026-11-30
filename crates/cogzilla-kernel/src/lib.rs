@@ -3,6 +3,34 @@
 
 //! Raster resampling, band-math expression VM, colormaps, DEM shading, and tile encoders.
 //!
+//! # Public Entry Points
+//!
+//! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
+//!
+//! - **Band input**: [`BandSource`] wraps decoded tile/strip blocks, nodata handling, and
+//!   scale/offset metadata for zero-copy sampling.
+//! - **Tile renderers (`render_*`)**:
+//!   - Single-band: [`render_single_band`]
+//!   - Multi-band RGB / SAR / astronomical: [`render_rgb_bands`], [`render_sar_rgb`],
+//!     [`render_lupton_rgb`]
+//!   - Spectral indices & arbitrary expressions: [`render_bandmath`], [`render_bandmath1`],
+//!     [`render_bandmath2`], [`render_bandmath3`], [`render_bandmath4`], [`render_expr_vm`]
+//!   - Terrain & DEM derivatives: [`render_terrain_tile`], [`render_dem_algorithm`]
+//!   - SAR speckle & complex data: [`render_speckle_tile`], [`render_complex_tile`],
+//!     [`render_complex_coherence_tile`]
+//! - **Expression VM & band math**: [`ExprProgram`] compiles TiTiler-compatible band-math
+//!   expressions (including [`ExprStage`] / [`SpatialOp`] focal stages) for scanline-vectorized
+//!   and point evaluation; [`SpectralExpr`] provides built-in spectral indices.
+//! - **Styling, colormaps & output formats**: [`SingleBandStyle`], [`RgbStyle`],
+//!   [`ResampleMode`], [`OutputFormat`], [`ColormapName`], [`ColormapLut`], [`CustomColormap`],
+//!   and [`ColorFormula`].
+//! - **Direct encoders**: [`encode_rgba_tile`], [`encode_grey_rgba_tile`], [`empty_tile_bytes`],
+//!   [`encode_npy_typed`], [`encode_npy_typed_f64`], plus the low-level codec modules
+//!   [`png_fast`], [`jpeg_fast`], [`webp_fast`], and [`geotiff`].
+//!
+//! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
+//! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
+//!
 //! # Example
 //!
 //! ```
