@@ -582,6 +582,9 @@ fn filter_sat_into<T: Copy>(
 
 /// Apply O(1)/px speckle filtering from a halo-padded `(out_w + 2*h) x (out_h + 2*h)` plane
 /// into an `out_w x out_h` output buffer.
+///
+/// If `padded` or `out` is smaller than required (or dimensions overflow), fills the valid
+/// prefix of `out` with `f32::NAN` and returns without panicking.
 pub fn speckle_filter_plane_into(
     padded: &[f32],
     out_w: usize,
@@ -589,10 +592,24 @@ pub fn speckle_filter_plane_into(
     alg: SpeckleAlgorithm,
     out: &mut [f32],
 ) {
+    let Some(nout) = out_w.checked_mul(out_h) else {
+        out.fill(f32::NAN);
+        return;
+    };
+    if nout == 0 {
+        return;
+    }
     let h = alg.halo_pixels();
-    let pw = out_w + 2 * h;
-    let ph = out_h + 2 * h;
-    assert!(padded.len() >= pw * ph && out.len() >= out_w * out_h);
+    let Some((pw, ph, npad)) = super::checked_halo_dims(out_w, out_h, h) else {
+        let n = out.len().min(nout);
+        out[..n].fill(f32::NAN);
+        return;
+    };
+    if padded.len() < npad || out.len() < nout {
+        let n = out.len().min(nout);
+        out[..n].fill(f32::NAN);
+        return;
+    }
     filter_sat_into(
         padded,
         pw,
@@ -614,7 +631,13 @@ pub fn speckle_filter_plane(
     out_h: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f32> {
-    let mut out = vec![f32::NAN; out_w * out_h];
+    let Some(nout) = out_w.checked_mul(out_h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![f32::NAN; nout];
     speckle_filter_plane_into(padded, out_w, out_h, alg, &mut out);
     out
 }
@@ -622,8 +645,16 @@ pub fn speckle_filter_plane(
 /// Apply O(1)/px speckle filtering directly on an unpadded `w x h` plane (clamping window
 /// rectangles along raster borders).
 pub fn speckle_filter_unpadded(plane: &[f32], w: usize, h: usize, alg: SpeckleAlgorithm) -> Vec<f32> {
-    assert!(plane.len() >= w * h);
-    let mut out = vec![f32::NAN; w * h];
+    let Some(nout) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![f32::NAN; nout];
+    if plane.len() < nout {
+        return out;
+    }
     filter_sat_into(
         plane,
         w,
@@ -648,9 +679,22 @@ pub fn speckle_filter_plane_f64_cropped(
     buffer: usize,
     alg: SpeckleAlgorithm,
 ) -> Vec<f64> {
-    let out_w = pad_w.saturating_sub(2 * buffer);
-    let out_h = pad_h.saturating_sub(2 * buffer);
-    let mut out = vec![f64::NAN; out_w * out_h];
+    let b2 = buffer.saturating_mul(2);
+    let out_w = pad_w.saturating_sub(b2);
+    let out_h = pad_h.saturating_sub(b2);
+    let Some(nout) = out_w.checked_mul(out_h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![f64::NAN; nout];
+    let Some(npad) = pad_w.checked_mul(pad_h) else {
+        return out;
+    };
+    if padded.len() < npad {
+        return out;
+    }
     filter_sat_into(
         padded,
         pad_w,

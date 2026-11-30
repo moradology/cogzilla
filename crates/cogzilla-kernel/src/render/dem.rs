@@ -1222,19 +1222,28 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
 /// using a subtraction-free Gil-Werman two-way block scan in `f64` (`O(halo * w)` scratch).
 /// Non-finite neighbours (`NaN`, `±Inf`) are ignored; valid pixels with zero valid neighbours return `0.0`.
 pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f32> {
-    if w == 0 || h == 0 {
+    let Some(nout) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
         return Vec::new();
     }
-    let mut out = vec![f32::NAN; w * h];
+    let mut out = vec![f32::NAN; nout];
+    let Some((rw, rh, needed)) = super::checked_halo_dims(w, h, halo) else {
+        return out;
+    };
+    if elev.len() < needed {
+        return out;
+    }
     if halo == 0 {
-        for (dst, &z) in out.iter_mut().zip(elev.iter().take(w * h)) {
+        for (dst, &z) in out.iter_mut().zip(&elev[..nout]) {
             *dst = if z.is_finite() { 0.0 } else { f32::NAN };
         }
         return out;
     }
-    let rw = w + 2 * halo;
-    let rh = h + 2 * halo;
-    let k = 2 * halo + 1;
+    let Some(k) = halo.checked_mul(2).and_then(|v| v.checked_add(1)) else {
+        return out;
+    };
 
     let mut h_ls = vec![0.0_f64; rw];
     let mut h_lc = vec![0_u32; rw];

@@ -2,7 +2,57 @@
 
 use cogzilla_kernel::ResampleMode;
 
+use crate::error::ZonalError;
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
+
+/// Validate once up front that `data` has at least `required` readable pixels (and valid RGB channel).
+fn validate_band_len(data: &cogzilla_codec::BandData, required: usize) -> Result<(), ZonalError> {
+    use cogzilla_codec::BandData;
+    if required == 0 {
+        return Ok(());
+    }
+    let ok = match data {
+        BandData::F32(slab) => required <= slab.len(),
+        BandData::F64(slice) => required <= slice.len(),
+        BandData::U16 { data: slice, .. } => required <= slice.len(),
+        BandData::U8 { data: slice, .. } => required <= slice.len(),
+        BandData::RgbU8Channel { rgb, channel, .. } => {
+            (*channel as usize) < 3 && required.checked_mul(3).is_some_and(|n| n <= rgb.len())
+        }
+        BandData::ComplexF32 { re, im } => required <= re.len().min(im.len()),
+        BandData::ComplexF64 { re, im } => required <= re.len().min(im.len()),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(ZonalError::BadRequest(format!(
+            "tile band buffer too short for required {required} pixels (len={})",
+            data.len()
+        )))
+    }
+}
+
+/// Validate once up front that the rectangle `[0..x_max) x [0..y_max)` with row stride `tw`
+/// fits within `data` without overflow.
+fn validate_tile_rect(
+    data: &cogzilla_codec::BandData,
+    tw: usize,
+    x_max: usize,
+    y_max: usize,
+) -> Result<(), ZonalError> {
+    if x_max == 0 || y_max == 0 {
+        return Ok(());
+    }
+    let required = (y_max - 1)
+        .checked_mul(tw)
+        .and_then(|r| r.checked_add(x_max))
+        .ok_or_else(|| {
+            ZonalError::BadRequest(format!(
+                "tile dimensions overflow: tw={tw}, x_max={x_max}, y_max={y_max}"
+            ))
+        })?;
+    validate_band_len(data, required)
+}
 
 /// Per-band statistics accumulator: uses exact O(1)-memory counting histograms for `U8`/`U16`
 /// bands (zero sort, zero per-pixel enum dispatch) and O(N) radix sort for `F32` bands.
@@ -27,6 +77,19 @@ impl BandStatsAcc {
         }
     }
 
+    #[inline]
+    fn validate_hist_cap(&self) -> Result<(), ZonalError> {
+        if let Self::HistU16(hist) = self
+            && hist.len() < 65_536
+        {
+            return Err(ZonalError::BadRequest(format!(
+                "HistU16 accumulator requires 65536 bins, got {}",
+                hist.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Accumulate an unmasked tile region `[0..x_max) x [0..y_max)` directly from `BandData`.
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_unmasked(
@@ -39,8 +102,13 @@ impl BandStatsAcc {
         scale: f32,
         offset: f32,
         nodata_override: Option<f32>,
-    ) {
+    ) -> Result<(), ZonalError> {
         use cogzilla_codec::BandData;
+        if x_max == 0 || y_max == 0 {
+            return Ok(());
+        }
+        self.validate_hist_cap()?;
+        validate_tile_rect(data, tw, x_max, y_max)?;
         match (self, data) {
             (Self::HistU8(hist), BandData::U8 { data: slice, nodata }) => {
                 if let Some(nd) = *nodata {
@@ -187,6 +255,7 @@ impl BandStatsAcc {
                 }
             }
         }
+        Ok(())
     }
 
     /// Accumulate masked pixels from a tile where `mask_bits[ly * x_max + lx] != 0`.
@@ -202,8 +271,27 @@ impl BandStatsAcc {
         scale: f32,
         offset: f32,
         nodata_override: Option<f32>,
-    ) {
+    ) -> Result<(), ZonalError> {
         use cogzilla_codec::BandData;
+        if x_max == 0 || y_max == 0 {
+            return Ok(());
+        }
+        self.validate_hist_cap()?;
+        validate_tile_rect(data, tw, x_max, y_max)?;
+        let mask_needed = y_max.checked_mul(x_max).ok_or_else(|| {
+            ZonalError::BadRequest(format!(
+                "mask dimensions overflow: x_max={x_max}, y_max={y_max}"
+            ))
+        })?;
+        if mask_bits.len() < mask_needed {
+            return Err(ZonalError::BadRequest(format!(
+                "mask_bits length {} is smaller than required {} ({}x{})",
+                mask_bits.len(),
+                mask_needed,
+                x_max,
+                y_max
+            )));
+        }
         match (self, data) {
             (Self::HistU8(hist), BandData::U8 { data: slice, nodata }) => {
                 for ly in 0..y_max {
@@ -294,7 +382,37 @@ impl BandStatsAcc {
                     }
                 }
             }
-            (acc, other) => {
+            (Self::HistU8(hist), other) => {
+                let nd_ov = nodata_override.filter(|v| !v.is_nan());
+                for ly in 0..y_max {
+                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
+                    let base = ly * tw;
+                    for lx in 0..x_max {
+                        if mrow[lx] != 0 {
+                            let v = other.get_f32(base + lx);
+                            if v.is_finite() && nd_ov != Some(v) {
+                                hist[(v.clamp(0.0, 255.0)) as usize] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (Self::HistU16(hist), other) => {
+                let nd_ov = nodata_override.filter(|v| !v.is_nan());
+                for ly in 0..y_max {
+                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
+                    let base = ly * tw;
+                    for lx in 0..x_max {
+                        if mrow[lx] != 0 {
+                            let v = other.get_f32(base + lx);
+                            if v.is_finite() && nd_ov != Some(v) {
+                                hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            (Self::Floats(vals), other) => {
                 let nd_ov = nodata_override.filter(|v| !v.is_nan());
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
@@ -303,25 +421,17 @@ impl BandStatsAcc {
                         if mrow[lx] != 0 {
                             let mut v = other.get_f32(base + lx);
                             if v.is_finite() && nd_ov != Some(v) {
-                                match acc {
-                                    Self::HistU8(hist) => hist[(v.clamp(0.0, 255.0)) as usize] += 1,
-                                    Self::HistU16(hist) => {
-                                        hist[(v.clamp(0.0, 65535.0)) as usize] += 1
-                                    }
-                                    Self::Floats(vals) => {
-                                        if unscale {
-                                            v = v * scale + offset;
-                                        }
-                                        vals.push(v);
-                                    }
-                                    Self::Floats64(_) => unreachable!(),
+                                if unscale {
+                                    v = v * scale + offset;
                                 }
+                                vals.push(v);
                             }
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
@@ -342,54 +452,134 @@ impl BandStatsAcc {
         scale: f32,
         offset: f32,
         nodata_override: Option<f32>,
-    ) {
+    ) -> Result<(), ZonalError> {
+        if step == 0 {
+            return Err(ZonalError::BadRequest(
+                "push_tile_strided requires step >= 1".to_string(),
+            ));
+        }
+        if lx0 >= x_max || ly0 >= y_max {
+            return Ok(());
+        }
+        self.validate_hist_cap()?;
+        validate_tile_rect(data, tw, x_max, y_max)?;
         let nd_ov = nodata_override.filter(|v| !v.is_nan());
         let mut mi = 0usize;
-        let mut ly = ly0;
-        while ly < y_max {
-            let base = ly * tw;
-            let mut lx = lx0;
-            while lx < x_max {
-                let keep = match mask_bits {
-                    Some(bits) => {
-                        let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                        mi += 1;
-                        k
-                    }
-                    None => true,
-                };
-                if keep {
-                    if let Self::Floats64(vals) = self {
-                        let mut v = data.get_f64(base + lx);
-                        if v.is_finite() && nd_ov.map(|n| n as f64) != Some(v) {
-                            if unscale {
-                                v = v * (scale as f64) + (offset as f64);
+        match self {
+            Self::Floats64(vals) => {
+                let nd_ov64 = nd_ov.map(|n| n as f64);
+                let sc = scale as f64;
+                let off = offset as f64;
+                let mut ly = ly0;
+                while ly < y_max {
+                    let base = ly * tw;
+                    let mut lx = lx0;
+                    while lx < x_max {
+                        let keep = match mask_bits {
+                            Some(bits) => {
+                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                                mi += 1;
+                                k
                             }
-                            vals.push(v);
-                        }
-                    } else {
-                        let mut v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
-                            match self {
-                                Self::HistU8(hist) => hist[(v.clamp(0.0, 255.0)) as usize] += 1,
-                                Self::HistU16(hist) => hist[(v.clamp(0.0, 65535.0)) as usize] += 1,
-                                Self::Floats(vals) => {
-                                    if unscale {
-                                        v = v * scale + offset;
-                                    }
-                                    vals.push(v);
+                            None => true,
+                        };
+                        if keep {
+                            let mut v = data.get_f64(base + lx);
+                            if v.is_finite() && nd_ov64 != Some(v) {
+                                if unscale {
+                                    v = v * sc + off;
                                 }
-                                Self::Floats64(_) => unreachable!(),
+                                vals.push(v);
                             }
                         }
+                        lx += step;
                     }
+                    ly += step;
                 }
-                lx += step;
             }
-            ly += step;
+            Self::HistU8(hist) => {
+                let mut ly = ly0;
+                while ly < y_max {
+                    let base = ly * tw;
+                    let mut lx = lx0;
+                    while lx < x_max {
+                        let keep = match mask_bits {
+                            Some(bits) => {
+                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                                mi += 1;
+                                k
+                            }
+                            None => true,
+                        };
+                        if keep {
+                            let v = data.get_f32(base + lx);
+                            if v.is_finite() && nd_ov != Some(v) {
+                                hist[(v.clamp(0.0, 255.0)) as usize] += 1;
+                            }
+                        }
+                        lx += step;
+                    }
+                    ly += step;
+                }
+            }
+            Self::HistU16(hist) => {
+                let mut ly = ly0;
+                while ly < y_max {
+                    let base = ly * tw;
+                    let mut lx = lx0;
+                    while lx < x_max {
+                        let keep = match mask_bits {
+                            Some(bits) => {
+                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                                mi += 1;
+                                k
+                            }
+                            None => true,
+                        };
+                        if keep {
+                            let v = data.get_f32(base + lx);
+                            if v.is_finite() && nd_ov != Some(v) {
+                                hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
+                            }
+                        }
+                        lx += step;
+                    }
+                    ly += step;
+                }
+            }
+            Self::Floats(vals) => {
+                let mut ly = ly0;
+                while ly < y_max {
+                    let base = ly * tw;
+                    let mut lx = lx0;
+                    while lx < x_max {
+                        let keep = match mask_bits {
+                            Some(bits) => {
+                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                                mi += 1;
+                                k
+                            }
+                            None => true,
+                        };
+                        if keep {
+                            let mut v = data.get_f32(base + lx);
+                            if v.is_finite() && nd_ov != Some(v) {
+                                if unscale {
+                                    v = v * scale + offset;
+                                }
+                                vals.push(v);
+                            }
+                        }
+                        lx += step;
+                    }
+                    ly += step;
+                }
+            }
         }
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_tile_coords(
         &mut self,
         data: &cogzilla_codec::BandData,
@@ -400,37 +590,81 @@ impl BandStatsAcc {
         scale: f32,
         offset: f32,
         nodata_override: Option<f32>,
-    ) {
+    ) -> Result<(), ZonalError> {
+        if xs.is_empty() || ys.is_empty() {
+            return Ok(());
+        }
+        self.validate_hist_cap()?;
+        let max_x = xs.iter().copied().max().unwrap_or(0);
+        let max_y = ys.iter().copied().max().unwrap_or(0);
+        let required = max_y
+            .checked_mul(tw)
+            .and_then(|row| row.checked_add(max_x))
+            .and_then(|idx| idx.checked_add(1))
+            .ok_or_else(|| {
+                ZonalError::BadRequest(format!(
+                    "tile coordinate index overflow: tw={tw}, max_x={max_x}, max_y={max_y}"
+                ))
+            })?;
+        validate_band_len(data, required)?;
+
         let nd_ov = nodata_override.filter(|v| !v.is_nan());
-        for &ly in ys {
-            let base = ly * tw;
-            for &lx in xs {
-                if let Self::Floats64(vals) = self {
-                    let mut v = data.get_f64(base + lx);
-                    if v.is_finite() && nd_ov.map(|n| n as f64) != Some(v) {
-                        if unscale {
-                            v = v * (scale as f64) + (offset as f64);
-                        }
-                        vals.push(v);
-                    }
-                } else {
-                    let mut v = data.get_f32(base + lx);
-                    if v.is_finite() && nd_ov != Some(v) {
-                        match self {
-                            Self::HistU8(hist) => hist[(v.clamp(0.0, 255.0)) as usize] += 1,
-                            Self::HistU16(hist) => hist[(v.clamp(0.0, 65535.0)) as usize] += 1,
-                            Self::Floats(vals) => {
-                                if unscale {
-                                    v = v * scale + offset;
-                                }
-                                vals.push(v);
+        match self {
+            Self::Floats64(vals) => {
+                let nd_ov64 = nd_ov.map(|n| n as f64);
+                let sc = scale as f64;
+                let off = offset as f64;
+                for &ly in ys {
+                    let base = ly * tw;
+                    for &lx in xs {
+                        let mut v = data.get_f64(base + lx);
+                        if v.is_finite() && nd_ov64 != Some(v) {
+                            if unscale {
+                                v = v * sc + off;
                             }
-                            Self::Floats64(_) => unreachable!(),
+                            vals.push(v);
+                        }
+                    }
+                }
+            }
+            Self::HistU8(hist) => {
+                for &ly in ys {
+                    let base = ly * tw;
+                    for &lx in xs {
+                        let v = data.get_f32(base + lx);
+                        if v.is_finite() && nd_ov != Some(v) {
+                            hist[(v.clamp(0.0, 255.0)) as usize] += 1;
+                        }
+                    }
+                }
+            }
+            Self::HistU16(hist) => {
+                for &ly in ys {
+                    let base = ly * tw;
+                    for &lx in xs {
+                        let v = data.get_f32(base + lx);
+                        if v.is_finite() && nd_ov != Some(v) {
+                            hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
+                        }
+                    }
+                }
+            }
+            Self::Floats(vals) => {
+                for &ly in ys {
+                    let base = ly * tw;
+                    for &lx in xs {
+                        let mut v = data.get_f32(base + lx);
+                        if v.is_finite() && nd_ov != Some(v) {
+                            if unscale {
+                                v = v * scale + offset;
+                            }
+                            vals.push(v);
                         }
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1404,5 +1638,63 @@ mod quantile_rank_tests {
         let vals32 = [0.0f32, 10.0, 20.0, 30.0, 40.0];
         assert!((quantile_linear_type7_f32(&vals32, 0.125) - 5.0).abs() < 1e-12);
         assert!((quantile_linear_type7_f32(&[7.5f32], 0.98) - 7.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn push_tile_methods_guard_short_buffers_bad_coords_and_mismatched_variants() {
+        use std::sync::Arc;
+        use cogzilla_codec::{AlignedF32Slab, BandData};
+        use super::BandStatsAcc;
+
+        let short_u8 = BandData::U8 {
+            data: vec![1u8, 2, 3].into_boxed_slice(),
+            nodata: None,
+        };
+        let valid_u8 = BandData::U8 {
+            data: vec![10u8, 20, 30, 40].into_boxed_slice(),
+            nodata: None,
+        };
+        let valid_f64 = BandData::F64(vec![1.5, 2.5, 3.5, 4.5].into_boxed_slice());
+        let mut slab = AlignedF32Slab::filled(4, 0.0);
+        slab.as_mut_slice().copy_from_slice(&[5.0, 10.0, 15.0, 20.0]);
+        let valid_f32 = BandData::F32(slab);
+        let bad_rgb = BandData::RgbU8Channel {
+            rgb: Arc::from([1u8; 12]),
+            channel: 3,
+            nodata: None,
+        };
+
+        // push_tile_masked: short BandData, short mask_bits, short HistU16, bad RGB channel
+        let mut acc_u8 = BandStatsAcc::HistU8([0; 256]);
+        assert!(acc_u8.push_tile_masked(&short_u8, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
+        assert!(acc_u8.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1], false, 1.0, 0.0, None).is_err());
+        assert!(acc_u8.push_tile_masked(&bad_rgb, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
+        let mut short_hist16 = BandStatsAcc::HistU16(vec![0; 16]);
+        assert!(short_hist16.push_tile_masked(&valid_u8, 2, 2, 2, &[1, 1, 1, 1], false, 1.0, 0.0, None).is_err());
+
+        // push_tile_coords: out-of-bounds coords, overflow, short HistU16
+        let mut acc_f64 = BandStatsAcc::Floats64(Vec::new());
+        assert!(acc_f64.push_tile_coords(&valid_f64, 2, &[0, 5], &[0], false, 1.0, 0.0, None).is_err());
+        assert!(acc_f64.push_tile_coords(&valid_f64, usize::MAX, &[0], &[2], false, 1.0, 0.0, None).is_err());
+        assert!(short_hist16.push_tile_coords(&valid_f32, 2, &[0], &[0], false, 1.0, 0.0, None).is_err());
+
+        // push_tile_strided: step == 0 returns Err instead of hanging
+        assert!(acc_f64.push_tile_strided(&valid_f64, 2, 2, 2, 0, 0, 0, None, false, 1.0, 0.0, None).is_err());
+
+        // push_tile_unmasked: short BandData returns Err
+        assert!(acc_u8.push_tile_unmasked(&short_u8, 2, 2, 2, false, 1.0, 0.0, None).is_err());
+
+        // Valid mismatched accumulator/band combinations succeed without panicking
+        let mut f64_from_u8 = BandStatsAcc::Floats64(Vec::new());
+        f64_from_u8
+            .push_tile_masked(&valid_u8, 2, 2, 2, &[1, 0, 1, 1], false, 1.0, 0.0, None)
+            .expect("Floats64 + U8 masked");
+        assert!(matches!(f64_from_u8, BandStatsAcc::Floats64(ref v) if v == &[10.0, 30.0, 40.0]));
+
+        let mut u8_from_f32 = BandStatsAcc::HistU8([0; 256]);
+        u8_from_f32
+            .push_tile_coords(&valid_f32, 2, &[0, 1], &[1], false, 1.0, 0.0, None)
+            .expect("HistU8 + F32 coords");
+        assert!(matches!(u8_from_f32, BandStatsAcc::HistU8(h) if h[15] == 1 && h[20] == 1));
     }
 }

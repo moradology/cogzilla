@@ -15,6 +15,17 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
 }
 
+/// Checked `(pw, ph, pw * ph)` for a `(w + 2*halo) x (h + 2*halo)` padded plane.
+/// Returns `None` on arithmetic overflow.
+#[inline]
+pub(super) fn checked_halo_dims(w: usize, h: usize, halo: usize) -> Option<(usize, usize, usize)> {
+    let h2 = halo.checked_mul(2)?;
+    let pw = w.checked_add(h2)?;
+    let ph = h.checked_add(h2)?;
+    let npad = pw.checked_mul(ph)?;
+    Some((pw, ph, npad))
+}
+
 mod complex;
 mod dem;
 mod expr;

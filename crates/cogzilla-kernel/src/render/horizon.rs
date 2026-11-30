@@ -644,12 +644,17 @@ pub fn eval_horizon_plane_with_clean(
     alg: DemAlgorithm,
     all_finite: bool,
 ) -> Vec<f32> {
-    if w == 0 || h == 0 {
+    let Some(nout) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
         return Vec::new();
     }
-    let pad = w + 2 * halo;
-    if elev.len() < pad * (h + 2 * halo) {
-        return vec![f32::NAN; w * h];
+    let Some((_pad, _ph, needed)) = super::checked_halo_dims(w, h, halo) else {
+        return vec![f32::NAN; nout];
+    };
+    if elev.len() < needed {
+        return vec![f32::NAN; nout];
     }
     match alg {
         DemAlgorithm::Svf {
@@ -742,9 +747,8 @@ pub fn eval_horizon_plane(
     dy_m: f32,
     alg: DemAlgorithm,
 ) -> Vec<f32> {
-    let pad = w + 2 * halo;
-    let needed = pad * (h + 2 * halo);
-    let all_finite = elev.len() >= needed && elev[..needed].iter().all(|v| v.is_finite());
+    let all_finite = super::checked_halo_dims(w, h, halo)
+        .is_some_and(|(_, _, needed)| elev.len() >= needed && elev[..needed].iter().all(|v| v.is_finite()));
     eval_horizon_plane_with_clean(elev, w, h, halo, dx_m, dy_m, alg, all_finite)
 }
 
@@ -883,6 +887,21 @@ pub fn eval_shaded_relief_horizon_plane(
     alg: DemAlgorithm,
     all_finite: bool,
 ) -> Vec<[u8; 4]> {
+    let Some(nout) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    if halo == 0 {
+        return vec![[0, 0, 0, 0]; nout];
+    }
+    let Some((pad, _ph, needed)) = super::checked_halo_dims(w, h, halo) else {
+        return vec![[0, 0, 0, 0]; nout];
+    };
+    if elev.len() < needed {
+        return vec![[0, 0, 0, 0]; nout];
+    }
     let DemAlgorithm::ShadedRelief {
         azimuth_deg,
         altitude_deg,
@@ -895,7 +914,7 @@ pub fn eval_shaded_relief_horizon_plane(
         penumbra_deg,
     } = alg
     else {
-        return vec![[0, 0, 0, 0]; w * h];
+        return vec![[0, 0, 0, 0]; nout];
     };
 
     let radius = shadow_radius.clamp(8, 64);
@@ -938,8 +957,7 @@ pub fn eval_shaded_relief_horizon_plane(
         None
     };
 
-    let pad = w + 2 * halo;
-    let mut out = vec![[0u8; 4]; w * h];
+    let mut out = vec![[0u8; 4]; nout];
     for py in 0..h {
         let r0 = (py + halo - 1) * pad;
         let r1 = (py + halo) * pad;

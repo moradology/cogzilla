@@ -481,7 +481,8 @@ fn plane_key(src: &BandSource<'_>) -> Option<PlaneKey> {
 /// row-major maps are separable (every row of `u_map` equal, `v_map` constant along each row)
 /// and finite; `None` otherwise.
 pub fn separable_axes(u_map: &[f32], v_map: &[f32], w: usize, h: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-    if w == 0 || h == 0 || u_map.len() < w * h || v_map.len() < w * h {
+    let n = w.checked_mul(h)?;
+    if n == 0 || u_map.len() < n || v_map.len() < n {
         return None;
     }
     let us = &u_map[..w];

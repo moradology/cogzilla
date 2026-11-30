@@ -103,13 +103,26 @@ impl SpectralExpr {
     }
 
     /// Evaluate any single-output preset over `b[..self.required_bands()]`.
+    /// Returns `f32::NAN` if `b.len() < self.required_bands()`.
     #[inline(always)]
     pub fn eval_slice(self, b: &[f32]) -> f32 {
         match self.required_bands() {
-            1 => self.eval1(b[0]),
-            2 => self.eval2(b[0], b[1]),
-            3 => self.eval3(b[0], b[1], b[2]),
-            4 => self.eval4(b[0], b[1], b[2], b[3]),
+            1 => match b {
+                [b0, ..] => self.eval1(*b0),
+                _ => f32::NAN,
+            },
+            2 => match b {
+                [b0, b1, ..] => self.eval2(*b0, *b1),
+                _ => f32::NAN,
+            },
+            3 => match b {
+                [b0, b1, b2, ..] => self.eval3(*b0, *b1, *b2),
+                _ => f32::NAN,
+            },
+            4 => match b {
+                [b0, b1, b2, b3, ..] => self.eval4(*b0, *b1, *b2, *b3),
+                _ => f32::NAN,
+            },
             _ => f32::NAN,
         }
     }
@@ -422,5 +435,30 @@ mod tests {
             }
         }
         assert!(SpectralExpr::SarRgb.to_ops().is_none());
+    }
+
+    #[test]
+    fn eval_slice_short_input_returns_nan_without_panicking() {
+        for expr in [
+            SpectralExpr::Db,
+            SpectralExpr::NormalizedDiff,
+            SpectralExpr::Savi,
+            SpectralExpr::Ratio,
+            SpectralExpr::Diff,
+            SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
+        ] {
+            let req = expr.required_bands();
+            for len in 0..req {
+                let short = vec![0.5f32; len];
+                assert!(
+                    expr.eval_slice(&short).is_nan(),
+                    "{expr:?} with len {len} (< {req}) must return NaN"
+                );
+            }
+        }
     }
 }
