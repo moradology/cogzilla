@@ -2,8 +2,8 @@ use super::*;
 
 pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> [f64; 4] {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
-    let pad_x = (max_x - min_x) * (buffer as f64 / tile_size as f64);
-    let pad_y = (max_y - min_y) * (buffer as f64 / tile_size as f64);
+    let ratio = buffer as f64 / tile_size as f64;
+    let (pad_x, pad_y) = ((max_x - min_x) * ratio, (max_y - min_y) * ratio);
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
@@ -12,17 +12,16 @@ pub(super) fn resolve_custom_lut_opt(
     cog: Option<&cogzilla_io::OpenedCog>,
     bands: &BandRequest,
 ) -> Result<Option<CustomColormap>, EngineError> {
-    if let Some(cog) = cog {
-        return resolve_custom_lut(pq, cog, bands);
-    }
     if let Some(ref j) = pq.custom_colormap_json {
-        return CustomColormap::from_json_str_with_type(
-            j,
-            !pq.rescale.is_empty(),
-            pq.colormap_type_linear,
-        )
-        .map(Some)
-        .map_err(EngineError::BadRequest);
+        return CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
+            .map(Some)
+            .map_err(EngineError::BadRequest);
+    }
+    if let Some(cog) = cog
+        && has_embedded_palette(pq, cog, bands)
+        && let Some(ref pal) = cog.index.color_map
+    {
+        return Ok(Some(CustomColormap::from_rgba_palette(pal)));
     }
     Ok(None)
 }
@@ -32,23 +31,7 @@ pub(super) fn resolve_custom_lut(
     cog: &cogzilla_io::OpenedCog,
     bands: &BandRequest,
 ) -> Result<Option<CustomColormap>, EngineError> {
-    if let Some(ref j) = pq.custom_colormap_json {
-        return CustomColormap::from_json_str_with_type(
-            j,
-            !pq.rescale.is_empty(),
-            pq.colormap_type_linear,
-        )
-        .map(Some)
-        .map_err(EngineError::BadRequest);
-    }
-    if !pq.colormap_explicit
-        && pq.rescale.is_empty()
-        && matches!(bands, BandRequest::Single { .. })
-        && let Some(ref pal) = cog.index.color_map
-    {
-        return Ok(Some(CustomColormap::from_rgba_palette(pal)));
-    }
-    Ok(None)
+    resolve_custom_lut_opt(pq, Some(cog), bands)
 }
 
 pub(super) fn has_embedded_palette(
@@ -70,10 +53,8 @@ pub(super) fn plain_full_resp(
 ) -> Response<Full<Bytes>> {
     let mut resp = Response::new(Full::new(body.into()));
     *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut()
-        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
@@ -93,10 +74,7 @@ pub(super) async fn load_mosaicjson(
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
         return Ok(cached.clone());
     }
-    let bytes = engine
-        .store
-        .fetch_uri_bytes(uri, MAX_POST_BODY_BYTES)
-        .await?;
+    let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
@@ -105,8 +83,10 @@ pub(super) async fn load_mosaicjson(
     } else {
         &bytes
     };
-    let text = String::from_utf8_lossy(json_bytes);
-    let cat = Arc::new(MosaicJsonCatalog::from_json_str(&text).map_err(EngineError::BadRequest)?);
+    let cat = Arc::new(
+        MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
+            .map_err(EngineError::BadRequest)?,
+    );
     if engine.mosaicjson_cache.len() >= 256 {
         engine.mosaicjson_cache.clear();
     }
@@ -116,13 +96,10 @@ pub(super) async fn load_mosaicjson(
 
 pub(super) const MAX_POST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum features accepted in a `POST /*/statistics` `FeatureCollection` (`0` = unlimited,
-/// still bounded by `MAX_POST_BODY_BYTES` and per-feature window/block caps).
 pub(super) fn max_statistics_features() -> usize {
     crate::config::Config::global().max_statistics_features
 }
 
-/// Timeout in seconds for reading a POST request body (`0` disables the timeout).
 pub(super) fn body_timeout_secs() -> u64 {
     crate::config::Config::global().body_timeout_secs
 }
@@ -130,9 +107,7 @@ pub(super) fn body_timeout_secs() -> u64 {
 pub(super) fn check_feature_collection_len(len: usize) -> Result<(), EngineError> {
     let cap = max_statistics_features();
     if cap > 0 && len > cap {
-        return Err(EngineError::BadRequest(format!(
-            "FeatureCollection exceeds max {cap} features (got {len})"
-        )));
+        return Err(EngineError::BadRequest(format!("FeatureCollection exceeds max {cap} features (got {len})")));
     }
     Ok(())
 }
@@ -168,25 +143,14 @@ pub(super) fn insert_feature_stats(feat: &mut serde_json::Value, stats: serde_js
     if let Some(props) = feat.get_mut("properties").and_then(|v| v.as_object_mut()) {
         props.insert("statistics".into(), stats);
     } else if let Some(obj) = feat.as_object_mut() {
-        obj.insert(
-            "properties".into(),
-            serde_json::json!({"statistics": stats}),
-        );
+        obj.insert("properties".into(), serde_json::json!({"statistics": stats}));
     }
 }
 
 pub(super) fn fc_worker_count(n: usize) -> usize {
-    std::thread::available_parallelism()
-        .map(|p| p.get())
-        .unwrap_or(4)
-        .clamp(2, 16)
-        .min(n)
+    std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).clamp(2, 16).min(n)
 }
 
-/// Shared worker pool for `POST /*/statistics` on GeoJSON `FeatureCollection` payloads.
-/// Parses every feature's polygon mask against `fc_crs`, runs `compute` across bounded
-/// tokio workers, inserts each feature's `"statistics"` property, and returns per-feature
-/// sidecar outputs `T` (e.g. used asset lists for `X-Assets`).
 pub(super) async fn run_feature_collection_stats<T, F, Fut>(
     geojson: &mut serde_json::Value,
     fc_crs: Option<&cogzilla_proj::CrsModel>,
@@ -203,12 +167,15 @@ where
         .ok_or_else(|| EngineError::BadRequest("FeatureCollection missing 'features' array".into()))?;
     check_feature_collection_len(features.len())?;
     let n_feats = features.len();
-    let mut parsed = Vec::with_capacity(n_feats);
-    for (idx, feat) in features.iter().enumerate() {
-        let (mask, bbox) = parse_feature_mask_or_null(feat, fc_crs)
-            .map_err(|e| wrap_feature_error(idx, feat, e))?;
-        parsed.push((Arc::new(mask), bbox));
-    }
+    let parsed: Vec<_> = features
+        .iter()
+        .enumerate()
+        .map(|(idx, feat)| {
+            parse_feature_mask_or_null(feat, fc_crs)
+                .map(|(m, b)| (Arc::new(m), b))
+                .map_err(|e| wrap_feature_error(idx, feat, e))
+        })
+        .collect::<Result<_, _>>()?;
     let mut extras = Vec::with_capacity(n_feats);
     if n_feats <= 1 {
         for (idx, (mask, bbox)) in parsed.into_iter().enumerate() {
@@ -221,24 +188,17 @@ where
     } else {
         let parsed = Arc::new(parsed);
         let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let workers = fc_worker_count(n_feats);
         let compute = Arc::new(compute);
         let mut set = tokio::task::JoinSet::new();
-        for _ in 0..workers {
-            let parsed_c = parsed.clone();
-            let next_c = next_idx.clone();
-            let compute_c = compute.clone();
+        for _ in 0..fc_worker_count(n_feats) {
+            let (parsed_c, next_c, compute_c) = (parsed.clone(), next_idx.clone(), compute.clone());
             set.spawn(async move {
                 let mut local = Vec::new();
                 loop {
                     let idx = next_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= parsed_c.len() {
-                        break;
-                    }
+                    if idx >= parsed_c.len() { break; }
                     let (ref mask, bbox) = parsed_c[idx];
-                    let (stats, extra) = compute_c(mask.clone(), bbox)
-                        .await
-                        .map_err(|e| (idx, e))?;
+                    let (stats, extra) = compute_c(mask.clone(), bbox).await.map_err(|e| (idx, e))?;
                     local.push((idx, stats, extra));
                 }
                 Ok::<_, (usize, EngineError)>(local)
@@ -267,8 +227,7 @@ where
         let mut out = bytes::BytesMut::new();
         tokio::pin!(body);
         while let Some(frame_res) = body.frame().await {
-            let frame =
-                frame_res.map_err(|e| EngineError::BadRequest(format!("body read error: {e}")))?;
+            let frame = frame_res.map_err(|e| EngineError::BadRequest(format!("body read error: {e}")))?;
             if let Ok(mut data) = frame.into_data() {
                 if out.len().saturating_add(data.remaining()) > MAX_POST_BODY_BYTES {
                     return Err(EngineError::PayloadTooLarge(format!(
@@ -291,11 +250,7 @@ where
     } else {
         tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), read_fut)
             .await
-            .map_err(|_| {
-                EngineError::RequestTimeout(format!(
-                    "request body read timed out after {timeout_secs}s"
-                ))
-            })?
+            .map_err(|_| EngineError::RequestTimeout(format!("request body read timed out after {timeout_secs}s")))?
     }
 }
 
@@ -307,8 +262,6 @@ where
     read_limited_body_with_timeout(body, body_timeout_secs()).await
 }
 
-/// Open the first readable scene in a mosaic candidate list so a single missing/corrupt scene at
-/// index 0 does not fail the entire mosaic tile when subsequent scenes are valid.
 pub(super) async fn open_first_mosaic_cog(
     engine: &TileEngine,
     urls: &[String],
@@ -317,34 +270,23 @@ pub(super) async fn open_first_mosaic_cog(
     for u in urls.iter().take(16) {
         match engine.store.open_uri(u).await {
             Ok(c) => return Ok(c),
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(EngineError::Io(e)),
             Err(e) => last_err = Some(crate::engine::asset_fetch_error(u, e)),
         }
     }
-    Err(last_err.unwrap_or_else(|| {
-        EngineError::BadGateway("mosaic contains no readable scenes".into())
-    }))
+    Err(last_err.unwrap_or_else(|| EngineError::BadGateway("mosaic contains no readable scenes".into())))
 }
 
-/// Open the `?url=` rasters; `nodata` (the request's `?nodata=`) replaces each file's own
-/// nodata, as GDAL's override does (see [`cogzilla_io::CogStore::with_nodata`]).
 pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],
     nodata: Option<f32>,
 ) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
     if urls.is_empty() {
-        return Err(EngineError::BadRequest(
-            "missing ?url=... query parameter".to_string(),
-        ));
+        return Err(EngineError::BadRequest("missing ?url=... query parameter".to_string()));
     }
     if urls.len() > 16 {
-        return Err(EngineError::BadRequest(format!(
-            "too many ?url= parameters ({}, maximum 16)",
-            urls.len()
-        )));
+        return Err(EngineError::BadRequest(format!("too many ?url= parameters ({}, maximum 16)", urls.len())));
     }
     if urls.len() == 1 {
         let cog = engine.store.open_uri(&urls[0]).await?;
@@ -352,19 +294,15 @@ pub(super) async fn open_query_urls(
     }
     let mut js = tokio::task::JoinSet::new();
     for (idx, u) in urls.iter().enumerate() {
-        let store = engine.store.clone();
-        let url = u.clone();
+        let (store, url) = (engine.store.clone(), u.clone());
         js.spawn(async move { Ok::<_, cogzilla_io::IoError>((idx, store.open_uri(&url).await?)) });
     }
     let mut slots: Vec<Option<Arc<cogzilla_io::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
         let (idx, cog) = res.map_err(|e| {
-            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(format!(
-                "open_uri task failed: {e}"
-            ))))
+            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
         })??;
         slots[idx] = Some(cog);
     }
     Ok(slots.into_iter().map(|s| engine.store.with_nodata(&s.unwrap(), nodata)).collect())
 }
-

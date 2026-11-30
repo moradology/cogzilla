@@ -3,215 +3,234 @@ use std::sync::OnceLock;
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
-fn path_param(name: &str, ty: &str, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "path",
-        "required": true,
-        "description": desc,
-        "schema": { "type": ty }
-    })
+#[derive(Clone, Copy)]
+enum P<'a> {
+    Path(&'a str, &'a str, &'a str),
+    Str(&'a str, &'a str),
+    ReqStr(&'a str, &'a str),
+    Int(&'a str, &'a str),
+    Num(&'a str, &'a str),
+    Bool(&'a str, &'a str),
+    Arr(&'a str, &'a str, &'a str),
 }
 
-fn q_str(name: &str, required: bool, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "query",
-        "required": required,
-        "description": desc,
-        "schema": { "type": "string" }
-    })
+impl P<'_> {
+    fn to_json(self) -> Value {
+        let (name, loc, required, desc, schema) = match self {
+            P::Path(n, ty, d) => (n, "path", true, d, json!({ "type": ty })),
+            P::Str(n, d) => (n, "query", false, d, json!({ "type": "string" })),
+            P::ReqStr(n, d) => (n, "query", true, d, json!({ "type": "string" })),
+            P::Int(n, d) => (n, "query", false, d, json!({ "type": "integer" })),
+            P::Num(n, d) => (n, "query", false, d, json!({ "type": "number" })),
+            P::Bool(n, d) => (n, "query", false, d, json!({ "type": "boolean" })),
+            P::Arr(n, ty, d) => (n, "query", false, d, json!({ "type": "array", "items": { "type": ty } })),
+        };
+        json!({ "name": name, "in": loc, "required": required, "description": desc, "schema": schema })
+    }
 }
 
-fn q_int(name: &str, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "query",
-        "required": false,
-        "description": desc,
-        "schema": { "type": "integer" }
-    })
+fn ps(items: &[P<'_>]) -> Vec<Value> {
+    items.iter().copied().map(P::to_json).collect()
 }
 
-fn q_num(name: &str, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "query",
-        "required": false,
-        "description": desc,
-        "schema": { "type": "number" }
-    })
-}
-
-fn q_bool(name: &str, required: bool, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "query",
-        "required": required,
-        "description": desc,
-        "schema": { "type": "boolean" }
-    })
-}
-
-fn q_arr(name: &str, item_ty: &str, required: bool, desc: &str) -> Value {
-    json!({
-        "name": name,
-        "in": "query",
-        "required": required,
-        "description": desc,
-        "schema": { "type": "array", "items": { "type": item_ty } }
-    })
+fn concat(parts: &[&[Value]]) -> Vec<Value> {
+    parts.iter().flat_map(|s| s.iter().cloned()).collect()
 }
 
 fn std_responses(content_type: &str) -> Value {
     json!({
-        "200": {
-            "description": "Successful Response",
-            "content": { content_type: {} }
-        },
+        "200": { "description": "Successful Response", "content": { content_type: {} } },
         "400": { "description": "Bad Request" },
         "404": { "description": "Not Found" },
         "422": {
             "description": "Validation Error",
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": "#/components/schemas/HTTPValidationError" }
-                }
-            }
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/HTTPValidationError" } } }
         }
     })
 }
 
 fn op(tag: &str, summary: &str, params: Vec<Value>, ct: &str) -> Value {
-    json!({
-        "tags": [tag],
-        "summary": summary,
-        "parameters": params,
-        "responses": std_responses(ct)
-    })
+    json!({ "tags": [tag], "summary": summary, "parameters": params, "responses": std_responses(ct) })
 }
 
-fn post_op(tag: &str, summary: &str, params: Vec<Value>, body_schema_ref: &str, ct: &str) -> Value {
+fn post_op(tag: &str, summary: &str, params: Vec<Value>, body_ref: &str, ct: &str) -> Value {
     json!({
         "tags": [tag],
         "summary": summary,
         "parameters": params,
         "requestBody": {
             "required": true,
-            "content": {
-                "application/json": {
-                    "schema": { "$ref": body_schema_ref }
-                }
-            }
+            "content": { "application/json": { "schema": { "$ref": body_ref } } }
         },
         "responses": std_responses(ct)
     })
 }
 
+fn get(paths: &mut Map<String, Value>, path: impl Into<String>, tag: &str, summary: impl AsRef<str>, params: Vec<Value>, ct: &str) {
+    paths.insert(path.into(), json!({ "get": op(tag, summary.as_ref(), params, ct) }));
+}
+
+fn post(paths: &mut Map<String, Value>, path: impl Into<String>, tag: &str, summary: impl AsRef<str>, params: Vec<Value>, body_ref: &str, ct: &str) {
+    paths.insert(path.into(), json!({ "post": post_op(tag, summary.as_ref(), params, body_ref, ct) }));
+}
+
+const GEOJSON_REF: &str = "#/components/schemas/GeoJSONFeature";
+const TMS_DESC: &str = "TileMatrixSet identifier";
+const PMTILES_TMS_DESC: &str = "TileMatrixSet identifier (WebMercatorQuad)";
+const F_JSON_HTML: P<'static> = P::Str("f", "Response format (json or html)");
+
 fn zarr_extra_params() -> Vec<Value> {
-    vec![
-        q_str("variable", false, "Zarr array variable name"),
-        q_str("group", false, "Zarr group subtree path"),
-        q_arr("sel", "string", false, "Repeatable xarray-style coordinate selector (dim=val, dim=method::val, or dim=start..end)"),
-        q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
-        q_str("temporal_op", false, "Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"),
-        q_str("trend_unit", false, "Time denominator for trend_slope / harmonic reducers (year, day, step)"),
-        q_num("threshold", "Explicit finite threshold required by count_above, count_below, and degree_days"),
-    ]
+    ps(&[
+        P::Str("variable", "Zarr array variable name"),
+        P::Str("group", "Zarr group subtree path"),
+        P::Arr("sel", "string", "Repeatable xarray-style coordinate selector (dim=val, dim=method::val, or dim=start..end)"),
+        P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
+        P::Str("temporal_op", "Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"),
+        P::Str("trend_unit", "Time denominator for trend_slope / harmonic reducers (year, day, step)"),
+        P::Num("threshold", "Explicit finite threshold required by count_above, count_below, and degree_days"),
+    ])
 }
 
 fn common_band_render_params() -> Vec<Value> {
-    vec![
-        q_arr("bidx", "integer", false, "1-based band indexes"),
-        q_str("expression", false, "Band math expression (e.g. (b1-b2)/(b1+b2))"),
-        q_str("nodata", false, "Override internal nodata value (number or 'nan')"),
-        q_bool("unscale", false, "Apply dataset internal scale/offset"),
-        q_str("resampling", false, "Resampling method (nearest, bilinear, cubic, lanczos)"),
-        q_str("reproject", false, "Warp resampling method"),
-        q_arr("rescale", "string", false, "Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr"),
-        q_str("color_formula", false, "rio-color formula (e.g. Gamma RGB 1.5)"),
-        q_str("colormap_name", false, "Named rio-tiler colormap"),
-        q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
-        q_str("colormap_type", false, "Colormap type (explicit or linear)"),
-        q_bool("return_mask", false, "Include alpha/validity mask in output"),
-        q_str("algorithm", false, "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
-        q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
-        q_str("complex_mode", false, "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
-        q_str("tiff_compression", false, "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
-        q_str("tiff_predictor", false, "TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)"),
-        q_bool("tiff_tiled", false, "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
-        q_int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
-        q_bool("tiff_overviews", false, "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
-    ]
+    ps(&[
+        P::Arr("bidx", "integer", "1-based band indexes"),
+        P::Str("expression", "Band math expression (e.g. (b1-b2)/(b1+b2))"),
+        P::Str("nodata", "Override internal nodata value (number or 'nan')"),
+        P::Bool("unscale", "Apply dataset internal scale/offset"),
+        P::Str("resampling", "Resampling method (nearest, bilinear, cubic, lanczos)"),
+        P::Str("reproject", "Warp resampling method"),
+        P::Arr("rescale", "string", "Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr"),
+        P::Str("color_formula", "rio-color formula (e.g. Gamma RGB 1.5)"),
+        P::Str("colormap_name", "Named rio-tiler colormap"),
+        P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
+        P::Str("colormap_type", "Colormap type (explicit or linear)"),
+        P::Bool("return_mask", "Include alpha/validity mask in output"),
+        P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
+        P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
+        P::Str("complex_mode", "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
+        P::Str("tiff_compression", "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
+        P::Str("tiff_predictor", "TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)"),
+        P::Bool("tiff_tiled", "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
+        P::Int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
+        P::Bool("tiff_overviews", "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
+    ])
 }
 
 fn stac_asset_params() -> Vec<Value> {
-    vec![
-        q_arr("assets", "string", false, "STAC asset names (optionally with |bidx= or |expression=)"),
-        q_bool("asset_as_band", false, "Treat each asset as a single band in expressions"),
-        q_arr("asset_bidx", "string", false, "Per-asset band index (asset|bidx)"),
-        q_arr("asset_expression", "string", false, "Per-asset band expression (asset|expr)"),
-    ]
+    ps(&[
+        P::Arr("assets", "string", "STAC asset names (optionally with |bidx= or |expression=)"),
+        P::Bool("asset_as_band", "Treat each asset as a single band in expressions"),
+        P::Arr("asset_bidx", "string", "Per-asset band index (asset|bidx)"),
+        P::Arr("asset_expression", "string", "Per-asset band expression (asset|expr)"),
+    ])
 }
 
 fn ortho_params() -> Vec<Value> {
-    vec![
-        q_bool("rpc", false, "Use RPC00B sensor model instead of GeoTransform/GCPs when both exist"),
-        q_num("rpc_height", "Constant ellipsoidal height in metres for RPC00B orthorectification (overrides RPC HEIGHT_OFF)"),
-        q_str("dem_url", false, "DEM COG/GeoTIFF URL for live per-pixel DEM-assisted RPC00B orthorectification"),
-        q_num("rpc_height_offset", "Additive elevation offset in metres applied to sampled DEM or constant height"),
-    ]
+    ps(&[
+        P::Bool("rpc", "Use RPC00B sensor model instead of GeoTransform/GCPs when both exist"),
+        P::Num("rpc_height", "Constant ellipsoidal height in metres for RPC00B orthorectification (overrides RPC HEIGHT_OFF)"),
+        P::Str("dem_url", "DEM COG/GeoTIFF URL for live per-pixel DEM-assisted RPC00B orthorectification"),
+        P::Num("rpc_height_offset", "Additive elevation offset in metres applied to sampled DEM or constant height"),
+    ])
 }
 
 fn stats_params() -> Vec<Value> {
-    vec![
-        q_bool("categorical", false, "Return categorical pixel counts"),
-        q_arr("c", "number", false, "Category values to count"),
-        q_arr("p", "number", false, "Percentiles to compute (0..100)"),
-        q_str("histogram_bins", false, "Histogram bin count or comma-separated edges"),
-        q_str("histogram_range", false, "Comma-separated min,max histogram range"),
-        q_int("max_size", "Maximum image dimension for statistics sampling"),
-        q_int("width", "Explicit output width"),
-        q_int("height", "Explicit output height"),
-        q_str("dst_crs", false, "Target CRS for statistics resampling"),
-    ]
+    ps(&[
+        P::Bool("categorical", "Return categorical pixel counts"),
+        P::Arr("c", "number", "Category values to count"),
+        P::Arr("p", "number", "Percentiles to compute (0..100)"),
+        P::Str("histogram_bins", "Histogram bin count or comma-separated edges"),
+        P::Str("histogram_range", "Comma-separated min,max histogram range"),
+        P::Int("max_size", "Maximum image dimension for statistics sampling"),
+        P::Int("width", "Explicit output width"),
+        P::Int("height", "Explicit output height"),
+        P::Str("dst_crs", "Target CRS for statistics resampling"),
+    ])
 }
 
 fn tms_tilejson_params() -> Vec<Value> {
-    vec![
-        q_int("minzoom", "Override minimum zoom level"),
-        q_int("maxzoom", "Override maximum zoom level"),
-        q_str("tile_format", false, "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
-        q_int("tile_scale", "Tile scale factor (1..4)"),
-        q_int("tilesize", "Tile pixel dimension"),
-        q_num("buffer", "Tile buffer in pixels"),
-        q_int("padding", "Source read padding in pixels"),
-    ]
+    ps(&[
+        P::Int("minzoom", "Override minimum zoom level"),
+        P::Int("maxzoom", "Override maximum zoom level"),
+        P::Str("tile_format", "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
+        P::Int("tile_scale", "Tile scale factor (1..4)"),
+        P::Int("tilesize", "Tile pixel dimension"),
+        P::Num("buffer", "Tile buffer in pixels"),
+        P::Int("padding", "Source read padding in pixels"),
+    ])
 }
 
 fn wmts_params() -> Vec<Value> {
-    vec![
-        q_int("minzoom", "Override minimum zoom level"),
-        q_int("maxzoom", "Override maximum zoom level"),
-        q_arr("zooms", "string", false, "Per-TMS zoom overrides"),
-        q_str("tile_format", false, "Tile image format (png, jpg, webp, tif)"),
-        q_int("tile_scale", "Tile scale factor (1..4)"),
-        q_num("buffer", "Tile buffer in pixels"),
-        q_int("padding", "Source read padding in pixels"),
-        q_bool("use_epsg", false, "Emit EPSG:<code> instead of OGC URI"),
-    ]
+    ps(&[
+        P::Int("minzoom", "Override minimum zoom level"),
+        P::Int("maxzoom", "Override maximum zoom level"),
+        P::Arr("zooms", "string", "Per-TMS zoom overrides"),
+        P::Str("tile_format", "Tile image format (png, jpg, webp, tif)"),
+        P::Int("tile_scale", "Tile scale factor (1..4)"),
+        P::Num("buffer", "Tile buffer in pixels"),
+        P::Int("padding", "Source read padding in pixels"),
+        P::Bool("use_epsg", "Emit EPSG:<code> instead of OGC URI"),
+    ])
 }
 
-fn map_params() -> Vec<Value> {
-    vec![
-        q_str("bbox", false, "Bounding box minx,miny,maxx,maxy"),
-        q_str("bbox-crs", false, "CRS of bbox parameter"),
-        q_str("crs", false, "Output map CRS"),
-        q_int("width", "Output image width in pixels"),
-        q_int("height", "Output image height in pixels"),
-        q_int("max_size", "Maximum output dimension"),
-        q_str("f", false, "Output image format (png, jpeg, webp, tif, npy)"),
-    ]
+fn tile_xyz_path(tms_desc: Option<&str>) -> Vec<Value> {
+    let mut v = Vec::new();
+    if let Some(d) = tms_desc {
+        v.push(P::Path("tileMatrixSetId", "string", d).to_json());
+    }
+    v.extend(ps(&[
+        P::Path("z", "integer", "Tile zoom level"),
+        P::Path("x", "integer", "Tile column"),
+        P::Path("y", "integer", "Tile row"),
+    ]));
+    v
+}
+
+fn bbox_path() -> Vec<Value> {
+    ps(&[
+        P::Path("minx", "number", "Minimum X"),
+        P::Path("miny", "number", "Minimum Y"),
+        P::Path("maxx", "number", "Maximum X"),
+        P::Path("maxy", "number", "Maximum Y"),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tile_variants(
+    paths: &mut Map<String, Value>,
+    base_path: &str,
+    tag: &str,
+    verb_label: &str,
+    path_base: &[Value],
+    query: &[Value],
+    fmt_override_desc: &str,
+    fmt_path_desc: &str,
+) {
+    let scale_p = [P::Path("scale", "integer", "Tile scale factor (1..4)").to_json()];
+    let fmt_q = [P::Str("format", fmt_override_desc).to_json()];
+    let fmt_p = [P::Path("format", "string", fmt_path_desc).to_json()];
+    get(paths, base_path, tag, format!("{verb_label} tile (auto format)"), concat(&[path_base, query, &fmt_q]), "image/png");
+    get(paths, format!("{base_path}.{{format}}"), tag, format!("{verb_label} tile"), concat(&[path_base, &fmt_p, query]), "image/png");
+    get(paths, format!("{base_path}@{{scale}}x"), tag, format!("{verb_label} scaled tile (auto format)"), concat(&[path_base, &scale_p, query, &fmt_q]), "image/png");
+    get(paths, format!("{base_path}@{{scale}}x.{{format}}"), tag, format!("{verb_label} scaled tile"), concat(&[path_base, &scale_p, &fmt_p, query]), "image/png");
+}
+
+fn add_tilejson_map_wmts(
+    paths: &mut Map<String, Value>,
+    prefix: &str,
+    tag: &str,
+    tms_desc: &str,
+    wmts_root_suffix: &str,
+    tj_q: &[Value],
+    wmts_q: &[Value],
+) {
+    let tms_p = [P::Path("tileMatrixSetId", "string", tms_desc).to_json()];
+    get(paths, format!("{prefix}/{{tileMatrixSetId}}/tilejson.json"), tag, format!("{tag} TileJSON 3.0"), concat(&[&tms_p, tj_q]), "application/json");
+    get(paths, format!("{prefix}/tilejson.json"), tag, format!("{tag} TileJSON 3.0 (WebMercatorQuad)"), tj_q.to_vec(), "application/json");
+    get(paths, format!("{prefix}/{{tileMatrixSetId}}/map.html"), tag, format!("{tag} interactive map viewer"), concat(&[&tms_p, tj_q]), "text/html");
+    get(paths, format!("{prefix}/map.html"), tag, format!("{tag} interactive map viewer (WebMercatorQuad)"), tj_q.to_vec(), "text/html");
+    get(paths, format!("{prefix}/WMTSCapabilities.xml"), tag, format!("{tag} OGC WMTS Capabilities ({wmts_root_suffix})"), wmts_q.to_vec(), "application/xml");
+    get(paths, format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"), tag, format!("{tag} OGC WMTS Capabilities"), concat(&[&tms_p, wmts_q]), "application/xml");
 }
 
 #[derive(Clone, Copy)]
@@ -224,1025 +243,375 @@ struct FamilyCaps {
     catalog_filters: bool,
 }
 
-fn add_family_routes(
-    paths: &mut Map<String, Value>,
-    prefix: &str,
-    tag: &str,
-    url_desc: &str,
-    caps: FamilyCaps,
-) {
-    let has_name_param = prefix.contains("{name}");
-    let url_p = q_str("url", true, url_desc);
+fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, url_desc: &str, caps: FamilyCaps) {
+    let has_name = prefix.contains("{name}");
+    let url_p = P::ReqStr("url", url_desc).to_json();
+    let name_p = P::Path("name", "string", "Registered mosaic catalog name").to_json();
     let supports_ortho = matches!(prefix, "/cog" | "/stac");
-    let extra_family = || -> Vec<Value> {
-        let mut v = Vec::new();
-        if has_name_param {
-            v.push(path_param("name", "string", "Registered mosaic catalog name"));
-        }
-        if caps.requires_url {
-            v.push(url_p.clone());
-        }
-        if caps.assets {
-            v.extend(stac_asset_params());
-        }
-        if supports_ortho {
-            v.extend(ortho_params());
-        }
-        if caps.catalog_filters {
-            v.push(q_str("datetime", false, "RFC 3339 timestamp or start/end interval filter"));
-            v.push(q_str("collections", false, "Comma-separated STAC collection IDs"));
-            v.push(q_str("filter", false, "CQL2 predicate filter (cql2-text or cql2-json)"));
-            v.push(q_str("filter-lang", false, "CQL2 filter language ('cql2-text' or 'cql2-json')"));
-            v.push(q_int("scan_limit", "Maximum matching scenes to scan per query"));
-            v.push(q_bool("sort_by_datetime", false, "Sort scenes newest-first before compositing"));
-        }
-        if caps.mosaic {
-            v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
-            v.push(q_str("quality_expr", false, "Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low"));
-            v.push(q_str("datetime_a", false, "Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
-            v.push(q_str("datetime_b", false, "Epoch t2 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
-            v.push(q_str("datetime_c", false, "Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
-            v.push(q_str("datetime_d", false, "Optional epoch t4 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
-            v.push(q_str("pixel_selection_a", false, "Override pixel_selection for epoch window t1"));
-            v.push(q_str("pixel_selection_b", false, "Override pixel_selection for epoch window t2"));
-            v.push(q_str("pixel_selection_c", false, "Override pixel_selection for epoch window t3"));
-            v.push(q_str("pixel_selection_d", false, "Override pixel_selection for epoch window t4"));
-        }
-        if prefix == "/zarr" {
-            v.extend(zarr_extra_params());
-        }
-        v
-    };
+    let render = common_band_render_params();
+
+    let mut extra = Vec::new();
+    if has_name { extra.push(name_p.clone()); }
+    if caps.requires_url { extra.push(url_p.clone()); }
+    if caps.assets { extra.extend(stac_asset_params()); }
+    if supports_ortho { extra.extend(ortho_params()); }
+    if caps.catalog_filters {
+        extra.extend(ps(&[
+            P::Str("datetime", "RFC 3339 timestamp or start/end interval filter"),
+            P::Str("collections", "Comma-separated STAC collection IDs"),
+            P::Str("filter", "CQL2 predicate filter (cql2-text or cql2-json)"),
+            P::Str("filter-lang", "CQL2 filter language ('cql2-text' or 'cql2-json')"),
+            P::Int("scan_limit", "Maximum matching scenes to scan per query"),
+            P::Bool("sort_by_datetime", "Sort scenes newest-first before compositing"),
+        ]));
+    }
+    if caps.mosaic {
+        extra.extend(ps(&[
+            P::Str("pixel_selection", "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"),
+            P::Str("quality_expr", "Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low"),
+            P::Str("datetime_a", "Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"),
+            P::Str("datetime_b", "Epoch t2 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"),
+            P::Str("datetime_c", "Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)"),
+            P::Str("datetime_d", "Optional epoch t4 ISO-8601/RFC3339 instant or interval (max 4 windows)"),
+            P::Str("pixel_selection_a", "Override pixel_selection for epoch window t1"),
+            P::Str("pixel_selection_b", "Override pixel_selection for epoch window t2"),
+            P::Str("pixel_selection_c", "Override pixel_selection for epoch window t3"),
+            P::Str("pixel_selection_d", "Override pixel_selection for epoch window t4"),
+        ]));
+    }
+    if prefix == "/zarr" { extra.extend(zarr_extra_params()); }
+    let extra_render = concat(&[&extra, &render]);
 
     // Info / Bounds / Viewer
-    {
-        let mut p = extra_family();
-        p.push(q_str("crs", false, "Target CRS for bounds"));
-        paths.insert(
-            format!("{prefix}/info"),
-            json!({ "get": op(tag, &format!("{tag} metadata"), extra_family(), "application/json") }),
-        );
-        paths.insert(
-            format!("{prefix}/info.geojson"),
-            json!({ "get": op(tag, &format!("{tag} GeoJSON metadata"), p, "application/geo+json") }),
-        );
-        let mut bp = Vec::new();
-        if has_name_param {
-            bp.push(path_param("name", "string", "Registered mosaic catalog name"));
-        }
-        if caps.requires_url {
-            bp.push(url_p.clone());
-        }
-        if supports_ortho {
-            bp.extend(ortho_params());
-        }
-        bp.push(q_str("crs", false, "Target CRS for bounds"));
-        paths.insert(
-            format!("{prefix}/bounds"),
-            json!({ "get": op(tag, &format!("{tag} WGS84 bounds"), bp, "application/json") }),
-        );
-        if caps.viewer {
-            let mut vp = Vec::new();
-            if has_name_param {
-                vp.push(path_param("name", "string", "Registered mosaic catalog name"));
-            }
-            paths.insert(
-                format!("{prefix}/viewer"),
-                json!({ "get": op(tag, &format!("{tag} interactive viewer"), vp, "text/html") }),
-            );
-        }
+    let crs_bounds = [P::Str("crs", "Target CRS for bounds").to_json()];
+    get(paths, format!("{prefix}/info"), tag, format!("{tag} metadata"), extra.clone(), "application/json");
+    get(paths, format!("{prefix}/info.geojson"), tag, format!("{tag} GeoJSON metadata"), concat(&[&extra, &crs_bounds]), "application/geo+json");
+    let mut bp = Vec::new();
+    if has_name { bp.push(name_p.clone()); }
+    if caps.requires_url { bp.push(url_p); }
+    if supports_ortho { bp.extend(ortho_params()); }
+    bp.extend(crs_bounds);
+    get(paths, format!("{prefix}/bounds"), tag, format!("{tag} WGS84 bounds"), bp, "application/json");
+    if caps.viewer {
+        let vp = if has_name { vec![name_p] } else { vec![] };
+        get(paths, format!("{prefix}/viewer"), tag, format!("{tag} interactive viewer"), vp, "text/html");
     }
 
     // OGC Tilesets
-    {
-        let mut tp = extra_family();
-        tp.push(q_str("crs", false, "Filter or target CRS"));
-        tp.push(q_str("f", false, "Response format (json or html)"));
-        paths.insert(
-            format!("{prefix}/tiles"),
-            json!({ "get": op(tag, &format!("List {tag} tilesets"), tp.clone(), "application/json") }),
-        );
-        let mut t1 = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
-        t1.extend(tp);
-        t1.push(q_int("minzoom", "Override minimum zoom"));
-        t1.push(q_int("maxzoom", "Override maximum zoom"));
-        paths.insert(
-            format!("{prefix}/tiles/{{tileMatrixSetId}}"),
-            json!({ "get": op(tag, &format!("{tag} tileset metadata"), t1, "application/json") }),
-        );
-    }
+    let tp = concat(&[&extra, &ps(&[P::Str("crs", "Filter or target CRS"), F_JSON_HTML])]);
+    get(paths, format!("{prefix}/tiles"), tag, format!("List {tag} tilesets"), tp.clone(), "application/json");
+    get(paths, format!("{prefix}/tiles/{{tileMatrixSetId}}"), tag, format!("{tag} tileset metadata"),
+        concat(&[&[P::Path("tileMatrixSetId", "string", TMS_DESC).to_json()], &tp, &ps(&[
+            P::Int("minzoom", "Override minimum zoom"), P::Int("maxzoom", "Override maximum zoom"),
+        ])]), "application/json");
 
-    // Tile endpoints (4 TiTiler variants: bare, .{format}, @{scale}x, @{scale}x.{format})
-    let tile_query = || -> Vec<Value> {
-        let mut v = extra_family();
-        v.extend(common_band_render_params());
-        v.push(q_int("tilesize", "Tile pixel dimension"));
-        v.push(q_num("buffer", "Tile buffer in pixels"));
-        v.push(q_int("padding", "Source read padding in pixels"));
-        v
-    };
-    let tile_path_base = || -> Vec<Value> {
-        vec![
-            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
-            path_param("z", "integer", "Tile zoom level"),
-            path_param("x", "integer", "Tile column"),
-            path_param("y", "integer", "Tile row"),
-        ]
-    };
-    {
-        let mut p = tile_path_base();
-        p.extend(tile_query());
-        p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
-        paths.insert(
-            format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"),
-            json!({ "get": op(tag, &format!("Render {tag} tile (auto format)"), p, "image/png") }),
-        );
-    }
-    {
-        let mut p = tile_path_base();
-        p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
-        p.extend(tile_query());
-        paths.insert(
-            format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}.{{format}}"),
-            json!({ "get": op(tag, &format!("Render {tag} tile"), p, "image/png") }),
-        );
-    }
-    {
-        let mut p = tile_path_base();
-        p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-        p.extend(tile_query());
-        p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
-        paths.insert(
-            format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
-            json!({ "get": op(tag, &format!("Render scaled {tag} tile (auto format)"), p, "image/png") }),
-        );
-    }
-    {
-        let mut p = tile_path_base();
-        p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-        p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
-        p.extend(tile_query());
-        paths.insert(
-            format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
-            json!({ "get": op(tag, &format!("Render scaled {tag} tile"), p, "image/png") }),
-        );
-    }
+    // Tiles (4 TiTiler variants)
+    let tile_q = concat(&[&extra_render, &ps(&[
+        P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Source read padding in pixels"),
+    ])]);
+    add_tile_variants(
+        paths, &format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"), tag, &format!("Render {tag}"),
+        &tile_xyz_path(Some(TMS_DESC)), &tile_q,
+        "Output image format override (png, jpg, webp, tif, npy)",
+        "Output image format (png, jpg, webp, tif, npy)",
+    );
 
-    // TileJSON, map.html, WMTSCapabilities.xml (both /{tms}/... and root)
-    let tj_query = || -> Vec<Value> {
-        let mut v = extra_family();
-        v.extend(common_band_render_params());
-        v.extend(tms_tilejson_params());
-        v
-    };
-    {
-        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
-        p.extend(tj_query());
-        paths.insert(
-            format!("{prefix}/{{tileMatrixSetId}}/tilejson.json"),
-            json!({ "get": op(tag, &format!("{tag} TileJSON 3.0"), p, "application/json") }),
-        );
-        paths.insert(
-            format!("{prefix}/tilejson.json"),
-            json!({ "get": op(tag, &format!("{tag} TileJSON 3.0 (WebMercatorQuad)"), tj_query(), "application/json") }),
-        );
-    }
-    {
-        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
-        p.extend(tj_query());
-        paths.insert(
-            format!("{prefix}/{{tileMatrixSetId}}/map.html"),
-            json!({ "get": op(tag, &format!("{tag} interactive map viewer"), p, "text/html") }),
-        );
-        paths.insert(
-            format!("{prefix}/map.html"),
-            json!({ "get": op(tag, &format!("{tag} interactive map viewer (WebMercatorQuad)"), tj_query(), "text/html") }),
-        );
-    }
-    {
-        let mut wq = extra_family();
-        wq.extend(common_band_render_params());
-        wq.extend(wmts_params());
-        paths.insert(
-            format!("{prefix}/WMTSCapabilities.xml"),
-            json!({ "get": op(tag, &format!("{tag} OGC WMTS Capabilities (all TMS)"), wq.clone(), "application/xml") }),
-        );
-        let mut wp = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
-        wp.extend(wq);
-        paths.insert(
-            format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"),
-            json!({ "get": op(tag, &format!("{tag} OGC WMTS Capabilities"), wp, "application/xml") }),
-        );
-        if prefix == "/cog" {
-            let mut wms_q = extra_family();
-            wms_q.extend(common_band_render_params());
-            wms_q.push(q_str("REQUEST", true, "WMS request type (GetCapabilities or GetMap)"));
-            wms_q.push(q_str("VERSION", false, "WMS version (1.3.0 or 1.1.1)"));
-            wms_q.push(q_str("CRS", false, "CRS for GetMap (e.g. EPSG:3857, CRS:84, EPSG:4326)"));
-            wms_q.push(q_str("BBOX", false, "Bounding box minx,miny,maxx,maxy"));
-            wms_q.push(q_int("WIDTH", "Output image width (1..4096)"));
-            wms_q.push(q_int("HEIGHT", "Output image height (1..4096)"));
-            wms_q.push(q_str("FORMAT", false, "Output format (image/png, image/jpeg, image/webp, image/tiff)"));
-            paths.insert(
-                "/cog/wms".to_string(),
-                json!({ "get": op(tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", wms_q, "image/png") }),
-            );
-        }
+    // TileJSON, map.html, WMTSCapabilities.xml
+    let tj_q = concat(&[&extra_render, &tms_tilejson_params()]);
+    let wmts_q = concat(&[&extra_render, &wmts_params()]);
+    add_tilejson_map_wmts(paths, prefix, tag, TMS_DESC, "all TMS", &tj_q, &wmts_q);
+    if prefix == "/cog" {
+        get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", concat(&[&extra_render, &ps(&[
+            P::ReqStr("REQUEST", "WMS request type (GetCapabilities or GetMap)"),
+            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1)"),
+            P::Str("CRS", "CRS for GetMap (e.g. EPSG:3857, CRS:84, EPSG:4326)"),
+            P::Str("BBOX", "Bounding box minx,miny,maxx,maxy"),
+            P::Int("WIDTH", "Output image width (1..4096)"),
+            P::Int("HEIGHT", "Output image height (1..4096)"),
+            P::Str("FORMAT", "Output format (image/png, image/jpeg, image/webp, image/tiff)"),
+        ])]), "image/png");
     }
 
     // Point
-    {
-        let mut p = vec![
-            path_param("lon", "number", "Longitude or X coordinate"),
-            path_param("lat", "number", "Latitude or Y coordinate"),
-        ];
-        p.extend(extra_family());
-        p.push(q_arr("bidx", "integer", false, "1-based band indexes"));
-        p.push(q_str("expression", false, "Band math expression"));
-        p.push(q_str("nodata", false, "Override nodata value"));
-        p.push(q_bool("unscale", false, "Apply dataset scale/offset"));
-        p.push(q_str("resampling", false, "Resampling method"));
-        p.push(q_str("reproject", false, "Warp resampling method"));
-        p.push(q_str("coord_crs", false, "CRS of lon,lat coordinates (default EPSG:4326)"));
-        paths.insert(
-            format!("{prefix}/point/{{lon}},{{lat}}"),
-            json!({ "get": op(tag, &format!("Sample {tag} pixel values at point"), p, "application/json") }),
-        );
-    }
+    get(paths, format!("{prefix}/point/{{lon}},{{lat}}"), tag, format!("Sample {tag} pixel values at point"),
+        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &ps(&[
+            P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
+            P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
+            P::Str("resampling", "Resampling method"), P::Str("reproject", "Warp resampling method"),
+            P::Str("coord_crs", "CRS of lon,lat coordinates (default EPSG:4326)"),
+        ])]), "application/json");
 
-    // BBox crops
-    let bbox_query = || -> Vec<Value> {
-        let mut v = extra_family();
-        v.extend(common_band_render_params());
-        v.push(q_str("coord_crs", false, "CRS of bbox coordinates (default EPSG:4326)"));
-        v.push(q_str("dst_crs", false, "Output image CRS"));
-        v.push(q_int("max_size", "Maximum output dimension"));
-        v.push(q_int("width", "Explicit output width"));
-        v.push(q_int("height", "Explicit output height"));
-        v
+    // BBox & Feature crops
+    let crop_dims = ps(&[
+        P::Str("dst_crs", "Output image CRS"), P::Int("max_size", "Maximum output dimension"),
+        P::Int("width", "Explicit output width"), P::Int("height", "Explicit output height"),
+    ]);
+    let bbox_q = concat(&[&extra_render, &[P::Str("coord_crs", "CRS of bbox coordinates (default EPSG:4326)").to_json()], &crop_dims]);
+    let bp_xy = bbox_path();
+    let fmt_img = [P::Path("format", "string", "Output image format").to_json()];
+    get(paths, format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}.{{format}}"), tag, format!("Render {tag} bounding-box crop"),
+        concat(&[&bp_xy, &fmt_img, &bbox_q]), "image/png");
+    get(paths, format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}/{{width}}x{{height}}.{{format}}"), tag, format!("Render sized {tag} bounding-box crop"),
+        concat(&[&bp_xy, &ps(&[P::Path("width", "integer", "Output width"), P::Path("height", "integer", "Output height")]), &fmt_img, &bbox_q]), "image/png");
+
+    let feat_q = concat(&[&extra_render, &[P::Str("coord_crs", "CRS of incoming GeoJSON geometry").to_json()], &crop_dims]);
+    post(paths, format!("{prefix}/feature"), tag, format!("Render {tag} GeoJSON feature crop (auto format)"),
+        concat(&[&feat_q, &[P::Str("format", "Output image format override").to_json()]]), GEOJSON_REF, "image/png");
+    post(paths, format!("{prefix}/feature.{{format}}"), tag, format!("Render {tag} GeoJSON feature crop"),
+        concat(&[&fmt_img, &feat_q]), GEOJSON_REF, "image/png");
+    post(paths, format!("{prefix}/feature/{{width}}x{{height}}.{{format}}"), tag, format!("Render sized {tag} GeoJSON feature crop"),
+        concat(&[&ps(&[P::Path("width", "integer", "Output width"), P::Path("height", "integer", "Output height")]), &fmt_img, &feat_q]), GEOJSON_REF, "image/png");
+
+    // Statistics, Batch Points & Transect Profile
+    let mut sp = concat(&[&extra_render, &stats_params()]);
+    let (zones_label, sp_extra) = if caps.mosaic {
+        ("FlatGeobuf", ps(&[
+            P::Str("coord_crs", "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)"),
+            P::Bool("area_weighted", "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"),
+            P::Str("zones_url", "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)"),
+            P::Str("id_field", "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"),
+            P::Bool("return_geometry", "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"),
+            P::Str("f", "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"),
+        ]))
+    } else {
+        ("FlatGeobuf/GeoParquet", ps(&[
+            P::Str("coord_crs", "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)"),
+            P::Bool("area_weighted", "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"),
+            P::Str("zones_url", "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)"),
+            P::Str("id_field", "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"),
+            P::Str("columns", "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)"),
+            P::Str("bbox", "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url"),
+            P::Str("bbox_crs", "CRS of optional ?bbox= filter (default WGS84)"),
+            P::Bool("return_geometry", "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"),
+            P::Str("f", "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"),
+        ]))
     };
-    let bbox_path = || -> Vec<Value> {
-        vec![
-            path_param("minx", "number", "Minimum X"),
-            path_param("miny", "number", "Minimum Y"),
-            path_param("maxx", "number", "Maximum X"),
-            path_param("maxy", "number", "Maximum Y"),
-        ]
-    };
-    {
-        let mut p = bbox_path();
-        p.push(path_param("format", "string", "Output image format"));
-        p.extend(bbox_query());
-        paths.insert(
-            format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}.{{format}}"),
-            json!({ "get": op(tag, &format!("Render {tag} bounding-box crop"), p, "image/png") }),
-        );
-    }
-    {
-        let mut p = bbox_path();
-        p.push(path_param("width", "integer", "Output width"));
-        p.push(path_param("height", "integer", "Output height"));
-        p.push(path_param("format", "string", "Output image format"));
-        p.extend(bbox_query());
-        paths.insert(
-            format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}/{{width}}x{{height}}.{{format}}"),
-            json!({ "get": op(tag, &format!("Render sized {tag} bounding-box crop"), p, "image/png") }),
-        );
-    }
+    sp.extend(sp_extra);
+    let post_sp = concat(&[&sp, &ps(&[
+        P::Int("cover_scale", "Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)"),
+        P::Bool("all_touched", "Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)"),
+    ])]);
+    paths.insert(format!("{prefix}/statistics"), json!({
+        "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= {zones_label} & Accept: application/x-ndjson)"), sp, "application/json"),
+        "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= {zones_label}; supports Accept: application/x-ndjson)"), post_sp, GEOJSON_REF, "application/geo+json")
+    }));
 
-    // Feature crops (POST)
-    {
-        let fq = || -> Vec<Value> {
-            let mut v = extra_family();
-            v.extend(common_band_render_params());
-            v.push(q_str("coord_crs", false, "CRS of incoming GeoJSON geometry"));
-            v.push(q_str("dst_crs", false, "Output image CRS"));
-            v.push(q_int("max_size", "Maximum output dimension"));
-            v.push(q_int("width", "Explicit output width"));
-            v.push(q_int("height", "Explicit output height"));
-            v
-        };
-        let mut f_auto = fq();
-        f_auto.push(q_str("format", false, "Output image format override"));
-        paths.insert(
-            format!("{prefix}/feature"),
-            json!({ "post": post_op(tag, &format!("Render {tag} GeoJSON feature crop (auto format)"), f_auto, "#/components/schemas/GeoJSONFeature", "image/png") }),
-        );
-        let mut pf = vec![path_param("format", "string", "Output image format")];
-        pf.extend(fq());
-        paths.insert(
-            format!("{prefix}/feature.{{format}}"),
-            json!({ "post": post_op(tag, &format!("Render {tag} GeoJSON feature crop"), pf, "#/components/schemas/GeoJSONFeature", "image/png") }),
-        );
-        let mut pwh = vec![
-            path_param("width", "integer", "Output width"),
-            path_param("height", "integer", "Output height"),
-            path_param("format", "string", "Output image format"),
-        ];
-        pwh.extend(fq());
-        paths.insert(
-            format!("{prefix}/feature/{{width}}x{{height}}.{{format}}"),
-            json!({ "post": post_op(tag, &format!("Render sized {tag} GeoJSON feature crop"), pwh, "#/components/schemas/GeoJSONFeature", "image/png") }),
-        );
-    }
-
-    // Statistics, Batch Points & Transect Profile (all families)
-    {
-        let mut sp = extra_family();
-        sp.extend(common_band_render_params());
-        sp.extend(stats_params());
-        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)"));
-        sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"));
-        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)"));
-        sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"));
-        sp.push(q_bool("return_geometry", false, "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"));
-        sp.push(q_str("f", false, "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"));
-        let mut post_sp = sp.clone();
-        post_sp.push(q_int("cover_scale", "Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)"));
-        post_sp.push(q_bool("all_touched", false, "Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)"));
-        paths.insert(
-            format!("{prefix}/statistics"),
-            json!({
-                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)"), sp, "application/json"),
-                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
-            }),
-        );
-
-        let mut pts_p = extra_family();
-        pts_p.push(q_str("bidx", false, "Comma-separated 1-based band indices"));
-        pts_p.push(q_str("expression", false, "Band math expression(s) or spectral preset(s) separated by ';'"));
-        pts_p.push(q_str("coord_crs", false, "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"));
-        pts_p.push(q_str("resampling", false, "Point interpolation method: nearest (default), bilinear, or cubic"));
-        pts_p.push(q_bool("unscale", false, "Apply TIFF/Zarr scale & offset"));
-        pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
-        paths.insert(
-            format!("{prefix}/points"),
-            json!({
-                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p.clone(), "#/components/schemas/GeoJSONFeature", "application/json")
-            }),
-        );
-
-        let mut prof_p = pts_p;
-        prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
-        prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
-        prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
-        paths.insert(
-            format!("{prefix}/profile"),
-            json!({
-                "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
-            }),
-        );
-    }
+    let pts_expr_desc = if caps.mosaic { "Band math expression(s) or spectral preset(s) separated by ';'" } else { "Band math expression(s) separated by ';'" };
+    let pts_p = concat(&[&extra, &ps(&[
+        P::Str("bidx", "Comma-separated 1-based band indices"), P::Str("expression", pts_expr_desc),
+        P::Str("coord_crs", "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"),
+        P::Str("resampling", "Point interpolation method: nearest (default), bilinear, or cubic"),
+        P::Bool("unscale", "Apply TIFF/Zarr scale & offset"), P::Str("nodata", "Override nodata sentinel"),
+    ])]);
+    post(paths, format!("{prefix}/points"), tag, format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"),
+        pts_p.clone(), GEOJSON_REF, "application/json");
+    post(paths, format!("{prefix}/profile"), tag, format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"),
+        concat(&[&pts_p, &ps(&[
+            P::Int("samples", "Uniform geodesic sample count (2..=4096, default 256)"),
+            P::Str("step_m", "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"),
+            P::Str("mode", "Set to 'native' to emit exact native grid cell intersections along the transect"),
+        ])]), GEOJSON_REF, "application/json");
 
     // Preview + OGC Maps + Contours (COG, STAC & Zarr)
     if !caps.mosaic {
-        let prev_q = || -> Vec<Value> {
-            let mut v = extra_family();
-            v.extend(common_band_render_params());
-            v.push(q_int("max_size", "Maximum preview dimension"));
-            v.push(q_int("width", "Explicit preview width"));
-            v.push(q_int("height", "Explicit preview height"));
-            v.push(q_str("dst_crs", false, "Target CRS for preview"));
-            v
-        };
-        let mut p_auto = prev_q();
-        p_auto.push(q_str("format", false, "Output image format override"));
-        paths.insert(
-            format!("{prefix}/preview"),
-            json!({ "get": op(tag, &format!("Render {tag} preview (auto format)"), p_auto, "image/png") }),
-        );
-        let mut pf = vec![path_param("format", "string", "Output image format")];
-        pf.extend(prev_q());
-        paths.insert(
-            format!("{prefix}/preview.{{format}}"),
-            json!({ "get": op(tag, &format!("Render {tag} preview"), pf, "image/png") }),
-        );
-        let mut pwh = vec![
-            path_param("width", "integer", "Preview width"),
-            path_param("height", "integer", "Preview height"),
-            path_param("format", "string", "Output image format"),
-        ];
-        pwh.extend(prev_q());
-        paths.insert(
-            format!("{prefix}/preview/{{width}}x{{height}}.{{format}}"),
-            json!({ "get": op(tag, &format!("Render sized {tag} preview"), pwh, "image/png") }),
-        );
+        let prev_q = concat(&[&extra_render, &ps(&[
+            P::Int("max_size", "Maximum preview dimension"), P::Int("width", "Explicit preview width"),
+            P::Int("height", "Explicit preview height"), P::Str("dst_crs", "Target CRS for preview"),
+        ])]);
+        get(paths, format!("{prefix}/preview"), tag, format!("Render {tag} preview (auto format)"),
+            concat(&[&prev_q, &[P::Str("format", "Output image format override").to_json()]]), "image/png");
+        get(paths, format!("{prefix}/preview.{{format}}"), tag, format!("Render {tag} preview"),
+            concat(&[&fmt_img, &prev_q]), "image/png");
+        get(paths, format!("{prefix}/preview/{{width}}x{{height}}.{{format}}"), tag, format!("Render sized {tag} preview"),
+            concat(&[&ps(&[P::Path("width", "integer", "Preview width"), P::Path("height", "integer", "Preview height")]), &fmt_img, &prev_q]), "image/png");
 
         if caps.ogc_maps {
-            let mut mp = extra_family();
-            mp.extend(common_band_render_params());
-            mp.extend(map_params());
-            paths.insert(
-                format!("{prefix}/map"),
-                json!({ "get": op(tag, &format!("{tag} OGC API Maps"), mp, "image/png") }),
-            );
+            get(paths, format!("{prefix}/map"), tag, format!("{tag} OGC API Maps"), concat(&[&extra_render, &ps(&[
+                P::Str("bbox", "Bounding box minx,miny,maxx,maxy"), P::Str("bbox-crs", "CRS of bbox parameter"),
+                P::Str("crs", "Output map CRS"), P::Int("width", "Output image width in pixels"),
+                P::Int("height", "Output image height in pixels"), P::Int("max_size", "Maximum output dimension"),
+                P::Str("f", "Output image format (png, jpeg, webp, tif, npy)"),
+            ])]), "image/png");
         }
 
-        let mut sp = extra_family();
-        sp.extend(common_band_render_params());
-        sp.extend(stats_params());
-        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)"));
-        sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"));
-        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)"));
-        sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"));
-        sp.push(q_str("columns", false, "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)"));
-        sp.push(q_str("bbox", false, "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url"));
-        sp.push(q_str("bbox_crs", false, "CRS of optional ?bbox= filter (default WGS84)"));
-        sp.push(q_bool("return_geometry", false, "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"));
-        sp.push(q_str("f", false, "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"));
-        let mut post_sp = sp.clone();
-        post_sp.push(q_int("cover_scale", "Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)"));
-        post_sp.push(q_bool("all_touched", false, "Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)"));
-        paths.insert(
-            format!("{prefix}/statistics"),
-            json!({
-                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)"), sp, "application/json"),
-                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
-            }),
-        );
-
-        let mut pts_p = extra_family();
-        pts_p.push(q_str("bidx", false, "Comma-separated 1-based band indices"));
-        pts_p.push(q_str("expression", false, "Band math expression(s) separated by ';'"));
-        pts_p.push(q_str("coord_crs", false, "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"));
-        pts_p.push(q_str("resampling", false, "Point interpolation method: nearest (default), bilinear, or cubic"));
-        pts_p.push(q_bool("unscale", false, "Apply TIFF/Zarr scale & offset"));
-        pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
-        if caps.mosaic {
-            pts_p.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh)"));
-        }
-        paths.insert(
-            format!("{prefix}/points"),
-            json!({
-                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p.clone(), "#/components/schemas/GeoJSONFeature", "application/json")
-            }),
-        );
-
-        let mut prof_p = pts_p;
-        prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
-        prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
-        prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
-        paths.insert(
-            format!("{prefix}/profile"),
-            json!({
-                "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
-            }),
-        );
-
-        let mut cp = extra_family();
-        cp.extend(common_band_render_params());
-        cp.push(q_str("bbox", false, "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"));
-        cp.push(q_str("coord_crs", false, "CRS of `bbox` coordinates (default WGS84)"));
-        cp.push(q_str("dst_crs", false, "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"));
-        cp.push(q_str("format", false, "Output vector format (geojson, mvt, or pbf; default geojson)"));
-        cp.push(q_int("max_size", "Maximum grid dimension for vector extraction (default 512)"));
-        cp.push(q_int("width", "Explicit vector sampling grid width (>= 2)"));
-        cp.push(q_int("height", "Explicit vector sampling grid height (>= 2)"));
-        cp.push(q_str("increment", false, "Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
-        cp.push(q_str("minz", false, "Minimum contour/isoband elevation (clamped to dataset range)"));
-        cp.push(q_str("maxz", false, "Maximum contour/isoband elevation (clamped to dataset range)"));
-        paths.insert(
-            format!("{prefix}/contours"),
-            json!({
-                "get": op(tag, &format!("Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"), cp, "application/geo+json")
-            }),
-        );
+        get(paths, format!("{prefix}/contours"), tag, format!("Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"),
+            concat(&[&extra_render, &ps(&[
+                P::Str("bbox", "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"),
+                P::Str("coord_crs", "CRS of `bbox` coordinates (default WGS84)"),
+                P::Str("dst_crs", "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"),
+                P::Str("format", "Output vector format (geojson, mvt, or pbf; default geojson)"),
+                P::Int("max_size", "Maximum grid dimension for vector extraction (default 512)"),
+                P::Int("width", "Explicit vector sampling grid width (>= 2)"),
+                P::Int("height", "Explicit vector sampling grid height (>= 2)"),
+                P::Str("increment", "Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)"),
+                P::Str("minz", "Minimum contour/isoband elevation (clamped to dataset range)"),
+                P::Str("maxz", "Maximum contour/isoband elevation (clamped to dataset range)"),
+            ])]), "application/geo+json");
     }
+}
+
+fn add_mosaic_asset_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, path_prefix_params: &[Value], query_params: &[Value]) {
+    let coord_crs = [P::Str("coord_crs", "CRS of lon,lat coordinates").to_json()];
+    let bbox_crs = [P::Str("coord_crs", "CRS of bbox coordinates").to_json()];
+    get(paths, format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}/assets"), tag, "List mosaic assets intersecting a tile",
+        concat(&[path_prefix_params, &tile_xyz_path(Some(TMS_DESC)), query_params]), "application/json");
+    get(paths, format!("{prefix}/point/{{lon}},{{lat}}/assets"), tag, "List mosaic assets intersecting a point",
+        concat(&[path_prefix_params, &ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &coord_crs, query_params]), "application/json");
+    get(paths, format!("{prefix}/bbox/{{minx}},{{miny}},{{maxx}},{{maxy}}/assets"), tag, "List mosaic assets intersecting a bounding box",
+        concat(&[path_prefix_params, &bbox_path(), &bbox_crs, query_params]), "application/json");
 }
 
 fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     let tag = "PMTiles";
-    let url_p = q_str("url", true, "PMTiles v3 archive path or HTTP/S3/GCS/Azure URL");
-    let enc_p = q_str(
-        "terrain_encoding",
-        false,
-        "Terrain elevation encoding override (terrarium or terrainrgb)",
-    );
+    let base = ps(&[
+        P::ReqStr("url", "PMTiles v3 archive path or HTTP/S3/GCS/Azure URL"),
+        P::Str("terrain_encoding", "Terrain elevation encoding override (terrarium or terrainrgb)"),
+    ]);
+    let crs_p = [P::Str("crs", "Target CRS for bounds").to_json()];
+    get(paths, "/pmtiles/info", tag, "PMTiles archive header, metadata & capabilities", base.clone(), "application/json");
+    get(paths, "/pmtiles/info.geojson", tag, "PMTiles GeoJSON metadata", concat(&[&base, &crs_p]), "application/geo+json");
+    get(paths, "/pmtiles/bounds", tag, "PMTiles bounds", concat(&[&base[..1], &crs_p]), "application/json");
 
-    // Info & Bounds
-    {
-        let mut info_p = vec![url_p.clone(), enc_p.clone()];
-        info_p.push(q_str("crs", false, "Target CRS for bounds"));
-        paths.insert(
-            "/pmtiles/info".into(),
-            json!({ "get": op(tag, "PMTiles archive header, metadata & capabilities", vec![url_p.clone(), enc_p.clone()], "application/json") }),
-        );
-        paths.insert(
-            "/pmtiles/info.geojson".into(),
-            json!({ "get": op(tag, "PMTiles GeoJSON metadata", info_p, "application/geo+json") }),
-        );
-        paths.insert(
-            "/pmtiles/bounds".into(),
-            json!({ "get": op(tag, "PMTiles bounds", vec![url_p.clone(), q_str("crs", false, "Target CRS for bounds")], "application/json") }),
+    let base_render = concat(&[&base, &common_band_render_params()]);
+    let tile_q = concat(&[&base_render, &[P::Int("tilesize", "Output tile pixel dimension").to_json()]]);
+    for (tms_desc, tms_prefix) in [(None, ""), (Some(PMTILES_TMS_DESC), "/{tileMatrixSetId}")] {
+        add_tile_variants(
+            paths, &format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"), tag, "Serve or dynamically render PMTiles",
+            &tile_xyz_path(tms_desc), &tile_q,
+            "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)",
+            "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)",
         );
     }
 
-    // Tiles (zero-decode pass-through + dynamic terrain/raster rendering)
-    let tile_query = || -> Vec<Value> {
-        let mut v = vec![url_p.clone(), enc_p.clone()];
-        v.extend(common_band_render_params());
-        v.push(q_int("tilesize", "Output tile pixel dimension"));
-        v
-    };
-    let tile_coords = |with_tms: bool| -> Vec<Value> {
-        let mut v = Vec::new();
-        if with_tms {
-            v.push(path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)"));
-        }
-        v.push(path_param("z", "integer", "Tile zoom level"));
-        v.push(path_param("x", "integer", "Tile column"));
-        v.push(path_param("y", "integer", "Tile row"));
-        v
-    };
-    for (with_tms, tms_prefix) in [(false, ""), (true, "/{tileMatrixSetId}")] {
-        {
-            let mut p = tile_coords(with_tms);
-            p.extend(tile_query());
-            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
-            paths.insert(
-                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
-                json!({ "get": op(tag, "Serve or dynamically render PMTiles tile (auto format)", p, "image/png") }),
-            );
-        }
-        {
-            let mut p = tile_coords(with_tms);
-            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
-            p.extend(tile_query());
-            paths.insert(
-                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
-                json!({ "get": op(tag, "Serve or dynamically render PMTiles tile", p, "image/png") }),
-            );
-        }
-        {
-            let mut p = tile_coords(with_tms);
-            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-            p.extend(tile_query());
-            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
-            paths.insert(
-                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
-                json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile (auto format)", p, "image/png") }),
-            );
-        }
-        {
-            let mut p = tile_coords(with_tms);
-            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
-            p.extend(tile_query());
-            paths.insert(
-                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
-                json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile", p, "image/png") }),
-            );
-        }
-    }
+    let tj_q = concat(&[&base_render, &tms_tilejson_params()]);
+    let wmts_q = concat(&[&base_render, &wmts_params()]);
+    add_tilejson_map_wmts(paths, "/pmtiles", tag, PMTILES_TMS_DESC, "WebMercatorQuad", &tj_q, &wmts_q);
 
-    // TileJSON, map.html, WMTSCapabilities.xml
-    let tj_query = || -> Vec<Value> {
-        let mut v = vec![url_p.clone(), enc_p.clone()];
-        v.extend(common_band_render_params());
-        v.extend(tms_tilejson_params());
-        v
-    };
-    {
-        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
-        p.extend(tj_query());
-        paths.insert(
-            "/pmtiles/{tileMatrixSetId}/tilejson.json".into(),
-            json!({ "get": op(tag, "PMTiles TileJSON 3.0", p, "application/json") }),
-        );
-        paths.insert(
-            "/pmtiles/tilejson.json".into(),
-            json!({ "get": op(tag, "PMTiles TileJSON 3.0 (WebMercatorQuad)", tj_query(), "application/json") }),
-        );
-    }
-    {
-        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
-        p.extend(tj_query());
-        paths.insert(
-            "/pmtiles/{tileMatrixSetId}/map.html".into(),
-            json!({ "get": op(tag, "PMTiles interactive map viewer", p, "text/html") }),
-        );
-        paths.insert(
-            "/pmtiles/map.html".into(),
-            json!({ "get": op(tag, "PMTiles interactive map viewer (WebMercatorQuad)", tj_query(), "text/html") }),
-        );
-    }
-    {
-        let mut wq = vec![url_p.clone(), enc_p.clone()];
-        wq.extend(common_band_render_params());
-        wq.extend(wmts_params());
-        paths.insert(
-            "/pmtiles/WMTSCapabilities.xml".into(),
-            json!({ "get": op(tag, "PMTiles OGC WMTS Capabilities (WebMercatorQuad)", wq.clone(), "application/xml") }),
-        );
-        let mut wp = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
-        wp.extend(wq);
-        paths.insert(
-            "/pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml".into(),
-            json!({ "get": op(tag, "PMTiles OGC WMTS Capabilities", wp, "application/xml") }),
-        );
-    }
-
-    // Point query (elevation or raster RGB)
-    {
-        let mut p = vec![
-            path_param("lon", "number", "Longitude or X coordinate"),
-            path_param("lat", "number", "Latitude or Y coordinate"),
-            url_p,
-            enc_p,
-        ];
-        p.push(q_int("z", "Tile zoom level override (defaults to archive max_zoom)"));
-        p.push(q_arr("bidx", "integer", false, "1-based band indexes"));
-        p.push(q_str("expression", false, "Band math expression"));
-        p.push(q_str("nodata", false, "Override nodata value"));
-        p.push(q_str("coord_crs", false, "CRS of lon,lat coordinates (default EPSG:4326)"));
-        paths.insert(
-            "/pmtiles/point/{lon},{lat}".into(),
-            json!({ "get": op(tag, "Sample elevation or raster pixel values at lon,lat from PMTiles", p, "application/json") }),
-        );
-    }
+    get(paths, "/pmtiles/point/{lon},{lat}", tag, "Sample elevation or raster pixel values at lon,lat from PMTiles", concat(&[
+        &ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]),
+        &base,
+        &ps(&[
+            P::Int("z", "Tile zoom level override (defaults to archive max_zoom)"),
+            P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
+            P::Str("nodata", "Override nodata value"), P::Str("coord_crs", "CRS of lon,lat coordinates (default EPSG:4326)"),
+        ]),
+    ]), "application/json");
 }
 
 pub fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
 
     // Core / Meta / Discovery
-    paths.insert(
-        "/".into(),
-        json!({ "get": op("Meta", "Landing page", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
-    );
-    paths.insert(
-        "/conformance".into(),
-        json!({ "get": op("Meta", "OGC API conformance classes", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
-    );
-    paths.insert(
-        "/healthz".into(),
-        json!({ "get": op("Meta", "Health check", vec![], "application/json") }),
-    );
-    paths.insert(
-        "/api".into(),
-        json!({ "get": op("Meta", "OpenAPI 3.1 specification", vec![], "application/vnd.oai.openapi+json") }),
-    );
-    paths.insert(
-        "/openapi.json".into(),
-        json!({ "get": op("Meta", "OpenAPI 3.1 specification", vec![], "application/json") }),
-    );
-    paths.insert(
-        "/api.html".into(),
-        json!({ "get": op("Meta", "Swagger UI documentation", vec![], "text/html") }),
-    );
-    paths.insert(
-        "/docs".into(),
-        json!({ "get": op("Meta", "Swagger UI documentation", vec![], "text/html") }),
-    );
-
-    // Algorithms, ColorMaps, TileMatrixSets
-    paths.insert(
-        "/algorithms".into(),
-        json!({ "get": op("Algorithms", "List available raster algorithms", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
-    );
-    paths.insert(
-        "/algorithms/{algorithmId}".into(),
-        json!({ "get": op("Algorithms", "Get algorithm metadata and parameters", vec![
-            path_param("algorithmId", "string", "Algorithm identifier"),
-            q_str("f", false, "Response format (json or html)"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/colorMaps".into(),
-        json!({ "get": op("ColorMaps", "List all 211 rio-tiler colormaps", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
-    );
-    paths.insert(
-        "/colorMaps/{colorMapId}".into(),
-        json!({ "get": op("ColorMaps", "Get colormap RGBA LUT or colorbar image", vec![
-            path_param("colorMapId", "string", "Colormap identifier"),
-            q_str("f", false, "Response format (json, png, jpg, webp)"),
-            q_str("format", false, "Alias for f"),
-            q_str("orientation", false, "Colorbar orientation (horizontal or vertical)"),
-            q_int("width", "Colorbar width"),
-            q_int("height", "Colorbar height"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/tileMatrixSets".into(),
-        json!({ "get": op("OGC Tiles", "List supported OGC TileMatrixSets", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
-    );
-    paths.insert(
-        "/tileMatrixSets/{tileMatrixSetId}".into(),
-        json!({ "get": op("OGC Tiles", "Get OGC TileMatrixSet 2.0 definition", vec![
-            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
-            q_str("f", false, "Response format (json or html)"),
-        ], "application/json") }),
-    );
+    for (path, tag, summary, has_f, ct) in [
+        ("/", "Meta", "Landing page", true, "application/json"),
+        ("/conformance", "Meta", "OGC API conformance classes", true, "application/json"),
+        ("/healthz", "Meta", "Health check", false, "application/json"),
+        ("/api", "Meta", "OpenAPI 3.1 specification", false, "application/vnd.oai.openapi+json"),
+        ("/openapi.json", "Meta", "OpenAPI 3.1 specification", false, "application/json"),
+        ("/api.html", "Meta", "Swagger UI documentation", false, "text/html"),
+        ("/docs", "Meta", "Swagger UI documentation", false, "text/html"),
+        ("/algorithms", "Algorithms", "List available raster algorithms", true, "application/json"),
+        ("/colorMaps", "ColorMaps", "List all 211 rio-tiler colormaps", true, "application/json"),
+        ("/tileMatrixSets", "OGC Tiles", "List supported OGC TileMatrixSets", true, "application/json"),
+    ] {
+        get(&mut paths, path, tag, summary, if has_f { ps(&[F_JSON_HTML]) } else { vec![] }, ct);
+    }
+    get(&mut paths, "/algorithms/{algorithmId}", "Algorithms", "Get algorithm metadata and parameters",
+        ps(&[P::Path("algorithmId", "string", "Algorithm identifier"), F_JSON_HTML]), "application/json");
+    get(&mut paths, "/colorMaps/{colorMapId}", "ColorMaps", "Get colormap RGBA LUT or colorbar image", ps(&[
+        P::Path("colorMapId", "string", "Colormap identifier"), P::Str("f", "Response format (json, png, jpg, webp)"),
+        P::Str("format", "Alias for f"), P::Str("orientation", "Colorbar orientation (horizontal or vertical)"),
+        P::Int("width", "Colorbar width"), P::Int("height", "Colorbar height"),
+    ]), "application/json");
+    get(&mut paths, "/tileMatrixSets/{tileMatrixSetId}", "OGC Tiles", "Get OGC TileMatrixSet 2.0 definition",
+        ps(&[P::Path("tileMatrixSetId", "string", TMS_DESC), F_JSON_HTML]), "application/json");
 
     // COG family + COG-specific routes
-    add_family_routes(
-        &mut paths,
-        "/cog",
-        "Cloud Optimized GeoTIFF",
-        "Dataset URL",
-        FamilyCaps {
-            assets: false,
-            mosaic: false,
-            viewer: true,
-            ogc_maps: true,
-            requires_url: true,
-            catalog_filters: false,
-        },
-    );
-    paths.insert(
-        "/cog/validate".into(),
-        json!({ "get": op("Cloud Optimized GeoTIFF", "Validate COG structure and layout", vec![
-            q_str("url", true, "Dataset URL"),
-            q_bool("strict", false, "Treat warnings as validation errors"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/cog/stac".into(),
-        json!({ "get": op("Cloud Optimized GeoTIFF", "Generate STAC 1.1.0 Item for COG", vec![
-            q_str("url", true, "Dataset URL"),
-            q_str("id", false, "STAC Item ID"),
-            q_str("collection", false, "STAC Collection ID"),
-            q_str("collection_url", false, "STAC Collection link URL"),
-            q_str("datetime", false, "RFC3339 datetime"),
-            q_str("asset_name", false, "Asset key name (default 'data')"),
-            q_str("asset_href", false, "Override asset href"),
-            q_str("asset_media_type", false, "Asset media type or 'auto'"),
-            q_arr("asset_roles", "string", false, "Asset roles"),
-            q_bool("with_proj", false, "Include proj extension properties"),
-            q_bool("with_raster", false, "Include raster extension band stats"),
-            q_bool("with_eo", false, "Include eo extension properties"),
-            q_arr("extensions", "string", false, "Additional STAC extension URIs"),
-            q_int("geometry_densify", "Boundary densification points per edge"),
-            q_int("geometry_precision", "Coordinate decimal precision"),
-            q_int("max_size", "Maximum size for raster statistics"),
-        ], "application/geo+json") }),
-    );
+    let cog_tag = "Cloud Optimized GeoTIFF";
+    add_family_routes(&mut paths, "/cog", cog_tag, "Dataset URL",
+        FamilyCaps { assets: false, mosaic: false, viewer: true, ogc_maps: true, requires_url: true, catalog_filters: false });
+    get(&mut paths, "/cog/validate", cog_tag, "Validate COG structure and layout",
+        ps(&[P::ReqStr("url", "Dataset URL"), P::Bool("strict", "Treat warnings as validation errors")]), "application/json");
+    get(&mut paths, "/cog/stac", cog_tag, "Generate STAC 1.1.0 Item for COG", ps(&[
+        P::ReqStr("url", "Dataset URL"), P::Str("id", "STAC Item ID"), P::Str("collection", "STAC Collection ID"),
+        P::Str("collection_url", "STAC Collection link URL"), P::Str("datetime", "RFC3339 datetime"),
+        P::Str("asset_name", "Asset key name (default 'data')"), P::Str("asset_href", "Override asset href"),
+        P::Str("asset_media_type", "Asset media type or 'auto'"), P::Arr("asset_roles", "string", "Asset roles"),
+        P::Bool("with_proj", "Include proj extension properties"), P::Bool("with_raster", "Include raster extension band stats"),
+        P::Bool("with_eo", "Include eo extension properties"), P::Arr("extensions", "string", "Additional STAC extension URIs"),
+        P::Int("geometry_densify", "Boundary densification points per edge"), P::Int("geometry_precision", "Coordinate decimal precision"),
+        P::Int("max_size", "Maximum size for raster statistics"),
+    ]), "application/geo+json");
 
     // STAC family + STAC-specific routes
-    add_family_routes(
-        &mut paths,
-        "/stac",
-        "SpatioTemporal Asset Catalog",
-        "STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)",
-        FamilyCaps {
-            assets: true,
-            mosaic: false,
-            viewer: true,
-            ogc_maps: true,
-            requires_url: true,
-            catalog_filters: false,
-        },
-    );
-    paths.insert(
-        "/stac/assets".into(),
-        json!({ "get": op("SpatioTemporal Asset Catalog", "List STAC Item raster assets", vec![q_str("url", true, "STAC Item URL")], "application/json") }),
-    );
-    {
-        let mut p = vec![q_str("url", true, "STAC Item URL")];
-        p.extend(stac_asset_params());
-        p.extend(common_band_render_params());
-        p.extend(stats_params());
-        paths.insert(
-            "/stac/asset_statistics".into(),
-            json!({ "get": op("SpatioTemporal Asset Catalog", "Per-asset STAC statistics", p, "application/json") }),
-        );
-    }
-    paths.insert(
-        "/stac/renders".into(),
-        json!({ "get": op("SpatioTemporal Asset Catalog", "List STAC Item render definitions", vec![q_str("url", true, "STAC Item URL")], "application/json") }),
-    );
-    paths.insert(
-        "/stac/renders/{render_id}".into(),
-        json!({ "get": op("SpatioTemporal Asset Catalog", "Get a STAC Item render definition", vec![
-            path_param("render_id", "string", "Render identifier"),
-            q_str("url", true, "STAC Item URL"),
-        ], "application/json") }),
-    );
+    let stac_tag = "SpatioTemporal Asset Catalog";
+    add_family_routes(&mut paths, "/stac", stac_tag, "STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)",
+        FamilyCaps { assets: true, mosaic: false, viewer: true, ogc_maps: true, requires_url: true, catalog_filters: false });
+    let stac_url = [P::ReqStr("url", "STAC Item URL").to_json()];
+    get(&mut paths, "/stac/assets", stac_tag, "List STAC Item raster assets", stac_url.to_vec(), "application/json");
+    get(&mut paths, "/stac/asset_statistics", stac_tag, "Per-asset STAC statistics",
+        concat(&[&stac_url, &stac_asset_params(), &common_band_render_params(), &stats_params()]), "application/json");
+    get(&mut paths, "/stac/renders", stac_tag, "List STAC Item render definitions", stac_url.to_vec(), "application/json");
+    get(&mut paths, "/stac/renders/{render_id}", stac_tag, "Get a STAC Item render definition",
+        concat(&[&[P::Path("render_id", "string", "Render identifier").to_json()], &stac_url]), "application/json");
 
     // MosaicJSON family + MosaicJSON-specific routes
-    add_family_routes(
-        &mut paths,
-        "/mosaicjson",
-        "MosaicJSON",
-        "MosaicJSON document URL",
-        FamilyCaps {
-            assets: false,
-            mosaic: true,
-            viewer: true,
-            ogc_maps: false,
-            requires_url: true,
-            catalog_filters: false,
-        },
-    );
-    paths.insert(
-        "/mosaicjson/".into(),
-        json!({ "get": op("MosaicJSON", "Read MosaicJSON document", vec![q_str("url", true, "MosaicJSON document URL")], "application/json") }),
-    );
-    paths.insert(
-        "/mosaicjson/validate".into(),
-        json!({ "post": post_op("MosaicJSON", "Validate a MosaicJSON document", vec![], "#/components/schemas/MosaicJSON", "application/json") }),
-    );
-    paths.insert(
-        "/mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets".into(),
-        json!({ "get": op("MosaicJSON", "List mosaic assets intersecting a tile", vec![
-            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
-            path_param("z", "integer", "Tile zoom level"),
-            path_param("x", "integer", "Tile column"),
-            path_param("y", "integer", "Tile row"),
-            q_str("url", true, "MosaicJSON document URL"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/mosaicjson/point/{lon},{lat}/assets".into(),
-        json!({ "get": op("MosaicJSON", "List mosaic assets intersecting a point", vec![
-            path_param("lon", "number", "Longitude or X coordinate"),
-            path_param("lat", "number", "Latitude or Y coordinate"),
-            q_str("url", true, "MosaicJSON document URL"),
-            q_str("coord_crs", false, "CRS of lon,lat coordinates"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/mosaicjson/bbox/{minx},{miny},{maxx},{maxy}/assets".into(),
-        json!({ "get": op("MosaicJSON", "List mosaic assets intersecting a bounding box", vec![
-            path_param("minx", "number", "Minimum X"),
-            path_param("miny", "number", "Minimum Y"),
-            path_param("maxx", "number", "Maximum X"),
-            path_param("maxy", "number", "Maximum Y"),
-            q_str("url", true, "MosaicJSON document URL"),
-            q_str("coord_crs", false, "CRS of bbox coordinates"),
-        ], "application/json") }),
-    );
+    add_family_routes(&mut paths, "/mosaicjson", "MosaicJSON", "MosaicJSON document URL",
+        FamilyCaps { assets: false, mosaic: true, viewer: true, ogc_maps: false, requires_url: true, catalog_filters: false });
+    let mj_url = [P::ReqStr("url", "MosaicJSON document URL").to_json()];
+    get(&mut paths, "/mosaicjson/", "MosaicJSON", "Read MosaicJSON document", mj_url.to_vec(), "application/json");
+    post(&mut paths, "/mosaicjson/validate", "MosaicJSON", "Validate a MosaicJSON document", vec![], "#/components/schemas/MosaicJSON", "application/json");
+    add_mosaic_asset_routes(&mut paths, "/mosaicjson", "MosaicJSON", &[], &mj_url);
 
     // Registered Mosaic / STAC-GeoParquet Catalog family (/mosaic/register + /mosaic/{name}/*)
-    paths.insert(
-        "/mosaic/register".into(),
-        json!({ "post": post_op("Mosaic Catalog", "Register a MosaicJSON, STAC FeatureCollection, STAC API search, or single/partitioned/Hive/Iceberg STAC-GeoParquet catalog", vec![], "#/components/schemas/GeoJSONFeature", "application/json") }),
-    );
-    add_family_routes(
-        &mut paths,
-        "/mosaic/{name}",
-        "Mosaic Catalog",
-        "Catalog name",
-        FamilyCaps {
-            assets: true,
-            mosaic: true,
-            viewer: true,
-            ogc_maps: false,
-            requires_url: false,
-            catalog_filters: true,
-        },
-    );
-    paths.insert(
-        "/mosaic/{name}/assets".into(),
-        json!({ "get": op("Mosaic Catalog", "List intersecting catalog scene assets", vec![
-            path_param("name", "string", "Registered mosaic catalog name"),
-            q_str("bbox", false, "Optional bounding box minx,miny,maxx,maxy"),
-            q_str("coord_crs", false, "CRS of bbox coordinates"),
-            q_str("datetime", false, "RFC 3339 timestamp or interval"),
-            q_str("collections", false, "Comma-separated collection IDs"),
-            q_str("filter", false, "CQL2 predicate filter"),
-            q_str("filter-lang", false, "CQL2 filter language"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets".into(),
-        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a tile", vec![
-            path_param("name", "string", "Registered mosaic catalog name"),
-            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
-            path_param("z", "integer", "Tile zoom level"),
-            path_param("x", "integer", "Tile column"),
-            path_param("y", "integer", "Tile row"),
-            q_str("datetime", false, "RFC 3339 timestamp or interval"),
-            q_str("collections", false, "Comma-separated collection IDs"),
-            q_str("filter", false, "CQL2 predicate filter"),
-            q_str("filter-lang", false, "CQL2 filter language"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/mosaic/{name}/point/{lon},{lat}/assets".into(),
-        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a point", vec![
-            path_param("name", "string", "Registered mosaic catalog name"),
-            path_param("lon", "number", "Longitude or X coordinate"),
-            path_param("lat", "number", "Latitude or Y coordinate"),
-            q_str("coord_crs", false, "CRS of lon,lat coordinates"),
-            q_str("datetime", false, "RFC 3339 timestamp or interval"),
-            q_str("collections", false, "Comma-separated collection IDs"),
-            q_str("filter", false, "CQL2 predicate filter"),
-            q_str("filter-lang", false, "CQL2 filter language"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}/assets".into(),
-        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a bounding box", vec![
-            path_param("name", "string", "Registered mosaic catalog name"),
-            path_param("minx", "number", "Minimum X"),
-            path_param("miny", "number", "Minimum Y"),
-            path_param("maxx", "number", "Maximum X"),
-            path_param("maxy", "number", "Maximum Y"),
-            q_str("coord_crs", false, "CRS of bbox coordinates"),
-            q_str("datetime", false, "RFC 3339 timestamp or interval"),
-            q_str("collections", false, "Comma-separated collection IDs"),
-            q_str("filter", false, "CQL2 predicate filter"),
-            q_str("filter-lang", false, "CQL2 filter language"),
-        ], "application/json") }),
-    );
+    let mc_tag = "Mosaic Catalog";
+    post(&mut paths, "/mosaic/register", mc_tag, "Register a MosaicJSON, STAC FeatureCollection, STAC API search, or single/partitioned/Hive/Iceberg STAC-GeoParquet catalog", vec![], GEOJSON_REF, "application/json");
+    add_family_routes(&mut paths, "/mosaic/{name}", mc_tag, "Catalog name",
+        FamilyCaps { assets: true, mosaic: true, viewer: true, ogc_maps: false, requires_url: false, catalog_filters: true });
+    let mc_name = [P::Path("name", "string", "Registered mosaic catalog name").to_json()];
+    let mc_filters = ps(&[
+        P::Str("datetime", "RFC 3339 timestamp or interval"), P::Str("collections", "Comma-separated collection IDs"),
+        P::Str("filter", "CQL2 predicate filter"), P::Str("filter-lang", "CQL2 filter language"),
+    ]);
+    get(&mut paths, "/mosaic/{name}/assets", mc_tag, "List intersecting catalog scene assets",
+        concat(&[&mc_name, &ps(&[P::Str("bbox", "Optional bounding box minx,miny,maxx,maxy"), P::Str("coord_crs", "CRS of bbox coordinates")]), &mc_filters]), "application/json");
+    add_mosaic_asset_routes(&mut paths, "/mosaic/{name}", mc_tag, &mc_name, &mc_filters);
 
     // Zarr family + Zarr-specific introspection & validation routes
-    add_family_routes(
-        &mut paths,
-        "/zarr",
-        "Zarr",
-        "Zarr store URL",
-        FamilyCaps {
-            assets: false,
-            mosaic: false,
-            viewer: false,
-            ogc_maps: false,
-            requires_url: true,
-            catalog_filters: false,
-        },
-    );
-    paths.insert(
-        "/zarr/validate".into(),
-        json!({ "get": op("Zarr", "Validate Zarr v2/v3 structure, codecs, sharding, regularity and CRS", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("variable", false, "Variable name"),
-            q_str("group", false, "Group subtree path"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/dataset/".into(),
-        json!({ "get": op("Zarr", "List data variables in a Zarr store or group", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("group", false, "Group subtree path"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/dataset/keys".into(),
-        json!({ "get": op("Zarr", "List data variable keys in a Zarr store or group", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("group", false, "Group subtree path"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/dataset/dict".into(),
-        json!({ "get": op("Zarr", "Return xarray-style dataset dictionary (dims, attrs, coords, data_vars)", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("group", false, "Group subtree path"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/dataset/dimensions".into(),
-        json!({ "get": op("Zarr", "Return dimension names and sizes for a Zarr store or group", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("group", false, "Group subtree path"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/dataset/coordinates/{name}".into(),
-        json!({ "get": op("Zarr", "Return 1-D coordinate array values (with optional CF time decoding)", vec![
-            path_param("name", "string", "Coordinate array name"),
-            q_str("url", true, "Zarr store URL"),
-            q_str("group", false, "Group subtree path"),
-            q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/timeseries/{lon},{lat}".into(),
-        json!({ "get": op("Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)", vec![
-            path_param("lon", "number", "Point X / longitude coordinate"),
-            path_param("lat", "number", "Point Y / latitude coordinate"),
-            q_str("url", true, "Zarr store URL"),
-            q_str("variable", false, "Zarr array variable name"),
-            q_str("group", false, "Group subtree path"),
-            q_arr("sel", "string", false, "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
-            q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
-            q_str("coord_crs", false, "CRS of input coordinates (e.g. EPSG:3857)"),
-            q_str("resampling", false, "Point resampling method (nearest, bilinear, cubic)"),
-            q_str("nodata", false, "Override internal nodata value"),
-            q_bool("unscale", false, "Apply dataset internal scale/offset"),
-            q_str("f", false, "Response format (json or ndjson)"),
-        ], "application/json") }),
-    );
-    paths.insert(
-        "/zarr/timeseries".into(),
-        json!({ "post": post_op("Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)", vec![
-            q_str("url", true, "Zarr store URL"),
-            q_str("variable", false, "Zarr array variable name"),
-            q_str("group", false, "Group subtree path"),
-            q_arr("sel", "string", false, "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
-            q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
-            q_str("coord_crs", false, "CRS of input coordinates (e.g. EPSG:3857)"),
-            q_bool("area_weighted", false, "Weight zonal statistics by WGS84 ellipsoidal pixel area (default true)"),
-            q_str("resampling", false, "Point resampling method for Point/MultiPoint bodies (nearest, bilinear, cubic)"),
-            q_str("nodata", false, "Override internal nodata value"),
-            q_bool("unscale", false, "Apply dataset internal scale/offset"),
-            q_bool("return_geometry", false, "Include GeoJSON geometry in zonal JSON response (default true)"),
-            q_str("f", false, "Response format (json or ndjson)"),
-        ], "#/components/schemas/GeoJSONFeature", "application/json") }),
-    );
+    add_family_routes(&mut paths, "/zarr", "Zarr", "Zarr store URL",
+        FamilyCaps { assets: false, mosaic: false, viewer: false, ogc_maps: false, requires_url: true, catalog_filters: false });
+    let zarr_ug = ps(&[P::ReqStr("url", "Zarr store URL"), P::Str("group", "Group subtree path")]);
+    get(&mut paths, "/zarr/validate", "Zarr", "Validate Zarr v2/v3 structure, codecs, sharding, regularity and CRS",
+        ps(&[P::ReqStr("url", "Zarr store URL"), P::Str("variable", "Variable name"), P::Str("group", "Group subtree path")]), "application/json");
+    for (suffix, summary) in [
+        ("/", "List data variables in a Zarr store or group"),
+        ("/keys", "List data variable keys in a Zarr store or group"),
+        ("/dict", "Return xarray-style dataset dictionary (dims, attrs, coords, data_vars)"),
+        ("/dimensions", "Return dimension names and sizes for a Zarr store or group"),
+    ] {
+        get(&mut paths, format!("/zarr/dataset{suffix}"), "Zarr", summary, zarr_ug.clone(), "application/json");
+    }
+    get(&mut paths, "/zarr/dataset/coordinates/{name}", "Zarr", "Return 1-D coordinate array values (with optional CF time decoding)",
+        concat(&[&[P::Path("name", "string", "Coordinate array name").to_json()], &zarr_ug, &[P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)").to_json()]]), "application/json");
 
-    // PMTiles family (/pmtiles/*): cloud-native Raster & Terrain PMTiles v3
+    let ts_common = ps(&[
+        P::ReqStr("url", "Zarr store URL"), P::Str("variable", "Zarr array variable name"), P::Str("group", "Group subtree path"),
+        P::Arr("sel", "string", "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
+        P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
+        P::Str("coord_crs", "CRS of input coordinates (e.g. EPSG:3857)"),
+        P::Str("resampling", "Point resampling method (nearest, bilinear, cubic)"),
+        P::Str("nodata", "Override internal nodata value"), P::Bool("unscale", "Apply dataset internal scale/offset"),
+        P::Str("f", "Response format (json or ndjson)"),
+    ]);
+    get(&mut paths, "/zarr/timeseries/{lon},{lat}", "Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
+        concat(&[&ps(&[P::Path("lon", "number", "Point X / longitude coordinate"), P::Path("lat", "number", "Point Y / latitude coordinate")]), &ts_common]), "application/json");
+    post(&mut paths, "/zarr/timeseries", "Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",
+        concat(&[&ts_common, &ps(&[
+            P::Bool("area_weighted", "Weight zonal statistics by WGS84 ellipsoidal pixel area (default true)"),
+            P::Bool("return_geometry", "Include GeoJSON geometry in zonal JSON response (default true)"),
+        ])]), GEOJSON_REF, "application/json");
+
+    // PMTiles family (/pmtiles/*)
     add_pmtiles_routes(&mut paths);
 
     json!({
@@ -1257,12 +626,7 @@ pub fn build_openapi_spec() -> Value {
             "schemas": {
                 "HTTPValidationError": {
                     "type": "object",
-                    "properties": {
-                        "detail": {
-                            "type": "array",
-                            "items": { "$ref": "#/components/schemas/ValidationError" }
-                        }
-                    }
+                    "properties": { "detail": { "type": "array", "items": { "$ref": "#/components/schemas/ValidationError" } } }
                 },
                 "ValidationError": {
                     "type": "object",
@@ -1273,20 +637,14 @@ pub fn build_openapi_spec() -> Value {
                         "type": { "type": "string" }
                     }
                 },
-                "GeoJSONFeature": {
-                    "type": "object",
-                    "description": "GeoJSON Feature, FeatureCollection, or Geometry"
-                },
+                "GeoJSONFeature": { "type": "object", "description": "GeoJSON Feature, FeatureCollection, or Geometry" },
                 "MosaicJSON": {
                     "type": "object",
                     "required": ["mosaicjson", "minzoom", "maxzoom", "tiles"],
                     "properties": {
-                        "mosaicjson": { "type": "string" },
-                        "minzoom": { "type": "integer" },
-                        "maxzoom": { "type": "integer" },
-                        "quadkey_zoom": { "type": "integer" },
-                        "bounds": { "type": "array", "items": { "type": "number" } },
-                        "tiles": { "type": "object" }
+                        "mosaicjson": { "type": "string" }, "minzoom": { "type": "integer" },
+                        "maxzoom": { "type": "integer" }, "quadkey_zoom": { "type": "integer" },
+                        "bounds": { "type": "array", "items": { "type": "number" } }, "tiles": { "type": "object" }
                     }
                 }
             }
@@ -1296,9 +654,7 @@ pub fn build_openapi_spec() -> Value {
 
 pub fn openapi_json_bytes() -> Bytes {
     static CACHED: OnceLock<Bytes> = OnceLock::new();
-    CACHED
-        .get_or_init(|| Bytes::from(build_openapi_spec().to_string()))
-        .clone()
+    CACHED.get_or_init(|| Bytes::from(build_openapi_spec().to_string())).clone()
 }
 
 #[cfg(test)]
@@ -1309,103 +665,52 @@ mod tests {
     fn openapi_spec_covers_all_families_with_parameters_and_responses() {
         let spec = build_openapi_spec();
         let paths = spec["paths"].as_object().unwrap();
-        assert!(
-            paths.len() >= 80,
-            "expected >= 80 documented TiTiler paths, got {}",
-            paths.len()
-        );
+        assert!(paths.len() >= 80, "expected >= 80 documented TiTiler paths, got {}", paths.len());
         for required in [
-            "/cog/info",
-            "/cog/preview",
-            "/cog/feature",
-            "/cog/map",
-            "/cog/stac",
-            "/cog/WMTSCapabilities.xml",
-            "/stac/renders",
-            "/stac/renders/{render_id}",
-            "/mosaicjson/",
-            "/mosaicjson/validate",
-            "/mosaicjson/WMTSCapabilities.xml",
+            "/cog/info", "/cog/preview", "/cog/feature", "/cog/map", "/cog/stac",
+            "/cog/WMTSCapabilities.xml", "/stac/renders", "/stac/renders/{render_id}",
+            "/mosaicjson/", "/mosaicjson/validate", "/mosaicjson/WMTSCapabilities.xml",
             "/tileMatrixSets/{tileMatrixSetId}",
         ] {
             assert!(paths.contains_key(required), "missing path {required}");
         }
         for (path, item) in paths {
             for (method, op_val) in item.as_object().unwrap() {
-                assert!(
-                    op_val.get("responses").is_some(),
-                    "{method} {path} missing responses"
-                );
-                assert!(
-                    op_val.get("parameters").is_some(),
-                    "{method} {path} missing parameters"
-                );
+                assert!(op_val.get("responses").is_some(), "{method} {path} missing responses");
+                assert!(op_val.get("parameters").is_some(), "{method} {path} missing parameters");
             }
         }
-        let tile_params = paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"]
-            ["parameters"]
-            .as_array()
-            .unwrap();
-        assert!(tile_params.iter().any(|p| p["name"] == "url"));
-        assert!(tile_params.iter().any(|p| p["name"] == "rescale"));
-        assert!(tile_params.iter().any(|p| p["name"] == "colormap_name"));
-        for ortho_p in ["rpc", "rpc_height", "dem_url", "rpc_height_offset"] {
-            assert!(
-                tile_params.iter().any(|p| p["name"] == ortho_p),
-                "missing OpenAPI ortho parameter {ortho_p}"
-            );
+        let tile_params = paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"]["parameters"].as_array().unwrap();
+        for p in ["url", "rescale", "colormap_name", "rpc", "rpc_height", "dem_url", "rpc_height_offset"] {
+            assert!(tile_params.iter().any(|x| x["name"] == p), "missing OpenAPI parameter {p}");
         }
     }
 
     fn fill_path_params(path: &str) -> String {
         let mut out = path.to_string();
         for (pat, val) in [
-            ("{tileMatrixSetId}", "WebMercatorQuad"),
-            ("{z}", "0"),
-            ("{x}", "0"),
-            ("{y}", "0"),
-            ("{scale}", "1"),
-            ("{format}", "png"),
-            ("{lon}", "0"),
-            ("{lat}", "0"),
-            ("{minx}", "0"),
-            ("{miny}", "0"),
-            ("{maxx}", "1"),
-            ("{maxy}", "1"),
-            ("{width}", "64"),
-            ("{height}", "64"),
-            ("{algorithmId}", "hillshade"),
-            ("{colorMapId}", "viridis"),
-            ("{render_id}", "default"),
-            ("{name}", "x"),
+            ("{tileMatrixSetId}", "WebMercatorQuad"), ("{z}", "0"), ("{x}", "0"), ("{y}", "0"),
+            ("{scale}", "1"), ("{format}", "png"), ("{lon}", "0"), ("{lat}", "0"),
+            ("{minx}", "0"), ("{miny}", "0"), ("{maxx}", "1"), ("{maxy}", "1"),
+            ("{width}", "64"), ("{height}", "64"), ("{algorithmId}", "hillshade"),
+            ("{colorMapId}", "viridis"), ("{render_id}", "default"), ("{name}", "x"),
         ] {
             out = out.replace(pat, val);
         }
-        assert!(
-            !out.contains('{') && !out.contains('}'),
-            "unhandled path placeholder in {path} -> {out}"
-        );
+        assert!(!out.contains('{') && !out.contains('}'), "unhandled path placeholder in {path} -> {out}");
         out
     }
 
     #[tokio::test]
     async fn every_documented_path_is_routed() {
         use std::sync::Arc;
-
         use http_body_util::Full;
         use hyper::{Method, Request, StatusCode};
 
         let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
         let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
         let tif_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f64(
-            &[1.0f64; 16],
-            1,
-            4,
-            4,
-            cogzilla_raster::SampleType::Uint8,
-            [-10.0, -10.0, 10.0, 10.0],
-            4326,
-            false,
+            &[1.0f64; 16], 1, 4, 4, cogzilla_raster::SampleType::Uint8, [-10.0, -10.0, 10.0, 10.0], 4326, false,
         );
         std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();
         let cat = cogzilla_catalog::catalog::InMemoryCatalog::new(vec![cogzilla_catalog::catalog::SceneEntry {
@@ -1422,39 +727,19 @@ mod tests {
             let concrete = fill_path_params(path);
             for method_str in item.as_object().unwrap().keys() {
                 let method = match method_str.as_str() {
-                    "get" => Method::GET,
-                    "post" => Method::POST,
-                    "put" => Method::PUT,
-                    "delete" => Method::DELETE,
+                    "get" => Method::GET, "post" => Method::POST,
+                    "put" => Method::PUT, "delete" => Method::DELETE,
                     other => panic!("unexpected HTTP method {other} for {path}"),
                 };
-                let req = Request::builder()
-                    .method(method)
-                    .uri(&concrete)
-                    .body(Full::new(Bytes::new()))
-                    .unwrap();
-                let resp = crate::http::handle_request(Arc::clone(&engine), req)
-                    .await
-                    .unwrap();
+                let req = Request::builder().method(method).uri(&concrete).body(Full::new(Bytes::new())).unwrap();
+                let resp = crate::http::handle_request(Arc::clone(&engine), req).await.unwrap();
                 let status = resp.status();
-                if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
-                    || status.is_server_error()
-                {
-                    unrouted.push(format!(
-                        "{} {} (via {}) -> {}",
-                        method_str.to_uppercase(),
-                        path,
-                        concrete,
-                        status.as_u16()
-                    ));
+                if matches!(status, StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) || status.is_server_error() {
+                    unrouted.push(format!("{} {} (via {}) -> {}", method_str.to_uppercase(), path, concrete, status.as_u16()));
                 }
             }
         }
         let _ = std::fs::remove_file(&tmp_tif);
-        assert!(
-            unrouted.is_empty(),
-            "OpenAPI advertises unrouted/disallowed/5xx paths:\n{}",
-            unrouted.join("\n")
-        );
+        assert!(unrouted.is_empty(), "OpenAPI advertises unrouted/disallowed/5xx paths:\n{}", unrouted.join("\n"));
     }
 }
