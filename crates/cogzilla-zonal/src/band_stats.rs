@@ -5,6 +5,66 @@ use cogzilla_kernel::ResampleMode;
 use crate::error::ZonalError;
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
+/// Value scaling and nodata-override parameters for accumulating tile pixels into [`BandStatsAcc`].
+#[derive(Debug, Clone, Copy)]
+pub struct TileTransformParams {
+    pub unscale: bool,
+    pub scale: f32,
+    pub offset: f32,
+    pub nodata_override: Option<f32>,
+}
+
+impl Default for TileTransformParams {
+    fn default() -> Self {
+        Self {
+            unscale: false,
+            scale: 1.0,
+            offset: 0.0,
+            nodata_override: None,
+        }
+    }
+}
+
+/// Strided sub-window of a decoded tile for [`BandStatsAcc::push_tile_strided_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct TileStrideWindow {
+    pub tile_width: usize,
+    pub x_max: usize,
+    pub y_max: usize,
+    pub lx0: usize,
+    pub ly0: usize,
+    pub step: usize,
+}
+
+#[inline]
+fn for_each_strided_idx(
+    win: TileStrideWindow,
+    mask_bits: Option<&[u8]>,
+    mut visit: impl FnMut(usize),
+) {
+    let mut mi = 0usize;
+    let mut ly = win.ly0;
+    while ly < win.y_max {
+        let base = ly * win.tile_width;
+        let mut lx = win.lx0;
+        while lx < win.x_max {
+            let keep = match mask_bits {
+                Some(bits) => {
+                    let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                    mi += 1;
+                    k
+                }
+                None => true,
+            };
+            if keep {
+                visit(base + lx);
+            }
+            lx += win.step;
+        }
+        ly += win.step;
+    }
+}
+
 /// Validate once up front that `data` has at least `required` readable pixels (and valid RGB channel).
 fn validate_band_len(data: &cogzilla_codec::BandData, required: usize) -> Result<(), ZonalError> {
     use cogzilla_codec::BandData;
@@ -457,6 +517,73 @@ impl BandStatsAcc {
     /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
     /// IFD exceeds `max_size`. `mask_bits`, when present, is compact (`nx * ny` bytes matching the
     /// strided grid).
+    pub fn push_tile_strided_with(
+        &mut self,
+        data: &cogzilla_codec::BandData,
+        window: TileStrideWindow,
+        mask_bits: Option<&[u8]>,
+        params: TileTransformParams,
+    ) -> Result<(), ZonalError> {
+        if window.step == 0 {
+            return Err(ZonalError::BadRequest(
+                "push_tile_strided requires step >= 1".to_string(),
+            ));
+        }
+        if window.lx0 >= window.x_max || window.ly0 >= window.y_max {
+            return Ok(());
+        }
+        self.validate_hist_cap()?;
+        validate_tile_rect(data, window.tile_width, window.x_max, window.y_max)?;
+        let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
+        match self {
+            Self::Floats64(vals) => {
+                let nd_ov64 = nd_ov.map(|n| n as f64);
+                let sc = params.scale as f64;
+                let off = params.offset as f64;
+                for_each_strided_idx(window, mask_bits, |idx| {
+                    let mut v = data.get_f64(idx);
+                    if v.is_finite() && nd_ov64 != Some(v) {
+                        if params.unscale {
+                            v = v * sc + off;
+                        }
+                        vals.push(v);
+                    }
+                });
+            }
+            Self::HistU8(hist) => {
+                for_each_strided_idx(window, mask_bits, |idx| {
+                    let v = data.get_f32(idx);
+                    if v.is_finite() && nd_ov != Some(v) {
+                        hist[(v.clamp(0.0, 255.0)) as usize] += 1;
+                    }
+                });
+            }
+            Self::HistU16(hist) => {
+                for_each_strided_idx(window, mask_bits, |idx| {
+                    let v = data.get_f32(idx);
+                    if v.is_finite() && nd_ov != Some(v) {
+                        hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
+                    }
+                });
+            }
+            Self::Floats(vals) => {
+                for_each_strided_idx(window, mask_bits, |idx| {
+                    let mut v = data.get_f32(idx);
+                    if v.is_finite() && nd_ov != Some(v) {
+                        if params.unscale {
+                            v = v * params.scale + params.offset;
+                        }
+                        vals.push(v);
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
+    /// IFD exceeds `max_size`. `mask_bits`, when present, is compact (`nx * ny` bytes matching the
+    /// strided grid).
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_strided(
         &mut self,
@@ -473,130 +600,24 @@ impl BandStatsAcc {
         offset: f32,
         nodata_override: Option<f32>,
     ) -> Result<(), ZonalError> {
-        if step == 0 {
-            return Err(ZonalError::BadRequest(
-                "push_tile_strided requires step >= 1".to_string(),
-            ));
-        }
-        if lx0 >= x_max || ly0 >= y_max {
-            return Ok(());
-        }
-        self.validate_hist_cap()?;
-        validate_tile_rect(data, tw, x_max, y_max)?;
-        let nd_ov = nodata_override.filter(|v| !v.is_nan());
-        let mut mi = 0usize;
-        match self {
-            Self::Floats64(vals) => {
-                let nd_ov64 = nd_ov.map(|n| n as f64);
-                let sc = scale as f64;
-                let off = offset as f64;
-                let mut ly = ly0;
-                while ly < y_max {
-                    let base = ly * tw;
-                    let mut lx = lx0;
-                    while lx < x_max {
-                        let keep = match mask_bits {
-                            Some(bits) => {
-                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                                mi += 1;
-                                k
-                            }
-                            None => true,
-                        };
-                        if keep {
-                            let mut v = data.get_f64(base + lx);
-                            if v.is_finite() && nd_ov64 != Some(v) {
-                                if unscale {
-                                    v = v * sc + off;
-                                }
-                                vals.push(v);
-                            }
-                        }
-                        lx += step;
-                    }
-                    ly += step;
-                }
-            }
-            Self::HistU8(hist) => {
-                let mut ly = ly0;
-                while ly < y_max {
-                    let base = ly * tw;
-                    let mut lx = lx0;
-                    while lx < x_max {
-                        let keep = match mask_bits {
-                            Some(bits) => {
-                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                                mi += 1;
-                                k
-                            }
-                            None => true,
-                        };
-                        if keep {
-                            let v = data.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
-                                hist[(v.clamp(0.0, 255.0)) as usize] += 1;
-                            }
-                        }
-                        lx += step;
-                    }
-                    ly += step;
-                }
-            }
-            Self::HistU16(hist) => {
-                let mut ly = ly0;
-                while ly < y_max {
-                    let base = ly * tw;
-                    let mut lx = lx0;
-                    while lx < x_max {
-                        let keep = match mask_bits {
-                            Some(bits) => {
-                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                                mi += 1;
-                                k
-                            }
-                            None => true,
-                        };
-                        if keep {
-                            let v = data.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
-                                hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
-                            }
-                        }
-                        lx += step;
-                    }
-                    ly += step;
-                }
-            }
-            Self::Floats(vals) => {
-                let mut ly = ly0;
-                while ly < y_max {
-                    let base = ly * tw;
-                    let mut lx = lx0;
-                    while lx < x_max {
-                        let keep = match mask_bits {
-                            Some(bits) => {
-                                let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                                mi += 1;
-                                k
-                            }
-                            None => true,
-                        };
-                        if keep {
-                            let mut v = data.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
-                                if unscale {
-                                    v = v * scale + offset;
-                                }
-                                vals.push(v);
-                            }
-                        }
-                        lx += step;
-                    }
-                    ly += step;
-                }
-            }
-        }
-        Ok(())
+        self.push_tile_strided_with(
+            data,
+            TileStrideWindow {
+                tile_width: tw,
+                x_max,
+                y_max,
+                lx0,
+                ly0,
+                step,
+            },
+            mask_bits,
+            TileTransformParams {
+                unscale,
+                scale,
+                offset,
+                nodata_override,
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

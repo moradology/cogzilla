@@ -72,6 +72,18 @@ pub enum ZonalGeomKind {
     Point,
 }
 
+/// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
+#[inline]
+fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
+    let phi = lat_deg.clamp(-89.9999, 89.9999).to_radians();
+    let s = phi.sin();
+    let denom = 1.0 - WGS84_E2 * s * s;
+    let sqrt_d = denom.sqrt();
+    let rm = WGS84_A * (1.0 - WGS84_E2) / (denom * sqrt_d);
+    let rn = WGS84_A / sqrt_d;
+    (rm, rn, phi.cos().abs())
+}
+
 /// WGS84 ellipsoidal arc length (metres) of a short segment between two pixel coordinates
 /// `(px0, py0)` and `(px1, py1)` using WGS84 meridional and prime-vertical radii of curvature.
 #[inline]
@@ -97,12 +109,8 @@ fn wgs84_segment_length_m(
         dlo += 360.0;
     }
     let dla = la1 - la0;
-    let phi = (0.5 * (la0 + la1)).clamp(-89.9999, 89.9999).to_radians();
-    let s = phi.sin();
-    let denom = 1.0 - WGS84_E2 * s * s;
-    let rm = WGS84_A * (1.0 - WGS84_E2) / (denom * denom.sqrt());
-    let rn = WGS84_A / denom.sqrt();
-    let dx = dlo.to_radians() * rn * phi.cos().abs();
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(0.5 * (la0 + la1));
+    let dx = dlo.to_radians() * rn * cos_phi;
     let dy = dla.to_radians() * rm;
     dx.hypot(dy)
 }
@@ -157,12 +165,8 @@ fn wgs84_projected_pixel_area_m2(crs: &CrsModel, p2c: &Affine2D, col: f64, row: 
     let dlo_dr = wrap_dlon(los - lon).to_radians() * inv_2eps;
     let dla_dr = (las - lan).to_radians() * inv_2eps;
     let det = (dlo_dc * dla_dr - dlo_dr * dla_dc).abs();
-    let phi = lac.clamp(-89.9999, 89.9999).to_radians();
-    let s = phi.sin();
-    let denom = 1.0 - WGS84_E2 * s * s;
-    let rm = WGS84_A * (1.0 - WGS84_E2) / (denom * denom.sqrt());
-    let rn = WGS84_A / denom.sqrt();
-    det * rm * rn * phi.cos().abs()
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(lac);
+    det * rm * rn * cos_phi
 }
 
 /// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`cogzilla_zarr::ZarrGeo`]
@@ -193,12 +197,8 @@ fn wgs84_zarr_quad_area_m2(geo: &cogzilla_zarr::ZarrGeo, col: f64, row: f64) -> 
         twice_area_deg2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
     }
     let area_rad2 = 0.5 * twice_area_deg2.abs() * (std::f64::consts::PI / 180.0).powi(2);
-    let phi = mean_lat.clamp(-89.9999, 89.9999).to_radians();
-    let s = phi.sin();
-    let denom = 1.0 - WGS84_E2 * s * s;
-    let rm = WGS84_A * (1.0 - WGS84_E2) / (denom * denom.sqrt());
-    let rn = WGS84_A / denom.sqrt();
-    area_rad2 * rm * rn * phi.cos().abs()
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(mean_lat);
+    area_rad2 * rm * rn * cos_phi
 }
 
 /// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
@@ -245,47 +245,27 @@ impl PixelAreaModel {
         if p2c.is_axis_aligned() {
             if crs.is_geographic() {
                 let dlon = p2c.a.abs();
-                let mut rows = Vec::with_capacity(win_h);
-                let mut min_a = f64::INFINITY;
-                let mut max_a = 0.0_f64;
-                for dy in 0..win_h {
+                return Self::build_per_row(win_h, |dy| {
                     let r = (r0 + dy) as f64;
                     let (_, lat0) = p2c.forward(c0 as f64, r);
                     let (_, lat1) = p2c.forward(c0 as f64, r + 1.0);
-                    let a = wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1);
-                    min_a = min_a.min(a);
-                    max_a = max_a.max(a);
-                    rows.push(a);
-                }
-                if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-                    return Self::Constant(0.5 * (min_a + max_a));
-                }
-                return Self::PerRow(rows);
+                    wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1)
+                });
             }
             if crs.is_web_mercator() {
-                    let (mx0, _) = p2c.forward(c0 as f64, r0 as f64);
-                    let (mx1, _) = p2c.forward((c0 + 1) as f64, r0 as f64);
-                    let (lon0, _) = cogzilla_proj::mercator_to_lonlat_deg(mx0, 0.0);
-                    let (lon1, _) = cogzilla_proj::mercator_to_lonlat_deg(mx1, 0.0);
-                    let dlon = (lon1 - lon0).abs();
-                    let mut rows = Vec::with_capacity(win_h);
-                    let mut min_a = f64::INFINITY;
-                    let mut max_a = 0.0_f64;
-                    for dy in 0..win_h {
-                        let r = (r0 + dy) as f64;
-                        let (_, my0) = p2c.forward(c0 as f64, r);
-                        let (_, my1) = p2c.forward(c0 as f64, r + 1.0);
-                        let (_, lat0) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my0);
-                        let (_, lat1) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my1);
-                        let a = wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1);
-                        min_a = min_a.min(a);
-                        max_a = max_a.max(a);
-                        rows.push(a);
-                    }
-                    if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-                        return Self::Constant(0.5 * (min_a + max_a));
-                    }
-                    return Self::PerRow(rows);
+                let (mx0, _) = p2c.forward(c0 as f64, r0 as f64);
+                let (mx1, _) = p2c.forward((c0 + 1) as f64, r0 as f64);
+                let (lon0, _) = cogzilla_proj::mercator_to_lonlat_deg(mx0, 0.0);
+                let (lon1, _) = cogzilla_proj::mercator_to_lonlat_deg(mx1, 0.0);
+                let dlon = (lon1 - lon0).abs();
+                return Self::build_per_row(win_h, |dy| {
+                    let r = (r0 + dy) as f64;
+                    let (_, my0) = p2c.forward(c0 as f64, r);
+                    let (_, my1) = p2c.forward(c0 as f64, r + 1.0);
+                    let (_, lat0) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my0);
+                    let (_, lat1) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my1);
+                    wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1)
+                });
             }
         }
 
@@ -403,6 +383,22 @@ impl PixelAreaModel {
         }
     }
 
+    fn build_per_row(win_h: usize, mut row_area: impl FnMut(usize) -> f64) -> Self {
+        let mut rows = Vec::with_capacity(win_h);
+        let mut min_a = f64::INFINITY;
+        let mut max_a = 0.0_f64;
+        for dy in 0..win_h {
+            let a = row_area(dy);
+            min_a = min_a.min(a);
+            max_a = max_a.max(a);
+            rows.push(a);
+        }
+        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+            return Self::Constant(0.5 * (min_a + max_a));
+        }
+        Self::PerRow(rows)
+    }
+
     fn build_zarr_per_cell(
         geo: &cogzilla_zarr::ZarrGeo,
         c0: usize,
@@ -489,17 +485,15 @@ impl PixelAreaModel {
 /// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring so that
 /// every overlapping shift intersects a geographic raster's native `[x_lo, x_hi]` longitude span
 /// without tearing or inverting rings that cross `0°` or `±180°`.
-pub fn geo_ring_lon_shifts(
-    ring: &[(f64, f64)],
-    ifd: &cogzilla_tiff::IfdMeta,
-    is_geo_dataset: bool,
-) -> Vec<f64> {
-    if !is_geo_dataset || ring.is_empty() {
+pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
+    if ring.is_empty() {
         return vec![0.0];
     }
-    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
-    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
-    let (x_lo, x_hi) = if a <= b { (a, b) } else { (b, a) };
+    let (x_lo, x_hi) = if x_span.0 <= x_span.1 {
+        x_span
+    } else {
+        (x_span.1, x_span.0)
+    };
     let mut r_lo = f64::INFINITY;
     let mut r_hi = f64::NEG_INFINITY;
     for &(lon, _) in ring {
@@ -523,6 +517,30 @@ pub fn geo_ring_lon_shifts(
     shifts
 }
 
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring against a
+/// COG IFD's native longitude span.
+pub fn geo_ring_lon_shifts(
+    ring: &[(f64, f64)],
+    ifd: &cogzilla_tiff::IfdMeta,
+    is_geo_dataset: bool,
+) -> Vec<f64> {
+    if !is_geo_dataset {
+        return vec![0.0];
+    }
+    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
+    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
+    ring_lon_shifts(ring, (a, b))
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a ring against a
+/// [`cogzilla_zarr::ZarrGeo`] grid without tearing rings that cross `0°` or `±180°`.
+pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &cogzilla_zarr::ZarrGeo) -> Vec<f64> {
+    let Some(x_span) = geo.native_x_span() else {
+        return vec![0.0];
+    };
+    ring_lon_shifts(ring, x_span)
+}
+
 /// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
 /// native `[x_lo, x_hi]` span.
 pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
@@ -541,48 +559,48 @@ pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_datase
     }
 }
 
-/// Densify a ring in WGS84 `(lon, lat)` degrees before transforming into a non-geographic dataset CRS,
-/// so straight GeoJSON edges do not introduce boundary projection error.
+/// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
+/// `lon_shift_deg` across datum-shifted geographic CRSs (e.g. NAD27/OSGB36/Amersfoort/CH1903).
+#[inline]
+fn lonlat_to_dataset_crs(
+    crs: &CrsModel,
+    is_geo_dataset: bool,
+    is_wgs84_geo: bool,
+    lon_shift_deg: f64,
+    lon: f64,
+    lat: f64,
+) -> (f64, f64) {
+    if is_wgs84_geo {
+        (lon + lon_shift_deg, lat)
+    } else if is_geo_dataset {
+        let (gx, gy) = crs.from_lonlat_deg(lon, lat);
+        (gx + lon_shift_deg, gy)
+    } else {
+        crs.from_lonlat_deg(lon + lon_shift_deg, lat)
+    }
+}
+
+/// Densify a ring in WGS84 `(lon, lat)` degrees (when `densify_lonlat` is `true`) and project
+/// each vertex to pixel coordinates with `project_lonlat`, snapping near-integer grid coordinates
+/// via [`snap_near_int`].
+///
 /// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
 /// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
-#[allow(clippy::too_many_arguments)]
-pub fn densify_ring_lonlat_to_pixel(
+/// Vertices where `project_lonlat` returns `None` are emitted as `(f64::NAN, f64::NAN)`.
+pub fn densify_ring_lonlat_with(
     ring: &[(f64, f64)],
-    crs: &CrsModel,
-    crs_to_pixel: &Affine2D,
-    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
-    is_geo_dataset: bool,
     densify_lonlat: bool,
-    lon_shift_deg: f64,
     total_vertices_hint: usize,
+    project_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
 ) -> Vec<(f64, f64)> {
     if ring.len() < 2 {
         return Vec::new();
     }
-    let is_wgs84_geo = crs.is_wgs84_degrees();
     let map_pt = |lon: f64, lat: f64| -> (f64, f64) {
-        let (sx, sy) = if is_wgs84_geo {
-            (lon + lon_shift_deg, lat)
-        } else if is_geo_dataset {
-            // Datum-shifted geographic CRS (e.g. NAD27/OSGB36/Amersfoort/CH1903): apply the
-            // Helmert shift first, then lon_shift_deg so atan2 does not wrap it back to [-180, 180].
-            let (gx, gy) = crs.from_lonlat_deg(lon, lat);
-            (gx + lon_shift_deg, gy)
-        } else {
-            crs.from_lonlat_deg(lon + lon_shift_deg, lat)
-        };
-        let (col, row) = if let Some(poly) = gcp_poly {
-            poly.crs_to_pixel(sx, sy)
-        } else {
-            crs_to_pixel.forward(sx, sy)
-        };
+        let (col, row) = project_lonlat(lon, lat).unwrap_or((f64::NAN, f64::NAN));
         // Snap vertices within 1e-6 px of an integer grid line onto it before clipping so
         // CRS round-trip noise (e.g. UTM -> WGS84 -> UTM ~1e-9 px) never bleeds into neighbors.
-        let snap_grid = |v: f64| -> f64 {
-            let r = v.round();
-            if (v - r).abs() < 1e-6 { r } else { v }
-        };
-        (snap_grid(col), snap_grid(row))
+        (snap_near_int(col), snap_near_int(row))
     };
     if !densify_lonlat {
         return ring.iter().map(|&(lo, la)| map_pt(lo, la)).collect();
@@ -607,36 +625,31 @@ pub fn densify_ring_lonlat_to_pixel(
     out
 }
 
-/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a ring against a
-/// [`cogzilla_zarr::ZarrGeo`] grid without tearing rings that cross `0°` or `±180°`.
-pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &cogzilla_zarr::ZarrGeo) -> Vec<f64> {
-    let Some((x_lo, x_hi)) = geo.native_x_span() else {
-        return vec![0.0];
-    };
-    if ring.is_empty() {
-        return vec![0.0];
-    }
-    let mut r_lo = f64::INFINITY;
-    let mut r_hi = f64::NEG_INFINITY;
-    for &(lon, _) in ring {
-        if lon.is_finite() {
-            r_lo = r_lo.min(lon);
-            r_hi = r_hi.max(lon);
-        }
-    }
-    if !r_lo.is_finite() || !r_hi.is_finite() {
-        return vec![0.0];
-    }
-    let mut shifts = Vec::with_capacity(2);
-    for shift in [0.0_f64, 360.0, -360.0] {
-        if r_lo + shift < x_hi && r_hi + shift > x_lo {
-            shifts.push(shift);
-        }
-    }
-    if shifts.is_empty() {
-        shifts.push(0.0);
-    }
-    shifts
+/// Densify a ring in WGS84 `(lon, lat)` degrees before transforming into a non-geographic dataset CRS,
+/// so straight GeoJSON edges do not introduce boundary projection error.
+/// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
+/// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
+#[allow(clippy::too_many_arguments)]
+pub fn densify_ring_lonlat_to_pixel(
+    ring: &[(f64, f64)],
+    crs: &CrsModel,
+    crs_to_pixel: &Affine2D,
+    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
+    is_geo_dataset: bool,
+    densify_lonlat: bool,
+    lon_shift_deg: f64,
+    total_vertices_hint: usize,
+) -> Vec<(f64, f64)> {
+    let is_wgs84_geo = crs.is_wgs84_degrees();
+    densify_ring_lonlat_with(ring, densify_lonlat, total_vertices_hint, |lon, lat| {
+        let (sx, sy) =
+            lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
+        Some(if let Some(poly) = gcp_poly {
+            poly.crs_to_pixel(sx, sy)
+        } else {
+            crs_to_pixel.forward(sx, sy)
+        })
+    })
 }
 
 /// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
@@ -647,62 +660,38 @@ pub fn densify_ring_lonlat_to_pixel_for_zarr(
     lon_shift_deg: f64,
     total_vertices_hint: usize,
 ) -> Vec<(f64, f64)> {
+    let is_geo_dataset = geo.crs.model.is_geographic();
     if let Some(aff) = geo.regular_affine()
         && let Some(c2p) = aff.invert()
     {
-        let is_geo = geo.crs.model.is_geographic();
         return densify_ring_lonlat_to_pixel(
             ring,
             &geo.crs.model,
             &c2p,
             None,
-            is_geo,
-            !is_geo,
+            is_geo_dataset,
+            !is_geo_dataset,
             lon_shift_deg,
             total_vertices_hint,
         );
     }
-    if ring.len() < 2 {
-        return Vec::new();
-    }
-    let is_geo_dataset = geo.crs.model.is_geographic();
     let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
     let use_unwrapped = geo.native_x_span().is_some();
-    let map_pt = |lon: f64, lat: f64| -> (f64, f64) {
-        let (sx, sy) = if is_wgs84_geo {
-            (lon + lon_shift_deg, lat)
-        } else if is_geo_dataset {
-            let (gx, gy) = geo.crs.model.from_lonlat_deg(lon, lat);
-            (gx + lon_shift_deg, gy)
-        } else {
-            geo.crs.model.from_lonlat_deg(lon + lon_shift_deg, lat)
-        };
-        let mapped = if use_unwrapped {
+    densify_ring_lonlat_with(ring, true, total_vertices_hint, |lon, lat| {
+        let (sx, sy) = lonlat_to_dataset_crs(
+            &geo.crs.model,
+            is_geo_dataset,
+            is_wgs84_geo,
+            lon_shift_deg,
+            lon,
+            lat,
+        );
+        if use_unwrapped {
             geo.crs_to_pixel_unwrapped(sx, sy)
         } else {
             geo.crs_to_pixel(sx, sy)
-        };
-        let (col, row) = mapped.unwrap_or((f64::NAN, f64::NAN));
-        (snap_near_int(col), snap_near_int(row))
-    };
-    let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
-    let mut out = Vec::with_capacity(ring.len());
-    for i in 0..ring.len() {
-        let (x0, y0) = ring[i];
-        out.push(map_pt(x0, y0));
-        if i + 1 < ring.len() {
-            let (x1, y1) = ring[i + 1];
-            let dist = (x1 - x0).hypot(y1 - y0);
-            if dist > max_step_deg {
-                let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
-                for k in 1..segs {
-                    let t = k as f64 / segs as f64;
-                    out.push(map_pt(x0 + t * (x1 - x0), y0 + t * (y1 - y0)));
-                }
-            }
         }
-    }
-    out
+    })
 }
 
 /// Compute signed area of a closed ring in pixel coordinates (`> 0` for CCW in standard Cartesian).
@@ -973,66 +962,22 @@ pub fn rasterize_exact_coverage(
         }
 
         // LineString / MultiLineString: weight each touched cell by its segment length inside the cell (clamped to 1.0).
-        for line in lines_px {
-            for seg in line.windows(2) {
-                let (x0, y0) = seg[0];
-                let (x1, y1) = seg[1];
-                if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                    continue;
+        let lines_only = polygons_px.is_empty();
+        for_each_clipped_line_cell_segment(
+            lines_px,
+            c0_i,
+            r0_i,
+            win_w,
+            win_h,
+            &mut st.t_breaks,
+            |idx, _ax, _ay, _bx, _by, seg_len| {
+                if lines_only {
+                    cov[idx] += seg_len;
+                } else {
+                    cov[idx] = (cov[idx] + seg_len).min(1.0);
                 }
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len = dx.hypot(dy);
-                if len <= 1e-15 {
-                    continue;
-                }
-                st.t_breaks.clear();
-                st.t_breaks.push(0.0);
-                st.t_breaks.push(1.0);
-                if dx != 0.0 {
-                    let lo = x0.min(x1).ceil() as i64;
-                    let hi = x0.max(x1).floor() as i64;
-                    for cx in lo.max(c0_i)..=hi.min(c0_i + win_w as i64) {
-                        let t = (cx as f64 - x0) / dx;
-                        if t > 0.0 && t < 1.0 {
-                            st.t_breaks.push(t);
-                        }
-                    }
-                }
-                if dy != 0.0 {
-                    let lo = y0.min(y1).ceil() as i64;
-                    let hi = y0.max(y1).floor() as i64;
-                    for ry in lo.max(r0_i)..=hi.min(r0_i + win_h as i64) {
-                        let t = (ry as f64 - y0) / dy;
-                        if t > 0.0 && t < 1.0 {
-                            st.t_breaks.push(t);
-                        }
-                    }
-                }
-                st.t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
-                for k in 0..st.t_breaks.len() - 1 {
-                    let ta = st.t_breaks[k];
-                    let tb = st.t_breaks[k + 1];
-                    if tb - ta <= 1e-15 {
-                        continue;
-                    }
-                    let mid_t = 0.5 * (ta + tb);
-                    let mx = x0 + mid_t * dx;
-                    let my = y0 + mid_t * dy;
-                    let c = mx.floor() as i64;
-                    let r = my.floor() as i64;
-                    if c >= c0_i && c < c0_i + win_w as i64 && r >= r0_i && r < r0_i + win_h as i64 {
-                        let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-                        let seg_len = (tb - ta) * len;
-                        if polygons_px.is_empty() {
-                            cov[idx] += seg_len;
-                        } else {
-                            cov[idx] = (cov[idx] + seg_len).min(1.0);
-                        }
-                    }
-                }
-            }
-        }
+            },
+        );
         // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
         // hundreds of MiB after a large 4096×4096 polygon request.
         const MAX_RETAINED_ELEMS: usize = 512 * 512;
@@ -1079,24 +1024,19 @@ pub fn rasterize_exact_coverage(
     cov
 }
 
-/// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
-/// features over `[c0..c0+win_w) × [r0..r0+win_h)`.
-pub fn rasterize_line_geodesic_lengths_m(
+/// Split each polyline segment against integer grid lines inside `[c0..c0+win_w) × [r0..r0+win_h)`
+/// and invoke `visit(cell_idx, ax, ay, bx, by, seg_len_px)` for every sub-segment inside the window.
+fn for_each_clipped_line_cell_segment(
     lines_px: &[Vec<(f64, f64)>],
-    crs: &CrsModel,
-    p2c: &Affine2D,
-    c0: usize,
-    r0: usize,
+    c0_i: i64,
+    r0_i: i64,
     win_w: usize,
     win_h: usize,
-) -> Vec<f64> {
-    let mut len_m = vec![0.0_f64; win_w * win_h];
-    if win_w == 0 || win_h == 0 || lines_px.is_empty() {
-        return len_m;
-    }
-    let c0_i = c0 as i64;
-    let r0_i = r0 as i64;
-    let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
+    t_breaks: &mut Vec<f64>,
+    mut visit: impl FnMut(usize, f64, f64, f64, f64, f64),
+) {
+    let c1_i = c0_i + win_w as i64;
+    let r1_i = r0_i + win_h as i64;
     for line in lines_px {
         for seg in line.windows(2) {
             let (x0, y0) = seg[0];
@@ -1106,7 +1046,8 @@ pub fn rasterize_line_geodesic_lengths_m(
             }
             let dx = x1 - x0;
             let dy = y1 - y0;
-            if dx.hypot(dy) <= 1e-15 {
+            let len = dx.hypot(dy);
+            if len <= 1e-15 {
                 continue;
             }
             t_breaks.clear();
@@ -1115,7 +1056,7 @@ pub fn rasterize_line_geodesic_lengths_m(
             if dx != 0.0 {
                 let lo = x0.min(x1).ceil() as i64;
                 let hi = x0.max(x1).floor() as i64;
-                for cx in lo.max(c0_i)..=hi.min(c0_i + win_w as i64) {
+                for cx in lo.max(c0_i)..=hi.min(c1_i) {
                     let t = (cx as f64 - x0) / dx;
                     if t > 0.0 && t < 1.0 {
                         t_breaks.push(t);
@@ -1125,7 +1066,7 @@ pub fn rasterize_line_geodesic_lengths_m(
             if dy != 0.0 {
                 let lo = y0.min(y1).ceil() as i64;
                 let hi = y0.max(y1).floor() as i64;
-                for ry in lo.max(r0_i)..=hi.min(r0_i + win_h as i64) {
+                for ry in lo.max(r0_i)..=hi.min(r1_i) {
                     let t = (ry as f64 - y0) / dy;
                     if t > 0.0 && t < 1.0 {
                         t_breaks.push(t);
@@ -1144,17 +1085,49 @@ pub fn rasterize_line_geodesic_lengths_m(
                 let my = y0 + mid_t * dy;
                 let c = mx.floor() as i64;
                 let r = my.floor() as i64;
-                if c >= c0_i && c < c0_i + win_w as i64 && r >= r0_i && r < r0_i + win_h as i64 {
+                if c >= c0_i && c < c1_i && r >= r0_i && r < r1_i {
                     let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-                    let ax = x0 + ta * dx;
-                    let ay = y0 + ta * dy;
-                    let bx = x0 + tb * dx;
-                    let by = y0 + tb * dy;
-                    len_m[idx] += wgs84_segment_length_m(crs, p2c, ax, ay, bx, by);
+                    visit(
+                        idx,
+                        x0 + ta * dx,
+                        y0 + ta * dy,
+                        x0 + tb * dx,
+                        y0 + tb * dy,
+                        (tb - ta) * len,
+                    );
                 }
             }
         }
     }
+}
+
+/// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
+/// features over `[c0..c0+win_w) × [r0..r0+win_h)`.
+pub fn rasterize_line_geodesic_lengths_m(
+    lines_px: &[Vec<(f64, f64)>],
+    crs: &CrsModel,
+    p2c: &Affine2D,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Vec<f64> {
+    let mut len_m = vec![0.0_f64; win_w * win_h];
+    if win_w == 0 || win_h == 0 || lines_px.is_empty() {
+        return len_m;
+    }
+    let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
+    for_each_clipped_line_cell_segment(
+        lines_px,
+        c0 as i64,
+        r0 as i64,
+        win_w,
+        win_h,
+        &mut t_breaks,
+        |idx, ax, ay, bx, by, _seg_len| {
+            len_m[idx] += wgs84_segment_length_m(crs, p2c, ax, ay, bx, by);
+        },
+    );
     len_m
 }
 
@@ -1268,9 +1241,10 @@ pub fn project_mask_to_ifd(
     densify_lonlat: bool,
     total_verts: usize,
 ) -> Result<ProjectedMaskWindow, ZonalError> {
-    let c2p = ifd.pixel_to_crs.invert().ok_or_else(|| {
-        ZonalError::SingularTransform
-    })?;
+    let c2p = ifd
+        .pixel_to_crs
+        .invert()
+        .ok_or(ZonalError::SingularTransform)?;
     let mut min_c = f64::INFINITY;
     let mut max_c = f64::NEG_INFINITY;
     let mut min_r = f64::INFINITY;
@@ -1342,14 +1316,8 @@ pub fn project_mask_to_ifd(
     let mut pts_px = Vec::with_capacity(pm.points.len());
     for &(lon, lat) in &pm.points {
         let adj_lon = geo_point_lon_shift(lon, ifd, is_geo);
-        let (sx, sy) = if is_wgs84_geo {
-            (adj_lon, lat)
-        } else if is_geo {
-            let (gx, gy) = crs.from_lonlat_deg(lon, lat);
-            (gx + (adj_lon - lon), gy)
-        } else {
-            crs.from_lonlat_deg(adj_lon, lat)
-        };
+        let (sx, sy) =
+            lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, adj_lon - lon, lon, lat);
         let (c, r) = ifd.crs_to_pixel_pt(sx, sy);
         if c.is_finite() && r.is_finite() {
             min_c = min_c.min(c);
@@ -1712,6 +1680,195 @@ pub(crate) fn traverse_segment_dda(
             break;
         }
         emit(ix as usize, iy as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor, SampleType};
+    use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs, ZarrGeo, ZarrGrid};
+
+    fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {
+        IfdMeta {
+            width,
+            height,
+            tile_width: width,
+            tile_height: height,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: SampleType::Float32,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs: p2c,
+            crs_to_pixel: p2c.invert().unwrap(),
+            gcp_poly: None,
+            tile_offsets: Box::new([0]),
+            tile_byte_counts: Box::new([0]),
+        }
+    }
+
+    fn test_zarr_geo(crs: CrsModel, grid: ZarrGrid, width: u32, height: u32, bounds: [f64; 4]) -> ZarrGeo {
+        ZarrGeo {
+            crs: ZarrCrs {
+                model: crs,
+                epsg: None,
+                description: "test".to_string(),
+            },
+            grid,
+            width,
+            height,
+            bounds,
+            x_dim: "x".to_string(),
+            y_dim: "y".to_string(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        }
+    }
+
+    #[test]
+    fn ring_lon_shifts_matches_cog_and_zarr_grids() {
+        // 0..360 geographic raster (1° pixels)
+        let p2c_0_360 = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 90.0,
+        };
+        let ifd_0_360 = test_ifd(360, 180, p2c_0_360);
+        let zarr_0_360 = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Regular(p2c_0_360),
+            360,
+            180,
+            [0.0, -90.0, 360.0, 90.0],
+        );
+
+        let west_ring = [(-120.0, 30.0), (-110.0, 30.0), (-110.0, 40.0), (-120.0, 40.0), (-120.0, 30.0)];
+        assert_eq!(ring_lon_shifts(&west_ring, (0.0, 360.0)), vec![360.0]);
+        assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_0_360, true), vec![360.0]);
+        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_0_360), vec![360.0]);
+
+        let prime_meridian_ring = [(-10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (-10.0, 20.0), (-10.0, 10.0)];
+        assert_eq!(ring_lon_shifts(&prime_meridian_ring, (0.0, 360.0)), vec![0.0, 360.0]);
+        assert_eq!(geo_ring_lon_shifts(&prime_meridian_ring, &ifd_0_360, true), vec![0.0, 360.0]);
+        assert_eq!(zarr_ring_lon_shifts(&prime_meridian_ring, &zarr_0_360), vec![0.0, 360.0]);
+
+        // Projected CRS (EPSG:3857) always returns [0.0]
+        let p2c_merc = Affine2D {
+            a: 1000.0,
+            b: 0.0,
+            c: -100_000.0,
+            d: 0.0,
+            e: -1000.0,
+            f: 100_000.0,
+        };
+        let ifd_merc = test_ifd(200, 200, p2c_merc);
+        let zarr_merc = test_zarr_geo(
+            CrsModel::Epsg3857,
+            ZarrGrid::Regular(p2c_merc),
+            200,
+            200,
+            [-100_000.0, -100_000.0, 100_000.0, 100_000.0],
+        );
+        assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_merc, false), vec![0.0]);
+        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_merc), vec![0.0]);
+    }
+
+    #[test]
+    fn densify_ring_lonlat_with_matches_cog_and_zarr_grids() {
+        // 1. Projected Web Mercator grid (densify_lonlat = true)
+        let p2c_merc = Affine2D {
+            a: 1000.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1000.0,
+            f: 6_000_000.0,
+        };
+        let c2p_merc = p2c_merc.invert().unwrap();
+        let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
+        let zarr_reg_merc = test_zarr_geo(
+            CrsModel::Epsg3857,
+            ZarrGrid::Regular(p2c_merc),
+            200,
+            200,
+            [0.0, 5_800_000.0, 200_000.0, 6_000_000.0],
+        );
+        let cog_pts = densify_ring_lonlat_to_pixel(
+            &ring_merc,
+            &CrsModel::Epsg3857,
+            &c2p_merc,
+            None,
+            false,
+            true,
+            0.0,
+            ring_merc.len(),
+        );
+        let zarr_reg_pts = densify_ring_lonlat_to_pixel_for_zarr(&ring_merc, &zarr_reg_merc, 0.0, ring_merc.len());
+        let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
+            let (sx, sy) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+            Some(c2p_merc.forward(sx, sy))
+        });
+        assert!(cog_pts.len() > ring_merc.len(), "projected ring should be densified");
+        assert_eq!(cog_pts, zarr_reg_pts);
+        assert_eq!(cog_pts, closure_pts);
+
+        // 2. Uniform Rectilinear1D geographic Zarr grid vs identical COG Affine2D (with +360° shift)
+        let xs: Vec<f64> = (0..10).map(|i| 240.5 + i as f64).collect();
+        let ys: Vec<f64> = (0..10).map(|i| 49.5 - i as f64).collect();
+        let rect = RectilinearGrid {
+            x: RectilinearAxis::from_centers("lon", &xs).unwrap(),
+            y: RectilinearAxis::from_centers("lat", &ys).unwrap(),
+        };
+        let p2c_geo = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 240.0,
+            d: 0.0,
+            e: -1.0,
+            f: 50.0,
+        };
+        let c2p_geo = p2c_geo.invert().unwrap();
+        let zarr_rect = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Rectilinear1D(rect),
+            10,
+            10,
+            [240.0, 40.0, 250.0, 50.0],
+        );
+        let geo_ring = [(-118.0, 48.0), (-115.0, 48.0), (-115.0, 44.0), (-118.0, 44.0), (-118.0, 48.0)];
+        let cog_geo_pts = densify_ring_lonlat_to_pixel(
+            &geo_ring,
+            &CrsModel::Geographic,
+            &c2p_geo,
+            None,
+            true,
+            true,
+            360.0,
+            geo_ring.len(),
+        );
+        let zarr_rect_pts = densify_ring_lonlat_to_pixel_for_zarr(&geo_ring, &zarr_rect, 360.0, geo_ring.len());
+        assert_eq!(cog_geo_pts.len(), zarr_rect_pts.len());
+        for (a, b) in cog_geo_pts.iter().zip(zarr_rect_pts.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "mismatch: {a:?} vs {b:?}");
+        }
+
+        // 3. Returning None from project_lonlat emits (NaN, NaN)
+        let out_none = densify_ring_lonlat_with(&[(0.0, 0.0), (1.0, 0.0)], false, 2, |lon, _| {
+            if lon > 0.5 { None } else { Some((1.0 + 1e-9, 2.0 - 1e-9)) }
+        });
+        assert_eq!(out_none[0], (1.0, 2.0));
+        assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
     }
 }
 
