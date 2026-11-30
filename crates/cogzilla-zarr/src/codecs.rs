@@ -352,16 +352,16 @@ pub fn decode_chunk_with_shape(
             .saturating_add(stage.pending_checksum_bytes);
         match &stage.op {
             StageOp::Crc32c => {
-                if buf.len() < 4 {
+                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
                     });
-                }
-                let body_len = buf.len() - 4;
-                let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::codec_primitives::crc32c(&buf[..body_len]);
+                };
+                let expected_crc = u32::from_le_bytes(*tail);
+                let actual_crc = crate::codec_primitives::crc32c(body);
+                let body_len = body.len();
                 if actual_crc != expected_crc {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
@@ -374,7 +374,7 @@ pub fn decode_chunk_with_shape(
                 buf.truncate(body_len);
             }
             StageOp::Fletcher32 => {
-                if buf.len() < 4 {
+                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
                     return Err(ZarrError::Codec {
                         codec: "fletcher32".into(),
                         chunk_key: chunk_key.to_string(),
@@ -383,10 +383,10 @@ pub fn decode_chunk_with_shape(
                             buf.len()
                         ),
                     });
-                }
-                let body_len = buf.len() - 4;
-                let expected_sum = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_sum = hdf5_fletcher32(&buf[..body_len]);
+                };
+                let expected_sum = u32::from_le_bytes(*tail);
+                let actual_sum = hdf5_fletcher32(body);
+                let body_len = body.len();
                 if actual_sum != expected_sum {
                     return Err(ZarrError::Codec {
                         codec: "fletcher32".into(),
@@ -638,16 +638,16 @@ pub fn decode_string_chunk(
         match canonical_codec_name(&codec.name) {
             "vlen-utf8" => {}
             "crc32c" => {
-                if buf.len() < 4 {
+                let Some((body, tail)) = buf.split_last_chunk::<4>() else {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
                     });
-                }
-                let body_len = buf.len() - 4;
-                let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::codec_primitives::crc32c(&buf[..body_len]);
+                };
+                let expected_crc = u32::from_le_bytes(*tail);
+                let actual_crc = crate::codec_primitives::crc32c(body);
+                let body_len = body.len();
                 if actual_crc != expected_crc {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
@@ -721,10 +721,12 @@ pub fn decode_string_chunk(
         }
     }
 
+    if let Some(exp) = fixed_expected {
+        ensure_exact_len(&buf, exp, "string", chunk_key)?;
+    }
+
     match sd {
         StringDtype::FixedBytes(n) => {
-            let exp = fixed_expected.unwrap();
-            ensure_exact_len(&buf, exp, "string", chunk_key)?;
             if *n == 0 {
                 return Ok(vec![String::new(); valid_elems]);
             }
@@ -741,8 +743,6 @@ pub fn decode_string_chunk(
             Ok(out)
         }
         StringDtype::FixedUtf32 { len, endianness } => {
-            let exp = fixed_expected.unwrap();
-            ensure_exact_len(&buf, exp, "string", chunk_key)?;
             if *len == 0 {
                 return Ok(vec![String::new(); valid_elems]);
             }
@@ -771,14 +771,14 @@ pub fn decode_string_chunk(
             Ok(out)
         }
         StringDtype::VlenUtf8 => {
-            if buf.len() < 4 {
+            let Some((count_bytes, _)) = buf.split_first_chunk::<4>() else {
                 return Err(ZarrError::Codec {
                     codec: "vlen-utf8".into(),
                     chunk_key: chunk_key.to_string(),
                     detail: format!("truncated vlen-utf8 header ({} < 4 bytes)", buf.len()),
                 });
-            }
-            let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            };
+            let count = u32::from_le_bytes(*count_bytes) as usize;
             if count < valid_elems || count > chunk_elems {
                 return Err(ZarrError::Codec {
                     codec: "vlen-utf8".into(),
@@ -791,14 +791,14 @@ pub fn decode_string_chunk(
             let mut pos = 4usize;
             let mut out = Vec::with_capacity(valid_elems);
             for i in 0..count {
-                if pos + 4 > buf.len() {
+                let Some(&slen_bytes) = buf.get(pos..).and_then(|s| s.first_chunk::<4>()) else {
                     return Err(ZarrError::Codec {
                         codec: "vlen-utf8".into(),
                         chunk_key: chunk_key.to_string(),
                         detail: format!("truncated item {i} length prefix in vlen-utf8"),
                     });
-                }
-                let slen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                };
+                let slen = u32::from_le_bytes(slen_bytes) as usize;
                 pos += 4;
                 let end = pos.checked_add(slen).filter(|&e| e <= buf.len()).ok_or_else(|| {
                     ZarrError::Codec {
@@ -977,14 +977,14 @@ fn decompress_lz4_frame(
     let has_dict_id = (flg & 0x01) != 0;
     let mut pos = 6usize; // magic(4) + FLG(1) + BD(1)
     if has_content_size {
-        if pos + 8 > src.len() {
+        let Some(&csize_bytes) = src.get(pos..).and_then(|s| s.first_chunk::<8>()) else {
             return Err(ZarrError::Codec {
                 codec: "lz4".into(),
                 chunk_key: chunk_key.into(),
                 detail: "truncated lz4 frame content size".into(),
             });
-        }
-        let csize = u64::from_le_bytes(src[pos..pos + 8].try_into().unwrap());
+        };
+        let csize = u64::from_le_bytes(csize_bytes);
         if csize > expected as u64 {
             return Err(ZarrError::Codec {
                 codec: "lz4".into(),
@@ -1008,14 +1008,14 @@ fn decompress_lz4_frame(
 
     let mut out = Vec::with_capacity(expected);
     loop {
-        if pos + 4 > src.len() {
+        let Some(&raw_sz_bytes) = src.get(pos..).and_then(|s| s.first_chunk::<4>()) else {
             return Err(ZarrError::Codec {
                 codec: "lz4".into(),
                 chunk_key: chunk_key.into(),
                 detail: "truncated lz4 block size".into(),
             });
-        }
-        let raw_sz = u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+        };
+        let raw_sz = u32::from_le_bytes(raw_sz_bytes);
         pos += 4;
         if raw_sz == 0 {
             break; // EndMark

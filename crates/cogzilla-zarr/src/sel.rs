@@ -365,7 +365,12 @@ pub fn resolve_sel_indices(
                         .total_cmp(&(*b - target).abs())
                 })
                 .map(|(i, _)| i)
-                .unwrap(),
+                .ok_or_else(|| ZarrError::SelOutOfRange {
+                    dim: spec.dim.clone(),
+                    requested: raw_val.clone(),
+                    min: fmt_bound(c_min),
+                    max: fmt_bound(c_max),
+                })?,
             SelMethod::Pad => coords
                 .iter()
                 .enumerate()

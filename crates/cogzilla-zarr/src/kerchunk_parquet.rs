@@ -195,7 +195,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
     async fn load_footer(&self, candidates: &[String]) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
         let mut misses = Vec::with_capacity(candidates.len());
         {
-            let guard = self.footers.lock().unwrap();
+            let guard = self.footers.lock().unwrap_or_else(|e| e.into_inner());
             for cand in candidates {
                 match guard.get(cand) {
                     Some(Some(cached)) => return Ok(Some(cached)),
@@ -211,7 +211,10 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 .get_suffix_with_size(&cand, SPECULATIVE_FOOTER_BYTES)
                 .await?
             else {
-                self.footers.lock().unwrap().insert(cand, None);
+                self.footers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cand, None);
                 continue;
             };
             let meta = parse_footer_with_fetch(
@@ -249,7 +252,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             });
             self.footers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(cand, Some(Arc::clone(&entry)));
             return Ok(Some(entry));
         }
@@ -263,7 +266,12 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         rg_idx: usize,
     ) -> Result<Arc<Vec<Option<ChunkLocation>>>, ZarrError> {
         let cache_key = (footer.parq_key.clone(), rg_idx);
-        if let Some(hit) = self.row_groups.lock().unwrap().get(&cache_key) {
+        if let Some(hit) = self
+            .row_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
             return Ok(hit);
         }
 
@@ -383,7 +391,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let arc = Arc::new(locations);
         self.row_groups
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(cache_key, Arc::clone(&arc));
         Ok(arc)
     }
