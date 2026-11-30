@@ -1,7 +1,7 @@
 //! Pure-Rust Blosc 1.x container decoder.
 //!
 //! Parses the 16-byte Blosc header and block offset table, dispatches each block/stream to the
-//! workspace's existing decoders (`cogzilla-codec` zstd/zlib, pure-Rust `lz4`, and pure-Rust
+//! workspace's existing decoders (`cogzilla-codec` zstd/zlib, `lz4` decoded with `lz4_flex` in safe mode, and pure-Rust
 //! `blosclz`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
 
 use crate::codec_primitives::{

@@ -21,6 +21,7 @@ cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true
 base64.workspace = true
 half.workspace = true
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "frame"] }
 pco.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -32,6 +33,7 @@ tokio = { workspace = true, optional = true }
 [dev-dependencies]
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode"] }
 tokio.workspace = true
 
 [lints]
