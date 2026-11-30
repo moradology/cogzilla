@@ -303,7 +303,12 @@ impl PmTilesHeader {
                 (self.max_lat_e7 as f64) / 1e7,
             ]
         } else {
-            [-180.0, -85.051_128_78, 180.0, 85.051_128_78]
+            [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]
         }
     }
 
@@ -346,7 +351,11 @@ impl PmTilesHeader {
 
     /// True if `(lon, lat)` falls within `[min_lon..=max_lon] × [min_lat..=max_lat]` (or global WebMercator).
     pub fn point_within_bounds(&self, lon: f64, lat: f64) -> bool {
-        if !lon.is_finite() || !lat.is_finite() || !(-85.051_129..=85.051_129).contains(&lat) {
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-cogzilla_proj::WEB_MERCATOR_MAX_LAT..=cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+                .contains(&lat)
+        {
             return false;
         }
         if !self.has_explicit_bounds() {
@@ -371,4 +380,56 @@ pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
         .atan()
         .to_degrees();
     [min_lon, min_lat, max_lon, max_lat]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn global_header() -> PmTilesHeader {
+        PmTilesHeader {
+            root_dir_offset: 127,
+            root_dir_bytes: 0,
+            json_metadata_offset: 127,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 127,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: 127,
+            tile_data_bytes: 0,
+            addressed_tiles_count: 0,
+            tile_entries_count: 0,
+            tile_contents_count: 0,
+            clustered: false,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 4,
+            min_lon_e7: 0,
+            min_lat_e7: 0,
+            max_lon_e7: 0,
+            max_lat_e7: 0,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        }
+    }
+
+    #[test]
+    fn point_within_bounds_rejects_past_web_mercator_max_lat() {
+        let h = global_header();
+        assert_eq!(
+            h.wgs84_bounds(),
+            [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]
+        );
+        assert!(h.point_within_bounds(0.0, cogzilla_proj::WEB_MERCATOR_MAX_LAT));
+        assert!(h.point_within_bounds(0.0, -cogzilla_proj::WEB_MERCATOR_MAX_LAT));
+        assert!(!h.point_within_bounds(0.0, 85.051129));
+        assert!(!h.point_within_bounds(0.0, -85.051129));
+    }
 }

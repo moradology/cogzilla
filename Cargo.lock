@@ -603,6 +603,7 @@ name = "cogzilla-pgstac"
 version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
+ "cogzilla-proj",
  "cogzilla-raster",
  "deadpool-postgres",
  "parking_lot",
@@ -621,6 +622,7 @@ name = "cogzilla-pmtiles"
 version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
+ "cogzilla-proj",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

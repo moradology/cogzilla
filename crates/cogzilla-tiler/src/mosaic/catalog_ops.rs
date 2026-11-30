@@ -46,8 +46,12 @@ impl ResolvedMosaic {
     }
 
     pub fn effective_bounds_wgs84(&self) -> [f64; 4] {
-        self.bounds_wgs84()
-            .unwrap_or([-180.0, -85.051129, 180.0, 85.051129])
+        self.bounds_wgs84().unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ])
     }
 
     pub fn minzoom(&self) -> u8 {

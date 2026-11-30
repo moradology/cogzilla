@@ -487,7 +487,7 @@ impl TmsDef {
         };
         let clamp_lat = |lat: f64| -> f64 {
             if matches!(dst_crs, CrsModel::Epsg3857) {
-                lat.clamp(-85.05112878, 85.05112878)
+                lat.clamp(-cogzilla_proj::WEB_MERCATOR_MAX_LAT, cogzilla_proj::WEB_MERCATOR_MAX_LAT)
             } else {
                 lat.clamp(-90.0, 90.0)
             }

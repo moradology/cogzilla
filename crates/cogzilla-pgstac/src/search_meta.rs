@@ -353,7 +353,7 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
 /// Rows and columns of Web Mercator tiles that touch `bounds` at zoom `z`.
 pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
     const EPS: f64 = 1e-11;
-    const MAX_LAT: f64 = 85.0511287798066;
+    const MAX_LAT: f64 = cogzilla_proj::WEB_MERCATOR_MAX_LAT;
     let n = (1u64 << z) as f64;
     let last = (1u64 << z) - 1;
     let col = |lon: f64| (((lon + 180.0) / 360.0 * n).floor().max(0.0) as u64).min(last);
@@ -587,6 +587,11 @@ pub fn mosaic_extent(
         .and_then(Value::as_array)
         .filter(|a| a.len() == 4)
         .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
-        .unwrap_or([-180.0, -85.0511287798066, 180.0, 85.0511287798066]);
+        .unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ]);
     Ok((minzoom, maxzoom, bounds))
 }

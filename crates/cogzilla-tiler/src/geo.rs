@@ -568,11 +568,18 @@ pub fn native_bbox_dims_in_crs_f64(
         let mut eff_h = ifd.height as f64;
         if src_crs.is_geographic()
             && dst_crs.is_web_mercator()
-            && (lat0.abs() > 85.06 || lat1.abs() > 85.06)
+            && (lat0.abs() > cogzilla_proj::WEB_MERCATOR_MAX_LAT
+                || lat1.abs() > cogzilla_proj::WEB_MERCATOR_MAX_LAT)
         {
             let orig_span = (lat1 - lat0).abs().max(1e-9);
-            lat0 = lat0.clamp(-85.06, 85.06);
-            lat1 = lat1.clamp(-85.06, 85.06);
+            lat0 = lat0.clamp(
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            );
+            lat1 = lat1.clamp(
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            );
             eff_h = (eff_h * ((lat1 - lat0).abs() / orig_span)).max(1.0);
         }
         let (dx0, dy0) = dst_crs.from_lonlat_deg(lon0, lat0);
@@ -590,7 +597,7 @@ pub fn native_bbox_dims_in_crs_f64(
                 }
             }
             let mut ddx = if src_crs.is_geographic() && dst_crs.is_web_mercator() {
-                (sx1 - sx0) * (20_037_508.342_789_244 / 180.0)
+                (sx1 - sx0) * (cogzilla_proj::ORIGIN_SHIFT / 180.0)
             } else {
                 dx1 - dx0
             };
