@@ -26,6 +26,7 @@ pub(super) fn checked_halo_dims(w: usize, h: usize, halo: usize) -> Option<(usiz
     Some((pw, ph, npad))
 }
 
+mod array;
 mod complex;
 mod dem;
 mod expr;
@@ -38,6 +39,8 @@ mod speckle;
 #[forbid(unsafe_code)]
 pub mod tensor;
 mod widened;
+
+pub use self::array::{render_f32_array, render_f32_array_to_size};
 
 pub use self::complex::{
     ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,
@@ -238,12 +241,120 @@ pub struct SingleBandStyle {
     pub format: OutputFormat,
 }
 
+impl Default for SingleBandStyle {
+    /// Returns the default single-band style: `0.0..=255.0` rescale,
+    /// [`ColormapName::Grayscale`], [`ResampleMode::Bilinear`], and [`OutputFormat::Png`].
+    fn default() -> Self {
+        Self {
+            rescale_min: 0.0,
+            rescale_max: 255.0,
+            colormap: ColormapName::Grayscale,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::Png,
+        }
+    }
+}
+
+impl SingleBandStyle {
+    /// Set the linear rescale range `[min, max]` mapped onto `[0, 255]` before colormapping.
+    ///
+    /// Reversed ranges (`min > max`) are supported and invert the output ramp; values outside
+    /// `[min, max]` are clamped to `0` or `255`.
+    #[inline]
+    pub const fn rescale(mut self, min: f32, max: f32) -> Self {
+        self.rescale_min = min;
+        self.rescale_max = max;
+        self
+    }
+
+    /// Set the colormap applied after rescaling.
+    ///
+    /// With [`OutputFormat::Png`], [`ColormapName::Grayscale`] encodes as compact 8-bit
+    /// greyscale (`L` when opaque, `LA` when nodata is present), while named/catalog
+    /// colormaps encode as 8-bit indexed palette PNGs.
+    #[inline]
+    pub const fn colormap(mut self, colormap: ColormapName) -> Self {
+        self.colormap = colormap;
+        self
+    }
+
+    /// Set the resampling kernel used when warping or resizing source data.
+    #[inline]
+    pub const fn resample(mut self, resample: ResampleMode) -> Self {
+        self.resample = resample;
+        self
+    }
+
+    /// Set the output image or raw array encoding format.
+    ///
+    /// [`OutputFormat::Png`] is lossless and preserves nodata transparency (writing compact
+    /// opaque grey/indexed PNGs when no nodata pixels are present).
+    #[inline]
+    pub const fn format(mut self, format: OutputFormat) -> Self {
+        self.format = format;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RgbStyle {
     pub rescale_min: [f32; 3],
     pub rescale_max: [f32; 3],
     pub resample: ResampleMode,
     pub format: OutputFormat,
+}
+
+impl Default for RgbStyle {
+    /// Returns the default RGB style: `[0.0; 3]..=[255.0; 3]` rescale,
+    /// [`ResampleMode::Bilinear`], and [`OutputFormat::Png`].
+    fn default() -> Self {
+        Self {
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::Png,
+        }
+    }
+}
+
+impl RgbStyle {
+    /// Set a uniform linear rescale range `[min, max]` mapped onto `[0, 255]` on all three RGB
+    /// channels.
+    ///
+    /// Reversed ranges (`min > max`) are supported and invert the output ramp; values outside
+    /// `[min, max]` are clamped to `0` or `255`. Use [`Self::rescale_channels`] for independent
+    /// per-channel bounds.
+    #[inline]
+    pub const fn rescale(mut self, min: f32, max: f32) -> Self {
+        self.rescale_min = [min; 3];
+        self.rescale_max = [max; 3];
+        self
+    }
+
+    /// Set independent per-channel `[R, G, B]` linear rescale ranges mapped onto `[0, 255]`.
+    #[inline]
+    pub const fn rescale_channels(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
+        self.rescale_min = min;
+        self.rescale_max = max;
+        self
+    }
+
+    /// Set the resampling kernel used when warping or resizing source data.
+    #[inline]
+    pub const fn resample(mut self, resample: ResampleMode) -> Self {
+        self.resample = resample;
+        self
+    }
+
+    /// Set the output image or raw array encoding format.
+    ///
+    /// [`OutputFormat::Png`] is lossless and preserves nodata transparency (writing 24-bit RGB
+    /// when all pixels are opaque and 32-bit RGBA when any pixel is nodata).
+    #[inline]
+    pub const fn format(mut self, format: OutputFormat) -> Self {
+        self.format = format;
+        self
+    }
 }
 
 struct KernelScratch {

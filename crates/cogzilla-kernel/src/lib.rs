@@ -7,8 +7,14 @@
 //!
 //! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
 //!
-//! - **Band input**: [`BandSource`] wraps decoded tile/strip blocks, nodata handling, and
-//!   scale/offset metadata for zero-copy sampling.
+//! - **In-memory array rendering**: [`render_f32_array`] and [`render_f32_array_to_size`]
+//!   render arbitrary non-square `f32` grids directly to PNG, WebP, JPEG, or raw bytes with
+//!   zero georeferencing or tile-grid boilerplate.
+//! - **Band input & coordinate types**: [`BandSource`] wraps decoded tile/strip blocks, nodata
+//!   handling, and scale/offset metadata for zero-copy sampling. Foundation types
+//!   ([`CoordPlan`], [`TileCoord`], [`CrsModel`], [`Affine2D`], [`DecodedBand`], [`BandData`],
+//!   [`BlockStats`], [`AlignedF32Slab`], [`CodecError`]) are re-exported at the crate root so
+//!   callers only need `cogzilla-kernel` in `Cargo.toml`.
 //! - **Tile renderers (`render_*`)**:
 //!   - Single-band: [`render_single_band`]
 //!   - Multi-band RGB / SAR / astronomical: [`render_rgb_bands`], [`render_sar_rgb`],
@@ -31,14 +37,31 @@
 //! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
 //! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
 //!
-//! # Example
+//! # Example: Render an in-memory `f32` array to PNG
+//!
+//! ```
+//! use cogzilla_kernel::*;
+//!
+//! let (width, height) = (64, 32);
+//! let data: Vec<f32> = (0..(width * height))
+//!     .map(|i| (i % width) as f32)
+//!     .collect();
+//! let style = SingleBandStyle::default()
+//!     .rescale(0.0, 63.0)
+//!     .colormap(ColormapName::Viridis);
+//! let png = render_f32_array(&data, width, height, &style)?;
+//! assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Example: Band-math expression VM
 //!
 //! ```
 //! use std::str::FromStr;
 //! use cogzilla_kernel::{ColormapName, ExprProgram};
 //!
-//! let ndvi = ExprProgram::compile("(b1 - b2) / (b1 + b2)")?;
-//! let val = ndvi.eval(&[0.6, 0.2]);
+//! let ndvi = ExprProgram::compile("(b2 - b1) / (b2 + b1)")?;
+//! let val = ndvi.eval_by_band(&[0.2, 0.6]);
 //! assert!((val - 0.5).abs() < 1e-6);
 //!
 //! let cmap = ColormapName::from_str("viridis")?;
@@ -64,10 +87,13 @@ pub mod source;
 pub mod webp_fast;
 
 pub use bytes::Bytes;
+pub use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, CodecError, DecodedBand};
+pub use cogzilla_proj::{Affine2D, CoordPlan, CrsModel, TileCoord};
 
 pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
+pub use colormap_catalog::try_catalog_lut;
 pub use expr_focal::SpatialOp;
 pub use expr_vm::{ExprProgram, ExprStage};
 pub use render::{
@@ -75,24 +101,24 @@ pub use render::{
     OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
     SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale, eval_coherence_plane,
     exact_coord_scale, grid_coord_scale, project_complex, project_complex_f64,
-    render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
-    sample_complex_general_scaled, sample_complex_pair_scaled,
-    separable_coord_scale, empty_tile_bytes, encode_npy_f32_header, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, f32_npy_shape, is_valid_mask_sample, retype_f32_npy,
-    retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile,
-    encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_stencil,
-    eval_horizon_plane, eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane,
-    eval_shaded_relief_pixel, eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr,
-    oklab_modulate_rgb, oklab_modulate_rgb_horizon, lowpass_pan_box_into, pansharpen_hpm_strip,
-    pansharpen_pixel, pansharpen_scanline, render_bandmath, render_bandmath1,
-    render_bandmath2, render_bandmath3, render_bandmath4, render_dem_algorithm, render_expr_vm,
-    render_lupton_rgb, render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
-    render_terrain_tile, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general,
-    sample_f64_kernel_widened, sample_general, sample_general_scaled, sample_general_unwidened,
-    sample_kernel_widened, speckle_filter_plane, speckle_filter_plane_f64_cropped,
-    speckle_filter_plane_into, speckle_filter_unpadded, widened_kernel_radius,
-    wrap_raw_f32_as_npy, WidenedSampler, separable_axes,
-    wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
+    render_complex_coherence_tile, render_complex_tile, render_f32_array,
+    render_f32_array_to_size, sample_complex_f64_general_scaled, sample_complex_general_scaled,
+    sample_complex_pair_scaled, separable_coord_scale, empty_tile_bytes, encode_npy_f32_header,
+    encode_npy_header, encode_npy_typed, encode_npy_typed_f64, f32_npy_shape,
+    is_valid_mask_sample, retype_f32_npy, retype_f32_npy_with, retype_value_with_mask,
+    encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel, encode_terrain_rgb,
+    encode_terrarium_rgb, dem_gradient, eval_dem_stencil, eval_horizon_plane,
+    eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane, eval_shaded_relief_pixel,
+    eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr, oklab_modulate_rgb,
+    oklab_modulate_rgb_horizon, lowpass_pan_box_into, pansharpen_hpm_strip, pansharpen_pixel,
+    pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
+    render_bandmath4, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
+    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened,
+    sample_general, sample_general_scaled, sample_general_unwidened, sample_kernel_widened,
+    speckle_filter_plane, speckle_filter_plane_f64_cropped, speckle_filter_plane_into,
+    speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,
+    separable_axes, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
 pub use source::{
     BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
@@ -208,5 +234,25 @@ mod standard_traits_tests {
         assert!(src_dbg.contains("ifd_w: 256"));
 
         assert_eq!(ParseOptions::default(), ParseOptions::expr_vm());
+
+        let sb = SingleBandStyle::default()
+            .rescale(-1.0, 1.0)
+            .colormap(ColormapName::Viridis)
+            .resample(ResampleMode::Cubic)
+            .format(OutputFormat::Webp { quality: Some(80.0) });
+        assert_eq!(sb.rescale_min, -1.0);
+        assert_eq!(sb.rescale_max, 1.0);
+        assert_eq!(sb.colormap, ColormapName::Viridis);
+        assert_eq!(sb.resample, ResampleMode::Cubic);
+        assert_eq!(sb.format, OutputFormat::Webp { quality: Some(80.0) });
+
+        let rgb = RgbStyle::default()
+            .rescale(0.0, 3000.0)
+            .resample(ResampleMode::Lanczos)
+            .format(OutputFormat::Jpeg { quality: 90 });
+        assert_eq!(rgb.rescale_min, [0.0; 3]);
+        assert_eq!(rgb.rescale_max, [3000.0; 3]);
+        assert_eq!(rgb.resample, ResampleMode::Lanczos);
+        assert_eq!(rgb.format, OutputFormat::Jpeg { quality: 90 });
     }
 }
