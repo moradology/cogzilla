@@ -8,7 +8,7 @@ use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
 use cogzilla_kernel::ExprProgram;
 use cogzilla_pmtiles::{Compression, PmTilesError, PmTilesHeader, TileType};
-use cogzilla_proj::{CoordPlan, TileCoord, tile_bounds_3857};
+use cogzilla_proj::CoordPlan;
 use serde_json::{Value, json};
 
 use crate::error::TilerError;
@@ -299,18 +299,7 @@ pub fn resolve_pmtiles_tile_size(
     Ok(ts)
 }
 
-pub fn web_mercator_buffered_3857_bbox(
-    z: u8,
-    x: u32,
-    y: u32,
-    buffer: f32,
-    tile_size: u32,
-) -> [f64; 4] {
-    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
-    let pad_x = (max_x - min_x) * (buffer as f64 / tile_size as f64);
-    let pad_y = (max_y - min_y) * (buffer as f64 / tile_size as f64);
-    [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
-}
+pub use crate::geo::web_mercator_buffered_3857_bbox;
 
 pub fn build_pmtiles_coord_plan<const N: usize>(
     tile_px: u32,

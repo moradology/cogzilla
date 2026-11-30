@@ -3,6 +3,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use cogzilla_raster::text::{
+    percent_encode_component as encode_query_value, percent_encode_path as encode_path,
+};
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use sha2::Sha256;
@@ -1366,18 +1369,6 @@ async fn fetch_azure_inner_with_header(
     .await
 }
 
-fn encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn format_rfc1123_now() -> String {
     let now = time::OffsetDateTime::now_utc();
     let fmt = time::format_description::well_known::Rfc2822;
@@ -1414,18 +1405,6 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn encode_query_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {

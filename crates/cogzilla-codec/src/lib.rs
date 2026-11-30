@@ -10,8 +10,9 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::{ByteOrder, Compression, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
+pub use cogzilla_raster::{VarintError, decode_varint_u32, decode_varint_u64, encode_varint_u64};
 pub use png::{decode_png_image, decode_png_rgba};
-pub use predictor::quantize_f16_nodata;
+pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 
 /// Decode TIFF PackBits (compression code 32773) RLE stream into `dst`.

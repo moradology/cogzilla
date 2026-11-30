@@ -254,25 +254,7 @@ pub fn band_math_type<'a>(
     out.unwrap_or(SampleType::Float64)
 }
 
-/// The type `algorithm_params={"dtype": ...}` names for `cast`, `uint8` when none is named;
-/// `None` for a name that is not a type supported by `cast`.
-pub fn cast_type(dtype: Option<&str>) -> Option<SampleType> {
-    let st = SampleType::from_numpy_name(dtype.unwrap_or("uint8"))?;
-    match st {
-        SampleType::Bool
-        | SampleType::Uint1
-        | SampleType::Uint4
-        | SampleType::Uint12
-        | SampleType::Uint64
-        | SampleType::Int64
-        | SampleType::Float16
-        | SampleType::CInt16
-        | SampleType::CInt32
-        | SampleType::CFloat32
-        | SampleType::CFloat64 => None,
-        _ => Some(st),
-    }
-}
+pub use crate::helpers::cast_type;
 
 /// A number put in an integer `kind` as numpy's `astype` puts it: truncated toward zero
 /// and, in types of up to 16 bits, wrapped around the type's range (300 is 44 and -1 is 255

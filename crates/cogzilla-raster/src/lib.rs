@@ -15,6 +15,7 @@ pub mod pansharpen;
 pub mod polygonize;
 pub mod speckle;
 pub mod temporal;
+pub mod text;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
@@ -22,14 +23,20 @@ pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use isobands::{IsobandLevel, march_isobands};
 pub use mvt::{
-    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue,
-    encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt, orient_ring_y_up,
-    sutherland_hodgman_clip_ring,
+    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue, VarintError,
+    decode_varint_u32, decode_varint_u64, encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt,
+    encode_varint_u32, encode_varint_u64, orient_ring_y_up, sutherland_hodgman_clip_ring,
 };
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use polygonize::{PolygonizedClass, polygonize_grid};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
+
+/// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
+#[inline]
+pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

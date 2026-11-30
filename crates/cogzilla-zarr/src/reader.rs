@@ -14,7 +14,6 @@ use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::max_decoded_bytes_per_sample;
-use crate::scientific::f16_to_f32;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, decode_sample_f64,
@@ -1842,7 +1841,7 @@ pub(crate) fn bytes_to_decoded_band(
                 SampleType::Float16 => {
                     let nd_f16 = nd_f32.map(cogzilla_codec::quantize_f16_nodata);
                     for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
-                        let v = f16_to_f32(u16::from_ne_bytes([c[0], c[1]]));
+                        let v = half::f16::from_bits(u16::from_ne_bytes([c[0], c[1]])).to_f32();
                         *d = if nd_f16 == Some(v) { f32::NAN } else { v };
                     }
                 }

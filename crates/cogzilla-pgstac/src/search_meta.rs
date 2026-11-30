@@ -4,18 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{MosaicItem, SearchRecord, jsonb_key_order};
 
-/// Python's `urllib.parse.quote_plus`, which is how TiTiler writes query strings back out.
-pub fn quote_plus(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
+pub use cogzilla_raster::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
 
 /// Python's `str()` of a JSON value, which is what `urlencode` writes into a link.
 pub fn py_str(v: &Value) -> String {
@@ -68,35 +57,6 @@ pub fn py_truthy(v: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
     }
-}
-
-/// A number as Python writes it (shortest digits, scientific notation outside `1e-4..1e16`).
-pub fn python_float(c: f64) -> String {
-    let c = c + 0.0;
-    let short = format!("{c:e}");
-    let Some((digits, power)) = short.split_once('e') else { return short };
-    match power.parse::<i32>() {
-        Ok(power) if c.is_finite() && !(-4..16).contains(&power) => {
-            format!("{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
-        }
-        _ => format!("{c:?}"),
-    }
-}
-
-/// Minimal XML text/attribute escaping for WMTS Capabilities documents.
-pub fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// Serialize a [`SearchRecord`] in titiler-pgstac's JSON shape.

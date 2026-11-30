@@ -187,6 +187,28 @@ impl GeoParquetMeta {
     }
 }
 
+/// Parse a 2D (`[xmin, ymin, xmax, ymax]`) or 3D (`[xmin, ymin, zmin, xmax, ymax, zmax]`) JSON
+/// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates.
+pub fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
+    let arr = v.as_array()?;
+    let coords = match arr.len() {
+        4 => [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ],
+        6 => [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[3].as_f64()?,
+            arr[4].as_f64()?,
+        ],
+        _ => return None,
+    };
+    coords.iter().all(|x| x.is_finite()).then_some(coords)
+}
+
 /// Parse the Parquet `"geo"` key-value metadata JSON, if present.
 ///
 /// Returns `Ok(None)` when no `"geo"` key exists in `FileMetaData.key_value_metadata`.
@@ -221,27 +243,7 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                 })
                 .unwrap_or_default();
             let crs = col.get("crs").and_then(GeoCrs::from_json);
-            let bbox = col.get("bbox").and_then(Value::as_array).and_then(|arr| {
-                // GeoParquet allows 4-element [xmin, ymin, xmax, ymax] or 6-element [xmin, ymin, zmin, xmax, ymax, zmax].
-                let coords = if arr.len() == 6 {
-                    [
-                        arr[0].as_f64()?,
-                        arr[1].as_f64()?,
-                        arr[3].as_f64()?,
-                        arr[4].as_f64()?,
-                    ]
-                } else if arr.len() >= 4 {
-                    [
-                        arr[0].as_f64()?,
-                        arr[1].as_f64()?,
-                        arr[2].as_f64()?,
-                        arr[3].as_f64()?,
-                    ]
-                } else {
-                    return None;
-                };
-                coords.iter().all(|v| v.is_finite()).then_some(coords)
-            });
+            let bbox = col.get("bbox").and_then(parse_bbox_json);
             let covering_bbox = col
                 .get("covering")
                 .and_then(|c| c.get("bbox"))

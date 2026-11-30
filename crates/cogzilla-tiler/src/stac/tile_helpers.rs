@@ -44,25 +44,7 @@ pub fn occurrences(names: &[String]) -> Vec<usize> {
         .collect()
 }
 
-/// A request expression over the results of the assets' own band math: each `bK` of it is
-/// the Kth result, worked out in brackets.
-pub fn compose_over_results(request: &str, results: &[String]) -> Result<String, TilerError> {
-    let mut missing = None;
-    let composed = substitute_band_tokens(request, |k| match results.get(k.wrapping_sub(1)) {
-        Some(part) => Some(format!("({part})")),
-        None => {
-            missing.get_or_insert(k);
-            None
-        }
-    });
-    match missing {
-        Some(k) => Err(TilerError::BadRequest(format!(
-            "band {k} out of range ({} bands)",
-            results.len()
-        ))),
-        None => Ok(composed),
-    }
-}
+pub use crate::algorithm_math::compose_over_results;
 
 /// Output of [`expand_stac_asset_bidx_plan`] describing how to update query state and expand slots.
 pub struct StacAssetExpansionPlan {

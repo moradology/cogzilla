@@ -236,10 +236,7 @@ fn is_fgb_uri(uri: &str) -> bool {
     base.to_ascii_lowercase().ends_with(".fgb")
 }
 
-#[inline]
-fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
+use cogzilla_raster::bboxes_intersect;
 
 // ============================================================================
 // Pure-Rust, zero-`unsafe`, bounds-checked FlatBuffers reader helpers

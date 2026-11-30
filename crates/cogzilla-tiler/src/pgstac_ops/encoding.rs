@@ -180,18 +180,7 @@ pub fn paint_bands(
     }
 }
 
-/// A number as Python writes it, which is how the reference's headers carry bounds.
-pub fn python_float(c: f64) -> String {
-    let c = c + 0.0;
-    let short = format!("{c:e}");
-    let Some((digits, power)) = short.split_once('e') else { return short };
-    match power.parse::<i32>() {
-        Ok(power) if c.is_finite() && !(-4..16).contains(&power) => {
-            format!("{digits}e{}{:02}", if power < 0 { '-' } else { '+' }, power.abs())
-        }
-        _ => format!("{c:?}"),
-    }
-}
+pub use cogzilla_raster::text::python_float;
 
 /// Turn a planar NumPy array into a GeoTIFF with `bounds`, `epsg`, and `options`.
 pub fn npy_as_geotiff(

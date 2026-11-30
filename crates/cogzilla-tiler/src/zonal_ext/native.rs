@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::CatalogError;
 use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_io::zones::ZoneFeature;
@@ -27,17 +26,7 @@ use crate::zonal_native::{
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
 
-fn catalog_err_to_tiler(err: CatalogError) -> TilerError {
-    match err {
-        CatalogError::Io(e) => TilerError::Io(e),
-        CatalogError::NotFound(msg) => TilerError::NotFound(msg),
-        CatalogError::BadRequest(msg)
-        | CatalogError::InvalidJson(msg)
-        | CatalogError::InvalidCql2(msg) => TilerError::BadRequest(msg),
-        CatalogError::Parquet(e) => TilerError::BadRequest(e.to_string()),
-        CatalogError::Codec(e) => TilerError::BadRequest(e.to_string()),
-    }
-}
+use crate::mosaic::engine::catalog_err_to_tiler;
 
 /// Burn vector zone features onto a [`GeoBox`] grid, delegating to [`cogzilla_zonal::burn_zones_to_grid`].
 pub fn burn_zones_to_geobox(

@@ -31,44 +31,19 @@ pub enum DirLookup {
 
 #[inline]
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, PmTilesError> {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    for step in 0..10 {
-        let Some(&b) = buf.get(*pos) else {
-            return Err(PmTilesError::InvalidDirectory(
-                "truncated varint in PMTiles directory".into(),
-            ));
-        };
-        *pos += 1;
-        if step == 9 && b > 1 {
-            return Err(PmTilesError::InvalidDirectory(
-                "varint overflow (> 64 bits) in PMTiles directory".into(),
-            ));
+    cogzilla_codec::decode_varint_u64(buf, pos).map_err(|e| match e {
+        cogzilla_codec::VarintError::UnexpectedEof => {
+            PmTilesError::InvalidDirectory("truncated varint in PMTiles directory".into())
         }
-        out |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
+        cogzilla_codec::VarintError::Overflow => {
+            PmTilesError::InvalidDirectory("varint overflow (> 64 bits) in PMTiles directory".into())
         }
-        shift += 7;
-    }
-    Err(PmTilesError::InvalidDirectory(
-        "unterminated varint in PMTiles directory".into(),
-    ))
+    })
 }
 
 #[inline]
-pub(crate) fn write_varint(out: &mut Vec<u8>, mut val: u64) {
-    loop {
-        let mut byte = (val & 0x7F) as u8;
-        val >>= 7;
-        if val != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if val == 0 {
-            break;
-        }
-    }
+pub(crate) fn write_varint(out: &mut Vec<u8>, val: u64) {
+    cogzilla_codec::encode_varint_u64(val, out);
 }
 
 /// Decompress a PMTiles internal section (root directory, leaf directory, or JSON metadata) or

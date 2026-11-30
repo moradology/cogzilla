@@ -393,20 +393,7 @@ fn sts_endpoint_url(
     "https://sts.amazonaws.com".to_string()
 }
 
-fn form_percent_encode(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
-}
+use cogzilla_raster::text::{percent_encode_component, percent_encode_path};
 
 /// Exchange an OIDC web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`) + IAM role ARN
 /// (`AWS_ROLE_ARN`) for temporary AWS credentials via STS `AssumeRoleWithWebIdentity` (EKS IRSA).
@@ -457,9 +444,9 @@ pub async fn fetch_web_identity_credentials_from(
     }
     let body = format!(
         "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
-        form_percent_encode(role_arn),
-        form_percent_encode(session_name),
-        form_percent_encode(token),
+        percent_encode_component(role_arn),
+        percent_encode_component(session_name),
+        percent_encode_component(token),
     );
     let resp = client
         .post(sts_endpoint)
@@ -661,22 +648,12 @@ pub fn bucket_region_cache() -> &'static DashMap<String, String, ahash::RandomSt
 /// RFC 3986 URI-encode an S3 path for SigV4 `canonical_uri` (preserving `/`, encoding spaces,
 /// `+`, `:`, `=`, `(`, `)`, `%`, etc. as uppercase `%XX`).
 pub fn encode_s3_canonical_uri(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 16);
-    if !path.starts_with('/') {
-        out.push('/');
+    let encoded = percent_encode_path(path);
+    if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("/{encoded}")
     }
-    for &b in path.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
-        if unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
 }
 
 /// Validate an S3 bucket name to prevent SSRF host/query injection (`?`, `#`, `@`, `:`, `%`, `..`).
@@ -980,21 +957,6 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     .await
 }
 
-fn encode_query_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
-}
-
 pub(crate) fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -1036,7 +998,7 @@ pub async fn list_s3_prefix(
     let capped = max_keys.clamp(1, 1000);
     let canonical_query = format!(
         "list-type=2&max-keys={capped}&prefix={}",
-        encode_query_component(prefix)
+        percent_encode_component(prefix)
     );
 
     let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {

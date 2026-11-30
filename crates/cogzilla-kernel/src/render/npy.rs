@@ -135,24 +135,10 @@ fn write_npy_typed_planes(
 /// and clamping infinities to `±65504.0`).
 fn f32_to_f16_bits(v: f32) -> u16 {
     if v.is_nan() {
-        return 0x7E00;
+        0x7E00
+    } else {
+        cogzilla_codec::f32_to_f16_bits(v.clamp(-65504.0, 65504.0))
     }
-    let clamped = v.clamp(-65504.0, 65504.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
-    let frac = bits & 0x007F_FFFF;
-    if exp <= 0 {
-        if exp < -10 {
-            return sign;
-        }
-        let m = (frac | 0x0080_0000) >> (1 - exp + 13);
-        return sign | (m as u16);
-    }
-    if exp >= 31 {
-        return sign | 0x7BFF;
-    }
-    sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
 /// A `.npy` array of `bands` planes of `height` by `width`, written in the dtype of `kind`

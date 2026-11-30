@@ -2713,7 +2713,7 @@ pub fn reconstruct_uint12(
 
 /// Convert IEEE 754 binary16 bit pattern to `f32`.
 #[inline(always)]
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+pub fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = u32::from((bits >> 10) & 0x1F);
     let mant = u32::from(bits & 0x03FF);
@@ -2740,16 +2740,14 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f_bits)
 }
 
-/// Round an IEEE-754 `f32` to the nearest `f16` (round-to-nearest-even) and convert back to `f32`.
-/// Used to quantize `GDAL_NODATA` values (e.g. `-9999.0` -> `-10000.0`) so they match the
-/// binary16 samples actually stored in `Float16` TIFF tiles, matching GDAL's nodata matching.
+/// Convert IEEE 754 `f32` to binary16 bit pattern (round-to-nearest-even).
 #[inline(always)]
-pub fn quantize_f16_nodata(v: f32) -> f32 {
+pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp32 = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
-    let f16_bits = if exp32 == 255 {
+    if exp32 == 255 {
         if mant == 0 {
             sign | 0x7C00
         } else {
@@ -2789,8 +2787,15 @@ pub fn quantize_f16_nodata(v: f32) -> f32 {
                 sign | ((exp16 as u16) << 10) | (m16 as u16)
             }
         }
-    };
-    f16_to_f32(f16_bits)
+    }
+}
+
+/// Round an IEEE-754 `f32` to the nearest `f16` (round-to-nearest-even) and convert back to `f32`.
+/// Used to quantize `GDAL_NODATA` values (e.g. `-9999.0` -> `-10000.0`) so they match the
+/// binary16 samples actually stored in `Float16` TIFF tiles, matching GDAL's nodata matching.
+#[inline(always)]
+pub fn quantize_f16_nodata(v: f32) -> f32 {
+    f16_to_f32(f32_to_f16_bits(v))
 }
 
 /// Zero-copy IEEE 754 `float16` (`Predictor::None`) decode directly into `BandData::F32`.

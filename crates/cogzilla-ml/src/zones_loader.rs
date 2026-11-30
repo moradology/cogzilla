@@ -220,7 +220,4 @@ fn json_to_zone_value(v: &Value) -> ZoneValue {
     }
 }
 
-#[inline]
-pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
+pub use cogzilla_raster::bboxes_intersect;
