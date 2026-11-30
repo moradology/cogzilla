@@ -18,32 +18,52 @@ pub const MAX_CONTOUR_LEVELS: usize = 256;
 /// Band or derived-band selection for [`crate::reader::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
 pub enum BandSelection {
+    /// Explicit list of 1-based band indices to read in order.
     Indices(Vec<u16>),
+    /// Read all bands in dataset order (default).
     #[default]
     All,
-    /// Point-wise or multi-stage focal `ExprProgram` (#826: reader automatically samples
-    /// `prog.halo_pixels()` collar & crops back to exact `GeoBox` dimensions).
+    /// Single point-wise or multi-stage focal [`ExprProgram`]. Readers automatically sample
+    /// a `prog.halo_pixels()` collar around the target `GeoBox` and crop back to exact dimensions.
     Expr(ExprProgram),
+    /// Multiple [`ExprProgram`]s evaluated into stacked output band planes.
     ExprMulti(Vec<ExprProgram>),
-    /// Complex SAR transformation (#829); if `mode` is `None` on complex bands, `read()`
-    /// preserves raw Cartesian `(re, im)` interpolation in `BandBuffer::ComplexF32`/`ComplexF64`.
+    /// Complex SAR band extraction or transformation.
+    ///
+    /// When `mode` is `None` on complex bands, `read()` preserves raw Cartesian `(re, im)`
+    /// interpolation in `BandBuffer::ComplexF32`/`ComplexF64`.
     Complex {
+        /// 1-based index of the complex source band.
         band_1based: u16,
+        /// Complex-to-real projection mode, or `None` to preserve raw complex samples.
         mode: Option<ComplexMode>,
     },
+    /// Interferometric SAR complex coherence over a local boxcar window.
     ComplexCoherence {
+        /// 1-based indices `[master, slave]` of the two complex source bands.
         bands_1based: [u16; 2],
+        /// Odd square boxcar window size in pixels (e.g. `5` or `7`).
         window: u8,
     },
+    /// SAR speckle filtering with an optional post-filter spectral preset.
     Speckle {
+        /// 1-based source band indices to speckle-filter.
         bands_1based: Vec<u16>,
+        /// Speckle filter algorithm and window parameters.
         algorithm: SpeckleAlgorithm,
+        /// Optional post-filter spectral preset (e.g. [`SpectralExpr::SarRgb`]).
         post: Option<SpectralExpr>,
     },
+    /// Multispectral + panchromatic pansharpening producing 3 RGB planes.
     Pansharpen {
+        /// 1-based source band indices laid out as `[R, G, B, PAN, 0]` when `band_count == 4`
+        /// or `[R, G, B, NIR, PAN]` when `band_count == 5`.
         bands_1based: [u16; 5],
+        /// Number of active entries in `bands_1based` (`4` or `5`).
         band_count: u8,
+        /// Pansharpening method, channel weights, and HPM tuning parameters.
         params: PansharpenParams,
+        /// Resampling kernel used to upsample lower-resolution multispectral bands.
         ms_resample: ResampleMode,
     },
 }
@@ -65,11 +85,21 @@ impl BandSelection {
 /// Options controlling [`crate::reader::DatasetReader::read`].
 #[derive(Debug, Clone)]
 pub struct ReadOpts {
+    /// Band or derived-band selection (default: [`BandSelection::All`]).
     pub bands: BandSelection,
+    /// Spatial resampling kernel used when warping/resampling to the target `GeoBox`
+    /// (default: [`ResampleMode::Bilinear`]).
     pub resample: ResampleMode,
+    /// When `true`, apply dataset `scale` and `offset` metadata to produce physical values
+    /// (default: `false`).
     pub unscale: bool,
+    /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
+    /// (default: `None`).
     pub nodata_override: Option<f64>,
+    /// When `true`, populate the pixel validity/alpha mask in the returned
+    /// [`crate::buffer::RasterBuffer`] (default: `true`).
     pub return_mask: bool,
+    /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
 }
 
@@ -86,15 +116,19 @@ impl Default for ReadOpts {
     }
 }
 
-/// Vector extraction mode for [`RenderStyle::Vector`] (#813).
+/// Vector extraction mode for [`RenderStyle::Vector`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VectorExtractMode {
+    /// Marching-squares isolines (`LineString` geometries) at each elevation level.
     Contours,
+    /// Filled marching-squares bands (`Polygon`/`MultiPolygon`) between consecutive levels.
     Isobands,
+    /// Connected-component polygonization of discrete/integer raster values.
     Polygonize,
 }
 
 impl VectorExtractMode {
+    /// Canonical lowercase name (`"contours"`, `"isobands"`, or `"polygonize"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Contours => "contours",
@@ -125,12 +159,19 @@ impl std::str::FromStr for VectorExtractMode {
     }
 }
 
-/// Level specification for marching-squares contours / isobands (#813).
+/// Level specification for marching-squares contours and isobands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContourExtractSpec {
+    /// Contour interval in band/elevation units (default: `100.0`).
     pub increment: f32,
+    /// Optional minimum contour level in band/elevation units; uses data minimum when `None`
+    /// (default: `None`).
     pub minz: Option<f32>,
+    /// Optional maximum contour level in band/elevation units; uses data maximum when `None`
+    /// (default: `None`).
     pub maxz: Option<f32>,
+    /// Upper bound on generated contour levels to cap extraction work
+    /// (default: [`MAX_CONTOUR_LEVELS`]).
     pub max_levels: usize,
 }
 
@@ -148,94 +189,171 @@ impl Default for ContourExtractSpec {
 /// Styling / algorithmic pipeline for [`crate::reader::DatasetReader::render`].
 #[derive(Debug, Clone)]
 pub enum RenderStyle {
+    /// Single-band grayscale or colormapped rendering (default: band 1, rescale `(0.0, 255.0)`,
+    /// [`ColormapName::Grayscale`]).
     SingleBand {
+        /// 1-based index of the band to render.
         band_1based: u16,
+        /// Linear rescale `(min, max)` mapped to `[0, 255]`.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled values.
         colormap: ColormapName,
     },
+    /// Three-band RGB composite.
     Rgb {
+        /// 1-based band indices `[R, G, B]`.
         bands_1based: [u16; 3],
+        /// Per-channel lower rescale bounds `[R_min, G_min, B_min]`.
         rescale_min: [f32; 3],
+        /// Per-channel upper rescale bounds `[R_max, G_max, B_max]`.
         rescale_max: [f32; 3],
     },
+    /// Built-in single-channel spectral index preset (e.g. NDVI, NDWI, NBR).
     Spectral {
+        /// Built-in spectral index formula.
         expr: SpectralExpr,
+        /// 1-based input band indices; the first `expr.required_bands()` entries are used.
         bands_1based: [u16; 4],
+        /// Linear rescale `(min, max)` applied to the index value before colormapping.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled index values.
         colormap: ColormapName,
     },
+    /// Dual-polarization SAR false-color RGB composite (`[VV_dB, VH_dB, VV_dB - VH_dB]`).
     SarRgb {
+        /// 1-based indices of the two SAR polarization bands (typically `[VV, VH]`).
         bands_1based: [u16; 2],
+        /// Per-channel lower rescale bounds `[R_min, G_min, B_min]` in dB.
         rescale_min: [f32; 3],
+        /// Per-channel upper rescale bounds `[R_max, G_max, B_max]` in dB.
         rescale_max: [f32; 3],
     },
+    /// Lupton et al. asinh-stretched 3-band RGB composite for high-dynamic-range imagery.
     LuptonRgb {
+        /// 1-based band indices `[R, G, B]`.
         bands_1based: [u16; 3],
+        /// Lupton asinh stretch parameters (minimum, stretch, softening `Q`).
         params: LuptonParams,
     },
+    /// Single-band custom [`ExprProgram`] expression rendered with a colormap.
     ExprVm {
+        /// Compiled band-math expression program producing one scalar plane.
         prog: ExprProgram,
+        /// Linear rescale `(min, max)` applied to expression output before colormapping.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled values.
         colormap: ColormapName,
     },
+    /// Three custom [`ExprProgram`] expressions rendered as RGB channels.
     ExprRgb {
+        /// Compiled expression programs `[R, G, B]`.
         progs: [ExprProgram; 3],
+        /// Per-channel lower rescale bounds `[R_min, G_min, B_min]`.
         rescale_min: [f32; 3],
+        /// Per-channel upper rescale bounds `[R_max, G_max, B_max]`.
         rescale_max: [f32; 3],
     },
+    /// Arbitrary number of [`ExprProgram`] expressions stacked as multi-band numeric output.
     ExprMulti {
+        /// Compiled expression programs evaluated into output planes in order.
         progs: Vec<ExprProgram>,
     },
+    /// Raw multi-band passthrough selection for numeric/GeoTIFF/NPY outputs.
     MultiBand {
+        /// 1-based source band indices to include in output order.
         bands_1based: Vec<u16>,
     },
+    /// Digital Elevation Model derivative (hillshade, slope, aspect, TPI, etc.) rendered with a colormap.
     Dem {
+        /// 1-based elevation band index (ignored when `math` is `Some`).
         band_1based: u16,
+        /// DEM terrain derivative algorithm and parameters.
         algorithm: DemAlgorithm,
+        /// Linear rescale `(min, max)` applied to the derivative output before colormapping.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled values.
         colormap: ColormapName,
+        /// Optional pre-DEM [`ExprProgram`] used to compute the elevation plane instead of a single band.
         math: Option<ExprProgram>,
     },
+    /// RGB elevation tile encoding (Mapbox Terrain-RGB or Terrarium).
     Terrain {
+        /// 1-based elevation band index in meters (ignored when `math` is `Some`).
         band_1based: u16,
+        /// Terrain encoding algorithm (e.g. `DemAlgorithm::TerrainRgb` or `DemAlgorithm::Terrarium`).
         algorithm: DemAlgorithm,
+        /// Optional pre-encoding [`ExprProgram`] used to compute elevation in meters.
         math: Option<ExprProgram>,
     },
+    /// SAR speckle filter with optional post-filter spectral preset and colormapping/RGB scaling.
     Speckle {
+        /// 1-based source band indices to speckle-filter.
         bands_1based: Vec<u16>,
+        /// Speckle filter algorithm and window parameters.
         algorithm: SpeckleAlgorithm,
+        /// Optional post-filter spectral preset (e.g. [`SpectralExpr::SarRgb`]).
         post: Option<SpectralExpr>,
+        /// Per-channel lower rescale bounds `[R_min, G_min, B_min]` (element 0 used for single-band output).
         rescale_min: [f32; 3],
+        /// Per-channel upper rescale bounds `[R_max, G_max, B_max]` (element 0 used for single-band output).
         rescale_max: [f32; 3],
+        /// Named colormap LUT applied when output is single-band.
         colormap: ColormapName,
     },
+    /// Single complex SAR band projected to a real scalar (amplitude, intensity, phase, dB, etc.).
     Complex {
+        /// 1-based index of the complex source band.
         band_1based: u16,
+        /// Complex-to-real projection mode.
         mode: ComplexMode,
+        /// Linear rescale `(min, max)` applied to projected values before colormapping.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled values.
         colormap: ColormapName,
     },
+    /// Interferometric SAR complex coherence magnitude in `[0.0, 1.0]` over a boxcar window.
     ComplexCoherence {
+        /// 1-based indices `[master, slave]` of the two complex source bands.
         bands_1based: [u16; 2],
+        /// Odd square boxcar window size in pixels (e.g. `5` or `7`).
         window: u8,
+        /// Linear rescale `(min, max)` applied to coherence values before colormapping.
         rescale: (f32, f32),
+        /// Named colormap LUT applied to rescaled coherence values.
         colormap: ColormapName,
     },
+    /// Multispectral + panchromatic pansharpening rendered as 3-band RGB.
     Pansharpen {
+        /// 1-based source band indices laid out as `[R, G, B, PAN, 0]` when `band_count == 4`
+        /// or `[R, G, B, NIR, PAN]` when `band_count == 5`.
         bands_1based: [u16; 5],
+        /// Number of active entries in `bands_1based` (`4` or `5`).
         band_count: u8,
+        /// Pansharpening method, channel weights, and HPM tuning parameters.
         params: PansharpenParams,
+        /// Resampling kernel used to upsample lower-resolution multispectral bands.
         ms_resample: ResampleMode,
+        /// Per-channel lower rescale bounds `[R_min, G_min, B_min]`.
         rescale_min: [f32; 3],
+        /// Per-channel upper rescale bounds `[R_max, G_max, B_max]`.
         rescale_max: [f32; 3],
     },
+    /// Vector feature extraction (contours, isobands, or polygonization) for GeoJSON/MVT output.
     Vector {
+        /// 1-based source band index (ignored when `math` is `Some`).
         band_1based: u16,
+        /// Optional [`ExprProgram`] producing the scalar field to vectorize instead of a single band.
         math: Option<ExprProgram>,
+        /// Vector extraction algorithm (contours, isobands, or polygonize).
         mode: VectorExtractMode,
+        /// Level interval and bounds for contours and isobands.
         spec: ContourExtractSpec,
+        /// Mapbox Vector Tile coordinate extent per tile side (typically `4096`).
         mvt_extent: u32,
+        /// Mapbox Vector Tile clipping buffer in MVT extent units outside the tile edge.
         mvt_buffer: i32,
+        /// When `true`, sample an `(N+1) x (N+1)` vertex-corner lattice aligned to tile edges
+        /// so adjacent tiles stitch seamlessly without gaps; when `false`, sample pixel centers.
         corner_lattice: bool,
     },
 }
@@ -390,16 +508,21 @@ impl RenderStyle {
 /// Output encoding requested by [`RenderPlan`].
 #[derive(Debug, Clone, Default)]
 pub enum TilerOutputFormat {
-    /// JPEG when all pixels are opaque, PNG when any pixel is transparent/masked.
+    /// JPEG when all pixels are opaque, PNG when any pixel is transparent/masked (default).
     #[default]
     Auto,
+    /// Raster image or raw numeric array encoding (PNG, JPEG, WebP, NPY, raw float/RGBA).
     Raster(OutputFormat),
+    /// Cloud-optimized or tiled GeoTIFF encoding with explicit write options.
     GeoTiff(GeoTiffWriteOptions),
+    /// RFC 7946 GeoJSON vector feature collection (for [`RenderStyle::Vector`]).
     GeoJson,
+    /// Mapbox Vector Tile (`.mvt` / `.pbf`) protobuf encoding (for [`RenderStyle::Vector`]).
     Mvt,
 }
 
 impl TilerOutputFormat {
+    /// Canonical lowercase format identifier (e.g. `"auto"`, `"png"`, `"geotiff"`, `"geojson"`, `"mvt"`).
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -410,6 +533,7 @@ impl TilerOutputFormat {
         }
     }
 
+    /// Canonical HTTP `Content-Type` MIME string for this output format.
     pub fn content_type(&self) -> &'static str {
         match self {
             Self::Auto => "image/png",
@@ -448,16 +572,31 @@ impl std::str::FromStr for TilerOutputFormat {
 /// Complete rendering plan for [`crate::reader::DatasetReader::render`].
 #[derive(Debug, Clone)]
 pub struct RenderPlan {
+    /// Band selection and visual/algorithmic rendering pipeline (default: [`RenderStyle::default`]).
     pub style: RenderStyle,
+    /// Encoded output format (default: [`TilerOutputFormat::Auto`]).
     pub format: TilerOutputFormat,
+    /// Spatial resampling kernel (default: [`ResampleMode::Bilinear`]).
     pub resample: ResampleMode,
+    /// When `true`, apply dataset `scale` and `offset` metadata before styling/encoding
+    /// (default: `false`).
     pub unscale: bool,
+    /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
+    /// (default: `None`).
     pub nodata_override: Option<f32>,
+    /// When `true`, preserve transparency/alpha mask in the encoded output; when `false`,
+    /// output opaque RGB without an alpha channel where supported (default: `true`).
     pub return_mask: bool,
-    /// User-facing output buffer in pixels (expands the output `GeoBox` on all 4 sides).
+    /// User-facing output buffer in pixels, expanding the output `GeoBox` on all 4 sides
+    /// (default: `0`).
     pub buffer_px: u32,
+    /// Optional custom colormap overriding the named [`ColormapName`] in single-band styles
+    /// (default: `None`).
     pub custom_colormap: Option<CustomColormap>,
+    /// Optional rio-color style post-processing formula (gamma, sigmoidal, saturation) applied to
+    /// RGB output (default: `None`).
     pub color_formula: Option<ColorFormula>,
+    /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
 }
 
@@ -472,6 +611,8 @@ impl Default for RenderStyle {
 }
 
 impl RenderPlan {
+    /// Construct a [`RenderPlan`] with the given `style` and `format` and default rendering options
+    /// (`ResampleMode::Bilinear`, `unscale: false`, `return_mask: true`, `buffer_px: 0`).
     pub fn new(style: RenderStyle, format: TilerOutputFormat) -> Self {
         Self {
             style,
@@ -508,6 +649,7 @@ pub enum RenderPath {
 }
 
 impl RenderPath {
+    /// Canonical lowercase snake_case name (`"passthrough"`, `"fused_cpu"`, `"gpu"`, or `"generic"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Passthrough => "passthrough",
@@ -543,34 +685,52 @@ impl std::str::FromStr for RenderPath {
 /// Encoded raster or vector tile payload with its canonical MIME content type and execution path.
 #[derive(Debug, Clone)]
 pub struct EncodedOutput {
+    /// Raw encoded bytes (PNG, JPEG, WebP, GeoTIFF, NPY, GeoJSON, MVT, etc.).
     pub bytes: Bytes,
+    /// Canonical HTTP `Content-Type` MIME string for `bytes`.
     pub content_type: &'static str,
+    /// Execution path that produced this payload.
     pub path: RenderPath,
 }
 
 /// Options for [`crate::reader::DatasetReader::point`].
 #[derive(Debug, Clone, Default)]
 pub struct PointOpts {
+    /// When `true`, apply dataset `scale` and `offset` metadata to sampled values (default: `false`).
     pub unscale: bool,
+    /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
+    /// (default: `None`).
     pub nodata_override: Option<f32>,
+    /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
 }
 
 /// Result of a single-point query on a dataset.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointResult {
+    /// Query location `[lon, lat]` in WGS84 degrees (or caller-supplied CRS coordinates).
     pub coordinates: [f64; 2],
+    /// Sampled value per band in dataset order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Human-readable band identifiers aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
 }
 
 /// Options for [`crate::reader::DatasetReader::statistics`].
 #[derive(Debug, Clone)]
 pub struct DatasetStatsOpts {
+    /// Maximum pixel dimension along the longest axis when downsampling large datasets for
+    /// summary statistics; `0` disables downsampling where supported (default: `1024`).
     pub max_size: u32,
+    /// When `true`, apply dataset `scale` and `offset` metadata before computing statistics
+    /// (default: `false`).
     pub unscale: bool,
+    /// Explicit nodata sentinel overriding dataset metadata, or `None` to use source metadata
+    /// (default: `None`).
     pub nodata_override: Option<f32>,
+    /// Histogram, percentile, and categorical summary options (default: [`StatsOptions::default`]).
     pub stats: StatsOptions,
+    /// RPC orthorectification options (default: [`OrthoOptions::default`]).
     pub ortho: OrthoOptions,
 }
 
@@ -590,10 +750,12 @@ impl Default for DatasetStatsOpts {
 /// consumable directly by `cogzilla-ml` and `cogzilla-py` without JSON round-tripping.
 #[derive(Debug, Clone)]
 pub struct DatasetStatistics {
+    /// Map of 1-based band keys (e.g. `"b1"`, `"b2"`) to typed per-band statistics.
     pub bands: std::collections::BTreeMap<String, cogzilla_zonal::BandStats>,
 }
 
 impl DatasetStatistics {
+    /// Create an empty [`DatasetStatistics`] container with no bands.
     pub fn new() -> Self {
         Self {
             bands: std::collections::BTreeMap::new(),
@@ -619,14 +781,23 @@ impl Default for DatasetStatistics {
 /// Summary metadata returned by [`crate::reader::DatasetReader::info`].
 #[derive(Debug, Clone)]
 pub struct DatasetInfo {
+    /// Dataset spatial extent `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees (`EPSG:4326`).
     pub bounds_wgs84: [f64; 4],
+    /// Recommended minimum WebMercator XYZ tile zoom level.
     pub minzoom: u8,
+    /// Recommended maximum WebMercator XYZ tile zoom level.
     pub maxzoom: u8,
+    /// Native raster width in pixels (`0` for unbounded/virtual mosaics).
     pub width: u32,
+    /// Native raster height in pixels (`0` for unbounded/virtual mosaics).
     pub height: u32,
+    /// Number of bands in the dataset.
     pub band_count: u16,
+    /// Native pixel sample data type.
     pub sample_type: SampleType,
+    /// Dataset nodata sentinel value, if declared in metadata.
     pub nodata: Option<f64>,
+    /// Per-band description strings in 1-based band order (may be empty if unavailable).
     pub band_descriptions: Vec<String>,
 }
 

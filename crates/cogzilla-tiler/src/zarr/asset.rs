@@ -39,15 +39,34 @@ use super::zonal::compute_zarr_mask_stats_for_asset;
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
 #[derive(Debug, Clone)]
 pub struct ZarrOpenOpts {
+    /// Icechunk branch, tag, or snapshot reference to open (default: [`IcechunkRef::Default`]).
     pub icechunk_ref: IcechunkRef,
+    /// Non-spatial dimension selectors in `"dim=value"` or `"dim=start..end"` range syntax
+    /// (default: empty).
     pub sel: Vec<String>,
+    /// Optional 0-based index along the first unpinned non-spatial dimension when not selected
+    /// via `sel` (default: `None`).
     pub bidx_0based: Option<u64>,
+    /// When `true`, decode CF-convention time coordinates so ISO-8601 strings can be used in
+    /// `sel` (default: `false`).
     pub decode_times: bool,
+    /// Optional temporal reduction operator applied across a `sel` time range, e.g. `"mean"`,
+    /// `"min"`, `"max"`, `"theil_sen"` (default: `None`).
     pub temporal_op: Option<String>,
+    /// Optional time unit for temporal trend slopes, e.g. `"day"` or `"year"` (requires
+    /// `temporal_op`; default: `None`).
     pub trend_unit: Option<String>,
+    /// Optional explicit numeric threshold for threshold-based temporal operators
+    /// (default: `None`).
     pub threshold_explicit: Option<f64>,
+    /// Optional candidate data-variable names (e.g. from STAC `cube:variables`) used to
+    /// disambiguate when no explicit variable name is given (default: `None`).
     pub cube_vars_hint: Option<Vec<String>>,
+    /// When `true`, require all non-spatial dimensions to resolve to pinned slice indices at
+    /// open time (default: `false`).
     pub require_pinned: bool,
+    /// When `true`, automatically select the default multiscale pyramid level when no explicit
+    /// group path is provided (default: `false`).
     pub default_multiscale: bool,
     /// Optional Zarr read safety caps resolved once when opening the asset.
     /// When `None`, [`ZarrCaps::from_env`] is read once at open time.
@@ -73,6 +92,8 @@ impl Default for ZarrOpenOpts {
 }
 
 impl ZarrOpenOpts {
+    /// Return options with `decode_times: true` and `require_pinned: true` (all other fields at
+    /// their [`Default`] values).
     pub fn default_pinned() -> Self {
         Self {
             decode_times: true,
@@ -85,25 +106,34 @@ impl ZarrOpenOpts {
 /// Contiguous `(T, C, H, W)` spatiotemporal raster cube for multidimensional Zarr reads.
 #[derive(Debug)]
 pub struct TemporalRasterCube {
+    /// Spatial grid geometry (`width`, `height`, CRS, and affine transform) of each time slice.
     pub geobox: GeoBox,
+    /// Name of the temporal dimension axis in the source Zarr variable (e.g. `"time"`).
     pub time_dimension: String,
+    /// Ordered coordinate values along `time_dimension` (ISO-8601 strings or numeric coordinates).
     pub times: Vec<Value>,
+    /// Number of channels (`C`) per time step.
     pub channels: usize,
     /// Contiguous `(T, C, H, W)` slab of length `times.len() * channels * H * W`.
     pub data: RasterPlanes,
+    /// Pixel validity/alpha mask covering the spatiotemporal cube.
     pub mask: RasterMask,
+    /// Per-channel band metadata aligned with `channels`.
     pub band_meta: Vec<BandMeta>,
 }
 
 impl TemporalRasterCube {
+    /// Number of time steps (`T`) in the cube.
     pub fn time_steps(&self) -> usize {
         self.times.len()
     }
 
+    /// Spatial width (`W`) in pixels.
     pub fn width(&self) -> usize {
         self.geobox.width as usize
     }
 
+    /// Spatial height (`H`) in pixels.
     pub fn height(&self) -> usize {
         self.geobox.height as usize
     }
@@ -115,21 +145,37 @@ impl TemporalRasterCube {
 /// rectilinear tables and 2D curvilinear BVHs are built once per store validator.
 #[derive(Clone)]
 pub struct OpenedZarrAsset<S: ByteStore> {
+    /// Underlying Zarr store adapter backed by `S`.
     pub store: ByteStoreZarrAdapter<S>,
+    /// Shared Zarr hierarchy, chunk, and coordinate-grid caches.
     pub caches: Arc<ZarrCaches>,
+    /// Original store URL or URI passed at open time.
     pub store_url: String,
+    /// Cache validator key (e.g. Icechunk snapshot ID or store ETag/version) for cache invalidation.
     pub validator: String,
+    /// Relative path prefix of the selected array inside the Zarr store.
     pub store_prefix: String,
+    /// Optional Zarr group path within the store hierarchy (`None` for the root group).
     pub group_path: Option<String>,
+    /// Selected data-variable name.
     pub variable: String,
+    /// Parsed Zarr array metadata (shape, chunk grid, codecs, dtype, fill value, attributes).
     pub meta: ArrayMeta,
+    /// Classified spatial (`x_axis`, `y_axis`) and non-spatial dimension layout.
     pub dims: ArrangedDims,
+    /// Resolved `(0-based axis, 0-based index)` slices pinning each non-spatial dimension.
     pub pinned: Vec<(usize, u64)>,
+    /// Optional `valid_min` attribute extracted from array metadata.
     pub valid_min: Option<f64>,
+    /// Optional `valid_max` attribute extracted from array metadata.
     pub valid_max: Option<f64>,
+    /// Native sample data type of the Zarr array.
     pub dtype: SampleType,
+    /// Resolved spatial grid (regular affine, 1D rectilinear, or 2D curvilinear BVH) and CRS.
     pub geo: Arc<ZarrGeo>,
+    /// Asset spatial extent `[min_lon, min_lat, max_lon, max_lat]` in WGS84 degrees (`EPSG:4326`).
     pub wgs84_bounds: [f64; 4],
+    /// Safety caps governing chunk counts and decompressed byte budgets for reads on this asset.
     pub caps: ZarrCaps,
 }
 
@@ -149,6 +195,7 @@ impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
 }
 
 impl<S: ByteStore> OpenedZarrAsset<S> {
+    /// Build summary [`DatasetInfo`] metadata for this opened Zarr variable.
     pub fn dataset_info(&self) -> DatasetInfo {
         DatasetInfo {
             bounds_wgs84: self.wgs84_bounds,
@@ -163,6 +210,7 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
         }
     }
 
+    /// Borrow a [`SelectedVariable`] view over this asset's metadata and dimension layout.
     pub fn selected_variable(&self) -> SelectedVariable<'_> {
         SelectedVariable {
             name: self.variable.clone(),
@@ -320,10 +368,13 @@ pub fn build_zarr_asset_info_value<S: ByteStore>(z: &OpenedZarrAsset<S>) -> Valu
     info
 }
 
+/// Compute the recommended `(minzoom, maxzoom)` tile zoom range for `z` under tile matrix set `tms`.
 pub fn zarr_zoom_range<S: ByteStore>(tms: &TmsDef, z: &OpenedZarrAsset<S>) -> (u8, u8) {
     zoom_range_for_zarr_geo(tms, &z.geo)
 }
 
+/// Return `true` if `z`'s spatial footprint intersects `dst_bounds` (`[min_x, min_y, max_x, max_y]`)
+/// in `dst_crs`.
 pub fn zarr_asset_covers_bbox<S: ByteStore>(
     z: &OpenedZarrAsset<S>,
     dst_crs: &CrsModel,
@@ -537,7 +588,6 @@ pub(super) fn json_to_band_stats(v: &Value) -> BandStats {
     }
 }
 
-/// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
 #[allow(clippy::too_many_arguments)]
 async fn read_asset_window<S: ZarrByteStore>(
     z: &OpenedZarrAsset<S>,
@@ -565,6 +615,7 @@ async fn read_asset_window<S: ZarrByteStore>(
     Ok(wb)
 }
 
+/// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
     gpu: Option<&GpuBackend>,
