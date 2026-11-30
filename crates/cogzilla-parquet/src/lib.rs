@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
-//! Minimal, pure-Rust Apache Parquet reader shared by `#713` (Kerchunk Parquet reference stores)
-//! and `#716` (serverless STAC-GeoParquet catalog).
+//! Minimal, pure-Rust, IO-free Apache Parquet reader and writer.
 //!
 //! Avoids pulling heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
 //! - Ranged footer open (`PAR1` + 4-byte metadata length) via 1-RTT speculative suffix reads
@@ -11,23 +10,42 @@
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), and `MAP<K, V>` (`assets`)
 //!
+//! # Typical read workflow
+//!
+//! 1. Fetch a suffix tail of the file (see [`footer_tail_range`] and [`SPECULATIVE_FOOTER_BYTES`])
+//!    and parse [`FileMetaData`] via [`parse_footer_from_tail`] (or [`parse_footer_with_fetch`]).
+//! 2. Resolve the `[start, end)` byte range for a column with [`FileMetaData::column_byte_range`]
+//!    (or batch multiple columns with [`plan_row_group_leaves`]).
+//! 3. Fetch those bytes and decode with [`decode_column_chunk`] (or [`decode_row_group_leaves`]).
+//!
 //! # Example
 //!
 //! ```
 //! use cogzilla_parquet::writer::{
 //!     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
 //! };
-//! use cogzilla_parquet::{FooterParse, parse_footer_from_tail};
+//! use cogzilla_parquet::{FooterParse, TypedValues, decode_column_chunk, parse_footer_from_tail};
 //!
 //! let cols = [WriteColumn::required(
 //!     "id",
 //!     WriteColumnData::Int64(vec![Some(1), Some(2)]),
 //! )];
 //! let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
+//!
+//! // 1. Parse footer
 //! let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, bytes.len() as u64)? else {
 //!     unreachable!("full buffer contains footer");
 //! };
 //! assert_eq!(meta.num_rows, 2);
+//!
+//! // 2. Locate column byte range
+//! let (start, end) = meta.column_byte_range(0, "id").unwrap();
+//! let leaf = meta.leaf_by_path(&["id"]).unwrap();
+//! let col_meta = meta.column_meta_by_name(0, "id").unwrap();
+//!
+//! // 3. Decode column chunk
+//! let decoded = decode_column_chunk(leaf, col_meta, &bytes[start as usize..end as usize])?;
+//! assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
 //! # Ok::<(), cogzilla_parquet::ParquetError>(())
 //! ```
 
@@ -585,5 +603,49 @@ mod tests {
             st_bool.min_max_bool(&meta.leaves[4], ColumnOrder::TypeDefinedOrder),
             Some((false, true))
         );
+    }
+
+    #[test]
+    fn file_metadata_column_meta_by_name_and_column_byte_range() {
+        use crate::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet};
+
+        let cols = [
+            WriteColumn::required("id", WriteColumnData::Int64(vec![Some(10), Some(20), Some(30)])),
+            WriteColumn::optional(
+                "name",
+                WriteColumnData::Utf8(vec![Some("alpha".into()), None, Some("gamma".into())]),
+            ),
+        ];
+        let bytes = write_parquet(&cols, &ParquetWriterOptions::default()).unwrap();
+        let FooterParse::Complete(meta) =
+            parse_footer_from_tail(&bytes, bytes.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+
+        // Flat column lookup and decode via column_byte_range
+        let cm_id = meta.column_meta_by_name(0, "id").unwrap();
+        let (start, end) = meta.column_byte_range(0, "id").unwrap();
+        assert!(end > start && end <= bytes.len() as u64);
+        let leaf_id = meta.leaf_by_path(&["id"]).unwrap();
+        let dec = decode_column_chunk(leaf_id, cm_id, &bytes[start as usize..end as usize]).unwrap();
+        assert!(matches!(dec.values, TypedValues::Int64(ref v) if v == &[10, 20, 30]));
+
+        // Second column lookup
+        let (s2, e2) = meta.column_byte_range(0, "name").unwrap();
+        assert!(e2 > s2 && s2 >= end);
+
+        // Missing column / out-of-range row group return None
+        assert!(meta.column_meta_by_name(0, "missing").is_none());
+        assert!(meta.column_byte_range(0, "missing").is_none());
+        assert!(meta.column_meta_by_name(1, "id").is_none());
+        assert!(meta.column_byte_range(1, "id").is_none());
+
+        // Dotted nested path fallback (e.g. "bbox.xmin")
+        let mut nested_meta = meta.clone();
+        nested_meta.leaves[0].path = vec!["bbox".into(), "xmin".into()];
+        assert!(nested_meta.column_meta_by_name(0, "bbox.xmin").is_some());
+        assert_eq!(nested_meta.column_byte_range(0, "bbox.xmin"), Some((start, end)));
+        assert!(nested_meta.column_byte_range(0, "bbox.missing").is_none());
     }
 }

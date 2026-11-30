@@ -423,6 +423,44 @@ impl FileMetaData {
         })
     }
 
+    fn leaf_by_name(&self, name: &str) -> Option<&LeafColumn> {
+        if let Some(leaf) = self.leaf_by_path(&[name]) {
+            return Some(leaf);
+        }
+        if name.contains('.') {
+            let parts: Vec<&str> = name.split('.').collect();
+            return self.leaf_by_path(&parts);
+        }
+        None
+    }
+
+    /// Look up the [`ColumnMetaData`] for column `name` in row group `rg_idx`.
+    ///
+    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
+    /// paths (e.g. `"bbox.xmin"`). Returns `None` if `rg_idx` is out of range, no leaf matches
+    /// `name`, or the column chunk has no inline `ColumnMetaData`.
+    pub fn column_meta_by_name(&self, rg_idx: usize, name: &str) -> Option<&ColumnMetaData> {
+        let leaf = self.leaf_by_name(name)?;
+        self.row_groups
+            .get(rg_idx)?
+            .columns
+            .get(leaf.leaf_index)?
+            .meta_data
+            .as_ref()
+    }
+
+    /// Return the `[start, end)` byte range needed to read all pages (dictionary + data) of
+    /// column `name` in row group `rg_idx`.
+    ///
+    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
+    /// paths (e.g. `"bbox.xmin"`). Returns `None` if the row group or column is missing or its
+    /// offset/length metadata is invalid.
+    pub fn column_byte_range(&self, rg_idx: usize, name: &str) -> Option<(u64, u64)> {
+        self.column_meta_by_name(rg_idx, name)?
+            .byte_range(u64::MAX)
+            .ok()
+    }
+
     /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring `FileMetaData.column_orders`
     /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
     /// `Undefined` when `column_orders` was omitted by the writer.
