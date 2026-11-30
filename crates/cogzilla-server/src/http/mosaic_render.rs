@@ -25,7 +25,7 @@ pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<ParsedQuery, EngineE
 }
 
 pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
-    render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await.map_err(Into::into)
+    render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await
 }
 
 pub(super) fn paint_selected(
@@ -92,8 +92,8 @@ pub(super) async fn render_mosaic_scenes_styled(
     render_ops::render_mosaic_scenes_styled(
         &engine.tiler, scenes, treq, &opts, first_has_colormap, first_on_one_grid, failed_out,
         |b, cogs| apply_unscale_cogs(b, cogs, None),
-        |cog, b| resolve_custom_lut(pq, cog, b).map_err(crate::stac::engine_err_to_tiler),
+        |cog, b| resolve_custom_lut(pq, cog, b),
         |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),
-        |sel, px, b, lut| paint_selected(sel, px, b, pq, lut).map_err(crate::stac::engine_err_to_tiler),
-    ).await.map_err(Into::into)
+        |sel, px, b, lut| paint_selected(sel, px, b, pq, lut),
+    ).await
 }

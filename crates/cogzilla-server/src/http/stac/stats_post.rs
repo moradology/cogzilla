@@ -134,7 +134,7 @@ where
                 pq_c.max_size, pq_c.width, pq_c.height, pq_c.resample, pq_c.nodata, pq_c.unscale,
                 pq_c.area_weighted, pq_c.asset_as_band, &pq_c.bidx, &stats_opts, &ortho_c,
                 |b| apply_unscale_cogs(b, &assets_c, slots_c.as_deref()),
-            ).await.map_err(EngineError::from)
+            ).await
         }
     });
 

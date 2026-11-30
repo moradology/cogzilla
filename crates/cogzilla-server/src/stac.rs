@@ -2,17 +2,16 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_tiler::stac::native_assets::{
-    NativeOpenedZarrAsset, finalize_multi_epoch_expr_native, load_stac_item_cached,
-    open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
+    NativeOpenedZarrAsset, open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
 };
-use dashmap::DashMap;
 
 pub(crate) use cogzilla_tiler::stac::native_assets::{
     NativeResolvedAssets as ResolvedAssets, NativeStacAsset as StacRasterAsset,
+    finalize_multi_epoch_expr_native as finalize_multi_epoch_expr,
 };
+pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
 pub use cogzilla_tiler::stac::{
     AVAILABLE_COLORMAPS, AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode,
     MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta,
@@ -49,32 +48,17 @@ impl StacSource {
     pub async fn load_epochs(&self, engine: &TileEngine) -> Result<Vec<Arc<StacItem>>, EngineError> {
         match self {
             StacSource::Item(item) => Ok(vec![item.clone()]),
-            StacSource::Urls(urls) => cogzilla_tiler::stac::route_ops::load_stac_urls_cached(&engine.stac_cache, &engine.store, urls).await.map_err(Into::into),
+            StacSource::Urls(urls) => cogzilla_tiler::stac::route_ops::load_stac_urls_cached(&engine.stac_cache, &engine.store, urls).await,
         }
     }
 }
 
-pub async fn load_stac_item(cache: &DashMap<String, Arc<StacItem>, ahash::RandomState>, store: &cogzilla_io::CogStore, uri: &str) -> Result<Arc<StacItem>, EngineError> {
-    load_stac_item_cached(cache, store, uri).await.map_err(Into::into)
-}
-pub fn select_stac_asset_names(item: &StacItem, requested_assets: &[String], expr_raw: Option<&str>) -> Result<Vec<String>, EngineError> {
-    cogzilla_tiler::stac::select_stac_asset_names(item, requested_assets, expr_raw).map_err(Into::into)
-}
-pub(crate) fn rewrite_stac_expr(expr: &str, names: &[String]) -> Result<String, EngineError> {
-    cogzilla_tiler::stac::rewrite_stac_expr(expr, names).map_err(Into::into)
-}
-
-pub(crate) fn engine_err_to_tiler(err: EngineError) -> cogzilla_tiler::TilerError {
-    use cogzilla_tiler::TilerError as T;
-    match err {
-        EngineError::Io(e) => T::Io(e), EngineError::Proj(e) => T::Proj(e),
-        EngineError::BadRequest(m) => T::BadRequest(m), EngineError::PayloadTooLarge(m) => T::PayloadTooLarge(m),
-        EngineError::RequestTimeout(m) => T::RequestTimeout(m), EngineError::NotFound(m) => T::NotFound(m),
-        EngineError::NotImplemented(m) => T::NotImplemented(m), EngineError::BadGateway(m) => T::BadGateway(m),
-        EngineError::NoContent => T::NoContent, EngineError::MethodNotAllowed(m) => T::MethodNotAllowed(m),
-        EngineError::Shared(inner) => T::BadGateway(inner.to_string()),
-    }
-}
+pub use cogzilla_tiler::stac::{
+    get_colormap_image, get_colormap_json, get_colormap_png, select_stac_asset_names,
+};
+pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
+#[cfg(feature = "pgstac")]
+pub(crate) use cogzilla_tiler::stac::inspect_temporal_window_expr;
 
 #[allow(clippy::too_many_arguments)]
 async fn open_server_zarr(
@@ -83,7 +67,7 @@ async fn open_server_zarr(
 ) -> Result<Arc<NativeOpenedZarrAsset>, cogzilla_tiler::TilerError> {
     crate::http::zarr::open_zarr_asset(
         &store, &href, v.as_deref(), g.as_deref(), &sel, bidx, decode_times, cube_hint.as_deref(), require_pinned,
-    ).await.map_err(engine_err_to_tiler)
+    ).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,7 +79,7 @@ pub(crate) async fn resolve_stac_assets_poly(
     resolve_stac_assets_with_zarr(
         &engine.store, item, requested_assets, slot_zarr_opts, top_variable, top_group, top_sel,
         decode_times, expr_raw, nodata, require_pinned, open_server_zarr,
-    ).await.map_err(Into::into)
+    ).await
 }
 
 pub async fn resolve_stac_assets(
@@ -118,7 +102,7 @@ pub(crate) fn plan_multi_epoch_stac(
         name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
         variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
     }).collect();
-    cogzilla_tiler::stac::plan_multi_epoch_stac(items, &specs, asset_bidx_by_name, expr_raw, top_bidx).map_err(Into::into)
+    cogzilla_tiler::stac::plan_multi_epoch_stac(items, &specs, asset_bidx_by_name, expr_raw, top_bidx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -129,7 +113,7 @@ pub(crate) async fn open_multi_epoch_assets(
 ) -> Result<ResolvedAssets, EngineError> {
     open_multi_epoch_assets_with_zarr(
         &engine.store, items, plan, top_variable, top_group, top_sel, decode_times, nodata, require_pinned, open_server_zarr,
-    ).await.map_err(Into::into)
+    ).await
 }
 
 pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_assets: &[StacRasterAsset], asset_as_band: bool) -> Vec<usize> {
@@ -137,20 +121,5 @@ pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_asset
     cogzilla_tiler::stac::multi_epoch_slot_epochs(plan, &tiler_assets, asset_as_band)
 }
 
-pub(crate) fn finalize_multi_epoch_expr(
-    items: &[Arc<StacItem>], plan: &MultiEpochPlan, assets: Vec<StacRasterAsset>,
-    expr_raw: Option<&str>, asset_as_band: bool,
-) -> Result<(Vec<StacRasterAsset>, Option<Vec<u16>>, Option<String>, Vec<String>), EngineError> {
-    finalize_multi_epoch_expr_native(items, plan, assets, expr_raw, asset_as_band).map_err(Into::into)
-}
-
-#[cfg(feature = "pgstac")]
-pub(crate) fn inspect_temporal_window_expr(expr: &str, n_epochs: usize) -> Result<(EpochFootprintMode, Vec<usize>), EngineError> {
-    cogzilla_tiler::stac::inspect_temporal_window_expr(expr, n_epochs).map_err(Into::into)
-}
-
-pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, EngineError> { cogzilla_tiler::stac::get_colormap_json(id).map_err(Into::into) }
-pub fn get_colormap_png(id: &str, vertical: bool, width: Option<u32>, height: Option<u32>) -> Result<Bytes, EngineError> { cogzilla_tiler::stac::get_colormap_png(id, vertical, width, height).map_err(Into::into) }
-pub fn get_colormap_image(id: &str, format: cogzilla_kernel::OutputFormat, vertical: bool, width: Option<u32>, height: Option<u32>) -> Result<Bytes, EngineError> { cogzilla_tiler::stac::get_colormap_image(id, format, vertical, width, height).map_err(Into::into) }
 pub fn list_tms_json(host: &str) -> serde_json::Value { cogzilla_tms::list_all_tms_json(host) }
 pub fn get_tms_json(id: &str) -> Result<serde_json::Value, EngineError> { Ok(cogzilla_tms::get_tms_def_json(id)?) }

@@ -211,10 +211,12 @@ where
             Err(e) => Err(e),
         },
         (Method::GET, ["contours"]) => handle_get_contours(engine, &q, raw_query, if_none_match).await,
-        (Method::POST, ["points"]) => handle_post_points(io, &q, post_body.unwrap_or_default()).await,
+        (Method::POST, ["points"]) => {
+            return finish_engine_resp(handle_post_points(io, &q, post_body.unwrap_or_default()).await, false);
+        }
         (_, ["points"]) => return super::super::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
-            handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await
+            return finish_engine_resp(handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await, false);
         }
         (_, ["profile"]) => return super::super::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {

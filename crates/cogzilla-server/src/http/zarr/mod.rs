@@ -121,25 +121,3 @@ pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     append_vary_accept(resp.headers_mut());
     resp
 }
-
-pub(super) fn zarr_err_to_engine_err(err: ZarrError) -> crate::engine::EngineError {
-    use crate::engine::EngineError;
-    if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
-        server_zarr_caches().record_cap_refusal();
-    }
-    match classify_zarr_error(&err) {
-        super::HttpErrorClass::NotFound => EngineError::NotFound(err.to_string()),
-        super::HttpErrorClass::Forbidden => {
-            EngineError::Io(cogzilla_io::IoError::Forbidden(err.to_string()))
-        }
-        super::HttpErrorClass::NotImplemented => EngineError::NotImplemented(err.to_string()),
-        super::HttpErrorClass::UpstreamFault => EngineError::BadGateway(err.to_string()),
-        super::HttpErrorClass::UpstreamTimeout => EngineError::Io(cogzilla_io::IoError::HttpStatus {
-            status: 504,
-            url: err.to_string(),
-        }),
-        super::HttpErrorClass::ClientFault | super::HttpErrorClass::Internal => {
-            EngineError::BadRequest(err.to_string())
-        }
-    }
-}

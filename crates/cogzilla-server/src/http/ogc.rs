@@ -233,7 +233,6 @@ pub(super) fn build_tile_request_for_tms(
         source_cog,
         typed_arrays,
     )
-    .map_err(Into::into)
 }
 
 fn stats_view(pq: &ParsedQuery) -> core_ogc::StatsQueryView<'_> {
@@ -265,7 +264,7 @@ pub(super) fn compile_stats_parts(
     read: Option<cogzilla_raster::SampleType>,
 ) -> Result<(Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>), EngineError> {
     let view = stats_view(pq);
-    core_ogc::compile_stats_parts(&view, parts, read).map_err(Into::into)
+    core_ogc::compile_stats_parts(&view, parts, read)
 }
 
 pub(super) fn build_stats_options(
@@ -283,13 +282,6 @@ pub(super) fn build_stats_options_with_bands(
 ) -> Result<StatsOptions, EngineError> {
     let view = stats_view(pq);
     core_ogc::build_stats_options_with_bands(&view, allow_expr, default_bands, read)
-        .map_err(Into::into)
 }
 
-pub(super) fn apply_point_filters(
-    pt: &mut serde_json::Value,
-    expr_raw: Option<&str>,
-    bidx: &[u16],
-) -> Result<(), EngineError> {
-    core_ogc::apply_point_filters(pt, expr_raw, bidx).map_err(Into::into)
-}
+pub(super) use core_ogc::apply_point_filters;

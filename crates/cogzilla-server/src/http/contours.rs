@@ -8,14 +8,12 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_tiler::contours::{
-    self as tiler_contours, decode_scalar_f32_bytes, encode_pixel_center_contours,
-    extract_cog_contours, extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox,
-    resolve_contours_route_format,
+    decode_scalar_f32_bytes, encode_pixel_center_contours, extract_cog_contours,
+    extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox, resolve_contours_route_format,
 };
 use cogzilla_tiler::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
 };
-use cogzilla_tms::TmsDef;
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
@@ -26,14 +24,15 @@ use super::{
     widest_sample_type,
 };
 
-pub(super) use cogzilla_tiler::contours::VectorTilePlan;
+pub(super) use cogzilla_tiler::contours::{
+    VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
+};
 
 pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
     if let Some(msg) = pq.algorithm_error.as_deref() {
         return Err(EngineError::BadRequest(msg.to_string()));
     }
     ContourExtractSpec::from_opts(pq.contour_increment_f64, pq.contour_minz_f64, pq.contour_maxz_f64)
-        .map_err(Into::into)
 }
 
 pub(super) fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {
@@ -44,35 +43,6 @@ pub(super) fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> Resa
     } else {
         ResampleMode::Bilinear
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_vector_tile_plan(
-    tms_def: &TmsDef,
-    tms_name: &str,
-    coord: TileCoord,
-    base_ts: u32,
-    algorithm: Option<&str>,
-    spec: ContourExtractSpec,
-    resample: ResampleMode,
-    has_explicit_buffer: bool,
-    raw_buffer: f32,
-    fmt: VectorTileFormat,
-) -> Result<VectorTilePlan, EngineError> {
-    tiler_contours::build_vector_tile_plan(
-        tms_def, tms_name, coord, base_ts, algorithm, spec, resample, has_explicit_buffer, raw_buffer, fmt,
-    )
-    .map_err(Into::into)
-}
-
-pub(super) fn encode_vector_tile_bytes(
-    plan: &VectorTilePlan,
-    values: Vec<f64>,
-    grid_crs: &CrsModel,
-    dst_crs: &CrsModel,
-    fmt: VectorTileFormat,
-) -> Result<(Bytes, &'static str), EngineError> {
-    tiler_contours::encode_vector_tile_bytes(plan, values, grid_crs, dst_crs, fmt).map_err(Into::into)
 }
 
 fn parse_contours_request(
@@ -222,7 +192,7 @@ async fn render_stac_scalar_f32(
         engine, &stac.cogs, stac.slot_bands.as_deref(), bbox, crs, false, w, h, None,
         &bands, resample, OutputFormat::RawF32, stac.pq.nodata, None, None, true, stac.pq.unscale, ortho,
     ).await?;
-    decode_scalar_f32_bytes(&raw, w, h, label).map_err(Into::into)
+    decode_scalar_f32_bytes(&raw, w, h, label)
 }
 
 /// `GET /cog/contours`
@@ -234,7 +204,7 @@ pub(super) async fn handle_cog_contours(engine: &Arc<TileEngine>, pq: &ParsedQue
     extract_cog_contours(
         &engine.tiler, &cogs, dst_bbox, &dst_crs, out_w, out_h, &bands,
         vector_resample(pq, mode), pq.nodata, pq.unscale, &pq.ortho_options(), mode, &spec, fmt,
-    ).await.map_err(Into::into)
+    ).await
 }
 
 /// `GET /stac/contours`
@@ -248,7 +218,7 @@ pub(super) async fn handle_stac_contours(
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
     let values = render_stac_scalar_f32(engine, &stac, dst_bbox, &dst_crs, out_w, out_h, vector_resample(&stac.pq, mode), &ortho, "STAC scalar contour").await?;
-    encode_pixel_center_contours(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt).map_err(Into::into)
+    encode_pixel_center_contours(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt)
 }
 
 /// `GET /cog/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`
@@ -266,7 +236,7 @@ pub(super) async fn handle_cog_vector_tile(
     extract_cog_vector_tile(
         &engine.tiler, &cogs, tms, coord, &plan, &tms_crs, &dst_crs, &bands,
         pq.nodata, pq.unscale, &pq.ortho_options(), fmt,
-    ).await.map_err(Into::into)
+    ).await
 }
 
 /// `GET /stac/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`

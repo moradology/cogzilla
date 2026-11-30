@@ -152,7 +152,6 @@ async fn composite_pg_windows_raster(
         |req, st| reads_whole_numbers(pq.unscale, req, st),
     )
     .await
-    .map_err(EngineError::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,7 +220,7 @@ async fn handle_temporal_point(
     let (values, band_names, band_descriptions, used) = composite_windows_point(
         &ctx.engine.tiler, &windows, &rw.query.assets, &rw.asset_names, rw.query.asset_as_band,
         &rw.expr_raw, rw.query.quality_expr.as_deref(), pq.nodata, pq.unscale, lon, lat, rw.mode, MAX_SCENES_PER_TILE,
-    ).await.map_err(|e| engine_error(&e.into()))?;
+    ).await.map_err(|e| engine_error(&e))?;
     let mut resp = json_resp(StatusCode::OK, &json!({ "coordinates": [x, y], "values": values, "band_names": band_names, "band_descriptions": band_descriptions }));
     attach_x_assets(&mut resp, &used);
     Ok(resp)
@@ -241,7 +240,7 @@ async fn handle_temporal_tile(
     if let Some(r) = format_error(Some(ext)) { return Err(r); }
     let side = scale.map_or(pq.tile_size, |s| s * 256);
     let Some(tg) = resolve_temporal_tile_geom(tms_def, zs, xs, y, pq.buffer, side, crate::http::web_mercator_buffered_3857_bbox)
-        .map_err(|e| match e { Ok(n) => invalid_param("path", n, "Input should be a valid integer"), Err(te) => engine_error(&te.into()) })?
+        .map_err(|e| match e { Ok(n) => invalid_param("path", n, "Input should be a valid integer"), Err(te) => engine_error(&te) })?
     else { return Ok(no_content()); };
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
     let per_win = query_window_items(pg, &rw, &tg.geom, rw.query.limits, tile_grid(scale, &pq), rw.query.lookup).await?;

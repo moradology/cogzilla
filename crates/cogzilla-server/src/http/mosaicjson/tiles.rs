@@ -18,7 +18,7 @@ fn handle_empty_mosaic_tile(
     fmt: OutputFormat, ct: &'static str, auto_fmt: bool, out_dim: u32, bbox: [f64; 4], epsg: u16,
     bands: &BandRequest, pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    if !empty_as_200 { return Err(empty_mosaic_tile_error(mosaic, tms, tile.z, tile.x, tile.y, tile_wgs).into()); }
+    if !empty_as_200 { return Err(empty_mosaic_tile_error(mosaic, tms, tile.z, tile.x, tile.y, tile_wgs)); }
     if auto_fmt {
         let raw = cogzilla_kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3);
         return Ok(encode_auto_image(out_dim as usize, out_dim as usize, &raw, pq.jpeg_quality, pq.return_mask));
@@ -146,7 +146,7 @@ where
             let (eng, mosaic_c, opts, pq_c) = (Arc::clone(&eng_m), Arc::clone(&mosaic_m), opts_m.clone(), Arc::clone(&pq_m));
             async move {
                 if mask.is_empty() {
-                    return compute_mosaic_empty_mask_stats(&eng.tiler, &mosaic_c, &filter_params_from_pq(&pq_c), &mask, pq_c.max_size, pq_c.unscale, pq_c.nodata, &opts).await.map_err(Into::into);
+                    return compute_mosaic_empty_mask_stats(&eng.tiler, &mosaic_c, &filter_params_from_pq(&pq_c), &mask, pq_c.max_size, pq_c.unscale, pq_c.nodata, &opts).await;
                 }
                 let (_, scenes) = query_scenes_wgs84(&mosaic_c, bbox, &pq_c, None).await?;
                 match compute_mosaic_scenes_statistics_with_fold(&eng, &scenes, bbox, Some(&mask), &pq_c, &opts).await {

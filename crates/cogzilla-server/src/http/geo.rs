@@ -5,7 +5,10 @@ use cogzilla_proj::{CrsModel, TileCoord};
 use crate::engine::{EngineError, TileEngine};
 
 pub(crate) use cogzilla_tiler::geo::parse_coord_crs_with_epsg;
-pub(super) use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
+pub(super) use cogzilla_tiler::geo::{
+    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, normalize_render_bbox,
+    reproject_wgs84_bounds,
+};
 #[cfg(test)]
 pub(super) use cogzilla_tiler::geo::{
     cog_standard_epsg, native_bbox_dims_in_crs, wgs84_bboxes_intersect,
@@ -17,36 +20,6 @@ pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), EngineError> {
     cogzilla_tiler::geo::dataset_native_crs_and_bounds_with_ortho(&engine.tiler, cog, ortho)
-        .map_err(Into::into)
-}
-
-pub(super) fn reproject_wgs84_bounds(
-    wgs84: [f64; 4],
-    dst: &CrsModel,
-) -> Result<[f64; 4], EngineError> {
-    cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84, dst).map_err(Into::into)
-}
-
-pub(super) fn normalize_render_bbox(
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-) -> Result<[f64; 4], EngineError> {
-    cogzilla_tiler::geo::normalize_render_bbox(bbox, dst_crs).map_err(Into::into)
-}
-
-pub(super) fn coord_to_lonlat(
-    x: f64,
-    y: f64,
-    coord_crs: Option<&CrsModel>,
-) -> Result<(f64, f64), EngineError> {
-    cogzilla_tiler::geo::coord_to_lonlat(x, y, coord_crs).map_err(Into::into)
-}
-
-pub(super) fn bbox_to_wgs84(
-    bbox: [f64; 4],
-    coord_crs: Option<&CrsModel>,
-) -> Result<[f64; 4], EngineError> {
-    cogzilla_tiler::geo::bbox_to_wgs84(bbox, coord_crs).map_err(Into::into)
 }
 
 pub(super) fn tile_intersects_cog_with_ortho(
@@ -67,5 +40,4 @@ pub(super) fn tile_intersects_cog_with_ortho(
         tile_size,
         ortho,
     )
-    .map_err(Into::into)
 }

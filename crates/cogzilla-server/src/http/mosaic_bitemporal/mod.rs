@@ -34,14 +34,14 @@ use super::{
 
 pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, raw_query: &str) -> Result<Arc<dyn SceneCatalog>, EngineError> {
     let opts = super::mosaicjson::geoparquet_opts_from_query(raw_query);
-    resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await.map_err(Into::into)
+    resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await
 }
 
 pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, EngineError> {
     let raw = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
         pq.has_percentile_rescale(), pq.expr_raw.is_some(), raw, pq.pixel_selection,
-    ).map_err(Into::into)
+    )
 }
 
 pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpts<'_>, EngineError> {
@@ -79,7 +79,7 @@ pub(super) async fn render_temporal_mosaic_tile(
 ) -> Resp {
     let windows = match parse_window_specs(pq) { Ok(w) => w, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
     let plan = match prepare_temporal_tile_plan(catalog.as_ref(), &windows, tms, z, x, y, sc, pq.tile_size, pq.buffer).await {
-        Ok(p) => p, Err(e) => return to_http_response(engine, Err(e.into()), if_none_match),
+        Ok(p) => p, Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
     let _ = engine.store.ensure_uris_fresh(&plan.all_urls).await;
     engine.sync_tile_cache_epoch();

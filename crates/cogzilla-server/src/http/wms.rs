@@ -1,7 +1,6 @@
 //! OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` handler.
 
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
 
 use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_with_ortho;
@@ -13,16 +12,7 @@ use super::{
     wrap_geotiff_fmt,
 };
 
-pub(super) use cogzilla_tiler::server_core::wms::build_wms_capabilities;
-
-pub(super) fn parse_wms_format(
-    raw: Option<&str>,
-    webp_quality: Option<f32>,
-    jpeg_quality: u8,
-) -> Result<(OutputFormat, &'static str), EngineError> {
-    cogzilla_tiler::server_core::wms::parse_wms_format(raw, webp_quality, jpeg_quality)
-        .map_err(Into::into)
-}
+pub(super) use cogzilla_tiler::server_core::wms::{build_wms_capabilities, parse_wms_format};
 
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
 pub(super) async fn handle_cog_wms(

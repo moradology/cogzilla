@@ -120,7 +120,7 @@ pub(super) fn build_band_request(
     sample_type: cogzilla_raster::SampleType,
 ) -> Result<BandRequest, EngineError> {
     let bq = to_band_query(pq);
-    core_band::build_band_request(&bq, default_bands, sample_type).map_err(Into::into)
+    core_band::build_band_request(&bq, default_bands, sample_type)
 }
 
 pub(super) fn resolve_resample(

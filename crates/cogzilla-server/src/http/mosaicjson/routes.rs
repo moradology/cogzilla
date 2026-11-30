@@ -44,7 +44,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     let Some(("WebMercatorQuad", _, _, _, Some(z), Some(x), Some((y, sc, ext)))) = parsed else {
         return to_http_response(engine, Err(EngineError::BadRequest("invalid /mosaic/tiles coordinate path".into())), if_none_match);
     };
-    if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e.into()), if_none_match); }
+    if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e), if_none_match); }
     if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
         engine.sync_tile_cache_epoch();
         if !matches!(e.root(), cogzilla_io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound) {

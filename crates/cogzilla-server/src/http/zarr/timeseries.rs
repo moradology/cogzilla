@@ -19,7 +19,7 @@ use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::point_batch::{PointResample, normalize_batch_coords};
 
 use super::query::{ZarrQuery, open_zarr_ctx, resolve_temporal_axis_and_slices};
-use super::{server_zarr_caches, zarr_err_to_engine_err};
+use super::server_zarr_caches;
 
 fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), EngineError> {
     if q.zp.temporal_op.is_some() {
@@ -63,19 +63,15 @@ pub(super) async fn handle_get_timeseries_point(
 ) -> Result<super::super::Resp, EngineError> {
     validate_timeseries_query(q)?;
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
-    let (px, py) = parse_lon_lat_pair(coords, "/zarr/timeseries/{lon},{lat}").map_err(zarr_err_to_engine_err)?;
+    let (px, py) = parse_lon_lat_pair(coords, "/zarr/timeseries/{lon},{lat}")?;
     let mode = PointResample::from_mode(q.zp.resample)?;
 
-    let ctx = open_zarr_ctx(&engine.store, q, true).await.map_err(zarr_err_to_engine_err)?;
+    let ctx = open_zarr_ctx(&engine.store, q, true).await?;
     let (store, hierarchy, geo, group_path) = (ctx.store, ctx.hierarchy, ctx.geo, ctx.group_path);
-    let sel_var = cogzilla_zarr::select_variable(&hierarchy, group_path.as_deref(), q.zp.variable.as_deref())
-        .map_err(zarr_err_to_engine_err)?;
-    let group = hierarchy.group(group_path.as_deref()).map_err(zarr_err_to_engine_err)?;
-    let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
-    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)
-        .map_err(zarr_err_to_engine_err)?;
+    let sel_var = cogzilla_zarr::select_variable(&hierarchy, group_path.as_deref(), q.zp.variable.as_deref())?;
+    let group = hierarchy.group(group_path.as_deref())?;
+    let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false).await?;
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)?;
     let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
     let out = run_point_timeseries(
         Arc::clone(server_zarr_caches()), store_arc, &sel_var, &geo, plan,
@@ -103,14 +99,11 @@ pub(super) async fn handle_post_timeseries(
     let body_json: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
 
-    let ctx = open_zarr_ctx(&engine.store, q, true).await.map_err(zarr_err_to_engine_err)?;
+    let ctx = open_zarr_ctx(&engine.store, q, true).await?;
     let (store, hierarchy, geo, group_path) = (ctx.store, ctx.hierarchy, ctx.geo, ctx.group_path);
-    let sel_var = cogzilla_zarr::select_variable(&hierarchy, group_path.as_deref(), q.zp.variable.as_deref())
-        .map_err(zarr_err_to_engine_err)?;
-    let group = hierarchy.group(group_path.as_deref()).map_err(zarr_err_to_engine_err)?;
-    let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let sel_var = cogzilla_zarr::select_variable(&hierarchy, group_path.as_deref(), q.zp.variable.as_deref())?;
+    let group = hierarchy.group(group_path.as_deref())?;
+    let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false).await?;
     let coord_crs_model = q
         .coord_crs
         .map(|code| {
@@ -118,8 +111,7 @@ pub(super) async fn handle_post_timeseries(
                 .map_err(|e| EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}")))
         })
         .transpose()?;
-    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)
-        .map_err(zarr_err_to_engine_err)?;
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)?;
     let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
 
     let out = if is_points_geojson(&body_json) {

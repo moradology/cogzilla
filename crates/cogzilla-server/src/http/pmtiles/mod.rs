@@ -28,7 +28,7 @@ use super::html::append_vary_accept;
 use super::query::{ParsedQuery, PmTilesParams};
 use super::{
     GEOTIFF_CONTENT_TYPE, apply_point_filters, apply_tilejson_overrides, attach_tile_geo_headers,
-    build_band_request, cache_control_header, etag_matches, geotiff_render_format, json_error_resp,
+    build_band_request, cache_control_header, etag_matches, geotiff_render_format,
     parse_ext_format, parse_point_coord, parse_u8_like, parse_u32_like, parse_y_scale_ext,
     percent_decode, plain_resp, reproject_wgs84_bounds, wrap_geotiff_fmt,
 };
@@ -42,67 +42,11 @@ pub(crate) use cogzilla_tiler::pmtiles::{
 // ============================================================================
 
 fn pmtiles_error_to_response(err: &TilerError) -> super::Resp {
-    match err {
-        TilerError::NoContent => Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(super::RespBody::empty())
-            .unwrap(),
-        TilerError::BadRequest(msg) => json_error_resp(StatusCode::BAD_REQUEST, msg),
-        TilerError::NotFound(msg) => json_error_resp(StatusCode::NOT_FOUND, msg),
-        TilerError::NotImplemented(msg) => {
-            let mut r = json_error_resp(StatusCode::NOT_IMPLEMENTED, msg);
-            append_vary_accept(r.headers_mut());
-            r
-        }
-        TilerError::BadGateway(msg) => json_error_resp(StatusCode::BAD_GATEWAY, msg),
-        TilerError::Io(io_e) => super::error_to_http_response(&EngineError::Io(
-            clone_io_error_for_engine(io_e),
-        )),
-        other => json_error_resp(StatusCode::BAD_REQUEST, &other.to_string()),
+    let mut r = super::error_to_http_response(err);
+    if r.status() == StatusCode::NOT_IMPLEMENTED {
+        append_vary_accept(r.headers_mut());
     }
-}
-
-fn clone_io_error_for_engine(e: &IoError) -> IoError {
-    match e.root() {
-        IoError::Forbidden(u) => IoError::Forbidden(u.clone()),
-        IoError::HttpStatus { status, url } => IoError::HttpStatus {
-            status: *status,
-            url: url.clone(),
-        },
-        IoError::InvalidUri(u) => IoError::InvalidUri(u.clone()),
-        IoError::RangeNotSupported { url } => IoError::RangeNotSupported { url: url.clone() },
-        IoError::SourceChanged { url } => IoError::SourceChanged { url: url.clone() },
-        IoError::ResponseTooLarge { limit, actual } => IoError::ResponseTooLarge {
-            limit: *limit,
-            actual: *actual,
-        },
-        IoError::Fs(fs_e) if fs_e.kind() == std::io::ErrorKind::NotFound => IoError::Fs(
-            std::io::Error::new(std::io::ErrorKind::NotFound, fs_e.to_string()),
-        ),
-        other => IoError::Fs(std::io::Error::other(other.to_string())),
-    }
-}
-
-fn engine_err_to_tiler_err(err: EngineError) -> TilerError {
-    match err {
-        EngineError::NoContent => TilerError::NoContent,
-        EngineError::BadRequest(m) => TilerError::BadRequest(m),
-        EngineError::NotFound(m) => TilerError::NotFound(m),
-        EngineError::NotImplemented(m) => TilerError::NotImplemented(m),
-        EngineError::BadGateway(m) => TilerError::BadGateway(m),
-        EngineError::Io(e) => TilerError::Io(e),
-        EngineError::Shared(inner) => match inner.as_ref() {
-            EngineError::NoContent => TilerError::NoContent,
-            EngineError::BadRequest(m) => TilerError::BadRequest(m.clone()),
-            EngineError::NotFound(m) => TilerError::NotFound(m.clone()),
-            EngineError::NotImplemented(m) => TilerError::NotImplemented(m.clone()),
-            EngineError::BadGateway(m) => TilerError::BadGateway(m.clone()),
-            EngineError::Io(e) => TilerError::Io(clone_io_error_for_engine(e)),
-            other => TilerError::BadRequest(other.to_string()),
-        },
-        other => TilerError::BadRequest(other.to_string()),
-    }
+    r
 }
 
 fn finalize_pmtiles_output(

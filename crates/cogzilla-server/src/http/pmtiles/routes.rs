@@ -83,7 +83,7 @@ async fn handle_info(
     let wgs84 = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let (bounds, crs_uri) = if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
         (
-            reproject_wgs84_bounds(wgs84, dst).map_err(engine_err_to_tiler_err)?,
+            reproject_wgs84_bounds(wgs84, dst)?,
             format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"),
         )
     } else {
@@ -131,7 +131,7 @@ async fn handle_bounds(
     let meta = archive.metadata().await?;
     let wgs84 = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let bounds = if let Some((ref dst, _)) = pq.bounds_crs {
-        reproject_wgs84_bounds(wgs84, dst).map_err(engine_err_to_tiler_err)?
+        reproject_wgs84_bounds(wgs84, dst)?
     } else {
         wgs84
     };
@@ -254,7 +254,7 @@ async fn handle_point(
         "band_descriptions": ["elevation_m"],
         "zoom": sample.zoom,
     });
-    apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx).map_err(engine_err_to_tiler_err)?;
+    apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
     Ok(json_ok(&pt, "application/json"))
 }
 
@@ -315,8 +315,7 @@ fn finish_cached_tile(
             attach_tile_geo_headers(&mut resp, tms_id, z, x, y, scale_opt, pq);
             Ok(resp)
         }
-        Err(EngineError::NoContent) => Err(TilerError::NoContent),
-        Err(e) => Err(engine_err_to_tiler_err(e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -387,8 +386,7 @@ async fn handle_tile(
             .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
         let rendered = engine.tile_cache.get_or_render(cache_key, || async {
             let bytes = fetch_passthrough_tile_with_retry(&engine.store, url, &archive, z, x, y)
-                .await
-                .map_err(EngineError::from)?;
+                .await?;
             engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
             Ok((bytes, ct))
         }).await;
@@ -413,7 +411,7 @@ async fn handle_tile(
 
     let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
     let (base_fmt, content_type) =
-        parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality).map_err(engine_err_to_tiler_err)?;
+        parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
     let use_terrain_decode = terrain_encoding.is_some()
         && (pq.algorithm.is_some()
             || !pq.rescale.is_empty()
@@ -423,7 +421,7 @@ async fn handle_tile(
             || matches!(base_fmt, OutputFormat::RawF32 | OutputFormat::Npy)
             || content_type == GEOTIFF_CONTENT_TYPE);
 
-    let color_formula = pq.parse_color_formula().map_err(engine_err_to_tiler_err)?;
+    let color_formula = pq.parse_color_formula()?;
     let custom_cmap = pq
         .custom_colormap_json
         .as_deref()
@@ -455,13 +453,12 @@ async fn handle_tile(
             let out = render_pmtiles_decoded(
                 engine.gpu.as_deref(), &engine.stats, &arch, params,
                 |data_bands, sample_type| {
-                    let bands = build_band_request(pq, data_bands, sample_type).map_err(engine_err_to_tiler_err)?;
+                    let bands = build_band_request(pq, data_bands, sample_type)?;
                     let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &bands, sample_type, false);
                     Ok((bands, eff_fmt))
                 },
             )
-            .await
-            .map_err(EngineError::from)?;
+            .await?;
             let final_bytes = finalize_pmtiles_output(
                 out.raw_bytes, content_type, out.eff_fmt, out.out_dim, out.bbox_3857,
                 pq.return_mask, pq.geotiff_write_options(),

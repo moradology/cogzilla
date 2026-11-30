@@ -78,10 +78,10 @@ pub(super) async fn compute_epochs_wgs84_bounds(
             let (_, resolved, _) = resolve_stac_assets_poly(
                 engine, &item, &names, &slot_opts, pq.zarr_variable.as_deref(),
                 pq.zarr_group.as_deref(), &pq.zarr_sel, pq.zarr_decode_times, None, None, false,
-            ).await.map_err(crate::stac::engine_err_to_tiler)?;
+            ).await?;
             Ok(resolved.as_polymorphic())
         },
-    ).await.map_err(Into::into)
+    ).await
 }
 
 pub(super) fn check_epochs_intersect_wgs84(
@@ -91,7 +91,7 @@ pub(super) fn check_epochs_intersect_wgs84(
     if items.len() <= 1 { return Ok(()); }
     let ortho = cogzilla_tiler::ortho::OrthoOptions::default();
     let bounds: Vec<_> = assets.iter().map(|a| a.wgs84_bounds_with_ortho(&engine.tiler, &ortho).ok()).collect();
-    check_epoch_bounds_overlap(&bounds, slot_epochs, referenced_epochs, footprint_mode, query_wgs).map_err(Into::into)
+    check_epoch_bounds_overlap(&bounds, slot_epochs, referenced_epochs, footprint_mode, query_wgs)
 }
 
 pub(super) async fn resolve_stac_epochs_raw(
