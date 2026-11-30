@@ -20,13 +20,13 @@ use cogzilla_kernel::render::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
     i32_slice_to_le_bytes, u32_slice_to_le_bytes,
 };
-use cogzilla_kernel::{ExprProgram, SpeckleAlgorithm};
+use cogzilla_kernel::SpeckleAlgorithm;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiler::{
-    BandSelection, CogBlockStore, CogReader, DatasetReader, MosaicQuery, MosaicReader,
-    RasterBuffer, RasterMask, ReadOpts, StacReader, TilerContext, ZarrByteStore, ZarrCaches,
-    ZarrOpenOpts, ZarrReader, lookup_algorithm,
+    CogBlockStore, CogReader, DatasetReader, MosaicQuery, MosaicReader, RasterBuffer, RasterMask,
+    ReadOpts, RenderOptions, StacReader, TilerContext, ZarrByteStore, ZarrCaches, ZarrOpenOpts,
+    ZarrReader, parse_speckle_algorithm,
 };
 use cogzilla_zonal::{BurnMerge, BurnMode, BurnedLabels, burn_zones_to_grid};
 use futures_util::future::try_join_all;
@@ -36,7 +36,7 @@ use serde_json::json;
 use crate::MlError;
 use crate::manifest::{ManifestPatch, write_atomic};
 use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
-use crate::recipe::{DatasetRecipe, LabelSpec, ModalitySpec, parse_resample_mode};
+use crate::recipe::{DatasetRecipe, LabelSpec, ModalitySpec};
 use crate::zones_loader::load_zone_features;
 
 /// Output format for `cogzilla-ml chip`.
@@ -221,7 +221,6 @@ async fn fetch_modality<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
-    let resample = parse_resample_mode(&spec.resample)?;
     let kind = spec.kind.trim().to_ascii_lowercase();
 
     if kind == "zarr" {
@@ -240,18 +239,7 @@ where
             &zopts,
         )
         .await?;
-        let opts = ReadOpts {
-            bands: if spec.bands.is_empty() {
-                BandSelection::All
-            } else {
-                BandSelection::Indices(spec.bands.clone())
-            },
-            resample,
-            unscale: spec.unscale,
-            nodata_override: spec.nodata,
-            return_mask: true,
-            ..Default::default()
-        };
+        let opts = build_modality_read_opts(spec, false, false)?;
         let buf = reader.read(gbox, &opts).await?;
         return raster_buffer_to_evaluated(&spec.name, &buf);
     }
@@ -274,15 +262,7 @@ where
             spec.nodata.map(|v| v as f32),
         )
         .await?;
-        let bands = build_band_selection(spec, false)?;
-        let opts = ReadOpts {
-            bands,
-            resample,
-            unscale: spec.unscale,
-            nodata_override: spec.nodata,
-            return_mask: true,
-            ..Default::default()
-        };
+        let opts = build_modality_read_opts(spec, false, true)?;
         let buf = reader.read(gbox, &opts).await?;
         return raster_buffer_to_evaluated(&spec.name, &buf);
     }
@@ -294,57 +274,34 @@ where
             ..MosaicQuery::default()
         };
         let reader = MosaicReader::new(ctx, catalog, query);
-        let bands = build_band_selection(spec, true)?;
-        let opts = ReadOpts {
-            bands,
-            resample,
-            unscale: spec.unscale,
-            nodata_override: spec.nodata,
-            return_mask: true,
-            ..Default::default()
-        };
+        let opts = build_modality_read_opts(spec, true, true)?;
         let buf = reader.read(gbox, &opts).await?;
         return raster_buffer_to_evaluated(&spec.name, &buf);
     }
 
     // COG / DEM / SAR / Expr
     let reader = CogReader::open(ctx, &spec.uri).await?;
-    let bands = build_band_selection(spec, true)?;
-    let opts = ReadOpts {
-        bands,
-        resample,
-        unscale: spec.unscale,
-        nodata_override: spec.nodata,
-        return_mask: true,
-        ..Default::default()
-    };
+    let opts = build_modality_read_opts(spec, true, true)?;
     let buf = reader.read(gbox, &opts).await?;
     raster_buffer_to_evaluated(&spec.name, &buf)
 }
 
-fn build_band_selection(spec: &ModalitySpec, allow_expr: bool) -> Result<BandSelection, MlError> {
-    if allow_expr && let Some(ref expr_str) = spec.expression {
-        let prog = ExprProgram::compile(expr_str).map_err(|e| {
-            MlError::InvalidArgument(format!("invalid expression {expr_str:?}: {e}"))
-        })?;
-        Ok(BandSelection::Expr(prog))
-    } else if let Some(ref sar_f) = spec.sar_filter {
-        let algo = parse_speckle_algo(sar_f)?;
-        let indices = if spec.bands.is_empty() {
-            vec![1]
-        } else {
-            spec.bands.clone()
-        };
-        Ok(BandSelection::Speckle {
-            bands_1based: indices,
-            algorithm: algo,
-            post: None,
-        })
-    } else if spec.bands.is_empty() {
-        Ok(BandSelection::All)
-    } else {
-        Ok(BandSelection::Indices(spec.bands.clone()))
+fn build_modality_read_opts(
+    spec: &ModalitySpec,
+    allow_expr: bool,
+    allow_sar_filter: bool,
+) -> Result<ReadOpts, MlError> {
+    RenderOptions {
+        bands: (!spec.bands.is_empty()).then(|| spec.bands.clone()),
+        expression: allow_expr.then(|| spec.expression.clone()).flatten(),
+        algorithm: allow_sar_filter.then(|| spec.sar_filter.clone()).flatten(),
+        resample: Some(spec.resample.clone()),
+        unscale: spec.unscale,
+        nodata: spec.nodata,
+        ..Default::default()
     }
+    .into_read_opts()
+    .map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 
 async fn open_mosaic_catalog<S: ByteStore>(
@@ -392,36 +349,12 @@ async fn open_mosaic_catalog<S: ByteStore>(
     Ok(catalog)
 }
 
-/// Resolve a SAR speckle filter name or alias using the authoritative `cogzilla-tiler` algorithm
-/// registry so default `window`, `looks`, and `to_db` parameters stay in lockstep with the server
+/// Resolve a SAR speckle filter name or alias using [`cogzilla_tiler::parse_speckle_algorithm`]
+/// so default `window`, `looks`, and `to_db` parameters stay in lockstep with the server
 /// and WASM crates.
 pub fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
-    let trimmed = s.trim();
-    let def = lookup_algorithm(trimmed).ok_or_else(|| {
-        MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
-    })?;
-    let meta = def.to_metadata_json();
-    let params = &meta["parameters"];
-    let window = params["window"]["default"]
-        .as_u64()
-        .and_then(|v| u8::try_from(v).ok())
-        .ok_or_else(|| {
-            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
-        })?;
-    let looks = params["looks"]["default"]
-        .as_f64()
-        .map(|v| v as f32)
-        .ok_or_else(|| {
-            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
-        })?;
-    let to_db = params["to_db"]["default"].as_bool().ok_or_else(|| {
-        MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
-    })?;
-    def.id
-        .to_speckle_algorithm(window, looks, to_db)
-        .ok_or_else(|| {
-            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
-        })
+    parse_speckle_algorithm(s, None, None, None)
+        .map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 
 fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<EvaluatedModality, MlError> {
