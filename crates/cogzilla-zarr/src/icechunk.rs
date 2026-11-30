@@ -219,39 +219,35 @@ fn fb_err(detail: impl Into<String>) -> ZarrError {
 }
 
 fn rd_u16(buf: &[u8], off: usize) -> Result<u16, ZarrError> {
-    let b: [u8; 2] = buf
-        .get(off..off + 2)
-        .ok_or_else(|| fb_err("unexpected EOF reading u16"))?
-        .try_into()
-        .unwrap();
-    Ok(u16::from_le_bytes(b))
+    let b = buf
+        .get(off..)
+        .and_then(|s| s.first_chunk::<2>())
+        .ok_or_else(|| fb_err("unexpected EOF reading u16"))?;
+    Ok(u16::from_le_bytes(*b))
 }
 
 fn rd_i32(buf: &[u8], off: usize) -> Result<i32, ZarrError> {
-    let b: [u8; 4] = buf
-        .get(off..off + 4)
-        .ok_or_else(|| fb_err("unexpected EOF reading i32"))?
-        .try_into()
-        .unwrap();
-    Ok(i32::from_le_bytes(b))
+    let b = buf
+        .get(off..)
+        .and_then(|s| s.first_chunk::<4>())
+        .ok_or_else(|| fb_err("unexpected EOF reading i32"))?;
+    Ok(i32::from_le_bytes(*b))
 }
 
 fn rd_u32(buf: &[u8], off: usize) -> Result<u32, ZarrError> {
-    let b: [u8; 4] = buf
-        .get(off..off + 4)
-        .ok_or_else(|| fb_err("unexpected EOF reading u32"))?
-        .try_into()
-        .unwrap();
-    Ok(u32::from_le_bytes(b))
+    let b = buf
+        .get(off..)
+        .and_then(|s| s.first_chunk::<4>())
+        .ok_or_else(|| fb_err("unexpected EOF reading u32"))?;
+    Ok(u32::from_le_bytes(*b))
 }
 
 fn rd_u64(buf: &[u8], off: usize) -> Result<u64, ZarrError> {
-    let b: [u8; 8] = buf
-        .get(off..off + 8)
-        .ok_or_else(|| fb_err("unexpected EOF reading u64"))?
-        .try_into()
-        .unwrap();
-    Ok(u64::from_le_bytes(b))
+    let b = buf
+        .get(off..)
+        .and_then(|s| s.first_chunk::<8>())
+        .ok_or_else(|| fb_err("unexpected EOF reading u64"))?;
+    Ok(u64::from_le_bytes(*b))
 }
 
 impl<'a> FbTable<'a> {
@@ -310,11 +306,11 @@ impl<'a> FbTable<'a> {
         let Some(loc) = self.field_loc(vt)? else {
             return Ok(None);
         };
-        let slice = self
+        let arr = *self
             .buf
-            .get(loc..loc + N)
+            .get(loc..)
+            .and_then(|s| s.first_chunk::<N>())
             .ok_or_else(|| fb_err("inline struct EOF"))?;
-        let arr: [u8; N] = slice.try_into().unwrap();
         Ok(Some(arr))
     }
 

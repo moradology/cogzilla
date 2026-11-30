@@ -42,19 +42,19 @@ pub struct BloscHeader {
 
 impl BloscHeader {
     pub fn parse(src: &[u8], chunk_key: &str) -> Result<Self, ZarrError> {
-        if src.len() < BLOSC_MIN_HEADER_LEN {
+        let Some((hdr, _)) = src.split_first_chunk::<BLOSC_MIN_HEADER_LEN>() else {
             return Err(blosc_err(
                 chunk_key,
                 format!("truncated blosc header ({} < 16 bytes)", src.len()),
             ));
-        }
-        let version = src[0];
-        let versionlz = src[1];
-        let flags = src[2];
-        let typesize = src[3] as usize;
-        let nbytes = u32::from_le_bytes(src[4..8].try_into().unwrap()) as usize;
-        let blocksize = u32::from_le_bytes(src[8..12].try_into().unwrap()) as usize;
-        let cbytes = u32::from_le_bytes(src[12..16].try_into().unwrap()) as usize;
+        };
+        let version = hdr[0];
+        let versionlz = hdr[1];
+        let flags = hdr[2];
+        let typesize = hdr[3] as usize;
+        let nbytes = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let blocksize = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let cbytes = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
 
         if typesize == 0 {
             return Err(blosc_err(chunk_key, "blosc header has typesize 0"));
@@ -153,7 +153,16 @@ pub fn decompress_blosc(
 
     for j in 0..nblocks {
         let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
-        let bstart = i32::from_le_bytes(src[off_pos..off_pos + 4].try_into().unwrap());
+        let Some(&off_bytes) = src
+            .get(off_pos..hdr.cbytes)
+            .and_then(|s| s.first_chunk::<4>())
+        else {
+            return Err(blosc_err(
+                chunk_key,
+                format!("truncated blosc block {j} offset"),
+            ));
+        };
+        let bstart = i32::from_le_bytes(off_bytes);
         if bstart < 0 || (bstart as usize) < bstarts_end || (bstart as usize) > hdr.cbytes {
             return Err(blosc_err(
                 chunk_key,
@@ -180,10 +189,13 @@ pub fn decompress_blosc(
         let stream_uncomp = bsize / nstreams;
 
         for _s in 0..nstreams {
-            if pos + 4 > hdr.cbytes {
+            let Some(&ct_bytes) = src
+                .get(pos..hdr.cbytes)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
                 return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
-            }
-            let ctbytes_raw = i32::from_le_bytes(src[pos..pos + 4].try_into().unwrap());
+            };
+            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
             pos += 4;
             if ctbytes_raw < 0 {
                 return Err(blosc_err(

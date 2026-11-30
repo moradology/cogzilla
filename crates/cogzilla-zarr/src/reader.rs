@@ -385,7 +385,9 @@ pub async fn read_chunk_window_for_band_with_caps(
             Vec::new()
         }
         3 => {
-            let ax = dims.extra_axis().expect("3D array has one non-spatial axis");
+            let ax = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
+                detail: "3D array has no non-spatial axis".into(),
+            })?;
             vec![(ax, band_idx.unwrap_or(0))]
         }
         r => {
@@ -665,7 +667,9 @@ async fn read_chunk_coords_for_band_with_caps(
             Vec::new()
         }
         3 => {
-            let ax = dims.extra_axis().expect("3D array has one non-spatial axis");
+            let ax = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
+                detail: "3D array has no non-spatial axis".into(),
+            })?;
             vec![(ax, band_idx.unwrap_or(0))]
         }
         r => {
@@ -1894,20 +1898,20 @@ pub(crate) fn bytes_to_decoded_band(
                     }
                 }
                 SampleType::Int64 => {
-                    for c in bytes[..total * 8].chunks_exact(8) {
-                        let v = i64::from_ne_bytes(c.try_into().unwrap()) as f64;
+                    for &c in bytes[..total * 8].as_chunks::<8>().0 {
+                        let v = i64::from_ne_bytes(c) as f64;
                         data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
                     }
                 }
                 SampleType::Uint64 => {
-                    for c in bytes[..total * 8].chunks_exact(8) {
-                        let v = u64::from_ne_bytes(c.try_into().unwrap()) as f64;
+                    for &c in bytes[..total * 8].as_chunks::<8>().0 {
+                        let v = u64::from_ne_bytes(c) as f64;
                         data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
                     }
                 }
                 SampleType::Float64 => {
-                    for c in bytes[..total * 8].chunks_exact(8) {
-                        let v = f64::from_ne_bytes(c.try_into().unwrap());
+                    for &c in bytes[..total * 8].as_chunks::<8>().0 {
+                        let v = f64::from_ne_bytes(c);
                         data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
                     }
                 }
@@ -1985,9 +1989,9 @@ pub(crate) fn bytes_to_decoded_band(
             let nd_f64 = nodata.filter(|v| !v.is_nan());
             match dtype {
                 SampleType::CFloat64 => {
-                    for c in bytes[..total * 16].chunks_exact(16) {
-                        let rv = f64::from_ne_bytes(c[0..8].try_into().unwrap());
-                        let iv = f64::from_ne_bytes(c[8..16].try_into().unwrap());
+                    for &[re_b, im_b] in bytes[..total * 16].as_chunks::<8>().0.as_chunks::<2>().0 {
+                        let rv = f64::from_ne_bytes(re_b);
+                        let iv = f64::from_ne_bytes(im_b);
                         if !rv.is_finite()
                             || !iv.is_finite()
                             || nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd))
@@ -2001,9 +2005,9 @@ pub(crate) fn bytes_to_decoded_band(
                     }
                 }
                 SampleType::CInt32 => {
-                    for c in bytes[..total * 8].chunks_exact(8) {
-                        let rv = f64::from(i32::from_ne_bytes(c[0..4].try_into().unwrap()));
-                        let iv = f64::from(i32::from_ne_bytes(c[4..8].try_into().unwrap()));
+                    for &[re_b, im_b] in bytes[..total * 8].as_chunks::<4>().0.as_chunks::<2>().0 {
+                        let rv = f64::from(i32::from_ne_bytes(re_b));
+                        let iv = f64::from(i32::from_ne_bytes(im_b));
                         if nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd)) {
                             re_vec.push(f64::NAN);
                             im_vec.push(f64::NAN);

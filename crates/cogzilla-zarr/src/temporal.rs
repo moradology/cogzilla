@@ -209,11 +209,11 @@ pub fn normalize_temporal_slices(
         }
     }
 
-    let last_slice_idx = slices
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("non-empty slices")
-        .0;
+    let Some(&(last_slice_idx, _)) = slices.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return Err(ZarrError::InvalidSelection {
+            detail: "temporal reduction matched zero coordinate slices".into(),
+        });
+    };
 
     let mut out = if unit == TrendUnit::Step {
         let mut sorted: Vec<(usize, f64)> = slices.to_vec();
@@ -772,18 +772,15 @@ pub(crate) fn decode_sample_f64(
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Int64 => {
-            let off = elem_idx * 8;
-            let v = i64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as f64;
+            let v = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Uint64 => {
-            let off = elem_idx * 8;
-            let v = u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as f64;
+            let v = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Float64 => {
-            let off = elem_idx * 8;
-            let v = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
+            let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::CInt16 => {
@@ -797,9 +794,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CInt32 => {
-            let off = elem_idx * 8;
-            let re = f64::from(i32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
-            let im = f64::from(i32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from(i32::from_ne_bytes(re_b));
+            let im = f64::from(i32::from_ne_bytes(im_b));
             if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
                 f64::NAN
             } else {
@@ -807,9 +804,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CFloat32 => {
-            let off = elem_idx * 8;
-            let re = f64::from(f32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
-            let im = f64::from(f32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from(f32::from_ne_bytes(re_b));
+            let im = f64::from(f32::from_ne_bytes(im_b));
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
@@ -820,9 +817,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CFloat64 => {
-            let off = elem_idx * 16;
-            let re = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
-            let im = f64::from_ne_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            let [re_b, im_b] = bytes.as_chunks::<8>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from_ne_bytes(re_b);
+            let im = f64::from_ne_bytes(im_b);
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))

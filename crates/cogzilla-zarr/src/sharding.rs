@@ -183,8 +183,14 @@ impl ShardIndex {
         }
 
         let payload = if cfg.has_crc32c() {
-            let (body, crc_bytes) = raw.split_at(raw.len() - 4);
-            let expected_crc = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+            let Some((body, crc_bytes)) = raw.split_last_chunk::<4>() else {
+                return Err(ZarrError::Codec {
+                    codec: "sharding_indexed".into(),
+                    chunk_key: shard_key.into(),
+                    detail: format!("truncated shard index crc32c ({} < 4 bytes)", raw.len()),
+                });
+            };
+            let expected_crc = u32::from_le_bytes(*crc_bytes);
             let actual_crc = crc32c(body);
             if actual_crc != expected_crc {
                 return Err(ZarrError::Codec {
@@ -203,9 +209,7 @@ impl ShardIndex {
         let endian = cfg.index_endian();
         let count = cfg.inner_chunk_count();
         let mut entries = Vec::with_capacity(count);
-        for chunk in payload.chunks_exact(16) {
-            let off_bytes: [u8; 8] = chunk[0..8].try_into().unwrap();
-            let len_bytes: [u8; 8] = chunk[8..16].try_into().unwrap();
+        for &[off_bytes, len_bytes] in payload.as_chunks::<8>().0.as_chunks::<2>().0 {
             let (off, len) = match endian {
                 Endianness::Little => (u64::from_le_bytes(off_bytes), u64::from_le_bytes(len_bytes)),
                 Endianness::Big => (u64::from_be_bytes(off_bytes), u64::from_be_bytes(len_bytes)),

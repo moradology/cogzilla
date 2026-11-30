@@ -1087,43 +1087,43 @@ fn resolve_2d_coord_dims(
 fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut Vec<f64>) {
     match dtype {
         SampleType::Float64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(f64::from_ne_bytes(c.try_into().unwrap()));
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(f64::from_ne_bytes(c));
             }
         }
         SampleType::Float32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(f32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(f32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(i64::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(i64::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(u64::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(u64::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(i32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(i32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(u32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(u32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int16 => {
-            for c in bytes[..count * 2].chunks_exact(2) {
-                out.push(i16::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 2].as_chunks::<2>().0 {
+                out.push(i16::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint16 => {
-            for c in bytes[..count * 2].chunks_exact(2) {
-                out.push(u16::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 2].as_chunks::<2>().0 {
+                out.push(u16::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int8 => {
