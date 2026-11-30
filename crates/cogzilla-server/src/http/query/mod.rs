@@ -319,10 +319,16 @@ mod types;
 
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
 pub(super) use self::types::{
-    HistogramBinsSpec, parse_bool, parse_bool_encoded, parse_histogram_bins_spec,
-    parse_histogram_range_spec, parse_histogram_range_strict, parse_nodata_value,
-    parse_resample_mode, parse_resample_mode_strict, looks_like_rfc3339_datetime, validate_stac_datetime_range,
+    HistogramBinsSpec, parse_bool_encoded, parse_histogram_bins_spec,
+    parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
+    validate_stac_datetime_range,
 };
+#[cfg(any(feature = "pgstac", test))]
+pub(super) use self::types::{
+    looks_like_rfc3339_datetime, parse_bool, parse_histogram_range_strict,
+};
+#[cfg(feature = "pgstac")]
+pub(super) use self::types::parse_resample_mode_strict;
 pub(super) use self::parse::parse_query;
 use self::parse_ext::parse_extended_param;
 

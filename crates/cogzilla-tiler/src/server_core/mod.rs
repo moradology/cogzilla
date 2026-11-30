@@ -15,3 +15,4 @@ pub mod parsing;
 pub mod point;
 pub mod statistics;
 pub mod wms;
+pub mod array_resolve;
