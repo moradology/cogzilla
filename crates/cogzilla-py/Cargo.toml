@@ -22,13 +22,6 @@ pyo3 = { version = "0.30", features = ["abi3-py39"] }
 numpy = "0.30"
 
 cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native"] }
-cogzilla-tms = { path = "../cogzilla-tms" }
-cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false, features = ["c-codecs", "mozjpeg"] }
-cogzilla-io = { path = "../cogzilla-io" }
-cogzilla-zonal = { path = "../cogzilla-zonal" }
-cogzilla-catalog = { path = "../cogzilla-catalog" }
 
 bytes.workspace = true
 futures-util.workspace = true

@@ -9,12 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use cogzilla_raster::DecodedTile;
-use cogzilla_io::{
-    ByteStore, CoarseBlockSample, CogStore, IoError, MaybeSend, MemoryByteStore, OpenedCog,
-    RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
+use cogzilla_tiler::{
+    ByteStore, CoarseBlockSample, CogBlockStore, CogStore, DecodedTile, IoError, MaybeSend,
+    MemoryByteStore, OpenedCog, RangeResponse, RawBlockCache, RemoteValidator,
+    SingleflightBlockCache, TileByteReq, ZarrByteStore,
 };
-use cogzilla_tiler::{CogBlockStore, ZarrByteStore};
 
 /// Concrete `ByteStore` + `CogBlockStore` for PyO3 classes.
 ///

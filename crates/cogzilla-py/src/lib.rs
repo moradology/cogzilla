@@ -28,8 +28,7 @@ pub mod store;
 pub mod table;
 pub mod zonal;
 
-use cogzilla_kernel::ResampleMode;
-use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
+use cogzilla_tiler::{COLORMAP_CATALOG_NAMES, ResampleMode};
 use pyo3::prelude::*;
 
 const ALL_RESAMPLE_MODES: &[ResampleMode] = &[

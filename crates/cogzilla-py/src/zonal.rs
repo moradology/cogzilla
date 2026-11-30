@@ -4,18 +4,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use cogzilla_io::zones::{
+use cogzilla_tiler::zones::{
     ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features,
 };
-use cogzilla_io::{ByteStore, wkb_to_zone_geometry};
-use cogzilla_proj::CrsModel;
 use cogzilla_tiler::{
-    DatasetReader, ReadOpts, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
-    compute_dataset_polygon_stats, compute_dataset_zone_stats, open_zone_stream,
-};
-use cogzilla_zonal::{
-    BurnMerge, BurnMode, PolygonMask, StatsOptions, compute_f32_band_stats, extract_geojson_crs,
-    zone_value_to_json,
+    BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, GeoBox, PolygonMask, ReadOpts,
+    StatsOptions, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
+    compute_dataset_polygon_stats, compute_dataset_zone_stats, compute_f32_band_stats,
+    extract_geojson_crs, open_zone_stream, wkb_to_zone_geometry, zone_value_to_json,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -304,7 +300,7 @@ async fn compute_dataset_polygon_stats_mode<R: DatasetReader>(
     } else {
         (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
     };
-    let geobox = cogzilla_tms::GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
+    let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
     let buf = reader.read(&geobox, read_opts).await?;
     let n = buf.pixels();
     let alpha = buf.mask.to_alpha_vec(n);

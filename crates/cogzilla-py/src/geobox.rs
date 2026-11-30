@@ -3,10 +3,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::Affine2D;
-use cogzilla_tiler::parse_crs_identifier;
-use cogzilla_tms::{ALL_TMS, GeoBox, TmsDef, lookup_tms};
+use cogzilla_tiler::{
+    ALL_TMS, Affine2D, CrsModel, GeoBox, TmsDef, auto_utm_epsg, lookup_tms, parse_crs_identifier,
+};
 use pyo3::prelude::*;
 
 use crate::error::{BadRequestError, tms_err};
@@ -169,7 +168,7 @@ impl PyGeoBox {
         height: u32,
         resolution_m: f64,
     ) -> PyResult<Self> {
-        let epsg = cogzilla_tms::auto_utm_epsg(lon, lat).map_err(tms_err)?;
+        let epsg = auto_utm_epsg(lon, lat).map_err(tms_err)?;
         let inner = GeoBox::centered_utm(lon, lat, width, height, resolution_m).map_err(tms_err)?;
         Ok(Self {
             inner,

@@ -5,21 +5,16 @@ use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_catalog::{
-    CatalogError, CatalogQuery, GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog,
-    SceneCatalog, is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
-};
-use cogzilla_io::{ByteStore, MaybeSend};
-use cogzilla_kernel::ResampleMode;
 use cogzilla_tiler::{
-    CogReader, DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput,
-    MosaicQuery, MosaicReader, OrthoOptions, PointOpts, PointResult, RasterBuffer, ReadOpts,
-    RenderOptions, RenderPlan, StacItem, StacReader, TilerContext, TilerError, ZarrOpenOpts,
-    ZarrReader, parse_resample_mode, stac_item_from_json,
+    ByteStore, CatalogError, CatalogQuery, CogReader, DatasetInfo, DatasetReader,
+    DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox, GeoparquetCatalog,
+    GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader, OrthoOptions,
+    PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions, RenderPlan, ResampleMode,
+    SceneCatalog, Selection, StacItem, StacReader, StatsOptions, TilerContext, TilerError,
+    WEB_MERCATOR_MAX_LAT, ZarrOpenOpts, ZarrReader, is_geoparquet_catalog_uri,
+    load_catalog_json_str, lookup_tms, parse_resample_mode, stac_item_from_json,
+    wgs84_bbox_to_3857,
 };
-use cogzilla_tms::{GeoBox, lookup_tms};
-use cogzilla_zonal::StatsOptions;
 use futures_util::stream::{self, StreamExt};
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
@@ -1036,9 +1031,9 @@ impl PyCatalog {
     ) -> PyResult<PyTable> {
         let bbox_wgs84 = bbox.unwrap_or([
             -180.0,
-            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            -WEB_MERCATOR_MAX_LAT,
             180.0,
-            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            WEB_MERCATOR_MAX_LAT,
         ]);
         let bbox_3857 = wgs84_bbox_to_3857(bbox_wgs84);
         let q = CatalogQuery {

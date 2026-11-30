@@ -5,7 +5,7 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use cogzilla_io::CogStore;
+use cogzilla_tiler::CogStore;
 use cogzilla_ml::MlError;
 use cogzilla_ml::chip::{ChipConfig, ChipFormat, run_chip_with_store, run_pipe_with_store};
 use cogzilla_ml::inspect::{InspectOptions, format_inspect_human, inspect_uri_with_store};

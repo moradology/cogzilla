@@ -36,8 +36,6 @@ mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
-#[forbid(unsafe_code)]
-pub mod tensor;
 mod widened;
 
 pub use self::array::{render_f32_array, render_f32_array_to_size};

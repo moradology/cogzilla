@@ -10,10 +10,9 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use bytes::Bytes;
-use cogzilla_io::{ByteStore, IoError, MaybeSend, RangeResponse};
 #[cfg(target_arch = "wasm32")]
-use cogzilla_io::RemoteValidator;
-use cogzilla_tiler::{CogBlockStore, ZarrByteStore};
+use cogzilla_tiler::RemoteValidator;
+use cogzilla_tiler::{ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, ZarrByteStore};
 
 /// Telemetry snapshot from [`WasmByteStore`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +66,7 @@ mod imp {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use cogzilla_io::FetchByteStore;
+    use cogzilla_tiler::FetchByteStore;
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
@@ -359,7 +358,7 @@ mod imp {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, RwLock};
 
-    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiler::MemoryByteStore;
 
     #[derive(Default)]
     struct AtomicTelemetry {

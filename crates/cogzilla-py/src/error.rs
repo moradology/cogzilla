@@ -11,12 +11,9 @@
 //! - [`TimeoutError`] (`CogzillaError`)
 //! - [`LimitError`] (`CogzillaError`)
 
-use cogzilla_catalog::CatalogError;
-use cogzilla_io::IoError as EngineIoError;
-use cogzilla_proj::ProjError;
-use cogzilla_tiler::TilerError;
-use cogzilla_tms::TmsError;
-use cogzilla_zonal::ZonalError;
+use cogzilla_tiler::{
+    CatalogError, IoError as EngineIoError, ProjError, TilerError, TmsError, ZonalError,
+};
 use pyo3::PyErr;
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;

@@ -153,19 +153,40 @@ pub use bytes::Bytes;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
-pub use cogzilla_catalog::{CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use cogzilla_io::CogStore;
-pub use cogzilla_io::{ByteStore, IoError, MemoryByteStore, RangeResponse};
+pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
+pub use cogzilla_catalog::{
+    CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
+    load_catalog_json_str, wgs84_bbox_to_3857,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{CogStore, DiskBlockCache};
+#[cfg(target_arch = "wasm32")]
+pub use cogzilla_io::FetchByteStore;
+pub use cogzilla_io::{
+    ByteStore, CoarseBlockSample, IoError, MaybeSend, MemoryByteStore, OpenedCog, RangeResponse,
+    RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq, wkb_to_zone_geometry,
+    zones,
+};
+pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::Selection;
-pub use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
-pub use cogzilla_proj::CrsModel;
+pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
+pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+pub use cogzilla_parquet as parquet;
+pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
-    Affine2D, ComplexMode, CurvatureKind, OpennessKind, PansharpenMethod, SampleType,
-    SpeckleAlgorithm, TemporalOp,
+    Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodedTile, OpennessKind,
+    PansharpenMethod, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
 };
 pub use cogzilla_tiff::{Compression, Predictor, geotiff};
-pub use cogzilla_tms::{GeoBox, TmsDef, lookup_tms, lookup_tms_or_err};
+pub use cogzilla_tms::{
+    ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
+};
+pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, read_coord_1d_values};
+pub use cogzilla_zonal::{
+    BurnMerge, BurnMode, BurnedLabels, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
+    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
+};
 
 pub use crate::algorithms::{
     ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams, OutputDtype,

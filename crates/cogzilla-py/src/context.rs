@@ -19,8 +19,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use cogzilla_io::{CogStore, DiskBlockCache};
-use cogzilla_tiler::TilerContext;
+use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
 use parking_lot::Mutex;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

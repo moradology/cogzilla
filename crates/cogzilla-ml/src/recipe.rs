@@ -5,7 +5,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-use cogzilla_kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::MlError;
