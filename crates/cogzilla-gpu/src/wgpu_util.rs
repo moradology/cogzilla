@@ -44,6 +44,44 @@ pub(crate) fn bgl_storage_rw(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Build a `wgpu::BindGroup` binding consecutive slots `0..N` to the entire buffers in `buffers`.
+#[inline]
+pub(crate) fn create_bind_group_buffers<const N: usize>(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    buffers: [&wgpu::Buffer; N],
+) -> wgpu::BindGroup {
+    let entries: [wgpu::BindGroupEntry<'_>; N] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+        binding: i as u32,
+        resource: buffers[i].as_entire_binding(),
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &entries,
+    })
+}
+
+/// Create a compute pipeline with default compilation options and no pipeline cache.
+#[inline]
+pub(crate) fn create_compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 /// Safe denominator for `[min, max]` linear rescaling (guards `0`, subnormal, `NaN`, `Inf`).
 #[inline]
 pub(crate) fn safe_range(min: f32, max: f32) -> f32 {
@@ -60,6 +98,17 @@ pub(crate) fn safe_range(min: f32, max: f32) -> f32 {
 pub(crate) fn safe_inv_ranges(min: f32, max: f32) -> (f32, f32) {
     let r = safe_range(min, max);
     (255.0 / r, 254.0 / r)
+}
+
+/// `[255.0 / safe_range(min[c], max[c]), ..., 0.0]` for 3-channel RGB rescale uniforms.
+#[inline]
+pub(crate) fn rgb_inv_255(min: [f32; 3], max: [f32; 3]) -> [f32; 4] {
+    [
+        255.0 / safe_range(min[0], max[0]),
+        255.0 / safe_range(min[1], max[1]),
+        255.0 / safe_range(min[2], max[2]),
+        0.0,
+    ]
 }
 
 /// Allocate a `STORAGE` buffer of `total_elems` `f32`s with `mapped_at_creation: true`,
