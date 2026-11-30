@@ -621,7 +621,7 @@ async fn pmtiles_metadata_wmts_tilejson_map_html_and_validator_swap() {
 
 #[tokio::test]
 async fn pmtiles_admin_clear_cache_evicts_all_pmtiles_caches() {
-    let _g = CACHE_GUARD.read().await;
+    let _g = CACHE_GUARD.write().await;
     let srv = MockHttpRangeServer::start().await;
     let engine = test_engine();
 
