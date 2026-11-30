@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use cogzilla_catalog::catalog::{
-    CatalogQuery, CatalogScene, SceneCatalog, load_catalog_json_str,
+    CatalogQuery, CatalogScene, SceneCatalog, load_catalog_json_str_for_uri,
 };
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
@@ -304,7 +304,8 @@ pub async fn resolve_catalog_from_register_spec(
     spec: &Value,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
     if let Some(cat_val) = spec.get("catalog") {
-        load_catalog_json_str(&cat_val.to_string()).map_err(TilerError::BadRequest)
+        load_catalog_json_str_for_uri(&cat_val.to_string(), "")
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
     } else if let Some(search_url) = spec.get("stac_api_url").and_then(|v| v.as_str()) {
         cogzilla_io::check_uri_allowed(search_url)?;
         let mut search_body = serde_json::Map::new();
@@ -333,7 +334,8 @@ pub async fn resolve_catalog_from_register_spec(
         let body_bytes = cogzilla_io::read_response_capped(resp, MAX_CATALOG_BODY_BYTES)
             .await
             .map_err(|e| TilerError::BadRequest(format!("STAC API response read failed: {e}")))?;
-        load_catalog_json_str(&String::from_utf8_lossy(&body_bytes)).map_err(TilerError::BadRequest)
+        load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
     } else if let Some(gp_url) = spec
         .get("geoparquet_url")
         .and_then(|v| v.as_str())
@@ -377,7 +379,8 @@ pub async fn resolve_catalog_from_uri(
     } else {
         &bytes
     };
-    load_catalog_json_str(&String::from_utf8_lossy(json_bytes)).map_err(TilerError::BadRequest)
+    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)
 }
 
 async fn open_scene_cogs(

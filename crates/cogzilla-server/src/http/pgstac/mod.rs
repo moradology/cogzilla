@@ -122,6 +122,7 @@ fn param_error(err: ParamError) -> Resp {
             json_resp(StatusCode::UNPROCESSABLE_ENTITY, &json!({ "detail": [entry] }))
         }
         ParamError::BadRequest(msg) => detail(StatusCode::BAD_REQUEST, msg),
+        ParamError::Forbidden(msg) => detail(StatusCode::FORBIDDEN, msg),
         ParamError::NotFound => detail(StatusCode::NOT_FOUND, "Not Found"),
         ParamError::NotFoundMsg(msg) => detail(StatusCode::NOT_FOUND, msg),
         other => detail(StatusCode::BAD_REQUEST, other.to_string()),

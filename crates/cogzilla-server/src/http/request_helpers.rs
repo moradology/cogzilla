@@ -96,10 +96,13 @@ pub(super) async fn load_mosaicjson(
     } else {
         &bytes
     };
-    let cat = Arc::new(
-        MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
-            .map_err(EngineError::BadRequest)?,
-    );
+    let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
+        .map_err(EngineError::BadRequest)?;
+    cat.validate_for_parent_uri(uri).map_err(|e| match e {
+        cogzilla_catalog::CatalogError::Io(io) => EngineError::Io(io),
+        other => EngineError::BadRequest(other.to_string()),
+    })?;
+    let cat = Arc::new(cat);
     if engine.mosaicjson_cache.len() >= 256 {
         engine.mosaicjson_cache.clear();
     }

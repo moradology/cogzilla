@@ -750,13 +750,59 @@ impl FsStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Validate and resolve a store-relative key under `self.root`, rejecting any path
+    /// traversal (`..` segments), leading `/`, Windows drive prefixes, backslashes `\`, or
+    /// NUL bytes so a planted `.zmetadata` or Kerchunk key can never escape `self.root`.
+    fn resolve_key(&self, key: &str) -> Result<(String, PathBuf), ZarrError> {
+        if key.contains('\0')
+            || key.contains('\\')
+            || key.starts_with('/')
+            || (key.len() >= 2
+                && key.as_bytes()[0].is_ascii_alphabetic()
+                && key.as_bytes()[1] == b':')
+        {
+            return Err(ZarrError::UpstreamRefused {
+                key: key.to_string(),
+                status: 403,
+            });
+        }
+        let trimmed = key.trim_end_matches('/');
+        if trimmed.split('/').any(|seg| seg == "..") {
+            return Err(ZarrError::UpstreamRefused {
+                key: key.to_string(),
+                status: 403,
+            });
+        }
+        let mut rel = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::Normal(c) => rel.push(c),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(ZarrError::UpstreamRefused {
+                        key: key.to_string(),
+                        status: 403,
+                    });
+                }
+            }
+        }
+        let path = if rel.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(&rel)
+        };
+        Ok((trimmed.to_string(), path))
+    }
 }
 
 impl ZarrStore for FsStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        let norm = normalize_path(key);
-        let path = self.root.join(&norm);
+        let resolved = self.resolve_key(key);
         Box::pin(async move {
+            let (norm, path) = resolved?;
             match std::fs::read(&path) {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -775,9 +821,9 @@ impl ZarrStore for FsStore {
         end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         use std::io::{Read, Seek, SeekFrom};
-        let norm = normalize_path(key);
-        let path = self.root.join(&norm);
+        let resolved = self.resolve_key(key);
         Box::pin(async move {
+            let (norm, path) = resolved?;
             if start > end {
                 return Err(ZarrError::Io {
                     key: norm,
@@ -812,9 +858,9 @@ impl ZarrStore for FsStore {
     }
 
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        let norm = normalize_path(key);
-        let path = self.root.join(&norm);
+        let resolved = self.resolve_key(key);
         Box::pin(async move {
+            let (norm, path) = resolved?;
             match std::fs::metadata(&path) {
                 Ok(m) => Ok(Some(m.len())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -830,13 +876,9 @@ impl ZarrStore for FsStore {
         &'a self,
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        let norm = normalize_path(prefix);
-        let dir = if norm.is_empty() {
-            self.root.clone()
-        } else {
-            self.root.join(&norm)
-        };
+        let resolved = self.resolve_key(prefix);
         Box::pin(async move {
+            let (norm, dir) = resolved?;
             let entries = match std::fs::read_dir(&dir) {
                 Ok(rd) => rd,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
@@ -870,10 +912,10 @@ impl ZarrStore for FsStore {
         max_keys: usize,
     ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
         let ends_slash = prefix.ends_with('/') || prefix.is_empty();
-        let norm = normalize_path(prefix);
-        let dir = self.root.join(&norm);
+        let resolved = self.resolve_key(prefix);
         let capped = max_keys.clamp(1, 1000);
         Box::pin(async move {
+            let (norm, dir) = resolved?;
             let (search_dir, name_prefix) = if ends_slash || dir.is_dir() {
                 (dir.clone(), String::new())
             } else {
@@ -1160,5 +1202,63 @@ mod tests {
         let blank = MemoryStore::new();
         let err = ZarrHierarchy::open(&blank).await.unwrap_err();
         assert!(matches!(err, ZarrError::NotAZarrStore { .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fs_store_rejects_path_traversal_and_absolute_keys() {
+        let base = std::env::temp_dir().join(format!(
+            "cogzilla_fs_store_traversal_{}",
+            std::process::id()
+        ));
+        let root = base.join("store.zarr");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(base.join("secret"), b"TOP_SECRET").unwrap();
+        std::fs::write(root.join("ok.txt"), b"hello").unwrap();
+
+        let store = FsStore::new(&root);
+        // Valid key inside root succeeds.
+        assert_eq!(store.get("ok.txt").await.unwrap().as_deref(), Some(b"hello".as_slice()));
+
+        for bad in [
+            "../secret",
+            "a/../../secret",
+            "/etc/passwd",
+            "a\\..\\secret",
+            "C:/Windows/System32",
+            "ok\0.txt",
+        ] {
+            assert!(
+                matches!(store.get(bad).await, Err(ZarrError::UpstreamRefused { status: 403, .. })),
+                "FsStore::get should reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    store.get_range(bad, 0, 4).await,
+                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                ),
+                "FsStore::get_range should reject {bad:?}"
+            );
+            assert!(
+                matches!(store.size(bad).await, Err(ZarrError::UpstreamRefused { status: 403, .. })),
+                "FsStore::size should reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    store.list_dir(bad).await,
+                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                ),
+                "FsStore::list_dir should reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    store.list_prefix_objects(bad, 10).await,
+                    Err(ZarrError::UpstreamRefused { status: 403, .. })
+                ),
+                "FsStore::list_prefix_objects should reject {bad:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

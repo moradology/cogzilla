@@ -279,7 +279,8 @@ pub fn build_statistics_response(mut out: Vec<Value>, single: bool) -> Value {
     }
 }
 
-/// Resolve each requested asset's href on a [`MosaicItem`], returning a 404 [`ParamError`] on unknown asset.
+/// Resolve each requested asset's href on a [`MosaicItem`], returning a 404 [`ParamError`] on
+/// unknown asset or a 403 [`ParamError::Forbidden`] when a remote item points at a local file.
 pub fn resolve_asset_hrefs<'a>(
     item: &MosaicItem,
     names: impl IntoIterator<Item = &'a str>,
@@ -287,9 +288,13 @@ pub fn resolve_asset_hrefs<'a>(
     names
         .into_iter()
         .map(|name| {
-            item.asset_href(name)
+            let href = item
+                .asset_href(name)
                 .map(|h| h.into_owned())
-                .ok_or_else(|| ParamError::NotFoundMsg(unknown_asset_message(name, item)))
+                .ok_or_else(|| ParamError::NotFoundMsg(unknown_asset_message(name, item)))?;
+            item.check_asset_href_remote_policy(&href)
+                .map_err(ParamError::Forbidden)?;
+            Ok(href)
         })
         .collect()
 }
@@ -437,7 +442,7 @@ pub fn extract_window_scenes(
     asset_names: &[String],
     max_scenes: usize,
     strict_assets: bool,
-) -> Result<Vec<Vec<(String, Vec<String>)>>, String> {
+) -> Result<Vec<Vec<(String, Vec<String>)>>, ParamError> {
     per_win_items
         .iter()
         .map(|items| {
@@ -445,11 +450,12 @@ pub fn extract_window_scenes(
             for item in items.iter().take(max_scenes) {
                 match resolve_asset_hrefs(item, asset_names.iter().map(String::as_str)) {
                     Ok(hrefs) => scenes.push((crate::search_meta::item_name(item), hrefs)),
+                    Err(e @ ParamError::Forbidden(_)) => return Err(e),
                     Err(_) if strict_assets => {
-                        return Err(format!(
+                        return Err(ParamError::BadRequest(format!(
                             "missing requested asset on item '{}'",
                             crate::search_meta::item_name(item)
-                        ));
+                        )));
                     }
                     Err(_) => continue,
                 }
