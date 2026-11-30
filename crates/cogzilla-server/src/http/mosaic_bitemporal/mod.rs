@@ -37,7 +37,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
-use crate::stats::encode_rgba_output;
+use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
 pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, raw_query: &str) -> Result<Arc<dyn SceneCatalog>, EngineError> {
     let opts = super::mosaic_render::geoparquet_opts_from_query(raw_query);
@@ -60,7 +60,7 @@ pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpt
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_temporal_selected_output(
+pub(in crate::http) fn encode_temporal_selected_output(
     selected: Selected, out_w: u32, out_h: u32, bbox: [f64; 4], epsg: u16,
     fmt: OutputFormat, ct: &'static str, auto_fmt: bool, pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
@@ -71,10 +71,16 @@ fn encode_temporal_selected_output(
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output (expected 1 or 3; use .tif, .npy, or .f32)", selected.bands)));
     }
+    let is_rgb = selected.bands == 3;
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
     let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, None)?;
     if auto_fmt { return Ok(crate::stats::encode_auto_image(out_w as usize, out_h as usize, &rgba, pq.jpeg_quality, pq.return_mask)); }
-    let encoded = encode_rgba_output(out_w as usize, out_h as usize, &Bytes::from(rgba), fmt, pq.return_mask);
+    let rgba_bytes = Bytes::from(rgba);
+    let encoded = if is_rgb {
+        encode_rgba_output_colour(out_w as usize, out_h as usize, &rgba_bytes, fmt, pq.return_mask)
+    } else {
+        encode_rgba_output(out_w as usize, out_h as usize, &rgba_bytes, fmt, pq.return_mask)
+    };
     Ok(finalize_image_output(encoded, ct, fmt, false, out_w, out_h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
 }
 

@@ -118,6 +118,19 @@ fn route_method(rest: &[&str]) -> Option<Method> {
     }
 }
 
+pub(super) fn is_temporal_mosaic_route(rest: &[&str]) -> bool {
+    matches!(
+        rest,
+        ["tiles", _, _, _, _]
+            | ["bbox", _]
+            | ["point", _]
+            | ["statistics"]
+            | ["feature"]
+            | ["feature", _]
+    ) || matches!(rest, ["bbox", _, dims] if *dims != "assets")
+        || matches!(rest, [one] if one.starts_with("feature."))
+}
+
 fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
     posted_geojson_3857_to_4326(body).map(Bytes::from)
 }
@@ -153,9 +166,7 @@ pub(super) async fn mosaic_route(
         }
         None => (body, pairs),
     };
-    let is_temporal_route = matches!(rest, ["tiles", _, _, _, _] | ["bbox", _] | ["bbox", _, _] | ["point", _] | ["statistics"])
-        || rest.first().is_some_and(|f| *f == "feature" || f.starts_with("feature."));
-    if pq.has_temporal_windows() && ctx.only.is_none() && is_temporal_route {
+    if pq.has_temporal_windows() && ctx.only.is_none() && is_temporal_mosaic_route(rest) {
         return Box::pin(bitemporal::handle_pgstac_temporal_mosaic(ctx, pg, base, rec, rest, body, as_posted, pq, pairs)).await;
     }
     match rest {

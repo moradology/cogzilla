@@ -124,3 +124,26 @@ pub(super) async fn tile_assets_geom(
 pub(super) fn asset_hrefs<'a>(item: &MosaicItem, names: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>, Resp> {
     resolve_asset_hrefs(item, names).map_err(param_error)
 }
+
+pub(super) fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<String>>, Resp> {
+    items
+        .iter()
+        .take(super::MAX_SCENES_PER_TILE)
+        .map(|item| asset_hrefs(item, names.iter().map(String::as_str)))
+        .collect()
+}
+
+pub(super) fn collect_named_scenes(
+    items: &[MosaicItem],
+    names: &[String],
+    max_scenes: usize,
+) -> Result<Vec<(String, Vec<String>)>, Resp> {
+    items
+        .iter()
+        .take(max_scenes)
+        .map(|item| {
+            let hrefs = asset_hrefs(item, names.iter().map(String::as_str))?;
+            Ok((super::item_name(item), hrefs))
+        })
+        .collect()
+}

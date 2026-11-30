@@ -2,11 +2,10 @@
 use cogzilla_pgstac::{MosaicItem, PgStac};
 use cogzilla_pgstac::item_meta::asset_math_asked;
 use cogzilla_pgstac::query_params::{entry_selections, own_error, query_value};
-use cogzilla_pgstac::search_meta::item_name;
 use cogzilla_tiler::pgstac_ops::{AssetSpec, apply_point_asset_math, sample_mosaic_points};
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content};
-use crate::http::pgstac::search::asset_hrefs;
+use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error, query_pairs};
 use crate::http::query::{ParsedQuery, parse_bool};
 use hyper::StatusCode;
@@ -39,13 +38,12 @@ pub(super) fn collect_point_jobs(
     items: &[MosaicItem],
     specs: &[AssetSpec],
 ) -> Result<Vec<(String, Vec<(AssetSpec, String)>)>, Resp> {
-    let mut jobs: Vec<(String, Vec<(AssetSpec, String)>)> =
-        Vec::with_capacity(items.len().min(MAX_SCENES_PER_POINT));
-    for item in items.iter().take(MAX_SCENES_PER_POINT) {
-        let hrefs = asset_hrefs(item, specs.iter().map(|spec| spec.name.as_str()))?;
-        jobs.push((item_name(item), specs.iter().cloned().zip(hrefs).collect()));
-    }
-    Ok(jobs)
+    let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+    let named = collect_named_scenes(items, &names, MAX_SCENES_PER_POINT)?;
+    Ok(named
+        .into_iter()
+        .map(|(name, hrefs)| (name, specs.iter().cloned().zip(hrefs).collect()))
+        .collect())
 }
 
 pub(super) async fn point_values(
