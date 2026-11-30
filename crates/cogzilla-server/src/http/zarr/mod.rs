@@ -29,7 +29,7 @@ mod tests_icechunk_crs;
 mod tests_kerchunk;
 
 pub(crate) use self::bridge::{
-    OpenedZarrAsset, build_zarr_asset_info_value, compute_zarr_asset_stats,
+    build_zarr_asset_info_value, compute_zarr_asset_stats,
     compute_zarr_polygon_stats, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,
     sample_zarr_plane, zarr_asset_covers_bbox, zarr_zoom_range,
 };
