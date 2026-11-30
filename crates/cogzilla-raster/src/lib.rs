@@ -26,16 +26,66 @@
 //! ```
 
 pub mod dem;
+pub mod georef;
 pub mod pansharpen;
 pub mod speckle;
 pub mod temporal;
 pub mod text;
 pub mod vocab;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
+pub use georef::{
+    GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
+};
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{Bounds, Crs, Size, ValueRange};
+
+/// Whether a floating-point validity mask sample represents a valid pixel.
+///
+/// Works uniformly across both mask conventions used in cogzilla:
+/// - `.npy` masks (`255.0` valid / `0.0` masked), and
+/// - retyped float GeoTIFF / `.npy` masks (`MAX` valid / `MIN` masked).
+///
+/// Checking `m.is_finite() && m > 0.0` ensures negative mask sentinels (such as `f32::MIN`)
+/// are treated as masked rather than valid (#574).
+#[inline(always)]
+pub fn is_valid_mask_sample(m: f64) -> bool {
+    m.is_finite() && m > 0.0
+}
+
+/// Normalize a sample `v` against its pixel's optional mask sample before retyping:
+/// a `NaN` on a pixel the mask marks valid (e.g. an asymmetric per-band nodata pixel in a
+/// multi-band raster) becomes `nodata_fill.unwrap_or(0.0)` so the raster's own nodata
+/// sentinel (such as `-9999.0`) is preserved instead of silently turning into `0.0` (#636).
+#[inline(always)]
+pub fn retype_value_with_mask(v: f64, mask_sample: Option<f64>, nodata_fill: Option<f64>) -> f64 {
+    if v.is_nan() && mask_sample.is_some_and(is_valid_mask_sample) {
+        nodata_fill.unwrap_or(0.0)
+    } else {
+        v
+    }
+}
+
+/// The shape of a float32 `.npy` this workspace writes (`<f4`, C order), and where its data starts.
+pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
+    if npy.len() < 10 || &npy[..8] != b"\x93NUMPY\x01\x00" {
+        return None;
+    }
+    let start = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+    let dict = std::str::from_utf8(npy.get(10..start)?).ok()?;
+    if !dict.contains("'descr': '<f4'") || !dict.contains("'fortran_order': False") {
+        return None;
+    }
+    let from = dict.find("'shape': (")? + "'shape': (".len();
+    let shape = dict[from..from + dict[from..].find(')')?]
+        .split(',')
+        .map(str::trim)
+        .filter(|dim| !dim.is_empty())
+        .map(|dim| dim.parse().ok())
+        .collect::<Option<Vec<usize>>>()?;
+    Some((shape, start))
+}
 
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
 #[inline]

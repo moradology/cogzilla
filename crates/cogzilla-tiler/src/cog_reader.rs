@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
-use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3857};
 use cogzilla_kernel::vector::ContourGrid;
@@ -1383,7 +1383,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::geotiff::{
+    use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
     };
 
@@ -1624,6 +1624,20 @@ mod tests {
             jpeg_tables: None,
             mask_ifd: None,
             is_stripped: false,
+            layout: cogzilla_tiff::BlockLayout {
+                tile_width: tile_size,
+                tile_height: tile_size,
+                sample_type: SampleType::Uint8,
+                samples_per_pixel: 3,
+                planar_config: PlanarConfig::Chunky,
+                compression: Compression::Jpeg,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: 6,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+            },
             pixel_to_crs,
             crs_to_pixel,
             gcp_poly: None,
@@ -1815,6 +1829,20 @@ mod tests {
                 jpeg_tables: None,
                 mask_ifd: None,
                 is_stripped: false,
+                layout: cogzilla_tiff::BlockLayout {
+                    tile_width: 64,
+                    tile_height: 64,
+                    sample_type: SampleType::Float32,
+                    samples_per_pixel: 1,
+                    planar_config: PlanarConfig::Chunky,
+                    compression: Compression::None,
+                    predictor: Predictor::None,
+                    byte_order: ByteOrder::Little,
+                    photometric: 1,
+                    extra_samples: Vec::new(),
+                    jpeg_tables: None,
+                    is_stripped: false,
+                },
                 pixel_to_crs,
                 crs_to_pixel: pixel_to_crs.invert().unwrap(),
                 gcp_poly: None,

@@ -709,7 +709,7 @@ mod tests {
 
         let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
         let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
-        let tif_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+        let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &[1.0f64; 16], 1, 4, 4, cogzilla_raster::SampleType::Uint8, [-10.0, -10.0, 10.0, 10.0], 4326, false,
         );
         std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();

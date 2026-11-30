@@ -97,8 +97,8 @@ fn new_parsed_query() -> ParsedQuery {
         sort_by_datetime: None, datetime_a: None, datetime_b: None, datetime_c: None,
         datetime_d: None, pixel_selection_a: None, pixel_selection_b: None,
         pixel_selection_c: None, pixel_selection_d: None, datetimes: vec![],
-        tiff_compression: cogzilla_kernel::geotiff::GeoTiffCompression::None,
-        tiff_predictor: cogzilla_kernel::geotiff::GeoTiffPredictor::Auto,
+        tiff_compression: cogzilla_tiff::Compression::None,
+        tiff_predictor: None,
         tiff_tiled: false, tiff_tile_size: None, tiff_overviews: false, keys: vec![],
         errors: vec![],
     }

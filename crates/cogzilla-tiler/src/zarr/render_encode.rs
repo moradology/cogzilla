@@ -1,7 +1,7 @@
 //! Zarr scalar/RGBA plane encoding (GeoTIFF, NPY, PNG/WebP/JPEG, DEM/Terrain/Speckle).
 
 use bytes::Bytes;
-use cogzilla_kernel::geotiff::{
+use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
     write_geotiff_typed_f32_chw_with_options, write_geotiff_typed_f64_with_options,
 };

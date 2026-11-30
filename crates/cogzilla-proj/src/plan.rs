@@ -533,7 +533,7 @@ impl<const N: usize> CoordPlan<N> {
     pub fn build(
         crs: &CrsModel,
         crs_to_pixel: &Affine2D,
-        gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
+        gcp_poly: Option<&cogzilla_raster::GcpPoly>,
         ifd_w: u32,
         ifd_h: u32,
         tile: TileCoord,
@@ -560,7 +560,7 @@ impl<const N: usize> CoordPlan<N> {
                 let mx = min_x + (px as f64 + 0.5) * step_x;
                 let (sx, sy) = crs.from_3857(mx, my);
                 if sx.is_finite() && sy.is_finite() {
-                    let (col, row) = poly.crs_to_pixel(sx, sy);
+                    let (col, row) = crate::gcp::gcp_crs_to_pixel(poly, sx, sy);
                     let uu = (col - 0.5) as f32;
                     let vv = (row - 0.5) as f32;
                     u[row_off + px] = uu;
@@ -1275,7 +1275,7 @@ impl<const N: usize> CoordPlan<N> {
 #[cfg(test)]
 mod rpc_plan_tests {
     use super::*;
-    use cogzilla_tiff::RpcCoeffs;
+    use cogzilla_raster::RpcCoeffs;
 
     fn make_off_nadir_rpc() -> RpcModel {
         let mut ln = [0.0; 20];

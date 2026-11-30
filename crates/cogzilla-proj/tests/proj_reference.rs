@@ -8,7 +8,7 @@
 //! real GeoTIFFs and a running server.
 
 use cogzilla_proj::{CrsModel, Ellipsoid, Geostationary, RotatedPole, SweepAxis};
-use cogzilla_tiff::GeoKeys;
+use cogzilla_proj::GeoKeys;
 
 include!("data/proj_reference_data.rs");
 

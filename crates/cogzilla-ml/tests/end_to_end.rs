@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::SpeckleAlgorithm;
-use cogzilla_kernel::geotiff::{
-    GeoTiffCompression, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+use cogzilla_tiler::geotiff::{
+    GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
 use cogzilla_kernel::render::tensor::{
     SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
@@ -59,7 +59,7 @@ fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
         origin_y,
     ];
     let opts = GeoTiffWriteOptions {
-        compression: GeoTiffCompression::Deflate,
+        compression: cogzilla_tiler::Compression::Deflate,
         tile_size: Some(32),
         overviews: true,
         ..Default::default()
@@ -97,7 +97,7 @@ fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
         origin_y,
     ];
     let opts = GeoTiffWriteOptions {
-        compression: GeoTiffCompression::Deflate,
+        compression: cogzilla_tiler::Compression::Deflate,
         tile_size: Some(32),
         overviews: false,
         ..Default::default()

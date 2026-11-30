@@ -29,7 +29,7 @@ native-io = [
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 serde_json.workspace = true

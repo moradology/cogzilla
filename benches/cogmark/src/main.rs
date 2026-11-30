@@ -310,13 +310,13 @@ async fn main() {
             let slice = &bytes[off as usize..(off as usize + len as usize)];
             for _ in 0..10 {
                 let _ = std::hint::black_box(
-                    decode_tile(slice, ifd, cog.byte_order, cog.nodata).unwrap(),
+                    decode_tile(slice, &ifd.layout, cog.nodata).unwrap(),
                 );
             }
             let mut samples = Vec::with_capacity(200);
             for _ in 0..200 {
                 let t0 = Instant::now();
-                let d = decode_tile(slice, ifd, cog.byte_order, cog.nodata).unwrap();
+                let d = decode_tile(slice, &ifd.layout, cog.nodata).unwrap();
                 std::hint::black_box(&d);
                 samples.push(t0.elapsed().as_secs_f64() * 1e6);
             }
@@ -1245,6 +1245,20 @@ mod tests {
             planar_config: PlanarConfig::Chunky,
             photometric: 6,
             is_stripped: false,
+            layout: cogzilla_tiff::BlockLayout {
+                tile_width: tile_px,
+                tile_height: tile_px,
+                sample_type: SampleType::Uint8,
+                samples_per_pixel: 3,
+                planar_config: PlanarConfig::Chunky,
+                compression: Compression::Jpeg,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: 6,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+            },
             extra_samples: Vec::new(),
             pixel_to_crs,
             crs_to_pixel,

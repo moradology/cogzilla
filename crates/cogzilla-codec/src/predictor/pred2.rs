@@ -1,6 +1,6 @@
 //! Predictor 2 (horizontal differencing) decoders, integer reconstructors, and forward encoders.
 
-use cogzilla_tiff::ByteOrder;
+use crate::ByteOrder;
 
 use super::{
     check_complex_f32, check_complex_f64, check_val, check_val_f64, clamp_f64_stat, finalize_stats,

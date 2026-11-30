@@ -322,16 +322,16 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             _ => bad("expected positive integer scan_limit"),
         },
         "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "none" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::None,
-            "deflate" | "zlib" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Deflate,
-            "zstd" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Zstd,
+            "none" => pq.tiff_compression = cogzilla_tiff::Compression::None,
+            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiff::Compression::Deflate,
+            "zstd" => pq.tiff_compression = cogzilla_tiff::Compression::Zstd,
             _ => bad("expected none, deflate, or zstd"),
         },
         "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "auto" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Auto,
-            "1" | "none" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::None,
-            "2" | "horizontal" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Horizontal,
-            "3" | "floating_point" | "fp" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::FloatingPoint,
+            "auto" => pq.tiff_predictor = None,
+            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::None),
+            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::HorizontalInt),
+            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::FloatingPoint),
             _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
         },
         "tiff_tile_size" => match parse_u32_like(v) {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_io::{CogStore, OpenedCog};
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;

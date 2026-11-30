@@ -17,7 +17,7 @@ fn decode_all_tiles_band0(path: &PathBuf) -> Vec<f32> {
         for tx in 0..ifd.tiles_across {
             let (off, len) = ifd.tile_byte_range(tx, ty, 0).expect("non-sparse tile");
             let slice = &bytes[off as usize..(off as usize + len as usize)];
-            let decoded = decode_tile(slice, ifd, cog.byte_order, cog.nodata).expect("decode");
+            let decoded = decode_tile(slice, &ifd.layout, cog.nodata).expect("decode");
             out.extend_from_slice(decoded.bands[0].data.as_f32_slice().expect("f32 band"));
         }
     }
@@ -74,7 +74,7 @@ fn satellite_multiband_chunky_zstd_p3_and_coastal_sparse() {
     assert_eq!(ifd.samples_per_pixel, 3);
     // Center tile (1, 1) should have valid reflectance values in [0, 1] and no nodata
     let (off, len) = ifd.tile_byte_range(1, 1, 0).unwrap();
-    let decoded = decode_tile(&bytes[off as usize..off as usize + len as usize], ifd, cog.byte_order, cog.nodata).unwrap();
+    let decoded = decode_tile(&bytes[off as usize..off as usize + len as usize], &ifd.layout, cog.nodata).unwrap();
     assert_eq!(decoded.bands.len(), 3);
     for b in 0..3 {
         assert!(!decoded.bands[b].stats.all_nodata);
@@ -88,8 +88,7 @@ fn satellite_multiband_chunky_zstd_p3_and_coastal_sparse() {
     if let Some((off, len)) = cifd.tile_byte_range(0, 0, 0) {
         let dec = decode_tile(
             &coast_bytes[off as usize..off as usize + len as usize],
-            cifd,
-            coast_cog.byte_order,
+            &cifd.layout,
             coast_cog.nodata,
         )
         .unwrap();

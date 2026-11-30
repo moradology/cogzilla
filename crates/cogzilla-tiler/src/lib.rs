@@ -165,6 +165,7 @@ pub use cogzilla_raster::{
     Affine2D, ComplexMode, CurvatureKind, OpennessKind, PansharpenMethod, SampleType,
     SpeckleAlgorithm, TemporalOp,
 };
+pub use cogzilla_tiff::{Compression, Predictor, geotiff};
 pub use cogzilla_tms::{GeoBox, TmsDef, lookup_tms, lookup_tms_or_err};
 
 pub use crate::algorithms::{

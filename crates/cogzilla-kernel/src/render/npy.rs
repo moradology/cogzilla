@@ -184,25 +184,7 @@ pub fn encode_npy_typed(
     Bytes::from(out)
 }
 
-/// The shape of a float32 `.npy` this crate wrote (`<f4`, C order), and where its data starts.
-pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
-    if npy.len() < 10 || &npy[..8] != b"\x93NUMPY\x01\x00" {
-        return None;
-    }
-    let start = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let dict = std::str::from_utf8(npy.get(10..start)?).ok()?;
-    if !dict.contains("'descr': '<f4'") || !dict.contains("'fortran_order': False") {
-        return None;
-    }
-    let from = dict.find("'shape': (")? + "'shape': (".len();
-    let shape = dict[from..from + dict[from..].find(')')?]
-        .split(',')
-        .map(str::trim)
-        .filter(|dim| !dim.is_empty())
-        .map(|dim| dim.parse().ok())
-        .collect::<Option<Vec<usize>>>()?;
-    Some((shape, start))
-}
+pub use cogzilla_raster::{f32_npy_shape, is_valid_mask_sample, retype_value_with_mask};
 
 /// A float32 `.npy` of CHW planes rewritten in the dtype of `kind`, or `None` when `npy` is
 /// not such an array or its body is not the size its header names.
@@ -215,32 +197,6 @@ pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
 /// the renderer put there is the raster's own fill.
 pub fn retype_f32_npy(npy: &[u8], kind: SampleType, mask: bool) -> Option<Bytes> {
     retype_f32_npy_with(npy, kind, mask, None, |v| v)
-}
-
-/// Whether a floating-point validity mask sample represents a valid pixel.
-///
-/// Works uniformly across both mask conventions used in cogzilla:
-/// - `.npy` masks (`255.0` valid / `0.0` masked), and
-/// - retyped float GeoTIFF / `.npy` masks (`MAX` valid / `MIN` masked).
-///
-/// Checking `m.is_finite() && m > 0.0` ensures negative mask sentinels (such as `f32::MIN`)
-/// are treated as masked rather than valid (#574).
-#[inline(always)]
-pub fn is_valid_mask_sample(m: f64) -> bool {
-    m.is_finite() && m > 0.0
-}
-
-/// Normalize a sample `v` against its pixel's optional mask sample before retyping:
-/// a `NaN` on a pixel the mask marks valid (e.g. an asymmetric per-band nodata pixel in a
-/// multi-band raster) becomes `nodata_fill.unwrap_or(0.0)` so the raster's own nodata
-/// sentinel (such as `-9999.0`) is preserved instead of silently turning into `0.0` (#636).
-#[inline(always)]
-pub fn retype_value_with_mask(v: f64, mask_sample: Option<f64>, nodata_fill: Option<f64>) -> f64 {
-    if v.is_nan() && mask_sample.is_some_and(is_valid_mask_sample) {
-        nodata_fill.unwrap_or(0.0)
-    } else {
-        v
-    }
 }
 
 /// [`retype_f32_npy`], each value (not the mask) passed through `prepare` before it is cast:

@@ -172,7 +172,7 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
             } else if let Some(rpb_href) = sidecar_href
                 && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
                 && let Some(rpc) =
-                    cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
+                    cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
             {
                 cog = store.with_rpc(&cog, rpc);
             }
@@ -182,12 +182,12 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
 
     let resolved_rpc = if cog.index.rpc.is_none() {
         if let Some(rpc) = meta_rpc.or(item_rpc) {
-            rpc.is_valid().then_some(rpc)
+            cogzilla_tiff::rpc::rpc_is_valid(&rpc).then_some(rpc)
         } else if let Some(rpb_href) = sidecar_href
             && let Ok(bytes) = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await
         {
-            cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
-                .filter(cogzilla_tiff::RpcCoeffs::is_valid)
+            cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
+                .filter(cogzilla_tiff::rpc::rpc_is_valid)
         } else {
             None
         }

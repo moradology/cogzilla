@@ -1190,7 +1190,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     &plan.ortho,
                 )
                 .await?;
-                let tif_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options(
+                let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     geobox.width,
                     geobox.height,
@@ -1409,7 +1409,7 @@ mod tests {
     };
     use crate::reader::DatasetReader;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
     use cogzilla_proj::CrsModel;
     use cogzilla_raster::SampleType;
     use cogzilla_tms::GeoBox;

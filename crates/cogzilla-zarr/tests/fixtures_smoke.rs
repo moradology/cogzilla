@@ -289,8 +289,7 @@ async fn keystone_zarr_tile_is_byte_identical_to_geotiff_twin() {
         let len = ifd.tile_byte_counts[tidx] as usize;
         let dt = cogzilla_codec::decode_tile(
             &tif_bytes[off..off + len],
-            ifd,
-            cog.byte_order,
+            &ifd.layout,
             cog.nodata,
         )
         .unwrap();

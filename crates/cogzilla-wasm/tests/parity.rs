@@ -10,7 +10,7 @@
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_kernel::{ColormapName, CurvatureKind, DemAlgorithm, ResampleMode};
 use cogzilla_raster::{SampleType, SpeckleAlgorithm};
 use cogzilla_tiler::{

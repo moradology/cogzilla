@@ -1,6 +1,6 @@
 //! Predictor 1 (None / raw) integer, sub-byte, and floating-point reconstruction.
 
-use cogzilla_tiff::ByteOrder;
+use crate::ByteOrder;
 
 use super::{check_val, check_val_f64, clamp_f64_stat, finalize_stats, validate_tile_buf};
 use crate::CodecError;

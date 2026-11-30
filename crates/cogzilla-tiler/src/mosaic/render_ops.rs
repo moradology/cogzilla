@@ -880,7 +880,7 @@ mod tests {
         MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite,
     };
     use cogzilla_kernel::ColormapName;
-    use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
     fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {

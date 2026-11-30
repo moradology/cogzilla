@@ -14,7 +14,6 @@ c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff" }
 crc32fast.workspace = true
 thiserror.workspace = true
 brotli.workspace = true

@@ -644,7 +644,7 @@ pub struct DecodedTile {
 mod tests {
     use super::*;
     use crate::predictor::{reconstruct_u16, reconstruct_u8};
-    use cogzilla_tiff::ByteOrder;
+    use crate::ByteOrder;
 
     #[test]
     fn u16_and_u8_slabs_store_compact_bytes_with_exact_nodata() {

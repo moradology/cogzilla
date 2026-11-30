@@ -463,7 +463,6 @@ version = "0.14.0"
 dependencies = [
  "brotli",
  "cogzilla-raster",
- "cogzilla-tiff",
  "crc32fast",
  "flate2",
  "image-webp",
@@ -535,7 +534,6 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",
- "cogzilla-tiff",
  "crc32fast",
  "flate2",
  "image-webp",
@@ -630,7 +628,6 @@ name = "cogzilla-proj"
 version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
- "cogzilla-tiff",
  "thiserror 2.0.21",
 ]
 
@@ -704,6 +701,8 @@ dependencies = [
 name = "cogzilla-tiff"
 version = "0.14.0"
 dependencies = [
+ "bytes",
+ "cogzilla-codec",
  "cogzilla-raster",
  "thiserror 2.0.21",
 ]
@@ -757,6 +756,7 @@ dependencies = [
  "cogzilla-kernel",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-tiff",
  "cogzilla-tiler",
  "cogzilla-tms",
  "cogzilla-zarr",

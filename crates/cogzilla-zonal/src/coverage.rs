@@ -645,7 +645,7 @@ pub fn densify_ring_lonlat_to_pixel(
         let (sx, sy) =
             lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
         Some(if let Some(poly) = gcp_poly {
-            poly.crs_to_pixel(sx, sy)
+            cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy)
         } else {
             crs_to_pixel.forward(sx, sy)
         })
@@ -1707,6 +1707,20 @@ mod tests {
             jpeg_tables: None,
             mask_ifd: None,
             is_stripped: false,
+            layout: cogzilla_tiff::BlockLayout {
+                tile_width: width,
+                tile_height: height,
+                sample_type: SampleType::Float32,
+                samples_per_pixel: 1,
+                planar_config: PlanarConfig::Chunky,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                byte_order: cogzilla_tiff::ByteOrder::Little,
+                photometric: 1,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+            },
             pixel_to_crs: p2c,
             crs_to_pixel: p2c.invert().unwrap(),
             gcp_poly: None,

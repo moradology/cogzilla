@@ -10,7 +10,6 @@ description = "Zero-unsafe coordinate reference system (CRS), EPSG, ellipsoid, g
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff" }
 thiserror.workspace = true
 
 [lints]

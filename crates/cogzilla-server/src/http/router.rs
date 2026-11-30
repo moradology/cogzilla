@@ -327,7 +327,7 @@ where
         {
             let (mut parts, body) = resp.into_parts();
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-            let already_compressed_tiff = is_tiff && cogzilla_kernel::geotiff::is_geotiff_compressed(&raw);
+            let already_compressed_tiff = is_tiff && cogzilla_tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
                 compress_body(raw.clone(), preferred_enc).await
             } else {

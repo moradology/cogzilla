@@ -4,7 +4,7 @@
 //! - Strictly-positive raised-cosine Hann blending (`--blend hann`) with nodata-aware `num/den`
 //!   normalization (zero border vignetting, zero NaN dilution)
 //! - Exact discrete class selection (`--blend center-crop`, $L_\infty$ distance to patch center)
-//! - Bounded-RAM tile-strip streaming into compressed tiled COG (`cogzilla_kernel::geotiff`)
+//! - Bounded-RAM tile-strip streaming into compressed tiled COG (`cogzilla_tiler::geotiff`)
 //! - Discrete polygonization (`polygonize_grid`) & isobands (`march_isobands`) to GeoParquet v1.1
 //!   (`.parquet`), GeoJSONSeq (`.geojsonl`), or GeoJSON (`.geojson`).
 
@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 
-use cogzilla_kernel::geotiff::{
-    BigTiffMode, GeoTiffCompression, GeoTiffLayout, GeoTiffPhotometric, GeoTiffPredictor,
+use cogzilla_tiler::geotiff::{
+    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric,
     GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
 use cogzilla_kernel::render::tensor::{SafeTensorDtype, decode_safetensors, parse_tar_entries};
@@ -784,8 +784,8 @@ pub fn stitch_patches(
                 epsg: layout.epsg,
             };
             let opts = GeoTiffWriteOptions {
-                compression: GeoTiffCompression::Deflate,
-                predictor: GeoTiffPredictor::Auto,
+                compression: cogzilla_tiler::Compression::Deflate,
+                predictor: None,
                 tile_size: Some(ts),
                 overviews: true,
                 zstd_level: 3,

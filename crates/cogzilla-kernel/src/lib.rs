@@ -32,7 +32,7 @@
 //!   and [`ColorFormula`].
 //! - **Direct encoders**: [`encode_rgba_tile`], [`encode_grey_rgba_tile`], [`empty_tile_bytes`],
 //!   [`encode_npy_typed`], [`encode_npy_typed_f64`], plus the low-level codec modules
-//!   [`png_fast`], [`jpeg_fast`], [`webp_fast`], and [`geotiff`].
+//!   [`png_fast`], [`jpeg_fast`], and [`webp_fast`].
 //!
 //! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
 //! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
@@ -77,7 +77,6 @@ pub mod colormap_catalog;
 pub mod expr_ast;
 pub mod expr_focal;
 pub mod expr_vm;
-pub mod geotiff;
 pub mod jpeg_fast;
 pub mod pixel_selection;
 pub mod png_fast;

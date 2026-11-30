@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, ResampleMode,
     SpeckleAlgorithm, SpectralExpr,

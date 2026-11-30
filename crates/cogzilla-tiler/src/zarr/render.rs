@@ -7,7 +7,7 @@
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_kernel::geotiff::encode_geotiff_f32_with_options;
+use cogzilla_tiff::geotiff::encode_geotiff_f32_with_options;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
     SingleBandStyle,

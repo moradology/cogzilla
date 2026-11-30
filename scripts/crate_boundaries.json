@@ -26,8 +26,7 @@
       "cogzilla-raster"
     ],
     "cogzilla-codec": [
-      "cogzilla-raster",
-      "cogzilla-tiff"
+      "cogzilla-raster"
     ],
     "cogzilla-gpu": [
       "cogzilla-raster"
@@ -41,8 +40,7 @@
     "cogzilla-kernel": [
       "cogzilla-codec",
       "cogzilla-proj",
-      "cogzilla-raster",
-      "cogzilla-tiff"
+      "cogzilla-raster"
     ],
     "cogzilla-lambda": [
       "cogzilla-server"
@@ -72,8 +70,7 @@
       "cogzilla-proj"
     ],
     "cogzilla-proj": [
-      "cogzilla-raster",
-      "cogzilla-tiff"
+      "cogzilla-raster"
     ],
     "cogzilla-py": [
       "cogzilla-catalog",

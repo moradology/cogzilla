@@ -3,8 +3,8 @@ use cogzilla_raster::{Affine2D, SampleType};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::tags::*;
 use crate::types::{
-    ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor,
-    TiffError,
+    BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, MaskBlockLayout, MaskIfdMeta,
+    PlanarConfig, Predictor, TiffError,
 };
 
 // Defensive parser caps against hostile BigTIFF/TIFF overflows and OOMs
@@ -919,6 +919,13 @@ fn try_build_mask_ifd(
                 compression: raw.compression,
                 predictor: raw.predictor,
                 is_stripped: false,
+                layout: MaskBlockLayout {
+                    tile_width: raw.tile_width,
+                    tile_height: raw.tile_height,
+                    bits_per_sample: mask_bps,
+                    compression: raw.compression,
+                    predictor: raw.predictor,
+                },
                 tile_offsets: offs,
                 tile_byte_counts: cnts,
             }));
@@ -956,6 +963,13 @@ fn try_build_mask_ifd(
                 compression: raw.compression,
                 predictor: raw.predictor,
                 is_stripped: true,
+                layout: MaskBlockLayout {
+                    tile_width: raw.width,
+                    tile_height: rps,
+                    bits_per_sample: mask_bps,
+                    compression: raw.compression,
+                    predictor: raw.predictor,
+                },
                 tile_offsets: offs,
                 tile_byte_counts: cnts,
             }));
@@ -1187,14 +1201,14 @@ fn parse_single_ifd(
             let parsed = state
                 .rpc_tag_doubles
                 .as_deref()
-                .and_then(|vals| crate::rpc::RpcCoeffs::from_tag_50844(vals, pixel_is_area))
+                .and_then(|vals| crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area))
                 .or_else(|| {
                     (!xml_items.is_empty()).then(|| {
                         let refs: Vec<(&str, &str)> = xml_items
                             .iter()
                             .map(|(k, v)| (k.as_str(), v.as_str()))
                             .collect();
-                        crate::rpc::RpcCoeffs::from_gdal_metadata_items(&refs, pixel_is_area)
+                        crate::rpc::parse_rpc_gdal_metadata_items(&refs, pixel_is_area)
                     })?
                 });
             if let Some(rpc_coeffs) = parsed {
@@ -1326,6 +1340,20 @@ fn parse_single_ifd(
     let (pixel_to_crs, crs_to_pixel, gcp_poly) =
         extract_ifd_georef(state, raw.georef, raw.width, raw.height)?;
 
+    let layout = BlockLayout {
+        tile_width,
+        tile_height,
+        sample_type,
+        samples_per_pixel: raw.samples_per_pixel,
+        planar_config: raw.planar_config,
+        compression,
+        predictor: raw.predictor,
+        byte_order: r.bo,
+        photometric: raw.photometric,
+        extra_samples: raw.extra_samples.clone(),
+        jpeg_tables: jpeg_tables.clone(),
+        is_stripped,
+    };
     state.ifd_offsets.push(current_ifd_offset);
     state.ifds.push(IfdMeta {
         width: raw.width,
@@ -1344,6 +1372,7 @@ fn parse_single_ifd(
         jpeg_tables,
         mask_ifd: None,
         is_stripped,
+        layout,
         pixel_to_crs,
         crs_to_pixel,
         gcp_poly,
