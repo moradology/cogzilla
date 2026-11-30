@@ -118,7 +118,7 @@ pub use disk_cache::{DiskBlockCache, DiskCacheStats};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use limiter::{AimdLimiter, AimdPermit};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use s3::{AwsCredentials, DynamicCredsCache, S3Config, parse_s3_uri};
+pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use store::CogStore;
 pub use store::{
