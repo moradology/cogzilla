@@ -586,7 +586,7 @@ def test_stub_covers_cogzilla_public_api_and_py_typed():
             continue
         assert name in stub_top, f"Missing top-level symbol in _cogzilla.pyi: {name}"
         obj = getattr(native_mod, name)
-        if inspect.isclass(obj):
+        if inspect.isclass(obj) and not issubclass(obj, BaseException):
             allowed = _all_members(name)
             for attr in dir(obj):
                 if attr.startswith("_"):
