@@ -11,7 +11,8 @@ use hyper::{Response, StatusCode};
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
 
-use super::{Resp, RespBody, StreamBody, fc_worker_count};
+use super::{Resp, RespBody, StreamBody};
+use crate::http::request_helpers::fc_worker_count;
 
 pub(super) use core_stats::{
     intersect_dataset_and_query_bbox, reject_zones_url_with_body, wants_ndjson,
@@ -31,9 +32,43 @@ pub(super) fn format_statistics_response(
         .body(RespBody::Full(http_body_util::Full::new(body)))
         .unwrap();
     if let Some(assets) = x_assets {
-        super::attach_x_assets(&mut resp, assets);
+        crate::http::array_resolve::attach_x_assets(&mut resp, assets);
     }
     resp
+}
+
+pub(super) async fn dispatch_geojson_stats<F, Fut>(
+    body_bytes: &[u8],
+    coord_crs: Option<&CrsModel>,
+    return_geometry: bool,
+    ndjson: bool,
+    attach_assets: bool,
+    compute_for_mask: Arc<F>,
+) -> Result<Resp, EngineError>
+where
+    F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), EngineError>>
+        + Send
+        + 'static,
+{
+    let mut geojson: serde_json::Value = serde_json::from_slice(body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    let fc_crs = match coord_crs {
+        Some(c) => Some(c.clone()),
+        None => crate::stats::extract_geojson_crs(&geojson)?,
+    };
+    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
+        let cfm = Arc::clone(&compute_for_mask);
+        let used_batches =
+            super::request_helpers::run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, bbox| cfm(mask, bbox)).await?;
+        let x_assets = attach_assets.then(|| cogzilla_tiler::mosaic::catalog_ops::flatten_grouped_hrefs(&used_batches));
+        Ok(format_statistics_response(geojson, return_geometry, ndjson, x_assets.as_deref()))
+    } else {
+        let (mask, bbox) = super::request_helpers::parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
+        let (stats, used) = compute_for_mask(Arc::new(mask), bbox).await?;
+        let feat = cogzilla_tiler::stac::server_render::attach_feature_statistics(geojson, stats);
+        Ok(format_statistics_response(feat, return_geometry, ndjson, attach_assets.then_some(used.as_slice())))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +102,7 @@ where
         explicit_coord_crs: explicit_coord_crs.cloned(),
         wgs84_bounds: intersected_wgs84,
         max_zones_bytes: crate::config::Config::global().max_zones_bytes as u64,
-        max_features: super::max_statistics_features(),
+        max_features: crate::http::request_helpers::max_statistics_features(),
         max_workers,
     };
 
@@ -87,7 +122,7 @@ where
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
                 .body(RespBody::Stream(StreamBody::new(stream)))
                 .unwrap();
-            super::attach_x_assets(&mut resp, &x_assets);
+            crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);
             Ok(resp)
         }
         core_stats::ZonesStatsOutput::GeoJson { body, x_assets } => {
@@ -97,7 +132,7 @@ where
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
                 .body(RespBody::Full(http_body_util::Full::new(body)))
                 .unwrap();
-            super::attach_x_assets(&mut resp, &x_assets);
+            crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);
             Ok(resp)
         }
     }

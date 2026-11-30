@@ -1,5 +1,11 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::server_core::band_request`] and [`cogzilla_tiler::server_core::dims`].
 
+use cogzilla_kernel::ResampleMode;
+use cogzilla_tiler::RenderStyle;
+use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::http::query::ParsedQuery;
+#[cfg(test)]
+use crate::http::query::RescaleSpec;
 use cogzilla_tiler::server_core::band_request as core_band;
 use cogzilla_tiler::server_core::dims as core_dims;
 
@@ -7,7 +13,6 @@ use cogzilla_tiler::server_core::dims as core_dims;
 pub(super) use cogzilla_tiler::helpers::default_rescale_for_dtype;
 pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
 
-use super::*;
 
 pub(super) fn to_band_query(pq: &ParsedQuery) -> core_band::BandQuery {
     core_band::BandQuery {

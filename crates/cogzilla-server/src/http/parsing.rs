@@ -1,5 +1,6 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::server_core::parsing`].
 
+use crate::http::query::ParsedQuery;
 use cogzilla_tiler::server_core::parsing as core_parsing;
 
 pub(crate) use core_parsing::query_key;
@@ -13,7 +14,6 @@ pub(super) use core_parsing::{
     route_applies_algorithm, route_supports_pixel_selection,
 };
 
-use super::*;
 
 pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     let view = core_parsing::ValidateQueryInput {

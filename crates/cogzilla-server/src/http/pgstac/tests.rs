@@ -1,5 +1,18 @@
+use bytes::Bytes;
+use cogzilla_kernel::ResampleMode;
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_tiler::RenderStyle;
+use crate::engine::BandRequest;
+use crate::http::pgstac::collections::{WmtsSource, collection_search, wmts};
+use crate::http::pgstac::items::{grid_extent, item_picture_by_asset, without_search_options};
+use crate::http::pgstac::point::point_asset_math;
+use crate::http::pgstac::search::{split_register_body, tile_polygon};
+use crate::http::pgstac::stats::stats_options;
+use crate::http::pgstac::validation::{check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy, part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets, resample_method, tileset_format_error, wants_planes};
 use super::*;
-use crate::http::{item_stack_names, zonal};
+use crate::http::format::item_stack_names;
+use cogzilla_tiler::zonal_grid as zonal;
 use cogzilla_pgstac::query_params::request_expression;
 use cogzilla_pgstac::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
@@ -71,7 +84,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         assert!(point_asset_math(&mut json!({ "values": [10.0], "band_descriptions": ["red_b1"] }), &query_pairs(bad)).is_err());
     }
     let raw = "assets=red%7Cexpression%3Db1*2&assets=red&bidx=1&asset_bidx=red%7C1&asset_as_band=true";
-    let mut pq = super::super::parse_query(Some(raw));
+    let mut pq = crate::http::query::parse_query(Some(raw));
     point_asset_math_reads(&mut pq, raw);
     assert_eq!(pq.assets, strs(&["red", "red"]));
     assert!(pq.bidx.is_empty() && pq.asset_bidx.is_empty() && pq.asset_exprs.is_empty() && !pq.asset_as_band);
@@ -289,7 +302,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn an_item_preview_with_a_side_of_zero_is_sized_from_the_query() {
     let sized = |dims: &str| {
-        let mut pq = crate::http::parse_query(Some("max_size=32"));
+        let mut pq = crate::http::query::parse_query(Some("max_size=32"));
         (item_preview_by_query(&["preview", dims], &mut pq), pq.width, pq.height, pq.max_size)
     };
     assert_eq!(sized("0x64.png"), (Some("preview.png".into()), None, Some(64), 32));
@@ -298,7 +311,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     for dims in ["64x64.png", "0x64", "0x5000.png", "0x-1.png", "ax0.png", "64.png"] {
         assert_eq!(sized(dims), (None, None, None, 32), "{dims}");
     }
-    let mut pq = crate::http::parse_query(None);
+    let mut pq = crate::http::query::parse_query(None);
     assert_eq!(item_preview_by_query(&["bbox", "0x64.png"], &mut pq), None);
     assert_eq!(item_preview_by_query(&["preview", "0x64.png", "more"], &mut pq), None);
 }
@@ -630,7 +643,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let opts = cogzilla_kernel::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
     let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
-    assert_eq!((kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])), (super::super::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15));
+    assert_eq!((kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])), (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15));
     assert_eq!(&tiff[tiff.len() - 12..], &npy[npy.len() - 12..]);
     assert_eq!(as_geotiff((npy.clone(), "application/x-binary"), false, [8.0, 45.0, 9.0, 46.0], 4326, true, opts), (npy, "application/x-binary"));
     let png = Bytes::from_static(b"\x89PNG....");
@@ -665,12 +678,12 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn the_renderer_gets_what_it_can_draw() {
     let run = |q: &str| {
-        let mut pq = super::super::parse_query(Some(q));
+        let mut pq = crate::http::query::parse_query(Some(q));
         let query = check_mosaic_query(&pq, &query_pairs(q)).map_err(|r| r.status())?;
         let names = renderer_assets(&mut pq, &query).map_err(|r| r.status())?;
         Ok::<_, StatusCode>((names, pq.bidx, pq.expr_raw, query.asset_as_band))
     };
-    let planes = |q: &str| { let pq = super::super::parse_query(Some(q)); wants_planes(&pq, &check_mosaic_query(&pq, &query_pairs(q)).unwrap()) };
+    let planes = |q: &str| { let pq = crate::http::query::parse_query(Some(q)); wants_planes(&pq, &check_mosaic_query(&pq, &query_pairs(q)).unwrap()) };
     assert_eq!(run("assets=visual").unwrap(), (strs(&["visual"]), vec![], None, false));
     assert_eq!(run("assets=visual&bidx=2").unwrap().1, Vec::<u16>::new());
     assert_eq!(run("assets=visual%7Cbidx%3D3,2,1").unwrap(), (strs(&["visual"]), vec![3, 2, 1], None, false));
@@ -786,16 +799,16 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn a_normalized_index_over_assets_is_band_math() {
     let asked = |q: &str, ext: Option<&str>| {
-        let mut pq = super::super::parse_query(Some(q));
+        let mut pq = crate::http::query::parse_query(Some(q));
         let idx = normalized_index_as_band_math(&mut pq, ext);
         assert_eq!(idx, pq.algorithm.is_none(), "{q}");
         (pq.algorithm, pq.expr_raw, pq.rescale)
     };
     let math = (None, Some("(b2-b1)/(b2+b1)".to_string()));
     let (a, e, r) = asked("assets=red&assets=nir&algorithm=normalizedIndex", Some("png"));
-    assert_eq!(((a, e), r), (math.clone(), vec![crate::http::RescaleSpec::Numeric(-1.0, 1.0)]));
+    assert_eq!(((a, e), r), (math.clone(), vec![crate::http::query::RescaleSpec::Numeric(-1.0, 1.0)]));
     let (a, e, r) = asked("assets=red&assets=nir&algorithm=normalizedIndex&rescale=0,1", None);
-    assert_eq!(((a, e), r), (math.clone(), vec![crate::http::RescaleSpec::Numeric(0.0, 1.0)]));
+    assert_eq!(((a, e), r), (math.clone(), vec![crate::http::query::RescaleSpec::Numeric(0.0, 1.0)]));
     for (q, ext) in [("assets=red&assets=nir&algorithm=normalizedIndex", Some("npy")), ("assets=red&assets=nir&algorithm=normalizedIndex&format=tif", None)] {
         let (a, e, r) = asked(q, ext);
         assert!((a, e) == math && r.is_empty(), "{q}");
@@ -891,16 +904,16 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let plane = |o: f64| -> Vec<f64> { (0..64).map(|i| o + (i % 8) as f64 * 10.0 + (i / 8) as f64 * 5.0).collect() };
     let (one, three, four) = (vec![plane(10.0)], vec![plane(10.0), plane(50.0), plane(100.0)], vec![plane(10.0), plane(50.0), plane(100.0), plane(75.0)]);
     for def in ALGORITHMS {
-        let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
+        let pq = crate::http::query::parse_query(Some(&format!("algorithm={}", def.name)));
         if def.kind == AlgorithmKind::Vector {
-            assert!(super::super::build_render_style(&pq, 1, SampleType::Float32).is_err() && BandAlgorithm::parse(def.name, None).is_err(), "{}", def.name);
+            assert!(crate::http::band_request::build_render_style(&pq, 1, SampleType::Float32).is_err() && BandAlgorithm::parse(def.name, None).is_err(), "{}", def.name);
             continue;
         }
-        let req = super::super::build_render_style(&pq, if def.id == AlgorithmId::Pansharpen { 4 } else { 3 }, SampleType::Float32).unwrap();
+        let req = crate::http::band_request::build_render_style(&pq, if def.id == AlgorithmId::Pansharpen { 4 } else { 3 }, SampleType::Float32).unwrap();
         assert!(matches!(req, RenderStyle::Dem { .. } | RenderStyle::Terrain { .. } | RenderStyle::LuptonRgb { .. } | RenderStyle::Pansharpen { .. } | RenderStyle::ExprVm { .. } | RenderStyle::ExprRgb { .. } | RenderStyle::Speckle { .. }), "{}", def.name);
         if def.id == AlgorithmId::NormalizedIndex {
             assert_eq!(BandAlgorithm::parse(def.name, None), Ok(None));
-            let mut pq_ni = super::super::parse_query(Some("assets=red&assets=nir&algorithm=normalizedIndex"));
+            let mut pq_ni = crate::http::query::parse_query(Some("assets=red&assets=nir&algorithm=normalizedIndex"));
             assert!(normalized_index_as_band_math(&mut pq_ni, Some("png")) && pq_ni.expr_raw.as_deref() == Some("(b2-b1)/(b2+b1)"));
             continue;
         }
@@ -1011,7 +1024,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         assert!(err.contains(op.split('(').next().unwrap()), "{op}: {err}");
     }
     let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
-    let pq = super::super::parse_query(Some(q_str));
+    let pq = crate::http::query::parse_query(Some(q_str));
     let q = check_mosaic_query(&pq, &query_pairs(q_str)).unwrap();
     assert!(!wants_planes(&pq, &q) && !planes_read_all(&pq, &q));
 }

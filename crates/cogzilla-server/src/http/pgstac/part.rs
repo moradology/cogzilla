@@ -1,5 +1,30 @@
-use super::*;
 
+use bytes::Bytes;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
+use cogzilla_pgstac::PgStac;
+use cogzilla_pgstac::query_params::{own_size_error, query_value};
+use cogzilla_pgstac::search_meta::bbox_polygon;
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic, resolve_part_bboxes};
+use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::http::Resp;
+use crate::http::array_type::ArrayRule;
+use crate::http::band_request::{apply_unscale_cogs, build_render_style};
+use crate::http::paint::Paint;
+use crate::http::parsing::parse_ext_format;
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, no_content, pixel_items, placed_as, resolve_planes_kind};
+use crate::http::pgstac::search::asset_hrefs;
+use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, part_grid, part_size_from_query, path_size, planes_read_all, renderer_assets, wants_planes};
+use crate::http::query::ParsedQuery;
+use crate::stats::PolygonMask;
+use http_body_util::Full;
+use hyper::{Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use serde_json::Value;
+use std::sync::Arc;
 pub(super) async fn run_crs_mosaic(
     engine: &TileEngine, params: &CrsMosaicParams<'_>, pq: &ParsedQuery,
     selection: Option<Selection>, expr_override: Option<&str>,
@@ -11,13 +36,13 @@ pub(super) async fn run_crs_mosaic(
             let default_bands = if n_cogs > 1 { n_cogs as u16 } else { full.samples_per_pixel };
             if pq_bands.rescale.len() > 1 && pq_bands.rescale.len() != 3 { pq_bands.rescale.truncate(1); }
             let style = build_render_style(&pq_bands, default_bands, full.sample_type)?;
-            let bands = crate::http::build_band_request_from_style(&style)?;
-            Ok((bands, crate::http::has_embedded_palette(&pq_bands, cog, &style), crate::http::reads_whole_numbers(pq_bands.unscale, &style, full.sample_type)))
+            let bands = crate::http::band_request::build_band_request_from_style(&style)?;
+            Ok((bands, crate::http::request_helpers::has_embedded_palette(&pq_bands, cog, &style), crate::http::parsing::reads_whole_numbers(pq_bands.unscale, &style, full.sample_type)))
         },
         apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| {
             let mut style = RenderStyle::from(&*bands);
             apply_unscale_cogs(&mut style, cogs, None);
-            if let Ok(b) = crate::http::build_band_request_from_style(&style) {
+            if let Ok(b) = crate::http::band_request::build_band_request_from_style(&style) {
                 *bands = b;
             }
         },

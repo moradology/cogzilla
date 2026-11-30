@@ -1,5 +1,17 @@
-use super::*;
 
+use crate::http::html;
+use bytes::Bytes;
+use crate::engine::TileEngine;
+use crate::http::{Resp, RespBody};
+use crate::http::dispatch::handle_request_inner;
+use crate::http::request_helpers::plain_resp;
+use crate::http::responses::cache_control_header;
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, Response, StatusCode};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 pub async fn handle_bytes_request(
     engine: Arc<TileEngine>,
     req: Request<Bytes>,
@@ -73,14 +85,14 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
     "image/svg+xml",
 ];
 
-pub(super) fn is_compressible_content_type(ct: &str) -> bool {
+fn is_compressible_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or("").trim();
     media.starts_with("text/") || COMPRESSIBLE_TYPES.iter().any(|t| media.eq_ignore_ascii_case(t))
 }
 
 pub(super) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
-pub(super) fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
+fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
     if let Some(hv) = headers.get(&X_REQUEST_ID) {
         let bytes = hv.as_bytes();
         if !bytes.is_empty() && bytes.len() <= 128 && bytes.iter().all(|&b| (0x21..=0x7E).contains(&b)) {

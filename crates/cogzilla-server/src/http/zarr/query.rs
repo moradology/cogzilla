@@ -30,7 +30,7 @@ pub(super) struct ZarrQuery {
 
 impl ZarrQuery {
     pub(super) fn from_parts(common: RequestParams, zp: ZarrParams) -> Self {
-        let stats_opts = super::super::build_stats_options(&common, false).map_err(|e| e.to_string());
+        let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(|e| e.to_string());
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
         let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
@@ -157,7 +157,7 @@ pub(super) fn parse_output_format(
     match ext.or(q_fmt).unwrap_or("png").to_ascii_lowercase().as_str() {
         "tif" | "tiff" => (OutputFormat::RawF32, "image/tiff; application=geotiff"),
         "f32" | "bin" | "raw" => (OutputFormat::Png, "image/png"),
-        other => super::super::parse_ext_format(other, Some(80.0), 85)
+        other => crate::http::parsing::parse_ext_format(other, Some(80.0), 85)
             .unwrap_or((OutputFormat::Png, "image/png")),
     }
 }

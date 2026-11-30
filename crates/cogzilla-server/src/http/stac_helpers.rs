@@ -1,14 +1,36 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::stac::tile_helpers`].
 
+use bytes::Bytes;
+use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_tiler::RenderStyle;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::format::{StacAssetLike, item_stack_names};
+use crate::http::ogc::{compile_stats_parts, reads_type};
+use crate::http::parsing::parse_wxh_ext;
+use crate::http::query::ParsedQuery;
+use crate::stats::PolygonMask;
+use std::sync::Arc;
 use cogzilla_tiler::stac::tile_helpers;
 
-use super::*;
 
 pub(super) use cogzilla_tiler::stac::tile_helpers::{
     expression_parts, names_in_expression, occurrences,
 };
 
-pub(super) fn stac_asset_expr_nth<'a>(pq: &'a ParsedQuery, asset_name: &str, nth: usize) -> Option<&'a str> {
+pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<crate::stac::StacZarrSlotOpts> {
+    let to_opt = |e: &super::query::AssetEntry| crate::stac::StacZarrSlotOpts {
+        variable: e.variable.clone(),
+        group: e.group.clone(),
+        sel: e.sel.clone(),
+        bidx_0based: e.bands.as_ref().and_then(|b| b.first()).map(|&v| u64::from(v.saturating_sub(1))),
+    };
+    if pq.asset_entries.len() == names.len() && pq.asset_entries.iter().zip(names).all(|(e, n)| &e.name == n) {
+        return pq.asset_entries.iter().map(to_opt).collect();
+    }
+    names.iter().map(|name| pq.asset_entries.iter().find(|e| &e.name == name).map(to_opt).unwrap_or_default()).collect()
+}
+
+fn stac_asset_expr_nth<'a>(pq: &'a ParsedQuery, asset_name: &str, nth: usize) -> Option<&'a str> {
     let mut of_it = pq.asset_exprs.iter().filter(|(n, _)| n == asset_name).map(|(_, e)| e.as_str());
     let last = of_it.clone().next_back();
     of_it.nth(nth).or(last)

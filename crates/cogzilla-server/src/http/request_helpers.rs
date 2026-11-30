@@ -1,5 +1,18 @@
-use super::*;
 
+use cogzilla_proj::TileCoord;
+use bytes::Bytes;
+use cogzilla_catalog::catalog::MosaicJsonCatalog;
+use cogzilla_kernel::CustomColormap;
+use cogzilla_proj::tile_bounds_3857;
+use cogzilla_tiler::RenderStyle;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::{Resp, RespBody};
+use crate::http::query::ParsedQuery;
+use crate::stats::PolygonMask;
+use http_body_util::{BodyExt, Full};
+use hyper::{Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use std::sync::Arc;
 pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> [f64; 4] {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(TileCoord { z, x, y });
     let ratio = buffer as f64 / tile_size as f64;
@@ -112,7 +125,7 @@ pub(super) fn check_feature_collection_len(len: usize) -> Result<(), EngineError
     Ok(())
 }
 
-pub(super) fn is_null_geometry_feature(feat: &serde_json::Value) -> bool {
+fn is_null_geometry_feature(feat: &serde_json::Value) -> bool {
     feat.get("type").and_then(|v| v.as_str()) == Some("Feature")
         && matches!(feat.get("geometry"), Some(serde_json::Value::Null))
 }
@@ -127,7 +140,7 @@ pub(super) fn parse_feature_mask_or_null(
     Ok(PolygonMask::from_geojson_in_crs(feat, coord_crs)?)
 }
 
-pub(super) fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: EngineError) -> EngineError {
+fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: EngineError) -> EngineError {
     let prefix = match feat.get("id") {
         Some(serde_json::Value::String(s)) => format!("features[{idx}] (id={s:?})"),
         Some(v) if !v.is_null() => format!("features[{idx}] (id={v})"),
@@ -139,7 +152,7 @@ pub(super) fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: Engi
     }
 }
 
-pub(super) fn insert_feature_stats(feat: &mut serde_json::Value, stats: serde_json::Value) {
+fn insert_feature_stats(feat: &mut serde_json::Value, stats: serde_json::Value) {
     if let Some(props) = feat.get_mut("properties").and_then(|v| v.as_object_mut()) {
         props.insert("statistics".into(), stats);
     } else if let Some(obj) = feat.as_object_mut() {

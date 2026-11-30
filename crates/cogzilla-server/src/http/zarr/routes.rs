@@ -8,10 +8,8 @@ use cogzilla_zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::Value;
 
-use super::super::html::append_vary_accept;
-use super::super::percent_decode;
+use crate::http::parsing::percent_decode;
 use super::metadata::{
     handle_bounds, handle_dataset_coordinate, handle_dataset_dict, handle_dataset_dimensions,
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
@@ -23,14 +21,7 @@ use super::stats::{handle_post_feature, handle_post_points, handle_post_profile,
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
 use super::zarr_error_to_response;
 
-pub(super) fn json_ok(val: &Value, content_type: &'static str) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(val).unwrap_or_default();
-    let mut resp = super::super::plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
-    append_vary_accept(resp.headers_mut());
-    resp
-}
-
-pub(super) fn binary_ok_with_etag_hdr(
+fn binary_ok_with_etag_hdr(
     body: Bytes,
     content_type: &'static str,
     etag_hdr: HeaderValue,
@@ -39,7 +30,7 @@ pub(super) fn binary_ok_with_etag_hdr(
     let etag = etag_hdr.to_str().unwrap_or("");
     let cc = crate::config::Config::global().zarr_cache_control_header().clone();
     if let Some(inm) = if_none_match
-        && super::super::etag_matches(inm, etag)
+        && crate::http::responses::etag_matches(inm, etag)
     {
         return Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -97,7 +88,7 @@ fn finish_engine_resp(
     res: Result<super::super::Resp, crate::engine::EngineError>,
     is_head: bool,
 ) -> super::super::Resp {
-    let resp = res.unwrap_or_else(|e| super::super::error_to_http_response(&e));
+    let resp = res.unwrap_or_else(|e| crate::http::responses::error_to_http_response(&e));
     finish_head(resp, is_head)
 }
 
@@ -123,9 +114,9 @@ where
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let post_body = if method == Method::POST {
-        match super::super::read_limited_body(req.into_body()).await {
+        match crate::http::request_helpers::read_limited_body(req.into_body()).await {
             Ok(b) => Some(b),
-            Err(e) => return super::super::error_to_http_response(&e),
+            Err(e) => return crate::http::responses::error_to_http_response(&e),
         }
     } else {
         None
@@ -141,14 +132,14 @@ where
     }
     if sub == ["timeseries"] {
         if dm != Method::POST {
-            return super::super::method_not_allowed_resp("POST");
+            return crate::http::ogc::method_not_allowed_resp("POST");
         }
         let r = handle_post_timeseries(engine, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
         return finish_engine_resp(r, false);
     }
     if let ["timeseries", coords] = sub {
         if dm != Method::GET {
-            return super::super::method_not_allowed_resp("GET, HEAD");
+            return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
         }
         let r = handle_get_timeseries_point(engine, &q, &percent_decode(coords), accept_hdr.as_deref()).await;
         return finish_engine_resp(r, is_head);
@@ -214,11 +205,11 @@ where
         (Method::POST, ["points"]) => {
             return finish_engine_resp(handle_post_points(io, &q, post_body.unwrap_or_default()).await, false);
         }
-        (_, ["points"]) => return super::super::method_not_allowed_resp("POST"),
+        (_, ["points"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
             return finish_engine_resp(handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await, false);
         }
-        (_, ["profile"]) => return super::super::method_not_allowed_resp("POST"),
+        (_, ["profile"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {
             handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
         }

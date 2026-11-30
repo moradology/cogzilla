@@ -1,5 +1,17 @@
-use super::*;
 
+use bytes::Bytes;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::{Resp, RespBody};
+use crate::http::array_resolve::attach_x_assets;
+use crate::http::ogc::method_not_allowed_opt;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{plain_full_resp, plain_resp, web_mercator_buffered_3857_bbox};
+use http_body_util::Full;
+#[cfg(feature = "pgstac")]
+use hyper::Method;
+use hyper::{Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, ETAG, HeaderName, HeaderValue};
+use std::sync::atomic::Ordering;
 #[cfg(feature = "pgstac")]
 pub(super) fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
     if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
@@ -103,6 +115,33 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
     }
 }
 
+pub(super) fn attach_geo_and_assets(
+    resp: &mut Resp,
+    geo_meta: Option<([f64; 4], Option<u16>, bool)>,
+    x_assets: &[String],
+) {
+    if let Some((bbox, epsg, is_crs84)) = geo_meta {
+        attach_geo_headers(resp, bbox, epsg, is_crs84);
+    }
+    attach_x_assets(resp, x_assets);
+}
+
+pub(super) fn json_full_ok(val: &serde_json::Value, content_type: &'static str) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(val).unwrap_or_default();
+    let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
+    super::html::append_vary_accept(resp.headers_mut());
+    resp
+}
+
+pub(super) fn json_ok(val: &serde_json::Value, content_type: &'static str) -> Resp {
+    json_full_ok(val, content_type).map(RespBody::Full)
+}
+
+#[inline]
+pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), EngineError> {
+    Ok((Bytes::from(body.to_string()), "application/json"))
+}
+
 pub(super) fn to_http_response(
     engine: &TileEngine,
     res: Result<(Bytes, &'static str), EngineError>,
@@ -131,7 +170,7 @@ pub(super) fn to_http_response_cached(
     }
 }
 
-pub(super) fn binary_or_plain_response(
+fn binary_or_plain_response(
     engine: &TileEngine,
     bytes: Bytes,
     content_type: &'static str,
@@ -158,7 +197,7 @@ pub(super) fn binary_or_plain_response(
     resp
 }
 
-pub(super) fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     plain_full_resp(status, Bytes::from(serde_json::json!({ "detail": msg }).to_string()), "application/json")
 }
 

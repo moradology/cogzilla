@@ -1,12 +1,64 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
+use crate::http::paint;
+use bytes::Bytes;
+use cogzilla_kernel::CustomColormap;
+use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::paint::Paint;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::resolve_custom_lut;
+use crate::http::stac_helpers::names_in_expression;
+use std::sync::Arc;
 use cogzilla_tiler::mosaic::render_ops::{self, MosaicTileRenderOpts, MosaicTileSpec};
 
-use super::*;
 
 pub(super) use cogzilla_tiler::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, default_raw_band_count, scene_data_bands_and_dtype,
 };
+
+pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic::catalog_ops::CatalogFilterParams {
+    cogzilla_tiler::mosaic::catalog_ops::CatalogFilterParams {
+        assets: pq.assets.clone(),
+        datetime: pq.datetime.clone(),
+        collections: pq.collections.clone(),
+        filter: pq.filter.clone(),
+        filter_lang: pq.filter_lang.clone(),
+        scan_limit: pq.scan_limit,
+        sort_by_datetime: pq.sort_by_datetime,
+    }
+}
+
+pub(super) fn catalog_query_from_pq(
+    pq: &ParsedQuery,
+    bbox_3857: [f64; 4],
+    grid: Option<cogzilla_raster::coverage::SampleGrid>,
+) -> cogzilla_catalog::catalog::CatalogQuery {
+    filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
+}
+
+pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_catalog::geoparquet::GeoparquetOptions {
+    let (pq, mut opts) = (
+        super::query::parse_query(Some(raw_query)),
+        cogzilla_catalog::geoparquet::GeoparquetOptions::default(),
+    );
+    if !pq.assets.is_empty() {
+        opts.assets = pq.assets;
+    }
+    if !pq.collections.is_empty() {
+        opts.collections = pq.collections;
+    }
+    if let Some(n) = pq.scan_limit {
+        opts.scan_limit = n;
+    }
+    if let Some(b) = pq.sort_by_datetime {
+        opts.sort_by_datetime = b;
+    }
+    opts
+}
 
 pub(super) fn validate_mosaic_tile_params(_pq: &ParsedQuery, tile_size: u32) -> Result<(), EngineError> {
     let max_ts = crate::config::Config::global().max_tilesize;

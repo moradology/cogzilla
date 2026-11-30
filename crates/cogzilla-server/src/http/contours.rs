@@ -17,26 +17,27 @@ use cogzilla_tiler::vector::{
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
-use super::{
-    ParsedQuery, apply_unscale_cogs, build_band_request_from_style, build_style_for_output,
-    data_band_count,
-    expand_stac_asset_bidx, open_query_urls, render_stac_bbox_opt_with_ortho,
-    resolve_bbox_query_dims_with_ortho, resolve_input_bbox, tile_intersects_cog_with_ortho,
-    widest_sample_type,
-};
+use crate::http::band_request::{apply_unscale_cogs, build_band_request_from_style, resolve_bbox_query_dims_with_ortho};
+use crate::http::format::{data_band_count, widest_sample_type};
+use crate::http::geo::tile_intersects_cog_with_ortho;
+use crate::http::ogc::build_style_for_output;
+use crate::http::parsing::resolve_input_bbox;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::open_query_urls;
+use crate::http::stac_helpers::{expand_stac_asset_bidx, render_stac_bbox_opt_with_ortho};
 
 pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
 };
 
-pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
+fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
     if let Some(msg) = pq.algorithm_error.as_deref() {
         return Err(EngineError::BadRequest(msg.to_string()));
     }
     ContourExtractSpec::from_opts(pq.contour_increment_f64, pq.contour_minz_f64, pq.contour_maxz_f64)
 }
 
-pub(super) fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {
+fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {
     if pq.keys.iter().any(|k| matches!(k.as_str(), "resample" | "resampling")) {
         pq.resample
     } else if mode == VectorExtractMode::Polygonize {

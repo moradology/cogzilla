@@ -1,5 +1,23 @@
 //! Thin `/stac/*` route family dispatcher, modularized into `metadata`, `render`, `point`, `stats`, and `tiles`.
 
+use crate::http::{analytics, contours};
+#[cfg(feature = "pgstac")]
+use crate::http::pgstac;
+#[cfg(feature = "pgstac")]
+use crate::http::responses::pgstac_cacheable;
+use bytes::Bytes;
+use crate::engine::EngineError;
+use crate::http::{RequestCtx, Resp};
+use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, stac_items_array_in_its_type};
+use crate::http::format::may_be_f32_array;
+use crate::http::parsing::parse_wxh_ext;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::read_limited_body;
+use crate::http::responses::{attach_geo_headers, error_to_http_response, to_http_response};
+use crate::stac::{StacItem, StacSource};
+use crate::stats::build_map_html;
+use hyper::{Method, Request};
+use std::sync::Arc;
 mod helpers;
 mod metadata;
 mod point;
@@ -10,21 +28,8 @@ mod tiles;
 
 use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;
 use cogzilla_tiler::stac::server_render::stac_allowed_methods;
-use helpers::*;
 
-use super::*;
-use crate::stac::{AssetSpec, EpochFootprintMode, ResolvedAssets, StacRasterAsset, StacZarrSlotOpts, select_stac_asset_names};
-
-pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<StacZarrSlotOpts> {
-    let to_opt = |e: &query::AssetEntry| StacZarrSlotOpts {
-        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
-        bidx_0based: e.bands.as_ref().and_then(|b| b.first()).map(|&v| u64::from(v.saturating_sub(1))),
-    };
-    if pq.asset_entries.len() == names.len() && pq.asset_entries.iter().zip(names).all(|(e, n)| &e.name == n) {
-        return pq.asset_entries.iter().map(to_opt).collect();
-    }
-    names.iter().map(|name| pq.asset_entries.iter().find(|e| &e.name == name).map(to_opt).unwrap_or_default()).collect()
-}
+use crate::stac::AssetSpec;
 
 pub(super) struct StacContext<'a> {
     pub(super) prefix: &'a str,

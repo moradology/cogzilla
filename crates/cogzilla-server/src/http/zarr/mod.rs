@@ -106,7 +106,7 @@ pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
         server_zarr_caches().record_cap_refusal();
     }
     let body = serde_json::to_vec(&json!({ "detail": err.to_string() })).unwrap_or_default();
-    let mut resp = super::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
+    let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
     append_vary_accept(resp.headers_mut());
     resp
 }

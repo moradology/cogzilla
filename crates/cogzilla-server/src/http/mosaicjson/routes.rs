@@ -1,6 +1,30 @@
 //! Thin registration, metadata, bbox, feature, point, and dynamic `/mosaic/tiles` handlers
 //! backed by [`MosaicReader`](cogzilla_tiler::MosaicReader) (`DatasetReader`).
 
+use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
+use crate::http::mosaic_render::filter_params_from_pq;
+use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84, tiles};
+use cogzilla_proj::TileCoord;
+use bytes::Bytes;
+use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::Resp;
+use crate::http::array_resolve::{array_asked, attach_x_assets, attach_x_failed_assets, mosaic_array_in_its_type};
+use crate::http::format::{geotiff_render_format, wrap_geotiff_fmt};
+use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
+use crate::http::mosaic_composite::render_mosaic_scenes_bbox_composite;
+use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, validate_mosaic_tile_params};
+use crate::http::ogc::{apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
+use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{open_first_mosaic_cog, read_limited_body, web_mercator_buffered_3857_bbox};
+use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
+use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
+use hyper::{Request, StatusCode};
+use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
     build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
     build_register_response_json, query_mosaic_point_assets, query_mosaic_tile_assets,
@@ -9,7 +33,6 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 };
 use cogzilla_tiler::{DatasetReader, PointOpts};
 
-use super::*;
 
 pub(super) async fn handle_register<B>(engine: &TileEngine, forwarded_prefix: &str, req: Request<B>) -> Result<(Bytes, &'static str), EngineError>
 where
@@ -251,7 +274,7 @@ pub(super) async fn handle_mosaic_get(
             let (bounds, (minz, maxz)) = (info.bounds_wgs84, resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom));
             let (fmt, scale, tile_q, title) = (pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query), endpoint.wmts_title());
             let xml = if let Some(tms) = explicit_tms {
-                super::dataset::serve_dataset_wmts_with_zooms(&reader, host, &prefix, tms, title, Some(minz), Some(maxz), fmt, scale, &tile_q, raw_query, pq.use_epsg)
+                crate::http::dataset::serve_dataset_wmts_with_zooms(&reader, host, &prefix, tms, title, Some(minz), Some(maxz), fmt, scale, &tile_q, raw_query, pq.use_epsg)
             } else {
                 let entries: Vec<(&str, u8, u8)> = cogzilla_tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
                 build_wmts_capabilities_multi(host, &prefix, &entries, None, title, bounds, fmt, scale, &tile_q, raw_query, pq.use_epsg)

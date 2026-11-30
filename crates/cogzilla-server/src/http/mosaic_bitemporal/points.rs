@@ -17,7 +17,10 @@ use super::super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
     parse_points_body,
 };
-use super::super::{ParsedQuery, coord_to_lonlat, lonlat_deg_to_mercator, parse_point_coord};
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use crate::http::geo::coord_to_lonlat;
+use crate::http::parsing::parse_point_coord;
+use crate::http::query::ParsedQuery;
 use super::parse_window_specs;
 
 pub(super) async fn handle_temporal_mosaic_point(

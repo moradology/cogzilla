@@ -1,11 +1,24 @@
 //! Thin zonal and global statistics HTTP handler for multi-window temporal mosaics.
 
+use bytes::Bytes;
+use cogzilla_catalog::catalog::SceneCatalog;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::Resp;
+use crate::http::array_resolve::attach_x_assets;
+use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::mosaic_bitemporal::{parse_window_specs, temporal_raster_opts};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::read_limited_body;
+use crate::stats::PolygonMask;
+use hyper::{Method, StatusCode};
+use std::sync::Arc;
 use cogzilla_tiler::mosaic::bitemporal::{
     compute_temporal_global_stats_native, compute_temporal_mask_stats_native,
 };
 
-use super::super::{build_stats_options, mosaicjson, plain_resp, statistics};
-use super::*;
+use super::super::statistics;
+use crate::http::ogc::build_stats_options;
+use crate::http::request_helpers::plain_resp;
 
 pub(super) async fn handle_temporal_mosaic_statistics<B>(
     engine: &Arc<TileEngine>, method: &Method, pq: ParsedQuery, catalog: Arc<dyn SceneCatalog>, req: hyper::Request<B>,
@@ -55,5 +68,5 @@ where
         attach_x_assets(&mut resp, &used);
         return Ok(resp);
     }
-    mosaicjson::dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
+    crate::http::statistics::dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
 }

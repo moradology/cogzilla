@@ -3,58 +3,43 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use cogzilla_kernel::point_expr::Program;
-use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_pgstac::item_meta::{
-    CHECKED_PARAMS as CHECKED, ProjGrid, applies_algorithm, edge_points, item_applies_algorithm,
-    item_proj_grid, item_render_json, item_renders, item_route_methods, item_route_needs_assets,
-    openapi_paths_json, readable_assets, urlencode_doseq,
-};
-use cogzilla_pgstac::query_params::{
-    ParamError, entry_selections, error_parameter, extract_posted_geometries, is_known_format,
-    own_error, own_size_error, parse_feature_or_fc, parse_point_coords, py_whole, query_value,
-};
-use cogzilla_pgstac::search_meta::{
-    bbox_polygon, build_collection_search, item_name, layer_queries, register_links, tile_limits,
-};
-use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_pgstac::query_params::{ParamError, query_value};
+use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
+use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits};
 use cogzilla_raster::SampleType;
-use cogzilla_tiler::pgstac_ops::{
-    AssetSpec, BandAlgorithm, CrsMosaicCallbacks, CrsMosaicParams, Look, MAX_BANDS_PER_ITEM,
-    MAX_PART_SIDE, MosaicColormap, PartSize, PlanesTile, StatsPlanesParams,
-    WebMercatorTileCallbacks, WebMercatorTileParams, Window, apply_point_asset_math, as_geotiff,
-    burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
-    compute_feature_stats_planes, compute_part_planes_dims, coords_in_degrees,
-    grid_extent_wgs84_mercator, open_first_scene_cogs, parse_pixel_selection_with_quality,
-    parse_tms_tile_addr, planes_read_all_exprs, point_expression, polygons_of_collection,
-    posted_geojson_3857_to_4326, python_float, render_crs_bbox_mosaic,
-    render_web_mercator_mosaic_tile, resolve_item_bbox_placed, resolve_part_bboxes, rings_on_grid,
-    sample_mosaic_points, tile_polygon_wgs84, tms_tile_limits, tms_tile_polygon_wgs84,
-    tms_tilejson_extent, validate_renderer_assets, wants_planes_mosaic,
-};
-use http_body_util::Full;
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Method, Request, Response, StatusCode};
+use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile, python_float};
+use hyper::header::HeaderValue;
+use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use super::Resp;
 use super::array_type::ArrayRule;
-use super::paint::Paint;
-use super::query::{looks_like_rfc3339_datetime as looks_like_datetime, parse_bool};
-#[allow(unused_imports)]
-use super::zonal::{Bins, GridShape, StatsOptions, band_statistics, shape_cover_counts};
-use super::{
-    ParsedQuery, RescaleSpec, Resp, apply_unscale_cogs, build_render_style, build_tile_request,
-    parse_bbox4, parse_ext_format, parse_y_scale_ext, percent_decode, read_limited_body,
-    to_http_response_cached,
+use crate::engine::{EngineError, TileEngine};
+use crate::http::parsing::parse_bbox4;
+
+#[cfg(test)]
+use cogzilla_kernel::ColormapName;
+#[cfg(test)]
+use cogzilla_kernel::pixel_selection::Selected;
+#[cfg(test)]
+use cogzilla_pgstac::item_meta::{
+    ProjGrid, item_proj_grid, item_render_json, item_renders, item_route_needs_assets,
+    readable_assets, urlencode_doseq,
 };
-use cogzilla_tiler::RenderStyle;
-use crate::engine::{BandRequest, EngineError, TileEngine};
-use crate::stac::{StacItem, stac_item_from_json};
-use crate::stats::{PolygonMask, build_map_html};
+#[cfg(test)]
+use cogzilla_pgstac::query_params::{error_parameter, own_error, own_size_error};
+#[cfg(test)]
+use cogzilla_pgstac::search_meta::{layer_queries, tile_limits};
+#[cfg(test)]
+use cogzilla_tiler::pgstac_ops::{AssetSpec, MosaicColormap, PartSize, as_geotiff, point_expression};
+#[cfg(test)]
+use hyper::header::CONTENT_TYPE;
+#[cfg(test)]
+use hyper::Response;
+#[cfg(test)]
+use super::paint::Paint;
+#[cfg(test)]
+use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
 
 mod bitemporal;
 mod collections;
@@ -66,11 +51,6 @@ mod search;
 mod stats;
 mod tile;
 mod validation;
-
-use self::{collections::*, part::*, point::*, routes::*, search::*, stats::*, validation::*};
-#[cfg(test)]
-use self::items::*;
-use self::tile::{render_non_mercator_tms_tile, tile};
 
 pub(super) use self::items::{
     ItemExtent, ItemRoute, check_item_band_math_names, item_asset_options, item_drawn_placed,
@@ -117,11 +97,11 @@ async fn pixel_items(
 }
 
 fn json_resp(status: StatusCode, body: &Value) -> Resp {
-    super::plain_resp(status, body.to_string(), "application/json")
+    crate::http::request_helpers::plain_resp(status, body.to_string(), "application/json")
 }
-fn detail(status: StatusCode, msg: impl Into<String>) -> Resp { super::json_error_resp(status, &msg.into()) }
-fn method_not_allowed(takes: Option<Method>) -> Resp { super::method_not_allowed_opt(takes.as_ref().map(Method::as_str)) }
-fn no_content() -> Resp { super::error_to_http_response(&EngineError::NoContent) }
+fn detail(status: StatusCode, msg: impl Into<String>) -> Resp { crate::http::responses::json_error_resp(status, &msg.into()) }
+fn method_not_allowed(takes: Option<Method>) -> Resp { crate::http::ogc::method_not_allowed_opt(takes.as_ref().map(Method::as_str)) }
+fn no_content() -> Resp { crate::http::responses::error_to_http_response(&EngineError::NoContent) }
 pub(super) fn bad_request(message: String) -> Resp { detail(StatusCode::BAD_REQUEST, message) }
 
 fn missing_query_param(name: &str) -> Resp {
@@ -167,7 +147,7 @@ pub(super) fn engine_error(err: &EngineError) -> Resp {
         EngineError::MethodNotAllowed(allow) => {
             method_not_allowed(Some(if allow.contains("GET") { Method::GET } else { Method::POST }))
         }
-        other => super::error_to_http_response(other),
+        other => crate::http::responses::error_to_http_response(other),
     }
 }
 

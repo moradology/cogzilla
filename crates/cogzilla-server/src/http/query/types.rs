@@ -1,5 +1,8 @@
-use super::*;
 
+use cogzilla_kernel::{ColorFormula, ColormapName, ResampleMode};
+use cogzilla_kernel::pixel_selection::Selection;
+use crate::engine::EngineError;
+use crate::http::parsing::percent_decode;
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::http) enum HistogramBinsSpec {
     Count(usize),

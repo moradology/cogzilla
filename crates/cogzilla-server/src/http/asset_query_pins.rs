@@ -2,7 +2,7 @@
 //! The table pins the answers the `/stac` routes have always been given, so the code that
 //! reads these parameters can be rearranged without any of them moving.
 
-use super::parse_query;
+use crate::http::query::parse_query;
 
 /// The fields of the parsed query that the asset parameters fill, written on one line.
 fn seen(query: &str) -> String {

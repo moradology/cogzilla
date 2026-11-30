@@ -1,16 +1,12 @@
 //! Shared query-string parser and request-parameter primitives for all HTTP route families
 //! (`/cog`, `/stac`, `/mosaicjson`, `/searches`, and `/zarr`).
 
-use cogzilla_kernel::{ColorFormula, ColormapName, ResampleMode};
+#[cfg(test)]
+use cogzilla_kernel::ColormapName;
+use cogzilla_kernel::ResampleMode;
 
-use crate::engine::EngineError;
-use cogzilla_kernel::pixel_selection::Selection;
-
-use super::{
-    algorithm_params, parse_bbox4, parse_coord_crs_with_epsg, parse_ext_format,
-    parse_pixel_selection, parse_u8_like, parse_u16_like, parse_u32_like, percent_decode,
-    percent_decode_opts, query_key,
-};
+use super::{parse_coord_crs_with_epsg, query_key};
+use crate::http::parsing::{parse_u8_like, percent_decode};
 
 pub(super) type RequestParams = ParsedQuery;
 
@@ -217,19 +213,15 @@ mod parse_ext;
 mod types;
 
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
-pub(super) use self::types::{
-    HistogramBinsSpec, parse_bool_encoded, parse_histogram_bins_spec,
-    parse_histogram_range_spec, parse_nodata_value, parse_resample_mode,
-    validate_stac_datetime_range,
-};
+pub(super) use self::types::{parse_bool_encoded, parse_resample_mode};
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use self::types::{
-    looks_like_rfc3339_datetime, parse_bool, parse_histogram_range_strict,
+    HistogramBinsSpec, looks_like_rfc3339_datetime, parse_bool, parse_histogram_bins_spec,
+    parse_histogram_range_strict,
 };
 #[cfg(feature = "pgstac")]
 pub(super) use self::types::parse_resample_mode_strict;
 pub(super) use self::parse::parse_query;
-use self::parse_ext::parse_extended_param;
 
 #[cfg(test)]
 mod tests;

@@ -15,7 +15,7 @@ use crate::stats::build_map_html;
 use cogzilla_tms::{TmsDef, lookup_tms};
 
 use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_reader};
-use super::routes::json_ok;
+use crate::http::responses::json_full_ok as json_ok;
 use super::server_zarr_caches;
 
 pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {

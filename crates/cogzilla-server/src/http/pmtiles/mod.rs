@@ -4,34 +4,13 @@
 //! kernel/GPU rendering live in `cogzilla_tiler::pmtiles`. This module handles HTTP routing,
 //! query/header parsing, ETag caching, and response encoding.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
-use cogzilla_io::IoError;
-use cogzilla_kernel::{CustomColormap, OutputFormat, ResampleMode, wrap_raw_f32_as_npy_with_mask};
-use cogzilla_pmtiles::{TileType, terrain_encoding_name};
+use cogzilla_kernel::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::pmtiles::{
-    OpenedPmTiles, PmTilesRenderParams, ext_matches_tile_type, fetch_passthrough_tile_with_retry,
-    open_pmtiles, pmtiles_archive_cache, render_pmtiles_decoded, sample_pmtiles_point_elevation,
-    tile_type_image_hint,
-};
-use http_body_util::Full;
-use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
-use hyper::{Method, Response, StatusCode};
-use serde_json::{Value, json};
+use hyper::StatusCode;
 
-use crate::engine::{EngineError, TileEngine};
-use crate::stats::{build_map_html, build_wmts_capabilities};
 use super::html::append_vary_accept;
-use super::query::{ParsedQuery, PmTilesParams};
-use super::{
-    GEOTIFF_CONTENT_TYPE, apply_point_filters, apply_tilejson_overrides, attach_tile_geo_headers,
-    cache_control_header, etag_matches, geotiff_render_format,
-    parse_ext_format, parse_point_coord, parse_u8_like, parse_u32_like, parse_y_scale_ext,
-    percent_decode, plain_resp, reproject_wgs84_bounds, wrap_geotiff_fmt,
-};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, wrap_geotiff_fmt};
 
 pub(crate) use cogzilla_tiler::pmtiles::{
     append_pmtiles_metrics, clear_pmtiles_cache, pmtiles_stats_json,
@@ -42,7 +21,7 @@ pub(crate) use cogzilla_tiler::pmtiles::{
 // ============================================================================
 
 fn pmtiles_error_to_response(err: &TilerError) -> super::Resp {
-    let mut r = super::error_to_http_response(err);
+    let mut r = crate::http::responses::error_to_http_response(err);
     if r.status() == StatusCode::NOT_IMPLEMENTED {
         append_vary_accept(r.headers_mut());
     }

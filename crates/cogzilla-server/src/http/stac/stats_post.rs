@@ -1,12 +1,25 @@
 //! Thin `POST /stac/statistics` and `zones_url` zonal statistics handler delegating to [`cogzilla_tiler::stac`].
 
+use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_poly};
+use crate::stac::{EpochFootprintMode, StacRasterAsset};
+use bytes::Bytes;
+use cogzilla_kernel::ExprProgram;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::band_request::{apply_unscale_cogs, build_render_style};
+use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::read_limited_body;
+use crate::http::stac_helpers::{expand_stac_asset_bidx, expression_parts, stac_entry_options, stac_stats_band_math};
+use crate::stac::{StacItem, StacSource};
+use crate::stats::PolygonMask;
+use hyper::{Method, Request};
+use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::{
     describe_multi_epoch_expr_parts, eval_stac_post_polygon_stats_native,
 };
 use cogzilla_tiler::stac::server_helpers::check_stats_algorithm;
 use cogzilla_tiler::stac::tile_helpers::union_assets_wgs84_bounds;
 
-use super::*;
 
 struct PostStatsState {
     pq: ParsedQuery, items: Vec<Arc<StacItem>>, names: Vec<String>, assets: Vec<StacRasterAsset>,
@@ -101,9 +114,9 @@ where
     B::Error: std::fmt::Display,
 {
     let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
+    let ndjson = crate::http::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
     let body_bytes = if *method == Method::POST { read_limited_body(req.into_body()).await? } else { Bytes::new() };
-    super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+    crate::http::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
 
     let st = prepare_post_stats(engine, stac_source, stac_prefix, pq).await?;
     let mut stats_opts_post = build_stats_options(&st.pq, false)?;
@@ -139,14 +152,14 @@ where
     });
 
     if let Some(zones_url) = st.pq.zones_url.as_deref() {
-        return super::statistics::execute_zones_statistics(
+        return crate::http::statistics::execute_zones_statistics(
             engine, zones_url, st.pq.id_field.as_deref(), st.pq.columns.as_deref(), st.pq.return_geometry,
             st.pq.coord_crs.as_ref(), ds_bounds, st.pq.bbox_param, st.pq.bbox_crs.as_ref().map(|(c, _)| c), ndjson,
             move |mask, poly_bbox| { let c = Arc::clone(&compute_stac_merged_stats); async move { Ok((c(mask, poly_bbox).await?, Vec::new())) } },
         ).await;
     }
 
-    super::super::mosaicjson::dispatch_geojson_stats(
+    crate::http::statistics::dispatch_geojson_stats(
         &body_bytes, st.pq.coord_crs.as_ref(), st.pq.return_geometry, ndjson, false,
         Arc::new(move |mask, poly_bbox| {
             let c = Arc::clone(&compute_stac_merged_stats);

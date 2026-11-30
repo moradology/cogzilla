@@ -1,4 +1,27 @@
-use super::*;
+use bytes::Bytes;
+use cogzilla_pgstac::{PgStac, SearchRecord};
+use cogzilla_pgstac::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods, openapi_paths_json};
+use cogzilla_pgstac::query_params::{is_known_format, py_whole, query_value};
+use cogzilla_pgstac::search_meta::{bbox_polygon, layer_queries};
+use cogzilla_proj::mercator_to_lonlat_deg;
+use cogzilla_tiler::pgstac_ops::{PartSize, posted_geojson_3857_to_4326};
+use crate::http::Resp;
+use crate::http::parsing::{parse_bbox4, parse_y_scale_ext};
+use crate::http::pgstac::{Ctx, bitemporal, detail, engine_error, invalid_param, json_resp, method_not_allowed, missing_query_param, no_content, param_error};
+use crate::http::pgstac::collections::{WmtsSource, collection_mosaic, mosaic_extent, tilejson, tileset, tilesets, wmts};
+use crate::http::pgstac::part::{feature_image, part_image};
+use crate::http::pgstac::point::point_values;
+use crate::http::pgstac::search::{find_search, geometry_assets, list, register, tile_assets_geom, tile_polygon, tms_tile_polygon};
+use crate::http::pgstac::stats::mosaic_statistics;
+use crate::http::pgstac::tile::{render_non_mercator_tms_tile, tile};
+use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_grid, part_size_from_query, path_size, point_coords, query_pairs, render_query_error, tile_bounds_error, tileset_format_error};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::read_limited_body;
+use crate::stats::build_map_html;
+use http_body_util::Full;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
+use serde_json::{Value, json};
 use cogzilla_pgstac::mosaic_meta::{build_info_doc, validate_item_path_errors};
 
 pub(in crate::http) fn openapi_paths() -> Value {
@@ -77,14 +100,14 @@ pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, 
         &pq.errors,
         |tms| cogzilla_tms::lookup_tms(tms).is_some(),
         |ys| parse_y_scale_ext(ys).map(|(y, _, ext)| (y, ext)),
-        crate::http::percent_decode,
+        crate::http::parsing::percent_decode,
     ) {
         return Some(param_error(err));
     }
     item_applies_algorithm(rest).then(|| check_algorithm_params(rest, pq)).flatten()
 }
 
-pub(super) fn route_method(rest: &[&str]) -> Option<Method> {
+fn route_method(rest: &[&str]) -> Option<Method> {
     match rest {
         ["statistics"] => Some(Method::POST),
         [first, ..] if *first == "feature" || first.starts_with("feature.") => Some(Method::POST),
@@ -95,7 +118,7 @@ pub(super) fn route_method(rest: &[&str]) -> Option<Method> {
     }
 }
 
-pub(super) fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
+fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
     posted_geojson_3857_to_4326(body).map(Bytes::from)
 }
 

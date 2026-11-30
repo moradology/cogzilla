@@ -1,4 +1,21 @@
-use super::*;
+use bytes::Bytes;
+use cogzilla_pgstac::{Lookup, PgStac};
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc, query_value};
+use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use super::BandAlgorithmParseExt;
+use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, rings_on_grid};
+use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
+use crate::engine::EngineError;
+use crate::http::Resp;
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
+use crate::http::pgstac::search::asset_hrefs;
+use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
+use crate::http::query::ParsedQuery;
+use crate::stats::PolygonMask;
+use hyper::StatusCode;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use serde_json::Value;
 use cogzilla_pgstac::mosaic_meta::{build_statistics_feature, build_statistics_response};
 use cogzilla_pgstac::query_params::parse_raw_stats_params;
 
@@ -20,7 +37,7 @@ pub(super) fn stats_options(pairs: &[(String, String)]) -> Result<(StatsOptions,
     Ok((opts, raw.cover_scale))
 }
 
-pub(super) struct StatsRequest<'a> {
+struct StatsRequest<'a> {
     pub(super) query: MosaicQuery,
     pub(super) size: PartSize,
     pub(super) opts: StatsOptions,
@@ -33,7 +50,7 @@ pub(super) struct StatsRequest<'a> {
     pub(super) algorithm: Option<BandAlgorithm>,
 }
 
-pub(super) async fn feature_statistics(
+async fn feature_statistics(
     ctx: &Ctx<'_>, pg: &PgStac, hash: &str, feature: &Value, req: &StatsRequest<'_>,
 ) -> Result<Option<(Value, Vec<String>)>, Resp> {
     let (mask, bbox) = PolygonMask::from_geojson(&polygons_of_collection(feature)).map_err(|e| engine_error(&e.into()))?;

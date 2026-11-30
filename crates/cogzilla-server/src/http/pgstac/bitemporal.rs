@@ -24,20 +24,28 @@ use serde_json::{Value, json};
 
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::{
-    ParsedQuery, Resp, apply_unscale_cogs, aspect_preserving_dims, attach_tile_geo_headers,
-    attach_x_assets, build_stats_options, build_tile_request, parse_ext_format,
-    parse_y_scale_ext, reads_whole_numbers, reproject_wgs84_bounds, resolve_query_dims,
-    to_http_response_cached, wrap_geotiff_fmt,
-};
+use crate::http::Resp;
+use crate::http::array_resolve::attach_x_assets;
+use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
+use crate::http::format::wrap_geotiff_fmt;
+use crate::http::geo::reproject_wgs84_bounds;
+use crate::http::ogc::{build_stats_options, build_tile_request};
+use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
+use crate::http::query::ParsedQuery;
+use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
 use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs};
 
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc};
+use super::search::asset_hrefs;
+use super::stats::stats_options;
+use super::validation::{
+    MosaicQuery, check_coord_crs, check_mosaic_query, format_error, in_degrees, parse_limits,
+    parse_lookup, part_grid, part_size_from_query, path_size, point_coords, point_query_error,
+    render_query_error, tile_bounds_error, tile_grid,
+};
 use super::{
-    Ctx, MAX_SCENES_PER_TILE, MosaicQuery, asset_hrefs, bad_request, bbox_polygon,
-    check_coord_crs, check_mosaic_query, db_error, detail, engine_error, format_error, in_degrees,
-    invalid_param, item_name, json_resp, no_content, parse_bbox4, parse_limits, parse_lookup,
-    part_grid, part_size_from_query, path_size, placed, placed_as, point_coords, point_query_error,
-    query_value, render_query_error, stats_options, tile_bounds_error, tile_grid,
+    Ctx, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail, engine_error,
+    invalid_param, item_name, json_resp, no_content, parse_bbox4, placed, placed_as, query_value,
 };
 
 struct WindowPlan {
@@ -152,7 +160,7 @@ async fn composite_pg_windows_raster(
         |req, cogs| {
             let mut style = RenderStyle::from(&*req);
             apply_unscale_cogs(&mut style, cogs, None);
-            if let Ok(b) = crate::http::build_band_request_from_style(&style) {
+            if let Ok(b) = crate::http::band_request::build_band_request_from_style(&style) {
                 *req = b;
             }
         },
@@ -181,12 +189,12 @@ fn encode_pg_output(
         return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output", selected.bands)));
     }
     let dummy_bands = cogzilla_tiler::RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
-    let rgba = crate::http::paint_selected(selected, (w as usize).saturating_mul(h as usize), &dummy_bands, pq, None)?;
+    let rgba = crate::http::mosaic_render::paint_selected(selected, (w as usize).saturating_mul(h as usize), &dummy_bands, pq, None)?;
     if auto_fmt {
-        return Ok(crate::http::encode_auto_image(w as usize, h as usize, &rgba, pq.jpeg_quality, pq.return_mask));
+        return Ok(crate::stats::encode_auto_image(w as usize, h as usize, &rgba, pq.jpeg_quality, pq.return_mask));
     }
     let enc = encode_rgba_output_colour(w as usize, h as usize, &Bytes::from(rgba), fmt, pq.return_mask);
-    Ok(crate::http::finalize_image_output(enc, ct, fmt, false, w, h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
+    Ok(crate::http::array_resolve::finalize_image_output(enc, ct, fmt, false, w, h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -246,7 +254,7 @@ async fn handle_temporal_tile(
     let ext = if ys.contains('.') { ext_opt.unwrap_or("") } else { "" };
     if let Some(r) = format_error(Some(ext)) { return Err(r); }
     let side = scale.map_or(pq.tile_size, |s| s * 256);
-    let Some(tg) = resolve_temporal_tile_geom(tms_def, zs, xs, y, pq.buffer, side, crate::http::web_mercator_buffered_3857_bbox)
+    let Some(tg) = resolve_temporal_tile_geom(tms_def, zs, xs, y, pq.buffer, side, crate::http::request_helpers::web_mercator_buffered_3857_bbox)
         .map_err(|e| match e { Ok(n) => invalid_param("path", n, "Input should be a valid integer"), Err(te) => engine_error(&te) })?
     else { return Ok(no_content()); };
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
@@ -270,7 +278,7 @@ async fn handle_temporal_tile(
         let (treq, ct) = build_tile_request(Some(&engine), TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale, (!ext.is_empty()).then_some(ext), &pq_fmt, 1, SampleType::Float32, false, None)?;
         let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, tg.buf_bbox, &tg.dst_crs, tms_def.epsg, dim, dim, None).await?;
         if let Ok(mut g) = used_in.lock() { *g = used; }
-        let fmt = if ct == crate::http::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
+        let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
         encode_pg_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)
     }).await;
 
@@ -327,9 +335,9 @@ async fn handle_temporal_part(
         resolve_query_dims(dw, dh, pq.width, pq.height)
     }).await;
     let (selected, used, _) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, out_bbox, &dst_crs, dst_epsg, out_w, out_h, mask_opt.as_ref()).await.map_err(|e| engine_error(&e))?;
-    let eff_fmt = if ct == crate::http::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
+    let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
     let (bytes, ct) = encode_pg_output(selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq).map_err(|e| engine_error(&e))?;
-    let mut resp = placed(crate::http::plain_resp(StatusCode::OK, bytes, ct), out_bbox, dst_epsg);
+    let mut resp = placed(crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, ct), out_bbox, dst_epsg);
     attach_x_assets(&mut resp, &used);
     Ok(resp)
 }
@@ -338,15 +346,15 @@ async fn handle_temporal_stats(
     ctx: &Ctx<'_>, pg: &PgStac, rec: &SearchRecord, body: Option<&Bytes>, as_posted: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Result<Resp, Resp> {
     const OWN: [&str; 10] = ["width", "height", "categorical", "c", "p", "histogram_bins", "histogram_range", "cover_scale", "colormap", "colormap_name"];
-    pq.errors.retain(|e| !super::error_parameter(e).is_some_and(|n| OWN.contains(&n)));
+    pq.errors.retain(|e| !error_parameter(e).is_some_and(|n| OWN.contains(&n)));
     let uncoloured: Vec<(String, String)> = pairs.iter().filter(|(k, _)| !matches!(k.as_str(), "colormap" | "colormap_name")).cloned().collect();
     check_coord_crs(&pq, pairs)?;
     let rw = resolve_pg_windows(pg, rec, &pq, &uncoloured).await?;
     let size = part_size_from_query(pairs)?;
     stats_options(pairs)?;
     let stats_opts = build_stats_options(&pq, false).map_err(|e| engine_error(&e))?;
-    let (features, single) = super::parse_feature_or_fc(body.map(Bytes::as_ref)).map_err(super::param_error)?;
-    let posted = super::extract_posted_geometries(as_posted.map(Bytes::as_ref));
+    let (features, single) = parse_feature_or_fc(body.map(Bytes::as_ref)).map_err(super::param_error)?;
+    let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
     let mut out = Vec::with_capacity(features.len());
     for (nth, feature) in features.iter().enumerate() {
         let body_crs = extract_geojson_crs(feature).map_err(|e| engine_error(&e.into()))?;
