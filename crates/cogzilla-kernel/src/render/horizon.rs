@@ -608,6 +608,7 @@ fn eval_horizon_op_plane(
     let mut out = vec![f32::NAN; w * h];
     for py in 0..h {
         let out_row = &mut out[py * w..(py + 1) * w];
+        #[allow(unused_mut)]
         let mut start_px = 0usize;
         if all_finite {
             #[cfg(target_arch = "aarch64")]

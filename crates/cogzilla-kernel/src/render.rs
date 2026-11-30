@@ -487,6 +487,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let max_x = (row_len as i32) - 2;
     #[cfg(target_arch = "aarch64")]
     {
@@ -724,6 +725,7 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let max_x = (row_len as i32) - 2;
     #[cfg(target_arch = "aarch64")]
     {
