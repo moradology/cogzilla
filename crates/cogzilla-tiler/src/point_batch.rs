@@ -73,7 +73,8 @@ impl SampledPointMatrix {
 }
 
 /// Normalize incoming coordinates against optional `coord_crs`, enforcing §1.7 fail-fast (`400`)
-/// when `coord_crs` is omitted and coordinates exceed geographic bounds `[-360, 360] x [-90, 90]`.
+/// whenever geographic WGS84 coordinates (whether `coord_crs` is omitted or explicitly WGS84 such
+/// as `EPSG:4326`) exceed `[-360, 360] x [-90, 90]`, or any transformed latitude exceeds `[-90, 90]`.
 pub fn normalize_batch_coords(
     raw_coords: &[[f64; 2]],
     coord_crs: Option<&CrsModel>,
@@ -85,6 +86,7 @@ pub fn normalize_batch_coords(
             raw_coords.len()
         )));
     }
+    let is_wgs84 = coord_crs.is_none_or(CrsModel::is_wgs84_degrees);
     let mut out = Vec::with_capacity(raw_coords.len());
     for (idx, &[x, y]) in raw_coords.iter().enumerate() {
         if !x.is_finite() || !y.is_finite() {
@@ -92,23 +94,15 @@ pub fn normalize_batch_coords(
                 "coordinate[{idx}] [{x}, {y}] must be finite"
             )));
         }
-        let (lon, lat) = match coord_crs {
-            None => {
-                if x.abs() > 360.0 || y.abs() > 90.0 {
-                    return Err(TilerError::BadRequest(format!(
-                        "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
-                         if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
-                    )));
-                }
-                (x, y)
-            }
-            Some(crs) if crs.is_wgs84_degrees() => (x, y),
-            Some(CrsModel::Epsg3857) => cogzilla_proj::mercator_to_lonlat_deg(x, y),
-            Some(crs) => crs.to_lonlat_deg(x, y),
-        };
-        if !lon.is_finite() || !lat.is_finite() {
-            return Err(TilerError::BadRequest(format!(
+        let (lon, lat) = crate::geo::raw_coord_to_wgs84(x, y, coord_crs).map_err(|_| {
+            TilerError::BadRequest(format!(
                 "coordinate[{idx}] [{x}, {y}] could not be transformed to WGS84"
+            ))
+        })?;
+        if (is_wgs84 && lon.abs() > 360.0) || lat.abs() > 90.0 {
+            return Err(TilerError::BadRequest(format!(
+                "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
+                 if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
             )));
         }
         // Reject |lon| > 720 (symmetric ±2-turn rule -> caller maps to OOB or 404).
@@ -847,4 +841,47 @@ pub async fn sample_zarr_points(
         blocks_fetched: morton_chunks.len(),
         in_bounds_points,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_batch_coords_rejects_out_of_range_wgs84_with_explicit_epsg4326() {
+        let wgs84 = CrsModel::Geographic;
+        // Out-of-range latitude (lat=200) must be rejected with 400 BadRequest even when
+        // coord_crs=EPSG:4326 is explicitly passed.
+        for bad in [[0.0, 200.0], [0.0, -91.0], [400.0, 10.0], [-400.0, 10.0]] {
+            assert!(
+                matches!(
+                    normalize_batch_coords(&[bad], Some(&wgs84), 100),
+                    Err(TilerError::BadRequest(_))
+                ),
+                "expected BadRequest for {bad:?} with explicit EPSG:4326"
+            );
+            assert!(
+                matches!(
+                    normalize_batch_coords(&[bad], None, 100),
+                    Err(TilerError::BadRequest(_))
+                ),
+                "expected BadRequest for {bad:?} with omitted coord_crs"
+            );
+        }
+
+        // Valid geographic coordinates (including antimeridian wrap within [-360, 360]) succeed.
+        let ok = normalize_batch_coords(&[[-122.4, 37.8], [181.5, -17.0]], Some(&wgs84), 100)
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+        assert!((ok[0].0 - (-122.4)).abs() < 1e-12);
+        assert!((ok[0].1 - 37.8).abs() < 1e-12);
+        assert!((ok[1].0 - (-178.5)).abs() < 1e-12);
+        assert!((ok[1].1 - (-17.0)).abs() < 1e-12);
+
+        // Single-point coord_to_lonlat also rejects out-of-range latitudes.
+        assert!(matches!(
+            crate::geo::coord_to_lonlat(0.0, 200.0, Some(&wgs84)),
+            Err(TilerError::NotFound(_))
+        ));
+    }
 }

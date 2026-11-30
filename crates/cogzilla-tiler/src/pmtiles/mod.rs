@@ -193,7 +193,7 @@ pub fn map_pmtiles_err(err: PmTilesError) -> TilerError {
 }
 
 pub fn map_codec_err(err: cogzilla_codec::CodecError) -> TilerError {
-    TilerError::BadGateway(err.to_string())
+    TilerError::Io(IoError::Codec(err))
 }
 
 pub fn is_source_changed(err: &TilerError) -> bool {

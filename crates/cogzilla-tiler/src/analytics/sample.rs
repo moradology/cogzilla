@@ -414,54 +414,70 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     let mut opened_any = false;
     let mut ref_names: Option<(Vec<String>, Vec<String>)> = None;
 
-    for asset_url in ordered_assets {
-        let pt_idxs = &asset_point_indices[&asset_url];
-        let sub_pts: Vec<(f64, f64)> = pt_idxs.iter().map(|&i| lonlat_pts[i]).collect();
-        let cog = match tiler
-            .open_cog(&asset_url)
-            .await
-            .map(|c| with_nodata(&c, opts.nodata))
-        {
-            Ok(c) => {
+    let with_nodata_ref = &with_nodata;
+    let ortho_ref = &opts.ortho;
+    let unscale = opts.unscale;
+    let nodata = opts.nodata;
+    let max_blocks = opts.max_batch_blocks;
+
+    let futs = ordered_assets.into_iter().map(|asset_url| {
+        let sub_pts: Vec<(f64, f64)> = asset_point_indices[&asset_url]
+            .iter()
+            .map(|&i| lonlat_pts[i])
+            .collect();
+        async move {
+            let cog = match tiler
+                .open_cog(&asset_url)
+                .await
+                .map(|c| with_nodata_ref(&c, nodata))
+            {
+                Ok(c) => c,
+                Err(TilerError::Io(e)) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(TilerError::Io(e)) => {
+                    return Ok((asset_url.clone(), Err(asset_fetch_error(&asset_url, e))));
+                }
+                Err(e) => return Ok((asset_url, Err(e))),
+            };
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = tiler.get_or_build_crs(&cog)?;
+                    select_cog_profile_ifd(&cog, &crs, d)
+                }
+                _ => 0,
+            };
+            let mat = sample_cog_points_at_ifd_with_ortho(
+                tiler,
+                &cog,
+                ifd_idx,
+                &sub_pts,
+                band_sel,
+                resample,
+                unscale,
+                nodata,
+                max_blocks,
+                ortho_ref,
+            )
+            .await?;
+            Ok((asset_url, Ok(mat)))
+        }
+    });
+    let sampled_assets = try_join_all(futs).await?;
+
+    for (asset_url, res) in sampled_assets {
+        match res {
+            Ok(mat) => {
                 opened_any = true;
-                c
-            }
-            Err(TilerError::Io(e)) if e.is_fatal() => return Err(TilerError::Io(e)),
-            Err(TilerError::Io(e)) => {
-                last_open_err = Some(asset_fetch_error(&asset_url, e));
-                continue;
+                total_blocks += mat.blocks_fetched;
+                max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
+                if !is_multi_asset_scene && ref_names.is_none() {
+                    ref_names = Some((mat.band_names.clone(), mat.band_descriptions.clone()));
+                }
+                asset_samples.insert(asset_url, mat);
             }
             Err(e) => {
                 last_open_err = Some(e);
-                continue;
             }
-        };
-        let ifd_idx = match ds_m {
-            Some(d) if d > 0.0 => {
-                let crs = tiler.get_or_build_crs(&cog)?;
-                select_cog_profile_ifd(&cog, &crs, d)
-            }
-            _ => 0,
-        };
-        let mat = sample_cog_points_at_ifd_with_ortho(
-            tiler,
-            &cog,
-            ifd_idx,
-            &sub_pts,
-            band_sel,
-            resample,
-            opts.unscale,
-            opts.nodata,
-            opts.max_batch_blocks,
-            &opts.ortho,
-        )
-        .await?;
-        total_blocks += mat.blocks_fetched;
-        max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
-        if !is_multi_asset_scene && ref_names.is_none() {
-            ref_names = Some((mat.band_names.clone(), mat.band_descriptions.clone()));
         }
-        asset_samples.insert(asset_url, mat);
     }
 
     if !opened_any
