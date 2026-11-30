@@ -12,7 +12,7 @@ const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 thread_local! {
     static PNG_COMPRESSOR: RefCell<Compressor> = RefCell::new(
-        Compressor::new(CompressionLvl::new(1).expect("valid level 1")),
+        Compressor::new(CompressionLvl::fastest()),
     );
 }
 
@@ -50,9 +50,10 @@ fn encode_png_direct(
             let data_start = out.len();
             out.resize(data_start + bound, 0);
 
+            #[allow(clippy::expect_used)] // invariant: dst length equals compressor.zlib_compress_bound(filtered.len())
             let written = compressor
                 .zlib_compress(filtered, &mut out[data_start..data_start + bound])
-                .expect("libdeflate zlib compress");
+                .expect("invariant: libdeflate zlib_compress_bound guarantees sufficient space");
             out.truncate(data_start + written);
 
             out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
@@ -75,8 +76,12 @@ fn encode_png_direct(
         {
             let mut enc =
                 flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
-            enc.write_all(filtered).expect("flate2 zlib write");
-            enc.finish().expect("flate2 zlib finish");
+            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
+            enc.write_all(filtered)
+                .expect("invariant: flate2 write to Vec<u8> is infallible");
+            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
+            enc.finish()
+                .expect("invariant: flate2 finish to Vec<u8> is infallible");
         }
         let written = out.len() - data_start;
 

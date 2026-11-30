@@ -39,13 +39,15 @@ const HUGE_SLAB_BYTES: usize = 2 * 1024 * 1024;
 
 #[inline]
 fn slab_layout(len: usize) -> Layout {
+    #[allow(clippy::expect_used)] // invariant: len * 4 fits in usize (matches Vec::with_capacity contract)
     let bytes = len
         .checked_mul(std::mem::size_of::<f32>())
-        .expect("AlignedF32Slab size overflow");
+        .expect("invariant: AlignedF32Slab size overflow");
     // Page-align large slabs (>= 2 MiB) so `madvise(MADV_HUGEPAGE)` on Linux is guaranteed
     // page-aligned, reducing TLB pressure in multi-GiB block caches.
     let align = if bytes >= HUGE_SLAB_BYTES { 4096 } else { 64 };
-    Layout::from_size_align(bytes, align).expect("valid aligned f32 layout")
+    #[allow(clippy::expect_used)] // invariant: align is power of two (64 or 4096) and bytes <= isize::MAX - align
+    Layout::from_size_align(bytes, align).expect("invariant: valid aligned f32 layout")
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -109,7 +111,9 @@ impl AlignedF32Slab {
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ptr = if layout.size() >= HUGE_SLAB_BYTES {
             let raw = unsafe { std::alloc::alloc(layout) as *mut f32 };
-            let ptr = NonNull::new(raw).expect("OOM allocating AlignedF32Slab");
+            let Some(ptr) = NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
             unsafe {
                 advise_hugepage(raw, layout.size());
                 std::ptr::write_bytes(raw, 0, len);
@@ -117,12 +121,18 @@ impl AlignedF32Slab {
             ptr
         } else {
             let raw = unsafe { alloc_zeroed(layout) as *mut f32 };
-            NonNull::new(raw).expect("OOM allocating AlignedF32Slab")
+            let Some(ptr) = NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            ptr
         };
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         let ptr = {
             let raw = unsafe { alloc_zeroed(layout) as *mut f32 };
-            NonNull::new(raw).expect("OOM allocating AlignedF32Slab")
+            let Some(ptr) = NonNull::new(raw) else {
+                std::alloc::handle_alloc_error(layout);
+            };
+            ptr
         };
         Self { ptr, len }
     }

@@ -2554,6 +2554,7 @@ pub fn reconstruct_int64(
     let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
     let mut acc = vec![0u64; bands_in_tile];
 
+    let (chunks, _) = raw.as_chunks::<8>();
     for y in 0..h {
         if horizontal_diff {
             acc.fill(0);
@@ -2561,8 +2562,7 @@ pub fn reconstruct_int64(
         let row_off = y * w;
         for x in 0..w {
             for b in 0..bands_in_tile {
-                let off = ((row_off + x) * bands_in_tile + b) * 8;
-                let bytes: [u8; 8] = raw[off..off + 8].try_into().unwrap();
+                let bytes = chunks[(row_off + x) * bands_in_tile + b];
                 let raw_u64 = match byte_order {
                     ByteOrder::Little => u64::from_le_bytes(bytes),
                     ByteOrder::Big => u64::from_be_bytes(bytes),
@@ -3055,10 +3055,10 @@ pub fn reconstruct_f64_uncompressed(
     let mut min_val = vec![f64::INFINITY; bands_in_tile];
     let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
 
+    let (chunks, _) = raw.as_chunks::<8>();
     for i in 0..pixels {
         for b in 0..bands_in_tile {
-            let off = (i * bands_in_tile + b) * 8;
-            let bytes: [u8; 8] = raw[off..off + 8].try_into().unwrap();
+            let bytes = chunks[i * bands_in_tile + b];
             let vf = match byte_order {
                 ByteOrder::Little => f64::from_le_bytes(bytes),
                 ByteOrder::Big => f64::from_be_bytes(bytes),
@@ -3154,14 +3154,14 @@ pub fn reconstruct_f64(
             }
         }
         cogzilla_tiff::Predictor::HorizontalInt => {
+            let (chunks, _) = raw.as_chunks::<8>();
             let mut acc = vec![0u64; bands_in_tile];
             for y in 0..h {
                 acc.fill(0);
                 let row_off = y * w;
                 for x in 0..w {
                     for b in 0..bands_in_tile {
-                        let off = ((row_off + x) * bands_in_tile + b) * 8;
-                        let bytes: [u8; 8] = raw[off..off + 8].try_into().unwrap();
+                        let bytes = chunks[(row_off + x) * bands_in_tile + b];
                         let delta = match byte_order {
                             ByteOrder::Little => u64::from_le_bytes(bytes),
                             ByteOrder::Big => u64::from_be_bytes(bytes),
@@ -3182,10 +3182,10 @@ pub fn reconstruct_f64(
             }
         }
         cogzilla_tiff::Predictor::None => {
+            let (chunks, _) = raw.as_chunks::<8>();
             for i in 0..pixels {
                 for b in 0..bands_in_tile {
-                    let off = (i * bands_in_tile + b) * 8;
-                    let bytes: [u8; 8] = raw[off..off + 8].try_into().unwrap();
+                    let bytes = chunks[i * bands_in_tile + b];
                     let vf = match byte_order {
                         ByteOrder::Little => f64::from_le_bytes(bytes),
                         ByteOrder::Big => f64::from_be_bytes(bytes),
@@ -3382,6 +3382,7 @@ pub fn reconstruct_complex_float(
                 }
             }
             cogzilla_tiff::Predictor::HorizontalInt => {
+                let (chunks, _) = raw.as_chunks::<4>();
                 let mut acc = vec![0u32; comp_stride];
                 for y in 0..h {
                     acc.fill(0);
@@ -3390,23 +3391,16 @@ pub fn reconstruct_complex_float(
                         for b in 0..bands_in_tile {
                             let c_re = b * 2;
                             let c_im = c_re + 1;
-                            let off_re = ((row_off + x) * comp_stride + c_re) * 4;
-                            let off_im = off_re + 4;
+                            let idx_re = (row_off + x) * comp_stride + c_re;
+                            let b_re = chunks[idx_re];
+                            let b_im = chunks[idx_re + 1];
                             let d_re = match byte_order {
-                                ByteOrder::Little => {
-                                    u32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                                }
-                                ByteOrder::Big => {
-                                    u32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                                }
+                                ByteOrder::Little => u32::from_le_bytes(b_re),
+                                ByteOrder::Big => u32::from_be_bytes(b_re),
                             };
                             let d_im = match byte_order {
-                                ByteOrder::Little => {
-                                    u32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                                }
-                                ByteOrder::Big => {
-                                    u32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                                }
+                                ByteOrder::Little => u32::from_le_bytes(b_im),
+                                ByteOrder::Big => u32::from_be_bytes(b_im),
                             };
                             acc[c_re] = acc[c_re].wrapping_add(d_re);
                             acc[c_im] = acc[c_im].wrapping_add(d_im);
@@ -3426,25 +3420,19 @@ pub fn reconstruct_complex_float(
                 }
             }
             cogzilla_tiff::Predictor::None => {
+                let (chunks, _) = raw.as_chunks::<4>();
                 for i in 0..pixels {
                     for b in 0..bands_in_tile {
-                        let off_re = (i * bands_in_tile + b) * 8;
-                        let off_im = off_re + 4;
+                        let idx_re = (i * bands_in_tile + b) * 2;
+                        let b_re = chunks[idx_re];
+                        let b_im = chunks[idx_re + 1];
                         let re_raw = match byte_order {
-                            ByteOrder::Little => {
-                                f32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                            }
-                            ByteOrder::Big => {
-                                f32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                            }
+                            ByteOrder::Little => f32::from_le_bytes(b_re),
+                            ByteOrder::Big => f32::from_be_bytes(b_re),
                         };
                         let im_raw = match byte_order {
-                            ByteOrder::Little => {
-                                f32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                            }
-                            ByteOrder::Big => {
-                                f32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                            }
+                            ByteOrder::Little => f32::from_le_bytes(b_im),
+                            ByteOrder::Big => f32::from_be_bytes(b_im),
                         };
                         let (re_v, im_v) = check_complex_f32(
                             re_raw,
@@ -3535,6 +3523,7 @@ pub fn reconstruct_complex_float(
             }
         }
         cogzilla_tiff::Predictor::HorizontalInt => {
+            let (chunks, _) = raw.as_chunks::<8>();
             let mut acc = vec![0u64; comp_stride];
             for y in 0..h {
                 acc.fill(0);
@@ -3543,23 +3532,16 @@ pub fn reconstruct_complex_float(
                     for b in 0..bands_in_tile {
                         let c_re = b * 2;
                         let c_im = c_re + 1;
-                        let off_re = ((row_off + x) * comp_stride + c_re) * 8;
-                        let off_im = off_re + 8;
+                        let idx_re = (row_off + x) * comp_stride + c_re;
+                        let b_re = chunks[idx_re];
+                        let b_im = chunks[idx_re + 1];
                         let d_re = match byte_order {
-                            ByteOrder::Little => {
-                                u64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
-                            }
-                            ByteOrder::Big => {
-                                u64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
-                            }
+                            ByteOrder::Little => u64::from_le_bytes(b_re),
+                            ByteOrder::Big => u64::from_be_bytes(b_re),
                         };
                         let d_im = match byte_order {
-                            ByteOrder::Little => {
-                                u64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
-                            }
-                            ByteOrder::Big => {
-                                u64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
-                            }
+                            ByteOrder::Little => u64::from_le_bytes(b_im),
+                            ByteOrder::Big => u64::from_be_bytes(b_im),
                         };
                         acc[c_re] = acc[c_re].wrapping_add(d_re);
                         acc[c_im] = acc[c_im].wrapping_add(d_im);
@@ -3579,25 +3561,19 @@ pub fn reconstruct_complex_float(
             }
         }
         cogzilla_tiff::Predictor::None => {
+            let (chunks, _) = raw.as_chunks::<8>();
             for i in 0..pixels {
                 for b in 0..bands_in_tile {
-                    let off_re = (i * bands_in_tile + b) * 16;
-                    let off_im = off_re + 8;
+                    let idx_re = (i * bands_in_tile + b) * 2;
+                    let b_re = chunks[idx_re];
+                    let b_im = chunks[idx_re + 1];
                     let re_raw = match byte_order {
-                        ByteOrder::Little => {
-                            f64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
-                        }
-                        ByteOrder::Big => {
-                            f64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
-                        }
+                        ByteOrder::Little => f64::from_le_bytes(b_re),
+                        ByteOrder::Big => f64::from_be_bytes(b_re),
                     };
                     let im_raw = match byte_order {
-                        ByteOrder::Little => {
-                            f64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
-                        }
-                        ByteOrder::Big => {
-                            f64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
-                        }
+                        ByteOrder::Little => f64::from_le_bytes(b_im),
+                        ByteOrder::Big => f64::from_be_bytes(b_im),
                     };
                     let (re_v, im_v) = check_complex_f64(
                         re_raw,
@@ -3740,6 +3716,7 @@ pub fn reconstruct_complex_int(
     let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
     let mut acc = vec![0i32; comp_stride];
 
+    let (chunks, _) = raw.as_chunks::<4>();
     for y in 0..h {
         if horizontal_diff {
             acc.fill(0);
@@ -3749,23 +3726,16 @@ pub fn reconstruct_complex_int(
             for b in 0..bands_in_tile {
                 let c_re = b * 2;
                 let c_im = c_re + 1;
-                let off_re = ((row_off + x) * comp_stride + c_re) * 4;
-                let off_im = off_re + 4;
+                let idx_re = (row_off + x) * comp_stride + c_re;
+                let b_re = chunks[idx_re];
+                let b_im = chunks[idx_re + 1];
                 let d_re = match byte_order {
-                    ByteOrder::Little => {
-                        i32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                    }
-                    ByteOrder::Big => {
-                        i32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
-                    }
+                    ByteOrder::Little => i32::from_le_bytes(b_re),
+                    ByteOrder::Big => i32::from_be_bytes(b_re),
                 };
                 let d_im = match byte_order {
-                    ByteOrder::Little => {
-                        i32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                    }
-                    ByteOrder::Big => {
-                        i32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
-                    }
+                    ByteOrder::Little => i32::from_le_bytes(b_im),
+                    ByteOrder::Big => i32::from_be_bytes(b_im),
                 };
                 let (re_i, im_i) = if horizontal_diff {
                     acc[c_re] = acc[c_re].wrapping_add(d_re);
@@ -3842,8 +3812,7 @@ pub fn reconstruct_u8(
         let mut max_u8 = [0u8; 3];
 
         #[cfg(target_arch = "aarch64")]
-        let handled = {
-            let slice = std::sync::Arc::get_mut(&mut rgb).expect("unique Arc");
+        let handled = if let Some(slice) = std::sync::Arc::get_mut(&mut rgb) {
             unsafe {
                 reconstruct_u8_rgb3_neon(
                     slice,
@@ -3858,11 +3827,14 @@ pub fn reconstruct_u8(
                 );
             }
             true
+        } else {
+            false
         };
 
         #[cfg(target_arch = "x86_64")]
-        let handled = if std::is_x86_feature_detected!("avx2") {
-            let slice = std::sync::Arc::get_mut(&mut rgb).expect("unique Arc");
+        let handled = if std::is_x86_feature_detected!("avx2")
+            && let Some(slice) = std::sync::Arc::get_mut(&mut rgb)
+        {
             unsafe {
                 reconstruct_u8_rgb3_avx2(
                     slice,
@@ -3885,8 +3857,9 @@ pub fn reconstruct_u8(
         let handled = false;
 
         if !handled {
-            if horizontal_diff {
-                let slice = std::sync::Arc::get_mut(&mut rgb).expect("unique Arc");
+            if horizontal_diff
+                && let Some(slice) = std::sync::Arc::get_mut(&mut rgb)
+            {
                 for y in 0..h {
                     let row = &mut slice[y * w * 3..(y + 1) * w * 3];
                     let mut acc = [0u8; 3];
@@ -4246,11 +4219,10 @@ unsafe fn diff_u64_stride1_neon(row: &mut [u8]) {
         } else {
             0
         };
-        while i < samples {
-            let off = i * 8;
-            let orig = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off..off + 8].copy_from_slice(&diff);
+        let (chunks, _) = row.as_chunks_mut::<8>();
+        while i < chunks.len() {
+            let orig = u64::from_le_bytes(chunks[i]);
+            chunks[i] = orig.wrapping_sub(prev_s).to_le_bytes();
             prev_s = orig;
             i += 1;
         }
@@ -4382,11 +4354,10 @@ unsafe fn diff_u64_stride1_avx2(row: &mut [u8]) {
         } else {
             0
         };
-        while i < samples {
-            let off = i * 8;
-            let orig = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
-            row[off..off + 8].copy_from_slice(&diff);
+        let (chunks, _) = row.as_chunks_mut::<8>();
+        while i < chunks.len() {
+            let orig = u64::from_le_bytes(chunks[i]);
+            chunks[i] = orig.wrapping_sub(prev_s).to_le_bytes();
             prev_s = orig;
             i += 1;
         }
@@ -4434,14 +4405,11 @@ fn diff_u32_backward_scalar(row: &mut [u8], stride: usize) {
 
 #[inline(always)]
 fn diff_u64_backward_scalar(row: &mut [u8], stride: usize) {
-    let samples = row.len() / 8;
-    for i in (stride..samples).rev() {
-        let off = i * 8;
-        let prev_off = (i - stride) * 8;
-        let a = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
-        let b = u64::from_le_bytes(row[prev_off..prev_off + 8].try_into().unwrap());
-        let d = a.wrapping_sub(b).to_le_bytes();
-        row[off..off + 8].copy_from_slice(&d);
+    let (chunks, _) = row.as_chunks_mut::<8>();
+    for i in (stride..chunks.len()).rev() {
+        let a = u64::from_le_bytes(chunks[i]);
+        let b = u64::from_le_bytes(chunks[i - stride]);
+        chunks[i] = a.wrapping_sub(b).to_le_bytes();
     }
 }
 
@@ -4462,15 +4430,12 @@ pub fn encode_predictor2_le(
         "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
     );
     assert!(bands_in_tile >= 1, "encode_predictor2_le: bands_in_tile must be >= 1");
-    let samples_per_row = (tile_w as usize)
+    #[allow(clippy::expect_used)] // invariant: caller allocates `buf` for tile_w * tile_h * bands_in_tile * bytes_per_sample
+    let (row_bytes, expected) = (tile_w as usize)
         .checked_mul(bands_in_tile)
-        .expect("predictor2 samples_per_row overflow");
-    let row_bytes = samples_per_row
-        .checked_mul(bytes_per_sample)
-        .expect("predictor2 row_bytes overflow");
-    let expected = row_bytes
-        .checked_mul(tile_h as usize)
-        .expect("predictor2 total bytes overflow");
+        .and_then(|s| s.checked_mul(bytes_per_sample))
+        .and_then(|r| r.checked_mul(tile_h as usize).map(|e| (r, e)))
+        .expect("invariant: predictor2 dimensions fit in usize");
     assert!(
         buf.len() >= expected,
         "encode_predictor2_le: buffer too short ({} < {expected})",
@@ -4690,15 +4655,12 @@ fn encode_predictor3_le_impl<const B: usize>(
     bands_in_tile: usize,
 ) {
     assert!(bands_in_tile >= 1, "encode_predictor3: bands_in_tile must be >= 1");
-    let samples_per_row = (tile_w as usize)
+    #[allow(clippy::expect_used)] // invariant: caller allocates `buf` for tile_w * tile_h * bands_in_tile * B
+    let (samples_per_row, row_bytes, expected) = (tile_w as usize)
         .checked_mul(bands_in_tile)
-        .expect("predictor3 samples_per_row overflow");
-    let row_bytes = samples_per_row
-        .checked_mul(B)
-        .expect("predictor3 row_bytes overflow");
-    let expected = row_bytes
-        .checked_mul(tile_h as usize)
-        .expect("predictor3 total bytes overflow");
+        .and_then(|s| s.checked_mul(B).map(|r| (s, r)))
+        .and_then(|(s, r)| r.checked_mul(tile_h as usize).map(|e| (s, r, e)))
+        .expect("invariant: predictor3 dimensions fit in usize");
     assert!(
         buf.len() >= expected,
         "encode_predictor3: buffer too short ({} < {expected})",

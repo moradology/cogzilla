@@ -264,12 +264,12 @@ pub fn encode_safetensors(
 
 /// Decode a SafeTensors buffer into zero-copy tensor byte views and string metadata.
 pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, TensorError> {
-    if bytes.len() < 8 {
+    let Some((&header_len_bytes, _)) = bytes.split_first_chunk::<8>() else {
         return Err(TensorError::InvalidSafeTensors(
             "buffer shorter than 8-byte header length".into(),
         ));
-    }
-    let header_len_u64 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    };
+    let header_len_u64 = u64::from_le_bytes(header_len_bytes);
     let header_len = usize::try_from(header_len_u64)
         .map_err(|_| TensorError::InvalidSafeTensors("header length exceeds usize".into()))?;
     let payload_start = 8usize
