@@ -14,6 +14,21 @@ pub fn parse_crs(raw: &str) -> PyResult<CrsModel> {
     parse_crs_identifier(raw).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
+/// Parse a CRS string into `(CrsModel, epsg_code)` when an EPSG code can be extracted.
+fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u16>)> {
+    let s = raw.trim();
+    if let Ok((model, code)) = CrsModel::from_user_str(s) {
+        return Ok((model, Some(code)));
+    }
+    if let Ok(code) = s.parse::<u16>() {
+        let model = CrsModel::from_epsg(code)
+            .map_err(|e| PyValueError::new_err(format!("unsupported CRS '{s}': {e}")))?;
+        return Ok((model, Some(code)));
+    }
+    let model = parse_crs(raw)?;
+    Ok((model, None))
+}
+
 /// Format a [`CrsModel`] as a human-readable CRS string (`EPSG:3857`, `EPSG:4326`, or Debug).
 pub fn format_crs(crs: &CrsModel) -> String {
     match crs {
@@ -42,9 +57,13 @@ impl PyGeoBox {
     }
 
     pub fn crs_string(&self) -> String {
-        self.crs_label
-            .clone()
-            .unwrap_or_else(|| format_crs(&self.inner.crs))
+        self.crs_label.clone().unwrap_or_else(|| {
+            if let Some(epsg) = self.inner.epsg() {
+                format!("EPSG:{epsg}")
+            } else {
+                format_crs(&self.inner.crs)
+            }
+        })
     }
 }
 
@@ -59,7 +78,7 @@ impl PyGeoBox {
         width: u32,
         height: u32,
     ) -> PyResult<Self> {
-        let model = parse_crs(crs)?;
+        let (model, epsg) = parse_crs_with_epsg(crs)?;
         let affine = Affine2D {
             a: transform.0,
             b: transform.1,
@@ -68,7 +87,10 @@ impl PyGeoBox {
             e: transform.4,
             f: transform.5,
         };
-        let inner = GeoBox::new(model, affine, width, height).map_err(tms_err)?;
+        let mut inner = GeoBox::new(model, affine, width, height).map_err(tms_err)?;
+        if let Some(code) = epsg {
+            inner = inner.with_epsg(code);
+        }
         Ok(Self {
             inner,
             crs_label: Some(crs.to_string()),
@@ -80,8 +102,11 @@ impl PyGeoBox {
     #[staticmethod]
     #[pyo3(signature = (bbox, crs="EPSG:4326", width=256, height=256))]
     fn from_bbox(bbox: [f64; 4], crs: &str, width: u32, height: u32) -> PyResult<Self> {
-        let model = parse_crs(crs)?;
-        let inner = GeoBox::from_bbox(bbox, model, width, height).map_err(tms_err)?;
+        let (model, epsg) = parse_crs_with_epsg(crs)?;
+        let mut inner = GeoBox::from_bbox(bbox, model, width, height).map_err(tms_err)?;
+        if let Some(code) = epsg {
+            inner = inner.with_epsg(code);
+        }
         Ok(Self {
             inner,
             crs_label: Some(crs.to_string()),
@@ -110,9 +135,12 @@ impl PyGeoBox {
                 "resolution must be a float or (res_x, res_y) tuple",
             ));
         };
-        let model = parse_crs(crs)?;
-        let inner = GeoBox::from_bbox_resolution(bbox, model, res_x, res_y, snap_origin)
+        let (model, epsg) = parse_crs_with_epsg(crs)?;
+        let mut inner = GeoBox::from_bbox_resolution(bbox, model, res_x, res_y, snap_origin)
             .map_err(tms_err)?;
+        if let Some(code) = epsg {
+            inner = inner.with_epsg(code);
+        }
         Ok(Self {
             inner,
             crs_label: Some(crs.to_string()),

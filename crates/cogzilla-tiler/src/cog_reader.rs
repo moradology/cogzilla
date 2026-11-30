@@ -999,6 +999,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
 
             // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+                let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = render_crs_bbox_with_ortho_and_path(
                     &ctx,
                     std::slice::from_ref(&cog),
@@ -1018,10 +1019,6 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     &plan.ortho,
                 )
                 .await?;
-                let epsg = match &geobox.crs {
-                    CrsModel::Epsg3857 => 3857,
-                    _ => 4326,
-                };
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     geobox.width,

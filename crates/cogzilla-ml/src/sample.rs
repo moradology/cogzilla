@@ -209,7 +209,8 @@ where
                 e: -res,
                 f: ymax,
             };
-            let gbox = GeoBox::new(target_crs.clone(), affine, cfg.patch_size, cfg.patch_size)?;
+            let gbox = GeoBox::new(target_crs.clone(), affine, cfg.patch_size, cfg.patch_size)?
+                .with_epsg(epsg);
             let patch_wgs = gbox.bounds_wgs84();
 
             // Filter by AOI polygon bboxes when AOI was supplied.

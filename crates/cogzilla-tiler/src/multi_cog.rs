@@ -1255,6 +1255,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             let band_req = crate::cog_reader::render_style_to_band_request(&plan.style)?;
 
             if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+                let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
                 let (raw, path) = crate::bbox::render_crs_bbox_with_ortho_and_path(
                     &ctx,
                     &cogs,
@@ -1274,10 +1275,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     &plan.ortho,
                 )
                 .await?;
-                let epsg = match &geobox.crs {
-                    cogzilla_proj::CrsModel::Epsg3857 => 3857,
-                    _ => 4326,
-                };
                 let tif_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options(
                     &raw,
                     geobox.width,
