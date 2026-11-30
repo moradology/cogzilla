@@ -249,6 +249,376 @@ async fn handle_registered_tile(
     resp
 }
 
+async fn handle_control_plane<B>(
+    engine: &TileEngine,
+    method: &Method,
+    path: &str,
+    raw_query: &str,
+    req: &Request<B>,
+) -> Option<Resp> {
+    if *method == Method::OPTIONS {
+        let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
+        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, HEAD, OPTIONS"));
+        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, If-None-Match, Authorization, X-Request-Id"));
+        return Some(resp);
+    }
+
+    if *method == Method::GET {
+        match path {
+            "/healthz" => return Some(plain_resp(StatusCode::OK, Bytes::from_static(b"ok"), "text/plain")),
+            "/readyz" => {
+                #[cfg(feature = "pgstac")]
+                if let Some(pg) = engine.pgstac() {
+                    match tokio::time::timeout(std::time::Duration::from_secs(3), pg.version()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "readiness check failed: pgSTAC unreachable");
+                            return Some(no_store_text(StatusCode::SERVICE_UNAVAILABLE, b"not ready: pgSTAC unreachable"));
+                        }
+                        Err(_) => {
+                            tracing::warn!("readiness check failed: pgSTAC timed out");
+                            return Some(no_store_text(StatusCode::SERVICE_UNAVAILABLE, b"not ready: pgSTAC timed out"));
+                        }
+                    }
+                }
+                return Some(no_store_text(StatusCode::OK, b"ok"));
+            }
+            "/conformance" | "/conformance/" => {
+                return Some(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
+            }
+            "/" | "/index.html" => {
+                let (host, forwarded_prefix) = extract_host_and_prefix(req);
+                let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+                return Some(render_landing_response(path, raw_query, &host, &forwarded_prefix, accept));
+            }
+            "/openapi.json" | "/api" => {
+                let ct = if path == "/api" { "application/vnd.oai.openapi+json;version=3.1" } else { "application/json" };
+                #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
+                let mut body = crate::openapi::openapi_json_bytes();
+                #[cfg(feature = "pgstac")]
+                if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
+                    && let (Some(paths), serde_json::Value::Object(extra)) = (spec["paths"].as_object_mut(), pgstac::openapi_paths())
+                {
+                    paths.extend(extra);
+                    body = Bytes::from(spec.to_string());
+                }
+                return Some(plain_resp(StatusCode::OK, body, ct));
+            }
+            "/docs" | "/api.html" => {
+                let (_, forwarded_prefix) = extract_host_and_prefix(req);
+                let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
+                let html = format!(
+                    "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
+                     <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\"/>\n\
+                     </head><body><div id=\"swagger-ui\"></div>\n\
+                     <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n\
+                     <script>SwaggerUIBundle({{url:{spec_url_js},dom_id:'#swagger-ui'}});</script>\n\
+                     </body></html>"
+                );
+                return Some(plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8"));
+            }
+            "/stats" => return Some(plain_resp(StatusCode::OK, Bytes::from(metrics::render_stats_json(engine)), "application/json")),
+            "/metrics" => return Some(plain_resp(StatusCode::OK, Bytes::from(metrics::render_prometheus_metrics(engine)), "text/plain; version=0.0.4; charset=utf-8")),
+            _ => {}
+        }
+    }
+
+    if *method == Method::POST && path == "/admin/clear-cache" {
+        engine.store.clear_open_uris();
+        engine.store.cache.clear();
+        engine.store.raw_cache.clear();
+        engine.tile_cache.clear();
+        engine.auto_rescale_cache.clear();
+        engine.clear_gpu_caches();
+        engine.stac_cache.clear();
+        engine.mosaicjson_cache.clear();
+        zarr::clear_zarr_cache();
+        pmtiles::clear_pmtiles_cache();
+        #[cfg(feature = "pgstac")]
+        if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
+        return Some(plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain"));
+    }
+
+    None
+}
+
+fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQuery, req: &Request<B>) -> Resp {
+    let res = match segs {
+        ["colorMaps"] => Ok((Bytes::from(list_colormaps_json(req_ctx.host).to_string()), "application/json")),
+        ["colorMaps", id] => {
+            let fmt = pq.format_param.as_deref().or_else(|| {
+                req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).and_then(html::negotiate_colormap_accept)
+            });
+            match fmt {
+                None | Some("json" | "html") => {
+                    get_colormap_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
+                }
+                Some(f) => match f {
+                    "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
+                    "png" => Ok((OutputFormat::Png, "image/png")),
+                    "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
+                    "webp" => Ok((OutputFormat::Webp { quality: pq.webp_quality }, "image/webp")),
+                    other => Err(EngineError::BadRequest(format!(
+                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
+                    ))),
+                }
+                .and_then(|(of, ct)| {
+                    get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height).map(|b| (b, ct))
+                }),
+            }
+        }
+        ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(req_ctx.host).to_string()), "application/json")),
+        ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
+        ["algorithms"] => Ok((Bytes::from(list_algorithms_json(req_ctx.host).to_string()), "application/json")),
+        ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
+        _ => Err(EngineError::NotFound(req_ctx.path.to_string())),
+    };
+    to_http_response(req_ctx.engine, res, req_ctx.if_none_match)
+}
+
+#[cfg(feature = "pgstac")]
+enum PgStacItemOutcome<B> {
+    Done(Resp),
+    Continue(Request<B>),
+    RewriteToStac {
+        req: Request<B>,
+        item: Arc<StacItem>,
+        extent: Option<pgstac::ItemExtent>,
+        stac_prefix: String,
+        item_preview: Option<String>,
+    },
+}
+
+#[cfg(feature = "pgstac")]
+async fn resolve_pgstac_item_route<B>(
+    req_ctx: RequestCtx<'_>,
+    method: &Method,
+    segs: &[&str],
+    pq: &mut ParsedQuery,
+    req: Request<B>,
+) -> PgStacItemOutcome<B>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let ["collections", c, "items", i, rest @ ..] = segs else {
+        return PgStacItemOutcome::Continue(req);
+    };
+    if rest.is_empty() {
+        return PgStacItemOutcome::Continue(req);
+    }
+
+    let ctx = pgstac::Ctx::from_request(req_ctx);
+    if *method == Method::POST && rest == ["statistics"] {
+        let body = match read_limited_body(req.into_body()).await {
+            Ok(body) => body,
+            Err(e) => return PgStacItemOutcome::Done(pgstac::engine_error(&e)),
+        };
+        let resp = match Box::pin(pgstac::item_route(&ctx, method, c, i, rest, pq, Some(body))).await {
+            pgstac::ItemRoute::Done(resp) => resp,
+            pgstac::ItemRoute::Stac(..) => pgstac::bad_request(
+                "an item's statistics of a posted feature are worked out from the item alone".into(),
+            ),
+        };
+        return PgStacItemOutcome::Done(resp);
+    }
+
+    match Box::pin(pgstac::item_route(&ctx, method, c, i, rest, pq, None)).await {
+        pgstac::ItemRoute::Done(resp) => PgStacItemOutcome::Done(pgstac_cacheable(resp, method)),
+        pgstac::ItemRoute::Stac(item, extent) => {
+            pq.keys.retain(|k| k != "pixel_selection" && !pgstac::item_passes_over(method, rest, k));
+            pq.errors.retain(|e| !e.starts_with("unsupported pixel_selection") && !pgstac::item_passes_over_error(method, rest, e));
+            if pgstac::item_passes_over(method, rest, "algorithm") {
+                (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
+            }
+            pq.pixel_selection = Selection::First;
+            match pgstac::item_asset_options(rest, req_ctx.raw_query) {
+                Err(resp) => return PgStacItemOutcome::Done(resp),
+                Ok(Some((per_asset, own))) => {
+                    pq.bidx = own;
+                    pq.asset_bidx = per_asset;
+                    pq.forget_asset_entries();
+                }
+                Ok(None) => {}
+            }
+            let pairs = pgstac::query_pairs(req_ctx.raw_query);
+            let has_asset_math = pgstac::asset_math_asked(&pairs);
+            if (pgstac::item_preview_route(rest) || matches!(rest, ["statistics"]))
+                && pq.asset_entries.iter().any(|e| e.listed)
+            {
+                pq.asset_entries.retain(|e| e.listed);
+                pq.assets = pq.asset_entries.iter().map(|e| e.name.clone()).collect();
+            }
+            if matches!(rest, ["point", _]) && has_asset_math {
+                pgstac::point_asset_math_reads(pq, req_ctx.raw_query);
+            }
+            if matches!(rest, ["point", _]) && pq.expr_raw.take().is_some() {
+                pq.bidx.clear();
+            }
+            let item_preview = pgstac::item_preview_by_query(rest, pq);
+            PgStacItemOutcome::RewriteToStac {
+                req,
+                item,
+                extent,
+                stac_prefix: format!("collections/{c}/items/{i}"),
+                item_preview,
+            }
+        }
+    }
+}
+
+fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool) -> Option<Resp> {
+    if let Err(msg) = validate_query(segs, pq) {
+        if !is_pgstac_item {
+            let param = msg
+                .strip_prefix("invalid query parameter '")
+                .or_else(|| msg.strip_prefix("invalid parameter '"))
+                .and_then(|s| s.split('\'').next())
+                .or_else(|| msg.starts_with("algorithm '").then_some("algorithm"));
+            let loc = match param {
+                Some(name) => serde_json::json!(["query", name]),
+                None => serde_json::json!(["query"]),
+            };
+            let body = serde_json::json!({ "detail": [{ "type": "value_error", "loc": loc, "msg": msg }] }).to_string();
+            return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body), "application/json"));
+        }
+        if !(segs.get(1) == Some(&"point") && msg.contains("'expression'")) {
+            #[cfg(feature = "pgstac")]
+            return Some(pgstac::bad_request(msg));
+            #[cfg(not(feature = "pgstac"))]
+            return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+        }
+    }
+
+    // pgSTAC search/collection routes perform their own pixel_selection and algorithm checks.
+    if matches!(segs.first(), Some(&("searches" | "collections"))) {
+        return None;
+    }
+
+    let supports_ps = route_supports_pixel_selection(segs)
+        || (pq.has_temporal_windows() && matches!(segs, ["mosaicjson" | "mosaic", "point", _] | ["mosaic", _, "point", _]));
+    if pq.keys.iter().any(|k| matches!(k.as_str(), "pixel_selection" | "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d"))
+        && !supports_ps
+    {
+        return Some(json_error_resp(
+            StatusCode::BAD_REQUEST,
+            "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+        ));
+    }
+    let all_ps = [Some(pq.pixel_selection), pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
+    if pq.keys.iter().any(|k| k == "quality_expr") {
+        if !supports_ps {
+            return Some(json_error_resp(
+                StatusCode::BAD_REQUEST,
+                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+            ));
+        }
+        if !all_ps.into_iter().flatten().any(Selection::accepts_quality_expr) {
+            return Some(json_error_resp(
+                StatusCode::BAD_REQUEST,
+                &format!("quality_expr requires pixel_selection=quality_high or quality_low (got {})", pq.pixel_selection.name()),
+            ));
+        }
+    } else if supports_ps && all_ps.into_iter().flatten().any(Selection::requires_quality_expr) {
+        return Some(json_error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
+        ));
+    }
+
+    if route_applies_algorithm(segs) {
+        if let Some(input) = &pq.algorithm_params_unread {
+            let body = serde_json::json!({"detail": [{
+                "type": "value_error", "loc": ["query", "algorithm_params"],
+                "msg": "Value error, invalid JSON content", "input": input,
+            }]});
+            return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body.to_string()), "application/json"));
+        }
+        if let Some(msg) = pq.algorithm_error.as_deref() {
+            return Some(json_error_resp(StatusCode::BAD_REQUEST, msg));
+        }
+    }
+
+    None
+}
+
+fn method_not_allowed_or_not_found(path: &str, segs: &[&str]) -> Resp {
+    if matches!(
+        path,
+        "/" | "/index.html" | "/healthz" | "/readyz" | "/metrics" | "/conformance" | "/conformance/"
+            | "/openapi.json" | "/api" | "/docs" | "/api.html"
+    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
+    {
+        let norm = normalize_mosaic_segs(segs);
+        let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
+            "POST"
+        } else if matches!(norm.as_ref(), ["mosaicjson" | "mosaic", "statistics"]) {
+            "GET, POST, HEAD"
+        } else {
+            "GET, HEAD"
+        };
+        return method_not_allowed_resp(allow);
+    }
+
+    json_error_resp(StatusCode::NOT_FOUND, path)
+}
+
+async fn dispatch_family_route<B>(
+    req_ctx: RequestCtx<'_>,
+    method: Method,
+    segs: &[&str],
+    pq: ParsedQuery,
+    req_family: query::FamilyParams,
+    stac_ctx: stac::StacContext<'_>,
+    req: Request<B>,
+) -> Resp
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    match (segs.first().copied(), req_family) {
+        (Some("searches" | "collections"), _) => {
+            #[cfg(feature = "pgstac")]
+            {
+                let list = matches!(segs, ["searches"] | ["searches", "" | "list"]);
+                let is_get = method == Method::GET;
+                let mut resp = Box::pin(pgstac::handle(req_ctx, method, segs, pq, req)).await;
+                if list && is_get && resp.status() == StatusCode::OK {
+                    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                if is_get && !list { pgstac_cacheable(resp, &Method::GET) } else { resp }
+            }
+            #[cfg(not(feature = "pgstac"))]
+            json_error_resp(
+                StatusCode::NOT_IMPLEMENTED,
+                "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
+            )
+        }
+        (Some("mosaicjson" | "mosaic"), _) => {
+            Box::pin(mosaicjson::handle(req_ctx, method, segs, pq, req)).await
+        }
+        (Some("tiles"), _) if method == Method::GET && segs.len() == 5 => {
+            handle_registered_tile(req_ctx.engine, req_ctx.path, req_ctx.raw_query, segs, &pq, req_ctx.if_none_match).await
+        }
+        (Some("colorMaps" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
+            handle_catalog_route(req_ctx, segs, &pq, &req)
+        }
+        (Some("stac"), _) => {
+            Box::pin(stac::handle(req_ctx, method, &segs[1..], pq, stac_ctx, req)).await
+        }
+        (Some("zarr"), query::FamilyParams::Zarr(zp)) => {
+            Box::pin(zarr::handle(req_ctx, method, &segs[1..], pq, *zp, req)).await
+        }
+        (Some("pmtiles"), query::FamilyParams::PmTiles(pp)) => {
+            Box::pin(pmtiles::handle(req_ctx, method, &segs[1..], pq, pp, req)).await
+        }
+        (Some("cog"), _) => {
+            Box::pin(cog::handle(req_ctx, method, &segs[1..], pq, req)).await
+        }
+        _ => method_not_allowed_or_not_found(req_ctx.path, segs),
+    }
+}
+
 pub(super) async fn handle_request_inner<B>(
     engine: Arc<TileEngine>,
     req: Request<B>,
@@ -263,87 +633,8 @@ where
     let path = uri.path();
     let raw_query_orig = uri.query().unwrap_or("");
 
-    if method == Method::OPTIONS {
-        let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
-        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, HEAD, OPTIONS"));
-        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, If-None-Match, Authorization, X-Request-Id"));
+    if let Some(resp) = handle_control_plane(&engine, &method, path, raw_query_orig, &req).await {
         return Ok(resp);
-    }
-
-    if method == Method::GET {
-        match path {
-            "/healthz" => return Ok(plain_resp(StatusCode::OK, Bytes::from_static(b"ok"), "text/plain")),
-            "/readyz" => {
-                #[cfg(feature = "pgstac")]
-                if let Some(pg) = engine.pgstac() {
-                    match tokio::time::timeout(std::time::Duration::from_secs(3), pg.version()).await {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            tracing::warn!(error = %e, "readiness check failed: pgSTAC unreachable");
-                            return Ok(no_store_text(StatusCode::SERVICE_UNAVAILABLE, b"not ready: pgSTAC unreachable"));
-                        }
-                        Err(_) => {
-                            tracing::warn!("readiness check failed: pgSTAC timed out");
-                            return Ok(no_store_text(StatusCode::SERVICE_UNAVAILABLE, b"not ready: pgSTAC timed out"));
-                        }
-                    }
-                }
-                return Ok(no_store_text(StatusCode::OK, b"ok"));
-            }
-            "/conformance" | "/conformance/" => {
-                return Ok(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
-            }
-            "/" | "/index.html" => {
-                let (host, forwarded_prefix) = extract_host_and_prefix(&req);
-                let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
-                return Ok(render_landing_response(path, raw_query_orig, &host, &forwarded_prefix, accept));
-            }
-            "/openapi.json" | "/api" => {
-                let ct = if path == "/api" { "application/vnd.oai.openapi+json;version=3.1" } else { "application/json" };
-                #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
-                let mut body = crate::openapi::openapi_json_bytes();
-                #[cfg(feature = "pgstac")]
-                if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
-                    && let (Some(paths), serde_json::Value::Object(extra)) = (spec["paths"].as_object_mut(), pgstac::openapi_paths())
-                {
-                    paths.extend(extra);
-                    body = Bytes::from(spec.to_string());
-                }
-                return Ok(plain_resp(StatusCode::OK, body, ct));
-            }
-            "/docs" | "/api.html" => {
-                let (_, forwarded_prefix) = extract_host_and_prefix(&req);
-                let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
-                let html = format!(
-                    "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
-                     <link rel=\"stylesheet\" href=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui.css\"/>\n\
-                     </head><body><div id=\"swagger-ui\"></div>\n\
-                     <script src=\"https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>\n\
-                     <script>SwaggerUIBundle({{url:{spec_url_js},dom_id:'#swagger-ui'}});</script>\n\
-                     </body></html>"
-                );
-                return Ok(plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8"));
-            }
-            "/stats" => return Ok(plain_resp(StatusCode::OK, Bytes::from(metrics::render_stats_json(&engine)), "application/json")),
-            "/metrics" => return Ok(plain_resp(StatusCode::OK, Bytes::from(metrics::render_prometheus_metrics(&engine)), "text/plain; version=0.0.4; charset=utf-8")),
-            _ => {}
-        }
-    }
-
-    if method == Method::POST && path == "/admin/clear-cache" {
-        engine.store.clear_open_uris();
-        engine.store.cache.clear();
-        engine.store.raw_cache.clear();
-        engine.tile_cache.clear();
-        engine.auto_rescale_cache.clear();
-        engine.clear_gpu_caches();
-        engine.stac_cache.clear();
-        engine.mosaicjson_cache.clear();
-        zarr::clear_zarr_cache();
-        pmtiles::clear_pmtiles_cache();
-        #[cfg(feature = "pgstac")]
-        if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
-        return Ok(plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain"));
     }
 
     #[cfg(feature = "pgstac")]
@@ -383,246 +674,34 @@ where
     #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
     let mut stac_prefix: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed("stac");
     #[cfg(feature = "pgstac")]
-    let item_preview: Option<String>;
+    let item_preview_holder: Option<String>;
     #[cfg(feature = "pgstac")]
-    let item_rest: Option<Vec<&str>> = match segs.as_slice() {
-        ["collections", c, "items", i, rest @ ..] if !rest.is_empty() => {
-            let ctx = pgstac::Ctx::from_request(req_ctx);
-            if method == Method::POST && rest == ["statistics"] {
-                let body = match read_limited_body(req.into_body()).await {
-                    Ok(body) => body,
-                    Err(e) => return Ok(pgstac::engine_error(&e)),
-                };
-                return Ok(match Box::pin(pgstac::item_route(&ctx, &method, c, i, rest, &pq, Some(body))).await {
-                    pgstac::ItemRoute::Done(resp) => resp,
-                    pgstac::ItemRoute::Stac(..) => pgstac::bad_request("an item's statistics of a posted feature are worked out from the item alone".into()),
-                });
+    let (req, segs) = match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
+        PgStacItemOutcome::Done(resp) => return Ok(resp),
+        PgStacItemOutcome::Continue(req) => (req, segs),
+        PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
+            pgstac_item = Some(item);
+            pgstac_item_extent = extent;
+            stac_prefix = std::borrow::Cow::Owned(prefix);
+            item_preview_holder = item_preview;
+            let mut as_stac = vec!["stac"];
+            match &item_preview_holder {
+                Some(preview) => as_stac.push(preview.as_str()),
+                None => as_stac.extend_from_slice(&segs[4..]),
             }
-            match Box::pin(pgstac::item_route(&ctx, &method, c, i, rest, &pq, None)).await {
-                pgstac::ItemRoute::Done(resp) => return Ok(pgstac_cacheable(resp, &method)),
-                pgstac::ItemRoute::Stac(item, extent) => {
-                    pgstac_item = Some(item);
-                    pgstac_item_extent = extent;
-                    pq.keys.retain(|k| k != "pixel_selection" && !pgstac::item_passes_over(&method, rest, k));
-                    pq.errors.retain(|e| !e.starts_with("unsupported pixel_selection") && !pgstac::item_passes_over_error(&method, rest, e));
-                    if pgstac::item_passes_over(&method, rest, "algorithm") {
-                        (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
-                    }
-                    pq.pixel_selection = Selection::First;
-                    match pgstac::item_asset_options(rest, raw_query) {
-                        Err(resp) => return Ok(resp),
-                        Ok(Some((per_asset, own))) => {
-                            pq.bidx = own;
-                            pq.asset_bidx = per_asset;
-                            pq.forget_asset_entries();
-                        }
-                        Ok(None) => {}
-                    }
-                    let pairs = pgstac::query_pairs(raw_query);
-                    let has_asset_math = pgstac::asset_math_asked(&pairs);
-                    if (pgstac::item_preview_route(rest) || matches!(rest, ["statistics"]))
-                        && pq.asset_entries.iter().any(|e| e.listed)
-                    {
-                        pq.asset_entries.retain(|e| e.listed);
-                        pq.assets = pq.asset_entries.iter().map(|e| e.name.clone()).collect();
-                    }
-                    if matches!(rest, ["point", _]) && has_asset_math {
-                        pgstac::point_asset_math_reads(&mut pq, raw_query);
-                    }
-                    if matches!(rest, ["point", _]) && pq.expr_raw.take().is_some() {
-                        pq.bidx.clear();
-                    }
-                    stac_prefix = std::borrow::Cow::Owned(format!("collections/{c}/items/{i}"));
-                    let mut as_stac = vec!["stac"];
-                    item_preview = pgstac::item_preview_by_query(rest, &mut pq);
-                    match &item_preview {
-                        Some(preview) => as_stac.push(preview),
-                        None => as_stac.extend_from_slice(rest),
-                    }
-                    Some(as_stac)
-                }
-            }
+            (req, as_stac)
         }
-        _ => None,
     };
-    #[cfg(feature = "pgstac")]
-    let segs = item_rest.unwrap_or(segs);
 
-    if let Err(msg) = validate_query(&segs, &pq) {
-        if pgstac_item.is_none() {
-            let param = msg
-                .strip_prefix("invalid query parameter '")
-                .or_else(|| msg.strip_prefix("invalid parameter '"))
-                .and_then(|s| s.split('\'').next())
-                .or_else(|| msg.starts_with("algorithm '").then_some("algorithm"));
-            let loc = match param {
-                Some(name) => serde_json::json!(["query", name]),
-                None => serde_json::json!(["query"]),
-            };
-            let body = serde_json::json!({ "detail": [{ "type": "value_error", "loc": loc, "msg": msg }] }).to_string();
-            return Ok(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body), "application/json"));
-        }
-        if !(segs.get(1) == Some(&"point") && msg.contains("'expression'")) {
-            #[cfg(feature = "pgstac")]
-            return Ok(pgstac::bad_request(msg));
-            #[cfg(not(feature = "pgstac"))]
-            return Ok(json_error_resp(StatusCode::BAD_REQUEST, &msg));
-        }
+    if let Some(resp) = validate_request_query(&segs, &pq, pgstac_item.is_some()) {
+        return Ok(resp);
     }
 
-    if matches!(segs.first(), Some(&("searches" | "collections"))) {
+    let stac_ctx = stac::StacContext {
+        prefix: stac_prefix.as_ref(),
+        pgstac_item,
         #[cfg(feature = "pgstac")]
-        {
-            let list = matches!(segs[..], ["searches"] | ["searches", "" | "list"]);
-            let is_get = method == Method::GET;
-            let mut resp = Box::pin(pgstac::handle(req_ctx, method, &segs, pq, req)).await;
-            if list && is_get && resp.status() == StatusCode::OK {
-                resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            }
-            return Ok(if is_get && !list { pgstac_cacheable(resp, &Method::GET) } else { resp });
-        }
-        #[cfg(not(feature = "pgstac"))]
-        return Ok(json_error_resp(
-            StatusCode::NOT_IMPLEMENTED,
-            "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
-        ));
-    }
-
-    let supports_ps = route_supports_pixel_selection(&segs)
-        || (pq.has_temporal_windows() && matches!(segs.as_slice(), ["mosaicjson" | "mosaic", "point", _] | ["mosaic", _, "point", _]));
-    if pq.keys.iter().any(|k| matches!(k.as_str(), "pixel_selection" | "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d"))
-        && !supports_ps
-    {
-        return Ok(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
-        ));
-    }
-    let all_ps = [Some(pq.pixel_selection), pq.pixel_selection_a, pq.pixel_selection_b, pq.pixel_selection_c, pq.pixel_selection_d];
-    if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !supports_ps {
-            return Ok(json_error_resp(
-                StatusCode::BAD_REQUEST,
-                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
-            ));
-        }
-        if !all_ps.into_iter().flatten().any(Selection::accepts_quality_expr) {
-            return Ok(json_error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!("quality_expr requires pixel_selection=quality_high or quality_low (got {})", pq.pixel_selection.name()),
-            ));
-        }
-    } else if supports_ps && all_ps.into_iter().flatten().any(Selection::requires_quality_expr) {
-        return Ok(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            &format!("pixel_selection={} requires ?quality_expr=...", pq.pixel_selection.name()),
-        ));
-    }
-
-    if route_applies_algorithm(&segs) {
-        if let Some(input) = &pq.algorithm_params_unread {
-            let body = serde_json::json!({"detail": [{
-                "type": "value_error", "loc": ["query", "algorithm_params"],
-                "msg": "Value error, invalid JSON content", "input": input,
-            }]});
-            return Ok(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body.to_string()), "application/json"));
-        }
-        if let Some(msg) = pq.algorithm_error.as_deref() {
-            return Ok(json_error_resp(StatusCode::BAD_REQUEST, msg));
-        }
-    }
-
-    if matches!(segs.first(), Some(&("mosaicjson" | "mosaic"))) {
-        return Ok(Box::pin(mosaicjson::handle(req_ctx, method, &segs, pq, req)).await);
-    }
-
-    if method == Method::GET && segs.first() == Some(&"tiles") && segs.len() == 5 {
-        return Ok(handle_registered_tile(&engine, path, raw_query, &segs, &pq, if_none_match).await);
-    }
-
-    if method == Method::GET && segs.first() == Some(&"colorMaps") {
-        let res = match segs.as_slice() {
-            ["colorMaps"] => Ok((Bytes::from(list_colormaps_json(host).to_string()), "application/json")),
-            ["colorMaps", id] => {
-                let fmt = pq.format_param.as_deref().or_else(|| {
-                    req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).and_then(html::negotiate_colormap_accept)
-                });
-                match fmt {
-                    None | Some("json" | "html") => {
-                        get_colormap_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
-                    }
-                    Some(f) => match f {
-                        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-                        "png" => Ok((OutputFormat::Png, "image/png")),
-                        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
-                        "webp" => Ok((OutputFormat::Webp { quality: pq.webp_quality }, "image/webp")),
-                        other => Err(EngineError::BadRequest(format!(
-                            "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
-                        ))),
-                    }
-                    .and_then(|(of, ct)| {
-                        get_colormap_image(id, of, pq.orientation_vertical, pq.width, pq.height).map(|b| (b, ct))
-                    }),
-                }
-            }
-            _ => Err(EngineError::NotFound(path.to_string())),
-        };
-        return Ok(to_http_response(&engine, res, if_none_match));
-    }
-
-    if method == Method::GET && segs.first() == Some(&"tileMatrixSets") {
-        let res = match segs.as_slice() {
-            ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(host).to_string()), "application/json")),
-            ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-            _ => Err(EngineError::NotFound(path.to_string())),
-        };
-        return Ok(to_http_response(&engine, res, if_none_match));
-    }
-
-    if method == Method::GET && segs.first() == Some(&"algorithms") {
-        let res = match segs.as_slice() {
-            ["algorithms"] => Ok((Bytes::from(list_algorithms_json(host).to_string()), "application/json")),
-            ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-            _ => Err(EngineError::NotFound(path.to_string())),
-        };
-        return Ok(to_http_response(&engine, res, if_none_match));
-    }
-
-    if segs.first() == Some(&"stac") {
-        let stac_ctx = stac::StacContext {
-            prefix: stac_prefix.as_ref(),
-            pgstac_item,
-            #[cfg(feature = "pgstac")]
-            pgstac_item_extent,
-        };
-        return Ok(Box::pin(stac::handle(req_ctx, method, &segs[1..], pq, stac_ctx, req)).await);
-    }
-    if let query::FamilyParams::Zarr(zp) = req_family {
-        return Ok(Box::pin(zarr::handle(req_ctx, method, &segs[1..], pq, *zp, req)).await);
-    }
-    if let query::FamilyParams::PmTiles(pp) = req_family {
-        return Ok(Box::pin(pmtiles::handle(req_ctx, method, &segs[1..], pq, pp, req)).await);
-    }
-    if segs.first() == Some(&"cog") {
-        return Ok(Box::pin(cog::handle(req_ctx, method, &segs[1..], pq, req)).await);
-    }
-
-    if matches!(
-        path,
-        "/" | "/index.html" | "/healthz" | "/readyz" | "/metrics" | "/conformance" | "/conformance/"
-            | "/openapi.json" | "/api" | "/docs" | "/api.html"
-    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
-    {
-        let norm = normalize_mosaic_segs(segs.as_slice());
-        let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
-            "POST"
-        } else if matches!(norm.as_ref(), ["mosaicjson" | "mosaic", "statistics"]) {
-            "GET, POST, HEAD"
-        } else {
-            "GET, HEAD"
-        };
-        return Ok(method_not_allowed_resp(allow));
-    }
-
-    Ok(json_error_resp(StatusCode::NOT_FOUND, path))
+        pgstac_item_extent,
+    };
+    Ok(dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await)
 }
