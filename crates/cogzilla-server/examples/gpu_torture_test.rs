@@ -19,10 +19,9 @@ use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
-use cogzilla_server::stats::{
-    PolygonMask, StatsOptions, render_wgs84_bbox, render_wgs84_bbox_stats,
-};
-use cogzilla_server::zonal::compute_native_exact_polygon_stats;
+use cogzilla_server::stats::{PolygonMask, StatsOptions};
+use cogzilla_tiler::bbox::{render_wgs84_bbox, render_wgs84_bbox_stats};
+use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
 fn build_cog_bytes(w: u32, h: u32, all_nan: bool, seed: f32) -> Vec<u8> {
     let tw: u32 = 512.min(w);
@@ -222,8 +221,7 @@ async fn main() {
         };
 
         for &(ew, eh) in &[(1u32, 1u32), (1, 4096), (4096, 1), (333, 777), (17, 19)] {
-            let b = render_wgs84_bbox(
-                &engine,
+            let b = render_wgs84_bbox(&engine.tiler,
                 &main_cogs,
                 sub_bbox,
                 ew,
@@ -246,8 +244,7 @@ async fn main() {
             .expect("degenerate bbox JPEG ok");
             assert!(b.starts_with(&[0xff, 0xd8]), "valid JFIF for {ew}x{eh}");
 
-            let j = render_wgs84_bbox_stats(
-                &engine,
+            let j = render_wgs84_bbox_stats(&engine.tiler,
                 &nan_cogs,
                 sub_bbox,
                 ew,
@@ -550,8 +547,7 @@ async fn main() {
             hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox(
-                        &eng,
+                    let b = render_wgs84_bbox(&eng.tiler,
                         &cogs,
                         sub_bbox,
                         4096,
@@ -604,8 +600,7 @@ async fn main() {
                     ..StatsOptions::default()
                 };
                 while Instant::now() < deadline {
-                    let j = compute_native_exact_polygon_stats(
-                        &eng, &cog, &crs, &pm, 2048, false, None, &opts,
+                    let j = compute_native_exact_polygon_stats(&eng.tiler, &cog, &crs, &pm, 2048, false, None, &opts,
                     )
                     .await
                     .expect("chaos zonal ok")
@@ -731,8 +726,7 @@ async fn main() {
             big_hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox(
-                        &eng,
+                    let b = render_wgs84_bbox(&eng.tiler,
                         &cogs,
                         sub_bbox,
                         4096,

@@ -39,10 +39,8 @@ use super::{
 };
 use crate::engine::{BandRequest, EngineError, MOSAIC_SCENES_AHEAD, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
-use crate::stats::{
-    PolygonMask, build_map_html, encode_rgba_output_colour, query_point, render_crs_bbox,
-    render_wgs84_bbox,
-};
+use cogzilla_tiler::bbox::{render_crs_bbox, render_wgs84_bbox};
+use crate::stats::{PolygonMask, build_map_html, encode_rgba_output_colour, query_point};
 
 mod algorithms;
 mod bitemporal;

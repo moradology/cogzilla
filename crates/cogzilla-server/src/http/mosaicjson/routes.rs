@@ -551,7 +551,7 @@ async fn handle_tile_assets(
         let b = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, 256);
         query_scenes_3857(&mosaic, b, pq, None).await?
     } else {
-        let tms_def = crate::tms::lookup_tms(tms)
+        let tms_def = cogzilla_tms::lookup_tms(tms)
             .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
         let tb = tms_def.tile_bounds(z, x, y, pq.buffer, 256).ok_or_else(|| {
             EngineError::NotFound(format!(
@@ -702,7 +702,7 @@ pub(super) async fn handle_mosaic_get(
             Ok((Bytes::from(body), "application/json"))
         }
         ["tiles", tms] => {
-            let tms_def = crate::tms::lookup_tms(tms)
+            let tms_def = cogzilla_tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
                 Some(m) => (
@@ -738,7 +738,7 @@ pub(super) async fn handle_mosaic_get(
         [_, "WMTSCapabilities.xml"] | ["WMTSCapabilities.xml"] => {
             let explicit_tms = (sub.len() == 2).then_some(sub[0]);
             if let Some(tms) = explicit_tms
-                && crate::tms::lookup_tms(tms).is_none()
+                && cogzilla_tms::lookup_tms(tms).is_none()
             {
                 return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
             }
@@ -773,7 +773,7 @@ pub(super) async fn handle_mosaic_get(
                 )
             } else {
                 let entries: Vec<(&str, u8, u8)> =
-                    crate::tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
+                    cogzilla_tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
                 build_wmts_capabilities_multi(
                     host, &prefix, &entries, None, title, bounds, fmt, scale, &tile_q, raw_query,
                     pq.use_epsg,

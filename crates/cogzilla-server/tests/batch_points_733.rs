@@ -11,7 +11,7 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_server::engine::TileEngine;
 use cogzilla_server::http::handle_request;
-use cogzilla_server::stats::point_batch::{
+use cogzilla_tiler::point_batch::{
     morton2d, normalize_batch_coords, sample_cog_points_at_ifd,
 };
 use http_body_util::{BodyExt, Full};
@@ -387,8 +387,7 @@ async fn planar_rgb_dedups_band_blocks_and_wide_dtypes_preserve_f64_precision() 
     ];
 
     // Sampling 1 band of a PlanarConfig=Planar RGB COG should fetch <= 1/3 the blocks of all 3 bands!
-    let all_3 = sample_cog_points_at_ifd(
-        &engine,
+    let all_3 = sample_cog_points_at_ifd(&engine.tiler,
         &cog,
         0,
         &pts,
@@ -400,8 +399,7 @@ async fn planar_rgb_dedups_band_blocks_and_wide_dtypes_preserve_f64_precision() 
     )
     .await
     .unwrap();
-    let only_b2 = sample_cog_points_at_ifd(
-        &engine,
+    let only_b2 = sample_cog_points_at_ifd(&engine.tiler,
         &cog,
         0,
         &pts,

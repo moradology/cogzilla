@@ -94,7 +94,7 @@ impl Window {
                         || engine_gathers_too_little(&crs, &cog, resample, request.tile.z)
                     {
                         let full = cog.index.full_res();
-                        let wanted = TileEngine::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+                        let wanted = cogzilla_tiler::mosaic::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
                         let (w, s, e, n) = tile_bounds_3857(request.tile);
                         let side = request.tile_size as usize;
                         if wanted.len() * side * side > max_values {
@@ -111,13 +111,13 @@ impl Window {
                         };
                         return Ok((in_raster_type(planes, full.sample_type, request.unscale), full.sample_type));
                     }
-                    let (planes, sample_type) = engine.raster_planes(href, bands_1based, request, resampling, reproject, nodata).await?;
+                    let (planes, sample_type) = raster_planes(engine, href, bands_1based, request, resampling, reproject, nodata).await?;
                     return Ok((in_raster_type(planes, sample_type, request.unscale), sample_type));
                 };
                 // The way GDAL's warp reads a tile: from the overview it would pick for
                 // the tile's span at the raster's own resolution.
                 let full = cog.index.full_res();
-                let wanted = TileEngine::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+                let wanted = cogzilla_tiler::mosaic::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
                 let (w, s, e, n) = tile_bounds_3857(request.tile);
                 let side = request.tile_size as usize;
                 if wanted.len() * side * side > max_values {
@@ -146,7 +146,7 @@ impl Window {
         let cog = engine.store.open_uri(href).await.map(|c| engine.store.with_nodata(&c, nodata))?;
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
-        let wanted = TileEngine::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+        let wanted = cogzilla_tiler::mosaic::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
         let pixels = self.pixels();
         // Known from the header alone, so nothing is read of an image too large to hold.
         if wanted.len() * pixels > max_values {
@@ -602,4 +602,50 @@ impl PlanesTile {
         encode_picture(rgba, width, height, formula, Some(asked), look.jpeg_quality, look.return_mask, grey)
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn raster_planes(
+    engine: &TileEngine,
+    uri: &str,
+    bands_1based: &[u16],
+    req: &crate::engine::TileRequest,
+    resampling: ResampleMode,
+    reproject: ResampleMode,
+    nodata: Option<f32>,
+) -> Result<(Vec<Vec<f32>>, cogzilla_raster::SampleType), EngineError> {
+    let cog = engine.store.with_nodata(&engine.store.open_uri(uri).await?, nodata);
+    let full = cog.index.full_res();
+    let sample_type = full.sample_type;
+    let wanted =
+        cogzilla_tiler::mosaic::wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
+    let mut one = req.clone();
+    one.format = OutputFormat::RawF32;
+    one.resample = match engine.get_or_build_crs(&cog)? {
+        cogzilla_proj::CrsModel::Epsg3857 => resampling,
+        _ => reproject,
+    };
+    let pixels = (req.tile_size as usize).pow(2);
+    let mut planes = Vec::with_capacity(wanted.len());
+    for band in &wanted {
+        one.bands = BandRequest::Single {
+            band_1based: *band,
+            rescale: (0.0, 255.0),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+        };
+        let values = engine.render_tile(&cog, &one).await?;
+        if values.len() != pixels * 4 {
+            return Err(EngineError::BadRequest(
+                "unexpected plane size from the renderer".into(),
+            ));
+        }
+        planes.push(
+            values
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                .collect(),
+        );
+    }
+    Ok((planes, sample_type))
+}
+
 

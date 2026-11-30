@@ -4,7 +4,7 @@ use bytes::Bytes;
 use cogzilla_kernel::OutputFormat;
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::render_crs_bbox_with_ortho;
+use cogzilla_tiler::bbox::render_crs_bbox_with_ortho;
 
 use super::{
     ParsedQuery, apply_unscale_cogs, data_band_count, geotiff_render_format, open_query_urls,
@@ -264,8 +264,7 @@ pub(super) async fn handle_cog_wms(
             let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let data = render_crs_bbox_with_ortho(
-                engine,
+            let data = render_crs_bbox_with_ortho(&engine.tiler,
                 &cogs,
                 bbox,
                 &dst_crs,

@@ -95,7 +95,7 @@ where
                         )
                     })
                     .collect();
-                let stats = crate::zonal::compute_exact_grid_polygon_stats_in_crs(
+                let stats = cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
                     &plane_refs,
                     bbox,
                     &CrsModel::Geographic,
@@ -162,8 +162,7 @@ where
                 .unwrap_or_else(|| format!("b{}", b + 1));
             map.insert(
                 format!("b{}", b + 1),
-                compute_f32_band_stats_with_engine(
-                    engine,
+                compute_f32_band_stats_with_context(&engine.tiler,
                     &comp.selected.values[b * n_px..(b + 1) * n_px],
                     &desc,
                     &stats_opts,

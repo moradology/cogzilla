@@ -306,8 +306,7 @@ where
                             | BandRequest::Speckle { .. }
                     )
                 {
-                    let stat = render_wgs84_bbox_stats_with_ortho(
-                        &eng,
+                    let stat = render_wgs84_bbox_stats_with_ortho(&eng.tiler,
                         cogs_c,
                         poly_bbox,
                         out_w,
@@ -371,8 +370,7 @@ where
                     && !ortho_c.is_explicitly_requested()
                     && let Some(ref cogs_c) = cogs_opt_c
                     && cogs_c.iter().all(|c| c.index.has_geo_transform)
-                    && let Some(exact) = crate::zonal::compute_native_exact_multi_cog_expr_stats(
-                        &eng,
+                    && let Some(exact) = cogzilla_tiler::zonal_ext::compute_native_exact_multi_cog_expr_stats(&eng.tiler,
                         cogs_c,
                         slots_c.as_deref(),
                         &mask,
@@ -475,7 +473,7 @@ where
                     .iter()
                     .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
                     .collect();
-                return Ok(crate::zonal::compute_exact_grid_polygon_stats_in_crs(
+                return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
                     &plane_refs,
                     eval_bbox,
                     &eval_crs,

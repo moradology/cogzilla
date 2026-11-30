@@ -574,6 +574,31 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
+    if cogs.len() > 1 && !crate::multi_cog::cogs_share_base_grid(cogs) {
+        return Box::pin(
+            crate::stac::multi_asset::render_mixed_grid_bbox_with_ortho(
+                engine,
+                cogs,
+                bbox,
+                dst_crs,
+                native_preview,
+                width as usize,
+                height as usize,
+                poly_mask,
+                bands,
+                resample,
+                format,
+                nodata_override,
+                custom_lut,
+                color_formula,
+                return_mask,
+                unscale,
+                None,
+                ortho,
+            ),
+        )
+        .await;
+    }
     match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,

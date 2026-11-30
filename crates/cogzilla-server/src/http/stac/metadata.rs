@@ -153,7 +153,7 @@ pub(super) async fn handle_tileset(
     tms: &str,
     raw_query: &str,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let tms_def = crate::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let bounds = load_optional_bounds(engine, stac_source, pq).await?;
     let body = build_ogc_tileset_json(
@@ -184,9 +184,9 @@ pub(super) async fn handle_tilejson(
         resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), None, false).await?;
     let assets = raw.resolved.as_polymorphic();
     let mut tj = match &assets[0] {
-        StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(engine, cog, host, tms, raw_query, &ortho)?,
+        StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
         StacRasterAsset::Zarr(z) => {
-            let tms_def = crate::tms::lookup_tms(tms)
+            let tms_def = cogzilla_tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
             let wgs = z.wgs84_bounds;
@@ -302,7 +302,7 @@ pub(super) async fn handle_wmts(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
     if let Some(tms) = explicit_tms
-        && crate::tms::lookup_tms(tms).is_none()
+        && cogzilla_tms::lookup_tms(tms).is_none()
     {
         return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
     }
@@ -322,9 +322,9 @@ pub(super) async fn handle_wmts(
     let scale = pq.tile_scale.unwrap_or(1);
     let tile_q = filter_tile_template_query(raw_query);
     let xml = if let Some(tms) = explicit_tms {
-        let (def_min, def_max) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
+        let (def_min, def_max) = if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
             asset_zoom_range(engine, &assets[0], tms_def, &ortho)?
-        } else if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad") {
+        } else if let Some(tms_def) = cogzilla_tms::lookup_tms("WebMercatorQuad") {
             asset_zoom_range(engine, &assets[0], tms_def, &ortho)?
         } else {
             (0, 24)
@@ -335,8 +335,8 @@ pub(super) async fn handle_wmts(
             pq.use_epsg,
         )
     } else {
-        let mut entries: Vec<(&str, u8, u8)> = Vec::with_capacity(crate::tms::ALL_TMS.len());
-        for t in crate::tms::ALL_TMS {
+        let mut entries: Vec<(&str, u8, u8)> = Vec::with_capacity(cogzilla_tms::ALL_TMS.len());
+        for t in cogzilla_tms::ALL_TMS {
             let (dmin, dmax) = asset_zoom_range(engine, &assets[0], t, &ortho)?;
             let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
             entries.push((t.id, z0, z1));

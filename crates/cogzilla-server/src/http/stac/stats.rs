@@ -61,7 +61,7 @@ pub(super) fn raw_f32_planes_to_stats_map(
         };
         map.insert(
             format!("b{}", b + 1),
-            compute_f32_band_stats_with_engine(engine, &plane, &desc, stats_opts),
+            compute_f32_band_stats_with_context(&engine.tiler, &plane, &desc, stats_opts),
         );
     }
     serde_json::Value::Object(map)
@@ -105,8 +105,7 @@ pub(super) async fn fanout_per_asset_stats(
                 StacRasterAsset::Cog(cog) => {
                     let nb = cog.index.full_res().samples_per_pixel as usize;
                     let st = if let Some(ref o) = ortho_i {
-                        compute_statistics_with_options_and_ortho(
-                            &eng,
+                        compute_statistics_with_options_and_ortho(&eng.tiler,
                             &cog,
                             max_size,
                             mask_c.as_deref(),
@@ -117,8 +116,7 @@ pub(super) async fn fanout_per_asset_stats(
                         )
                         .await?
                     } else {
-                        compute_statistics_with_options(
-                            &eng,
+                        compute_statistics_with_options(&eng.tiler,
                             &cog,
                             max_size,
                             mask_c.as_deref(),
@@ -338,8 +336,7 @@ pub(super) async fn handle_get_statistics(
         {
             let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
                 assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-            let stat = render_native_preview_stats(
-                engine,
+            let stat = render_native_preview_stats(&engine.tiler,
                 &cogs,
                 bbox,
                 out_w,
@@ -450,8 +447,7 @@ pub(super) async fn handle_get_statistics(
                 apply_unscale_cogs(&mut bands, &assets, slot_bands.as_deref());
             }
             let stat = if let Some(ref cogs) = cogs_fast {
-                render_native_preview_stats(
-                    engine,
+                render_native_preview_stats(&engine.tiler,
                     cogs,
                     bbox,
                     out_w,
@@ -491,7 +487,7 @@ pub(super) async fn handle_get_statistics(
                     .take(n_px)
                     .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
-                compute_f32_band_stats_with_engine(engine, &pixels, &desc, &stats_opts)
+                compute_f32_band_stats_with_context(&engine.tiler, &pixels, &desc, &stats_opts)
             };
             map.insert(format!("b{}", idx + 1), stat);
         }
@@ -692,7 +688,7 @@ async fn handle_get_statistics_multi_epoch(
             .collect();
         map.insert(
             format!("b{}", idx + 1),
-            compute_f32_band_stats_with_engine(engine, &pixels, &desc, &stats_opts),
+            compute_f32_band_stats_with_context(&engine.tiler, &pixels, &desc, &stats_opts),
         );
     }
     Ok((

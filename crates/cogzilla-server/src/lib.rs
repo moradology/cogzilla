@@ -8,8 +8,6 @@ pub mod openapi;
 pub mod stac;
 pub mod tile_cache;
 pub mod stats;
-pub mod tms;
-pub mod zonal;
 
 pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
 pub use config::{Config, ConfigWarning};

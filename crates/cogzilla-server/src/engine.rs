@@ -22,12 +22,9 @@ use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
 
 /// The most scenes of a mosaic that are read at once.
-pub const MOSAIC_SCENES_AHEAD: usize = 8;
+pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
-mod mosaic;
-pub(crate) mod multi_cog;
-
-pub(crate) use self::multi_cog::cogs_share_base_grid;
+pub(crate) use cogzilla_tiler::multi_cog::cogs_share_base_grid;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -114,6 +111,20 @@ impl From<cogzilla_zonal::ZonalError> for EngineError {
             cogzilla_zonal::ZonalError::Io(e) => EngineError::Io(e),
             cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
                 EngineError::PayloadTooLarge(err.to_string())
+            }
+            other => EngineError::BadRequest(other.to_string()),
+        }
+    }
+}
+
+impl From<cogzilla_tms::TmsError> for EngineError {
+    fn from(err: cogzilla_tms::TmsError) -> Self {
+        match err {
+            cogzilla_tms::TmsError::UnknownTileMatrixSet(id) => {
+                EngineError::NotFound(format!("unknown TileMatrixSet '{id}'"))
+            }
+            cogzilla_tms::TmsError::UnsupportedCrs { epsg, source } => {
+                EngineError::BadRequest(format!("unsupported TMS CRS EPSG:{epsg}: {source}"))
             }
             other => EngineError::BadRequest(other.to_string()),
         }
@@ -391,5 +402,36 @@ impl TileEngine {
             .into_iter()
             .map(|r| r.map_err(Into::into))
             .collect()
+    }
+
+    pub async fn render_mosaic_scenes(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        Box::pin(self.tiler.render_mosaic_scenes(scenes, req))
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn render_mosaic_scenes_ahead(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        ahead: usize,
+    ) -> Result<Bytes, EngineError> {
+        Box::pin(self.tiler.render_mosaic_scenes_ahead(scenes, req, ahead))
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn render_multi_cog_tile(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        Box::pin(self.tiler.render_multi_cog_tile(cogs, req))
+            .await
+            .map_err(Into::into)
     }
 }

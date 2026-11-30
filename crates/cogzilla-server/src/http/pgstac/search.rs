@@ -432,7 +432,7 @@ pub(super) async fn listed_items(
 }
 
 /// WGS84 GeoJSON polygon covering a tile in any built-in TileMatrixSet.
-pub(super) fn tms_tile_polygon(tms_def: &crate::tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {
+pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {
     let [min_x, min_y, max_x, max_y] =
         tms_def.tile_bounds_for_matrix(addr.matrix, addr.x, addr.y, 0.0, 256)?;
     if tms_def.epsg == 4326 {

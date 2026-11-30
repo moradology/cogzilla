@@ -524,9 +524,9 @@ pub(super) async fn resampled_planes(
             colormap: ColormapName::Grayscale,
         };
         let raw = if mercator {
-            crate::stats::render_mercator_bbox(engine, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale).await?
+            cogzilla_tiler::bbox::render_mercator_bbox(&engine.tiler, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale).await?
         } else {
-            render_wgs84_bbox(engine, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale).await?
+            render_wgs84_bbox(&engine.tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale).await?
         };
         if raw.len() != width * height * 4 {
             return Err(EngineError::BadRequest("unexpected array size from the renderer".into()));

@@ -322,7 +322,7 @@ pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y
 /// All thirteen built-in OGC TileMatrixSets are supported on pgSTAC mosaic routes.
 /// An unknown name returns TiTiler's `422` validation error.
 pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
-    if crate::tms::lookup_tms(tms).is_some() {
+    if cogzilla_tms::lookup_tms(tms).is_some() {
         Ok(())
     } else {
         Err(invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
@@ -859,13 +859,13 @@ pub(super) fn parse_zxy(zs: &str, xs: &str, y: u32) -> Result<Option<TileCoord>,
 
 #[derive(Clone, Copy)]
 pub(super) struct TmsTileAddr {
-    pub(super) matrix: &'static crate::tms::TileMatrixDef,
+    pub(super) matrix: &'static cogzilla_tms::TileMatrixDef,
     pub(super) x: u32,
     pub(super) y: u32,
 }
 
 pub(super) fn parse_tms_addr(
-    tms_def: &'static crate::tms::TmsDef,
+    tms_def: &'static cogzilla_tms::TmsDef,
     zs: &str,
     xs: &str,
     y: u32,

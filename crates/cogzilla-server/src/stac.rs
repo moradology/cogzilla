@@ -831,9 +831,9 @@ pub fn get_colormap_image(
 }
 
 pub fn list_tms_json(host: &str) -> serde_json::Value {
-    crate::tms::list_all_tms_json(host)
+    cogzilla_tms::list_all_tms_json(host)
 }
 
 pub fn get_tms_json(id: &str) -> Result<serde_json::Value, EngineError> {
-    crate::tms::get_tms_def_json(id)
+    cogzilla_tms::get_tms_def_json(id).map_err(Into::into)
 }

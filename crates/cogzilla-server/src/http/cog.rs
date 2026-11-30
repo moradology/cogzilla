@@ -38,7 +38,7 @@ where
         (Method::GET, ["info"]) => async {
             let ortho = pq.ortho_options();
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
-            let mut json = build_cog_info_with_ortho(&engine, &cogs[0], &ortho)?;
+            let mut json = build_cog_info_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
             if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
                 let wgs = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
                 let rep = reproject_wgs84_bounds(wgs, dst)?;
@@ -53,7 +53,7 @@ where
         (Method::GET, ["info.geojson"]) => async {
             let ortho = pq.ortho_options();
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
-            let mut json = build_cog_info_geojson_with_ortho(&engine, &cogs[0], &ortho)?;
+            let mut json = build_cog_info_geojson_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
             if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
                 let wgs = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)?;
                 let rep = reproject_wgs84_bounds(wgs, dst)?;
@@ -83,7 +83,7 @@ where
         (Method::GET, ["validate"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
             let url = pq.urls.first().map(String::as_str).unwrap_or("");
-            let json = build_cog_validate(&engine, &cogs[0], url, pq.strict)?;
+            let json = build_cog_validate(&engine.tiler, &cogs[0], url, pq.strict)?;
             Ok((Bytes::from(json.to_string()), "application/json"))
         }
         .await,
@@ -112,7 +112,7 @@ where
         // 5. GET /cog/tiles/{tileMatrixSetId}
         (Method::GET, ["tiles", tms]) => async {
             let ortho = pq.ortho_options();
-            let tms_def = crate::tms::lookup_tms(tms)
+            let tms_def = cogzilla_tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (bounds, minz, maxz) = if !pq.urls.is_empty() {
                 if let Some(cogs) =
@@ -162,7 +162,7 @@ where
                 parse_u8_like(zs),
                 parse_u32_like(xs),
                 parse_y_scale_ext(ys),
-            ) && let Some(vfmt) = crate::stats::contours::VectorTileFormat::from_ext(ext)
+            ) && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
             {
                 let cached = engine
                     .tile_cache
@@ -294,7 +294,7 @@ where
                         let cf = pq.parse_color_formula()?;
                         let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
                         let (data, bbox, epsg) = if tms != "WebMercatorQuad" {
-                            let tms_def = crate::tms::lookup_tms(tms).ok_or_else(|| {
+                            let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| {
                                 EngineError::BadRequest(format!("unsupported TMS '{tms}'"))
                             })?;
                             let bbox = tms_def
@@ -305,8 +305,7 @@ where
                                     ))
                                 })?;
                             let dst_crs = tms_def.crs_model()?;
-                            let d = render_crs_bbox_with_ortho(
-                                &engine,
+                            let d = render_crs_bbox_with_ortho(&engine.tiler,
                                 &cogs,
                                 bbox,
                                 &dst_crs,
@@ -333,8 +332,7 @@ where
                                 pq.buffer,
                                 treq.tile_size,
                             );
-                            let d = render_mercator_bbox_with_ortho(
-                                &engine,
+                            let d = render_mercator_bbox_with_ortho(&engine.tiler,
                                 &cogs,
                                 bbox_3857,
                                 out_dim,
@@ -372,7 +370,7 @@ where
                         let cf = pq.parse_color_formula()?;
                         let orig_format = treq.format;
                         treq.format = OutputFormat::RawRgba;
-                        let raw = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
+                        let raw = engine.tiler.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let dim = treq.tile_size as usize;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         if auto_fmt {
@@ -407,7 +405,7 @@ where
                             Ok((data, ct, auto_etag))
                         }
                     } else {
-                        let data = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
+                        let data = engine.tiler.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         let (out_bytes, out_ct) = finalize_image_output(
                             data,
@@ -439,7 +437,7 @@ where
         (Method::GET, [tms, "tilejson.json"]) => async {
             let ortho = pq.ortho_options();
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
-            let mut json = build_tilejson_with_ortho(&engine, &cogs[0], host, tms, raw_query, &ortho)?;
+            let mut json = build_tilejson_with_ortho(&engine.tiler, &cogs[0], host, tms, raw_query, &ortho)?;
             apply_tilejson_overrides(&mut json, &pq, host, "cog", tms, raw_query);
             Ok((Bytes::from(json.to_string()), "application/json"))
         }
@@ -448,7 +446,7 @@ where
             let ortho = pq.ortho_options();
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
             let mut json =
-                build_tilejson_with_ortho(&engine, &cogs[0], host, "WebMercatorQuad", raw_query, &ortho)?;
+                build_tilejson_with_ortho(&engine.tiler, &cogs[0], host, "WebMercatorQuad", raw_query, &ortho)?;
             apply_tilejson_overrides(&mut json, &pq, host, "cog", "WebMercatorQuad", raw_query);
             Ok((Bytes::from(json.to_string()), "application/json"))
         }
@@ -585,8 +583,7 @@ where
                 } else {
                     "area"
                 };
-                let stats_json = compute_statistics_with_options(
-                    &engine,
+                let stats_json = compute_statistics_with_options(&engine.tiler,
                     cog,
                     128,
                     None,
@@ -789,8 +786,7 @@ where
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg.unwrap_or(0));
-            let data = render_crs_bbox_with_ortho(
-                &engine, &cogs, out_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
+            let data = render_crs_bbox_with_ortho(&engine.tiler, &cogs, out_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
                 pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
             )
             .await?;
@@ -817,7 +813,7 @@ where
                 let ortho = pq.ortho_options();
                 let explicit_tms = (sub.len() == 2).then_some(sub[0]);
                 if let Some(tms) = explicit_tms
-                    && crate::tms::lookup_tms(tms).is_none()
+                    && cogzilla_tms::lookup_tms(tms).is_none()
                 {
                     return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
                 }
@@ -849,7 +845,7 @@ where
                         pq.use_epsg,
                     )
                 } else {
-                    let entries: Vec<(&str, u8, u8)> = crate::tms::ALL_TMS
+                    let entries: Vec<(&str, u8, u8)> = cogzilla_tms::ALL_TMS
                         .iter()
                         .filter_map(|t| {
                             cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], t.id, &ortho,
@@ -1002,8 +998,7 @@ where
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, dst_crs, bbox, dst_bbox, pq.max_size, pq.width, pq.height, &ortho);
                 let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                     pq.return_mask, pq.unscale, &ortho,
                 )
@@ -1024,8 +1019,7 @@ where
                             "GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into(),
                         ));
                     }
-                    let d = render_native_preview(
-                        &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
+                    let d = render_native_preview(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
                     )
                     .await?;
@@ -1034,8 +1028,7 @@ where
                     || (rpc_active && ortho.is_explicitly_requested())
                 {
                     let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                    let d = render_wgs84_bbox_with_ortho(
-                        &engine, &cogs, bbox, out_w, out_h, None, &bands,
+                    let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq.return_mask, pq.unscale, &ortho,
                     )
@@ -1043,16 +1036,14 @@ where
                     (d, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_crs_bbox_with_ortho(
-                        &engine, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
+                    let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
                         pq.resample, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq.return_mask, pq.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, out_w, out_h, epsg)
                 } else {
-                    let d = render_native_preview(
-                        &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
+                    let d = render_native_preview(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
                     )
                     .await?;
@@ -1110,8 +1101,7 @@ where
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                     pq.return_mask, pq.unscale, &ortho,
                 )
@@ -1128,8 +1118,7 @@ where
                             "GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into(),
                         ));
                     }
-                    let d = render_native_preview(
-                        &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
+                    let d = render_native_preview(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
                     )
                     .await?;
@@ -1138,8 +1127,7 @@ where
                     || (rpc_active && ortho.is_explicitly_requested())
                 {
                     let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                    let d = render_wgs84_bbox_with_ortho(
-                        &engine, &cogs, bbox, out_w, out_h, None, &bands,
+                    let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq.return_mask, pq.unscale, &ortho,
                     )
@@ -1147,16 +1135,14 @@ where
                     (d, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_crs_bbox_with_ortho(
-                        &engine, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
+                    let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
                         pq.resample, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq.return_mask, pq.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, epsg)
                 } else {
-                    let d = render_native_preview(
-                        &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
+                    let d = render_native_preview(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
                     )
                     .await?;
@@ -1220,8 +1206,7 @@ where
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height, &ortho);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1234,8 +1219,7 @@ where
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height, &ortho);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1243,8 +1227,7 @@ where
             } else if pq.coord_crs_3857 {
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq.width, pq.height, &ortho);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 3857);
-                let d = render_mercator_bbox_with_ortho(
-                    &engine, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
+                let d = render_mercator_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1252,8 +1235,7 @@ where
             } else {
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq.width, pq.height, &ortho);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                let d = render_wgs84_bbox_with_ortho(
-                    &engine, &cogs, wgs_bbox_src, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, wgs_bbox_src, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1304,8 +1286,7 @@ where
                     reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
                 };
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1318,16 +1299,14 @@ where
                     reproject_wgs84_bounds(wgs_bbox, dst_crs)?
                 };
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else if pq.coord_crs_3857 {
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 3857);
-                let d = render_mercator_bbox_with_ortho(
-                    &engine, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
+                let d = render_mercator_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1335,8 +1314,7 @@ where
             } else {
                 let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 4326);
-                let d = render_wgs84_bbox_with_ortho(
-                    &engine, &cogs, wgs_bbox, out_w, out_h, None, &bands, resample, fmt,
+                let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, wgs_bbox, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1401,16 +1379,14 @@ where
                     reproject_wgs84_bounds(bbox, dst_crs)?
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, dst_crs, bbox, dst_bbox, feat_max, pq.width, pq.height, &ortho);
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else {
                 let (out_w, out_h) = resolve_bbox_query_dims_with_ortho(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, feat_max, pq.width, pq.height, &ortho);
-                let d = render_wgs84_bbox_with_ortho(
-                    &engine, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
+                let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1466,15 +1442,13 @@ where
                 } else {
                     reproject_wgs84_bounds(bbox, dst_crs)?
                 };
-                let d = render_crs_bbox_with_ortho(
-                    &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
+                let d = render_crs_bbox_with_ortho(&engine.tiler, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else {
-                let d = render_wgs84_bbox_with_ortho(
-                    &engine, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
+                let d = render_wgs84_bbox_with_ortho(&engine.tiler, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, &ortho,
                 )
                 .await?;
@@ -1551,8 +1525,7 @@ async fn compute_cog_whole_dem_stats(
         )
     {
         let stat = if use_rpc {
-            render_wgs84_bbox_stats_with_ortho(
-                engine,
+            render_wgs84_bbox_stats_with_ortho(&engine.tiler,
                 cogs,
                 bbox,
                 out_w,
@@ -1568,8 +1541,7 @@ async fn compute_cog_whole_dem_stats(
             )
             .await?
         } else {
-            render_native_preview_stats(
-                engine,
+            render_native_preview_stats(&engine.tiler,
                 cogs,
                 bbox,
                 out_w,
@@ -1587,8 +1559,7 @@ async fn compute_cog_whole_dem_stats(
         map.insert("b1".into(), stat);
         return Ok(serde_json::Value::Object(map));
     }
-    let raw = render_native_preview(
-        engine,
+    let raw = render_native_preview(&engine.tiler,
         cogs,
         bbox,
         out_w,
@@ -1624,7 +1595,7 @@ async fn compute_cog_whole_dem_stats(
         };
         map.insert(
             format!("b{}", b + 1),
-            compute_f32_band_stats_with_engine(engine, &plane, &desc, &stats_opts),
+            compute_f32_band_stats_with_context(&engine.tiler, &plane, &desc, &stats_opts),
         );
     }
     Ok(serde_json::Value::Object(map))
@@ -1720,8 +1691,7 @@ where
                             apply_unscale_cogs(&mut bands, &cogs_i, None);
                         }
                         let alg_name = pq_i.algorithm.as_deref().unwrap_or("algorithm");
-                        let stat = render_wgs84_bbox_stats_with_ortho(
-                            &eng,
+                        let stat = render_wgs84_bbox_stats_with_ortho(&eng.tiler,
                             &cogs_i,
                             bbox,
                             out_w,
@@ -1738,8 +1708,7 @@ where
                         .await?;
                         return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
                     }
-                    let stats = compute_statistics_with_options_and_ortho(
-                        &eng,
+                    let stats = compute_statistics_with_options_and_ortho(&eng.tiler,
                         &cogs_i[0],
                         pq_i.max_size,
                         Some(&mask),
@@ -1763,8 +1732,7 @@ where
         } else {
             let stats_opts =
                 build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-            compute_statistics_with_options_and_ortho(
-                engine,
+            compute_statistics_with_options_and_ortho(&engine.tiler,
                 &cogs[0],
                 pq.max_size,
                 None,
@@ -1803,8 +1771,7 @@ where
             let opts_c = opts_c.clone();
             let ortho_c = ortho_c.clone();
             async move {
-                let stats = compute_statistics_with_options_and_ortho(
-                    &eng_c,
+                let stats = compute_statistics_with_options_and_ortho(&eng_c.tiler,
                     &cog_c,
                     max_size,
                     Some(&mask),
@@ -1826,8 +1793,7 @@ where
         ))
     } else {
         let (mask, _) = parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
-        let stats = compute_statistics_with_options_and_ortho(
-            engine,
+        let stats = compute_statistics_with_options_and_ortho(&engine.tiler,
             &cogs[0],
             pq.max_size,
             Some(&mask),

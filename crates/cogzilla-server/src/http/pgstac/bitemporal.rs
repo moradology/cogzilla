@@ -23,9 +23,8 @@ use crate::http::{
     parse_y_scale_ext, reads_whole_numbers, reproject_wgs84_bounds, resolve_query_dims,
     to_http_response_cached, wrap_geotiff_fmt,
 };
-use crate::stats::{
-    PolygonMask, encode_rgba_output_colour, extract_geojson_crs, query_point, render_crs_bbox,
-};
+use cogzilla_tiler::bbox::render_crs_bbox;
+use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs, query_point};
 
 use super::{
     Ctx, MAX_HELD_BYTES, MAX_SCENES_PER_TILE, MAX_WORKING_BYTES, asset_bands, asset_hrefs,
@@ -272,8 +271,7 @@ async fn composite_pg_windows_raster(
                     apply_unscale_cogs(&mut band_req, &single, None);
                 }
                 scene_integer &= reads_whole_numbers(pq.unscale, &band_req, st);
-                let raw = match render_crs_bbox(
-                    engine,
+                let raw = match render_crs_bbox(&engine.tiler,
                     &single,
                     bbox,
                     dst_crs,
@@ -292,11 +290,11 @@ async fn composite_pg_windows_raster(
                 .await
                 {
                     Ok(b) => b,
-                    Err(EngineError::NotFound(_)) => {
+                    Err(cogzilla_tiler::TilerError::NotFound(_)) => {
                         scene_nb = 0;
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 };
                 if total_px > 0 && raw.len() == bands_sel.len() * total_px * 4 {
                     scene_nb += bands_sel.len();
@@ -725,7 +723,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         if let Some(r) = render_query_error(pairs) {
             return r;
         }
-        let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+        let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
             return invalid_param(
                 "path",
                 "tileMatrixSetId",
@@ -782,7 +780,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             };
             let crs = match tms_def.crs_model() {
                 Ok(c) => c,
-                Err(e) => return engine_error(&e),
+                Err(e) => return engine_error(&e.into()),
             };
             (0, addr.x, addr.y, geom, bbox, crs)
         };
@@ -1201,7 +1199,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
                     (keys[b].as_str(), desc, &selected.values[b * n_px..(b + 1) * n_px])
                 })
                 .collect();
-            let stats = crate::zonal::compute_exact_grid_polygon_stats_in_crs(
+            let stats = cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
                 &plane_refs,
                 wgs_b,
                 &CrsModel::Geographic,

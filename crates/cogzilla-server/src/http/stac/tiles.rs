@@ -80,7 +80,7 @@ pub(super) async fn handle_tile(
         parse_u8_like(zs),
         parse_u32_like(xs),
         parse_y_scale_ext(ys),
-    ) && let Some(vfmt) = crate::stats::contours::VectorTileFormat::from_ext(ext)
+    ) && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine
             .tile_cache
@@ -153,7 +153,7 @@ pub(super) async fn handle_tile(
                     .await?;
                     let grid_cog = target_grid_cog(&cogs, &treq.bands);
                     if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                        let tms_epsg = crate::tms::lookup_tms(tms).map_or(3857, |d| d.epsg);
+                        let tms_epsg = cogzilla_tms::lookup_tms(tms).map_or(3857, |d| d.epsg);
                         treq.resample =
                             resolve_resample(Some(engine), &pq_stac, Some(grid_cog), tms_epsg);
                     }
@@ -174,7 +174,7 @@ pub(super) async fn handle_tile(
                             true,
                         );
                     }
-                    let tms_def_tile = crate::tms::lookup_tms(tms);
+                    let tms_def_tile = cogzilla_tms::lookup_tms(tms);
                     let tile_bbox_chk = tms_def_tile
                         .and_then(|d| d.tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size))
                         .unwrap_or([0.0; 4]);
@@ -252,7 +252,7 @@ pub(super) async fn handle_tile(
                         let cf = pq_stac.parse_color_formula()?;
                         let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
                         let (bbox, dst_crs, epsg) = if tms != "WebMercatorQuad" {
-                            let tms_def = crate::tms::lookup_tms(tms).ok_or_else(|| {
+                            let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| {
                                 EngineError::BadRequest(format!("unsupported TMS '{tms}'"))
                             })?;
                             let bbox = tms_def
@@ -349,7 +349,7 @@ pub(super) async fn handle_tile(
                         let cf = pq_stac.parse_color_formula()?;
                         let orig_format = treq.format;
                         treq.format = OutputFormat::RawRgba;
-                        let raw = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
+                        let raw = engine.tiler.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let dim = treq.tile_size as usize;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         let buf = if let Some(cf) = cf {
@@ -383,7 +383,7 @@ pub(super) async fn handle_tile(
                         );
                         return Ok((data, ct, auto_etag));
                     }
-                    let data = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
+                    let data = engine.tiler.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                     let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                     let (out_bytes, out_ct) = finalize_image_output(
                         data,
@@ -439,7 +439,7 @@ pub(super) async fn handle_tile(
                         true,
                     );
                 }
-                let tms_def = crate::tms::lookup_tms(tms)
+                let tms_def = cogzilla_tms::lookup_tms(tms)
                     .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
                 let bbox = tms_def
                     .tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size)

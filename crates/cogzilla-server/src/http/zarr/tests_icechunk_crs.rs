@@ -235,9 +235,10 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
     use http_body_util::BodyExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let dim: u64 = if std::env::var("COGZILLA_REAL_RAINIER_F32").is_ok() { 256 } else { 16 };
+    let real_rainier = std::env::var("COGZILLA_REAL_RAINIER_F32").ok();
+    let dim: u64 = if real_rainier.is_some() { 256 } else { 16 };
     let n_px = (dim * dim) as usize;
-    let raw_t0: Vec<u8> = if let Ok(p) = std::env::var("COGZILLA_REAL_RAINIER_F32") {
+    let raw_t0: Vec<u8> = if let Some(p) = real_rainier {
         let b = std::fs::read(p).unwrap();
         assert_eq!(b.len(), n_px * 4);
         b

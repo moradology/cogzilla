@@ -171,7 +171,7 @@ pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, 
         return Some(method_not_allowed(Some(if get { Method::GET } else { Method::POST })));
     }
     let unknown_tms = |tms: &str| {
-        crate::tms::lookup_tms(tms).is_none()
+        cogzilla_tms::lookup_tms(tms).is_none()
             .then(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
     };
     let of_path = match rest {
@@ -415,7 +415,7 @@ pub(super) async fn mosaic_route(
         ["tiles"] => tilesets(ctx, base, &rec.metadata, pairs),
         ["tiles", tms] => tileset(ctx, base, &rec.metadata, tms, pairs),
         ["tiles", tms, zs, xs, ys, "assets"] => {
-            let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+            let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
                 return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet");
             };
             let Ok(y) = ys.parse::<u32>() else {
@@ -440,7 +440,7 @@ pub(super) async fn mosaic_route(
         }
         ["tiles", _, _, _, _] if tile_bounds_error(pairs).is_some() => tile_bounds_error(pairs).unwrap_or_else(not_found),
         ["tiles", tms, zs, xs, ys] => {
-            let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+            let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
                 return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet");
             };
             let Some((y, scale, ext)) = parse_y_scale_ext(ys) else {
