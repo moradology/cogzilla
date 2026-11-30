@@ -16,26 +16,27 @@ cargo build --release -p cogzilla-server
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
 | `--bind` | `127.0.0.1:8080` | Listen address. The Docker image fixes this to `0.0.0.0:8080`; remap the port with `-p`. |
-| `--cache-mb` | `512` | Decoded-block cache size in MiB (tier 1, RAM). Size it to your working set (see [the cache note](benchmarks.md#what-these-numbers-do-and-dont-say)). |
-| `--tile-cache-mb` | `0` | Optional encoded-tile LRU micro-cache in MiB (`0` keeps request-level singleflight deduplication enabled with no retention). |
-| `--disk-cache-dir` | | Directory for persistent compressed-block cache (tier 2, local disk/NVMe). |
-| `--disk-cache-mb` | `0` | Maximum tier-2 disk cache size in MiB (`0` disables tier 2). |
+| `--cache-mb` | `256` | Decoded-block cache size in MiB (Tier 1, RAM; overrides `COGZILLA_CACHE_MB`). Also sizes the Tier 1.5 compressed-in-RAM `RawBlockCache` to `cache_mb / 2` — see [cache-tiers.md](cache-tiers.md) and [the cache note](benchmarks.md#what-these-numbers-do-and-dont-say). |
+| `--tile-cache-mb` | `0` | Optional encoded-tile LRU micro-cache in MiB (Tier 0, RAM; overrides `COGZILLA_TILE_CACHE_MB`; `0` keeps request-level singleflight deduplication enabled with no retention). |
+| `--disk-cache-dir` | | Directory for persistent compressed-block cache (Tier 2, local disk/NVMe; overrides `COGZILLA_DISK_CACHE_DIR`). |
+| `--disk-cache-mb` | `0` | Maximum Tier 2 disk cache size in MiB (overrides `COGZILLA_DISK_CACHE_MB`; `0` disables Tier 2). |
 | `--dataset name=path` | | Pre-register a local COG, served at `/tiles/{name}/{z}/{x}/{y}`. Repeatable. |
 | `--scene name=a.tif,b.tif[,c.tif]` | | Pre-register a multi-file scene (for example Landsat RGB or SAR VV+VH). Repeatable. |
-| `--mosaic name=/path/to/catalog.json` | | Pre-register a spatial mosaic catalog (MosaicJSON, STAC `FeatureCollection`, or JSON array), served at `/mosaic/{name}/tiles/{tms}/{z}/{x}/{y}`. Repeatable. |
+| `--mosaic name=path` | | Pre-register a spatial mosaic catalog — MosaicJSON, STAC `FeatureCollection`, JSON scene array, or STAC-GeoParquet (`.parquet`/`.geoparquet`, JSON partition manifest, Hive-partitioned prefix, or Apache Iceberg `metadata.json`) — served at `/mosaic/{name}/tiles/{tms}/{z}/{x}/{y}`. Repeatable; overrides `COGZILLA_MOSAIC`. |
+| `--print-config` | `false` | Print the effective server configuration (showing whether each setting came from `default`, `env`, or `flag`) plus any parse/no-op warnings on stderr, then exit. |
 
-`--dataset` and `--scene` are optional: the `/cog` and `/stac` routes open any `url=` on demand.
+`--dataset`, `--scene`, and `--mosaic` are optional: the `/cog`, `/stac`, `/mosaicjson`, `/zarr`, and `/pmtiles` routes open any `url=` on demand. Precedence for settings that have both a CLI flag and an environment variable is strictly **CLI flag > environment variable > default**.
 
 ## Configuration
 
-S3 and HTTP behavior is set through the same environment variables GDAL and the AWS SDKs use, so an existing TiTiler deployment's settings mostly carry over.
+S3, GCS, Azure, and HTTP behavior is set through the same environment variables GDAL and the cloud SDKs use, so an existing TiTiler deployment's settings mostly carry over. Run `cogzilla-server --print-config` to inspect the active server configuration at any time.
 
 | Variable | Purpose |
 | :--- | :--- |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Static or temporary credentials. |
 | `AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE` | Credentials from a shared credentials file. |
 | `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_AUTHORIZATION_TOKEN`, `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` | ECS task roles and EKS Pod Identity container credentials (reads `_FILE` when the plain token variable is unset). |
-| `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME`, `AWS_STS_REGIONAL_ENDPOINTS` | EKS IRSA web-identity credentials via STS `AssumeRoleWithWebIdentity`, cached to `Expiration` ahead of EC2 IMDSv2. |
+| `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN`, `AWS_ROLE_SESSION_NAME`, `AWS_STS_REGIONAL_ENDPOINTS`, `AWS_ENDPOINT_URL_STS` | EKS IRSA web-identity credentials via STS `AssumeRoleWithWebIdentity` (with optional custom STS endpoint), cached to `Expiration` ahead of EC2 IMDSv2. |
 | (none) | EC2 instance roles (IMDSv2) are picked up automatically when earlier providers are unset. Set `AWS_EC2_METADATA_DISABLED=true` to skip the instance lookup. |
 | `AWS_NO_SIGN_REQUEST=YES` | Send unsigned requests, for public buckets. |
 | `AWS_REQUEST_PAYER=requester` | Access requester-pays buckets. |
@@ -43,8 +44,15 @@ S3 and HTTP behavior is set through the same environment variables GDAL and the 
 | `AWS_ENDPOINT_URL`, `AWS_S3_ENDPOINT`, `AWS_HTTPS`, `AWS_VIRTUAL_HOSTING=FALSE` | S3-compatible stores (MinIO, Ceph, and so on) and path-style addressing. |
 | `GDAL_HTTP_MAX_RETRY` (or `AWS_MAX_ATTEMPTS`) | Retries for transient failures. Default 3. |
 | `GDAL_HTTP_CONNECTTIMEOUT`, `GDAL_HTTP_TIMEOUT` | Connect timeout (default 10 s) and per-read timeout (default 30 s). Since 0.1.2. |
+| `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, `GDAL_HTTP_HEADER_FILE` | Custom HTTP auth/headers for `http(s)://` origins. Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials cannot be leaked to arbitrary hosts. |
+| `COGZILLA_CACHE_MB` | Decoded-block cache size in MiB (Tier 1, RAM; default `256`; overridden by `--cache-mb`). |
+| `COGZILLA_TILE_CACHE_MB` | Encoded-tile LRU micro-cache size in MiB (Tier 0, RAM; default `0`; overridden by `--tile-cache-mb`). |
+| `COGZILLA_DISK_CACHE_DIR`, `COGZILLA_DISK_CACHE_MB` | Tier 2 persistent compressed-block disk cache directory and cap in MiB (default `0` = disabled; overridden by `--disk-cache-dir` / `--disk-cache-mb`). |
+| `COGZILLA_MOSAIC` | Pre-registered spatial mosaic catalogs as comma-separated `name=path` entries (overridden by `--mosaic`). |
+| `COGZILLA_ADMIN_TOKEN` | Optional secret protecting `POST /admin/clear-cache` via `Authorization: Bearer <token>` or `X-Admin-Token: <token>` (constant-time compare; open when unset). |
+| `COGZILLA_MAX_TILESIZE` | Maximum allowed `?tilesize=` / `?tile_size=` dimension in pixels (default `2048`, clamped to `64..=4096`). |
 | `COGZILLA_MAX_UPSTREAM_FETCHES` | Maximum concurrent S3/GCS/Azure/HTTP range requests (default 64). Backs off automatically on `429`/`503`/timeouts (AIMD, floor 4) and recovers on clean responses. |
-| `COGZILLA_RANGE_GAP_KB` | Maximum byte gap (in KiB) merged when coalescing nearby remote COG block ranges into a single Range GET (default `32`, max `1024`). `32 KiB` bridges COG tile leaders and tight row gaps with ~0–5% byte overhead; any unrequested IFD blocks bridged inside a coalesced span are stashed into the L2 compressed RAM cache automatically. Operators on fast in-region S3/GCS/Azure links may raise this to `64`–`256` to trade extra bytes for even fewer GETs on band-interleaved COGs. |
+| `COGZILLA_RANGE_GAP_KB` | Maximum byte gap (in KiB) merged when coalescing nearby remote COG block ranges into a single Range GET (default `32`, max `1024`). `32 KiB` bridges COG tile leaders and tight row gaps with ~0–5% byte overhead; any unrequested IFD blocks bridged inside a coalesced span are stashed into the Tier 1.5 compressed-in-RAM `RawBlockCache` automatically. Operators on fast in-region S3/GCS/Azure links may raise this to `64`–`256` to trade extra bytes for even fewer GETs on band-interleaved COGs. |
 | `COGZILLA_RANGE_COALESCE_MS` | Cross-request remote range coalescing window in milliseconds (default `0` = off, max `25`). Set to `1` or `2` on single-node servers or HA clusters with consistent hashing / HTTP/2 stickiness to merge concurrent TMS viewport misses for adjacent blocks into 2×–8× fewer blobstore GETs. Leave at `0` behind round-robin load balancers or on ultra-low-RTT (<5 ms) local object stores where sparse arrivals would pay the window wait without coalescing. |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | Comma-separated prefixes that a `url=` (or STAC item, MosaicJSON document, mosaic scene, or `stac_api_url`) must start with, for example `https://copernicus-dem-30m.s3.amazonaws.com/,s3://my-bucket/public/`. Anything else, including local paths, gets `403`. `file:///path` and `file://localhost/path` are normalized to `/path` before matching. Unset by default, which allows every location the process can reach: **set it on any server exposed to the public internet.** Startup `--dataset` and `--scene` files are exempt. HTTP redirects are checked against the allowlist on every hop, so a redirect from an allowed host to a disallowed target is refused with `403`. |
 | `COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS` | Set to `1` or `true` to canonicalize local paths (resolving symlinks) before checking `COGZILLA_ALLOWED_URL_PREFIXES`, refusing symlinks inside an allowed directory that point outside it (default off). |
@@ -54,18 +62,22 @@ S3 and HTTP behavior is set through the same environment variables GDAL and the 
 | `COGZILLA_MAX_BATCH_POINTS` | Maximum coordinates accepted per `POST /*/points` request (default `100000`; `0` disables the count cap). |
 | `COGZILLA_MAX_BATCH_BLOCKS` | Maximum distinct raster blocks or Zarr chunks touched per batch point/profile request, enforced from metadata before reading any data (default `512`; `0` disables). |
 | `COGZILLA_BODY_TIMEOUT_SECS` | Maximum time in seconds to read a `POST` request body before aborting with `408 Request Timeout` (default `30`; `0` disables the timeout). Bodies exceeding 16 MiB are rejected with `413 Content Too Large`. |
-| `COGZILLA_MAX_OPEN_URIS` | Maximum cached opened-COG headers in memory (default 4,096, LRU-evicted). |
+| `COGZILLA_MAX_OPEN_URIS` | Maximum cached opened-COG headers (and Zarr store hierarchies) in memory (default `4096`, LRU-evicted). |
 | `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST` | Maximum covering Zarr chunks a single `/zarr/*` request may fan out to, checked from metadata before issuing any upstream GET (default `256`). |
 | `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES` | Maximum total decoded bytes across covering Zarr chunks in a single `/zarr/*` request, checked before fetching (default `268435456` / 256 MiB). |
+| `COGZILLA_ZARR_MAX_COORD_BYTES` | Maximum combined decoded bytes for 2D curvilinear `(lat, lon)` coordinate arrays (default `67108864` / 64 MiB). |
+| `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS` | Maximum total unique `(tz, ty, tx)` chunks permitted for `/zarr/timeseries` (default `4096`). |
+| `COGZILLA_ZARR_MAX_MANIFEST_BYTES` | Maximum Icechunk manifest payload size in bytes (default `33554432` / 32 MiB, accepted range `1024..=536870912`). |
 | `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR` | Optional `/zarr/*` override for `Cache-Control: public, max-age=<N>` seconds; falls back to `COGZILLA_CACHE_CONTROL_MAX_AGE` (default `3600`; `0` emits `no-cache`). Set a lower value (e.g. `60`) for actively appended Zarr stores; `/zarr/*` ETags also fold in the store's metadata validator so revalidation after an append returns `200` with fresh bytes instead of `304`. |
 | `COGZILLA_CACHE_CONTROL_MAX_AGE` | `Cache-Control: public, max-age=<N>` seconds on tile responses, `/zarr/*` raster responses (unless overridden by `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR`), and what a `GET` of a pgSTAC route finds, the list of searches apart (default `3600`; `0` emits `no-cache`). All tile responses also emit strong `ETag` and honor `If-None-Match` (`304 Not Modified`). |
-| `GS_OAUTH2_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, `GS_ACCESS_KEY_ID`, `GS_SECRET_ACCESS_KEY`, `GS_NO_SIGN_REQUEST`, `GS_USER_PROJECT`, `GS_ENDPOINT_URL` | Google Cloud Storage (`gs://`, `/vsigs/`) auth: static OAuth2 token, service-account JSON key exchange (RS256 JWT cached to expiry), S3-compatible HMAC keys (SigV4), or GCE/GKE/Cloud Run metadata server fallback; plus requester-pays project. |
-| `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_ACCESS_KEY`, `AZURE_STORAGE_ACCESS_TOKEN`, `AZURE_CLIENT_ID`, `AZURE_NO_SIGN_REQUEST` | Azure Blob (`az://`, `abfs[s]://`, `/vsiaz/`) auth: portal connection string, SAS token, Bearer token, SharedKey HMAC-SHA256 signing, or Azure Managed Identity (IMDS / `MSI_ENDPOINT` / `IDENTITY_ENDPOINT`, cached to `expires_on`). Set `AZURE_IMDS_DISABLED=true` to skip the IMDS lookup. |
+| `GS_OAUTH2_ACCESS_TOKEN`, `GOOGLE_OAUTH_ACCESS_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, `GS_ACCESS_KEY_ID`, `GS_SECRET_ACCESS_KEY`, `GS_NO_SIGN_REQUEST`, `GS_USER_PROJECT`, `GS_ENDPOINT_URL`, `STORAGE_EMULATOR_HOST`, `GCE_METADATA_DISABLED` | Google Cloud Storage (`gs://`, `/vsigs/`) auth: static OAuth2 token, service-account JSON key exchange (RS256 JWT cached to expiry), S3-compatible HMAC keys (SigV4), or GCE/GKE/Cloud Run metadata server fallback (disable with `GCE_METADATA_DISABLED=true`); plus requester-pays project and emulator/custom endpoint override. |
+| `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_ENDPOINT`, `AZURE_STORAGE_SAS_TOKEN`, `AZURE_STORAGE_ACCESS_KEY`, `AZURE_STORAGE_ACCESS_TOKEN`, `AZURE_CLIENT_ID`, `AZURE_NO_SIGN_REQUEST`, `AZURE_IMDS_DISABLED`, `AZURE_IMDS_ENDPOINT`, `IDENTITY_ENDPOINT`, `IDENTITY_HEADER`, `MSI_ENDPOINT`, `MSI_SECRET` | Azure Blob (`az://`, `abfs[s]://`, `/vsiaz/`) auth: portal connection string, SAS token, Bearer token, SharedKey HMAC-SHA256 signing, or Azure Managed Identity (IMDS / `MSI_ENDPOINT` / `IDENTITY_ENDPOINT`, cached to `expires_on`). Set `AZURE_IMDS_DISABLED=true` to skip the IMDS lookup. |
 | `COGZILLA_GPU_POLICY` | GPU dispatch policy: `auto` (default, startup-calibrated crossover with silent CPU fallback if no hardware Metal/Vulkan adapter is found), `always` (prefer GPU when supported), or `never` (disable GPU completely). |
 | `COGZILLA_GPU_INDEX` | Explicit 0-based hardware GPU adapter index (default `0`). |
 | `COGZILLA_GPU_COALESCE_US`, `COGZILLA_GPU_RING_DEPTH`, `COGZILLA_GPU_MAX_QUEUED` | `GpuCoalescer` tuning: micro-batch coalesce window in µs, continuous ring-buffer depth (default 2 unified / 3 discrete), and max queued GPU jobs (default `4096`). |
 | `COGZILLA_AIMD`, `COGZILLA_AIMD_TARGET_MS`, `COGZILLA_AIMD_MIN_LIMIT`, `COGZILLA_AIMD_MAX_LIMIT` | HTTP AIMD admission control (`429 Too Many Requests` overload shedding): set `COGZILLA_AIMD=off` to disable; target RTT default `150` ms, max concurrency ceiling default `4096`. Control-plane routes (`/healthz`, `/readyz`, `/metrics`, `/stats`, `/admin/clear-cache`, `/searches`, `/searches/list`, `/searches/register`) and `OPTIONS` bypass AIMD. |
 | `COGZILLA_SHUTDOWN_TIMEOUT_SECS` | Maximum seconds to wait for in-flight HTTP connections to drain on `SIGINT`/`SIGTERM` before forcing exit (default `15`). |
+| `COGZILLA_GIT_SHA` | Optional git commit SHA (≥ 7 hex characters) baked into container builds and surfaced in server build metadata. |
 | `RUST_LOG` | Log level, for example `info` (the default) or `cogzilla_server=debug` for per-request structured access logs (`request_id`, `method`, `path`, `status`, `dur_ms`). `5xx` failures are always logged at `warn`, and every response carries `X-Request-Id` (echoing a valid caller header or generating one). |
 
 ### pgSTAC database
@@ -90,7 +102,7 @@ Operational endpoints: `GET /` for the landing page with demo maps, `GET /health
 
 ### High availability & consistent hashing
 
-Behind a round-robin load balancer, `N` replicas of `cogzilla` each cache duplicate copies of the same COG blocks and split a single browser's 16-tile viewport across multiple pods. Routing requests with **consistent hashing on the `url` query parameter** turns `N` replicas into an **`N×` aggregate L1/L2 block cache**, preserves cross-request singleflight deduplication, and lets you safely enable `COGZILLA_RANGE_COALESCE_MS=1` (2×–8× fewer blobstore GETs on interactive TMS viewports).
+Behind a round-robin load balancer, `N` replicas of `cogzilla` each cache duplicate copies of the same COG blocks and split a single browser's 16-tile viewport across multiple pods. Routing requests with **consistent hashing on the `url` query parameter** turns `N` replicas into an **`N×` aggregate Tier 1 / Tier 1.5 block cache** (see [cache-tiers.md](cache-tiers.md)), preserves cross-request singleflight deduplication, and lets you safely enable `COGZILLA_RANGE_COALESCE_MS=1` (2×–8× fewer blobstore GETs on interactive TMS viewports).
 
 For a ready-to-run two-node Docker Compose stack with NGINX consistent hashing and automatic failover, see [examples/ha-nginx/](../examples/ha-nginx/README.md).
 
