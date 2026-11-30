@@ -67,6 +67,9 @@ pub(crate) mod block_store;
 pub(crate) mod buffer;
 pub(crate) mod cog_reader;
 pub(crate) mod error;
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
+#[path = "gpu_backend/types.rs"]
+pub(crate) mod gpu_types;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
 #[path = "gpu_backend/mod.rs"]

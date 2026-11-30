@@ -2,11 +2,9 @@
 //! disables the `gpu` Cargo feature (#458).
 //!
 //! Because `GpuBackend::try_init` always returns `None` and every method is `#[inline(always)]`
-//! returning `None`, LLVM dead-code-eliminates every GPU attempt branch in CPU-only builds while
-//! keeping `engine.rs`, `titiler.rs`, `zonal.rs`, `http.rs`, and `http/metrics.rs` completely
-//! free of `#[cfg(feature = "gpu")]` attributes.
-
-#![allow(dead_code, unused_variables)]
+//! returning `None`, LLVM dead-code-eliminates every GPU attempt branch in CPU-only builds.
+//! All request/result types are shared unconditionally from [`crate::gpu_types`] so they can
+//! never drift from `gpu_backend`.
 
 use std::sync::Arc;
 
@@ -17,6 +15,8 @@ use cogzilla_kernel::{
     SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
+
+pub use crate::gpu_types::*;
 
 /// Stub GPU cache statistics returned by [`StubSlabCache::stats`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -38,301 +38,6 @@ impl StubSlabCache {
     #[inline(always)]
     pub fn stats(&self) -> StubCacheStats {
         StubCacheStats::default()
-    }
-}
-
-/// Shared plain-data GPU types re-exported directly from `cogzilla-raster`
-/// (identical across GPU and CPU-only builds; cannot drift).
-pub use cogzilla_raster::{GpuBandStats, GpuPixelSelection, GpuWeightedBandStats};
-
-/// Stub matching `cogzilla_gpu::GpuInstr` (16-byte POD instruction; field layout pinned by
-/// a compile-time assertion in `gpu_backend.rs`).
-#[derive(Clone, Copy, Debug)]
-pub struct GpuInstr {
-    pub opcode: u32,
-    pub imm_u32: u32,
-    pub imm_f32: f32,
-    pub _pad: u32,
-}
-
-/// Stub re-export matching `cogzilla_gpu::SlabKey`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SlabKey;
-
-/// Stub re-export matching `cogzilla_gpu::MultiBandSlabKey`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MultiBandSlabKey;
-
-/// Stub matching `gpu_backend::ZarrGpuSourceKey`.
-#[derive(Clone, Debug)]
-pub struct ZarrGpuSourceKey<'a> {
-    pub store_url: &'a str,
-    pub store_validator: &'a str,
-    pub array_path: &'a str,
-    pub pinned_slices: &'a [(usize, u64)],
-    pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
-    pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
-    pub lon_wrap_shift: u32,
-}
-
-/// Stub matching `gpu_backend::BboxCoordSource`.
-#[derive(Clone, Copy)]
-pub enum BboxCoordSource<'a> {
-    Separable {
-        u: &'a [f32],
-        v: &'a [f32],
-    },
-    Grid2D {
-        dst_w: usize,
-        dst_h: usize,
-        grid_u: &'a [f32; 289],
-        grid_v: &'a [f32; 289],
-    },
-    Exact2D {
-        dst_w: usize,
-        dst_h: usize,
-        u_map: &'a [f32],
-        v_map: &'a [f32],
-    },
-    SeparableMasked {
-        u: &'a [f32],
-        v: &'a [f32],
-        mask_bits: &'a [u32],
-    },
-    Grid2DMasked {
-        dst_w: usize,
-        dst_h: usize,
-        grid_u: &'a [f32; 289],
-        grid_v: &'a [f32; 289],
-        mask_bits: &'a [u32],
-    },
-}
-
-/// Stub matching `gpu_backend::GpuBboxBands`.
-pub enum GpuBboxBands<'a> {
-    Single {
-        cache_key: Option<SlabKey>,
-        src: &'a BandSource<'a>,
-    },
-    Dem {
-        cache_key: Option<SlabKey>,
-        src: &'a BandSource<'a>,
-        algorithm: DemAlgorithm,
-        dx_m: f32,
-        dy_m: f32,
-    },
-    DemFromExpr {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-        prog: &'a ExprProgram,
-        algorithm: DemAlgorithm,
-        dx_m: f32,
-        dy_m: f32,
-    },
-    Terrain {
-        cache_key: Option<SlabKey>,
-        src: &'a BandSource<'a>,
-        algorithm: DemAlgorithm,
-    },
-    TerrainFromExpr {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-        prog: &'a ExprProgram,
-        algorithm: DemAlgorithm,
-    },
-    Spectral {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-        expr: SpectralExpr,
-    },
-    Expr {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-        prog: &'a ExprProgram,
-    },
-    Rgb {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>; 3],
-    },
-    SarRgb {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>; 2],
-    },
-    ExprRgb {
-        cache_key: Option<MultiBandSlabKey>,
-        unique_bands: &'a [u16],
-        srcs: &'a [BandSource<'a>],
-        progs: &'a [ExprProgram; 3],
-    },
-    MultiBand {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-    },
-    Speckle {
-        cache_key: Option<MultiBandSlabKey>,
-        srcs: &'a [BandSource<'a>],
-        algorithm: SpeckleAlgorithm,
-        post: Option<SpectralExpr>,
-    },
-    Pansharpen {
-        ms_cache_key: Option<MultiBandSlabKey>,
-        ms_srcs: &'a [BandSource<'a>],
-        pan_cog_id: u64,
-        pan_ifd_idx: usize,
-        pan_band0: u16,
-        pan_src: &'a BandSource<'a>,
-    },
-}
-
-/// Stub matching `gpu_backend::GpuBboxOutput`.
-pub enum GpuBboxOutput<'a> {
-    StyledLut {
-        style: &'a SingleBandStyle,
-        rgb_lut: &'a [[u8; 3]; 256],
-        return_mask: bool,
-    },
-    StyledShadedRelief {
-        style: &'a SingleBandStyle,
-        rgb_lut: &'a [[u8; 3]; 256],
-        color_formula: Option<&'a ColorFormula>,
-        return_mask: bool,
-    },
-    ShadedReliefF32 {
-        style: &'a SingleBandStyle,
-        rgb_lut: &'a [[u8; 3]; 256],
-    },
-    StyledRgb {
-        style: &'a RgbStyle,
-        color_formula: Option<&'a ColorFormula>,
-        return_mask: bool,
-    },
-    StyledLuptonRgb {
-        params: &'a LuptonParams,
-        resample: ResampleMode,
-        format: OutputFormat,
-        color_formula: Option<&'a ColorFormula>,
-        return_mask: bool,
-    },
-    LuptonF32 {
-        params: &'a LuptonParams,
-        resample: ResampleMode,
-    },
-    StyledPansharpen {
-        params: &'a PansharpenParams,
-        ms_resample: ResampleMode,
-        pan_resample: ResampleMode,
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-        format: OutputFormat,
-        color_formula: Option<&'a ColorFormula>,
-        return_mask: bool,
-    },
-    PansharpenF32 {
-        params: &'a PansharpenParams,
-        ms_resample: ResampleMode,
-        pan_resample: ResampleMode,
-    },
-    StyledTerrain {
-        resample: ResampleMode,
-        format: OutputFormat,
-        return_mask: bool,
-    },
-    F32 { resample: ResampleMode },
-    Stats {
-        resample: ResampleMode,
-        num_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        percentiles: &'a [f64],
-    },
-}
-
-/// Stub matching `gpu_backend::GpuBboxResult`.
-pub enum GpuBboxResult {
-    Bytes(Bytes),
-    Stats(GpuBandStats),
-}
-
-impl GpuBboxResult {
-    #[inline(always)]
-    pub fn into_bytes(self) -> Option<Bytes> {
-        match self {
-            Self::Bytes(b) => Some(b),
-            Self::Stats(_) => None,
-        }
-    }
-
-    #[inline(always)]
-    pub fn into_stats(self) -> Option<GpuBandStats> {
-        match self {
-            Self::Stats(s) => Some(s),
-            Self::Bytes(_) => None,
-        }
-    }
-}
-
-/// Stub matching `gpu_backend::MosaicCompositeInput`.
-pub enum MosaicCompositeInput<'a> {
-    Single(&'a [&'a [f32]]),
-    Bands(&'a [Vec<&'a [f32]>]),
-    Rgb(&'a [&'a [&'a [f32]]; 3]),
-}
-
-/// Stub matching `gpu_backend::MosaicCompositeOutput`.
-pub enum MosaicCompositeOutput {
-    F32,
-    Styled {
-        rescale: (f32, f32),
-        colormap: ColormapName,
-        format: OutputFormat,
-        return_mask: bool,
-    },
-    RgbStyled {
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-        format: OutputFormat,
-        return_mask: bool,
-    },
-}
-
-/// Stub matching `gpu_backend::MosaicCompositeRequest`.
-pub struct MosaicCompositeRequest<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub input: MosaicCompositeInput<'a>,
-    pub method: GpuPixelSelection,
-    pub output: MosaicCompositeOutput,
-}
-
-/// Stub matching `gpu_backend::MosaicCompositeResult`.
-pub enum MosaicCompositeResult {
-    F32(Vec<f32>),
-    F32Bands(Vec<Vec<f32>>),
-    Bytes(Bytes),
-}
-
-impl MosaicCompositeResult {
-    #[inline(always)]
-    pub fn into_f32(self) -> Option<Vec<f32>> {
-        match self {
-            Self::F32(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
-    pub fn into_f32_bands(self) -> Option<Vec<Vec<f32>>> {
-        match self {
-            Self::F32Bands(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
-    pub fn into_bytes(self) -> Option<Bytes> {
-        match self {
-            Self::Bytes(b) => Some(b),
-            _ => None,
-        }
     }
 }
 
@@ -411,13 +116,13 @@ impl GpuBackend {
     #[inline(always)]
     pub fn encode_rgba_output(
         &self,
-        width: usize,
-        height: usize,
+        dst_w: usize,
+        dst_h: usize,
         rgba: &[u8],
         format: OutputFormat,
         return_mask: bool,
     ) -> Bytes {
-        crate::encode::encode_rgba_output(width, height, rgba, format, return_mask)
+        crate::encode::encode_rgba_output(dst_w, dst_h, rgba, format, return_mask)
     }
 
     #[inline(always)]
