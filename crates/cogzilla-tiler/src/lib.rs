@@ -81,7 +81,6 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod plan;
 pub(crate) mod reader;
-pub(crate) mod sync_map;
 pub(crate) mod zonal_native;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when

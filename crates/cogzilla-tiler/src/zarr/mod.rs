@@ -4,7 +4,6 @@
 
 mod asset;
 pub mod cache;
-mod cache_map;
 pub mod grid;
 mod grid_coords;
 mod grid_plan;

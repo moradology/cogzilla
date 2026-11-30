@@ -18,7 +18,7 @@ use cogzilla_kernel::{
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord};
 
 use crate::block_store::CogBlockStore;
-use crate::sync_map::ConcurrentMap;
+use cogzilla_io::SyncMap;
 
 #[derive(Debug, Clone)]
 pub enum BandRequest {
@@ -266,10 +266,10 @@ pub struct EngineStats {
 
 /// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
 pub struct CatalogCaches {
-    pub stac_cache: ConcurrentMap<String, Arc<crate::stac::StacItem>>,
-    pub mosaicjson_cache: ConcurrentMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
+    pub stac_cache: SyncMap<String, Arc<crate::stac::StacItem>>,
+    pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub geoparquet_cache: ConcurrentMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
+    pub geoparquet_cache: SyncMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
 }
 
 impl Default for CatalogCaches {
@@ -281,10 +281,10 @@ impl Default for CatalogCaches {
 impl CatalogCaches {
     pub fn new() -> Self {
         Self {
-            stac_cache: ConcurrentMap::new(),
-            mosaicjson_cache: ConcurrentMap::new(),
+            stac_cache: SyncMap::new(),
+            mosaicjson_cache: SyncMap::new(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            geoparquet_cache: ConcurrentMap::new(),
+            geoparquet_cache: SyncMap::new(),
         }
     }
 }
@@ -295,8 +295,8 @@ pub struct TilerContext<S: CogBlockStore> {
     pub store: S,
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
-    cog_cache: ConcurrentMap<String, Arc<OpenedCog>>,
-    crs_cache: ConcurrentMap<u64, CrsModel>,
+    cog_cache: SyncMap<String, Arc<OpenedCog>>,
+    crs_cache: SyncMap<u64, CrsModel>,
     next_cog_id: AtomicU64,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
