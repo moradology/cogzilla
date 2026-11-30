@@ -638,3 +638,134 @@ pub fn resolve_mosaic_feature_grid(
     });
     Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
 }
+
+/// Query flattened scene asset hrefs intersecting a TMS tile `(z, x, y)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_mosaic_tile_assets(
+    mosaic: &ResolvedMosaic,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    buffer: f32,
+    tile_size: u32,
+    params: &CatalogFilterParams,
+) -> Result<Vec<String>, TilerError> {
+    if z > 30 {
+        return Err(TilerError::NotFound(format!(
+            "invalid zoom level z={z} (expected 0..=30)"
+        )));
+    }
+    let (_, grouped) = if tms == "WebMercatorQuad" {
+        let max_xy = 1u64 << (z as u32);
+        if (x as u64) >= max_xy || (y as u64) >= max_xy {
+            return Err(TilerError::NotFound(format!(
+                "tile coordinate ({x}, {y}) out of range for WebMercatorQuad z={z} (expected x, y < {max_xy})"
+            )));
+        }
+        let b = crate::geo::web_mercator_buffered_3857_bbox(z, x, y, buffer, tile_size);
+        query_scenes_3857(mosaic, b, params, None).await?
+    } else {
+        let tms_def = cogzilla_tms::lookup_tms(tms)
+            .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+        let tb = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(|| {
+            TilerError::NotFound(format!(
+                "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"
+            ))
+        })?;
+        let wgs = crate::geo::bbox_to_wgs84(tb, Some(&tms_def.crs_model()?))?;
+        query_scenes_wgs84(mosaic, wgs, params, None).await?
+    };
+    Ok(flatten_grouped_hrefs(&grouped))
+}
+
+/// Validate a MosaicJSON tile miss when `empty_as_200` is false: returns `404` outside mosaic
+/// bounds or `204 No Content` inside mosaic bounds.
+pub fn empty_mosaic_tile_error(
+    mosaic: &ResolvedMosaic,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_wgs: [f64; 4],
+) -> TilerError {
+    let mb = mosaic.effective_bounds_wgs84();
+    if !crate::stac::server_helpers::wgs84_boxes_intersect(tile_wgs, mb) {
+        return TilerError::NotFound(format!(
+            "Tile {tms}/{z}/{x}/{y} is outside mosaic bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
+            mb[0], mb[1], mb[2], mb[3]
+        ));
+    }
+    TilerError::NoContent
+}
+
+/// Compute empty-mask statistics fallback for mosaic zonal statistics (`{"b1": ...}`).
+pub fn empty_mosaic_b1_stats(opts: &cogzilla_zonal::StatsOptions) -> (Value, Vec<String>) {
+    let mut empty = cogzilla_zonal::compute_f32_band_stats(&[], "b1", opts);
+    if let Some(o) = empty.as_object_mut() {
+        o.insert("area".into(), Value::Null);
+    }
+    (json!({"b1": empty}), Vec::new())
+}
+
+/// Build `/mosaic*/bounds` JSON response with optional `bounds_crs` reprojection.
+pub fn build_mosaic_bounds_json(
+    mosaic: &ResolvedMosaic,
+    bounds_crs: Option<&cogzilla_proj::CrsModel>,
+) -> Result<Value, TilerError> {
+    let bounds_opt = match mosaic.bounds_wgs84() {
+        Some(b) => Some(match bounds_crs {
+            Some(dst) => crate::stac::server_helpers::reproject_wgs84_bounds(b, dst)?,
+            None => b,
+        }),
+        None => None,
+    };
+    Ok(match mosaic {
+        ResolvedMosaic::MosaicJson(_) => json!({ "bounds": bounds_opt }),
+        ResolvedMosaic::Catalog { catalog } => json!({ "bounds": bounds_opt, "scenes": catalog.len() }),
+    })
+}
+
+/// Query flattened scene asset hrefs intersecting a point `(lon, lat)` in WebMercator.
+pub async fn query_mosaic_point_assets(
+    mosaic: &ResolvedMosaic,
+    lon: f64,
+    lat: f64,
+    params: &CatalogFilterParams,
+) -> Result<Vec<String>, TilerError> {
+    let (mx, my) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+    let (_, grouped) =
+        query_scenes_3857(mosaic, [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6], params, None)
+            .await?;
+    Ok(flatten_grouped_hrefs(&grouped))
+}
+
+/// Validate a POST `/mosaicjson/validate` body and return its parsed raw JSON.
+pub fn validate_mosaicjson_bytes(body: &[u8]) -> Result<Value, TilerError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|e| TilerError::BadRequest(format!("invalid UTF-8 body: {e}")))?;
+    let mj = cogzilla_catalog::MosaicJsonCatalog::from_json_str(text)
+        .map_err(TilerError::BadRequest)?;
+    Ok(mj.raw_json)
+}
+
+/// Validate zoom and `?url=` count for dynamic `/mosaic/tiles/{z}/{x}/{y}`.
+pub fn validate_dynamic_mosaic_tile_urls(z: u8, urls: &[String]) -> Result<(), TilerError> {
+    if z > 30 {
+        return Err(TilerError::BadRequest(format!(
+            "invalid zoom level z={z} (expected 0..=30)"
+        )));
+    }
+    if urls.is_empty() {
+        return Err(TilerError::BadRequest(
+            "missing required ?url= parameter(s) for /mosaic/tiles".into(),
+        ));
+    }
+    if urls.len() > 16 {
+        return Err(TilerError::BadRequest(format!(
+            "too many ?url= parameters ({}; max 16)",
+            urls.len()
+        )));
+    }
+    Ok(())
+}

@@ -8,16 +8,16 @@ mod stats;
 mod stats_post;
 mod tiles;
 
+use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;
+use cogzilla_tiler::stac::server_render::stac_allowed_methods;
 use helpers::*;
 
 use super::*;
-use crate::stac::{EpochFootprintMode, ResolvedAssets, StacRasterAsset, StacZarrSlotOpts, select_stac_asset_names};
+use crate::stac::{AssetSpec, EpochFootprintMode, ResolvedAssets, StacRasterAsset, StacZarrSlotOpts, select_stac_asset_names};
 
 pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<StacZarrSlotOpts> {
     let to_opt = |e: &query::AssetEntry| StacZarrSlotOpts {
-        variable: e.variable.clone(),
-        group: e.group.clone(),
-        sel: e.sel.clone(),
+        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
         bidx_0based: e.bands.as_ref().and_then(|b| b.first()).map(|&v| u64::from(v.saturating_sub(1))),
     };
     if pq.asset_entries.len() == names.len() && pq.asset_entries.iter().zip(names).all(|(e, n)| &e.name == n) {
@@ -34,12 +34,7 @@ pub(super) struct StacContext<'a> {
 }
 
 pub(super) async fn handle<B>(
-    ctx: RequestCtx<'_>,
-    method: Method,
-    sub: &[&str],
-    pq: ParsedQuery,
-    stac: StacContext<'_>,
-    req: Request<B>,
+    ctx: RequestCtx<'_>, method: Method, sub: &[&str], pq: ParsedQuery, stac: StacContext<'_>, req: Request<B>,
 ) -> Resp
 where
     B: hyper::body::Body,
@@ -49,32 +44,21 @@ where
     let engine = Arc::clone(engine);
     let StacContext { prefix: stac_prefix, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
     let (stac_x_assets, stac_urls_hdr, stac_item_hdr) = (pq.assets.clone(), pq.urls.clone(), pgstac_item.clone());
-    let (stac_req_assets, stac_req_entries, stac_req_bidx_by_name, stac_req_bidx, stac_req_expr) = (
-        pq.assets.clone(), pq.asset_entries.clone(), pq.asset_bidx_by_name.clone(), pq.bidx.clone(), pq.expr_raw.clone(),
-    );
+    let stac_specs: Vec<AssetSpec> = pq.asset_entries.iter().map(|e| AssetSpec {
+        name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
+        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
+    }).collect();
+    let (stac_req_assets, stac_req_bidx_by_name, stac_req_bidx, stac_req_expr) =
+        (pq.assets.clone(), pq.asset_bidx_by_name.clone(), pq.bidx.clone(), pq.expr_raw.clone());
     let stac_array = array_asked(&pq, sub.last());
     let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
     let attach_resolved_stac_assets = |resp: &mut super::Resp| {
-        if !resp.status().is_success() { return; }
-        if let Some(item) = stac_item_hdr.clone() {
-            if let Ok(names) = select_stac_asset_names(&item, &stac_req_assets, stac_req_expr.as_deref()) {
-                attach_x_assets(resp, &names);
-            }
-            return;
-        }
-        if stac_urls_hdr.len() > 1 {
-            let items: Vec<_> = stac_urls_hdr.iter().filter_map(|u| engine.stac_cache.get(u).map(|it| it.value().clone())).collect();
-            if items.len() == stac_urls_hdr.len()
-                && let Ok(plan) = crate::stac::plan_multi_epoch_stac(&items, &stac_req_entries, &stac_req_bidx_by_name, stac_req_expr.as_deref(), &stac_req_bidx)
-            {
-                attach_x_assets(resp, &plan.qualified_names);
-            }
-            return;
-        }
-        if let Some(u) = stac_urls_hdr.first()
-            && let Some(item) = engine.stac_cache.get(u).map(|it| it.value().clone())
-            && let Ok(names) = select_stac_asset_names(&item, &stac_req_assets, stac_req_expr.as_deref())
+        if resp.status().is_success()
+            && let Some(names) = resolve_stac_header_assets(
+                &engine.stac_cache, stac_item_hdr.as_ref(), &stac_urls_hdr, &stac_req_assets,
+                &stac_specs, &stac_req_bidx_by_name, &stac_req_bidx, stac_req_expr.as_deref(),
+            )
         {
             attach_x_assets(resp, &names);
         }
@@ -82,17 +66,11 @@ where
 
     let stac_source = match pgstac_item.take() {
         Some(item) => StacSource::Item(item),
-        None => match StacSource::from_urls(pq.urls.clone()) {
-            Ok(src) => src,
-            Err(e) => return error_to_http_response(&e),
-        },
+        None => match StacSource::from_urls(pq.urls.clone()) { Ok(src) => src, Err(e) => return error_to_http_response(&e) },
     };
 
     if (method == Method::POST && sub == ["statistics"]) || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some()) {
-        let mut resp = match stats_post::handle_post_statistics(&engine, &method, stac_source, stac_prefix, pq, req).await {
-            Ok(r) => r,
-            Err(e) => error_to_http_response(&e),
-        };
+        let mut resp = stats_post::handle_post_statistics(&engine, &method, stac_source, stac_prefix, pq, req).await.unwrap_or_else(|e| error_to_http_response(&e));
         attach_resolved_stac_assets(&mut resp);
         return resp;
     }
@@ -113,21 +91,19 @@ where
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         (Method::GET, ["assets"]) => metadata::handle_assets(&engine, &stac_source).await,
         (Method::GET, ["bounds"]) => metadata::handle_bounds(&engine, &stac_source, &pq).await,
-        (Method::GET, ["info"]) => metadata::handle_info(&engine, &stac_source, &pq).await,
-        (Method::GET, ["info.geojson"]) => metadata::handle_info_geojson(&engine, &stac_source, &pq).await,
+        (Method::GET, ["info"]) => metadata::handle_info(&engine, &stac_source, &pq, false).await,
+        (Method::GET, ["info.geojson"]) => metadata::handle_info(&engine, &stac_source, &pq, true).await,
         (Method::GET, ["asset_statistics"]) => stats::handle_asset_statistics(&engine, &stac_source, &pq).await,
         (Method::GET, ["statistics"]) => stats::handle_get_statistics(&engine, stac_source, stac_prefix, pq).await,
         (Method::GET, ["tiles"]) => metadata::handle_tiles_list(&engine, &stac_source, &pq, host, forwarded_prefix, raw_query).await,
         (Method::GET, ["tiles", tms]) => metadata::handle_tileset(&engine, &stac_source, &pq, host, forwarded_prefix, tms, raw_query).await,
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => {
-            let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
-            metadata::handle_tilejson(&engine, &stac_source, &pq, host, stac_prefix, tms, raw_query).await
+            metadata::handle_tilejson(&engine, &stac_source, &pq, host, stac_prefix, if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" }, raw_query).await
         }
         (Method::GET, ["viewer"]) if stac_prefix != "stac" => Err(EngineError::NotFound("Not Found".into())),
         (Method::GET, [_, "map.html"]) | (Method::GET, ["map.html"]) | (Method::GET, ["viewer"]) => {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
-            let tj_url = format!("{forwarded_prefix}/{stac_prefix}/{tms}/tilejson.json?{raw_query}");
-            Ok((Bytes::from(build_map_html(&tj_url)), "text/html; charset=utf-8"))
+            Ok((Bytes::from(build_map_html(&format!("{forwarded_prefix}/{stac_prefix}/{tms}/tilejson.json?{raw_query}"))), "text/html; charset=utf-8"))
         }
         (Method::GET, ["renders"]) => metadata::handle_renders(&engine, stac_source, host, forwarded_prefix, None).await,
         (Method::GET, ["renders", render_id]) => metadata::handle_renders(&engine, stac_source, host, forwarded_prefix, Some(render_id)).await,
@@ -155,21 +131,10 @@ where
         (Method::GET, ["bbox", bbox_seg]) => render::handle_bbox(&engine, &stac_source, stac_prefix, pq, bbox_seg, None, stac_has_typed_retype, &mut geo_meta).await,
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => render::handle_bbox(&engine, &stac_source, stac_prefix, pq, bbox_seg, Some(dims_ext), stac_has_typed_retype, &mut geo_meta).await,
         (Method::POST, ["feature", dims_ext]) => render::handle_feature(&engine, &stac_source, stac_prefix, pq, Some(dims_ext), None, req, stac_has_typed_retype, &mut geo_meta).await,
-        (Method::POST, [feat_ext]) if *feat_ext == "feature" || feat_ext.starts_with("feature.") => {
-            render::handle_feature(&engine, &stac_source, stac_prefix, pq, None, feat_ext.strip_prefix("feature."), req, stac_has_typed_retype, &mut geo_meta).await
+        (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
+            render::handle_feature(&engine, &stac_source, stac_prefix, pq, None, f.strip_prefix("feature."), req, stac_has_typed_retype, &mut geo_meta).await
         }
-        (_, ["statistics"]) => Err(EngineError::MethodNotAllowed("GET, POST, HEAD")),
-        (_, [f]) if *f == "feature" || f.starts_with("feature.") => Err(EngineError::MethodNotAllowed("POST")),
-        (_, ["feature", _] | ["points"] | ["profile"]) => Err(EngineError::MethodNotAllowed("POST")),
-        (
-            _,
-            ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"]
-            | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..]
-            | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _]
-            | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"]
-            | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"],
-        ) => Err(EngineError::MethodNotAllowed("GET, HEAD")),
-        _ => Err(EngineError::NotFound(path.to_string())),
+        _ => Err(stac_allowed_methods(sub).map_or_else(|| EngineError::NotFound(path.to_string()), EngineError::MethodNotAllowed)),
     };
 
     let res = match res {
@@ -205,8 +170,6 @@ where
     if !matches!(sub, ["assets"] | ["tiles"] | ["tiles", _] | [_, "map.html"] | ["map.html"] | ["viewer"] | ["renders"] | ["renders", _]) {
         attach_resolved_stac_assets(&mut resp);
     }
-    if let Some((bbox, epsg, is_crs84)) = geo_meta {
-        attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
-    }
+    if let Some((bbox, epsg, is_crs84)) = geo_meta { attach_geo_headers(&mut resp, bbox, epsg, is_crs84); }
     resp
 }

@@ -8,9 +8,13 @@ pub mod bitemporal;
 pub mod bitemporal_points;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod catalog_ops;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod composite_ops;
 pub mod engine;
 pub mod gpu;
 pub mod reader;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod render_ops;
 
 pub use engine::{
     MAX_PLANES_PER_RASTER, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands, wanted_bands,

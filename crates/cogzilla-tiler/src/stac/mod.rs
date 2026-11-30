@@ -8,10 +8,13 @@ pub mod multi_asset;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod native_assets;
 pub mod reader;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod route_ops;
 pub mod server_helpers;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod server_ops;
 pub mod server_render;
+pub mod tile_helpers;
 
 pub use assets::{
     ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
