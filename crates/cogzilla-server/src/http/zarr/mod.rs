@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use cogzilla_zarr::{ZarrError, ZarrGeo};
+use cogzilla_zarr::ZarrError;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -34,6 +34,9 @@ pub(super) use self::routes::handle;
 /// stores into [`ZarrStore`] via [`cogzilla_tiler::zarr::ByteStoreZarrAdapter`] (#855).
 pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_io::CogStore>>;
 
+/// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
+pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_io::CogStore>>;
+
 /// Shared per-process [`cogzilla_tiler::zarr::ZarrCaches`] backing `/zarr/*`, `/stac/*` Zarr
 /// assets, `/metrics`, `/stats`, and `POST /admin/clear-cache`.
 fn server_zarr_caches() -> &'static Arc<cogzilla_tiler::zarr::ZarrCaches> {
@@ -47,20 +50,6 @@ pub(crate) fn append_zarr_metrics(out: &mut String) {
 
 pub(crate) fn zarr_stats_json() -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&server_zarr_caches().stats())
-}
-
-async fn resolve_geo_cached(
-    url: Option<&str>,
-    validator: &str,
-    store: &ServerZarrStore,
-    group: &cogzilla_zarr::GroupView<'_>,
-    group_path: Option<&str>,
-    variable: &str,
-    meta: &cogzilla_zarr::ArrayMeta,
-) -> Result<Arc<ZarrGeo>, ZarrError> {
-    server_zarr_caches()
-        .resolve_geo_cached(url, validator, store, group, group_path, variable, meta)
-        .await
 }
 
 pub(crate) fn clear_zarr_cache() {
