@@ -9,7 +9,7 @@ use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
 use super::core::select_ifd_for_bbox;
@@ -106,7 +106,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     resample: ResampleMode,
     return_mask: bool,
-) -> Result<Option<ResolvedCogGrid>, EngineError> {
+) -> Result<Option<ResolvedCogGrid>, TilerError> {
     if cogs.is_empty() {
         return Ok(None);
     }
@@ -147,7 +147,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
         for &b1 in src_bands_1based {
             let b0 = b1.saturating_sub(1);
             if b1 == 0 || b0 >= max_bands {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band {b1} out of range (dataset has {max_bands} bands)"
                 )));
             }
@@ -183,7 +183,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
             let c_ifd = &c.index.ifds[ifd_idx];
             let b0 = b1.saturating_sub(1);
             if b1 == 0 || b0 >= c_ifd.samples_per_pixel {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band {b1} out of range (dataset has {} bands)",
                     c_ifd.samples_per_pixel
                 )));

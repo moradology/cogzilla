@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches};
-use cogzilla_tiler::{CogBlockStore, TilerContext};
+use cogzilla_tiler::{CogBlockStore, TilerContext, ZarrByteStore, ZarrCaches};
 use cogzilla_zonal::BurnedLabels;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};

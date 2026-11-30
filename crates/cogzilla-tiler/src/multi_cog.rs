@@ -17,7 +17,7 @@ use crate::cog::{
     BandRequest, TileRequest, TilerContext, format_float_tile, needs_source_unscale,
     run_cpu_render, tile_fetch_range_for_plan,
 };
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 /// Multi-COG reader handle over co-registered single-band assets (`[B4, B3, B2]`, `[VV, VH]`, etc.).
 #[derive(Clone)]
@@ -31,7 +31,7 @@ impl<S: CogBlockStore> MultiCogReader<S> {
         Self { ctx, cogs }
     }
 
-    pub async fn render_tile(&self, req: &TileRequest) -> Result<Bytes, EngineError> {
+    pub async fn render_tile(&self, req: &TileRequest) -> Result<Bytes, TilerError> {
         self.ctx.render_multi_cog_tile(&self.cogs, req).await
     }
 }
@@ -102,7 +102,7 @@ pub fn cogs_share_base_grid(cogs: &[Arc<OpenedCog>]) -> bool {
 pub fn validate_multi_cog_grid(
     cogs: &[Arc<OpenedCog>],
     ifd_idx: usize,
-) -> Result<(), EngineError> {
+) -> Result<(), TilerError> {
     if cogs.len() <= 1 {
         return Ok(());
     }
@@ -110,12 +110,12 @@ pub fn validate_multi_cog_grid(
     let primary_gk = &cogs[0].index.geo_keys;
     for (k, c) in cogs.iter().enumerate().skip(1) {
         if !geo_keys_match(&c.index.geo_keys, primary_gk) {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "multi-COG asset #{k} CRS does not match primary asset"
             )));
         }
         let Some(other) = c.index.ifds.get(ifd_idx) else {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "multi-COG asset #{k} has {} overviews, fewer than primary asset (need IFD {ifd_idx})",
                 c.index.ifds.len()
             )));
@@ -128,7 +128,7 @@ pub fn validate_multi_cog_grid(
             || other.tiles_down != primary_ifd.tiles_down
             || !affines_match(&other.pixel_to_crs, &primary_ifd.pixel_to_crs)
         {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "multi-COG asset #{k} grid ({}x{}, tile {}x{}) does not match primary ({}x{}, tile {}x{})",
                 other.width,
                 other.height,
@@ -151,7 +151,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         self.render_multi_cog_tile_with_ortho(cogs, req, &crate::ortho::OrthoOptions::default())
             .await
     }
@@ -161,7 +161,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         if cogs.len() == 1 {
             return self.render_tile_with_ortho(&cogs[0], req, ortho).await;
         }
@@ -252,7 +252,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, &raw_req, ortho).await?,
                 512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, &raw_req, ortho).await?,
                 other => {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
                     )));
                 }
@@ -263,7 +263,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         match req.tile_size {
             256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
             512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, req, ortho).await,
-            other => Err(EngineError::BadRequest(format!(
+            other => Err(TilerError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
         }
@@ -274,9 +274,9 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         if cogs.is_empty() || cogs.len() > 16 {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "multi-COG compositing supports 1..=16 assets, got {}",
                 cogs.len()
             )));
@@ -323,10 +323,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             .collect();
 
         let apply_unscale = req.unscale && needs_source_unscale(&req.bands, req.format);
-        let make_src = |b_1based: u16| -> Result<BandSource<'_>, EngineError> {
+        let make_src = |b_1based: u16| -> Result<BandSource<'_>, TilerError> {
             let idx = b_1based.saturating_sub(1) as usize;
             if b_1based == 0 || idx >= all_refs.len() {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band b{b_1based} out of range (only {} assets were provided)",
                     all_refs.len()
                 )));
@@ -375,7 +375,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             for &b in &prog.used_bands {
                 let idx = b.saturating_sub(1) as usize;
                 if b == 0 || idx >= all_refs.len() {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "band b{b} out of range (only {} assets were provided)",
                         all_refs.len()
                     )));
@@ -396,7 +396,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
             crate::cog::block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs))
         };
-        let math_srcs = |prog: &ExprProgram| -> Result<Vec<BandSource<'_>>, EngineError> {
+        let math_srcs = |prog: &ExprProgram| -> Result<Vec<BandSource<'_>>, TilerError> {
             prog.used_bands.iter().map(|&b| make_src(b)).collect()
         };
         match &req.bands {
@@ -695,7 +695,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
             | BandRequest::Pansharpen { .. }
-            | BandRequest::MultiBand { .. } => Err(EngineError::BadRequest(
+            | BandRequest::MultiBand { .. } => Err(TilerError::BadRequest(
                 "multi-band custom expressions and pansharpening are rendered via bbox pipeline".into(),
             )),
             BandRequest::CustomExpr {
@@ -826,5 +826,751 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .await)
             }
         }
+    }
+}
+
+impl<S: CogBlockStore> MultiCogReader<S> {
+    fn build_band_meta(&self, indices_1based: &[u16]) -> Vec<crate::buffer::BandMeta> {
+        indices_1based
+            .iter()
+            .map(|&b1| {
+                let idx = usize::from(b1.saturating_sub(1));
+                let cog = self.cogs.get(idx).or_else(|| self.cogs.first());
+                let Some(cog) = cog else {
+                    return crate::buffer::BandMeta {
+                        name: format!("b{b1}"),
+                        ..crate::buffer::BandMeta::default()
+                    };
+                };
+                let full = cog.index.full_res();
+                let desc = cog
+                    .index
+                    .band_descriptions
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .cloned();
+                crate::buffer::BandMeta {
+                    name: desc.clone().unwrap_or_else(|| format!("b{b1}")),
+                    source_sample_type: full.sample_type,
+                    nodata: cog.index.nodata.map(f64::from),
+                    scale: cog.index.scales_f64.first().copied().unwrap_or(1.0),
+                    offset: cog.index.offsets_f64.first().copied().unwrap_or(0.0),
+                    description: desc,
+                    wavelength: None,
+                    colorinterp: None,
+                }
+            })
+            .collect()
+    }
+}
+
+impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
+    fn info(&self) -> crate::plan::DatasetInfo {
+        let Some(primary) = self.cogs.first() else {
+            return crate::plan::DatasetInfo {
+                bounds_wgs84: [-180.0, -90.0, 180.0, 90.0],
+                minzoom: 0,
+                maxzoom: 0,
+                width: 0,
+                height: 0,
+                band_count: 0,
+                sample_type: cogzilla_raster::SampleType::Float32,
+                nodata: None,
+                band_descriptions: Vec::new(),
+            };
+        };
+        let full = primary.index.full_res();
+        let ortho = crate::ortho::OrthoOptions::default();
+        let bounds_wgs84 =
+            crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)
+                .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+        let (minzoom, maxzoom) =
+            crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)
+                .unwrap_or((0, 0));
+        let band_descriptions = self
+            .cogs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                c.index
+                    .band_descriptions
+                    .first()
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1))
+            })
+            .collect();
+        crate::plan::DatasetInfo {
+            bounds_wgs84,
+            minzoom,
+            maxzoom,
+            width: full.width,
+            height: full.height,
+            band_count: self.cogs.len() as u16,
+            sample_type: full.sample_type,
+            nodata: primary.index.nodata.map(f64::from),
+            band_descriptions,
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &cogzilla_tms::GeoBox,
+        opts: &crate::plan::ReadOpts,
+    ) -> impl std::future::Future<Output = Result<crate::buffer::RasterBuffer, TilerError>>
+    + cogzilla_io::MaybeSend {
+        let ctx = Arc::clone(&self.ctx);
+        let cogs = self.cogs.clone();
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        let meta_builder = self.clone();
+        async move {
+            if cogs.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "MultiCogReader requires at least one COG".into(),
+                ));
+            }
+            let bbox = geobox.bounds();
+            let w = geobox.width;
+            let h = geobox.height;
+            let pixels = (w as usize).saturating_mul(h as usize);
+            let nodata_f32 = opts.nodata_override.map(|v| v as f32);
+
+            let (band_req, out_bands, band_meta) = match &opts.bands {
+                crate::plan::BandSelection::All => {
+                    let indices: Vec<u16> = (1..=(cogs.len() as u16)).collect();
+                    let meta = meta_builder.build_band_meta(&indices);
+                    let req = if indices.len() == 1 {
+                        BandRequest::Single {
+                            band_1based: indices[0],
+                            rescale: (0.0, 1.0),
+                            colormap: cogzilla_kernel::ColormapName::Grayscale,
+                        }
+                    } else {
+                        BandRequest::MultiBand {
+                            bands_1based: indices.clone(),
+                        }
+                    };
+                    (req, indices.len(), meta)
+                }
+                crate::plan::BandSelection::Indices(indices) => {
+                    if indices.is_empty() {
+                        return Err(TilerError::BadRequest(
+                            "BandSelection::Indices must be non-empty".into(),
+                        ));
+                    }
+                    let meta = meta_builder.build_band_meta(indices);
+                    let req = if indices.len() == 1 {
+                        BandRequest::Single {
+                            band_1based: indices[0],
+                            rescale: (0.0, 1.0),
+                            colormap: cogzilla_kernel::ColormapName::Grayscale,
+                        }
+                    } else {
+                        BandRequest::MultiBand {
+                            bands_1based: indices.clone(),
+                        }
+                    };
+                    (req, indices.len(), meta)
+                }
+                crate::plan::BandSelection::Expr(prog) => (
+                    BandRequest::CustomExpr {
+                        prog: prog.clone(),
+                        rescale: (0.0, 1.0),
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    },
+                    1,
+                    vec![crate::buffer::BandMeta {
+                        name: "expr".into(),
+                        source_sample_type: cogzilla_raster::SampleType::Float32,
+                        ..crate::buffer::BandMeta::default()
+                    }],
+                ),
+                crate::plan::BandSelection::ExprMulti(progs) => {
+                    let n = progs.len();
+                    let meta = (0..n)
+                        .map(|i| crate::buffer::BandMeta {
+                            name: format!("expr_{}", i + 1),
+                            source_sample_type: cogzilla_raster::SampleType::Float32,
+                            ..crate::buffer::BandMeta::default()
+                        })
+                        .collect();
+                    (
+                        BandRequest::CustomExprMulti {
+                            progs: progs.clone(),
+                        },
+                        n,
+                        meta,
+                    )
+                }
+                crate::plan::BandSelection::Complex { band_1based, mode } => (
+                    BandRequest::Complex {
+                        band_1based: *band_1based,
+                        mode: mode.unwrap_or(cogzilla_kernel::ComplexMode::Amplitude),
+                        rescale: (0.0, 1.0),
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    },
+                    1,
+                    meta_builder.build_band_meta(&[*band_1based]),
+                ),
+                crate::plan::BandSelection::ComplexCoherence {
+                    bands_1based,
+                    window,
+                } => (
+                    BandRequest::ComplexCoherence {
+                        bands_1based: *bands_1based,
+                        window: *window,
+                        rescale: (0.0, 1.0),
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    },
+                    1,
+                    vec![crate::buffer::BandMeta {
+                        name: "coherence".into(),
+                        source_sample_type: cogzilla_raster::SampleType::Float32,
+                        ..crate::buffer::BandMeta::default()
+                    }],
+                ),
+                crate::plan::BandSelection::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                } => {
+                    let req = BandRequest::Speckle {
+                        bands_1based: bands_1based.clone(),
+                        algorithm: *algorithm,
+                        post: *post,
+                        rescale_min: [0.0; 3],
+                        rescale_max: [1.0; 3],
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    };
+                    let n = req.output_bands();
+                    let meta = (0..n)
+                        .map(|i| crate::buffer::BandMeta {
+                            name: format!("speckle_{}", i + 1),
+                            source_sample_type: cogzilla_raster::SampleType::Float32,
+                            ..crate::buffer::BandMeta::default()
+                        })
+                        .collect();
+                    (req, n, meta)
+                }
+                crate::plan::BandSelection::Pansharpen {
+                    bands_1based,
+                    band_count,
+                    params,
+                    ms_resample,
+                } => (
+                    BandRequest::Pansharpen {
+                        bands_1based: *bands_1based,
+                        band_count: *band_count,
+                        params: *params,
+                        ms_resample: *ms_resample,
+                        rescale_min: [0.0; 3],
+                        rescale_max: [1.0; 3],
+                    },
+                    3,
+                    meta_builder.build_band_meta(&bands_1based[..3]),
+                ),
+            };
+
+            let raw = crate::bbox::render_crs_bbox_with_ortho(
+                &ctx,
+                &cogs,
+                bbox,
+                &geobox.crs,
+                w,
+                h,
+                None,
+                &band_req,
+                opts.resample,
+                OutputFormat::RawF32,
+                nodata_f32,
+                None,
+                None,
+                opts.return_mask,
+                opts.unscale,
+                &opts.ortho,
+            )
+            .await?;
+
+            let (slab, mask) = crate::cog_reader::raw_f32_bytes_to_contiguous_slab(
+                &raw,
+                out_bands,
+                pixels,
+                opts.return_mask,
+            )?;
+            Ok(crate::buffer::RasterBuffer {
+                geobox,
+                storage: crate::buffer::RasterStorage::ContiguousChw {
+                    bands: out_bands,
+                    data: crate::buffer::RasterPlanes::F32(slab),
+                },
+                mask,
+                band_meta,
+            })
+        }
+    }
+
+    fn render(
+        &self,
+        geobox: &cogzilla_tms::GeoBox,
+        plan: &crate::plan::RenderPlan,
+    ) -> impl std::future::Future<Output = Result<crate::plan::EncodedOutput, TilerError>>
+    + cogzilla_io::MaybeSend {
+        let ctx = Arc::clone(&self.ctx);
+        let cogs = self.cogs.clone();
+        let geobox = if plan.buffer_px > 0 {
+            geobox
+                .pad_pixels(plan.buffer_px)
+                .unwrap_or_else(|_| geobox.clone())
+        } else {
+            geobox.clone()
+        };
+        let plan = plan.clone();
+        async move {
+            if cogs.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "MultiCogReader requires at least one COG".into(),
+                ));
+            }
+            if let crate::plan::RenderStyle::Vector {
+                band_1based,
+                math,
+                mode,
+                spec,
+                mvt_buffer,
+                corner_lattice,
+                ..
+            } = &plan.style
+            {
+                let vec_mode = match mode {
+                    crate::plan::VectorExtractMode::Contours => {
+                        crate::vector::VectorExtractMode::Contours
+                    }
+                    crate::plan::VectorExtractMode::Isobands => {
+                        crate::vector::VectorExtractMode::Isobands
+                    }
+                    crate::plan::VectorExtractMode::Polygonize => {
+                        crate::vector::VectorExtractMode::Polygonize
+                    }
+                };
+                let band_req = match math {
+                    Some(prog) => BandRequest::CustomExpr {
+                        prog: prog.clone(),
+                        rescale: (0.0, 1.0),
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    },
+                    None => BandRequest::Single {
+                        band_1based: *band_1based,
+                        rescale: (0.0, 1.0),
+                        colormap: cogzilla_kernel::ColormapName::Grayscale,
+                    },
+                };
+                let tile_bbox = geobox.bounds();
+                let (render_bbox, grid_w, grid_h) = if *corner_lattice {
+                    let n = geobox.width.max(geobox.height);
+                    let (exp_bbox, n_verts) = crate::vector::expanded_corner_bbox(tile_bbox, n);
+                    (exp_bbox, n_verts, n_verts)
+                } else {
+                    (tile_bbox, geobox.width, geobox.height)
+                };
+                let grid_vals = crate::vector::sample_cog_scalar_grid_with_ortho(
+                    &ctx,
+                    &cogs,
+                    render_bbox,
+                    &geobox.crs,
+                    grid_w,
+                    grid_h,
+                    &band_req,
+                    plan.resample,
+                    plan.nodata_override,
+                    plan.unscale,
+                    &plan.ortho,
+                )
+                .await?;
+                let grid = if *corner_lattice {
+                    cogzilla_raster::ContourGrid::from_vertex_corners(
+                        tile_bbox,
+                        grid_w as usize,
+                        grid_h as usize,
+                        grid_vals,
+                    )
+                } else {
+                    cogzilla_raster::ContourGrid::from_pixel_centers(
+                        tile_bbox,
+                        grid_w as usize,
+                        grid_h as usize,
+                        grid_vals,
+                    )
+                }
+                .map_err(TilerError::BadRequest)?;
+                let vec_spec = crate::vector::ContourExtractSpec::from_opts(
+                    Some(f64::from(spec.increment)),
+                    spec.minz.map(f64::from),
+                    spec.maxz.map(f64::from),
+                )?;
+                let bytes = match plan.format {
+                    crate::plan::TilerOutputFormat::Mvt => crate::vector::extract_vector_mvt(
+                        &grid,
+                        tile_bbox,
+                        vec_mode,
+                        &vec_spec,
+                        *mvt_buffer,
+                    )?,
+                    crate::plan::TilerOutputFormat::GeoJson => {
+                        crate::vector::extract_vector_geojson(
+                            &grid,
+                            &geobox.crs,
+                            &cogzilla_proj::CrsModel::Geographic,
+                            vec_mode,
+                            &vec_spec,
+                        )?
+                    }
+                    _ => {
+                        return Err(TilerError::BadRequest(
+                            "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
+                        ));
+                    }
+                };
+                return Ok(crate::plan::EncodedOutput {
+                    bytes: Bytes::from(bytes),
+                    content_type: plan.format.content_type(),
+                });
+            }
+
+            let band_req = crate::cog_reader::render_style_to_band_request(&plan.style)?;
+
+            if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+                let raw = crate::bbox::render_crs_bbox_with_ortho(
+                    &ctx,
+                    &cogs,
+                    geobox.bounds(),
+                    &geobox.crs,
+                    geobox.width,
+                    geobox.height,
+                    None,
+                    &band_req,
+                    plan.resample,
+                    OutputFormat::RawF32,
+                    plan.nodata_override,
+                    None,
+                    None,
+                    plan.return_mask,
+                    plan.unscale,
+                    &plan.ortho,
+                )
+                .await?;
+                let epsg = match &geobox.crs {
+                    cogzilla_proj::CrsModel::Epsg3857 => 3857,
+                    _ => 4326,
+                };
+                let tif_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options(
+                    &raw,
+                    geobox.width,
+                    geobox.height,
+                    cogzilla_raster::SampleType::Float32,
+                    None,
+                    geobox.bounds(),
+                    epsg,
+                    plan.return_mask,
+                    cogs[0].index.nodata.map(f64::from),
+                    |v| v,
+                    *gt_opts,
+                );
+                return Ok(crate::plan::EncodedOutput {
+                    bytes: tif_bytes,
+                    content_type: "image/tiff; application=geotiff",
+                });
+            }
+
+            let raster_fmt = match plan.format {
+                crate::plan::TilerOutputFormat::Raster(f) => f,
+                crate::plan::TilerOutputFormat::Auto => OutputFormat::Png,
+                _ => {
+                    return Err(TilerError::BadRequest(
+                        "vector output format requires RenderStyle::Vector".into(),
+                    ));
+                }
+            };
+            if plan.buffer_px == 0
+                && plan.nodata_override.is_none()
+                && plan.custom_colormap.is_none()
+                && plan.color_formula.is_none()
+                && plan.return_mask
+                && !plan.ortho.is_explicitly_requested()
+                && cogs_share_base_grid(&cogs)
+                && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&geobox)
+            {
+                let req = TileRequest {
+                    tile,
+                    tile_size: geobox.width,
+                    bands: band_req,
+                    resample: plan.resample,
+                    format: raster_fmt,
+                    unscale: plan.unscale,
+                };
+                let bytes = ctx.render_multi_cog_tile(&cogs, &req).await?;
+                return Ok(crate::plan::EncodedOutput {
+                    bytes,
+                    content_type: crate::encode::raster_content_type(raster_fmt),
+                });
+            }
+
+            let bytes = crate::bbox::render_crs_bbox_with_ortho(
+                &ctx,
+                &cogs,
+                geobox.bounds(),
+                &geobox.crs,
+                geobox.width,
+                geobox.height,
+                None,
+                &band_req,
+                plan.resample,
+                raster_fmt,
+                plan.nodata_override,
+                plan.custom_colormap.as_ref(),
+                plan.color_formula.as_ref(),
+                plan.return_mask,
+                plan.unscale,
+                &plan.ortho,
+            )
+            .await?;
+            Ok(crate::plan::EncodedOutput {
+                bytes,
+                content_type: crate::encode::raster_content_type(raster_fmt),
+            })
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &crate::plan::PointOpts,
+    ) -> impl std::future::Future<Output = Result<crate::plan::PointResult, TilerError>>
+    + cogzilla_io::MaybeSend {
+        let ctx = Arc::clone(&self.ctx);
+        let cogs = self.cogs.clone();
+        let opts = opts.clone();
+        async move {
+            if cogs.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "MultiCogReader requires at least one COG".into(),
+                ));
+            }
+            let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
+                return Err(TilerError::NotFound(format!(
+                    "point ({lon}, {lat}) is outside dataset bounds"
+                )));
+            };
+            let futs = cogs.iter().map(|cog| {
+                let ctx = Arc::clone(&ctx);
+                let cog = Arc::clone(cog);
+                let opts = opts.clone();
+                async move {
+                    crate::point_batch::sample_cog_points_at_ifd_with_ortho(
+                        &ctx,
+                        &cog,
+                        0,
+                        &[(norm_lon, lat)],
+                        Some(&[1]),
+                        cogzilla_kernel::ResampleMode::Nearest,
+                        opts.unscale,
+                        opts.nodata_override,
+                        0,
+                        &opts.ortho,
+                    )
+                    .await
+                }
+            });
+            let results = futures_util::future::try_join_all(futs).await?;
+            if results.iter().all(|s| s.blocks_fetched == 0) {
+                return Err(TilerError::NotFound(format!(
+                    "point ({lon}, {lat}) is outside dataset bounds"
+                )));
+            }
+            let mut values = Vec::with_capacity(results.len());
+            let mut band_names = Vec::with_capacity(results.len());
+            for (i, sampled) in results.into_iter().enumerate() {
+                let val = sampled
+                    .values_as_json_rows()
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.into_iter().next())
+                    .and_then(|v| v.as_f64());
+                values.push(val);
+                let name = sampled
+                    .band_names
+                    .into_iter()
+                    .next()
+                    .filter(|s| !s.is_empty() && s != "b1")
+                    .unwrap_or_else(|| format!("b{}", i + 1));
+                band_names.push(name);
+            }
+            Ok(crate::plan::PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names,
+            })
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &crate::plan::DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<crate::plan::DatasetStatistics, TilerError>>
+    + cogzilla_io::MaybeSend {
+        let ctx = Arc::clone(&self.ctx);
+        let cogs = self.cogs.clone();
+        let opts = opts.clone();
+        async move {
+            if cogs.is_empty() {
+                return Err(TilerError::BadRequest(
+                    "MultiCogReader requires at least one COG".into(),
+                ));
+            }
+            let futs = cogs.iter().map(|cog| {
+                let ctx = Arc::clone(&ctx);
+                let cog = Arc::clone(cog);
+                let opts = opts.clone();
+                async move {
+                    crate::statistics::compute_statistics_with_options_and_ortho(
+                        &ctx,
+                        &cog,
+                        opts.max_size,
+                        None,
+                        opts.unscale,
+                        opts.nodata_override,
+                        &opts.stats,
+                        &opts.ortho,
+                    )
+                    .await
+                }
+            });
+            let results = futures_util::future::try_join_all(futs).await?;
+            let mut bands = std::collections::BTreeMap::new();
+            for (i, json) in results.into_iter().enumerate() {
+                if let Some(obj) = json.as_object()
+                    && let Some((_, v)) = obj.iter().next()
+                {
+                    bands.insert(format!("b{}", i + 1), crate::cog_reader::json_to_band_stats(v));
+                }
+            }
+            Ok(crate::plan::DatasetStatistics { bands })
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::plan::{
+        BandSelection, DatasetStatsOpts, PointOpts, ReadOpts, RenderPlan, RenderStyle,
+        TilerOutputFormat,
+    };
+    use crate::reader::DatasetReader;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_proj::CrsModel;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tms::GeoBox;
+
+    fn make_single_band_cog(val: f32) -> Vec<u8> {
+        let (w, h) = (16u32, 16u32);
+        let mut raw = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+        write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            w,
+            h,
+            SampleType::Float32,
+            None,
+            [-10.0, 40.0, -9.0, 41.0],
+            4326,
+            false,
+            None,
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .to_vec()
+    }
+
+    async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) {
+        let info = reader.info();
+        assert_eq!(info.band_count, 3);
+        assert_eq!(info.width, 16);
+        assert_eq!(info.height, 16);
+
+        let buf = reader
+            .read(
+                geobox,
+                &ReadOpts {
+                    bands: BandSelection::All,
+                    ..ReadOpts::default()
+                },
+            )
+            .await
+            .expect("read");
+        assert_eq!(buf.bands(), 3);
+        let b0 = buf.band_to_f32(0).expect("b0");
+        let b1 = buf.band_to_f32(1).expect("b1");
+        let b2 = buf.band_to_f32(2).expect("b2");
+        assert!((b0[0] - 10.0).abs() < 1e-3);
+        assert!((b1[0] - 20.0).abs() < 1e-3);
+        assert!((b2[0] - 30.0).abs() < 1e-3);
+
+        let rendered = reader
+            .render(
+                geobox,
+                &RenderPlan::new(
+                    RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0; 3],
+                        rescale_max: [100.0; 3],
+                    },
+                    TilerOutputFormat::Raster(OutputFormat::Png),
+                ),
+            )
+            .await
+            .expect("render");
+        assert_eq!(rendered.content_type, "image/png");
+        assert!(rendered.bytes.starts_with(b"\x89PNG"));
+
+        let pt = reader
+            .point(-9.5, 40.5, &PointOpts::default())
+            .await
+            .expect("point");
+        assert_eq!(pt.values.len(), 3);
+        assert!((pt.values[0].unwrap() - 10.0).abs() < 1e-3);
+        assert!((pt.values[1].unwrap() - 20.0).abs() < 1e-3);
+        assert!((pt.values[2].unwrap() - 30.0).abs() < 1e-3);
+
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .expect("statistics");
+        assert_eq!(stats.bands.len(), 3);
+        assert!((stats.bands["b1"].mean.unwrap() - 10.0).abs() < 1e-3);
+        assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
+        assert!((stats.bands["b3"].mean.unwrap() - 30.0).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn multi_cog_reader_implements_dataset_reader() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://r.tif", make_single_band_cog(10.0));
+        store.insert("mem://g.tif", make_single_band_cog(20.0));
+        store.insert("mem://b.tif", make_single_band_cog(30.0));
+
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cogs = vec![
+            ctx.open_cog("mem://r.tif").await.unwrap(),
+            ctx.open_cog("mem://g.tif").await.unwrap(),
+            ctx.open_cog("mem://b.tif").await.unwrap(),
+        ];
+        let reader = MultiCogReader::new(ctx, cogs);
+        let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 8, 8).unwrap();
+        exercise_dataset_reader(&reader, &geobox).await;
     }
 }

@@ -10,7 +10,7 @@ use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 pub(super) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -48,7 +48,7 @@ pub async fn render_exact_f64_array<S: CogBlockStore>(
     return_mask: bool,
     as_raw_f64: bool,
     allow_empty: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_exact_f64_array_with_ortho(
         engine,
         cog,
@@ -90,10 +90,10 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     as_raw_f64: bool,
     allow_empty: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     if !native_preview {
         if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid bbox: [{}, {}, {}, {}]",
                 bbox[0], bbox[1], bbox[2], bbox[3]
             )));
@@ -102,7 +102,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             bbox[2] += 360.0;
         }
         if bbox[0] >= bbox[2] {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid bbox: [{}, {}, {}, {}]",
                 bbox[0], bbox[1], bbox[2], bbox[3]
             )));
@@ -167,7 +167,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     let n_bands = bands_1based.len();
     for &b in bands_1based {
         if b == 0 || b > ifd.samples_per_pixel {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "bidx {b} out of range (dataset has {} bands)",
                 ifd.samples_per_pixel
             )));
@@ -273,7 +273,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             !crate::helpers::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
         };
         if outside {
-            return Err(EngineError::NotFound(format!(
+            return Err(TilerError::NotFound(format!(
                 "bbox [{}, {}, {}, {}] is outside dataset bounds",
                 bbox[0], bbox[1], bbox[2], bbox[3]
             )));

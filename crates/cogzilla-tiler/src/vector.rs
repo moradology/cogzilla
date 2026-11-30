@@ -19,7 +19,7 @@ use cogzilla_raster::{
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::bbox::{render_crs_bbox_with_ortho, render_exact_f64_array_with_ortho};
 
@@ -62,24 +62,24 @@ pub enum VectorExtractMode {
 }
 
 impl VectorExtractMode {
-    pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, EngineError> {
+    pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
         match alg.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),
             Some(s) if s.eq_ignore_ascii_case("isobands") => Ok(Self::Isobands),
             Some(s) if s.eq_ignore_ascii_case("polygonize") => Ok(Self::Polygonize),
-            _ => Err(EngineError::BadRequest(
+            _ => Err(TilerError::BadRequest(
                 "vector tile output (.mvt, .pbf, .geojson) requires algorithm=contours, isobands, or polygonize".into(),
             )),
         }
     }
 
-    pub fn from_contours_route_algorithm(alg: Option<&str>) -> Result<Self, EngineError> {
+    pub fn from_contours_route_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
         match alg.map(str::trim) {
             None => Ok(Self::Contours),
             Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),
             Some(s) if s.eq_ignore_ascii_case("isobands") => Ok(Self::Isobands),
             Some(s) if s.eq_ignore_ascii_case("polygonize") => Ok(Self::Polygonize),
-            Some(other) => Err(EngineError::BadRequest(format!(
+            Some(other) => Err(TilerError::BadRequest(format!(
                 "unsupported vector algorithm '{other}' on /contours (expected contours, isobands, or polygonize)"
             ))),
         }
@@ -107,17 +107,17 @@ impl ContourExtractSpec {
         increment: Option<f64>,
         minz: Option<f64>,
         maxz: Option<f64>,
-    ) -> Result<Self, EngineError> {
+    ) -> Result<Self, TilerError> {
         let inc = increment.unwrap_or(DEFAULT_CONTOUR_INCREMENT);
         if !inc.is_finite() || inc <= 0.0 {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid contour increment '{inc}': must be finite and > 0"
             )));
         }
         if let (Some(lo), Some(hi)) = (minz, maxz)
             && lo > hi
         {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid contour bounds: minz ({lo}) must be <= maxz ({hi})"
             )));
         }
@@ -135,7 +135,7 @@ pub fn resolve_contour_levels(
     data_min: f64,
     data_max: f64,
     spec: &ContourExtractSpec,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     if !data_min.is_finite() || !data_max.is_finite() {
         return Ok(Vec::new());
     }
@@ -147,7 +147,7 @@ pub fn resolve_contour_levels(
     let inc = spec.increment;
     let est_levels = ((hi - lo) / inc).floor() + 1.0;
     if !est_levels.is_finite() || est_levels > (MAX_CONTOUR_LEVELS as f64) + 1.0 {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "requested contour range ({hi:.4} - {lo:.4}) / {inc} (~{est_levels:.0} levels) exceeds maximum {MAX_CONTOUR_LEVELS} contour levels"
         )));
     }
@@ -159,7 +159,7 @@ pub fn resolve_contour_levels(
     }
     let count = (k_end - k_start + 1) as usize;
     if count > MAX_CONTOUR_LEVELS {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "requested contour range ({hi:.4} - {lo:.4}) / {inc} ({count} levels) exceeds maximum {MAX_CONTOUR_LEVELS} contour levels"
         )));
     }
@@ -220,7 +220,7 @@ pub fn resolve_isoband_breaks(
     data_min: f64,
     data_max: f64,
     spec: &ContourExtractSpec,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     if !data_min.is_finite() || !data_max.is_finite() {
         return Ok(Vec::new());
     }
@@ -232,7 +232,7 @@ pub fn resolve_isoband_breaks(
     let inc = spec.increment;
     let est_bands = ((hi - lo) / inc).ceil() + 1.0;
     if !est_bands.is_finite() || est_bands > (MAX_CONTOUR_LEVELS as f64) + 2.0 {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "requested isoband range ({hi:.4} - {lo:.4}) / {inc} (~{est_bands:.0} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
         )));
     }
@@ -248,7 +248,7 @@ pub fn resolve_isoband_breaks(
     }
     let band_count = (k_end - k_start) as usize;
     if band_count > MAX_CONTOUR_LEVELS {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "requested isoband range ({hi:.4} - {lo:.4}) / {inc} ({band_count} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
         )));
     }
@@ -287,15 +287,15 @@ fn reproject_chain(
     coords
 }
 
-fn serialize_geojson_fc(features: Vec<serde_json::Value>) -> Result<Vec<u8>, EngineError> {
+fn serialize_geojson_fc(features: Vec<serde_json::Value>) -> Result<Vec<u8>, TilerError> {
     let bytes = serde_json::to_vec(&serde_json::json!({
         "type": "FeatureCollection",
         "features": features,
     }))
-    .map_err(|e| EngineError::BadRequest(format!("failed to serialize vector GeoJSON: {e}")))?;
+    .map_err(|e| TilerError::BadRequest(format!("failed to serialize vector GeoJSON: {e}")))?;
 
     if bytes.len() > MAX_CONTOUR_OUTPUT_BYTES {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "vector GeoJSON output size ({} bytes) exceeds cap ({MAX_CONTOUR_OUTPUT_BYTES} bytes); increase increment or reduce bbox/max_size",
             bytes.len()
         )));
@@ -311,7 +311,7 @@ pub fn extract_contours_geojson(
     grid_crs: &CrsModel,
     dst_crs: &CrsModel,
     spec: &ContourExtractSpec,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, TilerError> {
     let empty_fc = || br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
 
     let Some((data_min, data_max)) = grid.finite_min_max() else {
@@ -323,7 +323,7 @@ pub fn extract_contours_geojson(
     }
 
     let extracted = march_contours(grid, &levels, MAX_CONTOUR_VERTICES)
-        .map_err(EngineError::BadRequest)?;
+        .map_err(TilerError::BadRequest)?;
     if extracted.is_empty() {
         return Ok(empty_fc());
     }
@@ -397,7 +397,7 @@ pub fn extract_vector_geojson(
     dst_crs: &CrsModel,
     mode: VectorExtractMode,
     spec: &ContourExtractSpec,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, TilerError> {
     if mode == VectorExtractMode::Contours {
         return extract_contours_geojson(grid, grid_crs, dst_crs, spec);
     }
@@ -415,7 +415,7 @@ pub fn extract_vector_geojson(
                 return Ok(empty_fc());
             }
             let bands = march_isobands(grid, &breaks, MAX_CONTOUR_VERTICES)
-                .map_err(EngineError::BadRequest)?;
+                .map_err(TilerError::BadRequest)?;
             let mut features = Vec::with_capacity(bands.len());
             for band in bands {
                 let coords =
@@ -438,7 +438,7 @@ pub fn extract_vector_geojson(
         }
         VectorExtractMode::Polygonize => {
             let classes = polygonize_grid(grid, MAX_CONTOUR_VERTICES)
-                .map_err(EngineError::BadRequest)?;
+                .map_err(TilerError::BadRequest)?;
             let mut features = Vec::with_capacity(classes.len());
             for cls in classes {
                 let coords =
@@ -470,7 +470,7 @@ pub fn extract_vector_mvt(
     mode: VectorExtractMode,
     spec: &ContourExtractSpec,
     buffer: i32,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, TilerError> {
     let extent = DEFAULT_MVT_EXTENT;
     let span_x = (unbuffered_tile_bounds[2] - unbuffered_tile_bounds[0]).max(1e-30);
     let span_y = (unbuffered_tile_bounds[3] - unbuffered_tile_bounds[1]).max(1e-30);
@@ -490,7 +490,7 @@ pub fn extract_vector_mvt(
                 let levels = resolve_contour_levels(data_min, data_max, spec)?;
                 if !levels.is_empty() {
                     let extracted = march_contours(grid, &levels, MAX_CONTOUR_VERTICES)
-                        .map_err(EngineError::BadRequest)?;
+                        .map_err(TilerError::BadRequest)?;
                     for (idx, lvl) in extracted.into_iter().enumerate() {
                         let tile_lines: Vec<Vec<[f64; 2]>> = lvl
                             .lines
@@ -513,7 +513,7 @@ pub fn extract_vector_mvt(
                 let breaks = resolve_isoband_breaks(data_min, data_max, spec)?;
                 if breaks.len() >= 2 {
                     let bands = march_isobands(grid, &breaks, MAX_CONTOUR_VERTICES)
-                        .map_err(EngineError::BadRequest)?;
+                        .map_err(TilerError::BadRequest)?;
                     for (idx, band) in bands.into_iter().enumerate() {
                         let tile_polys: Vec<Vec<Vec<[f64; 2]>>> = band
                             .polygons
@@ -540,7 +540,7 @@ pub fn extract_vector_mvt(
             }
             VectorExtractMode::Polygonize => {
                 let classes = polygonize_grid(grid, MAX_CONTOUR_VERTICES)
-                    .map_err(EngineError::BadRequest)?;
+                    .map_err(TilerError::BadRequest)?;
                 for (idx, cls) in classes.into_iter().enumerate() {
                     let tile_polys: Vec<Vec<Vec<[f64; 2]>>> = cls
                         .polygons
@@ -571,7 +571,7 @@ pub fn extract_vector_mvt(
 
     let bytes = encode_mvt_tile(&[layer]);
     if bytes.len() > MAX_CONTOUR_OUTPUT_BYTES {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "MVT vector tile size ({} bytes) exceeds cap ({MAX_CONTOUR_OUTPUT_BYTES} bytes); increase increment or reduce bbox/max_size",
             bytes.len()
         )));
@@ -610,7 +610,7 @@ pub async fn sample_cog_scalar_grid<S: CogBlockStore>(
     resample: ResampleMode,
     nodata_override: Option<f32>,
     unscale: bool,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     sample_cog_scalar_grid_with_ortho(
         engine,
         cogs,
@@ -641,9 +641,9 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     nodata_override: Option<f32>,
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     if cogs.is_empty() {
-        return Err(EngineError::NotFound("no COG dataset provided".into()));
+        return Err(TilerError::NotFound("no COG dataset provided".into()));
     }
     let w = width as usize;
     let h = height as usize;
@@ -686,7 +686,7 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         | BandRequest::Spectral { .. }
         | BandRequest::CustomExpr { .. } => {}
         other => {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "contour extraction requires a single elevation band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
             )));
         }
@@ -713,7 +713,7 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     .await?;
 
     if raw.len() != expected_len * 4 {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "unexpected scalar contour grid byte length {} (expected {})",
             raw.len(),
             expected_len * 4
@@ -752,7 +752,7 @@ mod tests {
             &ContourExtractSpec::from_opts(Some(1.0), None, None).unwrap(),
         )
         .unwrap_err();
-        assert!(matches!(err, EngineError::BadRequest(_)));
+        assert!(matches!(err, TilerError::BadRequest(_)));
         assert!(err.to_string().contains("256"));
     }
 }

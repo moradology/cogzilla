@@ -11,7 +11,7 @@ use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 
 use super::coord_map::BboxCoordMap;
@@ -130,7 +130,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     halo_out_px: usize,
     ortho: &OrthoOptions,
     rpc_ctx: Option<ResolvedCogRpc>,
-) -> Result<BboxGridGeom, EngineError> {
+) -> Result<BboxGridGeom, TilerError> {
     let ifd = &primary.index.ifds[ifd_idx];
     let dem: Option<Arc<PrefetchedDem>> = if rpc_ctx.is_some() {
         if let Some(ref dem_url) = ortho.dem_url {
@@ -670,7 +670,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 .wgs84_bounds(full.width, full.height, resolved.base_height);
             let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
             if !crate::ortho::wgs84_boxes_intersect(rb, wb) {
-                return Err(EngineError::NotFound(format!(
+                return Err(TilerError::NotFound(format!(
                     "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
                     rb[0], rb[1], rb[2], rb[3]
                 )));
@@ -682,7 +682,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 full.width,
                 full.height,
             );
-            return Err(EngineError::NotFound(format!(
+            return Err(TilerError::NotFound(format!(
                 "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
                 rb[0], rb[1], rb[2], rb[3]
             )));

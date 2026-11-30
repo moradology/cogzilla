@@ -16,7 +16,7 @@ use cogzilla_proj::{CoordPlan, CrsModel, tile_bounds_3857};
 use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::sync_map::ConcurrentMap;
 
 use super::{
@@ -84,13 +84,13 @@ impl<S: CogBlockStore> TilerContext<S> {
         math: Option<&ExprProgram>,
         unscale: bool,
         defer_math: bool,
-    ) -> Result<TerrainBlocks, EngineError> {
+    ) -> Result<TerrainBlocks, TilerError> {
         let ifd = &cog.index.ifds[ifd_idx];
         // The bands read: the one asked for, or those of the band math over them.
         let wanted: Vec<u16> = math.map_or_else(|| vec![band_1based], |prog| prog.used_bands.clone());
         for &b in &wanted {
             if b == 0 || b > ifd.samples_per_pixel {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band {} out of range (dataset has {} bands)",
                     b, ifd.samples_per_pixel
                 )));
@@ -178,7 +178,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// when the store manages its own freshness-aware open cache, and caching parsed
     /// [`OpenedCog`] metadata in `cog_cache` for generic stores (`MemoryByteStore`,
     /// `FetchByteStore`).
-    pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, EngineError> {
+    pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, TilerError> {
         if self.store.caches_opened_cogs() {
             let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
             return Ok(self.store.open_cog(uri, id).await?);
@@ -205,7 +205,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub async fn open_cog_reader(
         self: &Arc<Self>,
         uri: &str,
-    ) -> Result<crate::cog_reader::CogReader<S>, EngineError> {
+    ) -> Result<crate::cog_reader::CogReader<S>, TilerError> {
         let cog = self.open_cog(uri).await?;
         Ok(crate::cog_reader::CogReader {
             ctx: Arc::clone(self),
@@ -319,14 +319,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
-    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
+    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
         if !cog.index.is_georeferenced {
             let msg = if cog.index.has_rpc {
                 "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
             } else {
                 "dataset has no georeferencing (missing GeoTransform/GCPs; no valid RPCs); geographic operations require a georeferenced raster"
             };
-            return Err(EngineError::BadRequest(msg.into()));
+            return Err(TilerError::BadRequest(msg.into()));
         }
         if let Some(c) = self.crs_cache.get_cloned(&cog.id) {
             return Ok(c);
@@ -348,7 +348,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         self.render_tile_with_ortho(cog, req, &crate::ortho::OrthoOptions::default())
             .await
     }
@@ -359,7 +359,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
@@ -409,7 +409,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &raw_req, ortho)).await?,
                 512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &raw_req, ortho)).await?,
                 other => {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
                     )));
                 }
@@ -443,7 +443,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
                 512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
                 other => {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
                     )));
                 }
@@ -471,7 +471,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         match req.tile_size {
             256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, req, ortho)).await,
             512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, req, ortho)).await,
-            other => Err(EngineError::BadRequest(format!(
+            other => Err(TilerError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
         }
@@ -482,7 +482,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         tile: cogzilla_proj::TileCoord,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Option<(CrsModel, usize, CoordPlan<N>)>, EngineError> {
+    ) -> Result<Option<(CrsModel, usize, CoordPlan<N>)>, TilerError> {
         let crs = self.get_or_build_crs(cog)?;
         if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
             let (target_rx, target_ry) = CrsModel::Geographic.target_resolution_for_tile(tile, N as u32);
@@ -551,7 +551,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
+    ) -> Result<Option<Vec<f32>>, TilerError> {
         let Some((_crs, ifd_idx, plan)) =
             self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
         else {
@@ -628,12 +628,12 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         cog: &OpenedCog,
         reqs: &[TileRequest],
-    ) -> Vec<Result<Bytes, EngineError>> {
+    ) -> Vec<Result<Bytes, TilerError>> {
         if reqs.is_empty() {
             return Vec::new();
         }
         #[allow(unused_mut)]
-        let mut results: Vec<Option<Result<Bytes, EngineError>>> =
+        let mut results: Vec<Option<Result<Bytes, TilerError>>> =
             (0..reqs.len()).map(|_| None).collect();
 
         if reqs.len() >= 2

@@ -5,7 +5,7 @@ use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<&'static str> {
     let count = full.samples_per_pixel as usize;
@@ -45,7 +45,7 @@ fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<
 }
 
 /// TiTiler-compatible `/cog/info` JSON payload built directly from our `CogIndex`.
-pub fn build_cog_info<S: CogBlockStore>(engine: &TilerContext<S>, cog: &OpenedCog) -> Result<serde_json::Value, EngineError> {
+pub fn build_cog_info<S: CogBlockStore>(engine: &TilerContext<S>, cog: &OpenedCog) -> Result<serde_json::Value, TilerError> {
     build_cog_info_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
 }
 
@@ -54,7 +54,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
     let count = full.samples_per_pixel as usize;
     let band_metadata: Vec<_> = (0..count)
@@ -247,7 +247,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
 pub fn build_cog_info_geojson<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     build_cog_info_geojson_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
 }
 
@@ -256,19 +256,19 @@ pub fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let _ = engine.get_or_build_crs(cog)?;
     let info = build_cog_info_with_ortho(engine, cog, ortho)?;
     let b = info["wgs84_bounds"]
         .as_array()
-        .ok_or_else(|| EngineError::BadRequest("invalid wgs84_bounds".into()))?;
+        .ok_or_else(|| TilerError::BadRequest("invalid wgs84_bounds".into()))?;
     let (Some(w), Some(s), Some(e), Some(n)) = (
         b.first().and_then(|v| v.as_f64()),
         b.get(1).and_then(|v| v.as_f64()),
         b.get(2).and_then(|v| v.as_f64()),
         b.get(3).and_then(|v| v.as_f64()),
     ) else {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "dataset has non-finite wgs84 bounds".into(),
         ));
     };
@@ -293,7 +293,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
     cog: &OpenedCog,
     url: &str,
     strict: bool,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
     let coarsest = cog.index.ifds.last().unwrap();
     let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
@@ -842,7 +842,7 @@ pub fn build_tilejson<S: CogBlockStore>(
     host: &str,
     tms: &str,
     raw_query: &str,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     build_tilejson_with_ortho(
         engine,
         cog,
@@ -861,7 +861,7 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     tms: &str,
     raw_query: &str,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let _ = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
     let bounds = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;

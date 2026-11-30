@@ -21,18 +21,15 @@ use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiler::mosaic::{MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec};
-use cogzilla_tiler::stac::{AssetSpec, EpochFootprintMode, StacMultiEpochReader, StacReader};
-use cogzilla_tiler::zarr_seam::{BoxZarrFuture, ZarrAssetHandle, ZarrAssetOpener};
-use cogzilla_tiler::zonal_ext::{
-    ZoneStatsRecord, burn_zones_to_geobox, compute_dataset_polygon_stats,
-    compute_native_exact_mosaic_fold_stats, compute_native_exact_multi_cog_expr_stats,
-};
 use cogzilla_tiler::{
-    BandMeta, ContourExtractSpec, DatasetInfo, DatasetReader, DatasetStatistics,
-    DatasetStatsOpts, EncodedOutput, PointOpts, PointResult, RasterBuffer, RasterMask,
-    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, TilerContext, TilerError,
-    TilerOutputFormat, VectorExtractMode, encode_raster_buffer,
+    AssetSpec, BandMeta, BoxZarrFuture, ContourExtractSpec, DatasetInfo, DatasetReader,
+    DatasetStatistics, DatasetStatsOpts, EncodedOutput, EpochFootprintMode, MosaicDiffReader,
+    MosaicQuery, MosaicReader, MosaicWindowSpec, PointOpts, PointResult, RasterBuffer, RasterMask,
+    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochReader,
+    StacReader, TilerContext, TilerError, TilerOutputFormat, VectorExtractMode, ZarrAssetHandle,
+    ZarrAssetOpener, ZoneStatsRecord, burn_zones_to_geobox, compute_dataset_polygon_stats,
+    compute_native_exact_mosaic_fold_stats, compute_native_exact_multi_cog_expr_stats,
+    encode_raster_buffer,
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BurnMode, PolygonMask, StatsOptions};

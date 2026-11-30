@@ -13,7 +13,7 @@ use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore, r
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 /// 2-D Morton Z-order space-filling key interleaving `(x, y)` 16-bit/32-bit coordinates so
 /// adjacent sparse blocks sort tightly for coalesced HTTP/S3 range requests and CPU cache reuse.
@@ -78,9 +78,9 @@ pub fn normalize_batch_coords(
     raw_coords: &[[f64; 2]],
     coord_crs: Option<&CrsModel>,
     max_points: usize,
-) -> Result<Vec<(f64, f64)>, EngineError> {
+) -> Result<Vec<(f64, f64)>, TilerError> {
     if max_points > 0 && raw_coords.len() > max_points {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "batch point count {} exceeds COGZILLA_MAX_BATCH_POINTS ({max_points})",
             raw_coords.len()
         )));
@@ -88,13 +88,13 @@ pub fn normalize_batch_coords(
     let mut out = Vec::with_capacity(raw_coords.len());
     for (idx, &[x, y]) in raw_coords.iter().enumerate() {
         if !x.is_finite() || !y.is_finite() {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "coordinate[{idx}] [{x}, {y}] must be finite"
             )));
         }
         let (lon, lat) = if coord_crs.is_none_or(|c| c.is_wgs84_degrees()) {
             if coord_crs.is_none() && (x.abs() > 360.0 || y.abs() > 90.0) {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
                      if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
                 )));
@@ -107,7 +107,7 @@ pub fn normalize_batch_coords(
             }
         };
         if !lon.is_finite() || !lat.is_finite() {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "coordinate[{idx}] [{x}, {y}] could not be transformed to WGS84"
             )));
         }
@@ -126,12 +126,12 @@ pub enum PointResample {
 }
 
 impl PointResample {
-    pub fn from_mode(mode: ResampleMode) -> Result<Self, EngineError> {
+    pub fn from_mode(mode: ResampleMode) -> Result<Self, TilerError> {
         match mode {
             ResampleMode::Nearest => Ok(Self::Nearest),
             ResampleMode::Bilinear => Ok(Self::Bilinear),
             ResampleMode::Cubic => Ok(Self::Cubic),
-            other => Err(EngineError::BadRequest(format!(
+            other => Err(TilerError::BadRequest(format!(
                 "unsupported point resampling '{other:?}' (use nearest, bilinear, or cubic)"
             ))),
         }
@@ -318,7 +318,7 @@ fn select_cog_bands(
     count: usize,
     extra_samples: &[u16],
     selected_1based: Option<&[u16]>,
-) -> Result<(Vec<usize>, Vec<String>), EngineError> {
+) -> Result<(Vec<usize>, Vec<String>), TilerError> {
     if let Some(sel) = selected_1based
         && !sel.is_empty()
     {
@@ -326,7 +326,7 @@ fn select_cog_bands(
         let mut names = Vec::with_capacity(sel.len());
         for &b in sel {
             if b == 0 || (b as usize) > count {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band index bidx={b} out of range (dataset has {count} bands)"
                 )));
             }
@@ -354,7 +354,7 @@ pub async fn sample_cog_points_at_ifd<S: CogBlockStore>(
     unscale: bool,
     nodata_override: Option<f32>,
     max_blocks: usize,
-) -> Result<SampledPointMatrix, EngineError> {
+) -> Result<SampledPointMatrix, TilerError> {
     sample_cog_points_at_ifd_with_ortho(
         engine,
         cog,
@@ -383,7 +383,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     nodata_override: Option<f32>,
     max_blocks: usize,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<SampledPointMatrix, EngineError> {
+) -> Result<SampledPointMatrix, TilerError> {
     let mode = PointResample::from_mode(resample)?;
     let crs = engine.get_or_build_crs(cog)?;
     let rpc_ctx = crate::ortho::resolve_cog_rpc(cog, ortho)?;
@@ -519,7 +519,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
     let (rows, blocks_fetched) = match ifd.planar_config {
         PlanarConfig::Chunky => {
             if max_blocks > 0 && morton_tiles.len() > max_blocks {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "batch point query touches {} blocks, exceeding COGZILLA_MAX_BATCH_BLOCKS ({max_blocks})",
                     morton_tiles.len()
                 )));
@@ -569,7 +569,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
 
             let blocks_needed = morton_tiles.len().saturating_mul(uniq_bands.len());
             if max_blocks > 0 && blocks_needed > max_blocks {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "batch point query touches {blocks_needed} planar blocks, exceeding COGZILLA_MAX_BATCH_BLOCKS ({max_blocks})"
                 )));
             }

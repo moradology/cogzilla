@@ -17,6 +17,7 @@ native-io = [
 c-codecs = ["cogzilla-kernel/c-codecs", "cogzilla-codec/c-codecs", "cogzilla-zarr/c-codecs"]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio"]
+server-compat = ["native-io"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }

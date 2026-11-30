@@ -10,7 +10,7 @@ use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
 use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::{BandRequest, TileRequest, TilerContext};
 
@@ -22,7 +22,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ifd_idx: usize,
         ifd: &IfdMeta,
         req: &TileRequest,
-    ) -> Result<Option<Bytes>, EngineError> {
+    ) -> Result<Option<Bytes>, TilerError> {
         let Some((tx, ty)) =
             aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
         else {

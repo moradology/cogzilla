@@ -21,7 +21,7 @@ use crate::zarr::cache::ZarrCaches;
 /// Optional Zarr-oriented storage hooks extending [`ByteStore`].
 ///
 /// Generic stores (`MemoryByteStore`, `FetchByteStore`, `CogSource`) inherit the default
-/// `ByteStore`-backed implementations; [`cogzilla_io::CogStore`] overrides them to preserve
+/// `ByteStore`-backed implementations; `cogzilla_io::CogStore` overrides them to preserve
 /// `list_uri_prefix`, `head_uri_validator`, `remote_cache_ttl`, `max_open_uris`, local
 /// `FsStore` directory walking, and direct `fetch_uri_*` paths.
 pub trait ZarrByteStore: ByteStore {
@@ -471,7 +471,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
     /// Construct a [`ByteStoreZarrAdapter`] from a store URL/path, `ByteStore`, and [`ZarrCaches`].
     ///
     /// Enforces `COGZILLA_ALLOWED_URL_PREFIXES` via [`cogzilla_io::check_uri_allowed`] on native
-    /// targets, routes local filesystem paths through [`FsStore`] when `store.zarr_is_local_fs()`
+    /// targets, routes local filesystem paths through `FsStore` when `store.zarr_is_local_fs()`
     /// is true, and routes all other URIs (`http://`, `s3://`, `gs://`, `az://`, `mem://`, etc.)
     /// through `ByteStore`.
     pub fn from_url(raw_url: &str, store: S, caches: Arc<ZarrCaches>) -> Result<Self, ZarrError> {

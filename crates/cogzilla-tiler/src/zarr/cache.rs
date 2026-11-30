@@ -651,8 +651,8 @@ impl ZarrCaches {
         self.metrics.cap_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store [`ZarrGeoCache`]
-    /// inside [`ZarrHierarchyCache`] so 1D rectilinear tables and 2D curvilinear 16x16-patch
+    /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store `ZarrGeoCache`
+    /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
     /// BVHs are built once per store validator and reused across every open/tile/bbox/preview/
     /// contours/point/stats/timeseries/STAC-open request (#820, #855).
     #[allow(clippy::too_many_arguments)]

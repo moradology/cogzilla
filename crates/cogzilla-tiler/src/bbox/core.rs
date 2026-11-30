@@ -9,7 +9,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::BboxRenderOutput;
 use super::coord_map::BboxCoordMap;
@@ -38,7 +38,7 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
     native_preview: bool,
     w: usize,
     h: usize,
-) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), EngineError> {
+) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
     let crs = if native_preview && !primary.index.is_georeferenced {
         cogzilla_proj::CrsModel::Geographic
     } else {
@@ -142,16 +142,16 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     unscale: bool,
     fused_stats: Option<(&StatsOptions, &str)>,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<BboxRenderOutput, EngineError> {
+) -> Result<BboxRenderOutput, TilerError> {
     if cogs.is_empty() || cogs.len() > 16 {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "render_bbox supports 1..=16 assets, got {}",
             cogs.len()
         )));
     }
     if !native_preview {
         if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid bbox: [{}, {}, {}, {}]",
                 bbox[0], bbox[1], bbox[2], bbox[3]
             )));
@@ -162,7 +162,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
             bbox[2] += 360.0;
         }
         if bbox[0] >= bbox[2] {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "invalid bbox: [{}, {}, {}, {}]",
                 bbox[0], bbox[1], bbox[2], bbox[3]
             )));
@@ -171,13 +171,13 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
         match bands {
             BandRequest::MultiBand { bands_1based } => {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
                     bands_1based.len()
                 )));
             }
             BandRequest::CustomExprMulti { progs } => {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
                     progs.len()
                 )));
@@ -393,7 +393,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         pm.check_work_budget(w.saturating_mul(h))?;
     }
     if cogs.len() > 1 && crate::multi_cog::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "multi-COG assets have heterogeneous grids; mixed-grid compositing requires cogzilla-server multi_asset".into(),
         ));
     }

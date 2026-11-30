@@ -10,7 +10,7 @@ use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
 use crate::bbox::render_native_preview;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 /// A whole raster's statistics read at `out_w`×`out_h` with a resampling other than nearest,
 /// as rio-tiler takes them: from its preview, which GDAL reads with that resampling. The read
@@ -29,7 +29,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     unscale: bool,
     nodata_override: Option<f32>,
     opts: &StatsOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let full = cog.index.full_res();
     let count = full.samples_per_pixel;
     let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
@@ -66,7 +66,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     .await?;
     let n_px = out_w * out_h;
     if raw.len() < n_px * 4 * read_bands.len() {
-        return Err(EngineError::BadRequest("statistics read returned fewer bands than asked".into()));
+        return Err(TilerError::BadRequest("statistics read returned fewer bands than asked".into()));
     }
     // An integer band's range, as GDAL holds a resampled value to it.
     let whole = crate::helpers::array_type_range(full.sample_type);
