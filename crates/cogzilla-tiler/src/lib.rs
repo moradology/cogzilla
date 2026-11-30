@@ -79,6 +79,7 @@ pub(crate) mod gpu_impl;
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
+pub(crate) mod options;
 pub(crate) mod plan;
 pub(crate) mod reader;
 pub(crate) mod zonal_native;
@@ -149,6 +150,12 @@ pub use crate::mosaic::{
     FoldGpuExt, MOSAIC_SCENES_AHEAD, MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec,
 };
 pub use crate::multi_cog::{MultiCogReader, cogs_share_base_grid, validate_multi_cog_grid};
+pub use crate::options::{
+    DEFAULT_COLORMAP, DEFAULT_EXPR_RESCALE, DEFAULT_JPEG_QUALITY, DEFAULT_RESAMPLE_MODE,
+    DEFAULT_RGB_RESCALE, DEFAULT_SAR_RGB_RESCALE, DEFAULT_SINGLE_BAND_RESCALE,
+    DEFAULT_WEBP_QUALITY, RenderOptions, parse_colormap, parse_output_format,
+    parse_output_format_with_quality, parse_resample_mode, parse_speckle_algorithm,
+};
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
     BandSelection, ContourExtractSpec, DatasetInfo, DatasetStatistics, DatasetStatsOpts,

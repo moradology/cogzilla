@@ -10,13 +10,13 @@ use cogzilla_catalog::{
     is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
 };
 use cogzilla_io::{ByteStore, MaybeSend};
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::ResampleMode;
 use cogzilla_tiler::stac_item_from_json;
 use cogzilla_tiler::{
-    BandSelection, CogReader, DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts,
-    EncodedOutput, MosaicQuery, MosaicReader, OrthoOptions, PointOpts, PointResult, RasterBuffer,
-    ReadOpts, RenderPlan, RenderStyle, StacReader, TilerContext, TilerError, TilerOutputFormat,
-    ZarrOpenOpts, ZarrReader,
+    CogReader, DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput,
+    MosaicQuery, MosaicReader, OrthoOptions, PointOpts, PointResult, RasterBuffer, ReadOpts,
+    RenderOptions, RenderPlan, StacReader, TilerContext, TilerError, ZarrOpenOpts, ZarrReader,
+    parse_resample_mode,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 use cogzilla_zonal::StatsOptions;
@@ -35,26 +35,7 @@ use crate::zonal::{PyTable, json_to_py, py_to_json};
 
 /// Parse a resampling algorithm name (e.g. `"nearest"`, `"bilinear"`, `"cubic"`, `"lanczos"`).
 pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
-    match name.to_ascii_lowercase().as_str() {
-        "nearest" => Ok(ResampleMode::Nearest),
-        "bilinear" => Ok(ResampleMode::Bilinear),
-        "cubic" => Ok(ResampleMode::Cubic),
-        "cubic_spline" | "cubicspline" => Ok(ResampleMode::CubicSpline),
-        "lanczos" => Ok(ResampleMode::Lanczos),
-        "average" => Ok(ResampleMode::Average),
-        "mode" => Ok(ResampleMode::Mode),
-        "gauss" => Ok(ResampleMode::Gauss),
-        "rms" => Ok(ResampleMode::Rms),
-        "min" => Ok(ResampleMode::Min),
-        "max" => Ok(ResampleMode::Max),
-        "med" | "median" => Ok(ResampleMode::Med),
-        "q1" => Ok(ResampleMode::Q1),
-        "q3" => Ok(ResampleMode::Q3),
-        "sum" => Ok(ResampleMode::Sum),
-        other => Err(PyValueError::new_err(format!(
-            "unsupported resample mode '{other}'"
-        ))),
-    }
+    parse_resample_mode(name).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
@@ -65,7 +46,7 @@ fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
     ortho
 }
 
-/// Build [`ReadOpts`] from Python keyword arguments.
+/// Build [`ReadOpts`] from Python keyword arguments via [`cogzilla_tiler::RenderOptions`].
 pub fn build_read_opts(
     bands: Option<Vec<u16>>,
     expression: Option<&str>,
@@ -74,42 +55,17 @@ pub fn build_read_opts(
     nodata: Option<f64>,
     ortho_dem: Option<String>,
 ) -> PyResult<ReadOpts> {
-    let selection = if let Some(expr_str) = expression {
-        let parts: Vec<&str> = expr_str
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.len() == 1 {
-            let prog = ExprProgram::compile(parts[0])
-                .map_err(|e| PyValueError::new_err(format!("invalid expression: {e}")))?;
-            BandSelection::Expr(prog)
-        } else if parts.len() > 1 {
-            let mut progs = Vec::with_capacity(parts.len());
-            for p in parts {
-                progs.push(
-                    ExprProgram::compile(p)
-                        .map_err(|e| PyValueError::new_err(format!("invalid expression: {e}")))?,
-                );
-            }
-            BandSelection::ExprMulti(progs)
-        } else {
-            return Err(PyValueError::new_err("empty expression"));
-        }
-    } else if let Some(b) = bands {
-        BandSelection::Indices(b)
-    } else {
-        BandSelection::All
-    };
-
-    Ok(ReadOpts {
-        bands: selection,
-        resample: parse_resample(resample)?,
+    RenderOptions {
+        bands,
+        expression: expression.map(str::to_string),
+        resample: Some(resample.to_string()),
         unscale,
-        nodata_override: nodata,
-        return_mask: true,
+        nodata,
         ortho: build_ortho_opts(ortho_dem),
-    })
+        ..Default::default()
+    }
+    .into_read_opts()
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,72 +81,20 @@ fn build_render_plan(
     nodata: Option<f64>,
     ortho_dem: Option<String>,
 ) -> PyResult<RenderPlan> {
-    let out_fmt = match format.to_ascii_lowercase().as_str() {
-        "auto" => TilerOutputFormat::Auto,
-        "png" => TilerOutputFormat::Raster(OutputFormat::Png),
-        "jpg" | "jpeg" => TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
-        "webp" => TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(85.0) }),
-        "npy" => TilerOutputFormat::Raster(OutputFormat::Npy),
-        "tif" | "tiff" | "geotiff" => TilerOutputFormat::GeoTiff(Default::default()),
-        "mvt" => TilerOutputFormat::Mvt,
-        "geojson" => TilerOutputFormat::GeoJson,
-        other => {
-            return Err(PyValueError::new_err(format!(
-                "unsupported tile format '{other}'"
-            )));
-        }
-    };
-    let cmap = match colormap {
-        Some(name) => ColormapName::from_str_opt(name)
-            .ok_or_else(|| PyValueError::new_err(format!("unknown colormap '{name}'")))?,
-        None => ColormapName::Grayscale,
-    };
-    let (rmin, rmax) = rescale.unwrap_or((0.0, 255.0));
-
-    let style = if let Some(expr_str) = expression {
-        let prog = ExprProgram::compile(expr_str)
-            .map_err(|e| PyValueError::new_err(format!("invalid expression: {e}")))?;
-        RenderStyle::ExprVm {
-            prog,
-            rescale: (rmin, rmax),
-            colormap: cmap,
-        }
-    } else if let Some(b) = bands {
-        if b.len() == 1 {
-            RenderStyle::SingleBand {
-                band_1based: b[0],
-                rescale: (rmin, rmax),
-                colormap: cmap,
-            }
-        } else if b.len() == 3 {
-            RenderStyle::Rgb {
-                bands_1based: [b[0], b[1], b[2]],
-                rescale_min: [rmin; 3],
-                rescale_max: [rmax; 3],
-            }
-        } else {
-            RenderStyle::MultiBand { bands_1based: b }
-        }
-    } else if band_count() >= 3 {
-        RenderStyle::Rgb {
-            bands_1based: [1, 2, 3],
-            rescale_min: [rmin; 3],
-            rescale_max: [rmax; 3],
-        }
-    } else {
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (rmin, rmax),
-            colormap: cmap,
-        }
-    };
-
-    let mut plan = RenderPlan::new(style, out_fmt);
-    plan.resample = parse_resample(resample)?;
-    plan.unscale = unscale;
-    plan.nodata_override = nodata.map(|v| v as f32);
-    plan.ortho = build_ortho_opts(ortho_dem);
-    Ok(plan)
+    RenderOptions {
+        bands,
+        expression: expression.map(str::to_string),
+        format: Some(format.to_string()),
+        resample: Some(resample.to_string()),
+        rescale,
+        colormap: colormap.map(str::to_string),
+        unscale,
+        nodata,
+        ortho: build_ortho_opts(ortho_dem),
+        ..Default::default()
+    }
+    .into_render_plan(band_count)
+    .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 fn tile_geobox_for(tms: &str, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> PyResult<GeoBox> {

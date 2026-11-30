@@ -5,12 +5,10 @@
 //! [`cogzilla_catalog::pixel_selection::Selection::parse`] — zero duplicated default tables (#818).
 
 use cogzilla_catalog::pixel_selection::Selection;
-use cogzilla_kernel::{
-    ColormapName, CurvatureKind, ExprProgram, OutputFormat, ResampleMode, SpectralExpr,
-};
+use cogzilla_kernel::{ColormapName, CurvatureKind, ResampleMode};
 use cogzilla_tiler::{
-    AlgorithmId, DemParams, RenderPlan, RenderStyle, TilerOutputFormat, lookup_algorithm,
-    resolve_dem_spec,
+    AlgorithmId, DEFAULT_RESAMPLE_MODE, DemParams, RenderOptions as TilerRenderOptions, RenderPlan,
+    RenderStyle, parse_resample_mode, resolve_dem_spec,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 use serde::{Deserialize, Serialize};
@@ -121,25 +119,11 @@ pub struct ZarrMetadata {
     pub selected_time_idx: u64,
 }
 
-/// Parse a resampling mode string (defaulting to [`ResampleMode::Bilinear`]).
+/// Parse a resampling mode string via [`cogzilla_tiler::parse_resample_mode`]
+/// (defaulting to [`DEFAULT_RESAMPLE_MODE`] when omitted).
 pub fn parse_resample(s: Option<&str>) -> ResampleMode {
-    match s.unwrap_or("bilinear").trim().to_ascii_lowercase().as_str() {
-        "nearest" => ResampleMode::Nearest,
-        "cubic" => ResampleMode::Cubic,
-        "lanczos" => ResampleMode::Lanczos,
-        "cubic_spline" | "cubicspline" => ResampleMode::CubicSpline,
-        "average" => ResampleMode::Average,
-        "mode" => ResampleMode::Mode,
-        "gauss" => ResampleMode::Gauss,
-        "rms" => ResampleMode::Rms,
-        "min" => ResampleMode::Min,
-        "max" => ResampleMode::Max,
-        "med" | "median" => ResampleMode::Med,
-        "q1" => ResampleMode::Q1,
-        "q3" => ResampleMode::Q3,
-        "sum" => ResampleMode::Sum,
-        _ => ResampleMode::Bilinear,
-    }
+    s.and_then(|raw| parse_resample_mode(raw).ok())
+        .unwrap_or(DEFAULT_RESAMPLE_MODE)
 }
 
 /// Parse a colormap name with an explicit fallback.
@@ -149,7 +133,7 @@ pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> ColormapName {
 
 /// Parse a mosaic pixel-selection string via [`cogzilla_catalog::pixel_selection::Selection::parse`].
 pub fn parse_pixel_selection(s: Option<&str>) -> Option<Selection> {
-    s.and_then(|raw| Selection::parse(raw.trim()))
+    s.and_then(|raw| Selection::parse(&raw.trim().to_ascii_lowercase()))
 }
 
 /// Build canonical [`DemParams`] by overlaying only explicitly supplied [`RenderOptions`] fields
@@ -237,7 +221,33 @@ pub fn resolve_tile_geobox(
         .map_err(|e| format!("invalid tile ({z}/{x}/{y}) for TMS '{id}': {e}"))
 }
 
-/// Resolve [`RenderOptions`] into a canonical [`RenderStyle`] using [`cogzilla_tiler::algorithms`].
+fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
+    opt.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn to_tiler_options(opts: &RenderOptions) -> TilerRenderOptions {
+    TilerRenderOptions {
+        bands: opts.bidx.map(|b| vec![b]),
+        expression: non_empty_trimmed(opts.expression.as_deref()),
+        algorithm: non_empty_trimmed(opts.algorithm.as_deref()),
+        dem: build_dem_params(opts),
+        speckle_window: opts.window,
+        speckle_looks: opts.looks,
+        speckle_to_db: opts.to_db,
+        rescale: opts.rescale.map(|[a, b]| (a, b)),
+        rescale_rgb: opts
+            .rescale_rgb
+            .map(|[r, g, b]| [(r[0], r[1]), (g[0], g[1]), (b[0], b[1])]),
+        colormap: non_empty_trimmed(opts.colormap_name.as_deref()),
+        resample: non_empty_trimmed(opts.reproject.as_deref()),
+        format: Some("png".to_string()),
+        ..Default::default()
+    }
+}
+
+/// Resolve [`RenderOptions`] into a canonical [`RenderStyle`] via [`cogzilla_tiler::RenderOptions`].
 pub fn resolve_render_style(
     opts: &RenderOptions,
     band_count: u16,
@@ -248,136 +258,25 @@ pub fn resolve_render_style(
     } else {
         band_count
     };
-
-    // 1. Expression / preset path (`sar_rgb`, `ndvi`, `ndwi`, `nbr`, `db`, or custom ExprProgram).
-    if let Some(expr_raw) = opts.expression.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if expr_raw.eq_ignore_ascii_case("sar_rgb") {
-            let [r_rng, g_rng, b_rng] = opts
-                .rescale_rgb
-                .unwrap_or([[-20.0, 0.0], [-28.0, -8.0], [0.0, 14.0]]);
-            return Ok(RenderStyle::SarRgb {
-                bands_1based: [1, 2],
-                rescale_min: [r_rng[0], g_rng[0], b_rng[0]],
-                rescale_max: [r_rng[1], g_rng[1], b_rng[1]],
-            });
-        }
-        let (prog, default_rescale) = if let Some(preset) = SpectralExpr::from_str_opt(expr_raw) {
-            let rescale = preset.default_rescale();
-            if let Some(ops) = preset.to_ops() {
-                let req = preset.required_bands();
-                (
-                    ExprProgram::from_pointwise_ops(ops.to_vec(), (1..=req as u16).collect(), 16),
-                    rescale,
-                )
-            } else {
-                (
-                    ExprProgram::compile("10*log10(max(b1,1e-6))")
-                        .map_err(|e| format!("expression compile failed: {e}"))?,
-                    (-20.0, 0.0),
-                )
-            }
-        } else {
-            let prog = ExprProgram::compile(expr_raw)
-                .map_err(|e| format!("expression compile failed: {e}"))?;
-            (prog, (-1.0, 1.0))
-        };
-        let rescale = opts
-            .rescale
-            .map(|[a, b]| (a, b))
-            .unwrap_or(default_rescale);
-        let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis);
-        return Ok(RenderStyle::ExprVm {
-            prog,
-            rescale,
-            colormap,
-        });
-    }
-
-    // 2. Named algorithm path (authoritative `cogzilla_tiler::algorithms` registry).
-    if let Some(alg_raw) = opts.algorithm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let def = lookup_algorithm(alg_raw)
-            .ok_or_else(|| format!("unknown algorithm '{alg_raw}'"))?;
-        let band_1based = opts.bidx.unwrap_or(1);
-
-        let dem_params = build_dem_params(opts);
-        if let Some((alg, defs)) = resolve_dem_spec(def.id, &dem_params) {
-            if defs.is_direct_terrain {
-                return Ok(RenderStyle::Terrain {
-                    band_1based,
-                    algorithm: alg,
-                    math: None,
-                });
-            }
-            let rescale = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(defs.rescale);
-            let default_cmap = defs.colormap.unwrap_or(ColormapName::Grayscale);
-            let colormap = parse_colormap(opts.colormap_name.as_deref(), default_cmap);
-            return Ok(RenderStyle::Dem {
-                band_1based,
-                algorithm: alg,
-                rescale,
-                colormap,
-                math: None,
-            });
-        }
-
-        let window = opts.window.unwrap_or(7);
-        let looks = opts.looks.unwrap_or(1.0);
-        let to_db = opts.to_db.unwrap_or(false);
-        if let Some(speckle) = def.id.to_speckle_algorithm(window, looks, to_db) {
-            let default_rescale = if to_db { (-25.0, 0.0) } else { (0.0, 1.0) };
-            let (rmin, rmax) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or(default_rescale);
-            let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale);
-            return Ok(RenderStyle::Speckle {
-                bands_1based: vec![band_1based],
-                algorithm: speckle,
-                post: None,
-                rescale_min: [rmin; 3],
-                rescale_max: [rmax; 3],
-                colormap,
-            });
-        }
-
-        return Err(format!(
-            "algorithm '{}' ({:?}) is not supported in browser tile rendering",
-            def.name, def.id
-        ));
-    }
-
-    // 3. RGB (>=3 bands and no explicit colormap_name / single bidx) vs Single-Band.
-    if total_bands >= 3 && opts.colormap_name.is_none() && opts.bidx.is_none() {
-        let (rescale_min, rescale_max) = if let Some([r, g, b]) = opts.rescale_rgb {
-            ([r[0], g[0], b[0]], [r[1], g[1], b[1]])
-        } else {
-            let (rmin, rmax) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or((0.0, 255.0));
-            ([rmin; 3], [rmax; 3])
-        };
-        return Ok(RenderStyle::Rgb {
-            bands_1based: [1, 2, 3],
-            rescale_min,
-            rescale_max,
-        });
-    }
-
-    let band_1based = opts.bidx.unwrap_or(1);
-    let rescale = opts.rescale.map(|[a, b]| (a, b)).unwrap_or((0.0, 4400.0));
-    let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis);
-    Ok(RenderStyle::SingleBand {
-        band_1based,
-        rescale,
-        colormap,
-    })
+    to_tiler_options(opts)
+        .resolve_style(|| total_bands)
+        .map_err(|e| e.to_string())
 }
 
-/// Build a PNG [`RenderPlan`] from [`RenderOptions`].
+/// Build a PNG [`RenderPlan`] from [`RenderOptions`] via [`cogzilla_tiler::RenderOptions`].
 pub fn build_render_plan(
     opts: &RenderOptions,
     band_count: u16,
     multi_cog_count: usize,
 ) -> Result<RenderPlan, String> {
-    let style = resolve_render_style(opts, band_count, multi_cog_count)?;
-    let mut plan = RenderPlan::new(style, TilerOutputFormat::Raster(OutputFormat::Png));
-    plan.resample = parse_resample(opts.reproject.as_deref());
-    Ok(plan)
+    let total_bands = if multi_cog_count > 1 {
+        multi_cog_count as u16
+    } else {
+        band_count
+    };
+    to_tiler_options(opts)
+        .into_render_plan(|| total_bands)
+        .map_err(|e| e.to_string())
 }
 
 /// Inspect `sel` entries for `dim=latest` and `dim=first` shorthands, separating them from
