@@ -881,3 +881,167 @@ fn lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel() {
     assert_eq!(CrsModel::Epsg3857.lon_domain(&std_p2c, 360), LonDomain::NONE);
     assert_eq!(CrsModel::Epsg3857.lon_domain_from_crs_to_pixel(&std_c2p, 360), LonDomain::NONE);
 }
+
+#[test]
+fn transform_point_roundtrips_and_handles_invalid_inputs() {
+    let wgs84 = CrsModel::from_epsg(4326).unwrap();
+    let merc = CrsModel::from_epsg(3857).unwrap();
+    let utm10 = CrsModel::from_epsg(32610).unwrap();
+
+    // San Francisco (-122.4194, 37.7749)
+    let (lon0, lat0) = (-122.4194, 37.7749);
+
+    // 4326 -> 3857 -> 32610 -> 4326
+    let (mx, my) = wgs84.transform_point(&merc, lon0, lat0).expect("4326 -> 3857");
+    let (ux, uy) = merc.transform_point(&utm10, mx, my).expect("3857 -> 32610");
+    let (lon1, lat1) = utm10.transform_point(&wgs84, ux, uy).expect("32610 -> 4326");
+    assert!((lon1 - lon0).abs() < 1e-6, "lon mismatch: {lon1} vs {lon0}");
+    assert!((lat1 - lat0).abs() < 1e-6, "lat mismatch: {lat1} vs {lat0}");
+
+    // Direct 4326 -> 32610 matches 4326 -> 3857 -> 32610
+    let (ux_direct, uy_direct) = wgs84.transform_point(&utm10, lon0, lat0).expect("4326 -> 32610");
+    assert!((ux_direct - ux).abs() < 1e-3);
+    assert!((uy_direct - uy).abs() < 1e-3);
+
+    // Identical CRS fast path
+    assert_eq!(wgs84.transform_point(&wgs84, lon0, lat0), Some((lon0, lat0)));
+    assert_eq!(merc.transform_point(&merc, mx, my), Some((mx, my)));
+    assert_eq!(utm10.transform_point(&utm10, ux, uy), Some((ux, uy)));
+
+    // Non-finite inputs -> None (even for identical CRS)
+    assert_eq!(wgs84.transform_point(&wgs84, f64::NAN, lat0), None);
+    assert_eq!(wgs84.transform_point(&merc, f64::NAN, lat0), None);
+    assert_eq!(wgs84.transform_point(&utm10, lon0, f64::INFINITY), None);
+    assert_eq!(utm10.transform_point(&wgs84, f64::NEG_INFINITY, uy), None);
+
+    // Out-of-domain point (>75° from UTM zone 10N central meridian -123°) -> None
+    assert_eq!(wgs84.transform_point(&utm10, 100.0, 0.0), None);
+}
+
+#[test]
+fn transform_bbox_and_wgs84_bounds_of_bbox() {
+    let wgs84 = CrsModel::from_epsg(4326).unwrap();
+    let merc = CrsModel::from_epsg(3857).unwrap();
+    let utm10 = CrsModel::from_epsg(32610).unwrap();
+
+    // A ~10 km × 10 km UTM zone 10N box near San Francisco
+    let utm_bbox = [545_000.0, 4_175_000.0, 555_000.0, 4_185_000.0];
+    let wgs_from_bbox = utm10
+        .wgs84_bounds_of_bbox(utm_bbox)
+        .expect("UTM bbox -> WGS84");
+    let p2c = crate::Affine2D {
+        a: 100.0,
+        b: 0.0,
+        c: utm_bbox[0],
+        d: 0.0,
+        e: -100.0,
+        f: utm_bbox[3],
+    };
+    let wgs_from_affine = utm10.wgs84_bounds(&p2c, None, 100, 100);
+    for i in 0..4 {
+        assert!(
+            (wgs_from_bbox[i] - wgs_from_affine[i]).abs() < 1e-5,
+            "idx {i}: {} vs {}",
+            wgs_from_bbox[i],
+            wgs_from_affine[i]
+        );
+    }
+
+    // UTM -> Web Mercator -> WGS84 stays consistent
+    let merc_bbox = utm10
+        .transform_bbox(&merc, utm_bbox)
+        .expect("UTM -> 3857");
+    let wgs_via_merc = merc
+        .wgs84_bounds_of_bbox(merc_bbox)
+        .expect("3857 -> WGS84");
+    assert!(wgs_via_merc[0] <= wgs_from_bbox[0] + 1e-4);
+    assert!(wgs_via_merc[1] <= wgs_from_bbox[1] + 1e-4);
+    assert!(wgs_via_merc[2] >= wgs_from_bbox[2] - 1e-4);
+    assert!(wgs_via_merc[3] >= wgs_from_bbox[3] - 1e-4);
+
+    // Identical CRS fast path (normalizes inverted corners)
+    assert_eq!(
+        utm10.transform_bbox(&utm10, [555_000.0, 4_185_000.0, 545_000.0, 4_175_000.0]),
+        Some(utm_bbox)
+    );
+
+    // Pole enclosure: EPSG:3031 Antarctic Polar Stereographic bbox containing the South Pole
+    let ps3031 = CrsModel::from_epsg(3031).unwrap();
+    let ant_wgs = ps3031
+        .wgs84_bounds_of_bbox([-500_000.0, -500_000.0, 500_000.0, 500_000.0])
+        .expect("Antarctic polar bbox");
+    assert_eq!(ant_wgs[0], -180.0);
+    assert_eq!(ant_wgs[1], -90.0);
+    assert_eq!(ant_wgs[2], 180.0);
+    assert!(ant_wgs[3] < -80.0 && ant_wgs[3] > -89.0);
+
+    // Pole enclosure: EPSG:3413 Arctic Polar Stereographic bbox containing the North Pole
+    let ps3413 = CrsModel::from_epsg(3413).unwrap();
+    let arc_wgs = ps3413
+        .wgs84_bounds_of_bbox([-500_000.0, -500_000.0, 500_000.0, 500_000.0])
+        .expect("Arctic polar bbox");
+    assert_eq!(arc_wgs[0], -180.0);
+    assert!(arc_wgs[1] > 80.0 && arc_wgs[1] < 89.0);
+    assert_eq!(arc_wgs[2], 180.0);
+    assert_eq!(arc_wgs[3], 90.0);
+
+    // Non-finite or completely out-of-domain bboxes -> None
+    assert_eq!(utm10.wgs84_bounds_of_bbox([f64::NAN, 0.0, 1.0, 1.0]), None);
+    assert_eq!(
+        wgs84.transform_bbox(&utm10, [135.0, 30.0, 145.0, 40.0]),
+        None
+    );
+
+    // Root re-export of GcpPoly is usable directly with wgs84_bounds
+    let gcp: Option<&crate::GcpPoly> = None;
+    let _ = utm10.wgs84_bounds(&p2c, gcp, 100, 100);
+}
+
+#[test]
+fn crs_model_epsg_recovers_canonical_codes() {
+    // Core & special codes
+    assert_eq!(CrsModel::Geographic.epsg(), Some(4326));
+    assert_eq!(CrsModel::Epsg3857.epsg(), Some(3857));
+    assert_eq!(CrsModel::WorldMercator.epsg(), Some(3395));
+
+    // WGS84 UTM North & South (including 32638 which shares params with earlier table code 2089)
+    for code in [32601u16, 32610, 32638, 32660, 32701, 32710, 32760] {
+        let crs = CrsModel::from_epsg(code).unwrap();
+        assert_eq!(crs.epsg(), Some(code), "UTM EPSG:{code}");
+    }
+
+    // Well-known projected & datum-shifted EPSG codes
+    for code in [
+        3035u16, 3413, 3031, 2154, 6933, 27700, 28992, 2056, 21781, 26710, 4267, 4277,
+    ] {
+        let crs = CrsModel::from_epsg(code).unwrap();
+        assert_eq!(crs.epsg(), Some(code), "EPSG:{code}");
+    }
+
+    // Preserved across from_user_str
+    for (input, expected) in [
+        ("EPSG:4326", 4326u16),
+        ("CRS84", 4326),
+        ("EPSG:3857", 3857),
+        ("EPSG:32610", 32610),
+        ("+proj=utm +zone=10 +south", 32710),
+        ("EPSG:3035", 3035),
+        ("EPSG:3413", 3413),
+        ("EPSG:3031", 3031),
+    ] {
+        let (crs, parsed_code) = CrsModel::from_user_str(input).unwrap();
+        assert_eq!(parsed_code, expected);
+        assert_eq!(crs.epsg(), Some(expected), "from_user_str({input})");
+    }
+
+    // Custom projection not matching any EPSG entry -> None
+    let custom = CrsModel::TransverseMercator(TransverseMercator::new(
+        Ellipsoid::WGS84,
+        12.345,
+        1.234,
+        0.9997,
+        123_456.0,
+        654_321.0,
+    ));
+    assert_eq!(custom.epsg(), None);
+}
