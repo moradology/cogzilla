@@ -36,6 +36,48 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, ()> {
     Err(())
 }
 
+/// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
+/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+pub fn is_remote_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("s3://")
+        || trimmed.starts_with("gs://")
+        || trimmed.starts_with("az://")
+        || trimmed.starts_with("abfs://")
+        || trimmed.starts_with("abfss://")
+        || trimmed
+            .strip_prefix("/vsicurl/")
+            .is_some_and(|r| r.starts_with("http://") || r.starts_with("https://"))
+        || trimmed.starts_with("/vsis3/")
+        || trimmed.starts_with("/vsigs/")
+        || trimmed.starts_with("/vsiaz/")
+}
+
+/// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
+/// bare filesystem paths, relative paths, or unknown schemes).
+pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
+    !is_remote_uri(uri)
+}
+
+/// Enforce that a child/asset URI referenced from `parent_uri` does not cross from a remote
+/// document into a local filesystem path (`file://`, bare path, `/...`, or non-remote scheme),
+/// and also satisfies `COGZILLA_ALLOWED_URL_PREFIXES` when configured.
+pub fn check_child_uri_allowed(
+    parent_uri: &str,
+    child_uri: &str,
+    context: &str,
+) -> Result<(), IoError> {
+    if is_remote_uri(parent_uri) && is_local_or_non_remote_uri(child_uri) {
+        return Err(IoError::Forbidden(format!(
+            "remote {context} forbidden from referencing local href {}",
+            crate::error::redact_http_url(child_uri)
+        )));
+    }
+    check_uri_allowed(child_uri)
+}
+
 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub fn check_uri_allowed(_uri: &str) -> Result<(), IoError> {
     Ok(())

@@ -458,6 +458,19 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
     }
 }
 
+/// Validate that every asset href (and optional RPC sidecar href) in `item` is permitted when
+/// loaded from `item_uri`. A remote STAC item (`http(s)://`, `s3://`, `gs://`, `az://`,
+/// `abfs(s)://`, `/vsi*`) must never point at local filesystem paths or `file://` URIs.
+pub fn validate_stac_item_hrefs(item: &StacItem, item_uri: &str) -> Result<(), TilerError> {
+    for meta in item.assets.values() {
+        cogzilla_io::check_child_uri_allowed(item_uri, &meta.href, "STAC item")?;
+    }
+    if let Some(ref sidecar) = item.rpc_sidecar_href {
+        cogzilla_io::check_child_uri_allowed(item_uri, sidecar, "STAC item")?;
+    }
+    Ok(())
+}
+
 /// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.
 pub async fn load_stac_item<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -473,7 +486,9 @@ pub async fn load_stac_item<S: CogBlockStore>(
         .await?;
     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
-    let item = Arc::new(stac_item_from_json(&val, uri));
+    let item = stac_item_from_json(&val, uri);
+    validate_stac_item_hrefs(&item, uri)?;
+    let item = Arc::new(item);
     if ctx.catalog_caches.stac_cache.len() >= 1024 {
         ctx.catalog_caches.stac_cache.clear();
     }
@@ -501,4 +516,53 @@ pub async fn load_stac_epochs<S: CogBlockStore>(
         return Ok(vec![load_stac_item(ctx, &urls[0]).await?]);
     }
     try_join_all(urls.iter().map(|u| load_stac_item(ctx, u))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::IoError;
+
+    #[test]
+    fn remote_stac_item_rejects_local_file_asset_and_sidecar() {
+        let doc = serde_json::json!({
+            "type": "Feature",
+            "id": "evil-item",
+            "assets": {
+                "visual": { "href": "file:///data/private.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        let item = stac_item_from_json(&doc, "https://evil.example/item.json");
+        let err = validate_stac_item_hrefs(&item, "https://evil.example/item.json").unwrap_err();
+        assert!(matches!(err, TilerError::Io(IoError::Forbidden(_))), "{err:?}");
+
+        // Same STAC item loaded from a local path is allowed.
+        let local_item = stac_item_from_json(&doc, "/data/item.json");
+        validate_stac_item_hrefs(&local_item, "/data/item.json").unwrap();
+
+        // Remote STAC item with remote asset + local .rpb sidecar must also be rejected.
+        let sidecar_doc = serde_json::json!({
+            "type": "Feature",
+            "id": "evil-rpb",
+            "assets": {
+                "visual": { "href": "https://cdn.example/a.tif", "type": "image/tiff; application=geotiff" },
+                "rpc": { "href": "file:///etc/passwd" }
+            }
+        });
+        let sidecar_item = stac_item_from_json(&sidecar_doc, "s3://bucket/item.json");
+        let err = validate_stac_item_hrefs(&sidecar_item, "s3://bucket/item.json").unwrap_err();
+        assert!(matches!(err, TilerError::Io(IoError::Forbidden(_))), "{err:?}");
+
+        // Remote STAC item with relative asset resolves to remote origin and succeeds.
+        let rel_doc = serde_json::json!({
+            "type": "Feature",
+            "id": "good-item",
+            "assets": {
+                "visual": { "href": "band.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        let good_item = stac_item_from_json(&rel_doc, "https://cdn.example/items/1.json");
+        assert_eq!(good_item.asset_href("visual"), Some("https://cdn.example/items/band.tif"));
+        validate_stac_item_hrefs(&good_item, "https://cdn.example/items/1.json").unwrap();
+    }
 }

@@ -191,6 +191,9 @@ pub(in crate::http) async fn item_route(
     if self_href.is_empty() {
         item.assets.retain(|name, _| doc["assets"][name]["href"].as_str().is_some_and(|h| h.contains("://") || h.starts_with('/')));
     }
+    if let Err(e) = cogzilla_tiler::stac::validate_stac_item_hrefs(&item, self_href) {
+        return Done(engine_error(&EngineError::from(e)));
+    }
     let (item, get) = (Arc::new(item), *method == Method::GET);
 
     match rest {

@@ -178,7 +178,9 @@ pub async fn load_stac_item_cached(
     let raw_bytes = store.fetch_uri_bytes(uri, MAX_STAC_JSON_BYTES).await?;
     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
-    let item = Arc::new(stac_item_from_json(&val, uri));
+    let item = stac_item_from_json(&val, uri);
+    crate::stac::item::validate_stac_item_hrefs(&item, uri)?;
+    let item = Arc::new(item);
     if cache.len() >= 1024 {
         cache.clear();
     }

@@ -131,6 +131,25 @@ pub(crate) fn href_is_absolute(href: &str) -> bool {
     href.contains("://") || href.starts_with("/vsi")
 }
 
+/// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
+/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+pub fn is_remote_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("s3://")
+        || trimmed.starts_with("gs://")
+        || trimmed.starts_with("az://")
+        || trimmed.starts_with("abfs://")
+        || trimmed.starts_with("abfss://")
+        || trimmed
+            .strip_prefix("/vsicurl/")
+            .is_some_and(|r| r.starts_with("http://") || r.starts_with("https://"))
+        || trimmed.starts_with("/vsis3/")
+        || trimmed.starts_with("/vsigs/")
+        || trimmed.starts_with("/vsiaz/")
+}
+
 impl MosaicItem {
     fn from_feature(feature: &Value) -> Option<Self> {
         let id = feature.get("id")?.as_str()?.to_string();
@@ -194,6 +213,19 @@ impl MosaicItem {
         }
         let folder = &base[..=base.rfind('/')?];
         Some(format!("{folder}{}", href.trim_start_matches("./")).into())
+    }
+
+    /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote.
+    pub fn check_asset_href_remote_policy(&self, href: &str) -> Result<(), String> {
+        if let Some(base) = self.self_href.as_deref()
+            && is_remote_uri(base)
+            && !is_remote_uri(href)
+        {
+            return Err(format!(
+                "remote pgSTAC item forbidden from referencing local href {href:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// The item in the shape titiler-pgstac's `/assets` routes return.
@@ -907,5 +939,43 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert!(cache.get("k1").is_none());
+    }
+
+    #[test]
+    fn remote_pgstac_item_rejects_local_file_asset_href() {
+        let remote_evil = MosaicItem::from_feature(&serde_json::json!({
+            "id": "evil",
+            "links": [{ "rel": "self", "href": "https://stac.example/collections/c/items/evil" }],
+            "assets": { "visual": { "href": "file:///data/private.tif" } }
+        }))
+        .unwrap();
+        let err = crate::mosaic_meta::resolve_asset_hrefs(&remote_evil, ["visual"]).unwrap_err();
+        assert!(
+            matches!(err, crate::query_params::ParamError::Forbidden(_)),
+            "{err:?}"
+        );
+
+        // Local/no-self item referencing a local file continues to work.
+        let local_item = MosaicItem::from_feature(&serde_json::json!({
+            "id": "local",
+            "assets": { "visual": { "href": "file:///data/local.tif" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::mosaic_meta::resolve_asset_hrefs(&local_item, ["visual"]).unwrap(),
+            vec!["file:///data/local.tif"]
+        );
+
+        // Remote item referencing a remote asset succeeds.
+        let remote_ok = MosaicItem::from_feature(&serde_json::json!({
+            "id": "ok",
+            "links": [{ "rel": "self", "href": "https://stac.example/collections/c/items/ok" }],
+            "assets": { "visual": { "href": "https://cdn.example/ok.tif" } }
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::mosaic_meta::resolve_asset_hrefs(&remote_ok, ["visual"]).unwrap(),
+            vec!["https://cdn.example/ok.tif"]
+        );
     }
 }

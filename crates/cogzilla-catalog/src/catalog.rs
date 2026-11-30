@@ -557,6 +557,16 @@ impl InMemoryCatalog {
             .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
         Self::from_json_str(&raw)
     }
+
+    /// Validate that every scene URI in this catalog is allowed when loaded from `parent_uri`.
+    /// When `parent_uri` is remote, any scene URI resolving to a local path or `file://` URI is
+    /// rejected with [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
+    pub fn validate_for_parent_uri(&self, parent_uri: &str) -> Result<(), crate::CatalogError> {
+        for u in &self.uris {
+            cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog")?;
+        }
+        Ok(())
+    }
 }
 
 impl SceneCatalog for InMemoryCatalog {
@@ -869,6 +879,23 @@ impl MosaicJsonCatalog {
             .map(String::as_str)
     }
 
+    /// Validate that `asset_prefix` (if non-empty) and every scene URL in this MosaicJSON are
+    /// allowed when loaded from `parent_uri`. When `parent_uri` is remote, any local path or
+    /// `file://` URI is rejected with [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
+    pub fn validate_for_parent_uri(&self, parent_uri: &str) -> Result<(), crate::CatalogError> {
+        if let Some(prefix) = self.raw_json.get("asset_prefix").and_then(|v| v.as_str())
+            && !prefix.is_empty()
+        {
+            cogzilla_io::check_child_uri_allowed(parent_uri, prefix, "MosaicJSON")?;
+        }
+        for urls in self.tiles.values() {
+            for u in urls {
+                cogzilla_io::check_child_uri_allowed(parent_uri, u, "MosaicJSON")?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn info_json(&self) -> serde_json::Value {
         let mut quadkeys: Vec<&String> = self.tiles.keys().collect();
         quadkeys.sort();
@@ -1061,6 +1088,27 @@ pub fn load_catalog_json_str(json: &str) -> Result<Arc<dyn SceneCatalog>, String
         return Ok(Arc::new(MosaicJsonCatalog::from_json_str(json)?));
     }
     Ok(Arc::new(InMemoryCatalog::from_json_str(json)?))
+}
+
+/// Like [`load_catalog_json_str`], additionally enforcing that a remote `parent_uri` never
+/// references local filesystem paths or `file://` URIs (returning
+/// [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io)) and honoring
+/// `COGZILLA_ALLOWED_URL_PREFIXES`.
+pub fn load_catalog_json_str_for_uri(
+    json: &str,
+    parent_uri: &str,
+) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| crate::CatalogError::BadRequest(format!("invalid catalog JSON: {e}")))?;
+    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
+        let cat =
+            MosaicJsonCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+        cat.validate_for_parent_uri(parent_uri)?;
+        return Ok(Arc::new(cat));
+    }
+    let cat = InMemoryCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+    cat.validate_for_parent_uri(parent_uri)?;
+    Ok(Arc::new(cat))
 }
 
 pub fn load_catalog_json_file(path: impl AsRef<Path>) -> Result<Arc<dyn SceneCatalog>, String> {
@@ -1453,5 +1501,72 @@ mod tests {
         assert!(mj_dbg.contains("MosaicJsonCatalog"));
         assert!(mj_dbg.contains("test-mosaic"));
         assert!(mj_dbg.contains("tile_count: 1"));
+    }
+
+    #[test]
+    fn remote_mosaicjson_and_catalog_reject_local_file_targets() {
+        let mj_local_scene = r#"{
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "tiles": { "0000": ["file:///data/private.tif"] }
+        }"#;
+        let err = load_catalog_json_str_for_uri(mj_local_scene, "https://evil.example/mosaic.json")
+            .err()
+            .expect("remote MosaicJSON pointing at file:// must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+        // Same MosaicJSON loaded from a local file is allowed.
+        load_catalog_json_str_for_uri(mj_local_scene, "/data/mosaic.json").unwrap();
+
+        // Remote MosaicJSON using local asset_prefix is rejected.
+        let mj_local_prefix = r#"{
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "asset_prefix": "/data/private",
+            "tiles": { "0000": ["secret.tif"] }
+        }"#;
+        let err = load_catalog_json_str_for_uri(mj_local_prefix, "s3://bucket/mosaic.json")
+            .err()
+            .expect("remote MosaicJSON with local asset_prefix must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+
+        // Remote STAC FeatureCollection catalog pointing at file:// is rejected.
+        let fc_local = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "bbox": [-10.0, -10.0, 10.0, 10.0],
+                "assets": { "visual": { "href": "file:///data/private.tif" } }
+            }]
+        }"#;
+        let err = load_catalog_json_str_for_uri(fc_local, "https://stac.example/search")
+            .err()
+            .expect("remote STAC FeatureCollection pointing at file:// must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+        // Local catalog pointing at local file is allowed.
+        load_catalog_json_str_for_uri(fc_local, "/data/catalog.json").unwrap();
+
+        // Remote catalog pointing at remote assets succeeds.
+        let fc_remote = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "bbox": [-10.0, -10.0, 10.0, 10.0],
+                "assets": { "visual": { "href": "https://cdn.example/scene.tif" } }
+            }]
+        }"#;
+        load_catalog_json_str_for_uri(fc_remote, "https://stac.example/search").unwrap();
     }
 }

@@ -131,7 +131,12 @@ fn build_window_scenes(
     strict: bool,
 ) -> Result<Vec<TemporalWindowScenes>, EngineError> {
     let raw = extract_window_scenes(per_win_items, asset_names, MAX_SCENES_PER_TILE, strict)
-        .map_err(EngineError::BadRequest)?;
+        .map_err(|e| match e {
+            cogzilla_pgstac::query_params::ParamError::Forbidden(msg) => {
+                EngineError::Io(cogzilla_io::IoError::Forbidden(msg))
+            }
+            other => EngineError::BadRequest(other.to_string()),
+        })?;
     Ok(plans.iter().zip(raw).map(|(p, scenes)| TemporalWindowScenes { selection: p.selection, scenes }).collect())
 }
 
