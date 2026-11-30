@@ -1,0 +1,295 @@
+//! Unified CRS-bbox mosaic compositing for non-WebMercator TMS tiles and part/feature images.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_zonal::PolygonMask;
+
+use crate::bbox::render_crs_bbox;
+use crate::cog::{BandRequest, TilerContext};
+use crate::encode::encode_rgba_output_colour;
+use crate::error::TilerError;
+use crate::mosaic::value_bands;
+
+use super::encoding::{
+    GEOTIFF_CONTENT_TYPE, MapAfterFormula, as_geotiff, encode_picture, npy_array, one_grey_band,
+    rgba_to_npy_u8,
+};
+use super::warp_math::{MAX_PART_SIDE, PartSize, fold_within_limits, part_dims, warped_resolution_crs};
+
+/// Parameters for [`render_crs_bbox_mosaic`].
+pub struct CrsMosaicParams<'a> {
+    pub scenes: &'a [Vec<String>],
+    pub bbox: [f64; 4],
+    pub dst_crs: &'a CrsModel,
+    pub dst_epsg: u16,
+    /// `Some((w, h))` for a fixed tile size; `None` to derive from the first scene via `size`.
+    pub fixed_dims: Option<(usize, usize)>,
+    pub size: PartSize,
+    pub mask: Option<&'a PolygonMask>,
+    pub asset_as_band: bool,
+    pub resampling: ResampleMode,
+    pub reproject: ResampleMode,
+    pub selection: Option<Selection>,
+    pub quality_expr: Option<&'a str>,
+    pub nodata: Option<f32>,
+    pub unscale: bool,
+    pub colormap_explicit: bool,
+    pub custom_lut: Option<&'a CustomColormap>,
+    pub color_formula: Option<&'a str>,
+    pub has_rescale: bool,
+    pub want_array: bool,
+    pub tiff: bool,
+    pub has_algorithm: bool,
+    pub format: Option<(OutputFormat, &'static str)>,
+    pub explicit_jpg: bool,
+    pub jpeg_quality: u8,
+    pub return_mask: bool,
+    pub geotiff_opts: GeoTiffWriteOptions,
+    /// When `true` (non-WebMercator TMS tiles), GeoTIFF without algorithm reads raw values.
+    pub tiff_raw_values: bool,
+}
+
+/// Callbacks bridging server-side `BandRequest` / `Paint` / `ArrayRule` construction.
+pub struct CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt> {
+    /// Given `(first_cog, num_cogs)`, return `(bands, has_embedded_palette, reads_whole_numbers)`.
+    pub build_bands: FBands,
+    /// Apply `unscale` adjustments to `bands` for `cogs`.
+    pub apply_unscale: FUnscale,
+    /// Paint a `Selected` into RGBA for `bands` (`None` if unsupported, e.g. terrain encoding).
+    pub paint_selected: FPaint,
+    /// Resolve the raw `.npy` / `.tif` output [`SampleType`] from the first scene's sample types.
+    pub resolve_raw_st: FRawSt,
+}
+
+/// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
+pub async fn render_crs_bbox_mosaic<FBands, FUnscale, FPaint, FRawSt>(
+    tiler: &TilerContext<CogStore>,
+    p: &CrsMosaicParams<'_>,
+    mut cb: CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>,
+) -> Result<(Bytes, &'static str), TilerError>
+where
+    FBands: FnMut(&OpenedCog, usize) -> Result<(BandRequest, bool, bool), TilerError>,
+    FUnscale: FnMut(&mut BandRequest, &[Arc<OpenedCog>]),
+    FPaint: Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    FRawSt: FnOnce(&[SampleType]) -> SampleType,
+{
+    let formula = p
+        .color_formula
+        .map(ColorFormula::parse)
+        .transpose()
+        .map_err(TilerError::BadRequest)?;
+    let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
+    let mut canvas = if width > 0 && height > 0 {
+        vec![0u8; width * height * 4]
+    } else {
+        Vec::new()
+    };
+    let mut selecting: Option<(Fold, Option<BandRequest>, usize)> = None;
+    let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
+    let mut map_after: Option<MapAfterFormula> = None;
+    let mut one_grey = false;
+    let mut raw_reads: Vec<SampleType> = Vec::new();
+
+    for (n, scene) in p.scenes.iter().enumerate() {
+        let mut cogs = Vec::with_capacity(scene.len());
+        for href in scene {
+            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
+        }
+        if n == 0 {
+            raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
+        }
+        let full = cogs[0].index.full_res();
+        if p.asset_as_band && full.samples_per_pixel > 1 {
+            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
+        }
+        let crs = if p.fixed_dims.is_none() || p.dst_epsg == 4326 || p.dst_epsg == 3857 {
+            Some(tiler.get_or_build_crs(&cogs[0])?)
+        } else {
+            None
+        };
+        if n == 0 && p.fixed_dims.is_none() {
+            let crs_ref = crs.as_ref().expect("crs built when fixed_dims is None");
+            let res = warped_resolution_crs(crs_ref, &cogs[0], p.dst_crs).ok_or_else(|| {
+                TilerError::BadRequest("cannot place the first item in the requested CRS".into())
+            })?;
+            let (w, h) = part_dims(p.size, p.bbox, res);
+            if w > u64::from(MAX_PART_SIDE) || h > u64::from(MAX_PART_SIDE) {
+                return Err(TilerError::BadRequest(format!(
+                    "the image would be {w}x{h} pixels; the limit is {MAX_PART_SIDE} per side (pass max_size, or width and height)"
+                )));
+            }
+            (width, height) = (w as usize, h as usize);
+            canvas = vec![0u8; width * height * 4];
+        }
+        let (mut bands, has_palette, reads_whole) = (cb.build_bands)(&cogs[0], cogs.len())?;
+        let taken = match &formula {
+            Some(formula) if p.colormap_explicit => MapAfterFormula::take(formula, &mut bands),
+            _ => None,
+        };
+        if n == 0 {
+            map_after = taken;
+            one_grey = !p.colormap_explicit
+                && (one_grey_band(&bands) || p.selection == Some(Selection::Count))
+                && !has_palette;
+        }
+        let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
+        let gk = &cogs[0].index.geo_keys;
+        let same_crs = match p.dst_epsg {
+            4326 => matches!(crs, Some(CrsModel::Geographic)),
+            3857 => matches!(crs, Some(CrsModel::Epsg3857)),
+            epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
+        };
+        let resample = if same_crs { p.resampling } else { p.reproject };
+        let raw_values = if p.tiff_raw_values {
+            ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
+                && !matches!(bands, BandRequest::Terrain { .. })
+        } else {
+            p.want_array
+                && !visual_array
+                && !matches!(bands, BandRequest::Terrain { .. })
+                && !matches!(bands, BandRequest::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
+        };
+        if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
+            let count = value_bands(&bands);
+            if n == 0 {
+                let paint_bands = if raw_values {
+                    None
+                } else {
+                    if (cb.paint_selected)(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                        return Err(TilerError::BadRequest(
+                            "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
+                        ));
+                    }
+                    Some(bands.clone())
+                };
+                selecting = Some((
+                    fold_within_limits(method, p.quality_expr, p.scenes.len(), count, width * height, reads_whole, false)?,
+                    paint_bands,
+                    count,
+                ));
+            }
+            let values = render_crs_bbox(
+                tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
+                &bands, resample, OutputFormat::RawF32, None, p.custom_lut, None, true, p.unscale,
+            )
+            .await?;
+            if let Some((fold, _, _)) = &mut selecting
+                && values.len() == count * width * height * 4
+            {
+                fold.add_le_bytes(&values);
+                if fold.is_done() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if p.unscale {
+            (cb.apply_unscale)(&mut bands, &cogs);
+        }
+        let rgba = render_crs_bbox(
+            tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
+            &bands, resample, OutputFormat::RawRgba, None, p.custom_lut, None, true, p.unscale,
+        )
+        .await?;
+        if rgba.len() != canvas.len() {
+            return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
+        }
+        let mut empty = 0usize;
+        for (dst, src) in canvas.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            if dst[3] == 0 {
+                if src[3] != 0 {
+                    dst.copy_from_slice(src);
+                } else {
+                    empty += 1;
+                }
+            }
+        }
+        if empty == 0 {
+            break;
+        }
+    }
+
+    let raw_output = if p.tiff_raw_values {
+        (p.want_array && !visual_array) || (p.tiff && !p.has_algorithm)
+    } else {
+        p.want_array && !visual_array
+    };
+    if let Some((fold, paint_bands, count)) = selecting {
+        let raw_st = (cb.resolve_raw_st)(&raw_reads);
+        if let Some(selected) = fold.finish() {
+            if raw_output {
+                let npy = npy_array(&selected.values, selected.bands, width, height, raw_st, p.return_mask, None);
+                let made = (npy, "application/x-binary");
+                return Ok(if p.tiff_raw_values {
+                    as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+                } else {
+                    made
+                });
+            }
+            if let Some(pb) = paint_bands
+                && let Some(painted) = (cb.paint_selected)(&pb, &selected, width * height)
+            {
+                canvas = painted;
+            }
+        } else if raw_output {
+            let empty = vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)];
+            let st = if p.tiff_raw_values { raw_st } else { SampleType::Float32 };
+            let made = (npy_array(&empty, count, width, height, st, p.return_mask, None), "application/x-binary");
+            return Ok(if p.tiff_raw_values {
+                as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+            } else {
+                made
+            });
+        }
+    }
+    match (&map_after, formula) {
+        (Some(map_after), _) => map_after.colour(&mut canvas),
+        (None, Some(formula)) => {
+            let grey = one_grey && canvas.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+            formula.apply_buffer_in_place(&mut canvas, 4);
+            if grey {
+                canvas.chunks_exact_mut(4).for_each(|px| (px[1], px[2]) = (px[0], px[0]));
+            }
+        }
+        (None, None) => {}
+    }
+    let grey = one_grey && canvas.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+    if p.want_array {
+        return Ok((rgba_to_npy_u8(&canvas, width, height, grey, p.return_mask), "application/x-binary"));
+    }
+    let asked = p.format.map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
+    let made = if p.tiff_raw_values || grey {
+        encode_picture(canvas, width, height, None, asked, p.jpeg_quality, p.return_mask, grey)?
+    } else {
+        let (fmt, ct) = match asked {
+            Some(pair) => pair,
+            None => {
+                let opaque = canvas.chunks_exact(4).all(|px| px[3] == 255);
+                if opaque {
+                    (OutputFormat::Jpeg { quality: p.jpeg_quality }, "image/jpeg")
+                } else {
+                    (OutputFormat::Png, "image/png")
+                }
+            }
+        };
+        (encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask), ct)
+    };
+    if made.1 == GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
+        let body = cogzilla_kernel::geotiff::encode_geotiff_rgba_with_options(
+            width as u32, height as u32, &made.0, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts,
+        );
+        return Ok((body, made.1));
+    }
+    Ok(if p.tiff_raw_values {
+        as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
+    } else {
+        made
+    })
+}

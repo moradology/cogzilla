@@ -1,82 +1,9 @@
 use super::*;
 
 
-/// The pgSTAC routes: path, method and summary.
-pub(super) const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
-    ("/searches/list", "get", "List registered pgSTAC searches"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC search mosaic tile, format from the pixels"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box, at a size"),
-    ("/searches/{search_id}/feature", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, format from the pixels"),
-    ("/searches/{search_id}/feature/{width}x{height}.{format}", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, at a size"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC collection mosaic tile, format from the pixels"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC collection mosaic over a bounding box, at a size"),
-    ("/collections/{collection_id}/feature", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, format from the pixels"),
-    ("/collections/{collection_id}/feature/{width}x{height}.{format}", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/statistics", "post", "pgSTAC item statistics under GeoJSON features"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC item tile, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/preview", "get", "pgSTAC item preview, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/preview/{width}x{height}.{format}", "get", "pgSTAC item preview, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "pgSTAC item image for a bounding box, at a size"),
-    ("/collections/{collection_id}/items/{item_id}/feature", "post", "pgSTAC item image for a GeoJSON feature, format from the pixels"),
-    ("/collections/{collection_id}/items/{item_id}/feature/{width}x{height}.{format}", "post", "pgSTAC item image for a GeoJSON feature, at a size"),
-    ("/searches/{search_id}/statistics", "post", "Statistics of a pgSTAC search mosaic under GeoJSON features"),
-    ("/collections/{collection_id}/statistics", "post", "Statistics of a pgSTAC collection mosaic under GeoJSON features"),
-    ("/collections/{collection_id}/items/{item_id}/renders/{render_id}", "get", "One of a pgSTAC item's renders"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box"),
-    ("/searches/{search_id}/feature.{format}", "post", "Image of a pgSTAC search mosaic clipped to a GeoJSON feature"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "Image of a pgSTAC collection mosaic over a bounding box"),
-    ("/collections/{collection_id}/feature.{format}", "post", "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature"),
-    ("/searches/{search_id}/point/{lon},{lat}", "get", "Values of the items under a point"),
-    ("/collections/{collection_id}/point/{lon},{lat}", "get", "Values of the items under a point"),
-    ("/searches/{search_id}/WMTSCapabilities.xml", "get", "pgSTAC search WMTS capabilities"),
-    ("/collections/{collection_id}/WMTSCapabilities.xml", "get", "pgSTAC collection WMTS capabilities"),
-    ("/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml", "get", "pgSTAC item WMTS capabilities"),
-    ("/collections/{collection_id}/items/{item_id}/assets", "get", "Assets of a pgSTAC item"),
-    ("/collections/{collection_id}/items/{item_id}/info", "get", "pgSTAC item asset metadata"),
-    ("/collections/{collection_id}/items/{item_id}/info.geojson", "get", "pgSTAC item asset metadata as GeoJSON"),
-    ("/collections/{collection_id}/items/{item_id}/statistics", "get", "pgSTAC item statistics"),
-    ("/collections/{collection_id}/items/{item_id}/asset_statistics", "get", "pgSTAC item per-asset statistics"),
-    ("/collections/{collection_id}/items/{item_id}/tiles", "get", "pgSTAC item tilesets"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC item tileset description"),
-    ("/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC item tile"),
-    ("/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC item TileJSON 3.0"),
-    ("/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC item map viewer"),
-    ("/collections/{collection_id}/items/{item_id}/point/{lon},{lat}", "get", "pgSTAC item values at a point"),
-    ("/collections/{collection_id}/items/{item_id}/preview.{format}", "get", "pgSTAC item preview"),
-    ("/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}", "get", "pgSTAC item image for a bounding box"),
-    ("/collections/{collection_id}/items/{item_id}/feature.{format}", "post", "pgSTAC item image for a GeoJSON feature"),
-    ("/collections/{collection_id}/items/{item_id}/renders", "get", "pgSTAC item renders"),
-    ("/searches/register", "post", "Register a pgSTAC search"),
-    ("/searches/", "get", "List registered pgSTAC searches"),
-    ("/searches/{search_id}/info", "get", "pgSTAC search metadata"),
-    ("/searches/{search_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC search TileJSON 3.0"),
-    ("/searches/{search_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC search map viewer"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC search mosaic tile"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets", "get", "Items covering a tile"),
-    ("/searches/{search_id}/tiles", "get", "pgSTAC search tilesets"),
-    ("/searches/{search_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC search tileset description"),
-    ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
-    ("/searches/{search_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
-    ("/collections/{collection_id}/info", "get", "pgSTAC collection mosaic metadata"),
-    ("/collections/{collection_id}/{tileMatrixSetId}/tilejson.json", "get", "pgSTAC collection TileJSON 3.0"),
-    ("/collections/{collection_id}/{tileMatrixSetId}/map.html", "get", "pgSTAC collection map viewer"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}", "get", "Render pgSTAC collection mosaic tile"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets", "get", "Items covering a tile"),
-    ("/collections/{collection_id}/tiles", "get", "pgSTAC collection tilesets"),
-    ("/collections/{collection_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC collection tileset description"),
-    ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
-    ("/collections/{collection_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
-];
-
 /// The pgSTAC routes, as entries for the OpenAPI document's `paths`.
 pub(in crate::http) fn openapi_paths() -> Value {
-    let mut paths = serde_json::Map::new();
-    for (path, method, summary) in OPENAPI_ROUTES {
-        // A path may take more than one method.
-        let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
-        entry[method] = json!({ "summary": summary });
-    }
-    Value::Object(paths)
+    openapi_paths_json()
 }
 
 /// Serve a request whose path starts with `/searches` or `/collections`.
@@ -148,20 +75,6 @@ where
     }
 }
 
-/// The methods an item's routes take, by the shape of the path: `(get, post)`; `None` for
-/// a path that is no route of an item.
-pub(super) fn item_route_methods(rest: &[&str]) -> Option<(bool, bool)> {
-    match rest {
-        ["statistics"] => Some((true, true)),
-        [first, ..] if *first == "feature" || first.starts_with("feature.") => Some((false, true)),
-        ["info" | "info.geojson" | "assets" | "asset_statistics" | "renders" | "WMTSCapabilities.xml" | "preview" | "tiles"] => Some((true, false)),
-        [one] if one.starts_with("preview.") => Some((true, false)),
-        [_, "tilejson.json" | "map.html"] | ["preview" | "renders" | "tiles" | "point" | "bbox", _] => Some((true, false)),
-        ["tiles", _, _, _, _] | ["bbox", _, _] => Some((true, false)),
-        _ => None,
-    }
-}
-
 /// What is wrong with an item's request that FastAPI says before anything is read: a
 /// method the route does not take (405), then a piece of the path, or a size, that
 /// cannot be read (422). The parsers are the ones a search's routes read their paths with.
@@ -219,18 +132,6 @@ pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, 
     })
 }
 
-/// Whether a route of a mosaic applies `algorithm`: its tiles and what points at them, its
-/// pictures of a box or a feature, and its statistics; not the items under a tile, a box or
-/// a point, nor `info`.
-pub(super) fn applies_algorithm(rest: &[&str]) -> bool {
-    match rest {
-        [.., "assets"] => false,
-        ["tiles", ..] | [_, "tilejson.json" | "map.html"] | ["WMTSCapabilities.xml"] | ["bbox", ..] | ["statistics"] => true,
-        [one, ..] => *one == "feature" || one.starts_with("feature."),
-        _ => false,
-    }
-}
-
 /// The method each route of a mosaic takes, by the shape of its path; `None` for a path
 /// that is no route. The one table the dispatcher and its 405s read.
 pub(super) fn route_method(rest: &[&str]) -> Option<Method> {
@@ -244,37 +145,9 @@ pub(super) fn route_method(rest: &[&str]) -> Option<Method> {
     }
 }
 
-/// A posted Feature or FeatureCollection whose coordinates are Web Mercator metres, with
-/// them in degrees. `None` when the body is not JSON, which its route then says.
+/// A posted Feature or FeatureCollection whose coordinates are Web Mercator metres, in degrees.
 pub(super) fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
-    fn turn(coordinates: &mut Value) {
-        let Some(list) = coordinates.as_array_mut() else { return };
-        match (list.first().and_then(Value::as_f64), list.get(1).and_then(Value::as_f64)) {
-            (Some(x), Some(y)) => {
-                let (lon, lat) = mercator_to_lonlat_deg(x, y);
-                (list[0], list[1]) = (json!(lon), json!(lat));
-            }
-            _ => list.iter_mut().for_each(turn),
-        }
-    }
-    fn geometry(of: &mut Value) {
-        if let Some(members) = of.get_mut("geometries").and_then(Value::as_array_mut) {
-            members.iter_mut().for_each(geometry);
-        }
-        if let Some(coordinates) = of.get_mut("coordinates") {
-            turn(coordinates);
-        }
-    }
-    let mut doc = serde_json::from_slice::<Value>(body).ok()?;
-    match doc.get_mut("features").and_then(Value::as_array_mut) {
-        Some(features) => features.iter_mut().filter_map(|f| f.get_mut("geometry")).for_each(geometry),
-        None => {
-            if let Some(g) = doc.get_mut("geometry") {
-                geometry(g);
-            }
-        }
-    }
-    serde_json::to_vec(&doc).ok().map(Bytes::from)
+    posted_geojson_3857_to_4326(body).map(Bytes::from)
 }
 
 /// The routes shared by a registered search and a collection's mosaic.

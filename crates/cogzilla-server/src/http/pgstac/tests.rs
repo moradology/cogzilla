@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_tiler::pgstac_ops::*;
 use crate::http::item_stack_names;
 
 /// An item's stacked bands are named as titiler-pgstac names them: each result of an

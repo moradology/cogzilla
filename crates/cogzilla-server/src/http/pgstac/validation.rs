@@ -13,120 +13,18 @@ pub(in crate::http) fn query_pairs(raw_query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The query with its numbers written plainly. titiler-pgstac reads a number as Python
-/// does, with space around it, `_` between digits and a whole one as `256.0`; the shared
-/// parser reads only the plain spelling, so that is what it is given. A value that is not
-/// a number is left for the route to refuse.
+/// The query with its numbers written plainly.
 pub(in crate::http) fn plain_numbers(raw_query: &str) -> String {
-    let plain = |part: &str| -> Option<String> {
-        let (key, value) = part.split_once('=')?;
-        let key = crate::http::query_key(key);
-        let key = key.as_ref();
-        let value = percent_decode(value);
-        let written = match key {
-            "tilesize" | "padding" | "items_limit" | "scan_limit" | "time_limit" | "width" | "height" | "max_size"
-                if py_whole(&value) =>
-            {
-                let n = py_number(&value)?;
-                // More padding than the widest kernel reads changes no pixel.
-                let n = if key == "padding" { n.min(64.0) } else { n };
-                (n.abs() < 1e15).then(|| format!("{}", n as i64))?
-            }
-            "buffer" => py_number(&value).filter(|n| n.is_finite()).map(|n| format!("{n}"))?,
-            _ => return None,
-        };
-        (written != value).then(|| format!("{key}={written}"))
-    };
-    // A size of zero is a size not given, as rio-tiler reads it: the pair is dropped.
-    let unset = |part: &str| {
-        part.split_once('=').is_some_and(|(key, value)| {
-            matches!(crate::http::query_key(key).as_ref(), "width" | "height" | "max_size") && py_whole(&percent_decode(value)) && py_number(&percent_decode(value)) == Some(0.0)
-        })
-    };
-    let parts: Vec<String> =
-        raw_query.split('&').filter(|part| !unset(part)).map(|part| plain(part).unwrap_or_else(|| part.to_string())).collect();
-    parts.join("&")
-}
-
-pub(super) fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-}
-
-/// Python's `urllib.parse.quote_plus`, which is how TiTiler writes query strings back out.
-pub(super) fn quote_plus(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
-}
-
-
-/// A number as Python reads one from text: space around it and `_` between digits allowed.
-pub(super) fn py_number(s: &str) -> Option<f64> {
-    let t = s.trim();
-    let b = t.as_bytes();
-    let between = |i: usize| i > 0 && b[i - 1].is_ascii_digit() && b.get(i + 1).is_some_and(u8::is_ascii_digit);
-    if !(0..b.len()).all(|i| b[i] != b'_' || between(i)) {
-        return None;
-    }
-    t.replace('_', "").parse::<f64>().ok()
-}
-
-/// A whole number as pydantic reads one from text: [`py_number`]'s spelling, digits only
-/// but for a fraction of zeros.
-pub(super) fn py_whole(s: &str) -> bool {
-    let t = s.trim();
-    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
-    !whole.is_empty()
-        && whole.bytes().all(|c| c.is_ascii_digit() || c == b'_')
-        && !fraction.is_empty()
-        && fraction.bytes().all(|c| c == b'0')
-        && py_number(whole).is_some()
-}
-
-/// Whether the tile engine gathers too little of a raster for this method at this zoom. A
-/// method that gathers a pixel's footprint is right there only while the raster has an
-/// overview about as coarse as the tile (`sum` comes out at half past that); such a tile
-/// is read as a box over its bounds is, which gathers the whole footprint.
-pub(super) fn engine_gathers_too_little(crs: &CrsModel, cog: &cogzilla_io::OpenedCog, resample: ResampleMode, zoom: u8) -> bool {
-    if !matches!(
-        resample,
-        ResampleMode::Average | ResampleMode::Mode | ResampleMode::Gauss | ResampleMode::Rms | ResampleMode::Min
-            | ResampleMode::Max | ResampleMode::Med | ResampleMode::Q1 | ResampleMode::Q3 | ResampleMode::Sum
-    ) {
-        return false;
-    }
-    let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.iter().map(|ifd| ifd.width).min().unwrap_or(full.width).max(1);
-    let covered = warped_resolution(crs, cog, true).map(|res| res * f64::from(full.width) / f64::from(coarsest));
-    let of_tile = 40_075_016.685_578_49 / (256.0 * f64::from(1u32 << u32::from(zoom).min(30)));
-    covered.is_none_or(|covered| of_tile > 2.0 * covered)
+    cogzilla_pgstac::query_params::plain_numbers(
+        raw_query,
+        |k| crate::http::query_key(k).into_owned(),
+        percent_decode,
+    )
 }
 
 /// A tile's `tilesize`, `padding` and `buffer` are more than zero, as titiler-pgstac has them.
 pub(super) fn tile_bounds_error(pairs: &[(String, String)]) -> Option<Resp> {
-    // Of a parameter given twice, the last is the one read.
-    for key in ["tilesize", "padding", "buffer"] {
-        let Some((_, value)) = pairs.iter().rev().find(|(k, _)| k == key) else {
-            continue;
-        };
-        let positive = py_number(value).is_some_and(|n| n > 0.0);
-        let wrong = match key {
-            "tilesize" | "padding" => (!(py_whole(value) && positive)).then_some("Input should be a whole number greater than 0"),
-            "buffer" => (!positive).then_some("Input should be a number greater than 0"),
-            _ => None,
-        };
-        if let Some(msg) = wrong {
-            return Some(invalid_param("query", key, msg));
-        }
-    }
-    None
+    cogzilla_pgstac::query_params::tile_bounds_error(pairs).map(param_error)
 }
 
 /// What a point reads of a picture's parameters, checked as a picture's are.
@@ -201,54 +99,12 @@ pub(super) fn render_query_error(pairs: &[(String, String)]) -> Option<Resp> {
 
 /// `scan_limit`, `items_limit`, `time_limit`, `exitwhenfull` and `skipcovered`.
 pub(super) fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, Resp> {
-    let mut limits = SearchLimits::default();
-    let int = |name: &str, max_allowed: i32, slot: &mut i32| -> Result<(), Resp> {
-        if let Some(v) = query_value(pairs, name) {
-            let given = v
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n >= 0)
-                .ok_or_else(|| invalid_param("query", name, "Input should be a valid integer"))?;
-            if given > max_allowed {
-                return Err(invalid_param(
-                    "query",
-                    name,
-                    format!("Input should be less than or equal to {max_allowed}"),
-                ));
-            }
-            // Zero is no limit given, as in titiler-pgstac: the default stands.
-            if given > 0 {
-                *slot = given;
-            }
-        }
-        Ok(())
-    };
-    int("scan_limit", 100_000, &mut limits.scan_limit)?;
-    int("items_limit", 10_000, &mut limits.items_limit)?;
-    int("time_limit", 60, &mut limits.time_limit_secs)?;
-    let boolean = |name: &str, slot: &mut bool| -> Result<(), Resp> {
-        if let Some(v) = query_value(pairs, name) {
-            *slot = parse_bool(v)
-                .ok_or_else(|| invalid_param("query", name, "Input should be a valid boolean"))?;
-        }
-        Ok(())
-    };
-    boolean("exitwhenfull", &mut limits.exitwhenfull)?;
-    boolean("skipcovered", &mut limits.skipcovered)?;
-    Ok(limits)
+    cogzilla_pgstac::query_params::parse_limits(pairs).map_err(param_error)
 }
 
 /// `item_lookup`, a `cogzilla` parameter: which lookup lists the items of this request.
 pub(super) fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, Resp> {
-    match query_value(pairs, "item_lookup") {
-        None => Ok(Lookup::Configured),
-        Some("lean") => Ok(Lookup::Lean),
-        Some("geojsonsearch") => Ok(Lookup::Reference),
-        Some(other) => Err(detail(
-            StatusCode::BAD_REQUEST,
-            format!("item_lookup '{other}' is not known (use lean or geojsonsearch)"),
-        )),
-    }
+    cogzilla_pgstac::query_params::parse_lookup(pairs).map_err(param_error)
 }
 
 /// Where a map tile samples its outline.
@@ -257,25 +113,14 @@ pub(super) fn tile_grid(scale: Option<u32>, pq: &ParsedQuery) -> Option<SampleGr
     SampleGrid::for_image(side, side, true)
 }
 
-/// Where a `bbox` or `feature` image samples its box. `None` when the size follows the
-/// data's own resolution, which is not known before the items are.
+/// Where a `bbox` or `feature` image samples its box.
 pub(super) fn part_grid(size: PartSize, bbox: [f64; 4]) -> Option<SampleGrid> {
-    let ratio = (bbox[3] - bbox[1]) / (bbox[2] - bbox[0]);
-    if !(ratio.is_finite() && ratio > 0.0) {
-        return None;
+    match size {
+        PartSize::Exact(w, h) => cogzilla_pgstac::query_params::sample_grid_for_part(Some((w, h)), None, None, None, bbox),
+        PartSize::Query { max_size, width, height } => {
+            cogzilla_pgstac::query_params::sample_grid_for_part(None, width, height, max_size, bbox)
+        }
     }
-    // rio-tiler takes the ratio from whole pixel counts; the box's own is that but for
-    // rounding, which must not tip a size over to the next pixel.
-    let scaled = |side: u32, by: f64| (f64::from(side) * by - 1e-6).ceil().clamp(1.0, f64::from(u32::MAX)) as u32;
-    let (width, height) = match size {
-        PartSize::Exact(w, h) | PartSize::Query { width: Some(w), height: Some(h), .. } => (w, h),
-        PartSize::Query { width: Some(w), .. } => (w, scaled(w, ratio)),
-        PartSize::Query { height: Some(h), .. } => (scaled(h, 1.0 / ratio), h),
-        PartSize::Query { max_size: Some(m), .. } if ratio > 1.0 => (scaled(m, 1.0 / ratio), m),
-        PartSize::Query { max_size: Some(m), .. } => (m, scaled(m, ratio)),
-        PartSize::Query { .. } => return None,
-    };
-    SampleGrid::for_image(width, height, false)
 }
 
 /// Only WGS84 coordinates are taken on the bbox and point routes for now.
@@ -328,175 +173,16 @@ pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
         Err(invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
     }
 }
-/// What a tile request asks of the items, beyond the search itself.
-/// One entry of `assets`: a name and, after a `|`, TiTiler's options for that asset.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct AssetSpec {
-    pub(super) name: String,
-    /// `bidx=1,2`: the bands to take, counted from one.
-    pub(super) indexes: Option<Vec<u16>>,
-    /// `expression=b1*2`: band math over this asset's own bands. It wins over `bidx`.
-    pub(super) expression: Option<String>,
-}
-
-/// `assets=red`, `assets=visual|bidx=3,2,1`, `assets=red|expression=b1*2`, each `assets`
-/// parameter being one asset. As in TiTiler an option is `key=value`, and the keys it does
-/// not know are passed over. An entry without options may still list several names with
-/// commas, which the other routes of this server take.
+/// `assets=red`, `assets=visual|bidx=3,2,1`, `assets=red|expression=b1*2`.
 pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, Resp> {
-    let bad = |msg: &str| invalid_param("query", "assets", format!("Value error, {msg}"));
-    pairs
-        .iter()
-        .filter(|(k, _)| k == "assets")
-        .flat_map(|(_, v)| {
-            let whole = v.contains('|');
-            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
+    cogzilla_pgstac::query_params::parse_assets_raw(pairs)
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|(name, indexes, expression)| AssetSpec { name, indexes, expression })
+                .collect()
         })
-        .map(|entry| {
-            let (name, options) = entry.split_once('|').map_or((entry, None), |(n, o)| (n, Some(o)));
-            if name.is_empty() {
-                return Err(detail(StatusCode::BAD_REQUEST, "an asset has no name"));
-            }
-            let mut spec = AssetSpec { name: name.to_string(), indexes: None, expression: None };
-            for option in options.into_iter().flat_map(|o| o.split('|')) {
-                let (key, value) = option
-                    .split_once('=')
-                    .ok_or_else(|| bad("not enough values to unpack (expected 2, got 1)"))?;
-                match key {
-                    "bidx" => {
-                        // Bands are counted from one.
-                        let indexes: Option<Vec<u16>> =
-                            value.split(',').map(|i| i.parse().ok().filter(|b| *b > 0)).collect();
-                        spec.indexes = Some(indexes.ok_or_else(|| {
-                            bad(&format!("invalid literal for int() with base 10: '{value}'"))
-                        })?);
-                    }
-                    "expression" => spec.expression = Some(value.to_string()),
-                    _ => {}
-                }
-            }
-            Ok(spec)
-        })
-        .collect()
-}
-
-/// The bands each `assets` entry chooses, in [`parse_assets`]'s order: its own `|bidx=` or
-/// `|indexes=` (the last of them), else what `asset_bidx=name|...` gives its asset, as the
-/// shared parser reads them. `None` for every band.
-pub(super) fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
-    let by_name: Vec<(String, Vec<u16>)> = pairs
-        .iter()
-        .filter(|(k, _)| k == "asset_bidx")
-        .filter_map(|(_, v)| {
-            let (name, bands) = v.split_once('|')?;
-            Some((name.trim().to_string(), bands.split(',').filter_map(|b| b.trim().parse().ok()).collect()))
-        })
-        .collect();
-    pairs
-        .iter()
-        .filter(|(k, _)| k == "assets")
-        .flat_map(|(_, v)| {
-            let whole = v.contains('|');
-            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
-        })
-        .map(|entry| {
-            let mut options = entry.split('|');
-            let name = options.next().unwrap_or_default();
-            let own = options
-                .filter_map(|o| o.strip_prefix("bidx=").or_else(|| o.strip_prefix("indexes=")))
-                .next_back()
-                .map(|bands| bands.split(',').filter_map(|b| b.trim().parse().ok()).collect::<Vec<u16>>());
-            own.or_else(|| {
-                let of_it: Vec<u16> = by_name.iter().filter(|(n, _)| n == name).flat_map(|(_, b)| b.clone()).collect();
-                (!of_it.is_empty()).then_some(of_it)
-            })
-        })
-        .collect()
-}
-
-/// What an asset gives to the stacked bands of an item.
-pub(super) enum AssetBands {
-    /// These of its bands, counted from zero.
-    Pick(Vec<usize>),
-    /// The results of band math over its own bands.
-    Math(Program),
-}
-
-/// The bands an asset with `bands` bands contributes, and how TiTiler describes them:
-/// `visual_b3` for a band, the expression after the asset's name for band math, and the
-/// bare name with `asset_as_band`, which only single-band assets can be used with.
-pub(super) fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(AssetBands, Vec<String>), String> {
-    let (out, mut descriptions) = if let Some(expression) = &spec.expression {
-        let program = Program::parse(expression, bands)?;
-        let descriptions: Vec<String> =
-            program.sources().map(|part| format!("{}_{part}", spec.name)).collect();
-        (AssetBands::Math(program), descriptions)
-    } else {
-        let picked: Vec<usize> = match &spec.indexes {
-            None => (0..bands).collect(),
-            Some(indexes) => indexes
-                .iter()
-                .map(|&i| {
-                    usize::from(i).checked_sub(1).filter(|i| *i < bands).ok_or_else(|| {
-                        let known: Vec<String> = (1..=bands).map(|b| b.to_string()).collect();
-                        let tail = if bands == 1 { "," } else { "" };
-                        format!("band index {i} out of range (not in ({}{tail}))", known.join(", "))
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-        };
-        let descriptions = picked.iter().map(|i| format!("{}_b{}", spec.name, i + 1)).collect();
-        (AssetBands::Pick(picked), descriptions)
-    };
-    if as_band {
-        if descriptions.len() != 1 {
-            return Err("Can't use `asset_as_band` for multibands asset".into());
-        }
-        descriptions = vec![spec.name.clone()];
-    }
-    Ok((out, descriptions))
-}
-
-impl AssetBands {
-    /// The contribution for whole planes, one per band of the asset.
-    pub(super) fn planes(&self, bands: &[Vec<f32>]) -> Vec<Vec<f64>> {
-        match self {
-            AssetBands::Pick(picked) => {
-                picked.iter().map(|&i| bands[i].iter().map(|v| f64::from(*v)).collect()).collect()
-            }
-            AssetBands::Math(program) => {
-                let len = bands.first().map_or(0, Vec::len);
-                let mut out = vec![Vec::with_capacity(len); program.len()];
-                let mut pixel = vec![0f64; bands.len()];
-                for i in 0..len {
-                    // A pixel with no band at all, which is most of an empty tile, has
-                    // no result either: nothing is worked out for it.
-                    let mut any = false;
-                    for (value, band) in pixel.iter_mut().zip(bands) {
-                        *value = f64::from(band[i]);
-                        any |= !band[i].is_nan();
-                    }
-                    for (part, plane) in out.iter_mut().enumerate() {
-                        let v = if any { program.eval(part, &pixel) } else { f64::NAN };
-                        plane.push(if v.is_finite() { v } else { f64::NAN });
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    /// The contribution for one pixel, given every band of the asset there. A band with
-    /// no value is NaN, and so is band math that does not come out finite.
-    pub(super) fn pixel(&self, bands: &[f64], out: &mut Vec<f64>) {
-        match self {
-            AssetBands::Pick(picked) => out.extend(picked.iter().map(|&i| bands[i])),
-            AssetBands::Math(program) => out.extend((0..program.len()).map(|part| {
-                let v = program.eval(part, bands);
-                if v.is_finite() { v } else { f64::NAN }
-            })),
-        }
-    }
+        .map_err(param_error)
 }
 
 pub(super) struct MosaicQuery {
@@ -515,47 +201,6 @@ pub(super) struct MosaicQuery {
     pub(super) selection: Option<Selection>,
     /// Optional `?quality_expr=` score formula for `quality_high`/`quality_low`.
     pub(super) quality_expr: Option<String>,
-}
-
-/// The most a `median` may hold of its scenes at once.
-pub(super) const MAX_HELD_BYTES: usize = 256 * 1024 * 1024;
-
-/// The most a pixel selection may work in, beside the scenes it reads.
-pub(super) const MAX_WORKING_BYTES: usize = 512 * 1024 * 1024;
-
-/// Refuse a pixel selection over more bands and pixels than it may work in.
-/// A fold for a pixel selection, refused before anything is read when holding every scene
-/// or working through them would take too much.
-pub(super) fn fold_within_limits<T: cogzilla_catalog::pixel_selection::Sample>(
-    method: Selection,
-    quality_expr: Option<&str>,
-    scenes: usize,
-    bands: usize,
-    pixels: usize,
-    integer: bool,
-    of_a_tile: bool,
-) -> Result<Fold<T>, EngineError> {
-    let name = method.name();
-    if Fold::<T>::held_bytes(method, scenes, bands, pixels) > MAX_HELD_BYTES {
-        return Err(EngineError::BadRequest(if of_a_tile {
-            format!("{scenes} items are too many for pixel_selection={name} at this tile size; narrow the search or lower items_limit")
-        } else {
-            format!("{scenes} items are too many for pixel_selection={name} at this size; narrow the search, lower items_limit or pass max_size")
-        }));
-    }
-    check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
-    Fold::new(method, bands, pixels, integer)
-        .with_quality_expr(quality_expr)
-        .map_err(Into::into)
-}
-
-pub(super) fn check_working_bytes(bytes: usize) -> Result<(), EngineError> {
-    if bytes > MAX_WORKING_BYTES {
-        return Err(EngineError::BadRequest(
-            "the image is too large for this pixel_selection; pass max_size, or width and height".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// TiTiler's two resampling parameters. Both default to nearest neighbour.
@@ -714,44 +359,6 @@ pub(super) fn parse_error(e: &str) -> Resp {
     }
 }
 
-/// Whether the shared parser's complaint is about something these routes read for
-/// themselves and answer for: `reproject`, whose methods are checked here, and
-/// `asset_as_band`, `histogram_bins` and the options of `assets`, which get a 422.
-pub(super) fn own_error(e: &str) -> bool {
-    // The selection is read here, and one nobody has is a 422 as titiler-pgstac answers it.
-    // A `colormap` with nothing in it is passed over.
-    if e.starts_with("unsupported pixel_selection") || e.starts_with("invalid colormap=:") {
-        return true;
-    }
-    match error_parameter(e) {
-        Some("reproject" | "resampling" | "asset_as_band" | "histogram_bins") => true,
-        Some("assets") => e.ends_with("in |bidx="),
-        _ => false,
-    }
-}
-
-/// Whether the shared parser's complaint is about a `width` or `height` it could not read.
-/// Routes that take those answer for them themselves, with a 422.
-pub(super) fn own_size_error(e: &str) -> bool {
-    matches!(error_parameter(e), Some("width" | "height"))
-}
-
-/// The parameter one of the shared parser's complaints is about. They read
-/// `invalid name=value: why` or `parameter 'name' is not supported by cogzilla`; the name
-/// is taken from where it stands, never looked for in the value.
-pub(super) fn error_parameter(e: &str) -> Option<&str> {
-    if let Some(rest) = e.strip_prefix("invalid ") {
-        return rest.split_once('=').map(|(name, _)| name);
-    }
-    e.strip_prefix("parameter '")?.split_once('\'').map(|(name, _)| name)
-}
-
-/// The request's `expression`, under any of the names the shared parser takes for it; as
-/// there, the last one given is the one used.
-pub(super) fn request_expression(pairs: &[(String, String)]) -> Option<&str> {
-    pairs.iter().rev().find(|(k, _)| matches!(k.as_str(), "expression" | "expr" | "index")).map(|(_, v)| v.as_str())
-}
-
 /// The asset names of a request, once its `expression` is known not to use them: band math
 /// is over `b1..bn`, never over asset names.
 pub(super) fn expression_names(pq: &ParsedQuery, query: &MosaicQuery) -> Result<Vec<String>, Resp> {
@@ -882,45 +489,19 @@ pub(super) fn parse_tms_addr(
     Ok(Some(TmsTileAddr { matrix: m, x, y }))
 }
 
-/// The largest side of a `bbox` or `feature` image.
-pub(super) const MAX_PART_SIDE: u32 = 4096;
-
-/// The `{lon},{lat}` of a path. Without a comma it is no such path; with one, what is
-/// not two numbers (spaces around them allowed) is a 422, as in TiTiler.
+/// The `{lon},{lat}` of a path.
 pub(super) fn point_coords(seg: &str) -> Result<(f64, f64), Resp> {
-    let seg = crate::http::percent_decode(seg);
-    let (x, y) = seg.split_once(',').ok_or_else(|| detail(StatusCode::NOT_FOUND, "Not Found"))?;
-    // Python's `float` reads a number with spaces around it.
-    match (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
-        (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => Ok((x, y)),
-        _ => Err(invalid_param("path", "lon,lat", "Input should be two numbers, as lon,lat")),
-    }
+    parse_point_coords(&crate::http::percent_decode(seg)).map_err(param_error)
 }
 
-/// The `{width}x{height}[.{format}]` of a path. A zero is a side left to follow the other,
-/// or the data's own resolution when both are, as TiTiler has it; `max_size` in the query
-/// then bounds it, and only then, as in rio-tiler.
+/// The `{width}x{height}[.{format}]` of a path.
 pub(super) fn path_size<'a>(dims: &'a str, pairs: &[(String, String)]) -> Result<(PartSize, Option<&'a str>), Resp> {
-    let not_found = || detail(StatusCode::NOT_FOUND, "Not Found");
-    let (sides, ext) = match dims.split_once('.') {
-        Some((sides, ext)) => (sides, Some(ext)),
-        None => (dims, None),
-    };
-    let (w, h) = sides.split_once('x').ok_or_else(not_found)?;
-    let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
-        return Err(invalid_param("path", "width", "Input should be a valid integer"));
-    };
-    if w > 4096 || h > 4096 {
-        return Err(not_found());
-    }
-    let size = match (w, h) {
-        (0, 0) => {
-            let max_size = query_value(pairs, "max_size").and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
-            PartSize::Query { max_size, width: None, height: None }
-        }
-        (w, 0) => PartSize::Query { max_size: None, width: Some(w), height: None },
-        (0, h) => PartSize::Query { max_size: None, width: None, height: Some(h) },
-        (w, h) => PartSize::Exact(w, h),
+    let ((max_size, width, height, exact), ext) =
+        cogzilla_pgstac::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
+    let size = if exact {
+        PartSize::Exact(width.unwrap_or(0), height.unwrap_or(0))
+    } else {
+        PartSize::Query { max_size, width, height }
     };
     Ok((size, ext))
 }
@@ -928,59 +509,14 @@ pub(super) fn path_size<'a>(dims: &'a str, pairs: &[(String, String)]) -> Result
 /// The answer to a format these routes have no name for: a 422, as FastAPI gives for a
 /// path that does not fit.
 pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> {
-    let known = |e: &str| matches!(e, "png" | "npy" | "tif" | "tiff" | "jpeg" | "jpg" | "jp2" | "webp" | "pngraw" | "bin" | "raw" | "f32");
-    ext.filter(|e| !e.is_empty() && !known(e))
+    ext.filter(|e| !e.is_empty() && !is_known_format(e))
         .map(|_| invalid_param("path", "format", "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'"))
 }
 
-/// The size asked for a `bbox` or `feature` image.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum PartSize {
-    /// `{width}x{height}` in the path.
-    Exact(u32, u32),
-    /// From the query string; whatever is missing follows the data's own resolution.
-    Query { max_size: Option<u32>, width: Option<u32>, height: Option<u32> },
-}
-
 pub(super) fn part_size_from_query(pairs: &[(String, String)]) -> Result<PartSize, Resp> {
-    let int = |name: &str| -> Result<Option<u32>, Resp> {
-        match query_value(pairs, name) {
-            None => Ok(None),
-            Some(v) => v
-                .parse::<u32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(Some)
-                .ok_or_else(|| invalid_param("query", name, "Input should be a valid integer")),
-        }
-    };
-    let (width, height) = (int("width")?, int("height")?);
-    // As in rio-tiler, `max_size` is ignored once a width or a height is given.
-    let max_size = if width.is_some() || height.is_some() { None } else { int("max_size")? };
+    let (max_size, width, height) =
+        cogzilla_pgstac::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
     Ok(PartSize::Query { max_size, width, height })
-}
-
-/// Output size of a part of a raster, by rio-tiler's rules. `res` is the raster's
-/// resolution in the output coordinate system.
-pub(super) fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
-    let native_w = ((bbox[2] - bbox[0]) / res).round().max(1.0);
-    let native_h = ((bbox[3] - bbox[1]) / res).round().max(1.0);
-    let ratio = native_h / native_w;
-    let (w, h) = match size {
-        PartSize::Exact(w, h) => (f64::from(w), f64::from(h)),
-        PartSize::Query { width: Some(w), height: Some(h), .. } => (f64::from(w), f64::from(h)),
-        PartSize::Query { width: Some(w), .. } => (f64::from(w), (f64::from(w) * ratio).ceil()),
-        PartSize::Query { height: Some(h), .. } => ((f64::from(h) / ratio).ceil(), f64::from(h)),
-        PartSize::Query { max_size: Some(m), .. } if native_w.max(native_h) >= f64::from(m) => {
-            if ratio > 1.0 {
-                ((f64::from(m) / ratio).ceil(), f64::from(m))
-            } else {
-                (f64::from(m), (f64::from(m) * ratio).ceil())
-            }
-        }
-        PartSize::Query { .. } => (native_w, native_h),
-    };
-    (w.max(1.0) as u64, h.max(1.0) as u64)
 }
 
 /// Whether `dst_crs` asks for a grid in Web Mercator metres and not degrees, in any of the
@@ -1019,22 +555,5 @@ pub(super) fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&s
         pq.rescale.push(RescaleSpec::Numeric(-1.0, 1.0));
     }
     true
-}
-
-/// Whether samples of this kind can hold `named`. GDAL refuses a no-data value they
-/// cannot; a fraction among whole numbers it takes, and no sample is ever equal to it.
-pub(super) fn nodata_fits(named: f32, kind: cogzilla_raster::SampleType) -> bool {
-    use cogzilla_raster::SampleType as T;
-    let named = f64::from(named);
-    let within = |lo: f64, hi: f64| named >= lo && named <= hi;
-    match kind {
-        T::Uint8 => within(0.0, f64::from(u8::MAX)),
-        T::Int8 => within(f64::from(i8::MIN), f64::from(i8::MAX)),
-        T::Uint16 => within(0.0, f64::from(u16::MAX)),
-        T::Int16 => within(f64::from(i16::MIN), f64::from(i16::MAX)),
-        T::Uint32 => within(0.0, f64::from(u32::MAX)),
-        T::Int32 => within(f64::from(i32::MIN), f64::from(i32::MAX)),
-        _ => true,
-    }
 }
 

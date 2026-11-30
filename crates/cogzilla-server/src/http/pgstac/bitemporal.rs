@@ -6,34 +6,34 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
+use cogzilla_tiler::pgstac_ops::{
+    TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
+};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
-use hyper::{StatusCode};
+use hyper::StatusCode;
 use serde_json::{Value, json};
 
 use cogzilla_catalog::catalog::DatetimeRange;
 use crate::engine::{BandRequest, EngineError, TileEngine};
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_catalog::pixel_selection::{Selected, Selection};
 use crate::http::{
     ParsedQuery, Resp, apply_unscale_cogs, aspect_preserving_dims, attach_tile_geo_headers,
-    attach_x_assets, build_stats_options, build_tile_request, expression_parts, parse_ext_format,
+    attach_x_assets, build_stats_options, build_tile_request, parse_ext_format,
     parse_y_scale_ext, reads_whole_numbers, reproject_wgs84_bounds, resolve_query_dims,
     to_http_response_cached, wrap_geotiff_fmt,
 };
-use cogzilla_tiler::bbox::render_crs_bbox;
-use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs, query_point};
+use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs};
 
 use super::{
-    Ctx, MAX_HELD_BYTES, MAX_SCENES_PER_TILE, MAX_WORKING_BYTES, asset_bands, asset_hrefs,
-    bad_request, bbox_polygon, check_coord_crs, check_mosaic_query, db_error, detail, engine_error,
-    format_error, in_degrees, invalid_param, item_name, json_resp, no_content, parse_bbox4,
-    parse_limits, parse_tms_addr, parse_zxy, part_dims, part_grid, part_size_from_query,
-    path_size, placed, placed_as, point_coords, point_query_error, query_value, render_query_error,
-    stats_options, tile_bounds_error, tile_grid, tile_polygon, tms_tile_polygon,
-    warped_resolution_crs,
+    Ctx, MAX_SCENES_PER_TILE, asset_hrefs, bad_request, bbox_polygon, check_coord_crs,
+    check_mosaic_query, db_error, detail, engine_error, format_error, in_degrees, invalid_param,
+    item_name, json_resp, no_content, parse_bbox4, parse_limits, parse_tms_addr, parse_zxy,
+    part_dims, part_grid, part_size_from_query, path_size, placed, placed_as, point_coords,
+    point_query_error, query_value, render_query_error, stats_options, tile_bounds_error,
+    tile_grid, tile_polygon, tms_tile_polygon, warped_resolution_crs,
 };
 
 struct WindowPlan {
@@ -176,6 +176,35 @@ async fn query_window_items(
     Ok(per_win)
 }
 
+fn build_window_scenes(
+    plans: &[WindowPlan],
+    per_win_items: &[Arc<Vec<MosaicItem>>],
+    asset_names: &[String],
+    strict_assets: bool,
+) -> Result<Vec<TemporalWindowScenes>, EngineError> {
+    let mut windows = Vec::with_capacity(plans.len());
+    for (plan, items) in plans.iter().zip(per_win_items) {
+        let mut scenes = Vec::with_capacity(items.len().min(MAX_SCENES_PER_TILE));
+        for item in items.iter().take(MAX_SCENES_PER_TILE) {
+            match asset_hrefs(item, asset_names.iter().map(String::as_str)) {
+                Ok(hrefs) => scenes.push((item_name(item), hrefs)),
+                Err(_) if strict_assets => {
+                    return Err(EngineError::BadRequest(format!(
+                        "missing requested asset on item '{}'",
+                        item_name(item)
+                    )));
+                }
+                Err(_) => continue,
+            }
+        }
+        windows.push(TemporalWindowScenes {
+            selection: plan.selection,
+            scenes,
+        });
+    }
+    Ok(windows)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn composite_pg_windows_raster(
     engine: &TileEngine,
@@ -192,224 +221,34 @@ async fn composite_pg_windows_raster(
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
 ) -> Result<(Selected, Vec<String>, Vec<String>), EngineError> {
-    let out_w = out_w.clamp(1, 4096);
-    let out_h = out_h.clamp(1, 4096);
-    let total_px = (out_w as usize).saturating_mul(out_h as usize);
-    let n_epochs = plans.len().max(1);
-    let max_held_per_win = MAX_HELD_BYTES / n_epochs;
-    let max_work_per_win = MAX_WORKING_BYTES / n_epochs;
-
-    let mut per_window: Vec<Option<Selected>> = Vec::with_capacity(n_epochs);
-    let mut used_assets = Vec::new();
-    let mut ref_bands = None;
-
-    for (w_idx, plan) in plans.iter().enumerate() {
-        let items = &per_win_items[w_idx];
-        if items.is_empty() {
-            per_window.push(None);
-            continue;
-        }
-        let method = plan.selection;
-        let mut fold: Option<Fold> = None;
-        let mut taken = 0usize;
-        let mut any_ok = false;
-
-        for (scene_i, item) in items.iter().take(MAX_SCENES_PER_TILE).enumerate() {
-            if scene_i > 0 {
-                tokio::task::consume_budget().await;
-            }
-            let hrefs = asset_hrefs(item, asset_names.iter().map(String::as_str)).map_err(|_| {
-                EngineError::BadRequest(format!(
-                    "missing requested asset on item '{}'",
-                    item_name(item)
-                ))
-            })?;
-            let mut cogs = Vec::with_capacity(hrefs.len());
-            for h in &hrefs {
-                cogs.push(
-                    engine
-                        .store
-                        .open_uri(h)
-                        .await
-                        .map(|c| engine.store.with_nodata(&c, pq.nodata))?,
-                );
-            }
-            let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(dst_epsg)
-                || (dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
-            let resample = if same_crs {
-                query.resampling
-            } else {
-                query.reproject
-            };
-
-            // Read all requested asset bands for this scene into per-pixel f32 planes.
-            let mut scene_bytes: Vec<u8> = Vec::new();
-            let mut scene_nb = 0usize;
-            let mut scene_integer = true;
-            for (spec, cog) in query.assets.iter().zip(&cogs) {
-                let db = cog.index.full_res().samples_per_pixel;
-                let st = cog.index.full_res().sample_type;
-                let bands_sel: Vec<u16> = if let Some(ref idx) = spec.indexes {
-                    idx.clone()
-                } else if !pq.bidx.is_empty() {
-                    pq.bidx.clone()
-                } else {
-                    (1..=db.max(1)).collect()
-                };
-                for &b in &bands_sel {
-                    if b == 0 || b > db {
-                        return Err(EngineError::BadRequest(format!(
-                            "band index b{b} out of range (dataset has {db} bands)"
-                        )));
-                    }
-                }
-                let mut band_req = BandRequest::MultiBand {
-                    bands_1based: bands_sel.clone(),
-                };
-                let single = [cog.clone()];
-                if pq.unscale {
-                    apply_unscale_cogs(&mut band_req, &single, None);
-                }
-                scene_integer &= reads_whole_numbers(pq.unscale, &band_req, st);
-                let raw = match render_crs_bbox(&engine.tiler,
-                    &single,
-                    bbox,
-                    dst_crs,
-                    out_w,
-                    out_h,
-                    poly_mask,
-                    &band_req,
-                    resample,
-                    OutputFormat::RawF32,
-                    pq.nodata,
-                    None,
-                    None,
-                    true,
-                    pq.unscale,
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    Err(cogzilla_tiler::TilerError::NotFound(_)) => {
-                        scene_nb = 0;
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                if total_px > 0 && raw.len() == bands_sel.len() * total_px * 4 {
-                    scene_nb += bands_sel.len();
-                    scene_bytes.extend_from_slice(&raw);
-                }
-            }
-            if scene_nb == 0 || scene_bytes.len() != scene_nb * total_px * 4 {
-                continue;
-            }
-            any_ok = true;
-            let fold_ref = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && scene_nb < 2 {
-                        return Err(EngineError::BadRequest(
-                            "pixel_selection by the last band needs at least two bands".into(),
-                        ));
-                    }
-                    let working = Fold::<f32>::working_bytes(method, scene_nb, total_px);
-                    if working > max_work_per_win {
-                        return Err(EngineError::BadRequest(
-                            "temporal window image exceeds pixel_selection working memory limit"
-                                .into(),
-                        ));
-                    }
-                    let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                    fold.insert(
-                        Fold::new(method, scene_nb, total_px, scene_integer)
-                            .absent_as(absent)
-                            .with_quality_expr(query.quality_expr.as_deref())?,
-                    )
-                }
-            };
-            if fold_ref.bands() != scene_nb {
-                continue;
-            }
-            taken += 1;
-            let held = Fold::<f32>::held_bytes(method, taken, scene_nb, total_px);
-            if held > max_held_per_win {
-                return Err(EngineError::BadRequest(format!(
-                    "{taken} items exceed temporal window pixel_selection={} memory limit",
-                    method.name()
-                )));
-            }
-            fold_ref.add_le_bytes(&scene_bytes);
-            used_assets.push(format!("t{}:{}", w_idx + 1, item_name(item)));
-            if fold_ref.is_done() {
-                break;
-            }
-        }
-        if !any_ok {
-            per_window.push(None);
-            continue;
-        }
-        let finished = fold.and_then(Fold::finish);
-        if let Some(ref sel) = finished {
-            ref_bands.get_or_insert(sel.bands);
-        }
-        // Explicitly finish/drop `fold` before moving to the next epoch window.
-        per_window.push(finished);
-    }
-
-    if per_window.iter().all(Option::is_none) {
-        return Err(EngineError::NoContent);
-    }
-    let fallback_nb = ref_bands.unwrap_or_else(|| asset_names.len().max(1)).max(1);
-    let mut window_bands = Vec::with_capacity(n_epochs);
-    let mut stacked = Vec::new();
-    for sel_opt in per_window {
-        match sel_opt {
-            Some(sel) => {
-                window_bands.push(sel.bands);
-                stacked.extend_from_slice(&sel.values);
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                stacked.resize(stacked.len() + fallback_nb * total_px, f32::NAN);
-            }
-        }
-    }
-    let (rewritten, _, _) =
-        crate::stac::rewrite_temporal_window_expr(expr_raw, &window_bands, Some(asset_names))?;
-    let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
-    let rw_parts: Vec<&str> = expression_parts(&rewritten).collect();
-    let mut progs = Vec::with_capacity(rw_parts.len());
-    for part in rw_parts {
-        progs.push(ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
-            EngineError::BadRequest(format!("invalid temporal expression '{part}': {e}"))
-        })?);
-    }
-    let out_bands = progs.len().max(1);
-    let mut out_vals = vec![f32::NAN; out_bands * total_px];
-    let max_used = progs
-        .iter()
-        .map(|p| p.used_bands.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let mut slot_vals = vec![f32::NAN; max_used];
-    for px in 0..total_px {
-        for (bi, prog) in progs.iter().enumerate() {
-            for (si, &band_1) in prog.used_bands.iter().enumerate() {
-                slot_vals[si] = stacked[(band_1 as usize - 1) * total_px + px];
-            }
-            out_vals[bi * total_px + px] = prog.eval(&slot_vals[..prog.used_bands.len()]);
-        }
-    }
-    Ok((
-        Selected {
-            bands: out_bands,
-            values: out_vals,
-        },
-        used_assets,
-        orig_parts,
-    ))
+    let windows = build_window_scenes(plans, per_win_items, asset_names, true)?;
+    let params = TemporalRasterParams {
+        assets: &query.assets,
+        asset_names,
+        bidx: &pq.bidx,
+        expr_raw,
+        resampling: query.resampling,
+        reproject: query.reproject,
+        quality_expr: query.quality_expr.as_deref(),
+        nodata: pq.nodata,
+        unscale: pq.unscale,
+        bbox,
+        dst_crs,
+        dst_epsg,
+        out_w,
+        out_h,
+        poly_mask,
+        max_scenes_per_tile: MAX_SCENES_PER_TILE,
+    };
+    composite_windows_raster(
+        &engine.tiler,
+        &windows,
+        &params,
+        |req, cogs| apply_unscale_cogs(req, cogs, None),
+        |req, st| reads_whole_numbers(pq.unscale, req, st),
+    )
+    .await
+    .map_err(EngineError::from)
 }
 
 fn encode_pg_output(
@@ -559,150 +398,30 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             Err(r) => return r,
         };
 
-        let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(plans.len());
-        let mut used_assets = Vec::new();
-        let mut ref_nb = None;
-        for (w_idx, plan) in plans.iter().enumerate() {
-            let items = &per_win_items[w_idx];
-            if items.is_empty() {
-                per_win_vals.push(None);
-                continue;
-            }
-            let mut fold: Option<Fold<f64>> = None;
-            let mut raw_nb_opt: Option<usize> = None;
-            let mut any_hit = false;
-            for item in items.iter().take(MAX_SCENES_PER_TILE) {
-                let Ok(hrefs) = asset_hrefs(item, asset_names.iter().map(String::as_str)) else {
-                    continue;
-                };
-                let mut scene_vals = Vec::new();
-                let mut missed = false;
-                for (spec, href) in query.assets.iter().zip(&hrefs) {
-                    let cog = match ctx
-                        .engine
-                        .store
-                        .open_uri(href)
-                        .await
-                        .map(|c| ctx.engine.store.with_nodata(&c, pq.nodata))
-                    {
-                        Ok(c) => c,
-                        Err(_) => {
-                            missed = true;
-                            break;
-                        }
-                    };
-                    let pt = match query_point(ctx.engine, &cog, lon, lat, pq.unscale, pq.nodata).await {
-                        Ok(p) => p,
-                        Err(EngineError::NotFound(_)) => {
-                            missed = true;
-                            break;
-                        }
-                        Err(e) => return engine_error(&e),
-                    };
-                    let bands: Vec<f64> = pt["values"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|v| v.as_f64().unwrap_or(f64::NAN))
-                        .collect();
-                    let (aplan, _) = match asset_bands(spec, bands.len(), query.asset_as_band) {
-                        Ok(p) => p,
-                        Err(e) => return bad_request(e),
-                    };
-                    aplan.pixel(&bands, &mut scene_vals);
-                }
-                if missed || scene_vals.is_empty() {
-                    continue;
-                }
-                let nb = scene_vals.len();
-                let f = match &mut fold {
-                    Some(f) => f,
-                    None => {
-                        if plan.selection.by_last_band() && nb < 2 {
-                            return bad_request(
-                                "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands"
-                                    .into(),
-                            );
-                        }
-                        raw_nb_opt = Some(nb);
-                        let mut nf = Fold::<f64>::new(plan.selection, nb, 1, false);
-                        if let Some(nd) = pq.nodata {
-                            nf = nf.absent_as(f64::from(nd));
-                        }
-                        if let Some(ref qe) = query.quality_expr {
-                            match nf.with_quality_expr(Some(qe)) {
-                                Ok(x) => nf = x,
-                                Err(e) => return engine_error(&EngineError::from(e)),
-                            }
-                        }
-                        fold.insert(nf)
-                    }
-                };
-                if raw_nb_opt == Some(nb) {
-                    any_hit = true;
-                    used_assets.push(format!("t{}:{}", w_idx + 1, item_name(item)));
-                    f.add(scene_vals.into_iter());
-                    if f.is_done() {
-                        break;
-                    }
-                }
-            }
-            if !any_hit {
-                per_win_vals.push(None);
-                continue;
-            }
-            let vals = match fold.and_then(Fold::finish) {
-                Some(s) => s.values,
-                None => vec![f64::NAN; raw_nb_opt.unwrap_or(1)],
-            };
-            ref_nb.get_or_insert(vals.len());
-            per_win_vals.push(Some(vals));
-        }
-
-        if per_win_vals.iter().all(Option::is_none) {
-            return no_content();
-        }
-        let fallback = ref_nb.unwrap_or(asset_names.len().max(1)).max(1);
-        let mut window_bands = Vec::with_capacity(plans.len());
-        let mut row = Vec::new();
-        for vo in per_win_vals {
-            match vo {
-                Some(v) => {
-                    window_bands.push(v.len());
-                    row.extend(v);
-                }
-                None => {
-                    window_bands.push(fallback);
-                    row.resize(row.len() + fallback, f64::NAN);
-                }
-            }
-        }
-        let (rewritten, _, _) = match crate::stac::rewrite_temporal_window_expr(
+        let windows = match build_window_scenes(&plans, &per_win_items, &asset_names, false) {
+            Ok(w) => w,
+            Err(e) => return engine_error(&e.into()),
+        };
+        let (out_vals, names, descs, used_assets) = match composite_windows_point(
+            &ctx.engine.tiler,
+            &windows,
+            &query.assets,
+            &asset_names,
+            query.asset_as_band,
             &expr_raw,
-            &window_bands,
-            Some(&asset_names),
-        ) {
-            Ok(v) => v,
-            Err(e) => return engine_error(&e),
-        };
-        let prog = match cogzilla_catalog::point_expr::Program::parse(&rewritten, row.len()) {
-            Ok(p) => p,
-            Err(e) => return bad_request(e),
-        };
-        let n_parts = prog.len();
-        let descs: Vec<String> = expression_parts(&expr_raw).map(str::to_string).collect();
-        let mut out_vals = Vec::with_capacity(n_parts);
-        let mut names = Vec::with_capacity(n_parts);
-        for p in 0..n_parts {
-            let v = prog.eval(p, &row);
-            out_vals.push(if v.is_finite() { json!(v) } else { Value::Null });
-            names.push(format!("b{}", p + 1));
-        }
-        if out_vals.iter().all(Value::is_null)
-            && mode == crate::stac::EpochFootprintMode::Intersection
+            query.quality_expr.as_deref(),
+            pq.nodata,
+            pq.unscale,
+            lon,
+            lat,
+            mode,
+            MAX_SCENES_PER_TILE,
+        )
+        .await
         {
-            return no_content();
-        }
+            Ok(v) => v,
+            Err(e) => return engine_error(&e.into()),
+        };
         let mut resp = json_resp(
             StatusCode::OK,
             &json!({
@@ -974,7 +693,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
         let (fmt, ct) = match parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality) {
             Ok(v) => v,
-            Err(e) => return engine_error(&e),
+            Err(e) => return engine_error(&e.into()),
         };
         let (plans, expr_raw, mode, referenced_epochs, asset_names, query) =
             match resolve_pg_windows(pg, rec, &pq, pairs).await {
@@ -993,7 +712,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         } else {
             match reproject_wgs84_bounds(raw_bbox, &dst_crs) {
                 Ok(b) => b,
-                Err(e) => return engine_error(&e),
+                Err(e) => return engine_error(&e.into()),
             }
         };
         let grid = part_grid(size, raw_bbox);
@@ -1054,7 +773,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         .await
         {
             Ok(v) => v,
-            Err(e) => return engine_error(&e),
+            Err(e) => return engine_error(&e.into()),
         };
         let eff_fmt = if ct == crate::http::GEOTIFF_CONTENT_TYPE {
             OutputFormat::RawF32
@@ -1065,7 +784,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq,
         ) {
             Ok(v) => v,
-            Err(e) => return engine_error(&e),
+            Err(e) => return engine_error(&e.into()),
         };
         let mut resp = placed(
             crate::http::plain_resp(StatusCode::OK, bytes, ct),
@@ -1107,28 +826,13 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         }
         let stats_opts = match build_stats_options(&pq, false) {
             Ok(so) => so,
-            Err(e) => return engine_error(&e),
+            Err(e) => return engine_error(&e.into()),
         };
-        let bad_body = || invalid_param("body", "body", "Input should be a GeoJSON Feature or FeatureCollection");
-        let Some(geojson) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) else {
-            return bad_body();
+        let (features, single) = match super::parse_feature_or_fc(body.map(Bytes::as_ref)) {
+            Ok(v) => v,
+            Err(e) => return super::param_error(e),
         };
-        let is_feature = |v: &Value| v.get("type").and_then(Value::as_str) == Some("Feature") && v.get("geometry").is_some();
-        let (features, single): (Vec<Value>, bool) = match geojson.get("type").and_then(Value::as_str) {
-            Some("Feature") if is_feature(&geojson) => (vec![geojson.clone()], true),
-            Some("FeatureCollection") => match geojson.get("features").and_then(Value::as_array) {
-                Some(list) if list.iter().all(is_feature) => (list.clone(), false),
-                _ => return bad_body(),
-            },
-            _ => return bad_body(),
-        };
-        let posted: Vec<Value> = match as_posted.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
-            Some(mut doc) => match doc.get_mut("features").and_then(Value::as_array_mut) {
-                Some(list) => list.iter_mut().map(|f| f["geometry"].take()).collect(),
-                None => vec![doc["geometry"].take()],
-            },
-            None => Vec::new(),
-        };
+        let posted = super::extract_posted_geometries(as_posted.map(Bytes::as_ref));
         let mut out = Vec::with_capacity(features.len());
         for (nth, feature) in features.iter().enumerate() {
             let body_crs = match extract_geojson_crs(feature) {
@@ -1186,7 +890,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             .await
             {
                 Ok(v) => v,
-                Err(e) => return engine_error(&e),
+                Err(e) => return engine_error(&e.into()),
             };
             let n_px = (out_w as usize).saturating_mul(out_h as usize);
             let keys: Vec<String> = (0..selected.bands).map(|b| format!("b{}", b + 1)).collect();
