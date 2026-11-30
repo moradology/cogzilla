@@ -27,6 +27,14 @@ pub struct MultiCogReader<S: CogBlockStore> {
     pub cogs: Vec<Arc<OpenedCog>>,
 }
 
+impl<S: CogBlockStore> std::fmt::Debug for MultiCogReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiCogReader")
+            .field("cog_count", &self.cogs.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: CogBlockStore> MultiCogReader<S> {
     pub fn new(ctx: Arc<TilerContext<S>>, cogs: Vec<Arc<OpenedCog>>) -> Self {
         Self { ctx, cogs }

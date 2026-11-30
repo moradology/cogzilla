@@ -83,6 +83,7 @@ pub fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Val
 }
 
 /// Pre-planned spatial chunk slots for one zone geometry across all temporal slabs.
+#[derive(Debug)]
 pub struct PreparedFeatureSlots {
     pub geom_kind: ZonalGeomKind,
     /// `(slab_slot_idx, ZoneChunkSlot)`
@@ -452,6 +453,7 @@ pub fn is_points_geojson(val: &Value) -> bool {
 
 /// Pre-planned spatial chunk layout and stencil projection for streaming single-point or
 /// multi-point Zarr timeseries extraction (supports `PointResample` nearest/bilinear/cubic).
+#[derive(Debug)]
 pub struct PreparedPointTimeseries {
     pub proj: ZarrPointProjection,
     pub mode: PointResample,
@@ -622,6 +624,7 @@ impl PreparedPointTimeseries {
 
 /// Pre-planned spatial chunk layout for streaming GeoJSON Feature / FeatureCollection zonal
 /// timeseries extraction.
+#[derive(Debug)]
 pub struct PreparedZonesTimeseries {
     pub is_fc: bool,
     pub features_slots: Vec<PreparedFeatureSlots>,

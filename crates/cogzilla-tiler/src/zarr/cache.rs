@@ -82,6 +82,14 @@ pub struct ZarrGeoCache {
     inflight: SyncMap<(String, String), FlightLock>,
 }
 
+impl std::fmt::Debug for ZarrGeoCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrGeoCache")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ZarrGeoCache {
     pub fn new() -> Self {
         Self::default()
@@ -106,6 +114,16 @@ pub struct CachedZarrStore {
     pub last_used: AtomicU64,
 }
 
+impl std::fmt::Debug for CachedZarrStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedZarrStore")
+            .field("validator", &self.validator)
+            .field("has_virtual_store", &self.virtual_store.is_some())
+            .field("geo_cache", &self.geo_cache)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 pub struct CachedZarrRef {
     pub snapshot_id: String,
@@ -113,10 +131,27 @@ pub struct CachedZarrRef {
     pub immutable: bool,
 }
 
+impl std::fmt::Debug for CachedZarrRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedZarrRef")
+            .field("snapshot_id", &self.snapshot_id)
+            .field("immutable", &self.immutable)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cache of resolved Icechunk snapshot IDs for immutable tags and TTL-bounded mutable branches.
 #[derive(Default)]
 pub struct ZarrRefCache {
     map: SyncMap<String, CachedZarrRef>,
+}
+
+impl std::fmt::Debug for ZarrRefCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrRefCache")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ZarrRefCache {
@@ -156,6 +191,14 @@ pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
     inflight: SyncMap<String, FlightLock>,
     budget: ByteBudget,
+}
+
+impl std::fmt::Debug for ZarrHierarchyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrHierarchyCache")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for ZarrHierarchyCache {
@@ -281,6 +324,16 @@ pub struct ZarrRemoteChunkCache {
     size_cache: SyncMap<Arc<str>, Option<u64>>,
 }
 
+impl std::fmt::Debug for ZarrRemoteChunkCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrRemoteChunkCache")
+            .field("len", &self.inner.len())
+            .field("current_bytes", &self.inner.current_bytes())
+            .field("size_cache_len", &self.size_cache.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ZarrRemoteChunkCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -374,6 +427,15 @@ pub struct ZarrShardIndexCache {
     inner: SingleflightLruCache<(Bytes, u64)>,
 }
 
+impl std::fmt::Debug for ZarrShardIndexCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrShardIndexCache")
+            .field("len", &self.inner.len())
+            .field("current_bytes", &self.inner.current_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ZarrShardIndexCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -423,6 +485,7 @@ impl ZarrShardIndexCache {
 }
 
 /// All 5 Zarr caches + observability metrics scoped to a single [`crate::TilerContext`].
+#[derive(Debug)]
 pub struct ZarrCaches {
     pub refs: ZarrRefCache,
     pub hierarchies: ZarrHierarchyCache,

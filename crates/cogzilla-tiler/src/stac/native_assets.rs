@@ -20,7 +20,7 @@ use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 pub type NativeOpenedZarrAsset = OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
 
 /// Format-polymorphic native raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum NativeStacAsset {
     Cog(Arc<OpenedCog>),
     Zarr(Arc<NativeOpenedZarrAsset>),
@@ -128,7 +128,7 @@ impl NativeStacAsset {
 
 /// Result of opening requested STAC assets: pure-COG preserves the zero-overhead fast path,
 /// while Zarr or mixed COG+Zarr items share the format-polymorphic plane/sampling pipeline.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum NativeResolvedAssets {
     AllCog(Vec<Arc<OpenedCog>>),
     Mixed(Vec<NativeStacAsset>),

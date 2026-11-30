@@ -492,6 +492,7 @@ pub async fn fetch_and_decode_raster(
 }
 
 /// Result of sampling a single elevation point from a terrain PMTiles archive.
+#[derive(Debug, Clone, Copy)]
 pub struct PmTilesPointSample {
     pub elevation: f32,
     pub zoom: u8,

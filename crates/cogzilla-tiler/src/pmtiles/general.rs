@@ -23,6 +23,16 @@ pub struct PmTilesGeneralOpts {
     pub return_mask: bool,
 }
 
+impl Default for PmTilesGeneralOpts {
+    fn default() -> Self {
+        Self {
+            resample: ResampleMode::Bilinear,
+            nodata: None,
+            return_mask: true,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,

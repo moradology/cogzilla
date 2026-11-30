@@ -29,6 +29,7 @@ pub const MAX_STATS_VALUES: u64 = 4 * MAX_STATS_PIXELS;
 pub const MAX_COVER_SIDE: u64 = 65_536;
 
 /// Inputs for assembling mosaic statistics planes over one feature's bounding box.
+#[derive(Debug)]
 pub struct StatsPlanesParams<'a> {
     pub assets: &'a [AssetSpec],
     pub asset_as_band: bool,
@@ -48,6 +49,7 @@ pub struct StatsPlanesParams<'a> {
 }
 
 /// Assembled `f64` planes ready for zonal coverage statistics.
+#[derive(Debug)]
 pub struct StatsPlanes {
     pub canvas: Vec<Vec<f64>>,
     pub descriptions: Vec<String>,

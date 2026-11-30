@@ -17,6 +17,7 @@ pub use crate::server_core::parsing::GEOTIFF_CONTENT_TYPE;
 pub const MAX_COLORMAP_INTERVALS: usize = 256;
 
 /// A colour map given in the request as JSON, read the way rio-tiler applies one.
+#[derive(Debug)]
 pub struct MosaicColormap {
     pub map: CustomColormap,
     pub every_byte: bool,
@@ -64,6 +65,7 @@ impl MosaicColormap {
 }
 
 /// A colour formula on one band under a colour map, for a picture the renderer draws.
+#[derive(Debug)]
 pub struct MapAfterFormula {
     pub levels: [u8; 256],
     pub colormap: ColormapName,

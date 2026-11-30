@@ -21,7 +21,7 @@ use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{ZarrBandSelection, configure_band_source, read_zarr_window};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
     pub lx: usize,
     pub ly: usize,
@@ -31,6 +31,7 @@ pub struct ZoneChunkPixel {
     pub in_pixel_set: bool,
 }
 
+#[derive(Debug)]
 pub struct ZoneChunkSlot {
     pub tx: u32,
     pub ty: u32,
@@ -41,6 +42,7 @@ pub struct ZoneChunkSlot {
 
 /// Pre-rasterized exact analytical coverage & ellipsoidal area model for a Zarr zonal query,
 /// shared between single-slice zonal stats and chunk-amortized zonal timeseries (#797).
+#[derive(Debug)]
 pub struct PreparedZarrZone {
     pub c0: usize,
     pub r0: usize,

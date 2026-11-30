@@ -33,7 +33,7 @@ pub fn band_scale_offset(cog: &OpenedCog, band_1based: u16) -> (f64, f64) {
 
 
 /// What a single output channel needs from source COGs for percentile estimation.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum AutoChannel {
     Band {
         /// 1-based stack band index (into `cogs` if `cogs.len() > 1`, else into `cogs[0]`).

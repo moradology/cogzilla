@@ -40,6 +40,7 @@ pub type PartMask = (Arc<PolygonMask>, tokio::sync::OnceCell<Vec<bool>>);
 pub type BurnMaskFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<bool>, String>;
 
 /// What a mosaic of planes is read over.
+#[derive(Debug)]
 pub enum Window {
     Tile(TileRequest),
     Part {
@@ -55,6 +56,7 @@ pub enum Window {
 }
 
 /// A tile made from planes: what to read of each item and what to make of it.
+#[derive(Debug)]
 pub struct PlanesTile {
     pub assets: Vec<AssetSpec>,
     pub as_band: bool,
@@ -71,6 +73,7 @@ pub struct PlanesTile {
 }
 
 /// The bands one item brings to a tile.
+#[derive(Debug)]
 pub struct ItemBands {
     pub bands: Vec<Vec<f32>>,
     pub stacked: usize,
@@ -86,6 +89,7 @@ pub type AssetRead = (Vec<Vec<f32>>, SampleType, bool);
 pub type Reading<'a, T> = Pin<Box<dyn Future<Output = Result<T, TilerError>> + Send + 'a>>;
 
 /// How the bands a mosaic of planes leaves are to be shown.
+#[derive(Debug)]
 pub struct Look<'a> {
     pub rescale: &'a [(f32, f32)],
     pub colormap: ColormapName,

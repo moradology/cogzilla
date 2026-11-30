@@ -43,6 +43,15 @@ pub struct CogReader<S: CogBlockStore> {
     pub cog: Arc<OpenedCog>,
 }
 
+impl<S: CogBlockStore> std::fmt::Debug for CogReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CogReader")
+            .field("uri", &self.cog.uri)
+            .field("id", &self.cog.id)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: CogBlockStore> CogReader<S> {
     /// Open a COG from `uri` through `ctx`.
     pub async fn open(ctx: Arc<TilerContext<S>>, uri: &str) -> Result<Self, TilerError> {

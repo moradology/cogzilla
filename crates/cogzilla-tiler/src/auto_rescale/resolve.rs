@@ -33,7 +33,7 @@ impl RescaleInput {
 }
 
 /// Query parameters required to build [`AutoChannel`]s for COG percentile rescale resolution.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AutoChannelQuery {
     pub algorithm: Option<String>,
     pub expr_raw: Option<String>,

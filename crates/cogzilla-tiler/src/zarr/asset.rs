@@ -128,6 +128,20 @@ pub struct OpenedZarrAsset<S: ByteStore> {
     pub wgs84_bounds: [f64; 4],
 }
 
+impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedZarrAsset")
+            .field("store_url", &self.store_url)
+            .field("validator", &self.validator)
+            .field("store_prefix", &self.store_prefix)
+            .field("group_path", &self.group_path)
+            .field("variable", &self.variable)
+            .field("dtype", &self.dtype)
+            .field("wgs84_bounds", &self.wgs84_bounds)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: ByteStore> OpenedZarrAsset<S> {
     pub fn dataset_info(&self) -> DatasetInfo {
         DatasetInfo {

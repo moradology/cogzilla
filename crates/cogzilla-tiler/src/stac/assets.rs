@@ -25,6 +25,19 @@ pub enum StacRasterAsset<S: ByteStore> {
     Zarr(Arc<OpenedZarrAsset<S>>),
 }
 
+impl<S: ByteStore> std::fmt::Debug for StacRasterAsset<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cog(cog) => f.debug_tuple("Cog").field(&cog.uri).finish(),
+            Self::Zarr(z) => f
+                .debug_struct("Zarr")
+                .field("store_url", &z.store_url)
+                .field("variable", &z.variable)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl<S: ByteStore> StacRasterAsset<S> {
     pub fn band_count(&self) -> u16 {
         match self {
@@ -84,6 +97,15 @@ impl<S: ByteStore> StacRasterAsset<S> {
 pub enum ResolvedAssets<S: ByteStore> {
     AllCog(Vec<Arc<OpenedCog>>),
     Mixed(Vec<StacRasterAsset<S>>),
+}
+
+impl<S: ByteStore> std::fmt::Debug for ResolvedAssets<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllCog(cogs) => f.debug_tuple("AllCog").field(&cogs.len()).finish(),
+            Self::Mixed(assets) => f.debug_tuple("Mixed").field(assets).finish(),
+        }
+    }
 }
 
 impl<S: ByteStore> ResolvedAssets<S> {

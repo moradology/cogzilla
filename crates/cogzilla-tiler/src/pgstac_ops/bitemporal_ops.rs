@@ -22,6 +22,7 @@ use crate::stac::{EpochFootprintMode, rewrite_temporal_window_expr};
 use super::warp_math::{AssetSpec, MAX_HELD_BYTES, MAX_WORKING_BYTES, asset_bands};
 
 /// Pre-resolved scenes for one temporal window (`t1`..`t4`).
+#[derive(Debug)]
 pub struct TemporalWindowScenes {
     pub selection: Selection,
     /// `(item_name, asset_hrefs)` in search order.
@@ -29,6 +30,7 @@ pub struct TemporalWindowScenes {
 }
 
 /// Parameters for [`composite_windows_raster`].
+#[derive(Debug)]
 pub struct TemporalRasterParams<'a> {
     pub assets: &'a [AssetSpec],
     pub asset_names: &'a [String],
@@ -467,6 +469,7 @@ pub async fn resolve_temporal_part_dims(
 }
 
 /// Resolved tile geometry, buffered bbox, and destination CRS for a temporal tile request.
+#[derive(Debug)]
 pub struct TemporalTileGeom {
     pub z: u8,
     pub x: u32,

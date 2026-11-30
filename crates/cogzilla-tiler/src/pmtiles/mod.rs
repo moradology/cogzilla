@@ -51,6 +51,7 @@ pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_
 // Telemetry & Prometheus Metrics
 // ============================================================================
 
+#[derive(Debug)]
 pub struct PmTilesMetrics {
     pub archives_opened: AtomicU64,
     pub leaf_dir_fetches: AtomicU64,

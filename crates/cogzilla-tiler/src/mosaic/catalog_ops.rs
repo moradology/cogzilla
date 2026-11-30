@@ -30,6 +30,20 @@ pub enum ResolvedMosaic {
     Catalog { catalog: Arc<dyn SceneCatalog> },
 }
 
+impl std::fmt::Debug for ResolvedMosaic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MosaicJson(mj) => f.debug_tuple("MosaicJson").field(mj).finish(),
+            Self::Catalog { catalog } => f
+                .debug_struct("Catalog")
+                .field("bounds_wgs84", &catalog.bounds_wgs84())
+                .field("minzoom", &catalog.minzoom())
+                .field("maxzoom", &catalog.maxzoom())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 impl ResolvedMosaic {
     pub fn as_catalog(&self) -> Arc<dyn SceneCatalog> {
         match self {

@@ -223,6 +223,19 @@ pub struct PrefetchedDem {
     subcell_relief: bool,
 }
 
+impl std::fmt::Debug for PrefetchedDem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrefetchedDem")
+            .field("crs", &self.crs)
+            .field("ifd_width", &self.ifd_width)
+            .field("ifd_height", &self.ifd_height)
+            .field("grid_w", &self.grid_w)
+            .field("grid_h", &self.grid_h)
+            .field("tile_count", &self.tiles.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PrefetchedDem {
     fn empty() -> Self {
         Self {

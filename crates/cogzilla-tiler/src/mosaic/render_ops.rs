@@ -203,6 +203,7 @@ pub async fn render_scene_crs_bbox(
 }
 
 /// Request parameters needed by mosaic tile rendering and pixel selection.
+#[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
     pub pixel_selection: Selection,
     pub nodata: Option<f32>,

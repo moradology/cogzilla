@@ -127,7 +127,7 @@ impl ZarrAlg {
 }
 
 /// Compiled expression, algorithm, custom colormap, and color formula for a Zarr render.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ZarrRenderSpec {
     pub expr: Option<ExprProgram>,
     pub alg: Option<ZarrAlg>,

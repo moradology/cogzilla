@@ -10,7 +10,7 @@ pub type Ring = Vec<(f64, f64)>;
 
 /// A shape on a pixel grid: its polygons (each an outer ring, then its holes), its lines
 /// and its points.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct GridShape {
     pub polygons: Vec<Vec<Ring>>,
     pub lines: Vec<Ring>,
@@ -263,6 +263,12 @@ fn burn_line(from: (f64, f64), to: (f64, f64), width: i64, height: i64, out: &mu
 pub enum Bins {
     Count(usize),
     Edges(Vec<f64>),
+}
+
+impl Default for Bins {
+    fn default() -> Self {
+        Self::Count(10)
+    }
 }
 
 /// TiTiler's statistics and histogram options.

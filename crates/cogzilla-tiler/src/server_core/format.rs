@@ -113,7 +113,7 @@ pub fn target_grid_cog<'a>(
 }
 
 /// Borrowed view of query fields needed for output format selection.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct FormatQueryView<'a> {
     pub unscale: bool,
     pub has_rescale: bool,

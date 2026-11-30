@@ -178,6 +178,20 @@ pub struct GeoparquetCatalog {
     query_cache: Mutex<BoundedQueryCache>,
 }
 
+impl std::fmt::Debug for GeoparquetCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeoparquetCatalog")
+            .field("uri", &self.uri)
+            .field("is_remote", &self.is_remote)
+            .field("partition_count", &self.partitions.len())
+            .field("bounds_wgs84", &self.bounds_wgs84)
+            .field("total_rows", &self.total_rows)
+            .field("known_assets", &self.known_assets)
+            .field("opts", &self.opts)
+            .finish_non_exhaustive()
+    }
+}
+
 fn collect_local_hive_keys(uri: &str, max_keys: usize) -> Result<Vec<String>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
     let local = uri.strip_prefix("file://").unwrap_or(uri);
@@ -3285,8 +3299,7 @@ mod tests {
             GeoparquetOptions::default(),
         )
         .await
-        .err()
-        .expect("remote manifest referencing file:// must be rejected");
+        .expect_err("remote manifest referencing file:// must be rejected");
         assert!(err.is_fatal(), "expected fatal SSRF Forbidden error, got {err}");
 
         // 2. Open valid manifest (0 Parquet footer requests during open!)
@@ -3708,8 +3721,7 @@ mod tests {
             GeoparquetOptions::default(),
         )
         .await
-        .err()
-        .expect("ProjectedCRS WGS 84 / UTM zone 33N must be rejected");
+        .expect_err("ProjectedCRS WGS 84 / UTM zone 33N must be rejected");
         assert!(
             matches!(err_proj, CatalogError::BadRequest(_)),
             "expected BadRequest, got {err_proj:?}"
@@ -3739,8 +3751,7 @@ mod tests {
             GeoparquetOptions::default(),
         )
         .await
-        .err()
-        .expect("raw string WGS 84 / UTM zone 33N must be rejected");
+        .expect_err("raw string WGS 84 / UTM zone 33N must be rejected");
         assert!(
             matches!(err_str, CatalogError::BadRequest(_)),
             "expected BadRequest, got {err_str:?}"

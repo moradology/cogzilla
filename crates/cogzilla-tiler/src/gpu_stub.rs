@@ -42,6 +42,7 @@ impl StubSlabCache {
 }
 
 /// CPU-only stub for `GpuBackend`: [`Self::try_init`] always returns `None`.
+#[derive(Debug, Default)]
 pub struct GpuBackend {
     pub slab_cache: StubSlabCache,
     pub multi_slab_cache: StubSlabCache,

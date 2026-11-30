@@ -40,6 +40,18 @@ pub enum TimeseriesOutput {
     Ndjson(TimeseriesNdjsonStream),
 }
 
+impl std::fmt::Debug for TimeseriesOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Json { content_type, .. } => f
+                .debug_struct("Json")
+                .field("content_type", content_type)
+                .finish_non_exhaustive(),
+            Self::Ndjson(_) => f.debug_tuple("Ndjson").field(&"..").finish(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_points_ts_impl(
     caches: Arc<ZarrCaches>,

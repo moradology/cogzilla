@@ -29,6 +29,7 @@ use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Request options for [`render_mosaic_scenes_bbox_composite`].
+#[derive(Debug, Clone)]
 pub struct MosaicBboxCompositeOpts<'a> {
     pub pixel_selection: Selection,
     pub nodata: Option<f32>,
@@ -44,6 +45,7 @@ pub struct MosaicBboxCompositeOpts<'a> {
 }
 
 /// Request options for [`compute_mosaic_scenes_statistics_with_fold`].
+#[derive(Debug, Clone)]
 pub struct MosaicStatsOpts<'a> {
     pub pixel_selection: Selection,
     pub nodata: Option<f32>,

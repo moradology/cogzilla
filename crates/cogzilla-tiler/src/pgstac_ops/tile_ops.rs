@@ -25,6 +25,7 @@ use super::warp_math::{
 };
 
 /// Parameters for [`render_web_mercator_mosaic_tile`].
+#[derive(Debug)]
 pub struct WebMercatorTileParams<'a> {
     pub scenes: &'a [Vec<String>],
     pub specs: &'a [AssetSpec],
@@ -68,6 +69,37 @@ pub struct WebMercatorTileCallbacks<FParseFmt, FNumRescale, FFirstRescale, FBuil
     pub wrap_geotiff: FWrapTiff,
     pub resolve_array_kind: FArrKind,
     pub resolve_planes_kind: FPlanesKind,
+}
+
+impl<
+    FParseFmt,
+    FNumRescale,
+    FFirstRescale,
+    FBuildReq,
+    FPalette,
+    FWhole,
+    FPaint,
+    FWrapTiff,
+    FArrKind,
+    FPlanesKind,
+> std::fmt::Debug
+    for WebMercatorTileCallbacks<
+        FParseFmt,
+        FNumRescale,
+        FFirstRescale,
+        FBuildReq,
+        FPalette,
+        FWhole,
+        FPaint,
+        FWrapTiff,
+        FArrKind,
+        FPlanesKind,
+    >
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebMercatorTileCallbacks")
+            .finish_non_exhaustive()
+    }
 }
 
 /// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).

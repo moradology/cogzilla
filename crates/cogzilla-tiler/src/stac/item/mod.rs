@@ -47,6 +47,35 @@ pub enum AssetFormat {
     Zarr,
 }
 
+impl AssetFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cog => "cog",
+            Self::Zarr => "zarr",
+        }
+    }
+}
+
+impl std::fmt::Display for AssetFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AssetFormat {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cog" => Ok(Self::Cog),
+            "zarr" => Ok(Self::Zarr),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown asset format '{s}' (expected one of: cog, zarr)"
+            ))),
+        }
+    }
+}
+
 /// Resolved STAC asset metadata preserved alongside its href (#715).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StacAssetMeta {

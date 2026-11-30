@@ -23,6 +23,7 @@ use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::statistics::compute_statistics_with_options;
 
 /// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
+#[derive(Debug, Clone)]
 pub struct CogStacItemOpts {
     pub id: Option<String>,
     pub collection: Option<String>,

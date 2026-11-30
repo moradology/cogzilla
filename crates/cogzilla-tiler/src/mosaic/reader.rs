@@ -94,6 +94,17 @@ pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCa
     pub maxzoom: u8,
 }
 
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicReader<S, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicReader")
+            .field("query", &self.query)
+            .field("bounds_wgs84", &self.bounds_wgs84)
+            .field("minzoom", &self.minzoom)
+            .field("maxzoom", &self.maxzoom)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     pub fn new(ctx: Arc<TilerContext<S>>, catalog: Arc<C>, query: MosaicQuery) -> Self {
         let minzoom = catalog.minzoom();
@@ -1042,6 +1053,19 @@ pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn Sce
     pub footprint_mode: EpochFootprintMode,
     pub referenced_epochs: Vec<usize>,
     pub bounds_wgs84: Option<[f64; 4]>,
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicDiffReader<S, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicDiffReader")
+            .field("base_query", &self.base_query)
+            .field("windows", &self.windows)
+            .field("expression", &self.expression)
+            .field("footprint_mode", &self.footprint_mode)
+            .field("referenced_epochs", &self.referenced_epochs)
+            .field("bounds_wgs84", &self.bounds_wgs84)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
