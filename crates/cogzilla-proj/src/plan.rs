@@ -204,40 +204,11 @@ impl<const N: usize> CoordPlan<N> {
                     }
                 }
                 CrsModel::Geographic => {
-                    let (wrap_lo, wrap_hi, global_clamp) = if crs_to_pixel.a.abs() > 1e-18 {
-                        let x0 = -crs_to_pixel.c / crs_to_pixel.a;
-                        let x1 = (ifd_w as f64 - crs_to_pixel.c) / crs_to_pixel.a;
-                        let lo = x0.min(x1);
-                        let hi = x0.max(x1);
-                        let px_w = ((hi - lo) / (ifd_w.max(1) as f64)).max(1e-6);
-                        let is_global = (hi - lo) >= 360.0 - 0.5 * px_w;
-                        (
-                            (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo),
-                            (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi),
-                            is_global.then_some((lo, hi, px_w)),
-                        )
-                    } else {
-                        (None, None, None)
-                    };
+                    let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
                     for px in 0..N {
                         let mx = min_x + (px as f64 + 0.5) * step_x;
-                        let (mut lon, _) = mercator_to_lonlat_deg(mx, 0.0);
-                        if let Some(lo) = wrap_lo
-                            && lon < lo
-                        {
-                            lon += 360.0;
-                        } else if let Some(hi) = wrap_hi
-                            && lon > hi
-                        {
-                            lon -= 360.0;
-                        }
-                        if let Some((lo, hi, px_w)) = global_clamp {
-                            if lon > hi && lon <= hi + px_w {
-                                lon = hi - 1e-9;
-                            } else if lon < lo && lon >= lo - px_w {
-                                lon = lo + 1e-9;
-                            }
-                        }
+                        let (lon, _) = mercator_to_lonlat_deg(mx, 0.0);
+                        let lon = lon_domain.wrap_lon_into_domain(lon);
                         let uu = (crs_to_pixel.a * lon + crs_to_pixel.c - 0.5) as f32;
                         u[px] = uu;
                         min_u = min_u.min(uu);
@@ -380,18 +351,7 @@ impl<const N: usize> CoordPlan<N> {
                 }
                 _ => false,
             };
-            let rot_wrap_lo = if matches!(crs.unshifted(), CrsModel::RotatedPole(_))
-                && crs_to_pixel.a.abs() > 1e-18
-            {
-                let x0 = -crs_to_pixel.c / crs_to_pixel.a;
-                let x1 = (ifd_w as f64 - crs_to_pixel.c) / crs_to_pixel.a;
-                let lo = x0.min(x1);
-                let hi = x0.max(x1);
-                let px_w = ((hi - lo) / (ifd_w.max(1) as f64)).max(1e-6);
-                (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
-            } else {
-                None
-            };
+            let lon_domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
             let try_grid_2d = tile.z > 8
                 && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)))
                 && !straddles_branch_cut
@@ -408,13 +368,8 @@ impl<const N: usize> CoordPlan<N> {
                     for gx in 0..GRID_DIM {
                         let px_f = (gx as f64) * cell_px;
                         let mx = min_x + (px_f + 0.5) * step_x;
-                        let (mut sx, sy) = crs.from_3857(mx, my);
-                        if let Some(lo) = rot_wrap_lo
-                            && sx.is_finite()
-                            && sx < lo
-                        {
-                            sx += 360.0;
-                        }
+                        let (sx, sy) = crs.from_3857(mx, my);
+                        let sx = lon_domain.wrap_lon_into_domain(sx);
                         let (uu, vv) = if sx.is_finite() && sy.is_finite() {
                             let (col, row) = crs_to_pixel.forward(sx, sy);
                             ((col - 0.5) as f32, (row - 0.5) as f32)
@@ -460,13 +415,8 @@ impl<const N: usize> CoordPlan<N> {
             let project_px = |px: usize, py: usize| -> (f32, f32) {
                 let mx = min_x + (px as f64 + 0.5) * step_x;
                 let my = max_y - (py as f64 + 0.5) * step_y;
-                let (mut sx, sy) = crs.from_3857(mx, my);
-                if let Some(lo) = rot_wrap_lo
-                    && sx.is_finite()
-                    && sx < lo
-                {
-                    sx += 360.0;
-                }
+                let (sx, sy) = crs.from_3857(mx, my);
+                let sx = lon_domain.wrap_lon_into_domain(sx);
                 if !sx.is_finite() || !sy.is_finite() {
                     return (f32::NAN, f32::NAN);
                 }

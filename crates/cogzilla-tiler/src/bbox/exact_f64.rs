@@ -5,6 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+use cogzilla_proj::LonDomain;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::PolygonMask;
 
@@ -136,9 +137,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     } else {
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
-        let (s0x, s0y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx, cy);
-        let (s1x, s1y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx + dlx, cy);
-        let (s2x, s2y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx, cy + dly);
+        let (s0x, s0y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy);
+        let (s1x, s1y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx + dlx, cy);
+        let (s2x, s2y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy + dly);
         let rx = (s1x - s0x).hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -223,8 +224,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         } else {
             None
         };
-        let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
-        let wrap_hi = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
+        let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
         for py in 0..h {
             let y = bbox[3] - (py as f64 + 0.5) * dly;
             for px in 0..w {
@@ -235,8 +235,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                 let (u, v) = super::geom::project_dst_to_ifd_uv(
                     dst_crs,
                     &crs,
-                    wrap_lo,
-                    wrap_hi,
+                    lon_domain,
                     &ifd.crs_to_pixel,
                     ifd.gcp_poly.as_deref(),
                     rpc_ctx.as_ref(),

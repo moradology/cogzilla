@@ -25,6 +25,79 @@ pub enum ProjError {
     },
 }
 
+/// Canonical longitude wrapping and global half-cell antimeridian clamp parameters for a
+/// geographic or rotated-pole raster extent.
+///
+/// Unifies `0..360` wrapping (`wrap_lo`), west-antimeridian negative `[-360..0]` wrapping
+/// (`wrap_hi`), and the `#862` half-cell antimeridian clamp (`global`) for pixel-centered
+/// global grids (e.g. 0.25° GFS `[-180.125, 179.875]`) so tile, bbox, preview, point, Zarr,
+/// and statistics pipelines share one source of truth.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LonDomain {
+    /// When `Some(lo)`, longitudes `< lo` are wrapped by `+360.0` (e.g. `0..360` grids).
+    pub wrap_lo: Option<f64>,
+    /// When `Some(hi)`, longitudes `> hi` are wrapped by `-360.0` (e.g. `[-190, -170]` grids).
+    pub wrap_hi: Option<f64>,
+    /// When `Some((lo, hi, px_w))`, the raster spans a full 360° globe (within half a pixel):
+    /// longitudes falling in the half-cell overhang `(hi, hi + px_w]` or `[lo - px_w, lo)`
+    /// are clamped inward to `hi - 1e-9` / `lo + 1e-9` instead of falling out of bounds or
+    /// wrapping across the entire raster width.
+    pub global: Option<(f64, f64, f64)>,
+}
+
+impl LonDomain {
+    /// No-op longitude domain for non-geographic CRS models or degenerate transforms.
+    pub const NONE: Self = Self {
+        wrap_lo: None,
+        wrap_hi: None,
+        global: None,
+    };
+
+    /// Derive longitude wrapping and global half-cell clamp parameters from a geographic or
+    /// rotated-pole raster's outer longitude bounds `[lo, hi]` and pixel `width`.
+    #[inline]
+    pub fn from_bounds(lo: f64, hi: f64, width: u32) -> Self {
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Self::NONE;
+        }
+        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
+        let is_global = (hi - lo) >= 360.0 - 0.5 * px_w;
+        Self {
+            wrap_lo: (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo),
+            wrap_hi: (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi),
+            global: is_global.then_some((lo, hi, px_w)),
+        }
+    }
+
+    /// Wrap and (for global grids) half-cell-clamp `lon` into this raster's longitude domain.
+    ///
+    /// Non-finite inputs are returned unchanged.
+    #[inline(always)]
+    pub fn wrap_lon_into_domain(&self, mut lon: f64) -> f64 {
+        if !lon.is_finite() {
+            return lon;
+        }
+        if let Some(lo) = self.wrap_lo
+            && lon < lo
+        {
+            lon += 360.0;
+        } else if let Some(hi) = self.wrap_hi
+            && lon > hi
+        {
+            lon -= 360.0;
+        }
+        if let Some((lo, hi, px_w)) = self.global {
+            if lon > hi && lon <= hi + px_w {
+                lon = hi - 1e-9;
+            } else if lon < lo && lon >= lo - px_w {
+                lon = lo + 1e-9;
+            }
+        }
+        lon
+    }
+}
+
 /// Closed-form source CRS model built once per COG from its GeoTIFF GeoKeys.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CrsModel {
@@ -1005,39 +1078,63 @@ impl CrsModel {
         (norm_lon, lat)
     }
 
+    /// Canonical longitude domain (`0..360` wrap, `[-360..0]` wrap, and `#862` global half-cell
+    /// antimeridian clamp) derived from a `pixel_to_crs` affine transform and raster `width`.
+    ///
+    /// Returns [`LonDomain::NONE`] for non-geographic, non-rotated-pole CRS models.
+    #[inline]
+    pub fn lon_domain(&self, pixel_to_crs: &Affine2D, width: u32) -> LonDomain {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
+            return LonDomain::NONE;
+        }
+        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
+        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
+        LonDomain::from_bounds(x0.min(x1), x0.max(x1), width)
+    }
+
+    /// Canonical longitude domain derived from a `crs_to_pixel` affine transform and raster `width`.
+    ///
+    /// Equivalent to [`Self::lon_domain`] on `crs_to_pixel.invert()`, with a direct zero-inversion
+    /// fast path for axis-aligned transforms.
+    #[inline]
+    pub fn lon_domain_from_crs_to_pixel(&self, crs_to_pixel: &Affine2D, width: u32) -> LonDomain {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
+            return LonDomain::NONE;
+        }
+        if crs_to_pixel.is_axis_aligned() {
+            if crs_to_pixel.a.abs() <= 1e-18 {
+                return LonDomain::NONE;
+            }
+            let x0 = -crs_to_pixel.c / crs_to_pixel.a;
+            let x1 = (width as f64 - crs_to_pixel.c) / crs_to_pixel.a;
+            LonDomain::from_bounds(x0.min(x1), x0.max(x1), width)
+        } else if let Some(pixel_to_crs) = crs_to_pixel.invert() {
+            self.lon_domain(&pixel_to_crs, width)
+        } else {
+            LonDomain::NONE
+        }
+    }
+
     /// Returns `Some(min_lon)` when this is a Geographic CRS whose raster extent uses `0..360`
     /// longitudes (including pixel-centered NOAA GFS / ECMWF ERA5 grids with `-dx/2` western
     /// overhang), so longitudes `< min_lon` should be wrapped by `+360.0` while longitudes in
     /// `[min_lon, 0.0)` remain directly in column 0.
+    #[inline]
     pub fn geographic_0_360_min_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
-            return None;
-        }
-        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
-        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
-        let lo = x0.min(x1);
-        let hi = x0.max(x1);
-        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
-        (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+        self.lon_domain(pixel_to_crs, width).wrap_lo
     }
 
     /// Returns `Some(max_lon)` when this is a Geographic CRS whose raster extent uses negative
     /// west-antimeridian longitudes (e.g. `[-190, -170]`), so longitudes `> max_lon` (e.g. `+175°E`)
     /// should be wrapped by `-360.0` into the raster's domain.
+    #[inline]
     pub fn geographic_neg_180_max_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
-            return None;
-        }
-        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
-        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
-        let lo = x0.min(x1);
-        let hi = x0.max(x1);
-        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
-        (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi)
+        self.lon_domain(pixel_to_crs, width).wrap_hi
     }
 
     /// Returns `true` when this is a Geographic CRS whose raster extent uses `0..360` longitudes
     /// (including pixel-centered NOAA GFS / ECMWF ERA5 grids with `-dx/2` western overhang).
+    #[inline]
     pub fn is_geographic_0_360(&self, pixel_to_crs: &Affine2D, width: u32) -> bool {
         self.geographic_0_360_min_lon(pixel_to_crs, width).is_some()
     }

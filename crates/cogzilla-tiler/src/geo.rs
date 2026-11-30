@@ -346,11 +346,10 @@ pub fn tile_box_intersects_cog(
     let [tx0, ty0, tx1, ty1] = tb;
     let wf = full.width as f64;
     let hf = full.height as f64;
-    let wrap_lo = src_crs.geographic_0_360_min_lon(&full.pixel_to_crs, full.width);
-    let wrap_hi = src_crs.geographic_neg_180_max_lon(&full.pixel_to_crs, full.width);
+    let lon_domain = src_crs.lon_domain(&full.pixel_to_crs, full.width);
 
     let dst_pt_in_src = |dx: f64, dy: f64| -> bool {
-        let (mut sx, sy) = match dst_crs {
+        let (sx, sy) = match dst_crs {
             CrsModel::Epsg3857 => src_crs.from_3857(dx, dy),
             CrsModel::Geographic => {
                 let lon = if dx > 180.0 {
@@ -374,15 +373,7 @@ pub fn tile_box_intersects_cog(
         if !sx.is_finite() || !sy.is_finite() {
             return false;
         }
-        if let Some(lo) = wrap_lo
-            && sx < lo
-        {
-            sx += 360.0;
-        } else if let Some(hi) = wrap_hi
-            && sx > hi
-        {
-            sx -= 360.0;
-        }
+        let sx = lon_domain.wrap_lon_into_domain(sx);
         let (col, row) = full.crs_to_pixel_pt(sx, sy);
         col.is_finite()
             && row.is_finite()
@@ -641,14 +632,10 @@ pub fn native_bbox_dims_in_crs_f64(
     let Some(crs_to_px) = ifd.pixel_to_crs.invert() else {
         return (1.0, 1.0);
     };
-    let wrap_lo = src_crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
-    for (mut lon, lat) in pts {
-        if let Some(lo) = wrap_lo
-            && lon < lo
-        {
-            lon += 360.0;
-        }
+    let lon_domain = src_crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+    for (lon, lat) in pts {
         let (sx, sy) = src_crs.from_lonlat_deg(lon, lat);
+        let sx = lon_domain.wrap_lon_into_domain(sx);
         if sx.is_finite() && sy.is_finite() {
             let (col, row) = crs_to_px.forward(sx, sy);
             if col.is_finite() && row.is_finite() {

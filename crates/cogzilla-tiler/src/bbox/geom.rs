@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::{CrsModel, ElevationSampler};
+use cogzilla_proj::{CrsModel, ElevationSampler, LonDomain};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::GcpPoly;
 use cogzilla_zonal::PolygonMask;
@@ -30,12 +30,11 @@ fn is_separable_crs(crs: &CrsModel) -> bool {
 pub(super) fn dst_to_src_crs(
     dst_crs: &CrsModel,
     src_crs: &CrsModel,
-    wrap_lo: Option<f64>,
-    wrap_hi: Option<f64>,
+    lon_domain: LonDomain,
     x: f64,
     y: f64,
 ) -> (f64, f64) {
-    let (mut sx, sy) = match dst_crs {
+    let (sx, sy) = match dst_crs {
         CrsModel::Epsg3857 => src_crs.from_3857(x, y),
         CrsModel::Geographic => {
             let lon = if x > 180.0 {
@@ -56,26 +55,14 @@ pub(super) fn dst_to_src_crs(
             }
         }
     };
-    if sx.is_finite() {
-        if let Some(lo) = wrap_lo
-            && sx < lo
-        {
-            sx += 360.0;
-        } else if let Some(hi) = wrap_hi
-            && sx > hi
-        {
-            sx -= 360.0;
-        }
-    }
-    (sx, sy)
+    (lon_domain.wrap_lon_into_domain(sx), sy)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_dst_to_ifd_uv(
     dst_crs: &CrsModel,
     src_crs: &CrsModel,
-    wrap_lo: Option<f64>,
-    wrap_hi: Option<f64>,
+    lon_domain: LonDomain,
     crs_to_pixel: &Affine2D,
     gcp_poly: Option<&GcpPoly>,
     rpc_ctx: Option<&ResolvedCogRpc>,
@@ -98,7 +85,7 @@ pub(super) fn project_dst_to_ifd_uv(
             .model
             .forward_to_ifd_uv(lon, lat, elev, rpc_scale_x, rpc_scale_y);
     }
-    let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, wrap_lo, wrap_hi, x_coord, y_coord);
+    let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, x_coord, y_coord);
     if sx.is_finite() && sy.is_finite() {
         let (col, row) = match gcp_poly {
             Some(poly) => poly.crs_to_pixel(sx, sy),
@@ -169,7 +156,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             && is_separable_crs(dst_crs)
             && is_separable_crs(crs);
         if is_separable_fast {
-            let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
+            let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
             let crs_to_pixel = ifd.crs_to_pixel;
             let ifd_w_f = ifd.width as f32;
             let ifd_h_f = ifd.height as f32;
@@ -182,7 +169,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let mut max_u = f32::NEG_INFINITY;
             for (px, slot) in u_cols.iter_mut().enumerate() {
                 let x_coord = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (sx, _) = dst_to_src_crs(dst_crs, crs, wrap_lo, None, x_coord, origin_y);
+                let (sx, _) = dst_to_src_crs(dst_crs, crs, lon_domain, x_coord, origin_y);
                 if sx.is_finite() {
                     let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
                     if uu >= -1.0 && uu <= ifd_w_f {
@@ -197,7 +184,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let mut max_v = f32::NEG_INFINITY;
             for (py, slot) in v_rows.iter_mut().enumerate() {
                 let y_coord = bbox[3] - (py as f64 + 0.5) * dly;
-                let (_, sy) = dst_to_src_crs(dst_crs, crs, wrap_lo, None, origin_x, y_coord);
+                let (_, sy) = dst_to_src_crs(dst_crs, crs, lon_domain, origin_x, y_coord);
                 if sy.is_finite() {
                     let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
                     if vv >= -1.0 && vv <= ifd_h_f {
@@ -261,7 +248,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             let full_res = primary.index.full_res();
             let rpc_scale_x = (full_res.width as f64) / (ifd.width.max(1) as f64);
             let rpc_scale_y = (full_res.height as f64) / (ifd.height.max(1) as f64);
-            let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
+            let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
 
             let grid2d_fast = if ifd.gcp_poly.is_none()
                 && !geos_near_limb
@@ -273,8 +260,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     let (u, v) = project_dst_to_ifd_uv(
                         dst_crs,
                         crs,
-                        wrap_lo,
-                        None,
+                        lon_domain,
                         &ifd.crs_to_pixel,
                         None,
                         rpc_ctx.as_ref(),
@@ -455,7 +441,6 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             } else {
                 let crs = crs.clone();
                 let dst_crs = dst_crs.clone();
-                let wrap_hi = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
                 let crs_to_pixel = ifd.crs_to_pixel;
                 let gcp_poly = ifd.gcp_poly.clone();
                 let ifd_width = ifd.width;
@@ -471,8 +456,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         project_dst_to_ifd_uv(
                             &dst_crs,
                             &crs,
-                            wrap_lo,
-                            wrap_hi,
+                            lon_domain,
                             &crs_to_pixel,
                             gcp_poly.as_deref(),
                             rpc_ctx.as_ref(),

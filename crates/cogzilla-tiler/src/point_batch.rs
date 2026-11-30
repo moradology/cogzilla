@@ -407,8 +407,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
         ));
     }
 
-    let min_0_360 = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
-    let max_neg_180 = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
+    let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
     let ifd_w = ifd.width as i64;
     let ifd_h = ifd.height as i64;
     let dem = if rpc_ctx.is_some() {
@@ -454,18 +453,8 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
                 rpc_scale_y,
             )
         } else {
-            let q_lon = if let Some(lo) = min_0_360
-                && norm_lon < lo
-            {
-                norm_lon + 360.0
-            } else if let Some(hi) = max_neg_180
-                && norm_lon > hi
-            {
-                norm_lon - 360.0
-            } else {
-                norm_lon
-            };
-            let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
+            let (sx, sy) = crs.from_lonlat_deg(norm_lon, lat);
+            let sx = lon_domain.wrap_lon_into_domain(sx);
             ifd.crs_to_pixel_pt(sx, sy)
         };
         if collect_stencil_tiles(

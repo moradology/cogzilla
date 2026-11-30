@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use cogzilla_proj::CrsModel;
-use cogzilla_proj::{geodesic_inverse, normalize_geographic_lon};
+use cogzilla_proj::{CrsModel, LonDomain, geodesic_inverse, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
@@ -267,56 +265,44 @@ impl ZarrGeo {
         }
     }
 
-    /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
-    pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
+    /// Canonical longitude domain (`0..360` wrap, `[-360..0]` wrap, and `#862` global half-cell
+    /// antimeridian clamp) for this Zarr grid.
+    #[inline]
+    pub fn lon_domain(&self) -> LonDomain {
         match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.geographic_0_360_min_lon(aff, self.width),
+            ZarrGrid::Regular(aff) => self.crs.model.lon_domain(aff, self.width),
             ZarrGrid::Rectilinear1D(rect) => {
-                if !self.crs.model.is_geographic() {
-                    return None;
+                if !self.crs.model.is_geographic()
+                    && !matches!(self.crs.model.unshifted(), CrsModel::RotatedPole(_))
+                {
+                    return LonDomain::NONE;
                 }
-                let lo = rect.x.min_val;
-                let hi = rect.x.max_val;
-                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
-                (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+                LonDomain::from_bounds(rect.x.min_val, rect.x.max_val, self.width)
             }
-            ZarrGrid::Curvilinear2D(_) => None,
+            ZarrGrid::Curvilinear2D(_) => LonDomain::NONE,
         }
+    }
+
+    /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
+    #[inline]
+    pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
+        self.lon_domain().wrap_lo
     }
 
     /// Returns `Some(max_lon)` when this is a Geographic 1-D grid in negative `[-360..0]` domain.
+    #[inline]
     pub fn geographic_neg_180_max_lon(&self) -> Option<f64> {
-        match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.geographic_neg_180_max_lon(aff, self.width),
-            ZarrGrid::Rectilinear1D(rect) => {
-                if !self.crs.model.is_geographic() {
-                    return None;
-                }
-                let lo = rect.x.min_val;
-                let hi = rect.x.max_val;
-                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
-                (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi)
-            }
-            ZarrGrid::Curvilinear2D(_) => None,
-        }
+        self.lon_domain().wrap_hi
     }
 
     /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)`, wrapping `0..360` or
-    /// `-180..0` geographic longitudes automatically when needed.
+    /// `-180..0` geographic longitudes (and applying the `#862` global half-cell clamp) when needed.
     #[inline]
-    pub fn crs_to_pixel(&self, mut sx: f64, sy: f64) -> Option<(f64, f64)> {
+    pub fn crs_to_pixel(&self, sx: f64, sy: f64) -> Option<(f64, f64)> {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        if let Some(min_lon) = self.geographic_0_360_min_lon()
-            && sx < min_lon
-        {
-            sx += 360.0;
-        } else if let Some(max_lon) = self.geographic_neg_180_max_lon()
-            && sx > max_lon
-        {
-            sx -= 360.0;
-        }
+        let sx = self.lon_domain().wrap_lon_into_domain(sx);
         self.crs_to_pixel_unwrapped(sx, sy)
     }
 
@@ -361,7 +347,7 @@ impl ZarrGeo {
         if let ZarrGrid::Curvilinear2D(curv) = &self.grid {
             return curv.covering_pixel_bounds_for_crs_bbox(min_x, min_y, max_x, max_y);
         }
-        if let Some(lo) = self.geographic_0_360_min_lon()
+        if let Some(lo) = self.lon_domain().wrap_lo
             && min_x < lo
             && max_x >= lo
         {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
-use cogzilla_proj::{CrsModel, ElevationSampler, RpcModel};
+use cogzilla_proj::{CrsModel, ElevationSampler, LonDomain, RpcModel};
 use cogzilla_raster::Affine2D;
 use cogzilla_tiff::CogIndex;
 
@@ -219,8 +219,7 @@ pub struct PrefetchedDem {
     scale: f64,
     offset: f64,
     height_offset: f64,
-    wrap_lo: Option<f64>,
-    wrap_hi: Option<f64>,
+    lon_domain: LonDomain,
     subcell_relief: bool,
 }
 
@@ -248,8 +247,7 @@ impl PrefetchedDem {
             scale: 1.0,
             offset: 0.0,
             height_offset: 0.0,
-            wrap_lo: None,
-            wrap_hi: None,
+            lon_domain: LonDomain::NONE,
             subcell_relief: false,
         }
     }
@@ -293,18 +291,8 @@ impl ElevationSampler for PrefetchedDem {
         if self.grid_w == 0 || self.grid_h == 0 || !lon_deg.is_finite() || !lat_deg.is_finite() {
             return None;
         }
-        let q_lon = if let Some(lo) = self.wrap_lo
-            && lon_deg < lo
-        {
-            lon_deg + 360.0
-        } else if let Some(hi) = self.wrap_hi
-            && lon_deg > hi
-        {
-            lon_deg - 360.0
-        } else {
-            lon_deg
-        };
-        let (sx, sy) = self.crs.from_lonlat_deg(q_lon, lat_deg);
+        let (sx, sy) = self.crs.from_lonlat_deg(lon_deg, lat_deg);
+        let sx = self.lon_domain.wrap_lon_into_domain(sx);
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
@@ -397,8 +385,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
 
     let mut dem_ifd_idx = dem_cog.index.select_ifd(dem_rx, dem_ry);
     let full = dem_cog.index.full_res();
-    let full_wrap_lo = dem_crs.geographic_0_360_min_lon(&full.pixel_to_crs, full.width);
-    let full_wrap_hi = dem_crs.geographic_neg_180_max_lon(&full.pixel_to_crs, full.width);
+    let full_lon_domain = dem_crs.lon_domain(&full.pixel_to_crs, full.width);
 
     let compute_tile_range = |ifd_idx: usize| -> Option<(u32, u32, u32, u32)> {
         let ifd = &dem_cog.index.ifds[ifd_idx];
@@ -409,17 +396,9 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
         for iy in 0..=4 {
             let lat = s + (n - s) * (iy as f64 / 4.0);
             for ix in 0..=4 {
-                let mut lon = w + (e - w) * (ix as f64 / 4.0);
-                if let Some(lo) = full_wrap_lo
-                    && lon < lo
-                {
-                    lon += 360.0;
-                } else if let Some(hi) = full_wrap_hi
-                    && lon > hi
-                {
-                    lon -= 360.0;
-                }
+                let lon = w + (e - w) * (ix as f64 / 4.0);
                 let (sx, sy) = dem_crs.from_lonlat_deg(lon, lat);
+                let sx = full_lon_domain.wrap_lon_into_domain(sx);
                 if sx.is_finite() && sy.is_finite() {
                     let (col, row) = ifd.crs_to_pixel_pt(sx, sy);
                     if col.is_finite() && row.is_finite() {
@@ -518,8 +497,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
         scale,
         offset,
         height_offset,
-        wrap_lo: full_wrap_lo,
-        wrap_hi: full_wrap_hi,
+        lon_domain: full_lon_domain,
         subcell_relief,
     })
 }
