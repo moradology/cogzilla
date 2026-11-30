@@ -318,6 +318,162 @@ pub(crate) fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRe
     })
 }
 
+impl From<&BandRequest> for RenderStyle {
+    fn from(req: &BandRequest) -> Self {
+        match req {
+            BandRequest::Single {
+                band_1based,
+                rescale,
+                colormap,
+            } => Self::SingleBand {
+                band_1based: *band_1based,
+                rescale: *rescale,
+                colormap: *colormap,
+            },
+            BandRequest::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } => Self::Rgb {
+                bands_1based: *bands_1based,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+            },
+            BandRequest::Spectral {
+                expr,
+                bands_1based,
+                rescale,
+                colormap,
+            } => Self::Spectral {
+                expr: *expr,
+                bands_1based: *bands_1based,
+                rescale: *rescale,
+                colormap: *colormap,
+            },
+            BandRequest::SarRgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } => Self::SarRgb {
+                bands_1based: *bands_1based,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+            },
+            BandRequest::LuptonRgb {
+                bands_1based,
+                params,
+            } => Self::LuptonRgb {
+                bands_1based: *bands_1based,
+                params: *params,
+            },
+            BandRequest::CustomExpr {
+                prog,
+                rescale,
+                colormap,
+            } => Self::ExprVm {
+                prog: prog.clone(),
+                rescale: *rescale,
+                colormap: *colormap,
+            },
+            BandRequest::CustomExprRgb {
+                progs,
+                rescale_min,
+                rescale_max,
+            } => Self::ExprRgb {
+                progs: progs.clone(),
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+            },
+            BandRequest::CustomExprMulti { progs } => Self::ExprMulti {
+                progs: progs.clone(),
+            },
+            BandRequest::MultiBand { bands_1based } => Self::MultiBand {
+                bands_1based: bands_1based.clone(),
+            },
+            BandRequest::Dem {
+                band_1based,
+                algorithm,
+                rescale,
+                colormap,
+                math,
+            } => Self::Dem {
+                band_1based: *band_1based,
+                algorithm: *algorithm,
+                rescale: *rescale,
+                colormap: *colormap,
+                math: math.clone(),
+            },
+            BandRequest::Terrain {
+                band_1based,
+                algorithm,
+                math,
+            } => Self::Terrain {
+                band_1based: *band_1based,
+                algorithm: *algorithm,
+                math: math.clone(),
+            },
+            BandRequest::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+                rescale_min,
+                rescale_max,
+                colormap,
+            } => Self::Speckle {
+                bands_1based: bands_1based.clone(),
+                algorithm: *algorithm,
+                post: *post,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+                colormap: *colormap,
+            },
+            BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            } => Self::Complex {
+                band_1based: *band_1based,
+                mode: *mode,
+                rescale: *rescale,
+                colormap: *colormap,
+            },
+            BandRequest::ComplexCoherence {
+                bands_1based,
+                window,
+                rescale,
+                colormap,
+            } => Self::ComplexCoherence {
+                bands_1based: *bands_1based,
+                window: *window,
+                rescale: *rescale,
+                colormap: *colormap,
+            },
+            BandRequest::Pansharpen {
+                bands_1based,
+                band_count,
+                params,
+                ms_resample,
+                rescale_min,
+                rescale_max,
+            } => Self::Pansharpen {
+                bands_1based: *bands_1based,
+                band_count: *band_count,
+                params: *params,
+                ms_resample: *ms_resample,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+            },
+        }
+    }
+}
+
+impl From<BandRequest> for RenderStyle {
+    fn from(req: BandRequest) -> Self {
+        Self::from(&req)
+    }
+}
+
 /// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous `AlignedF32Slab`
 /// and derive the validity mask (`AlphaU8` when any pixel is NaN across bands, else `AllValid`).
 pub(crate) fn raw_f32_bytes_to_contiguous_slab(
@@ -985,7 +1141,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 &opts.ortho,
             )
             .await?;
-            if sampled.blocks_fetched == 0 {
+            if sampled.in_bounds_points == 0 {
                 return Err(TilerError::NotFound(format!(
                     "point ({lon}, {lat}) is outside dataset bounds"
                 )));
