@@ -30,17 +30,38 @@ use crate::stac::multi_asset::eval_expr_on_planes;
 /// Query & compositing configuration for [`MosaicReader`].
 #[derive(Debug, Clone)]
 pub struct MosaicQuery {
+    /// Optional CQL2 filter expression forwarded to the scene catalog (default: `None`).
     pub cql2_filter: Option<String>,
+    /// Optional CQL2 filter encoding language, e.g. `"cql2-text"` or `"cql2-json"`
+    /// (default: `None`).
     pub cql2_filter_lang: Option<String>,
+    /// Optional RFC 3339 timestamp or `"start/end"` interval filter (default: `None`).
     pub datetime: Option<String>,
+    /// STAC collection IDs to restrict scene queries to; empty queries all collections
+    /// (default: empty).
     pub collections: Vec<String>,
+    /// Ordered STAC asset keys to stack per scene; empty uses each scene's primary asset
+    /// (default: empty).
     pub assets: Vec<String>,
+    /// Per-pixel compositing reducer across overlapping scenes (default: [`Selection::First`]).
     pub pixel_selection: Selection,
+    /// Optional band-math quality scoring expression used by `Selection::QualityHigh` and
+    /// `Selection::QualityLow` (default: `None`).
     pub quality_expr: Option<String>,
+    /// Optional upper bound on catalog items scanned per spatial query (default: `None`).
     pub scan_limit: Option<usize>,
+    /// Optional override for catalog datetime ordering: `Some(true)` sorts newest-first,
+    /// `Some(false)` disables datetime sorting, and `None` uses the catalog default
+    /// (default: `None`).
     pub sort_by_datetime: Option<bool>,
+    /// Maximum number of resolved scenes evaluated per tile or bounding-box request
+    /// (default: `64`).
     pub max_scenes: usize,
+    /// When `true`, skip non-fatal per-asset I/O or decode errors and continue compositing
+    /// remaining scenes (default: `true`).
     pub tolerate_asset_failure: bool,
+    /// Memory ceiling in bytes for pixel-selection fold buffers
+    /// (default: `256 * 1024 * 1024`, i.e. 256 MiB).
     pub max_fold_bytes: usize,
 }
 
@@ -67,7 +88,9 @@ impl Default for MosaicQuery {
 /// asset URLs for HTTP `X-Failed-Assets` reporting.
 #[derive(Debug, Clone)]
 pub struct MosaicRenderReport {
+    /// Encoded tile payload, MIME content type, and execution path.
     pub output: EncodedOutput,
+    /// Asset URLs that encountered non-fatal errors and were skipped during compositing.
     pub failed_assets: Vec<String>,
 }
 
@@ -75,9 +98,13 @@ pub struct MosaicRenderReport {
 /// `/mosaicjson/point/{lon},{lat}` parity).
 #[derive(Debug, Clone)]
 pub struct MosaicAssetPoint {
+    /// Scene identifier (STAC item ID, or joined asset href when ID is absent).
     pub name: String,
+    /// Sampled value per band in 1-based band order; `None` indicates nodata or masked pixels.
     pub values: Vec<Option<f64>>,
+    /// Band names aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
     pub band_names: Vec<String>,
+    /// Band or asset descriptions aligned 1-to-1 with `values`.
     pub band_descriptions: Vec<String>,
 }
 
@@ -86,11 +113,18 @@ pub struct MosaicAssetPoint {
 /// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Percentile`, `Medoid`, `Iqr`,
 /// `Count`, `LastBand*`, `QualityHigh`/`QualityLow`), and GPU compositing via [`FoldGpuExt`].
 pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    /// Shared tiler context providing block store, caches, and optional GPU backend.
     pub ctx: Arc<TilerContext<S>>,
+    /// Spatial scene catalog queried for intersecting assets.
     pub catalog: Arc<C>,
+    /// Filtering, asset selection, and pixel-compositing parameters.
     pub query: MosaicQuery,
+    /// Optional explicit WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds overriding
+    /// catalog-derived bounds.
     pub bounds_wgs84: Option<[f64; 4]>,
+    /// Minimum WebMercator XYZ tile zoom level reported by [`DatasetReader::info`].
     pub minzoom: u8,
+    /// Maximum WebMercator XYZ tile zoom level reported by [`DatasetReader::info`].
     pub maxzoom: u8,
 }
 
@@ -106,6 +140,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicReade
 }
 
 impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
+    /// Create a [`MosaicReader`] deriving its initial zoom range from `catalog`.
     pub fn new(ctx: Arc<TilerContext<S>>, catalog: Arc<C>, query: MosaicQuery) -> Self {
         let minzoom = catalog.minzoom();
         let maxzoom = catalog.maxzoom();
@@ -119,11 +154,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         }
     }
 
+    /// Override the WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds reported by
+    /// [`DatasetReader::info`].
     pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
         self.bounds_wgs84 = Some(bounds);
         self
     }
 
+    /// Override the `[minzoom, maxzoom]` WebMercator XYZ zoom range reported by
+    /// [`DatasetReader::info`].
     pub fn with_zoom_range(mut self, minzoom: u8, maxzoom: u8) -> Self {
         self.minzoom = minzoom;
         self.maxzoom = maxzoom;
@@ -1026,12 +1065,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
 /// One temporal window specification (`datetime_a..d`) for [`MosaicDiffReader`].
 #[derive(Debug, Clone)]
 pub struct MosaicWindowSpec {
+    /// RFC 3339 timestamp or `"start/end"` interval for this temporal window.
     pub datetime: String,
+    /// Per-pixel compositing reducer applied to scenes within this temporal window.
     pub pixel_selection: Selection,
+    /// Optional band-math quality scoring expression for quality-based pixel selection.
     pub quality_expr: Option<String>,
 }
 
 impl MosaicWindowSpec {
+    /// Construct a [`MosaicWindowSpec`] for `datetime` and `pixel_selection` with no quality expression.
     pub fn new(datetime: impl Into<String>, pixel_selection: Selection) -> Self {
         Self {
             datetime: datetime.into(),
@@ -1041,17 +1084,27 @@ impl MosaicWindowSpec {
     }
 }
 
-/// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader (#833)
+/// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader
 /// supporting `t1_`..`t4_` `ExprVM` change expressions (`dNBR`, `dNDVI`, `where(...)` `Union` mode)
 /// over any [`SceneCatalog`] (including `cogzilla_catalog::GeoparquetCatalog`).
 pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    /// Shared tiler context providing block store, caches, and optional GPU backend.
     pub ctx: Arc<TilerContext<S>>,
+    /// Spatial scene catalog queried for each temporal window.
     pub catalog: Arc<C>,
+    /// Shared base query template cloned per window (each window overrides `datetime`,
+    /// `pixel_selection`, and `quality_expr`).
     pub base_query: MosaicQuery,
+    /// Ordered list of `2..=4` temporal window specifications (`t1` through `t4`).
     pub windows: Vec<MosaicWindowSpec>,
+    /// Semicolon-separated multi-epoch `ExprVM` expression(s) referencing `t1_*`..`t4_*` bands.
     pub expression: String,
+    /// Footprint combination mode (`Intersection` or `Union`) inferred from `expression`.
     pub footprint_mode: EpochFootprintMode,
+    /// 0-based indices into `windows` for every temporal epoch referenced by `expression`.
     pub referenced_epochs: Vec<usize>,
+    /// Optional explicit WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds overriding
+    /// catalog-derived bounds.
     pub bounds_wgs84: Option<[f64; 4]>,
 }
 
@@ -1098,11 +1151,14 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
         })
     }
 
+    /// Override the WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds reported by
+    /// [`DatasetReader::info`].
     pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
         self.bounds_wgs84 = Some(bounds);
         self
     }
 
+    /// Return the [`EpochFootprintMode`] inferred from the change-detection expression.
     pub fn footprint_mode(&self) -> EpochFootprintMode {
         self.footprint_mode
     }
