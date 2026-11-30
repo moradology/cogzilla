@@ -203,7 +203,7 @@ pub async fn eval_stac_post_polygon_stats_native(
     width: Option<u32>,
     height: Option<u32>,
     resample: ResampleMode,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     unscale: bool,
     area_weighted: bool,
     asset_as_band: bool,
@@ -215,14 +215,14 @@ pub async fn eval_stac_post_polygon_stats_native(
     if let Some(bands) = dem_bands {
         return eval_post_dem_polygon_stats_native(
             tiler, assets, cogs_opt, dem_slots, bands, alg_name, &mask, poly_bbox, max_size,
-            width, height, resample, nodata, unscale, stats_opts, ortho,
+            width, height, resample, nodata.map(|v| v as f32), unscale, stats_opts, ortho,
         )
         .await;
     }
     if let Some(compiled) = expr_progs {
         return eval_post_expr_polygon_stats_native(
             tiler, assets, cogs_opt, post_slots, compiled, &mask, poly_bbox, dst_crs, coord_crs,
-            max_size, width, height, resample, nodata, unscale, stats_opts, ortho, apply_unscale,
+            max_size, width, height, resample, nodata.map(|v| v as f32), unscale, stats_opts, ortho, apply_unscale,
         )
         .await;
     }

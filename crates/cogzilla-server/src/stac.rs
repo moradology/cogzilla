@@ -74,7 +74,7 @@ async fn open_server_zarr(
 pub(crate) async fn resolve_stac_assets_poly(
     engine: &TileEngine, item: &StacItem, requested_assets: &[String], slot_zarr_opts: &[StacZarrSlotOpts],
     top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
-    decode_times: bool, expr_raw: Option<&str>, nodata: Option<f32>, require_pinned: bool,
+    decode_times: bool, expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
     resolve_stac_assets_with_zarr(
         &engine.store, item, requested_assets, slot_zarr_opts, top_variable, top_group, top_sel,
@@ -83,7 +83,7 @@ pub(crate) async fn resolve_stac_assets_poly(
 }
 
 pub async fn resolve_stac_assets(
-    engine: &TileEngine, item: &StacItem, requested_assets: &[String], expr_raw: Option<&str>, nodata: Option<f32>,
+    engine: &TileEngine, item: &StacItem, requested_assets: &[String], expr_raw: Option<&str>, nodata: Option<f64>,
 ) -> Result<(Vec<String>, Vec<Arc<OpenedCog>>, Option<String>), EngineError> {
     let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
         engine, item, requested_assets, &[], None, None, &[], true, expr_raw, nodata, false,
@@ -109,7 +109,7 @@ pub(crate) fn plan_multi_epoch_stac(
 pub(crate) async fn open_multi_epoch_assets(
     engine: &TileEngine, items: &[Arc<StacItem>], plan: &MultiEpochPlan,
     top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
-    decode_times: bool, nodata: Option<f32>, require_pinned: bool,
+    decode_times: bool, nodata: Option<f64>, require_pinned: bool,
 ) -> Result<ResolvedAssets, EngineError> {
     open_multi_epoch_assets_with_zarr(
         &engine.store, items, plan, top_variable, top_group, top_sel, decode_times, nodata, require_pinned, open_server_zarr,

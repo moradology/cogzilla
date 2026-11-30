@@ -98,7 +98,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             scenes: &scenes, bbox, dst_crs: &dst_crs, dst_epsg: tms_def.epsg, fixed_dims: Some((dim, dim)),
             size: PartSize::Exact(grown, grown), mask: None, asset_as_band: query.asset_as_band,
             resampling: query.resampling, reproject: query.reproject, selection: query.selection,
-            quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata, unscale: pq.unscale,
+            quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata.map(|v| v as f32), unscale: pq.unscale,
             colormap_explicit: pq.colormap_explicit, custom_lut: custom_lut.as_ref(),
             color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
             want_array: matches!(format, Some((OutputFormat::Npy, _))), tiff, has_algorithm: pq.algorithm.is_some(),
@@ -138,7 +138,7 @@ pub(super) async fn tile(
         let index = normalized_index_as_band_math(&mut pq, Some(ext).filter(|e| !e.is_empty()));
         let query = check_mosaic_query(&pq, pairs)?;
         let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?.flatten();
-        let nodata = pq.nodata;
+        let nodata = pq.nodata.map(|v| v as f32);
         let planes_wanted = wants_planes(&pq, &query) || custom.is_some() || nodata.is_some();
         let planes_can = planes_read_all(&pq, &query) && pq.algorithm.is_none();
         let planes_preferred = planes_can && query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;

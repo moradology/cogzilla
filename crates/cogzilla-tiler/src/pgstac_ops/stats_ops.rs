@@ -112,7 +112,7 @@ pub async fn compute_feature_stats_planes(
     for (name, hrefs) in scenes {
         let mut cogs = Vec::with_capacity(hrefs.len());
         for href in &hrefs {
-            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata))?);
+            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata.map(f64::from)))?);
         }
         let mut planes: Vec<Vec<f64>> = Vec::new();
         let mut names: Vec<String> = Vec::new();

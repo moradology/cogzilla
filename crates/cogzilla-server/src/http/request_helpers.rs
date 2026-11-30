@@ -296,7 +296,7 @@ pub(super) async fn open_first_mosaic_cog(
 pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
     if urls.is_empty() {
         return Err(EngineError::BadRequest("missing ?url=... query parameter".to_string()));

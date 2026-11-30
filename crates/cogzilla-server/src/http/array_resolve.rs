@@ -20,7 +20,7 @@ pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<Array
         folded = ParsedQuery { expr_raw: Some(expr), asset_math_stages: Some(stages), asset_exprs: Default::default(), ..pq.clone() };
         &folded
     };
-    tiler_ar::build_array_asked(pq, last, pq.assets.clone(), pq.expr_raw.clone(), pq.return_mask, pq.asset_math_stages.clone(), pq.nodata.map(f64::from), pq.format_param.as_deref())
+    tiler_ar::build_array_asked(pq, last, pq.assets.clone(), pq.expr_raw.clone(), pq.return_mask, pq.asset_math_stages.clone(), pq.nodata, pq.format_param.as_deref())
 }
 
 pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &[u8]) -> Option<Bytes> {

@@ -322,7 +322,7 @@ pub struct MosaicSampleOpts<'a> {
     pub pixel_selection: Selection,
     pub coord_crs_3857: bool,
     pub unscale: bool,
-    pub nodata: Option<f32>,
+    pub nodata: Option<f64>,
     pub max_batch_blocks: usize,
     pub ortho: OrthoOptions,
 }
@@ -335,7 +335,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     opts: MosaicSampleOpts<'_>,
     catalog: &dyn SceneCatalog,
     build_query: impl Fn([f64; 4]) -> CatalogQuery,
-    with_nodata: impl Fn(&Arc<OpenedCog>, Option<f32>) -> Arc<OpenedCog>,
+    with_nodata: impl Fn(&Arc<OpenedCog>, Option<f64>) -> Arc<OpenedCog>,
     lonlat_pts: &[(f64, f64)],
     raw_3857_coords: Option<&[[f64; 2]]>,
     resample: ResampleMode,
@@ -451,7 +451,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
             band_sel,
             resample,
             opts.unscale,
-            opts.nodata,
+            None,
             opts.max_batch_blocks,
             &opts.ortho,
         )
@@ -515,7 +515,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     for (pt_i, scenes) in point_scene_order.iter().enumerate() {
         let mut fold = Fold::<f64>::new(opts.pixel_selection, raw_nb, 1, false);
         if let Some(nd) = opts.nodata {
-            fold = fold.absent_as(f64::from(nd));
+            fold = fold.absent_as(nd);
         }
         for scene_hrefs in scenes {
             if scene_hrefs.len() == 1 {

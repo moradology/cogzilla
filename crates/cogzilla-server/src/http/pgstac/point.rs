@@ -114,7 +114,7 @@ async fn point_values_inner(
         as_band,
         expression,
         pq.unscale,
-        pq.nodata,
+        pq.nodata.map(|v| v as f32),
         POINT_ITEMS_IN_FLIGHT,
     )
     .await

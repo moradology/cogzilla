@@ -195,7 +195,7 @@ pub async fn composite_temporal_windows_raster(
                 .store
                 .open_uri(u)
                 .await
-                .map(|c| ctx.store.with_nodata(&c, opts.nodata))
+                .map(|c| ctx.store.with_nodata(&c, opts.nodata.map(f64::from)))
             {
                 Ok(c) => c,
                 Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),

@@ -75,7 +75,7 @@ pub(crate) async fn resolve_zarr_rescale(
     algorithm: Option<&str>,
     threshold: f32,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     validator: &str,
 ) -> Result<Option<String>, ZarrError> {
     let Some(RescaleSpec::Percentile(p_lo, p_hi)) = *rescale else {
@@ -95,7 +95,7 @@ pub(crate) async fn resolve_zarr_rescale(
         algorithm,
         threshold,
         unscale,
-        nodata,
+        nodata.map(|v| v as f32),
         validator,
     )
     .await?;

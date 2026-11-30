@@ -243,7 +243,7 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
     mask: &PolygonMask,
     area_weighted: bool,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     opts: &StatsOptions,
     empty_if_outside: bool,
     temporal_gpu: Option<&dyn TemporalCubeGpu>,
@@ -371,7 +371,7 @@ pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
     mask: &PolygonMask,
     area_weighted: bool,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, ZarrError> {
     let sel_var = SelectedVariable {

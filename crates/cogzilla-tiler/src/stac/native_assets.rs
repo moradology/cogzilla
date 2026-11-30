@@ -194,7 +194,7 @@ pub async fn open_stac_cog_asset(
     meta: &StacAssetMeta,
     item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     sidecar_href: Option<&str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Arc<OpenedCog>, TilerError> {
     let mut cog = store
         .open_uri(&meta.href)
@@ -257,7 +257,7 @@ async fn open_native_slots_with_zarr<F, Fut>(
     top_group: Option<&str>,
     top_sel: &[String],
     decode_times: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
 ) -> Result<NativeResolvedAssets, TilerError>
@@ -317,7 +317,7 @@ pub async fn resolve_stac_assets_with_zarr<F, Fut>(
     top_sel: &[String],
     decode_times: bool,
     expr_raw: Option<&str>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
 ) -> Result<(Vec<String>, NativeResolvedAssets, Option<String>), TilerError>
@@ -377,7 +377,7 @@ pub async fn open_multi_epoch_assets_with_zarr<F, Fut>(
     top_group: Option<&str>,
     top_sel: &[String],
     decode_times: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
 ) -> Result<NativeResolvedAssets, TilerError>

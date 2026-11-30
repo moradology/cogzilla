@@ -415,7 +415,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let nodata_f32 = opts.nodata_override.map(|v| v as f32);
         let wb = read_zarr_window(
             &self.asset.store,
             &self.asset.caches,
@@ -427,7 +426,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             built.wy1,
             16,
             &self.asset.caps,
-            nodata_f32,
+            opts.nodata_override,
             opts.unscale,
             self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
         )
@@ -439,7 +438,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             &refs,
             self.asset.dtype,
             opts.unscale,
-            nodata_f32,
+            opts.nodata_override,
             &self.selection,
         );
 
@@ -552,7 +551,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         {
             let mut render_opts = ZarrRenderOpts {
                 unscale: plan.unscale,
-                nodata: plan.nodata_override,
+                nodata: plan.nodata_override.map(f64::from),
                 resample: plan.resample,
                 return_mask: plan.return_mask,
                 ..ZarrRenderOpts::default()
@@ -635,7 +634,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
 
         let mut opts = ZarrRenderOpts {
             unscale: plan.unscale,
-            nodata: plan.nodata_override,
+            nodata: plan.nodata_override.map(f64::from),
             resample: plan.resample,
             return_mask: plan.return_mask,
             has_colormap_override: plan.custom_colormap.is_some(),
@@ -906,7 +905,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         py: f64,
         coord_crs: Option<u16>,
         unscale: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         complex_mode: Option<ComplexMode>,
     ) -> Result<PointResult, ZarrError> {
         let sel_var = self.asset.selected_variable();
@@ -931,7 +930,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     pub async fn whole_statistics_json(
         &self,
         unscale: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         opts: &StatsOptions,
     ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
@@ -958,7 +957,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         mask: &PolygonMask,
         area_weighted: bool,
         unscale: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         opts: &StatsOptions,
         empty_if_outside: bool,
     ) -> Result<Value, ZarrError> {
@@ -1018,7 +1017,7 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
         let this = self.clone();
         let unscale = opts.unscale;
-        let nodata = opts.nodata_override;
+        let nodata = opts.nodata_override.map(f64::from);
         async move {
             this.point_zarr(lon, lat, None, unscale, nodata, None)
                 .await
@@ -1035,7 +1034,7 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
         async move {
             if opts.max_size == 0 || this.selection.is_temporal() {
                 let val = this
-                    .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
+                    .whole_statistics_json(opts.unscale, opts.nodata_override.map(f64::from), &opts.stats)
                     .await
                     .map_err(TilerError::Zarr)?;
                 let mut bands = BTreeMap::new();

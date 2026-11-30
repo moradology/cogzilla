@@ -75,7 +75,7 @@ pub(super) async fn handle_cog_points(engine: &Arc<TileEngine>, pq: &ParsedQuery
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let matrix = sample_cog_matrix(
         &engine.tiler, cogs, &lonlat_pts, &pq.bidx, pq.expr_raw.as_deref(),
-        pq.resample, pq.unscale, pq.nodata, crate::config::Config::global().max_batch_blocks,
+        pq.resample, pq.unscale, None, crate::config::Config::global().max_batch_blocks,
         &pq.ortho_options(), None,
     ).await?;
     json_ok(build_points_response_json(&raw_coords, &matrix))
@@ -93,7 +93,7 @@ pub(super) async fn handle_cog_profile(
     let (prof, ds_m) = discretize_cog_profile(&engine.tiler, &cogs[0], &norm_parts, is_multi, &params.sampling)?;
     let matrix = sample_cog_matrix(
         &engine.tiler, cogs, &prof.lonlat_pts, &pq.bidx, pq.expr_raw.as_deref(),
-        params.resample, pq.unscale, pq.nodata, crate::config::Config::global().max_batch_blocks,
+        params.resample, pq.unscale, None, crate::config::Config::global().max_batch_blocks,
         &pq.ortho_options(), ds_m,
     ).await?;
     json_ok(build_profile_response_json(&prof, &matrix)?)
@@ -124,13 +124,13 @@ async fn sample_multi_epoch_stac_matrix(
     let mut set = tokio::task::JoinSet::new();
     for (idx, (cog, sel)) in cogs.iter().zip(&plan.selections).enumerate() {
         let (eng, cog_c, pts, bidx_sel) = (Arc::clone(engine), Arc::clone(cog), Arc::clone(&lonlat_pts), sel.explicit_bidx.clone());
-        let (unscale, nodata) = (pq.unscale, pq.nodata);
+        let unscale = pq.unscale;
         set.spawn(async move {
             let ifd_idx = match ds_m {
                 Some(d) if d > 0.0 => select_cog_profile_ifd(&cog_c, &eng.get_or_build_crs(&cog_c)?, d),
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(&eng.tiler, &cog_c, ifd_idx, &pts, bidx_sel.as_deref(), resample, unscale, nodata, max_blocks).await?;
+            let mat = sample_cog_points_at_ifd(&eng.tiler, &cog_c, ifd_idx, &pts, bidx_sel.as_deref(), resample, unscale, None, max_blocks).await?;
             Ok::<_, EngineError>((idx, mat))
         });
     }
@@ -175,7 +175,7 @@ async fn sample_multi_epoch_stac_matrix(
 fn stac_sample_opts<'a>(stac_prefix: &'a str, pq: &'a ParsedQuery, names: &[String]) -> StacSampleOpts<'a> {
     StacSampleOpts {
         stac_prefix, entry_opts: stac_entry_options(pq, names), expr_raw: pq.expr_raw.as_deref(),
-        bidx: &pq.bidx, asset_as_band: pq.asset_as_band, unscale: pq.unscale, nodata: pq.nodata,
+        bidx: &pq.bidx, asset_as_band: pq.asset_as_band, unscale: pq.unscale, nodata: None,
         max_batch_blocks: crate::config::Config::global().max_batch_blocks, ortho: pq.ortho_options(),
     }
 }
@@ -316,12 +316,12 @@ pub(super) async fn handle_mosaic_catalog_profile(
 pub(super) async fn handle_zarr_points_from_parts(
     store: &dyn ZarrStore, array_prefix: &str, meta: &ArrayMeta, x_axis: usize, y_axis: usize,
     geo: &ZarrGeo, band_idx: Option<u64>, coord_crs: Option<&CrsModel>, resample: ResampleMode,
-    unscale: bool, nodata: Option<f32>, expression: Option<&str>, body_bytes: &[u8],
+    unscale: bool, nodata: Option<f64>, expression: Option<&str>, body_bytes: &[u8],
 ) -> Result<serde_json::Value, EngineError> {
     let cfg = crate::config::Config::global();
     sample_zarr_points_json(
         store, array_prefix, meta, x_axis, y_axis, geo, band_idx, coord_crs, resample,
-        unscale, nodata, expression, body_bytes, cfg.max_batch_points, cfg.max_batch_blocks,
+        unscale, nodata.map(|v| v as f32), expression, body_bytes, cfg.max_batch_points, cfg.max_batch_blocks,
         EngineError::from,
     ).await
 }
@@ -333,10 +333,10 @@ pub(super) use tiler_analytics::prepare_zarr_profile;
 pub(super) async fn finish_zarr_profile(
     store: &dyn ZarrStore, array_prefix: &str, meta: &ArrayMeta, x_axis: usize, y_axis: usize,
     geo: &ZarrGeo, band_idx: Option<u64>, prof: &DiscretizedProfile, resample: ResampleMode,
-    unscale: bool, nodata: Option<f32>, expression: Option<&str>,
+    unscale: bool, nodata: Option<f64>, expression: Option<&str>,
 ) -> Result<serde_json::Value, EngineError> {
     finish_zarr_profile_json(
         store, array_prefix, meta, x_axis, y_axis, geo, band_idx, prof, resample, unscale,
-        nodata, expression, crate::config::Config::global().max_batch_blocks, EngineError::from,
+        nodata.map(|v| v as f32), expression, crate::config::Config::global().max_batch_blocks, EngineError::from,
     ).await
 }

@@ -84,7 +84,7 @@ pub fn configure_band_source<'a>(
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
     dtype: SampleType,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     selection: &ZarrBandSelection,
 ) -> BandSource<'a> {
     let mut src = wb.as_band_source(refs);
@@ -93,7 +93,7 @@ pub fn configure_band_source<'a>(
             src = src.without_scale_offset();
         }
         if let Some(nd) = effective_zarr_nodata(dtype, nodata) {
-            src = src.with_nodata_override(Some(nd));
+            src = src.with_nodata_override(Some(nd as f32));
         }
     }
     src

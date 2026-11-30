@@ -57,9 +57,11 @@
 
         assert!(parse_nodata_value("nan").unwrap().is_nan());
         for (raw, want) in [
-            ("inf", Some(f32::INFINITY)),
-            ("-inf", Some(f32::NEG_INFINITY)),
+            ("inf", Some(f64::INFINITY)),
+            ("-inf", Some(f64::NEG_INFINITY)),
             ("-9999", Some(-9999.0)),
+            ("4294967295", Some(4294967295.0)),
+            ("16777217", Some(16777217.0)),
             ("bad", None),
         ] {
             assert_eq!(parse_nodata_value(raw), want, "{raw}");

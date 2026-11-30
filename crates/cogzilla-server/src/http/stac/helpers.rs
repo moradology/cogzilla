@@ -67,7 +67,7 @@ pub(super) async fn render_stac_with_plan(
 }
 
 pub(super) async fn resolve_stac_poly(
-    engine: &TileEngine, item: &StacItem, pq: &ParsedQuery, expr_raw: Option<&str>, nodata: Option<f32>, require_pinned: bool,
+    engine: &TileEngine, item: &StacItem, pq: &ParsedQuery, expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
     let names = select_stac_asset_names(item, &pq.assets, expr_raw)?;
     let slot_opts = stac_zarr_slot_opts(pq, &names);
@@ -157,7 +157,7 @@ pub(super) fn check_epochs_intersect_wgs84(
 
 pub(super) async fn resolve_stac_epochs_raw(
     engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery,
-    expr_raw: Option<&str>, nodata: Option<f32>, require_pinned: bool,
+    expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
 ) -> Result<ResolvedStacRaw, EngineError> {
     let items = stac_source.load_epochs(engine).await?;
     if items.len() == 1 {

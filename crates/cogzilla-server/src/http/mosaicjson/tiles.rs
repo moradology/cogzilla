@@ -139,7 +139,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 format: TilerOutputFormat::Raster(treq.format),
                 resample: treq.resample,
                 unscale: pq.unscale,
-                nodata_override: pq.nodata,
+                nodata_override: pq.nodata.map(|v| v as f32),
                 return_mask: pq.return_mask,
                 buffer_px: 0,
                 custom_colormap: None,

@@ -1217,7 +1217,7 @@ struct CogStoreInner {
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
-    nodata_views: DashMap<(u64, u32), Arc<OpenedCog>, ahash::RandomState>,
+    nodata_views: DashMap<(u64, u64), Arc<OpenedCog>, ahash::RandomState>,
     uri_budget: crate::budget::ByteBudget,
     dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
     gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
@@ -1712,19 +1712,20 @@ impl CogStore {
     /// the file's own nodata become valid data. Returns `cog` itself when there is no override or
     /// it matches the file's nodata. The view has its own id, so its decoded blocks are cached
     /// apart from the file's; views are kept per `(cog, nodata)` and dropped in bulk past a bound.
-    pub fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f32>) -> Arc<OpenedCog> {
+    pub fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
         const MAX_NODATA_VIEWS: usize = 256;
         let Some(nd) = nodata else { return cog.clone() };
         // NaN is no data whatever the file says, so a NaN override over no nodata is no change.
-        // The file's value is compared at full precision (`nodata` is its f32 rounding).
+        // The file's value is compared at full f64 precision so large integer nodata overrides
+        // (> 2^24, e.g. UInt32 4294967295 or Int32 16777217) are never rounded to f32.
         let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+            Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
             None => nd.is_nan(),
         };
         if same {
             return cog.clone();
         }
-        let key = (cog.id, if nd.is_nan() { f32::NAN.to_bits() } else { nd.to_bits() });
+        let key = (cog.id, if nd.is_nan() { f64::NAN.to_bits() } else { nd.to_bits() });
         if let Some(v) = self.inner.nodata_views.get(&key) {
             return v.clone();
         }
@@ -1739,10 +1740,10 @@ impl CogStore {
             ifd.mask_ifd.is_some()
                 || cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples).is_some()
         });
-        let sparse_fill = (!fill.is_nan() && fill != f64::from(nd) && !masked).then_some(fill);
+        let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
         let mut index = cog.index.clone();
-        index.nodata = Some(nd);
-        index.nodata_f64 = Some(f64::from(nd));
+        index.nodata = Some(nd as f32);
+        index.nodata_f64 = Some(nd);
         let view = Arc::new(OpenedCog {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,

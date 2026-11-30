@@ -172,7 +172,7 @@ pub async fn fanout_per_asset_stats_native(
     mask: Option<Arc<PolygonMask>>,
     area_weighted: bool,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     ortho: Option<&OrthoOptions>,
     reject_spatial_own_expr: bool,
 ) -> Result<Vec<Option<(usize, Value)>>, TilerError> {
@@ -201,12 +201,12 @@ pub async fn fanout_per_asset_stats_native(
                     let nb = cog.index.full_res().samples_per_pixel as usize;
                     let st = if let Some(ref o) = ortho_i {
                         compute_statistics_with_options_and_ortho(
-                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, nodata, &opts_c, o,
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c, o,
                         )
                         .await?
                     } else {
                         compute_statistics_with_options(
-                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, nodata, &opts_c,
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c,
                         )
                         .await?
                     };

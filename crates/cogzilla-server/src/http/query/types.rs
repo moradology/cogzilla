@@ -78,7 +78,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) webp_quality: Option<f32>,
     pub(in crate::http) jpeg_quality: u8,
     pub(crate) expr_raw: Option<String>,
-    pub(crate) nodata: Option<f32>,
+    pub(crate) nodata: Option<f64>,
     pub(crate) unscale: bool,
     pub(in crate::http) strict: bool,
     pub(in crate::http) return_mask: bool,
@@ -332,16 +332,16 @@ pub(in crate::http) fn parse_bool_encoded(v: &str) -> Option<bool> {
     parse_bool(percent_decode(v).trim())
 }
 
-pub(in crate::http) fn parse_nodata_value(raw: &str) -> Option<f32> {
+pub(in crate::http) fn parse_nodata_value(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("nan") {
-        Some(f32::NAN)
+        Some(f64::NAN)
     } else if trimmed.eq_ignore_ascii_case("inf") || trimmed.eq_ignore_ascii_case("+inf") {
-        Some(f32::INFINITY)
+        Some(f64::INFINITY)
     } else if trimmed.eq_ignore_ascii_case("-inf") {
-        Some(f32::NEG_INFINITY)
+        Some(f64::NEG_INFINITY)
     } else {
-        trimmed.parse::<f32>().ok().filter(|nd| nd.is_finite())
+        trimmed.parse::<f64>().ok().filter(|nd| nd.is_finite())
     }
 }
 

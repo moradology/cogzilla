@@ -39,7 +39,7 @@ pub async fn query_temporal_mosaic_point_native(
     (mx, my): (f64, f64),
     bidx: &[u16],
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     quality_expr: Option<&str>,
 ) -> Result<(Value, Vec<String>), TilerError> {
     let (mode, referenced_epochs) = inspect_temporal_window_expr(expr_raw, windows.len())?;
@@ -76,7 +76,7 @@ pub async fn query_temporal_mosaic_point_native(
                 Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
                 Err(_) => continue,
             };
-            let pt = match query_cog_point_json(ctx, &cog, lon, lat, unscale, nodata, &default_ortho)
+            let pt = match query_cog_point_json(ctx, &cog, lon, lat, unscale, None, &default_ortho)
                 .await
             {
                 Ok(p) => p,
@@ -118,7 +118,7 @@ pub async fn query_temporal_mosaic_point_native(
                     raw_nb_opt = Some(nb);
                     let mut nf = Fold::<f64>::new(method, nb, 1, false);
                     if let Some(nd) = nodata {
-                        nf = nf.absent_as(f64::from(nd));
+                        nf = nf.absent_as(nd);
                     }
                     if let Some(qe) = quality_expr {
                         nf = nf
@@ -207,7 +207,7 @@ pub async fn sample_temporal_mosaic_matrix_native(
     bidx: &[u16],
     resample: ResampleMode,
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     quality_expr: Option<&str>,
     max_batch_blocks: usize,
     ds_m: Option<f64>,
@@ -279,7 +279,7 @@ pub async fn sample_temporal_mosaic_matrix_native(
                 (!bidx.is_empty()).then_some(bidx),
                 resample,
                 unscale,
-                nodata,
+                None,
                 max_batch_blocks,
             )
             .await?;
@@ -314,7 +314,7 @@ pub async fn sample_temporal_mosaic_matrix_native(
         for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
             let mut fold = Fold::<f64>::new(method, raw_nb, 1, false);
             if let Some(nd) = nodata {
-                fold = fold.absent_as(f64::from(nd));
+                fold = fold.absent_as(nd);
             }
             if let Some(qe) = quality_expr {
                 fold = fold

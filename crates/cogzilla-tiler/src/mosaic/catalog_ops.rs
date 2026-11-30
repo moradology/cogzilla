@@ -386,7 +386,7 @@ pub async fn resolve_catalog_from_uri(
 async fn open_scene_cogs(
     store: &CogStore,
     hrefs: &[String],
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut out = Vec::with_capacity(hrefs.len());
     for h in hrefs {
@@ -411,7 +411,7 @@ pub async fn query_mosaic_point_native(
     expr_raw: Option<&str>,
     bidx: &[u16],
     unscale: bool,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
 ) -> Result<Value, TilerError> {
     let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], params, None).await?;
     let mut assets_out = Vec::new();
@@ -432,7 +432,7 @@ pub async fn query_mosaic_point_native(
             }
         };
         let mut pt = if cogs.len() == 1 {
-            match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, nodata, &default_ortho).await {
+            match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, None, &default_ortho).await {
                 Ok(p) => p,
                 Err(TilerError::NotFound(_)) => continue,
                 Err(e) => return Err(e),
@@ -443,7 +443,7 @@ pub async fn query_mosaic_point_native(
             let mut combined_descs = Vec::with_capacity(cogs.len());
             let mut out_of_bounds = false;
             for (bi, cog) in cogs.iter().enumerate() {
-                match query_cog_point_json(ctx, cog, lon, lat, unscale, nodata, &default_ortho).await {
+                match query_cog_point_json(ctx, cog, lon, lat, unscale, None, &default_ortho).await {
                     Ok(p) => {
                         let val = p["values"]
                             .as_array()

@@ -127,7 +127,7 @@ pub(super) async fn mosaic_statistics(
             query, size, opts, cover_scale,
             expression: index_math.or_else(|| query_value(pairs, "expression")),
             single: index_math.is_some() || algorithm.as_ref().is_some_and(BandAlgorithm::float32),
-            algorithm, unscale: pq.unscale, nodata: pq.nodata, mercator,
+            algorithm, unscale: pq.unscale, nodata: pq.nodata.map(|v| v as f32), mercator,
         };
         let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
         let mut out = Vec::with_capacity(features.len());
