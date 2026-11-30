@@ -200,7 +200,7 @@ fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
                 azimuth_deg: 315.0,
                 altitude_deg: 45.0,
                 z_factor: 1.0,
-                blend_intensity: 0.45,
+                blend_intensity: 0.6,
                 multidirectional: false,
                 cast_shadows: false,
                 ambient_svf: 0.0,

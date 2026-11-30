@@ -2,31 +2,53 @@
 
 use cogzilla_raster::SampleType;
 
-use super::{AlgorithmDef, AlgorithmId, AlgorithmKind, OutputDtype, ParamDef, ParamDefault, ParamKind};
+use super::{
+    AlgorithmDef, AlgorithmId, AlgorithmKind, DEFAULT_ALTITUDE_DEG, DEFAULT_AMBIENT_SVF,
+    DEFAULT_AZIMUTH_DEG, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS, DEFAULT_CONTOUR_INCREMENT,
+    DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ, DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER,
+    DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS, DEFAULT_HORIZON_RADIUS,
+    DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
+    DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
+    DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
+    DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
+    DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR, OutputDtype, ParamDef,
+    ParamDefault, ParamKind,
+};
 
-const P_AZIMUTH: ParamDef = ParamDef::int("azimuth", "Azimuth", 45, 0.0, 360.0);
-const P_ALTITUDE: ParamDef = ParamDef::float("angle_altitude", "Angle Altitude", 45.0, -90.0, 90.0);
-const P_BUFFER: ParamDef = ParamDef::int("buffer", "Buffer", 3, 0.0, 99.0);
+const P_AZIMUTH: ParamDef = ParamDef::int("azimuth", "Azimuth", DEFAULT_TITILER_AZIMUTH_DEG, 0.0, 360.0);
+const P_ALTITUDE: ParamDef = ParamDef::float("angle_altitude", "Angle Altitude", DEFAULT_ALTITUDE_DEG, -90.0, 90.0);
+const P_BUFFER: ParamDef = ParamDef::int("buffer", "Buffer", DEFAULT_DEM_BUFFER as i64, 0.0, 99.0);
 const P_BUFFER_EDGE: ParamDef = P_BUFFER.desc("Buffer size for edge effects");
-const P_Z: ParamDef = ParamDef::float("z_exaggeration", "Z Exaggeration", 1.0, 1e-6, 1_000_000.0);
+const P_Z: ParamDef = ParamDef::float("z_exaggeration", "Z Exaggeration", DEFAULT_Z_FACTOR, 1e-6, 1_000_000.0);
 const P_RADIUS_HORIZON: ParamDef =
-    ParamDef::int("radius", "Radius", 32, 8.0, 64.0).desc("Horizon search radius in output pixels (8..=64)");
+    ParamDef::int("radius", "Radius", DEFAULT_HORIZON_RADIUS as i64, 8.0, 64.0)
+        .desc("Horizon search radius in output pixels (8..=64)");
 const P_DIRECTIONS: ParamDef =
-    ParamDef::int("directions", "Directions", 8, 4.0, 32.0).desc("Number of evenly spaced horizon azimuths (4..=32)");
+    ParamDef::int("directions", "Directions", DEFAULT_DIRECTIONS as i64, 4.0, 32.0)
+        .desc("Number of evenly spaced horizon azimuths (4..=32)");
 const P_NODATA_HEIGHT: ParamDef = ParamDef::opt_float("nodata_height", "Nodata Height", -99_999.0, 99_999.0);
 
 const SPECKLE_PARAMS: &[ParamDef] = &[
-    ParamDef::new("window", "Window Size", ParamKind::OddInt, ParamDefault::Int(7), 3.0, 15.0)
-        .desc("Odd local window width in pixels (3..=15)."),
-    ParamDef::float("looks", "Number of Looks", 1.0, 0.25, 256.0).desc("Equivalent number of looks (ENL) >= 0.25."),
-    ParamDef::bool_param("to_db", "Convert to dB", false)
+    ParamDef::new(
+        "window",
+        "Window Size",
+        ParamKind::OddInt,
+        ParamDefault::Int(DEFAULT_SPECKLE_WINDOW as i64),
+        3.0,
+        15.0,
+    )
+    .desc("Odd local window width in pixels (3..=15)."),
+    ParamDef::float("looks", "Number of Looks", DEFAULT_SPECKLE_LOOKS, 0.25, 256.0)
+        .desc("Equivalent number of looks (ENL) >= 0.25."),
+    ParamDef::bool_param("to_db", "Convert to dB", DEFAULT_SPECKLE_TO_DB)
         .desc("Apply 10*log10 decibel conversion after filtering in linear power."),
 ];
 
 const HILLSHADE_PARAMS: &[ParamDef] = &[P_AZIMUTH, P_ALTITUDE, P_BUFFER, P_Z];
 
 const MULTIDIRECTIONAL_HILLSHADE_PARAMS: &[ParamDef] = &[
-    ParamDef::float("altitude", "Altitude", 30.0, 0.0, 90.0).desc("Solar elevation angle in degrees [0, 90]."),
+    ParamDef::float("altitude", "Altitude", DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, 0.0, 90.0)
+        .desc("Solar elevation angle in degrees [0, 90]."),
     P_BUFFER,
     P_Z,
 ];
@@ -35,22 +57,22 @@ const SHADED_RELIEF_PARAMS: &[ParamDef] = &[
     P_AZIMUTH,
     P_ALTITUDE,
     P_Z,
-    ParamDef::float("blend_intensity", "Blend Intensity", 0.6, 0.0, 1.0)
+    ParamDef::float("blend_intensity", "Blend Intensity", DEFAULT_BLEND_INTENSITY, 0.0, 1.0)
         .desc("Hillshade lightness modulation strength in [0, 1]."),
-    ParamDef::bool_param("multidirectional", "Multidirectional", false)
+    ParamDef::bool_param("multidirectional", "Multidirectional", DEFAULT_MULTIDIRECTIONAL)
         .desc("Use 4-azimuth aspect-weighted hillshading instead of single azimuth."),
-    ParamDef::float("minz", "Min Elevation", 0.0, -12000.0, 10000.0)
+    ParamDef::float("minz", "Min Elevation", DEFAULT_SHADED_RELIEF_MINZ, -12000.0, 10000.0)
         .desc("Fallback lower elevation bound when ?rescale= is not set."),
-    ParamDef::float("maxz", "Max Elevation", 4000.0, -12000.0, 10000.0)
+    ParamDef::float("maxz", "Max Elevation", DEFAULT_SHADED_RELIEF_MAXZ, -12000.0, 10000.0)
         .desc("Fallback upper elevation bound when ?rescale= is not set."),
     P_BUFFER,
-    ParamDef::bool_param("cast_shadows", "Cast Shadows", false)
+    ParamDef::bool_param("cast_shadows", "Cast Shadows", DEFAULT_CAST_SHADOWS)
         .desc("Enable ray-marched solar cast shadows and self-shadowing."),
-    ParamDef::float("ambient_svf", "Ambient SVF", 0.0, 0.0, 1.0)
+    ParamDef::float("ambient_svf", "Ambient SVF", DEFAULT_AMBIENT_SVF, 0.0, 1.0)
         .desc("Sky-View Factor ambient occlusion strength in [0, 1]."),
-    ParamDef::int("shadow_radius", "Shadow Radius", 32, 8.0, 64.0)
+    ParamDef::int("shadow_radius", "Shadow Radius", DEFAULT_SHADOW_RADIUS as i64, 8.0, 64.0)
         .desc("Horizon ray-march radius in output pixels (8..=64) when shadows or ambient SVF are enabled."),
-    ParamDef::float("penumbra_deg", "Solar Penumbra (deg)", 0.53, 0.0, 10.0)
+    ParamDef::float("penumbra_deg", "Solar Penumbra (deg)", DEFAULT_PENUMBRA_DEG, 0.0, 10.0)
         .desc("Solar angular diameter in degrees for soft shadow penumbra (0 = hard, 0.53 = solar disk)."),
 ];
 
@@ -64,15 +86,17 @@ const CURVATURE_PARAMS: &[ParamDef] = &[
     P_Z,
 ];
 
-const NORMALIZE_DEM_PARAMS: &[ParamDef] = &[ParamDef::bool_param("normalize", "Normalize by Pixel Size", false)
-    .desc("Divide output by ground pixel spacing (dx) for zoom-invariant dimensionless relief")];
+const NORMALIZE_DEM_PARAMS: &[ParamDef] = &[
+    ParamDef::bool_param("normalize", "Normalize by Pixel Size", DEFAULT_DEM_NORMALIZE)
+        .desc("Divide output by ground pixel spacing (dx) for zoom-invariant dimensionless relief"),
+];
 
 const TPI_PARAMS: &[ParamDef] = &[
-    ParamDef::int("radius", "Radius", 1, 1.0, 32.0)
+    ParamDef::int("radius", "Radius", DEFAULT_TPI_RADIUS as i64, 1.0, 32.0)
         .desc("Window radius in pixels (1 = 3x3 GDAL TPI; 2..=32 = multi-scale TPI)"),
     ParamDef::opt_float("radius_m", "Radius (metres)", 1.0, 100_000.0)
         .desc("World-space window radius in metres (overrides pixel radius via round(radius_m / dx).clamp(1, 32))"),
-    ParamDef::bool_param("normalize", "Normalize by Window Radius", false)
+    ParamDef::bool_param("normalize", "Normalize by Window Radius", DEFAULT_DEM_NORMALIZE)
         .desc("Divide TPI by effective window radius in metres (radius * dx) for zoom-invariant prominence"),
 ];
 
@@ -88,28 +112,36 @@ const OPENNESS_PARAMS: &[ParamDef] = &[
 ];
 
 const SHADOWS_PARAMS: &[ParamDef] = &[
-    ParamDef::float("azimuth", "Solar Azimuth (deg)", 315.0, 0.0, 360.0)
+    ParamDef::float("azimuth", "Solar Azimuth (deg)", DEFAULT_AZIMUTH_DEG, 0.0, 360.0)
         .desc("Compass solar azimuth in degrees clockwise from North (0=N, 90=E, 180=S, 270=W, 315=NW)"),
-    ParamDef::float("altitude", "Solar Altitude (deg)", 25.0, 0.0, 90.0)
+    ParamDef::float("altitude", "Solar Altitude (deg)", DEFAULT_SHADOWS_ALTITUDE_DEG, 0.0, 90.0)
         .desc("Solar elevation angle above horizon in degrees [0, 90]"),
-    ParamDef::int("radius", "Radius", 32, 8.0, 64.0).desc("Ray-march search radius in output pixels (8..=64)"),
+    ParamDef::int("radius", "Radius", DEFAULT_HORIZON_RADIUS as i64, 8.0, 64.0)
+        .desc("Ray-march search radius in output pixels (8..=64)"),
     P_Z,
-    ParamDef::float("penumbra_deg", "Solar Penumbra (deg)", 0.53, 0.0, 10.0)
+    ParamDef::float("penumbra_deg", "Solar Penumbra (deg)", DEFAULT_PENUMBRA_DEG, 0.0, 10.0)
         .desc("Solar angular diameter in degrees for soft penumbra (0 = crisp edge, 0.53 = solar disk)"),
 ];
 
 const TERRARIUM_PARAMS: &[ParamDef] = &[P_NODATA_HEIGHT];
 const TERRAINRGB_PARAMS: &[ParamDef] = &[
-    ParamDef::float("interval", "Interval", 0.1, 0.0, 1.0),
-    ParamDef::float("baseval", "Baseval", -10_000.0, -99_999.0, 99_999.0),
+    ParamDef::float("interval", "Interval", DEFAULT_TERRAINRGB_INTERVAL, 0.0, 1.0),
+    ParamDef::float("baseval", "Baseval", DEFAULT_TERRAINRGB_BASEVAL, -99_999.0, 99_999.0),
     P_NODATA_HEIGHT,
 ];
 
 const CONTOURS_PARAMS: &[ParamDef] = &[
-    ParamDef::new("increment", "Increment", ParamKind::FloatSchemaInt, ParamDefault::Int(35), 0.0, 999.0),
-    ParamDef::int("thickness", "Thickness", 1, 0.0, 10.0),
-    ParamDef::int("minz", "Minz", -12_000, -99_999.0, 99_999.0),
-    ParamDef::int("maxz", "Maxz", 8_000, -99_999.0, 99_999.0),
+    ParamDef::new(
+        "increment",
+        "Increment",
+        ParamKind::FloatSchemaInt,
+        ParamDefault::Int(DEFAULT_CONTOUR_INCREMENT as i64),
+        0.0,
+        999.0,
+    ),
+    ParamDef::int("thickness", "Thickness", DEFAULT_CONTOUR_THICKNESS as i64, 0.0, 10.0),
+    ParamDef::int("minz", "Minz", DEFAULT_CONTOUR_MINZ as i64, -99_999.0, 99_999.0),
+    ParamDef::int("maxz", "Maxz", DEFAULT_CONTOUR_MAXZ as i64, -99_999.0, 99_999.0),
 ];
 
 const LUPTON_PARAMS: &[ParamDef] = &[

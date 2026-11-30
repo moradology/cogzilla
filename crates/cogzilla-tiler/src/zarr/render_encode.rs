@@ -518,7 +518,7 @@ pub fn encode_zarr_plane_with_halo_typed(
                     .iter()
                     .map(|&v| {
                         if v.is_finite() {
-                            if v >= threshold { 255.0 } else { 0.0 }
+                            if v > threshold { 255.0 } else { 0.0 }
                         } else {
                             f32::NAN
                         }

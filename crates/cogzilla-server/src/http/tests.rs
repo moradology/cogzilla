@@ -967,3 +967,65 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
 
     for p in [&tmp_cog, &tmp_b04, &tmp_scl, &tmp_stac] { let _ = std::fs::remove_file(p); }
 }
+
+#[test]
+fn parsed_query_dem_params_registry_and_band_algorithm_defaults_agree_919() {
+    use cogzilla_tiler::algorithms::{
+        DEFAULT_BITONAL_THRESHOLD, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
+        DEFAULT_SPECKLE_WINDOW, DemParams, ParamDefault, lookup_algorithm,
+    };
+    use cogzilla_tiler::pgstac_ops::BandAlgorithm;
+
+    let pq = parse_query(None);
+    let dp = DemParams::default();
+    assert_eq!(pq.azimuth, dp.azimuth);
+    assert_eq!(pq.azimuth_param, dp.azimuth_param);
+    assert_eq!(pq.altitude, dp.altitude);
+    assert_eq!(pq.z_factor, dp.z_factor);
+    assert_eq!(pq.blend_intensity, dp.blend_intensity);
+    assert_eq!(pq.multidirectional, dp.multidirectional);
+    assert_eq!(pq.curvature_kind, dp.curvature_kind);
+    assert_eq!(pq.openness_kind, dp.openness_kind);
+    assert_eq!(pq.radius, dp.radius);
+    assert_eq!(pq.tpi_radius_m, dp.tpi_radius_m);
+    assert_eq!(pq.dem_normalize, dp.dem_normalize);
+    assert_eq!(pq.directions, dp.directions);
+    assert_eq!(pq.penumbra_deg, dp.penumbra_deg);
+    assert_eq!(pq.cast_shadows, dp.cast_shadows);
+    assert_eq!(pq.ambient_svf, dp.ambient_svf);
+    assert_eq!(pq.shadow_radius, dp.shadow_radius);
+    assert_eq!(pq.contour_increment, dp.contour_increment);
+    assert_eq!(pq.contour_thickness, dp.contour_thickness);
+    assert_eq!(pq.contour_minz, dp.contour_minz);
+    assert_eq!(pq.contour_maxz, dp.contour_maxz);
+    assert_eq!(pq.minz_opt, dp.minz_opt);
+    assert_eq!(pq.maxz_opt, dp.maxz_opt);
+    assert_eq!(pq.threshold, DEFAULT_BITONAL_THRESHOLD as f32);
+    assert_eq!(pq.speckle_window, DEFAULT_SPECKLE_WINDOW);
+    assert_eq!(pq.speckle_looks, DEFAULT_SPECKLE_LOOKS as f32);
+    assert_eq!(pq.speckle_to_db, DEFAULT_SPECKLE_TO_DB);
+
+    let empty = serde_json::Map::new();
+    let sr_def = lookup_algorithm("shaded_relief").unwrap();
+    let BandAlgorithm::ShadedRelief { blend_intensity, shadow_radius, penumbra_deg, .. } =
+        BandAlgorithm::from_checked_params(sr_def, &empty).unwrap().unwrap()
+    else { panic!("expected ShadedRelief") };
+    assert_eq!(pq.blend_intensity, blend_intensity as f32);
+    assert_eq!(usize::from(pq.shadow_radius), shadow_radius);
+    assert_eq!(pq.penumbra_deg, penumbra_deg as f32);
+
+    let svf_def = lookup_algorithm("svf").unwrap();
+    let ParamDefault::Int(reg_dirs) = svf_def.params.iter().find(|p| p.name == "directions").unwrap().default else {
+        panic!("expected int default for svf.directions");
+    };
+    assert_eq!(i64::from(pq.directions), reg_dirs);
+
+    let c_def = lookup_algorithm("contours").unwrap();
+    let BandAlgorithm::Contours { increment, thickness, minz, maxz } =
+        BandAlgorithm::from_checked_params(c_def, &empty).unwrap().unwrap()
+    else { panic!("expected Contours") };
+    assert_eq!(pq.contour_increment, increment as f32);
+    assert_eq!(pq.contour_thickness, thickness as u32);
+    assert_eq!(pq.contour_minz, minz as f32);
+    assert_eq!(pq.contour_maxz, maxz as f32);
+}
