@@ -336,8 +336,13 @@ impl DynamicCredsCache {
                 return Some(creds);
             }
 
+        const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
+        eprintln!(
+            "cogzilla-io: warning: AWS dynamic credential lookup failed (ECS/web-identity/IMDSv2); backing off for {}s",
+            CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+        );
         *self.cached.write() = Some(CachedDynamicCreds::Unavailable(
-            Instant::now() + Duration::from_secs(60),
+            Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
         ));
         None
     }
@@ -637,12 +642,19 @@ pub(crate) fn parse_iso8601_utc_epoch(s: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
-/// Global lock-free cache mapping `bucket -> discovered AWS region` (populated automatically
-/// whenever S3 returns `301` or `400` with `x-amz-bucket-region`).
+/// Global lock-free cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
+/// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
 pub fn bucket_region_cache() -> &'static DashMap<String, String, ahash::RandomState> {
     static CACHE: std::sync::OnceLock<DashMap<String, String, ahash::RandomState>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
+}
+
+fn bucket_region_cache_key(cfg: &S3Config, bucket: &str) -> String {
+    match cfg.endpoint_url.as_deref() {
+        Some(ep) => format!("{ep}\0{bucket}"),
+        None => bucket.to_string(),
+    }
 }
 
 /// RFC 3986 URI-encode an S3 path for SigV4 `canonical_uri` (preserving `/`, encoding spaces,
@@ -991,8 +1003,9 @@ pub async fn list_s3_prefix(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
 ) -> Result<Vec<String>, IoError> {
+    let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
-        .get(bucket)
+        .get(&region_key)
         .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
     let capped = max_keys.clamp(1, 1000);
@@ -1078,7 +1091,7 @@ pub async fn list_s3_prefix(
                 .and_then(|v| v.to_str().ok())
                 .filter(|r| is_valid_aws_region(r) && *r != region)
         {
-            bucket_region_cache().insert(bucket.to_string(), new_region.to_string());
+            bucket_region_cache().insert(region_key.clone(), new_region.to_string());
             region = new_region.to_string();
             continue;
         }
@@ -1123,8 +1136,9 @@ async fn fetch_s3_inner(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+    let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
-        .get(bucket)
+        .get(&region_key)
         .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
 
@@ -1301,7 +1315,7 @@ async fn fetch_s3_inner(
             {
                 let cache = bucket_region_cache();
                 if cache.len() < 4096 {
-                    cache.insert(bucket.to_string(), discovered.clone());
+                    cache.insert(region_key.clone(), discovered.clone());
                 }
                 region = discovered;
                 region_redirected = true;

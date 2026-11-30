@@ -44,6 +44,9 @@ pub enum PmTilesFreshness {
 }
 
 pub struct OpenedPmTiles {
+    /// Owning [`cogzilla_io::CogStore::store_id`] so distinct stores/contexts never share
+    /// each other's HTTP client, credentials, limiter, metrics, or cached private payloads.
+    pub store_id: u64,
     pub url: String,
     pub source: CogSource,
     pub header: PmTilesHeader,
@@ -57,11 +60,19 @@ pub struct OpenedPmTiles {
 
 impl OpenedPmTiles {
     pub async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
-        Ok(self
+        match self
             .source
             .fetch_range_with_meta(start, end, self.remote_validator.as_ref())
-            .await?
-            .bytes)
+            .await
+        {
+            Ok(resp) => Ok(resp.bytes),
+            Err(e) => {
+                if matches!(e.root(), IoError::SourceChanged { .. }) {
+                    pmtiles_archive_cache().remove_entry(self.store_id, &self.url);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub async fn metadata(&self) -> Result<Arc<PmTilesMetadata>, TilerError> {
@@ -111,6 +122,10 @@ impl Default for PmTilesArchiveCache {
     }
 }
 
+pub(crate) fn archive_cache_key(store_id: u64, url: &str) -> String {
+    format!("{store_id}\0{url}")
+}
+
 impl PmTilesArchiveCache {
     pub fn new() -> Self {
         Self {
@@ -133,16 +148,32 @@ impl PmTilesArchiveCache {
         self.inflight.clear();
     }
 
-    pub(crate) fn acquire_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn get_entry(&self, store_id: u64, url: &str) -> Option<Arc<OpenedPmTiles>> {
+        let key = archive_cache_key(store_id, url);
+        self.map.get(&key).map(|e| Arc::clone(e.value()))
+    }
+
+    pub(crate) fn remove_entry(&self, store_id: u64, url: &str) {
+        let key = archive_cache_key(store_id, url);
+        self.map.remove(&key);
+    }
+
+    pub(crate) fn acquire_lock(&self, store_id: u64, url: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.inflight
-            .entry(url.to_string())
+            .entry(archive_cache_key(store_id, url))
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    pub(crate) fn release_lock(&self, url: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+    pub(crate) fn release_lock(
+        &self,
+        store_id: u64,
+        url: &str,
+        lock: &Arc<tokio::sync::Mutex<()>>,
+    ) {
+        let key = archive_cache_key(store_id, url);
         self.inflight
-            .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+            .remove_if(&key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
     }
 
     pub(crate) fn touch(&self, entry: &OpenedPmTiles) {
@@ -339,7 +370,7 @@ pub async fn is_cached_archive_fresh(
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    pmtiles_archive_cache().map.remove(&entry.url);
+                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
                     return Err(TilerError::NotFound(entry.url.clone()));
                 }
                 Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
@@ -348,7 +379,7 @@ pub async fn is_cached_archive_fresh(
                 && meta.modified().ok() == *mtime
                 && file_inode(&meta) == *inode;
             if !unchanged {
-                pmtiles_archive_cache().map.remove(&entry.url);
+                pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
             }
             Ok(unchanged)
         }
@@ -375,7 +406,7 @@ pub async fn is_cached_archive_fresh(
                 return Ok(true);
             }
             if validator.etag.is_none() && validator.last_modified.is_none() {
-                pmtiles_archive_cache().map.remove(&entry.url);
+                pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
                 return Ok(false);
             }
             match entry.source.revalidate_remote(validator).await {
@@ -384,11 +415,11 @@ pub async fn is_cached_archive_fresh(
                     Ok(true)
                 }
                 Ok(false) => {
-                    pmtiles_archive_cache().map.remove(&entry.url);
+                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
                     Ok(false)
                 }
                 Err(e) => {
-                    pmtiles_archive_cache().map.remove(&entry.url);
+                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
                     Err(TilerError::Io(e))
                 }
             }

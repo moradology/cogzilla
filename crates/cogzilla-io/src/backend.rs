@@ -14,8 +14,8 @@ use thiserror::Error;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_range, fetch_gcs_range,
-    parse_azure_uri, parse_gcs_uri,
+    AzureConfig, AzureTarget, AzureTokenCache, GcsConfig, GcsTokenCache,
+    fetch_azure_range_with_cache, fetch_gcs_range, parse_azure_uri, parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::AimdLimiter;
@@ -150,6 +150,7 @@ pub enum CogSource {
         target: AzureTarget,
         client: reqwest::Client,
         cfg: AzureConfig,
+        token_cache: Arc<AzureTokenCache>,
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
     },
@@ -261,20 +262,6 @@ pub fn coalesce_ranges(
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) fn shared_dynamic_creds() -> Arc<DynamicCredsCache> {
-    static CREDS: std::sync::OnceLock<Arc<DynamicCredsCache>> = std::sync::OnceLock::new();
-    CREDS
-        .get_or_init(|| Arc::new(DynamicCredsCache::default()))
-        .clone()
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(crate) fn shared_gcs_token_cache() -> Arc<GcsTokenCache> {
-    static CACHE: std::sync::OnceLock<Arc<GcsTokenCache>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Arc::new(GcsTokenCache::default())).clone()
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogSource {
     pub fn open_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = File::open(path)?;
@@ -301,6 +288,29 @@ impl CogSource {
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
     ) -> Result<Self, IoError> {
+        Self::open_remote_with_caches(
+            uri,
+            client,
+            s3_cfg,
+            metrics,
+            limiter,
+            Arc::new(DynamicCredsCache::default()),
+            Arc::new(GcsTokenCache::default()),
+            Arc::new(AzureTokenCache::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_remote_with_caches(
+        uri: &str,
+        client: reqwest::Client,
+        s3_cfg: Option<S3Config>,
+        metrics: Arc<IoMetrics>,
+        limiter: Arc<AimdLimiter>,
+        dynamic_creds: Arc<DynamicCredsCache>,
+        gcs_token_cache: Arc<GcsTokenCache>,
+        azure_token_cache: Arc<AzureTokenCache>,
+    ) -> Result<Self, IoError> {
         if let Some((bucket, key)) = parse_s3_uri(uri) {
             let cfg = s3_cfg.unwrap_or_else(S3Config::from_env_full);
             Ok(Self::RemoteS3 {
@@ -308,7 +318,7 @@ impl CogSource {
                 key: key.to_string(),
                 client,
                 s3_cfg: cfg,
-                dynamic_creds: shared_dynamic_creds(),
+                dynamic_creds,
                 metrics,
                 limiter,
             })
@@ -320,7 +330,7 @@ impl CogSource {
                 key: key.to_string(),
                 client,
                 cfg: GcsConfig::from_env(),
-                token_cache: shared_gcs_token_cache(),
+                token_cache: gcs_token_cache,
                 metrics,
                 limiter,
             })
@@ -331,6 +341,7 @@ impl CogSource {
                 target,
                 client,
                 cfg: AzureConfig::from_env(),
+                token_cache: azure_token_cache,
                 metrics,
                 limiter,
             })
@@ -489,11 +500,21 @@ impl CogSource {
                 target,
                 client,
                 cfg,
+                token_cache,
                 metrics,
                 limiter,
             } => {
-                let bytes =
-                    fetch_azure_range(client, target, cfg, start, end, metrics, limiter).await?;
+                let bytes = fetch_azure_range_with_cache(
+                    client,
+                    target,
+                    cfg,
+                    token_cache,
+                    start,
+                    end,
+                    metrics,
+                    limiter,
+                )
+                .await?;
                 Ok(RangeResponse {
                     bytes,
                     etag: None,
@@ -630,13 +651,15 @@ impl CogSource {
                 target,
                 client,
                 cfg,
+                token_cache,
                 metrics,
                 limiter,
             } => {
-                let res = crate::cloud::fetch_azure_suffix_with_size(
+                let res = crate::cloud::fetch_azure_suffix_with_size_with_cache(
                     client,
                     target,
                     cfg,
+                    token_cache,
                     suffix_bytes,
                     metrics,
                     limiter,
@@ -718,9 +741,20 @@ impl CogSource {
                 target,
                 client,
                 cfg,
+                token_cache,
                 metrics,
                 limiter,
-            } => crate::cloud::fetch_azure_size(client, target, cfg, metrics, limiter).await,
+            } => {
+                crate::cloud::fetch_azure_size_with_cache(
+                    client,
+                    target,
+                    cfg,
+                    token_cache,
+                    metrics,
+                    limiter,
+                )
+                .await
+            }
         }
     }
 
