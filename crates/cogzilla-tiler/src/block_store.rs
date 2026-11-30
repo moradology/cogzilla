@@ -115,12 +115,12 @@ pub async fn generic_sample_coarse_blocks<S: ByteStore>(
 /// Block-level COG storage seam extending [`ByteStore`].
 ///
 /// Generic stores (`MemoryByteStore`, `FetchByteStore`, `CogSource`) use the default
-/// `ByteStore`-based implementations; [`cogzilla_io::CogStore`] overrides every method to
+/// `ByteStore`-based implementations; `cogzilla_io::CogStore` overrides every method to
 /// hit its tuned native sync-mmap, coalescer, tier-2 disk cache, and singleflight LRU paths
 /// with 0% latency regression.
 pub trait CogBlockStore: ByteStore {
     /// Returns `true` when this store maintains its own opened-COG cache with freshness /
-    /// invalidation tracking (such as [`cogzilla_io::CogStore`]). When `true`,
+    /// invalidation tracking (such as `cogzilla_io::CogStore`). When `true`,
     /// `TilerContext::open_cog` delegates directly to `self.open_cog` instead of caching
     /// handles in `TilerContext::cog_cache` (preventing stale handles across file
     /// replacements or `max_open_uris` eviction).

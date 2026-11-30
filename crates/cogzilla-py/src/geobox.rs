@@ -2,7 +2,7 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
-use cogzilla_tiler::zonal_ext::parse_crs_identifier;
+use cogzilla_tiler::parse_crs_identifier;
 use cogzilla_tms::{ALL_TMS, GeoBox, TmsDef, lookup_tms};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

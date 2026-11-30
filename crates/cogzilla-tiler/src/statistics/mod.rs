@@ -17,7 +17,7 @@ use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::helpers::native_bbox_dims_in_crs;
 
 use self::cpu::{StatsTiles, compute_statistics_cpu};
@@ -38,7 +38,7 @@ pub async fn compute_statistics<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     unscale: bool,
     nodata_override: Option<f32>,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     compute_statistics_with_options(
         engine,
         cog,
@@ -59,7 +59,7 @@ pub async fn compute_statistics_with_options<S: CogBlockStore>(
     unscale: bool,
     nodata_override: Option<f32>,
     opts: &StatsOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     compute_statistics_with_options_and_ortho(
         engine,
         cog,
@@ -83,12 +83,12 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     nodata_override: Option<f32>,
     opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     if let Some(ref bidx) = opts.bidx {
         let count = cog.index.full_res().samples_per_pixel;
         for &b in bidx {
             if b == 0 || b > count {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "band {b} out of range (dataset has {count} bands)"
                 )));
             }
@@ -99,7 +99,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         for (_, prog) in exprs {
             for &b in &prog.used_bands {
                 if b == 0 || b > count {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "expression references band {b} out of range (dataset has {count} bands)"
                     )));
                 }
@@ -258,7 +258,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     .await
                     {
                         Ok(b) => b,
-                        Err(EngineError::NotFound(_)) => Bytes::new(),
+                        Err(TilerError::NotFound(_)) => Bytes::new(),
                         Err(e) => return Err(e),
                     };
                     let mut pixels: Vec<f32> = raw
@@ -315,7 +315,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     .await
                     {
                         Ok(b) => b,
-                        Err(EngineError::NotFound(_)) => Bytes::new(),
+                        Err(TilerError::NotFound(_)) => Bytes::new(),
                         Err(e) => return Err(e),
                     };
                     for (ci, &b1) in chunk.iter().enumerate() {
@@ -412,7 +412,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .await
                 {
                     Ok(v) => v,
-                    Err(EngineError::NotFound(_)) => {
+                    Err(TilerError::NotFound(_)) => {
                         compute_f32_band_stats_with_context(engine, &[], desc, &expr_opts)
                     }
                     Err(e) => return Err(e),
@@ -469,7 +469,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .await
                 {
                     Ok(v) => v,
-                    Err(EngineError::NotFound(_)) => {
+                    Err(TilerError::NotFound(_)) => {
                         compute_f32_band_stats_with_context(engine, &[], &desc, &band_opts)
                     }
                     Err(e) => return Err(e),
@@ -500,7 +500,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             .await
             {
                 Ok(b) => b,
-                Err(EngineError::NotFound(_)) => Bytes::new(),
+                Err(TilerError::NotFound(_)) => Bytes::new(),
                 Err(e) => return Err(e),
             };
             for (ci, &b1) in chunk.iter().enumerate() {
@@ -660,7 +660,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         if let Some(pm) = poly_mask {
             pm.check_work_budget(poly_win_pixels)?;
             if n_tiles > MAX_STATS_MASK_TILES {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "statistics IFD tile count ({n_tiles}) exceeds polygon mask limit ({MAX_STATS_MASK_TILES})"
                 )));
             }
@@ -668,7 +668,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 let ifd = ifd.clone();
                 let crs = crs.clone();
                 let pm = pm.clone();
-                move || -> Result<(Option<Vec<Option<Vec<u8>>>>, usize), EngineError> {
+                move || -> Result<(Option<Vec<Option<Vec<u8>>>>, usize), TilerError> {
                     let mut masks = Vec::with_capacity(n_tiles);
                     let mut inside_total = 0usize;
                     let mut active_blocks = 0usize;
@@ -713,7 +713,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                             if let Some((bits, inside)) = built {
                                 active_blocks += 1;
                                 if active_blocks > MAX_STATS_BLOCKS {
-                                    return Err(EngineError::BadRequest(format!(
+                                    return Err(TilerError::BadRequest(format!(
                                         "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
                                     )));
                                 }
@@ -756,7 +756,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         }
                     active_blocks += 1;
                     if active_blocks > MAX_STATS_BLOCKS {
-                        return Err(EngineError::BadRequest(format!(
+                        return Err(TilerError::BadRequest(format!(
                             "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
                         )));
                     }
@@ -825,7 +825,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                             }
                         active_blocks += 1;
                         if active_blocks > MAX_STATS_BLOCKS {
-                            return Err(EngineError::BadRequest(format!(
+                            return Err(TilerError::BadRequest(format!(
                                 "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
                             )));
                         }

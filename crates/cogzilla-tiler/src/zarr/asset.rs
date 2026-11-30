@@ -35,7 +35,7 @@ use super::store_adapter::{
 };
 use super::zonal::compute_zarr_mask_stats_for_asset;
 
-/// Options controlling [`TilerContext::open_zarr`] and [`ZarrReader::open`].
+/// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
 #[derive(Debug, Clone)]
 pub struct ZarrOpenOpts {
     pub icechunk_ref: IcechunkRef,
@@ -75,7 +75,7 @@ impl ZarrOpenOpts {
     }
 }
 
-/// Contiguous `(T, C, H, W)` spatiotemporal raster cube returned by [`ZarrReader::read_cube`].
+/// Contiguous `(T, C, H, W)` spatiotemporal raster cube returned by [`crate::ZarrReader::read_cube`].
 #[derive(Debug)]
 pub struct TemporalRasterCube {
     pub geobox: GeoBox,

@@ -14,13 +14,10 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
-use cogzilla_tiler::algorithms::{
-    ALGORITHMS, AlgorithmId, AlgorithmKind, DemParams, resolve_dem_spec,
-};
 use cogzilla_tiler::{
-    BandSelection, CogReader, ContourExtractSpec, DatasetReader, DatasetStatsOpts, PointOpts,
-    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, TilerContext,
-    TilerOutputFormat, VectorExtractMode,
+    ALGORITHMS, AlgorithmId, AlgorithmKind, BandSelection, CogReader, ContourExtractSpec,
+    DatasetReader, DatasetStatsOpts, DemParams, PointOpts, RasterPlanes, RasterStorage, ReadOpts,
+    RenderPlan, RenderStyle, TilerContext, TilerOutputFormat, VectorExtractMode, resolve_dem_spec,
 };
 
 /// Synthesize a 3-band 32×32 Float32 GeoTIFF in WGS84 (`[-10, 40, -9, 41]`) in memory.

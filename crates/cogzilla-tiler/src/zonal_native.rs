@@ -17,7 +17,7 @@ use cogzilla_zonal::{
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{EngineStats, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
 
 /// Maximum pixel count admitted for a single native exact-statistics window (`4096 × 4096`).
@@ -99,7 +99,7 @@ impl TileWindow {
         cog: &Arc<OpenedCog>,
         ifd_idx: usize,
         sel_bands: &[u16],
-    ) -> Result<(Vec<Option<Arc<DecodedTile>>>, bool), EngineError> {
+    ) -> Result<(Vec<Option<Arc<DecodedTile>>>, bool), TilerError> {
         let ifd = &cog.index.ifds[ifd_idx];
         let is_planar = matches!(ifd.planar_config, PlanarConfig::Planar);
         let indices = if is_planar {
@@ -433,7 +433,7 @@ pub(crate) fn admit_exact_window(
     opts: &StatsOptions,
     caps: ExactWindowCaps,
     validate: impl Fn(usize) -> bool,
-) -> Result<ExactWindowAdmission, EngineError> {
+) -> Result<ExactWindowAdmission, TilerError> {
     if ifds.is_empty() || !validate(0) {
         return Ok(ExactWindowAdmission::FallbackToResampled);
     }
@@ -468,7 +468,7 @@ pub(crate) fn admit_exact_window(
     let win = TileWindow::from_proj(&ifds[ifd_idx], &proj);
     if win.n_px > MAX_EXACT_WINDOW_PX {
         let win_h = proj.r1 - proj.r0;
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "polygon window ({}x{win_h} = {} px) exceeds maximum exact statistics window ({MAX_EXACT_WINDOW_PX} px); pass max_size to downsample",
             win.win_w, win.n_px
         )));
@@ -476,7 +476,7 @@ pub(crate) fn admit_exact_window(
     if let Some(mult) = caps.block_multiplier {
         let total_blocks = mult.saturating_mul(win.blocks_x.saturating_mul(win.blocks_y));
         if total_blocks > MAX_EXACT_BLOCKS {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "polygon window requires {total_blocks} blocks (max {MAX_EXACT_BLOCKS}); pass max_size to downsample"
             )));
         }
@@ -484,7 +484,7 @@ pub(crate) fn admit_exact_window(
     if let Some(bands) = caps.retained_bands {
         let total_samples = win.n_px.saturating_mul(bands);
         if total_samples > MAX_EXACT_TOTAL_SAMPLES {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "polygon window requires {total_samples} band-samples across {bands} bands (max {MAX_EXACT_TOTAL_SAMPLES}); pass bidx or max_size to narrow"
             )));
         }
@@ -503,7 +503,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     unscale: bool,
     nodata_override: Option<f32>,
     opts: &StatsOptions,
-) -> Result<Option<serde_json::Value>, EngineError> {
+) -> Result<Option<serde_json::Value>, TilerError> {
     let full = cog.index.full_res();
     let sel_bands: Vec<u16> = if let Some(ref exprs) = opts.expressions {
         let mut needed = needed_expr_bands(exprs);
@@ -544,7 +544,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let win = TileWindow::from_proj(ifd, &proj);
     for &b1 in &sel_bands {
         if b1 == 0 || b1 > ifd.samples_per_pixel {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band index b{b1} out of range for {}-band dataset",
                 ifd.samples_per_pixel
             )));

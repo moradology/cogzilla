@@ -1,59 +1,130 @@
 //! `cogzilla-tiler`: core dataset reading, rendering, orthorectification, vector extraction,
-//! statistics, and optional GPU acceleration for Cogzilla.
+//! zonal statistics, and optional GPU acceleration for Cogzilla.
 //!
-//! Dual zero-compromise execution paths on [`DatasetReader`]:
-//! 1. [`DatasetReader::read`] -> contiguous typed `(C, H, W)` [`RasterBuffer`] + validity mask
+//! # Architecture
+//!
+//! All dataset readers implement the zero-vtable RPITIT [`DatasetReader`] trait with dual
+//! zero-compromise execution paths:
+//! 1. [`DatasetReader::read`] -> contiguous typed `(C, H, W)` [`RasterBuffer`] + validity [`RasterMask`]
 //! 2. [`DatasetReader::render`] -> zero-decode JPEG/WebP passthrough + fused SIMD/GPU tile render
+//!
+//! Available [`DatasetReader`] implementations:
+//! - [`CogReader`] — single Cloud Optimized GeoTIFF
+//! - [`MultiCogReader`] — co-registered multi-asset COGs (`[B4, B3, B2]`, `[VV, VH]`)
+//! - [`ZarrReader`] — Zarr v2/v3 multidimensional arrays and spatiotemporal cubes
+//! - [`StacReader`] & [`StacMultiEpochReader`] — STAC items with mixed COG/Zarr assets & band math
+//! - [`MosaicReader`] & [`MosaicDiffReader`] — catalog-backed streaming scene mosaics
+//!
+//! # Feature Flags
+//!
+//! - `default` = `["native", "gpu"]`
+//! - `native` = `["native-io", "c-codecs", "mozjpeg"]`
+//! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
+//! - `gpu` — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), cogzilla_tiler::TilerError> {
+//! use std::sync::Arc;
+//! use cogzilla_io::MemoryByteStore;
+//! use cogzilla_proj::CrsModel;
+//! use cogzilla_tms::GeoBox;
+//! use cogzilla_tiler::{CogReader, DatasetReader, ReadOpts, TilerContext};
+//!
+//! let store = MemoryByteStore::new();
+//! // store.insert("mem://scene.tif", geotiff_bytes);
+//! let ctx = Arc::new(TilerContext::new(store, 64 * 1024 * 1024));
+//! let reader = CogReader::open(ctx, "mem://scene.tif").await?;
+//! let info = reader.info();
+//! let geobox = GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, 256, 256).unwrap();
+//! let buf = reader.read(&geobox, &ReadOpts::default()).await?;
+//! println!("read {} bands ({}x{})", buf.bands(), buf.width(), buf.height());
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! See the runnable examples in `crates/cogzilla-tiler/examples/` (`cog_reader`, `zarr_reader`,
+//! `stac_reader`, and `mosaic_reader`).
 
 #![forbid(unsafe_code)]
 
-pub mod algorithm_math;
-pub mod algorithms;
-pub mod analytics;
-pub mod array_type;
-pub mod auto_rescale;
-pub mod band_stats;
-pub mod bbox;
-pub mod block_store;
-pub mod buffer;
-pub mod cog;
-pub mod cog_reader;
-pub mod contours;
-pub mod encode;
-pub mod error;
-pub mod geo;
+macro_rules! server_compat_mod {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[cfg(feature = "server-compat")]
+            #[doc(hidden)]
+            pub mod $name;
+            #[cfg(not(feature = "server-compat"))]
+            #[allow(unused_imports, dead_code)]
+            pub(crate) mod $name;
+        )*
+    };
+}
+
+// Purely internal modules (never exposed outside `cogzilla-tiler`).
+pub(crate) mod block_store;
+pub(crate) mod buffer;
+pub(crate) mod cog_reader;
+pub(crate) mod error;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
 #[path = "gpu_backend/mod.rs"]
-pub mod gpu_impl;
+pub(crate) mod gpu_impl;
 #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
 #[path = "gpu_stub.rs"]
-pub mod gpu_impl;
-pub mod gpu_zonal;
-pub mod helpers;
-pub mod metadata;
-pub mod mosaic;
-pub mod multi_cog;
-pub mod ortho;
-pub mod pgstac_ops;
-pub mod plan;
-pub mod pmtiles;
-pub mod point_batch;
-pub mod profile;
-pub mod reader;
-pub mod server_core;
-pub mod stac;
-pub mod statistics;
-pub mod sync_map;
-pub mod vector;
-pub mod zarr;
-pub mod zarr_seam;
-pub mod zonal_ext;
-pub mod zonal_grid;
-pub mod zonal_native;
+pub(crate) mod gpu_impl;
+pub(crate) mod gpu_zonal;
+pub(crate) mod plan;
+pub(crate) mod reader;
+pub(crate) mod sync_map;
+pub(crate) mod zonal_native;
+
+// Server-compatibility bridge modules: hidden from public docs and only `pub` when
+// `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
+server_compat_mod!(
+    algorithm_math,
+    algorithms,
+    analytics,
+    array_type,
+    auto_rescale,
+    band_stats,
+    bbox,
+    cog,
+    contours,
+    encode,
+    geo,
+    helpers,
+    metadata,
+    mosaic,
+    multi_cog,
+    ortho,
+    pgstac_ops,
+    pmtiles,
+    point_batch,
+    profile,
+    server_core,
+    stac,
+    statistics,
+    vector,
+    zarr,
+    zarr_seam,
+    zonal_ext,
+    zonal_grid,
+);
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
 /// GPU-accelerated weighted polygon zonal stats helpers for `#855` & `#856`.
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
 pub mod gpu {
+    pub use crate::gpu_impl::*;
+    pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
+}
+
+#[cfg(not(feature = "server-compat"))]
+pub(crate) mod gpu {
     pub use crate::gpu_impl::*;
     pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
 }
@@ -72,6 +143,7 @@ pub use crate::cog::{BandRequest, EngineStats, TileRequest, TilerContext};
 pub use crate::cog_reader::CogReader;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};
+pub use crate::gpu_impl::GpuBackend;
 pub use crate::mosaic::{
     FoldGpuExt, MOSAIC_SCENES_AHEAD, MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec,
 };
@@ -83,9 +155,20 @@ pub use crate::plan::{
     TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer};
-pub use crate::stac::{StacItem, StacMultiEpochReader, StacReader};
+pub use crate::stac::assets::StacRasterAsset;
+pub use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
+pub use crate::stac::{
+    AssetSpec, EpochFootprintMode, StacItem, StacMultiEpochReader, StacReader,
+    stac_item_from_json,
+};
 pub use crate::zarr::{
-    ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrByteStore, ZarrCacheStats,
-    ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader, ZarrReaderOpener, clear_zarr_caches,
+    ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrBandSelection, ZarrByteStore,
+    ZarrCacheStats, ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader, ZarrReaderOpener,
+    build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
 pub use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle, ZarrAssetOpener};
+pub use crate::zonal_ext::{
+    ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,
+    compute_dataset_zone_stats, compute_native_exact_mosaic_fold_stats,
+    compute_native_exact_multi_cog_expr_stats, open_zone_stream, parse_crs_identifier,
+};

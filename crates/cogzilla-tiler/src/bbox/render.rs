@@ -9,7 +9,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
 use super::core::BboxGridGeom;
@@ -23,12 +23,12 @@ fn validate_and_collect_planar_bands(
     bands: &BandRequest,
     max_bands: u16,
     is_single_planar: bool,
-) -> Result<Vec<u16>, EngineError> {
+) -> Result<Vec<u16>, TilerError> {
     let mut planar_bands = Vec::new();
-    let mut check_band = |b_1based: u16| -> Result<(), EngineError> {
+    let mut check_band = |b_1based: u16| -> Result<(), TilerError> {
         let b0 = b_1based.saturating_sub(1);
         if b_1based == 0 || b0 >= max_bands {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band {} out of range (dataset has {} bands)",
                 b_1based, max_bands
             )));
@@ -124,7 +124,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     dlx: f64,
     dly: f64,
     geom: BboxGridGeom,
-) -> Result<BboxRenderOutput, EngineError> {
+) -> Result<BboxRenderOutput, TilerError> {
     let BboxGridGeom {
         coord_map,
         footprint_sx,

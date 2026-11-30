@@ -7,11 +7,10 @@ use std::sync::Arc;
 use cogzilla_io::zones::{ZoneFeature, ZoneGeometry, ZoneValue};
 use cogzilla_io::{ByteStore, wkb_to_zone_geometry};
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::zonal_ext::{
-    ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,
-    compute_dataset_zone_stats, open_zone_stream,
+use cogzilla_tiler::{
+    DatasetReader, ReadOpts, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
+    compute_dataset_polygon_stats, compute_dataset_zone_stats, open_zone_stream,
 };
-use cogzilla_tiler::{DatasetReader, ReadOpts};
 use cogzilla_zonal::{
     BurnMerge, BurnMode, PolygonMask, StatsOptions, extract_geojson_crs,
 };

@@ -15,7 +15,7 @@ use cogzilla_raster::Affine2D;
 use cogzilla_zarr::{MultiscaleLevel, MultiscalePyramid, ZarrGeo, ZarrHierarchy};
 use serde_json::Value;
 
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use cogzilla_zonal::extract_geojson_crs;
 use super::point_batch::normalize_batch_coords;
@@ -98,7 +98,7 @@ pub fn parse_profile_params(
     raw_query: &str,
     parsed_resample: ResampleMode,
     resample_explicit: bool,
-) -> Result<ProfileParams, EngineError> {
+) -> Result<ProfileParams, TilerError> {
     let mut samples: Option<usize> = None;
     let mut step_m: Option<f64> = None;
     let mut mode_native = false;
@@ -110,12 +110,12 @@ pub fn parse_profile_params(
         match k.as_str() {
             "samples" => {
                 let n: usize = v.trim().parse().map_err(|_| {
-                    EngineError::BadRequest(format!(
+                    TilerError::BadRequest(format!(
                         "invalid query parameter 'samples': expected integer {MIN_PROFILE_SAMPLES}..={MAX_PROFILE_SAMPLES_PARAM}"
                     ))
                 })?;
                 if !(MIN_PROFILE_SAMPLES..=MAX_PROFILE_SAMPLES_PARAM).contains(&n) {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "invalid query parameter 'samples': {n} outside {MIN_PROFILE_SAMPLES}..={MAX_PROFILE_SAMPLES_PARAM}"
                     )));
                 }
@@ -123,12 +123,12 @@ pub fn parse_profile_params(
             }
             "step_m" => {
                 let d: f64 = v.trim().parse().map_err(|_| {
-                    EngineError::BadRequest(
+                    TilerError::BadRequest(
                         "invalid query parameter 'step_m': expected positive finite number (metres)".into(),
                     )
                 })?;
                 if !d.is_finite() || d <= 0.0 {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "invalid query parameter 'step_m': {d} must be finite and > 0"
                     )));
                 }
@@ -138,7 +138,7 @@ pub fn parse_profile_params(
                 if v.trim().eq_ignore_ascii_case("native") {
                     mode_native = true;
                 } else {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "unsupported query parameter 'mode': '{v}' (expected 'native')"
                     )));
                 }
@@ -148,12 +148,12 @@ pub fn parse_profile_params(
     }
 
     if samples.is_some() && step_m.is_some() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "specify either 'samples' or 'step_m', not both".into(),
         ));
     }
     if mode_native && (samples.is_some() || step_m.is_some()) {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "mode=native cannot be combined with 'samples' or 'step_m'".into(),
         ));
     }
@@ -176,12 +176,12 @@ pub fn parse_profile_params(
     Ok(ProfileParams { sampling, resample })
 }
 
-fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, EngineError> {
+fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, TilerError> {
     let arr = val
         .as_array()
-        .ok_or_else(|| EngineError::BadRequest(format!("{ctx}: expected coordinate array")))?;
+        .ok_or_else(|| TilerError::BadRequest(format!("{ctx}: expected coordinate array")))?;
     if arr.len() < 2 {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "{ctx}: line geometry must contain at least 2 vertices (got {})",
             arr.len()
         )));
@@ -189,18 +189,18 @@ fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, EngineErro
     let mut out = Vec::with_capacity(arr.len());
     for (idx, p) in arr.iter().enumerate() {
         let pair = p.as_array().ok_or_else(|| {
-            EngineError::BadRequest(format!("{ctx}[{idx}]: expected [x, y] coordinate"))
+            TilerError::BadRequest(format!("{ctx}[{idx}]: expected [x, y] coordinate"))
         })?;
         if pair.len() < 2 {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "{ctx}[{idx}]: expected at least 2 coordinate numbers"
             )));
         }
         let x = pair[0].as_f64().ok_or_else(|| {
-            EngineError::BadRequest(format!("{ctx}[{idx}]: x coordinate must be numeric"))
+            TilerError::BadRequest(format!("{ctx}[{idx}]: x coordinate must be numeric"))
         })?;
         let y = pair[1].as_f64().ok_or_else(|| {
-            EngineError::BadRequest(format!("{ctx}[{idx}]: y coordinate must be numeric"))
+            TilerError::BadRequest(format!("{ctx}[{idx}]: y coordinate must be numeric"))
         })?;
         out.push([x, y]);
     }
@@ -210,28 +210,28 @@ fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, EngineErro
 /// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
 pub fn parse_profile_body(
     body_bytes: &[u8],
-) -> Result<(Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>), EngineError> {
+) -> Result<(Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>), TilerError> {
     if body_bytes.is_empty() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "missing JSON request body: expected GeoJSON LineString, MultiLineString, or Feature"
                 .into(),
         ));
     }
     let v: Value = serde_json::from_slice(body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
+        .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
     let body_crs = extract_geojson_crs(&v);
     let geom = match v.get("type").and_then(Value::as_str) {
         Some("Feature") => v.get("geometry").ok_or_else(|| {
-            EngineError::BadRequest("GeoJSON Feature missing 'geometry'".into())
+            TilerError::BadRequest("GeoJSON Feature missing 'geometry'".into())
         })?,
         Some("LineString" | "MultiLineString") => &v,
         Some(other) => {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "unsupported GeoJSON geometry type '{other}' for /profile (expected LineString, MultiLineString, or Feature)"
             )));
         }
         None => {
-            return Err(EngineError::BadRequest(
+            return Err(TilerError::BadRequest(
                 "missing GeoJSON 'type' (expected LineString, MultiLineString, or Feature)".into(),
             ));
         }
@@ -240,7 +240,7 @@ pub fn parse_profile_body(
     let (parts, is_multi) = match geom.get("type").and_then(Value::as_str) {
         Some("LineString") => {
             let coords = geom.get("coordinates").ok_or_else(|| {
-                EngineError::BadRequest("LineString missing 'coordinates'".into())
+                TilerError::BadRequest("LineString missing 'coordinates'".into())
             })?;
             (vec![extract_line_ring(coords, "LineString.coordinates")?], false)
         }
@@ -249,10 +249,10 @@ pub fn parse_profile_body(
                 .get("coordinates")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    EngineError::BadRequest("MultiLineString missing 'coordinates' array".into())
+                    TilerError::BadRequest("MultiLineString missing 'coordinates' array".into())
                 })?;
             if lines.is_empty() {
-                return Err(EngineError::BadRequest(
+                return Err(TilerError::BadRequest(
                     "MultiLineString 'coordinates' must contain at least one line".into(),
                 ));
             }
@@ -266,18 +266,18 @@ pub fn parse_profile_body(
             (out, true)
         }
         Some(other) => {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "unsupported geometry '{other}' in /profile (expected LineString or MultiLineString)"
             )));
         }
         None => {
-            return Err(EngineError::BadRequest("GeoJSON geometry missing 'type'".into()));
+            return Err(TilerError::BadRequest("GeoJSON geometry missing 'type'".into()));
         }
     };
 
     let total_vertices: usize = parts.iter().map(Vec::len).sum();
     if total_vertices > MAX_PROFILE_INPUT_VERTICES {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "profile input vertex count {total_vertices} exceeds limit ({MAX_PROFILE_INPUT_VERTICES})"
         )));
     }
@@ -289,7 +289,7 @@ pub fn parse_profile_body(
 pub fn normalize_profile_parts(
     parts: &[Vec<[f64; 2]>],
     coord_crs: Option<&CrsModel>,
-) -> Result<Vec<Vec<(f64, f64)>>, EngineError> {
+) -> Result<Vec<Vec<(f64, f64)>>, TilerError> {
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
         let norm = normalize_batch_coords(part, coord_crs, MAX_PROFILE_INPUT_VERTICES)?;
@@ -368,11 +368,11 @@ pub fn discretize_geodesic_profile(
     is_multi: bool,
     sampling: &ProfileSampling,
     max_output_samples: usize,
-) -> Result<DiscretizedProfile, EngineError> {
+) -> Result<DiscretizedProfile, TilerError> {
     let part_geoms: Vec<PartGeom> = parts_lonlat.iter().map(|v| build_part_geom(v)).collect();
     let total_length_m: f64 = part_geoms.iter().map(|p| p.length_m).sum();
     if total_length_m <= 0.0 {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "profile transect has zero geodesic length".into(),
         ));
     }
@@ -384,7 +384,7 @@ pub fn discretize_geodesic_profile(
     match *sampling {
         ProfileSampling::FixedSamples(n) => {
             if n > max_output_samples {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "requested sample count {n} exceeds limit ({max_output_samples})"
                 )));
             }
@@ -456,7 +456,7 @@ pub fn discretize_geodesic_profile(
             for pg in &part_geoms {
                 let steps = (pg.length_m / step_m).ceil();
                 if !steps.is_finite() || steps > (max_output_samples as f64) {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "step_m={step_m} along {:.1}m transect exceeds sample cap ({max_output_samples})",
                         total_length_m
                     )));
@@ -464,7 +464,7 @@ pub fn discretize_geodesic_profile(
                 est_samples = est_samples.saturating_add((steps as usize) + 2);
             }
             if est_samples > max_output_samples + part_geoms.len() {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "step_m={step_m} along {:.1}m transect produces > {max_output_samples} samples",
                     total_length_m
                 )));
@@ -478,7 +478,7 @@ pub fn discretize_geodesic_profile(
                 let mut local_s = 0.0;
                 while local_s < pg.length_m - 1e-6 {
                     if lonlat_pts.len() >= max_output_samples {
-                        return Err(EngineError::BadRequest(format!(
+                        return Err(TilerError::BadRequest(format!(
                             "step_m={step_m} exceeds maximum profile samples ({max_output_samples})"
                         )));
                     }
@@ -488,7 +488,7 @@ pub fn discretize_geodesic_profile(
                 }
                 // Always append the exact terminal endpoint (`distances_m.last() == total_length_m`).
                 if lonlat_pts.len() >= max_output_samples {
-                    return Err(EngineError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "step_m={step_m} exceeds maximum profile samples ({max_output_samples})"
                     )));
                 }
@@ -498,7 +498,7 @@ pub fn discretize_geodesic_profile(
             }
         }
         ProfileSampling::NativeGrid => {
-            return Err(EngineError::BadRequest(
+            return Err(TilerError::BadRequest(
                 "internal error: native grid sampling requires raster grid".into(),
             ));
         }
@@ -521,9 +521,9 @@ pub fn discretize_native_profile(
     img_w: u32,
     img_h: u32,
     max_output_samples: usize,
-) -> Result<DiscretizedProfile, EngineError> {
+) -> Result<DiscretizedProfile, TilerError> {
     let p2c_inv = p2c.invert().ok_or_else(|| {
-        EngineError::BadRequest("raster geotransform is singular for mode=native".into())
+        TilerError::BadRequest("raster geotransform is singular for mode=native".into())
     })?;
     let (cx_crs, cy_crs) = p2c.forward(img_w as f64 * 0.5, img_h as f64 * 0.5);
     let (center_lon, _) = crs.to_lonlat_deg(cx_crs, cy_crs);
@@ -613,7 +613,7 @@ pub fn discretize_native_profile(
                         let r = my.floor() as i64;
                         if c >= 0 && c < w_i && r >= 0 && r < h_i {
                             if lonlat_pts.len() >= max_output_samples {
-                                return Err(EngineError::BadRequest(format!(
+                                return Err(TilerError::BadRequest(format!(
                                     "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
                                 )));
                             }
@@ -634,7 +634,7 @@ pub fn discretize_native_profile(
     }
 
     if total_length_m <= 0.0 {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "profile transect has zero geodesic length".into(),
         ));
     }
@@ -656,7 +656,7 @@ pub fn discretize_native_profile_zarr(
     img_w: u32,
     img_h: u32,
     max_output_samples: usize,
-) -> Result<DiscretizedProfile, EngineError> {
+) -> Result<DiscretizedProfile, TilerError> {
     if let Some(aff) = geo.regular_affine() {
         return discretize_native_profile(
             parts_lonlat,
@@ -716,7 +716,7 @@ pub fn discretize_native_profile_zarr(
                         && last_cell != Some(cell)
                     {
                         if lonlat_pts.len() >= max_output_samples {
-                            return Err(EngineError::BadRequest(format!(
+                            return Err(TilerError::BadRequest(format!(
                                 "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
                             )));
                         }
@@ -735,7 +735,7 @@ pub fn discretize_native_profile_zarr(
     }
 
     if total_length_m <= 0.0 {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "profile transect has zero geodesic length".into(),
         ));
     }

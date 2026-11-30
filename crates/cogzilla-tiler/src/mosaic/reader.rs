@@ -670,7 +670,7 @@ impl MosaicWindowSpec {
 
 /// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader (#833)
 /// supporting `t1_`..`t4_` `ExprVM` change expressions (`dNBR`, `dNDVI`, `where(...)` `Union` mode)
-/// over any [`SceneCatalog`] (including [`cogzilla_catalog::GeoparquetCatalog`]).
+/// over any [`SceneCatalog`] (including `cogzilla_catalog::GeoparquetCatalog`).
 pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
     pub ctx: Arc<TilerContext<S>>,
     pub catalog: Arc<C>,

@@ -5,7 +5,7 @@ use cogzilla_proj::tile_bounds_3857;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
 
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use super::passthrough::{aligned_passthrough_tile_coord, splice_jpeg_tables};
 use super::*;
@@ -342,17 +342,17 @@ fn format_float_tile_handles_raw_f64_and_npy_f64() {
 #[test]
 fn tolerate_asset_failure_surfaces_fatal_and_absorbs_non_fatal() {
     use crate::tolerate_asset_failure;
-    let forbidden = EngineError::Io(IoError::Forbidden("https://blocked.example/a.tif".into()));
+    let forbidden = TilerError::Io(IoError::Forbidden("https://blocked.example/a.tif".into()));
     assert!(forbidden.is_fatal());
     assert!(tolerate_asset_failure::<u32>(Err(forbidden)).is_err());
 
-    let shared_forbidden = EngineError::Shared(Arc::new(EngineError::Io(IoError::Shared(
+    let shared_forbidden = TilerError::Shared(Arc::new(TilerError::Io(IoError::Shared(
         Arc::new(IoError::Forbidden("https://blocked.example/b.tif".into())),
     ))));
     assert!(shared_forbidden.is_fatal());
     assert!(tolerate_asset_failure::<u32>(Err(shared_forbidden)).is_err());
 
-    let transient = EngineError::Io(IoError::HttpStatus {
+    let transient = TilerError::Io(IoError::HttpStatus {
         status: 503,
         url: "https://ok.example/a.tif".into(),
     });

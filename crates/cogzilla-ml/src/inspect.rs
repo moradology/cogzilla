@@ -8,8 +8,10 @@ use cogzilla_parquet::{
     FooterParse, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds, find_bbox_cols,
     is_geoparquet_path, parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
 };
-use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset};
-use cogzilla_tiler::{CogBlockStore, CogReader, DatasetReader, TilerContext};
+use cogzilla_tiler::{
+    CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
+    build_zarr_asset_info_value, open_zarr_asset,
+};
 use serde_json::{Value, json};
 
 use crate::MlError;

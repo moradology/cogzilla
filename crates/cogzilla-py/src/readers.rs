@@ -10,7 +10,7 @@ use cogzilla_catalog::{
 };
 use cogzilla_io::ByteStore;
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
-use cogzilla_tiler::stac::stac_item_from_json;
+use cogzilla_tiler::stac_item_from_json;
 use cogzilla_tiler::{
     BandSelection, CogReader, DatasetInfo, DatasetReader, MosaicQuery, MosaicReader, OrthoOptions,
     PointOpts, ReadOpts, RenderPlan, RenderStyle, StacReader, TilerContext, TilerError,

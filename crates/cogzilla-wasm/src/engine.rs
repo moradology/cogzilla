@@ -13,13 +13,11 @@ use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat};
 use cogzilla_proj::TileCoord;
-use cogzilla_tiler::stac::assets::StacRasterAsset;
-use cogzilla_tiler::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
-use cogzilla_tiler::zarr::ZarrBandSelection;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MosaicQuery, MosaicReader, MultiCogReader, OpenedZarrAsset,
-    OrthoOptions, RenderPlan, RenderStyle, TileRequest, TilerContext, TilerOutputFormat,
-    ZarrOpenOpts, ZarrReader, cogs_share_base_grid,
+    OrthoOptions, RenderPlan, RenderStyle, StacRasterAsset, TileRequest, TilerContext,
+    TilerOutputFormat, ZarrBandSelection, ZarrOpenOpts, ZarrReader, cogs_share_base_grid,
+    render_mixed_raster_bbox_with_ortho,
 };
 use cogzilla_zarr::{
     CfTimeUnits, parse_sel_params, read_coord_1d_values, resolve_sel_indices_values,

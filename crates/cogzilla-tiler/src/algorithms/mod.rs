@@ -11,7 +11,7 @@ mod registry;
 use cogzilla_raster::SampleType;
 use serde_json::{Map, Value, json};
 
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 pub use self::dem::{
     DemDefaults, DemParams, dem_defaults, resolve_dem_algorithm, resolve_dem_spec,
@@ -411,10 +411,10 @@ pub fn list_algorithms_json(host: &str) -> Value {
 }
 
 /// TiTiler 2.4 `AlgorithmFactory` `GET /algorithms/{algorithmId}` response.
-pub fn get_algorithm_json(id: &str) -> Result<Value, EngineError> {
+pub fn get_algorithm_json(id: &str) -> Result<Value, TilerError> {
     match lookup_algorithm(id) {
         Some(def) => Ok(def.to_metadata_json()),
-        None => Err(EngineError::NotFound(format!(
+        None => Err(TilerError::NotFound(format!(
             "unknown algorithm '{id}' (supported: {})",
             supported_algorithms_display()
         ))),

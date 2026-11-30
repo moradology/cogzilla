@@ -105,7 +105,7 @@ impl<S: CogBlockStore> CogReader<S> {
 
 /// Detect whether `geobox` exactly matches a WebMercator (`EPSG:3857`) XYZ tile of size `256` or `512`
 /// so [`CogReader::render`] can take the zero-decode JPEG/WebP passthrough + fused XYZ tile fast path.
-fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
+pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
     if !matches!(geobox.crs, CrsModel::Epsg3857) {
         return None;
     }
@@ -162,7 +162,7 @@ fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
     }
 }
 
-fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRequest, TilerError> {
+pub(crate) fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRequest, TilerError> {
     Ok(match style {
         RenderStyle::SingleBand {
             band_1based,
@@ -317,7 +317,7 @@ fn render_style_to_band_request(style: &RenderStyle) -> Result<BandRequest, Tile
 
 /// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous `AlignedF32Slab`
 /// and derive the validity mask (`AlphaU8` when any pixel is NaN across bands, else `AllValid`).
-fn raw_f32_bytes_to_contiguous_slab(
+pub(crate) fn raw_f32_bytes_to_contiguous_slab(
     raw: &[u8],
     bands: usize,
     pixels: usize,
@@ -363,7 +363,7 @@ fn raw_f32_bytes_to_contiguous_slab(
     Ok((slab, mask))
 }
 
-fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
+pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
     let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let hist = v

@@ -6,7 +6,7 @@ use cogzilla_io::{CoarseBlockSample, OpenedCog};
 use cogzilla_kernel::{ExprProgram, SpectralExpr};
 
 use super::{MAX_SKETCH_SAMPLES, apply_unscale_val};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::multi_cog::{affines_match, geo_keys_match};
 
 pub fn cog_validator_tag(cog: &OpenedCog) -> String {
@@ -115,11 +115,11 @@ pub fn resolve_stack_slot(
     stack_band_1based: u16,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-) -> Result<(usize, u16), EngineError> {
+) -> Result<(usize, u16), TilerError> {
     if cogs.len() > 1 {
         let slot = usize::from(stack_band_1based.saturating_sub(1));
         if stack_band_1based == 0 || slot >= cogs.len() {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band {stack_band_1based} out of range (dataset has {} bands)",
                 cogs.len()
             )));
@@ -129,7 +129,7 @@ pub fn resolve_stack_slot(
             .unwrap_or(1);
         let max_b = cogs[slot].index.full_res().samples_per_pixel;
         if actual_band == 0 || actual_band > max_b {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band {actual_band} out of range (dataset has {max_b} bands)"
             )));
         }
@@ -137,7 +137,7 @@ pub fn resolve_stack_slot(
     } else {
         let max_b = cogs[0].index.full_res().samples_per_pixel;
         if stack_band_1based == 0 || stack_band_1based > max_b {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band {stack_band_1based} out of range (dataset has {max_b} bands)"
             )));
         }
@@ -309,7 +309,7 @@ pub fn sample_channel_from_preloaded(
     slot_bands: Option<&[u16]>,
     preloaded: &[CoarseBlockSample],
     unscale: bool,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     if let AutoChannel::Band { stack_band_1based, .. } = ch {
         let (slot, actual_band) = resolve_stack_slot(*stack_band_1based, cogs, slot_bands)?;
         return Ok(sample_single_cog_band_values(
@@ -366,7 +366,7 @@ pub fn sample_channel_from_preloaded(
     if !same_grid_all {
         let ref_crs = cogzilla_proj::CrsModel::from_geo_keys(&ref_cog.index.geo_keys)
             .map_err(|_| {
-                EngineError::BadRequest(
+                TilerError::BadRequest(
                     "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
                 )
             })?;
@@ -379,7 +379,7 @@ pub fn sample_channel_from_preloaded(
                 );
                 let s_crs = cogzilla_proj::CrsModel::from_geo_keys(&cogs[slot].index.geo_keys)
                     .map_err(|_| {
-                        EngineError::BadRequest(
+                        TilerError::BadRequest(
                             "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
                         )
                     })?;

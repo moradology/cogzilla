@@ -105,7 +105,7 @@ pub fn clear_zarr_caches<S: CogBlockStore>(ctx: &TilerContext<S>) {
 }
 
 /// Default [`ZarrAssetOpener`] registered on [`TilerContext<S>`] so `#856`'s `StacReader<S>`
-/// can open Zarr STAC assets via [`crate::zarr_seam`] without importing `cogzilla_tiler::zarr`.
+/// can open Zarr STAC assets via [`ZarrAssetOpener`] without importing `cogzilla_tiler::zarr`.
 pub struct ZarrReaderOpener {
     caches: Arc<ZarrCaches>,
     gpu: Option<Arc<GpuBackend>>,

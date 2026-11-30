@@ -11,7 +11,7 @@ use cogzilla_tiff::CogIndex;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 /// Maximum DEM blocks prefetched for a single tile/bbox/batch request to prevent OOM on global spans.
 const MAX_PREFETCHED_DEM_BLOCKS: usize = 256;
@@ -49,20 +49,20 @@ pub struct ResolvedCogRpc {
 pub fn resolve_cog_rpc(
     cog: &OpenedCog,
     opts: &OrthoOptions,
-) -> Result<Option<ResolvedCogRpc>, EngineError> {
+) -> Result<Option<ResolvedCogRpc>, TilerError> {
     if opts.rpc_override == Some(true) && cog.index.rpc.is_none() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "dataset has no valid RPC coefficients (?rpc=true requested)".into(),
         ));
     }
     if (opts.rpc_height.is_some() || opts.dem_url.is_some()) && cog.index.rpc.is_none() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "?rpc_height= and ?dem_url= require a dataset with valid RPC coefficients".into(),
         ));
     }
     if opts.rpc_override == Some(false) {
         if !cog.index.has_geo_transform {
-            return Err(EngineError::BadRequest(
+            return Err(TilerError::BadRequest(
                 "dataset is RPC-only (missing GeoTransform/GCPs); cannot disable RPC with ?rpc=false"
                     .into(),
             ));
@@ -83,7 +83,7 @@ pub fn resolve_cog_rpc(
         return Ok(None);
     };
     let Some(model) = RpcModel::new((**rpc_coeffs).clone()) else {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "dataset RPC coefficients are degenerate or singular".into(),
         ));
     };
@@ -130,7 +130,7 @@ pub fn cog_wgs84_bounds_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     opts: &OrthoOptions,
-) -> Result<[f64; 4], EngineError> {
+) -> Result<[f64; 4], TilerError> {
     if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
         let full = cog.index.full_res();
         return Ok(resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height));
@@ -150,7 +150,7 @@ pub fn cog_web_mercator_zoom_range_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
     opts: &OrthoOptions,
-) -> Result<(u8, u8), EngineError> {
+) -> Result<(u8, u8), TilerError> {
     if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
         let full = cog.index.full_res();
         return Ok(resolved.model.web_mercator_zoom_range(
@@ -173,7 +173,7 @@ pub fn cog_tms_zoom_range_with_ortho<S: CogBlockStore>(
     cog: &OpenedCog,
     tms: &str,
     opts: &OrthoOptions,
-) -> Result<(u8, u8), EngineError> {
+) -> Result<(u8, u8), TilerError> {
     if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
         let full = cog.index.full_res();
         if tms == "WorldCRS84Quad" || tms == "WGS1984Quad" {
@@ -364,12 +364,12 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
     wgs_bounds: [f64; 4],
     target_deg_res: (f64, f64),
     height_offset: f64,
-) -> Result<PrefetchedDem, EngineError> {
+) -> Result<PrefetchedDem, TilerError> {
     cogzilla_io::check_uri_allowed(dem_url)?;
     let dem_cog = engine.open_cog(dem_url).await?;
     let dem_crs = engine.get_or_build_crs(&dem_cog)?;
     if dem_cog.index.full_res().samples_per_pixel == 0 {
-        return Err(EngineError::BadRequest("DEM dataset has 0 bands".into()));
+        return Err(TilerError::BadRequest("DEM dataset has 0 bands".into()));
     }
 
     let [w, s, e, n] = wgs_bounds;
@@ -468,7 +468,7 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
             }
             return Ok(PrefetchedDem::empty());
         }
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "DEM query touches {} blocks, exceeding limit ({MAX_PREFETCHED_DEM_BLOCKS})",
             ((range.1 - range.0 + 1) as usize) * ((range.3 - range.2 + 1) as usize)
         )));
@@ -530,7 +530,7 @@ pub async fn prefetch_dem_for_points<S: CogBlockStore>(
     dem_url: &str,
     lonlat_pts: &[(f64, f64)],
     height_offset: f64,
-) -> Result<PrefetchedDem, EngineError> {
+) -> Result<PrefetchedDem, TilerError> {
     let mut min_lon = f64::INFINITY;
     let mut min_lat = f64::INFINITY;
     let mut max_lon = f64::NEG_INFINITY;

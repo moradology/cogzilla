@@ -14,7 +14,7 @@ use cogzilla_zarr::{
 use cogzilla_kernel::ExprProgram;
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 use crate::sync_map::ConcurrentMap;
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
@@ -110,10 +110,10 @@ impl AutoRescaleCache {
         &self,
         key: String,
         sample_fn: F,
-    ) -> Result<Arc<Vec<f64>>, EngineError>
+    ) -> Result<Arc<Vec<f64>>, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<f64>, EngineError>>,
+        Fut: Future<Output = Result<Vec<f64>, TilerError>>,
     {
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
@@ -160,7 +160,7 @@ impl AutoRescaleCache {
                         if let Some(res) = cell.get() {
                             return match res {
                                 Ok(arc) => Ok(Arc::clone(arc)),
-                                Err(msg) => Err(EngineError::BadGateway(msg.clone())),
+                                Err(msg) => Err(TilerError::BadGateway(msg.clone())),
                             };
                         }
                         if let Some(hit) = self.get_cached(&key) {
@@ -343,15 +343,15 @@ pub async fn resolve_zarr_rescale(
             )
             .await
             .map_err(|e| match e {
-                ZarrError::NotFound { key } => EngineError::NotFound(key),
+                ZarrError::NotFound { key } => TilerError::NotFound(key),
                 ZarrError::UpstreamRefused { .. } => {
-                    EngineError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
+                    TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
                 }
-                ZarrError::UpstreamTimeout { .. } => EngineError::RequestTimeout(e.to_string()),
+                ZarrError::UpstreamTimeout { .. } => TilerError::RequestTimeout(e.to_string()),
                 ZarrError::UpstreamError { .. } | ZarrError::MissingChunk { .. } => {
-                    EngineError::BadGateway(e.to_string())
+                    TilerError::BadGateway(e.to_string())
                 }
-                other => EngineError::BadRequest(other.to_string()),
+                other => TilerError::BadRequest(other.to_string()),
             })?;
 
             let tile_w = sampled.tile_w as usize;
@@ -427,16 +427,16 @@ pub async fn resolve_zarr_rescale(
         })
         .await
         .map_err(|e| match e {
-            EngineError::NotFound(k) => ZarrError::NotFound { key: k },
-            EngineError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
+            TilerError::NotFound(k) => ZarrError::NotFound { key: k },
+            TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
                 key: String::new(),
                 detail,
             },
-            EngineError::BadGateway(detail) => ZarrError::UpstreamError {
+            TilerError::BadGateway(detail) => ZarrError::UpstreamError {
                 key: String::new(),
                 detail,
             },
-            EngineError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
+            TilerError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
                 key: String::new(),
                 status: 403,
             },

@@ -25,7 +25,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
-use crate::error::TilerError as EngineError;
+use crate::error::TilerError;
 
 use self::core::render_bbox_core_with_ortho;
 
@@ -47,7 +47,7 @@ pub async fn render_native_preview<S: CogBlockStore>(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_bbox_impl(
         engine,
         cogs,
@@ -87,7 +87,7 @@ pub async fn render_wgs84_bbox<S: CogBlockStore>(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_wgs84_bbox_with_ortho(
         engine,
         cogs,
@@ -126,7 +126,7 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_bbox_impl_with_ortho(
         engine,
         cogs,
@@ -167,7 +167,7 @@ pub async fn render_crs_bbox<S: CogBlockStore>(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_crs_bbox_with_ortho(
         engine,
         cogs,
@@ -208,7 +208,7 @@ pub async fn render_crs_bbox_with_ortho<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_bbox_impl_with_ortho(
         engine,
         cogs,
@@ -248,7 +248,7 @@ pub async fn render_mercator_bbox<S: CogBlockStore>(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_mercator_bbox_with_ortho(
         engine,
         cogs,
@@ -285,7 +285,7 @@ pub async fn render_mercator_bbox_with_ortho<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_bbox_impl_with_ortho(
         engine,
         cogs,
@@ -329,7 +329,7 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
     description: &str,
     stats_opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
     match Box::pin(render_bbox_core_with_ortho(
         engine,
@@ -384,7 +384,7 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     render_bbox_stats_core(
         engine,
         cogs,
@@ -419,7 +419,7 @@ pub async fn render_wgs84_bbox_stats<S: CogBlockStore>(
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     render_wgs84_bbox_stats_with_ortho(
         engine,
         cogs,
@@ -454,7 +454,7 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     description: &str,
     stats_opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     render_bbox_stats_core(
         engine,
         cogs,
@@ -549,7 +549,7 @@ pub(crate) async fn render_bbox_impl<S: CogBlockStore>(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     render_bbox_impl_with_ortho(
         engine,
         cogs,
@@ -591,7 +591,7 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     if cogs.len() > 1 && !crate::multi_cog::cogs_share_base_grid(cogs) {
         return Box::pin(
             crate::stac::multi_asset::render_mixed_grid_bbox_with_ortho(

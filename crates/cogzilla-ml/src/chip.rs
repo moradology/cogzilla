@@ -19,9 +19,10 @@ use cogzilla_kernel::render::tensor::{
 use cogzilla_kernel::{ExprProgram, SpeckleAlgorithm};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiler::buffer::{RasterBuffer, RasterMask};
-use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches, ZarrOpenOpts, ZarrReader};
-use cogzilla_tiler::{BandSelection, CogBlockStore, CogReader, DatasetReader, ReadOpts, TilerContext};
+use cogzilla_tiler::{
+    BandSelection, CogBlockStore, CogReader, DatasetReader, RasterBuffer, RasterMask, ReadOpts,
+    TilerContext, ZarrByteStore, ZarrCaches, ZarrOpenOpts, ZarrReader,
+};
 use cogzilla_zonal::{BurnMerge, BurnMode, BurnedLabels, burn_zones_to_grid};
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt};
