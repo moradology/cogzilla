@@ -95,8 +95,8 @@ pub use render::{
     wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
 pub use source::{
-    BandSource, alpha_full_opaque, apply_continuous_alpha_to_rgba, band_math_blocks,
-    band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
+    BandSource, BandSourceError, alpha_full_opaque, apply_continuous_alpha_to_rgba,
+    band_math_blocks, band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
     has_intermediate_alpha,
 };
 
