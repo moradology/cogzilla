@@ -1,4 +1,4 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::ogc`], [`cogzilla_tiler::plan::tile`],
+//! Thin HTTP adapter over [`crate::api::ogc`], [`cogzilla_tiler::plan::tile`],
 //! and [`cogzilla_tiler::statistics::options`].
 
 use crate::http::array_type;
@@ -19,7 +19,7 @@ use hyper::StatusCode;
 use hyper::header::HeaderValue;
 use std::sync::Arc;
 use cogzilla_tiler::output::select::data_band_count;
-use cogzilla_tiler::server_core::ogc as core_ogc;
+use crate::api::ogc as core_ogc;
 
 pub(super) use cogzilla_tiler::output::select::reads_type;
 pub(super) use core_ogc::{

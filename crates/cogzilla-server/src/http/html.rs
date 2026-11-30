@@ -1,6 +1,6 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::html`].
+//! Thin HTTP adapter over [`crate::api::html`].
 
-pub(crate) use cogzilla_tiler::server_core::html::{
+pub(crate) use crate::api::html::{
     explicit_format, negotiate_colormap_accept, offers_html, page, wants_html,
 };
 

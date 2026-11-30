@@ -3,7 +3,7 @@
 
 use cogzilla_kernel::pixel_selection::Selection;
 
-use crate::error::TilerError;
+use cogzilla_tiler::TilerError;
 
 pub fn percent_decode(input: &str) -> String {
     percent_decode_opts(input, true)
@@ -238,11 +238,11 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         return Err(e.clone());
     }
     if let Some(alg) = pq.algorithm
-        && !crate::algorithms::is_supported_algorithm(alg)
+        && !cogzilla_tiler::algorithms::is_supported_algorithm(alg)
     {
         return Err(format!(
             "algorithm '{alg}' is not supported (supported: {})",
-            crate::algorithms::supported_algorithms_display()
+            cogzilla_tiler::algorithms::supported_algorithms_display()
         ));
     }
 
@@ -467,7 +467,7 @@ pub fn apply_tilejson_overrides(
     tj["tiles"] = serde_json::json!([tile_url]);
     let cur_min = tj.get("minzoom").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
     let cur_max = tj.get("maxzoom").and_then(|v| v.as_u64()).unwrap_or(22) as u8;
-    let (new_min, new_max) = crate::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
+    let (new_min, new_max) = cogzilla_tiler::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
     tj["minzoom"] = serde_json::json!(new_min);
     tj["maxzoom"] = serde_json::json!(new_max);
     if let Some(center) = tj.get_mut("center").and_then(|v| v.as_array_mut())
@@ -483,7 +483,7 @@ pub fn apply_info_bounds_crs(
     bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>,
 ) -> Result<(), TilerError> {
     if let Some((dst_crs, dst_epsg)) = bounds_crs {
-        let proj_bounds = crate::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)?;
+        let proj_bounds = cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)?;
         info["bounds"] = serde_json::json!(proj_bounds);
         info["crs"] = serde_json::json!(format!(
             "http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"

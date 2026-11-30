@@ -89,8 +89,8 @@ pub fn parse_profile_params(
 
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = crate::server_core::parsing::percent_decode(k_raw);
-        let v = crate::server_core::parsing::percent_decode(v_raw);
+        let k = cogzilla_raster::text::percent_decode_lossy(k_raw, true);
+        let v = cogzilla_raster::text::percent_decode_lossy(v_raw, true);
         match k.as_str() {
             "samples" => {
                 let n: usize = v.trim().parse().map_err(|_| {

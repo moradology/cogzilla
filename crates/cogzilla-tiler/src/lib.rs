@@ -125,7 +125,6 @@ server_compat_mod!(
     pmtiles,
     point_batch,
     profile,
-    server_core,
     stac,
     statistics,
     style,

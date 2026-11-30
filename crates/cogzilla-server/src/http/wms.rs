@@ -14,7 +14,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
 use crate::http::query::parse_bool_encoded as parse_bool_param;
 
-pub(super) use cogzilla_tiler::server_core::wms::{build_wms_capabilities, parse_wms_format};
+pub(super) use crate::api::wms::{build_wms_capabilities, parse_wms_format};
 
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
 pub(super) async fn handle_cog_wms(

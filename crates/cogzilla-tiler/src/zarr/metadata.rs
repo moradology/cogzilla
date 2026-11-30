@@ -594,7 +594,7 @@ pub fn build_zarr_wmts_xml(
     } else {
         String::new()
     };
-    let tile_q = crate::server_core::parsing::filter_tile_template_query(raw_query);
+    let tile_q = filter_tile_template_query(raw_query);
     let q_tile = if tile_q.is_empty() {
         String::new()
     } else {
@@ -631,4 +631,24 @@ pub fn build_zarr_wmts_xml(
         use_epsg,
         layers: &[layer],
     })
+}
+
+fn filter_tile_template_query(raw_query: &str) -> String {
+    raw_query
+        .split('&')
+        .filter(|pair| {
+            let k_raw = pair.split('=').next().unwrap_or("");
+            let k = if k_raw.contains('%') {
+                std::borrow::Cow::Owned(cogzilla_raster::text::percent_decode_lossy(k_raw, true))
+            } else {
+                std::borrow::Cow::Borrowed(k_raw)
+            };
+            !pair.is_empty()
+                && !matches!(
+                    k.as_ref(),
+                    "minzoom" | "maxzoom" | "tile_format" | "tile_scale" | "use_epsg" | "zooms"
+                )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }

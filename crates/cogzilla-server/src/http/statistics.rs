@@ -1,10 +1,10 @@
-//! Thin HTTP/NDJSON facade over [`cogzilla_tiler::server_core::statistics`] and
+//! Thin HTTP/NDJSON facade over [`crate::api::statistics`] and
 //! [`cogzilla_tiler::zonal_ext::zones`].
 
 use std::sync::Arc;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::server_core::statistics as core_stats;
+use crate::api::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
 use cogzilla_tiler::zonal_ext::zones as core_zones;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
