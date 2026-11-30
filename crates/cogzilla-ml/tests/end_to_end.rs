@@ -10,15 +10,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
+use cogzilla_kernel::SpeckleAlgorithm;
 use cogzilla_kernel::geotiff::{
     GeoTiffCompression, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
 use cogzilla_kernel::render::tensor::{
     SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
 };
-use cogzilla_ml::chip::{ChipConfig, ChipFormat, run_chip_with_store, run_pipe_with_store};
+use cogzilla_ml::chip::{
+    ChipConfig, ChipFormat, evaluate_patch, parse_speckle_algo, run_chip_with_store,
+    run_pipe_with_store,
+};
 use cogzilla_ml::inspect::{InspectOptions, inspect_uri_with_store};
-use cogzilla_ml::manifest::load_manifest;
+use cogzilla_ml::manifest::{ManifestPatch, load_manifest};
 use cogzilla_ml::recipe::{DatasetRecipe, ModalitySpec, parse_simple_toml_recipe};
 use cogzilla_ml::sample::{SampleConfig, sample_patches_with_store};
 use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
@@ -32,7 +36,7 @@ use cogzilla_parquet::writer::{
 use cogzilla_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiler::{CogReader, DatasetReader, TilerContext};
+use cogzilla_tiler::{CogReader, DatasetReader, TilerContext, ZarrCaches, get_algorithm_json};
 
 /// Build a synthetic 2-band F32 tiled COG in EPSG:32610 (San Francisco UTM 10N, 64x64 @ 10m).
 fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
@@ -505,4 +509,223 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     assert_eq!(feat["properties"]["class_id"], 1);
 
     let _ = std::fs::remove_dir_all(&work);
+}
+
+fn build_const_geo_cog(bounds: [f64; 4], width: u32, height: u32, val: f32) -> Vec<u8> {
+    let vals = vec![val; (width as usize) * (height as usize)];
+    let raw = f32_slice_to_le_bytes(&vals);
+    write_geotiff_typed_f32_chw_with_options(
+        &raw,
+        width,
+        height,
+        SampleType::Float32,
+        None,
+        bounds,
+        4326,
+        false,
+        None,
+        |v| v,
+        GeoTiffWriteOptions::default(),
+    )
+    .to_vec()
+}
+
+#[tokio::test]
+async fn stac_recipe_routes_through_stac_reader() {
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    store.insert("mem://s2/b08.tif", build_const_geo_cog(bounds, 16, 16, 0.6));
+    store.insert("mem://s2/b04.tif", build_const_geo_cog(bounds, 16, 16, 0.2));
+    let item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "demo-s2",
+        "bbox": bounds,
+        "properties": { "datetime": "2025-05-10T00:00:00Z" },
+        "assets": {
+            "B08": { "href": "mem://s2/b08.tif", "type": "image/tiff; application=geotiff" },
+            "B04": { "href": "mem://s2/b04.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    store.insert("mem://s2/item.json", item.to_string().into_bytes());
+
+    let patch = ManifestPatch {
+        patch_id: "stac_patch_0".into(),
+        epsg: 4326,
+        affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+        width: 8,
+        height: 8,
+        bbox: bounds,
+        scene_ids: vec!["mem://s2/item.json".into()],
+        timestamp: None,
+    };
+
+    let recipe = DatasetRecipe {
+        modalities: vec![
+            ModalitySpec {
+                name: "s2_stack".into(),
+                kind: "stac".into(),
+                uri: "mem://s2/item.json".into(),
+                bands: vec![],
+                assets: vec!["B08".into(), "B04".into()],
+                variable: None,
+                expression: None,
+                dem_algorithm: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+            ModalitySpec {
+                name: "s2_ndvi".into(),
+                kind: "stac".into(),
+                uri: String::new(),
+                bands: vec![],
+                assets: vec!["B08".into(), "B04".into()],
+                variable: None,
+                expression: Some("(B08 - B04) / (B08 + B04)".into()),
+                dem_algorithm: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+        ],
+        labels: None,
+    };
+
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    let zc = Arc::new(ZarrCaches::default());
+    let ep = evaluate_patch(ctx, zc, &patch, &recipe, None, 0.0)
+        .await
+        .unwrap()
+        .expect("patch should be evaluated");
+
+    let stack = &ep.modalities[0];
+    assert_eq!(stack.channels, 2);
+    assert!((stack.data_f32[0] - 0.6).abs() < 1e-5);
+    assert!((stack.data_f32[64] - 0.2).abs() < 1e-5);
+
+    let ndvi = &ep.modalities[1];
+    assert_eq!(ndvi.channels, 1);
+    assert!((ndvi.data_f32[0] - 0.5).abs() < 1e-5);
+    assert!(ndvi.valid_mask.iter().all(|&v| v == 1));
+}
+
+#[tokio::test]
+async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
+    let left_bounds = [-10.0, 40.0, -9.5, 41.0];
+    let right_bounds = [-9.5, 40.0, -9.0, 41.0];
+    let full_bounds = [-10.0, 40.0, -9.0, 41.0];
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://m/left.tif", build_const_geo_cog(left_bounds, 8, 8, 10.0));
+    store.insert("mem://m/right.tif", build_const_geo_cog(right_bounds, 8, 8, 30.0));
+
+    let catalog_json = serde_json::json!([
+        { "url": "mem://m/left.tif", "bbox": left_bounds },
+        { "url": "mem://m/right.tif", "bbox": right_bounds }
+    ]);
+    store.insert("mem://m/catalog.json", catalog_json.to_string().into_bytes());
+
+    let patch = ManifestPatch {
+        patch_id: "mosaic_patch_0".into(),
+        epsg: 4326,
+        affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+        width: 8,
+        height: 8,
+        bbox: full_bounds,
+        scene_ids: vec!["mem://m/left.tif".into(), "mem://m/right.tif".into()],
+        timestamp: None,
+    };
+
+    let recipe = DatasetRecipe {
+        modalities: vec![
+            ModalitySpec {
+                name: "mosaic_from_patch_scenes".into(),
+                kind: "mosaic".into(),
+                uri: String::new(),
+                bands: vec![],
+                assets: vec![],
+                variable: None,
+                expression: None,
+                dem_algorithm: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+            ModalitySpec {
+                name: "mosaic_from_catalog".into(),
+                kind: "mosaic".into(),
+                uri: "mem://m/catalog.json".into(),
+                bands: vec![],
+                assets: vec![],
+                variable: None,
+                expression: None,
+                dem_algorithm: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+        ],
+        labels: None,
+    };
+
+    let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+    let zc = Arc::new(ZarrCaches::default());
+    let ep = evaluate_patch(ctx, zc, &patch, &recipe, None, 1.0)
+        .await
+        .unwrap()
+        .expect("mosaic patch should cover 100% of pixels across both scenes");
+
+    for m in &ep.modalities {
+        assert_eq!(m.channels, 1);
+        assert!(m.valid_mask.iter().all(|&v| v == 1), "{} should have 100% valid pixels", m.name);
+        // Left half (col 0..4) comes from left.tif (10.0), right half (col 4..8) from right.tif (30.0).
+        for row in 0..8usize {
+            for col in 0..4usize {
+                let v = m.data_f32[row * 8 + col];
+                assert!((v - 10.0).abs() < 1e-4, "{} left pixel ({row},{col}) = {v}", m.name);
+            }
+            for col in 4..8usize {
+                let v = m.data_f32[row * 8 + col];
+                assert!((v - 30.0).abs() < 1e-4, "{} right pixel ({row},{col}) = {v}", m.name);
+            }
+        }
+    }
+}
+
+#[test]
+fn speckle_defaults_match_tiler_algorithm_registry() {
+    for (input, canonical) in [
+        ("lee", "lee"),
+        ("refined_lee", "refined_lee"),
+        ("refined-lee", "refined_lee"),
+        ("refinedlee", "refined_lee"),
+        ("gamma_map", "gamma_map"),
+        ("gamma-map", "gamma_map"),
+        ("gammamap", "gamma_map"),
+    ] {
+        let meta = get_algorithm_json(canonical).unwrap();
+        let expected_window = meta["parameters"]["window"]["default"].as_u64().unwrap() as u8;
+        let expected_looks = meta["parameters"]["looks"]["default"].as_f64().unwrap() as f32;
+        let expected_to_db = meta["parameters"]["to_db"]["default"].as_bool().unwrap();
+
+        let parsed = parse_speckle_algo(input).unwrap();
+        match (canonical, parsed) {
+            ("lee", SpeckleAlgorithm::Lee { window, looks, to_db })
+            | ("refined_lee", SpeckleAlgorithm::RefinedLee { window, looks, to_db })
+            | ("gamma_map", SpeckleAlgorithm::GammaMap { window, looks, to_db }) => {
+                assert_eq!(window, expected_window, "window mismatch for {input}");
+                assert!((looks - expected_looks).abs() < 1e-6, "looks mismatch for {input}");
+                assert_eq!(to_db, expected_to_db, "to_db mismatch for {input}");
+            }
+            other => panic!("unexpected algorithm variant for {input}: {other:?}"),
+        }
+    }
+
+    assert!(parse_speckle_algo("hillshade").is_err());
+    assert!(parse_speckle_algo("nonexistent").is_err());
 }

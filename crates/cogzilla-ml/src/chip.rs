@@ -7,8 +7,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cogzilla_io::ByteStore;
+use cogzilla_catalog::{
+    GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, SceneCatalog, SceneEntry,
+    is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
+};
 use cogzilla_io::zones::ZoneFeature;
+use cogzilla_io::{ByteStore, CogStore};
 use cogzilla_kernel::geotiff::{
     GeoTiffCompression, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
@@ -20,8 +24,9 @@ use cogzilla_kernel::{ExprProgram, SpeckleAlgorithm};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiler::{
-    BandSelection, CogBlockStore, CogReader, DatasetReader, RasterBuffer, RasterMask, ReadOpts,
-    TilerContext, ZarrByteStore, ZarrCaches, ZarrOpenOpts, ZarrReader,
+    BandSelection, CogBlockStore, CogReader, DatasetReader, MosaicQuery, MosaicReader,
+    RasterBuffer, RasterMask, ReadOpts, StacReader, TilerContext, ZarrByteStore, ZarrCaches,
+    ZarrOpenOpts, ZarrReader, lookup_algorithm,
 };
 use cogzilla_zonal::{BurnMerge, BurnMode, BurnedLabels, burn_zones_to_grid};
 use futures_util::future::try_join_all;
@@ -251,39 +256,60 @@ where
         return raster_buffer_to_evaluated(&spec.name, &buf);
     }
 
-    // COG / DEM / SAR / Expr / STAC / Mosaic
-    let uri = if (kind == "stac" || kind == "mosaic")
-        && !patch_scenes.is_empty()
-        && spec.uri.is_empty()
-    {
-        patch_scenes[0].as_str()
-    } else {
-        spec.uri.as_str()
-    };
-
-    let reader = CogReader::open(ctx, uri).await?;
-    let bands = if let Some(ref expr_str) = spec.expression {
-        let prog = ExprProgram::compile(expr_str)
-            .map_err(|e| MlError::InvalidArgument(format!("invalid expression {expr_str:?}: {e}")))?;
-        BandSelection::Expr(prog)
-    } else if let Some(ref sar_f) = spec.sar_filter {
-        let algo = parse_speckle_algo(sar_f)?;
-        let indices = if spec.bands.is_empty() {
-            vec![1]
+    if kind == "stac" {
+        let item_uri = if !spec.uri.trim().is_empty() {
+            spec.uri.as_str()
+        } else if !patch_scenes.is_empty() {
+            patch_scenes[0].as_str()
         } else {
-            spec.bands.clone()
+            return Err(MlError::InvalidArgument(
+                "stac modality requires a non-empty uri or patch scene_ids".into(),
+            ));
         };
-        BandSelection::Speckle {
-            bands_1based: indices,
-            algorithm: algo,
-            post: None,
-        }
-    } else if spec.bands.is_empty() {
-        BandSelection::All
-    } else {
-        BandSelection::Indices(spec.bands.clone())
-    };
+        let reader = StacReader::open(
+            ctx,
+            item_uri,
+            &spec.assets,
+            spec.expression.as_deref(),
+            spec.nodata.map(|v| v as f32),
+        )
+        .await?;
+        let bands = build_band_selection(spec, false)?;
+        let opts = ReadOpts {
+            bands,
+            resample,
+            unscale: spec.unscale,
+            nodata_override: spec.nodata,
+            return_mask: true,
+            ..Default::default()
+        };
+        let buf = reader.read(gbox, &opts).await?;
+        return raster_buffer_to_evaluated(&spec.name, &buf);
+    }
 
+    if kind == "mosaic" {
+        let catalog = open_mosaic_catalog(&ctx.store, spec, gbox, patch_scenes).await?;
+        let query = MosaicQuery {
+            assets: spec.assets.clone(),
+            ..MosaicQuery::default()
+        };
+        let reader = MosaicReader::new(ctx, catalog, query);
+        let bands = build_band_selection(spec, true)?;
+        let opts = ReadOpts {
+            bands,
+            resample,
+            unscale: spec.unscale,
+            nodata_override: spec.nodata,
+            return_mask: true,
+            ..Default::default()
+        };
+        let buf = reader.read(gbox, &opts).await?;
+        return raster_buffer_to_evaluated(&spec.name, &buf);
+    }
+
+    // COG / DEM / SAR / Expr
+    let reader = CogReader::open(ctx, &spec.uri).await?;
+    let bands = build_band_selection(spec, true)?;
     let opts = ReadOpts {
         bands,
         resample,
@@ -296,27 +322,106 @@ where
     raster_buffer_to_evaluated(&spec.name, &buf)
 }
 
-fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "lee" => Ok(SpeckleAlgorithm::Lee {
-            window: 5,
-            looks: 4.0,
-            to_db: false,
-        }),
-        "refined_lee" | "refined-lee" => Ok(SpeckleAlgorithm::RefinedLee {
-            window: 7,
-            looks: 4.0,
-            to_db: false,
-        }),
-        "gamma_map" | "gamma-map" => Ok(SpeckleAlgorithm::GammaMap {
-            window: 5,
-            looks: 4.0,
-            to_db: false,
-        }),
-        other => Err(MlError::InvalidArgument(format!(
-            "unsupported SAR speckle filter {other:?}"
-        ))),
+fn build_band_selection(spec: &ModalitySpec, allow_expr: bool) -> Result<BandSelection, MlError> {
+    if allow_expr && let Some(ref expr_str) = spec.expression {
+        let prog = ExprProgram::compile(expr_str).map_err(|e| {
+            MlError::InvalidArgument(format!("invalid expression {expr_str:?}: {e}"))
+        })?;
+        Ok(BandSelection::Expr(prog))
+    } else if let Some(ref sar_f) = spec.sar_filter {
+        let algo = parse_speckle_algo(sar_f)?;
+        let indices = if spec.bands.is_empty() {
+            vec![1]
+        } else {
+            spec.bands.clone()
+        };
+        Ok(BandSelection::Speckle {
+            bands_1based: indices,
+            algorithm: algo,
+            post: None,
+        })
+    } else if spec.bands.is_empty() {
+        Ok(BandSelection::All)
+    } else {
+        Ok(BandSelection::Indices(spec.bands.clone()))
     }
+}
+
+async fn open_mosaic_catalog<S: ByteStore>(
+    store: &S,
+    spec: &ModalitySpec,
+    gbox: &cogzilla_tms::GeoBox,
+    patch_scenes: &[String],
+) -> Result<Arc<dyn SceneCatalog>, MlError> {
+    let uri = spec.uri.trim();
+    if uri.is_empty() {
+        if patch_scenes.is_empty() {
+            return Err(MlError::InvalidArgument(
+                "mosaic modality requires a non-empty uri or patch scene_ids".into(),
+            ));
+        }
+        let bbox_3857 = wgs84_bbox_to_3857(gbox.bounds_wgs84());
+        let entries: Vec<SceneEntry> = patch_scenes
+            .iter()
+            .map(|scene_uri| SceneEntry {
+                uri: scene_uri.clone(),
+                bbox_3857,
+                priority: 0,
+            })
+            .collect();
+        return Ok(Arc::new(InMemoryCatalog::new(entries)));
+    }
+
+    if is_geoparquet_catalog_uri(uri) {
+        let catalog = GeoparquetCatalog::open(
+            Arc::new(CogStore::new(16 * 1024 * 1024)),
+            uri,
+            GeoparquetOptions::default(),
+        )
+        .await?;
+        return Ok(catalog);
+    }
+
+    let rr = store.get_range(uri, 0, 64 * 1024 * 1024).await?;
+    let raw = String::from_utf8(rr.bytes.to_vec()).map_err(|e| {
+        MlError::InvalidArgument(format!("mosaic catalog {uri:?} is not valid UTF-8: {e}"))
+    })?;
+    let catalog = load_catalog_json_str(&raw).map_err(|e| {
+        MlError::InvalidArgument(format!("failed to parse mosaic catalog {uri:?}: {e}"))
+    })?;
+    Ok(catalog)
+}
+
+/// Resolve a SAR speckle filter name or alias using the authoritative `cogzilla-tiler` algorithm
+/// registry so default `window`, `looks`, and `to_db` parameters stay in lockstep with the server
+/// and WASM crates.
+pub fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
+    let trimmed = s.trim();
+    let def = lookup_algorithm(trimmed).ok_or_else(|| {
+        MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
+    })?;
+    let meta = def.to_metadata_json();
+    let params = &meta["parameters"];
+    let window = params["window"]["default"]
+        .as_u64()
+        .and_then(|v| u8::try_from(v).ok())
+        .ok_or_else(|| {
+            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
+        })?;
+    let looks = params["looks"]["default"]
+        .as_f64()
+        .map(|v| v as f32)
+        .ok_or_else(|| {
+            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
+        })?;
+    let to_db = params["to_db"]["default"].as_bool().ok_or_else(|| {
+        MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
+    })?;
+    def.id
+        .to_speckle_algorithm(window, looks, to_db)
+        .ok_or_else(|| {
+            MlError::InvalidArgument(format!("unsupported SAR speckle filter {trimmed:?}"))
+        })
 }
 
 fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<EvaluatedModality, MlError> {
