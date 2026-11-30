@@ -4,13 +4,11 @@
 //! [`cogzilla_tiler::algorithms`] (`lookup_algorithm`, `DemParams`, `resolve_dem_spec`) and
 //! [`cogzilla_kernel::pixel_selection::Selection::parse`] — zero duplicated default tables (#818).
 
-use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_kernel::{ColormapName, CurvatureKind, ResampleMode};
 use cogzilla_tiler::{
-    AlgorithmId, DEFAULT_RESAMPLE_MODE, DemParams, RenderOptions as TilerRenderOptions, RenderPlan,
-    RenderStyle, parse_resample_mode, resolve_dem_spec,
+    AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
+    RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, Selection,
+    lookup_tms, parse_resample_mode, resolve_dem_spec,
 };
-use cogzilla_tms::{GeoBox, lookup_tms};
 use serde::{Deserialize, Serialize};
 
 /// Per-tile rendering options serialized from JS as JSON.

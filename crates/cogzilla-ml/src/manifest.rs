@@ -3,14 +3,14 @@
 
 use std::path::Path;
 
-use cogzilla_parquet::writer::{
+use cogzilla_tiler::parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_parquet::{FooterParse, decode_row_group_leaves_from_slice, parse_footer_from_tail};
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::Affine2D;
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::parquet::{
+    FooterParse, decode_row_group_leaves_from_slice, parse_footer_from_tail,
+};
+use cogzilla_tiler::{Affine2D, CrsModel, GeoBox};
 use serde::{Deserialize, Serialize};
 
 use crate::MlError;
@@ -305,8 +305,11 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         }
         let mut cols = decode_row_group_leaves_from_slice(&meta, rg_idx, bytes, &want_leaves)?;
         let take_req = |li: usize,
-                        map: &mut std::collections::HashMap<usize, cogzilla_parquet::DecodedColumn>|
-         -> Result<cogzilla_parquet::DecodedColumn, MlError> {
+                        map: &mut std::collections::HashMap<
+                            usize,
+                            cogzilla_tiler::parquet::DecodedColumn,
+                        >|
+         -> Result<cogzilla_tiler::parquet::DecodedColumn, MlError> {
             map.remove(&li)
                 .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))
         };

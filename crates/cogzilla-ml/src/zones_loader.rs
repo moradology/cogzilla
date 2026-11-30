@@ -1,13 +1,11 @@
 //! Unified vector feature loader supporting GeoParquet, FlatGeobuf, and GeoJSON / GeoJSONSeq
 //! for `--aoi` intersection and on-the-fly `burn_zones_to_grid` label rasterization.
 
-use cogzilla_io::zones::{
+use cogzilla_tiler::zones::{
     ZoneCrsInfo, ZoneFeature, ZoneGeometry, ZoneSource, geojson_str_to_zone_features,
     geojson_value_to_zone_features,
 };
-use cogzilla_io::ByteStore;
-use cogzilla_proj::CrsModel;
-use cogzilla_zonal::extract_geojson_crs;
+use cogzilla_tiler::{ByteStore, CrsModel, extract_geojson_crs};
 use serde_json::Value;
 
 use crate::MlError;
@@ -105,4 +103,4 @@ pub fn parse_geojson_features(
     Ok((out, crs))
 }
 
-pub use cogzilla_raster::bboxes_intersect;
+pub use cogzilla_tiler::bboxes_intersect;

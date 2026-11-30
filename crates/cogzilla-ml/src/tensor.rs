@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::SampleType;
 use serde_json::{Map, Value};
 use thiserror::Error;
 

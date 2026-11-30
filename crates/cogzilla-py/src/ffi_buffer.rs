@@ -8,8 +8,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::{BandBuffer, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use cogzilla_zonal::BurnedLabels;
+use cogzilla_tiler::{
+    BandBuffer, BurnedLabels, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
+};
 use numpy::npyffi::{NPY_TYPES, PY_ARRAY_API, PyArrayObject, npy_intp};
 use pyo3::exceptions::{PyBufferError, PyIndexError, PyMemoryError, PyValueError};
 use pyo3::prelude::*;

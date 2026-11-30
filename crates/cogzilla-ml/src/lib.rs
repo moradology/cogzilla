@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
-//! `cogzilla-ml`: standalone, zero-unsafe Rust GeoAI CLI built on `cogzilla-tiler`,
-//! `cogzilla-catalog`, `cogzilla-zonal`, `cogzilla-tms`, `cogzilla-parquet`, and
-//! `cogzilla-kernel::{geotiff,render::tensor}`.
+//! `cogzilla-ml`: standalone, zero-unsafe Rust GeoAI CLI built on `cogzilla-tiler`
+//! and local SafeTensors / WebDataset `.tar` framing (`tensor`).
 
 use thiserror::Error;
 
@@ -13,6 +12,7 @@ pub mod recipe;
 pub mod sample;
 pub mod stats;
 pub mod stitch;
+pub mod tensor;
 pub mod zones_loader;
 
 /// Top-level error type for `cogzilla-ml` subcommands and library entrypoints.
@@ -24,23 +24,23 @@ pub enum MlError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("cogzilla-io error: {0}")]
-    CogIo(#[from] cogzilla_io::IoError),
+    CogIo(#[from] cogzilla_tiler::IoError),
     #[error("tiler error: {0}")]
     Tiler(#[from] cogzilla_tiler::TilerError),
     #[error("catalog error: {0}")]
-    Catalog(#[from] cogzilla_catalog::CatalogError),
+    Catalog(#[from] cogzilla_tiler::CatalogError),
     #[error("zonal error: {0}")]
-    Zonal(#[from] cogzilla_zonal::ZonalError),
+    Zonal(#[from] cogzilla_tiler::ZonalError),
     #[error("parquet error: {0}")]
-    Parquet(#[from] cogzilla_parquet::ParquetError),
+    Parquet(#[from] cogzilla_tiler::parquet::ParquetError),
     #[error("tensor framing error: {0}")]
-    Tensor(#[from] cogzilla_kernel::render::tensor::TensorError),
+    Tensor(#[from] crate::tensor::TensorError),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("projection error: {0}")]
-    Proj(#[from] cogzilla_proj::ProjError),
+    Proj(#[from] cogzilla_tiler::ProjError),
     #[error("TMS error: {0}")]
-    Tms(#[from] cogzilla_tms::TmsError),
+    Tms(#[from] cogzilla_tiler::TmsError),
     #[error("raster error: {0}")]
     Raster(String),
     #[error("patch {patch_id:?} failed: {source}")]

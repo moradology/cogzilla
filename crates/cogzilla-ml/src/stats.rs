@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cogzilla_io::ByteStore;
-use cogzilla_tiler::{CogBlockStore, TilerContext, ZarrByteStore, ZarrCaches};
-use cogzilla_zonal::{BurnedLabels, quantile_linear_type7_f32};
+use cogzilla_tiler::{
+    BurnedLabels, ByteStore, CogBlockStore, TilerContext, ZarrByteStore, ZarrCaches,
+    quantile_linear_type7_f32,
+};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 

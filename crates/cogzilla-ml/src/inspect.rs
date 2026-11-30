@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::ByteStore;
-use cogzilla_parquet::{
+use cogzilla_tiler::parquet::{
     FooterParse, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds, find_bbox_cols,
     is_geoparquet_path, parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
 };
 use cogzilla_tiler::{
-    CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
+    ByteStore, CogBlockStore, CogReader, DatasetReader, TilerContext, ZarrByteStore, ZarrCaches,
     build_zarr_asset_info_value, open_zarr_asset,
 };
 use serde_json::{Value, json};
@@ -231,10 +230,10 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         .and_then(|g| g.primary())
         .and_then(|c| c.covering_bbox.as_ref());
     let bbox_cols = find_bbox_cols(&meta, covering);
-    let rg_stats: Vec<Option<cogzilla_parquet::RowGroupBboxStat>> = meta
+    let rg_stats: Vec<Option<cogzilla_tiler::parquet::RowGroupBboxStat>> = meta
         .row_groups
         .iter()
-        .map(|rg| cogzilla_parquet::extract_rg_bbox_stat(rg, bbox_cols, &meta.leaves))
+        .map(|rg| cogzilla_tiler::parquet::extract_rg_bbox_stat(rg, bbox_cols, &meta.leaves))
         .collect();
     let spatial_bounds = aggregate_rg_bounds(&rg_stats);
 
@@ -378,8 +377,8 @@ pub fn format_inspect_human(val: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::writer::{
+    use cogzilla_tiler::MemoryByteStore;
+    use cogzilla_tiler::parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
         encode_wkb_bbox_polygon, write_geoparquet,
     };

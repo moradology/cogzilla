@@ -5,20 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cogzilla_catalog::cql2::{
+use cogzilla_tiler::cql2::{
     Cql2Filter, PruneDecision, RowValue, parse_rfc3339_to_utc_ns, scale_ts_to_ns,
 };
-use cogzilla_io::{ByteStore, TileByteReq};
-use cogzilla_parquet::{
+use cogzilla_tiler::parquet::{
     DecodedColumn, LeafColumn, SPECULATIVE_FOOTER_BYTES, TypedValues, decode_row_group_leaves,
     find_bbox_cols, footer_tail_range, is_geoparquet_path, parse_footer_with_fetch,
     parse_geo_metadata, plan_row_group_leaves,
 };
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::Affine2D;
-use cogzilla_tiler::{CogBlockStore, CogReader, DatasetReader, TilerContext};
-use cogzilla_tms::{GeoBox, auto_utm_epsg};
-use cogzilla_zonal::{BurnMode, BurnedLabels, burn_zones_to_grid};
+use cogzilla_tiler::{
+    Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
+    GeoBox, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid,
+};
 
 use crate::MlError;
 use crate::manifest::{ManifestPatch, write_manifest};
@@ -447,7 +445,7 @@ async fn read_catalog_scenes<S: ByteStore>(
         // Row-group bbox pruning!
         if let Some(qb) = query_bbox
             && let Some(stat) =
-                cogzilla_parquet::extract_rg_bbox_stat(rg, Some(bbox_cols), &meta.leaves)
+                cogzilla_tiler::parquet::extract_rg_bbox_stat(rg, Some(bbox_cols), &meta.leaves)
             && !bboxes_intersect([stat.xmin, stat.ymin, stat.xmax, stat.ymax], qb)
         {
             continue;
@@ -774,8 +772,8 @@ fn bbox_to_wgs84(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_io::MemoryByteStore;
-    use cogzilla_parquet::writer::{
+    use cogzilla_tiler::MemoryByteStore;
+    use cogzilla_tiler::parquet::writer::{
         GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
         encode_wkb_bbox_polygon, write_geoparquet,
     };

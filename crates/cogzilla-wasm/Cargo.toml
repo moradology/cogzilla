@@ -13,12 +13,6 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false }
-cogzilla-io = { path = "../cogzilla-io", default-features = false }
-cogzilla-tms = { path = "../cogzilla-tms" }
-cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
-cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
-cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
-cogzilla-proj = { path = "../cogzilla-proj" }
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true
@@ -28,10 +22,6 @@ serde_json.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-
-[dev-dependencies]
-cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio.workspace = true

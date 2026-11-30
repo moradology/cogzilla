@@ -13,20 +13,19 @@ use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 
 use cogzilla_tiler::geotiff::{
-    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric,
-    GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
+    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+    GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
-use cogzilla_kernel::render::tensor::{SafeTensorDtype, decode_safetensors, parse_tar_entries};
-use cogzilla_parquet::writer::{
+use cogzilla_tiler::parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_multipolygon,
     encode_wkb_polygon, write_geoparquet,
 };
-use cogzilla_proj::CrsModel;
-use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
+use cogzilla_tiler::{ContourGrid, CrsModel, march_isobands, polygonize_grid};
 use serde_json::{Value, json};
 
 use crate::MlError;
 use crate::manifest::write_atomic;
+use crate::tensor::{SafeTensorDtype, decode_safetensors, parse_tar_entries};
 
 /// Blending strategy for overlapping inference patches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

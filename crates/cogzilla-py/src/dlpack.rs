@@ -758,10 +758,7 @@ fn wrap_dlmanaged_versioned_in_capsule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_proj::CrsModel;
-    use cogzilla_raster::Affine2D;
-    use cogzilla_tiler::{BandMeta, RasterMask};
-    use cogzilla_tms::GeoBox;
+    use cogzilla_tiler::{Affine2D, BandMeta, CrsModel, GeoBox, RasterMask};
 
     fn make_u16_buf(val: u16) -> (Arc<RasterBuffer>, *const c_void) {
         let geobox = GeoBox::new(

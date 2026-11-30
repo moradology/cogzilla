@@ -7,30 +7,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cogzilla_catalog::{
-    GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, SceneCatalog, SceneEntry,
-    is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
-};
-use cogzilla_io::zones::ZoneFeature;
-use cogzilla_io::{ByteStore, CogStore};
 use cogzilla_tiler::geotiff::{
-    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric,
-    GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, write_geotiff_tiled_with_options,
+    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+    GeoTiffWriteOptions, write_geotiff_tiled_with_options,
     write_geotiff_typed_f32_chw_with_options,
 };
-use cogzilla_kernel::render::tensor::{
-    SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
-    i32_slice_to_le_bytes, u32_slice_to_le_bytes,
-};
-use cogzilla_kernel::SpeckleAlgorithm;
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
-    CogBlockStore, CogReader, DatasetReader, MosaicQuery, MosaicReader, RasterBuffer, RasterMask,
-    ReadOpts, RenderOptions, StacReader, TilerContext, ZarrByteStore, ZarrCaches, ZarrOpenOpts,
-    ZarrReader, parse_speckle_algorithm,
+    BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CogStore, CrsModel,
+    DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
+    MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SampleType, SceneCatalog,
+    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrByteStore, ZarrCaches,
+    ZarrOpenOpts, ZarrReader, burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str,
+    parse_speckle_algorithm, wgs84_bbox_to_3857,
 };
-use cogzilla_zonal::{BurnMerge, BurnMode, BurnedLabels, burn_zones_to_grid};
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -38,6 +28,10 @@ use serde_json::json;
 
 use crate::MlError;
 use crate::manifest::{ManifestPatch, write_atomic};
+use crate::tensor::{
+    SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
+    i32_slice_to_le_bytes, u32_slice_to_le_bytes,
+};
 use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
 use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
 use crate::zones_loader::load_zone_features;
@@ -261,7 +255,7 @@ async fn fetch_modality<S>(
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
     spec: &ModalitySpec,
-    gbox: &cogzilla_tms::GeoBox,
+    gbox: &GeoBox,
     patch_scenes: &[String],
     patch_timestamp: Option<&str>,
 ) -> Result<EvaluatedModality, MlError>
@@ -352,7 +346,7 @@ fn build_modality_read_opts(
 async fn open_mosaic_catalog<S: ByteStore>(
     store: &S,
     spec: &ModalitySpec,
-    gbox: &cogzilla_tms::GeoBox,
+    gbox: &GeoBox,
     patch_scenes: &[String],
 ) -> Result<Arc<dyn SceneCatalog>, MlError> {
     let uri = spec.uri.trim();
@@ -433,7 +427,7 @@ fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<Evaluate
 }
 
 fn burn_labels_for_geobox(
-    gbox: &cogzilla_tms::GeoBox,
+    gbox: &GeoBox,
     features: &[ZoneFeature],
     source_crs: &CrsModel,
     spec: &LabelSpec,

@@ -9,12 +9,10 @@
 //!    parity over `WasmByteStore` (`MemoryByteStore` host backend).
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-use cogzilla_kernel::{ColormapName, CurvatureKind, DemAlgorithm, ResampleMode};
-use cogzilla_raster::{SampleType, SpeckleAlgorithm};
+use cogzilla_tiler::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tiler::{
-    ALGORITHMS, AlgorithmId, DemParams, RenderStyle, lookup_algorithm, resolve_dem_spec,
+    ALGORITHMS, AlgorithmId, ColormapName, CurvatureKind, DemAlgorithm, DemParams, RenderStyle,
+    ResampleMode, SampleType, Selection, SpeckleAlgorithm, lookup_algorithm, resolve_dem_spec,
 };
 use cogzilla_wasm::{
     RenderOptions, WasmByteStore, WasmEngine, WasmError, ZarrRenderOptions, build_dem_params,

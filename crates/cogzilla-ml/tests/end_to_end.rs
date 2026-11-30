@@ -9,14 +9,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::SpeckleAlgorithm;
-use cogzilla_tiler::geotiff::{
-    GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
-use cogzilla_kernel::render::tensor::{
-    SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
-};
 use cogzilla_ml::chip::{
     ChipConfig, ChipFormat, RESUME_FINGERPRINT_FILE, evaluate_patch, parse_speckle_algo,
     run_chip_with_store, run_pipe_with_store,
@@ -29,14 +21,21 @@ use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
 use cogzilla_ml::stitch::{
     BlendMode, StitchConfig, StitchOutputFormat, StitchPatch, load_stitch_patches, stitch_patches,
 };
-use cogzilla_parquet::writer::{
+use cogzilla_ml::tensor::{
+    SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
+};
+use cogzilla_tiler::geotiff::{
+    GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+};
+use cogzilla_tiler::parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
-use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
-use cogzilla_tiler::{CogReader, DatasetReader, TilerContext, ZarrCaches, get_algorithm_json};
+use cogzilla_tiler::parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
+use cogzilla_tiler::{
+    CogReader, CrsModel, DatasetReader, MemoryByteStore, SampleType, SpeckleAlgorithm,
+    TilerContext, ZarrCaches, get_algorithm_json,
+};
 
 /// Build a synthetic 2-band F32 tiled COG in EPSG:32610 (San Francisco UTM 10N, 64x64 @ 10m).
 fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64) -> Vec<u8> {
