@@ -405,7 +405,20 @@ pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> 
             key,
             detail: e.to_string(),
         }),
+        IoError::HttpStatus {
+            status: status @ (408 | 504),
+            ..
+        } => Err(ZarrError::UpstreamTimeout {
+            key,
+            detail: format!("HTTP {status}"),
+        }),
         IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(ZarrError::UpstreamTimeout {
+                key,
+                detail: e.to_string(),
+            })
+        }
         other => Err(ZarrError::UpstreamError {
             key,
             detail: other.to_string(),
@@ -413,38 +426,89 @@ pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> 
     }
 }
 
-/// Map a [`ZarrError`] into [`TilerError`].
+/// Map a [`ZarrError`] into [`TilerError`], preserving HTTP status semantics so `/zarr/*` and
+/// STAC/mosaic routes produce identical status codes (#937).
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
-        ZarrError::GroupNotFound { path } => TilerError::NotFound(path),
-        ZarrError::VariableNotFound { .. } => TilerError::NotFound(err.to_string()),
         ZarrError::UpstreamRefused { key, status } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::BadRequest(format!("upstream refused ({status}) for {safe}"))
+            TilerError::Io(IoError::Forbidden(format!(
+                "upstream refused ({status}) for {safe}"
+            )))
         }
-        ZarrError::CapExceeded {
-            kind,
-            computed,
-            cap,
-        } => TilerError::PayloadTooLarge(format!("Zarr cap exceeded ({kind}: {computed} > {cap})")),
-        ZarrError::ChunkTooLarge {
-            chunk_key,
-            bytes,
-            cap,
-        } => TilerError::PayloadTooLarge(format!(
-            "Zarr chunk '{}' too large ({bytes} > {cap})",
-            cogzilla_io::redact_http_url(&chunk_key)
-        )),
         ZarrError::UpstreamTimeout { key, detail } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::RequestTimeout(format!("Zarr upstream timeout for '{safe}': {detail}"))
+            TilerError::Io(IoError::Fs(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Zarr upstream timeout for '{safe}': {detail}"),
+            )))
+        }
+        ZarrError::UnsupportedCodec {
+            codec,
+            chunk_key,
+            supported,
+        } => {
+            let safe = cogzilla_io::redact_http_url(&chunk_key);
+            TilerError::NotImplemented(format!(
+                "unsupported codec {codec:?} on chunk '{safe}' (supported: {supported})"
+            ))
+        }
+        ZarrError::UnsupportedOperation { detail } => {
+            TilerError::NotImplemented(format!("unsupported store operation: {detail}"))
+        }
+        ZarrError::MissingChunk { chunk_key } => {
+            let safe = cogzilla_io::redact_http_url(&chunk_key);
+            TilerError::BadGateway(format!(
+                "chunk '{safe}' is missing and array has no fill value"
+            ))
+        }
+        ZarrError::Codec {
+            codec,
+            chunk_key,
+            detail,
+        } => {
+            let safe = cogzilla_io::redact_http_url(&chunk_key);
+            TilerError::BadGateway(format!("codec {codec:?} failed on chunk '{safe}': {detail}"))
+        }
+        ZarrError::Io { key, message } => {
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::BadGateway(format!("store I/O error on key '{safe}': {message}"))
         }
         ZarrError::UpstreamError { key, detail } => {
             let safe = cogzilla_io::redact_http_url(&key);
             TilerError::BadGateway(format!("Zarr upstream error for '{safe}': {detail}"))
         }
-        other => TilerError::BadRequest(other.to_string()),
+        ZarrError::CapExceeded {
+            kind,
+            computed,
+            cap,
+        } => TilerError::BadRequest(format!("Zarr cap exceeded ({kind}: {computed} > {cap})")),
+        ZarrError::ChunkTooLarge {
+            chunk_key,
+            bytes,
+            cap,
+        } => TilerError::BadRequest(format!(
+            "Zarr chunk '{}' too large ({bytes} > {cap})",
+            cogzilla_io::redact_http_url(&chunk_key)
+        )),
+        err @ (ZarrError::NotAZarrStore { .. }
+        | ZarrError::GroupNotFound { .. }
+        | ZarrError::VariableNotFound { .. }
+        | ZarrError::AmbiguousVariable { .. }
+        | ZarrError::InvalidSel { .. }
+        | ZarrError::SelOutOfRange { .. }
+        | ZarrError::UnsupportedCalendar { .. }
+        | ZarrError::UnsupportedRank(_)
+        | ZarrError::UnsupportedSampleType(_)
+        | ZarrError::UnsupportedVersion(_)
+        | ZarrError::IrregularGrid { .. }
+        | ZarrError::UnsupportedCrs { .. }
+        | ZarrError::InvalidSelection { .. }
+        | ZarrError::MissingField { .. }
+        | ZarrError::BadField { .. }
+        | ZarrError::Json(_)) => TilerError::BadRequest(err.to_string()),
+        other => TilerError::Zarr(other),
     }
 }
 
@@ -1179,6 +1243,128 @@ mod tests {
         ] {
             let tiler_err = zarr_err_to_tiler_err(err);
             assert_redacted(&tiler_err.to_string(), "zarr_err_to_tiler_err");
+        }
+    }
+
+    #[test]
+    fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
+        let refused = zarr_err_to_tiler_err(ZarrError::UpstreamRefused {
+            key: "s3://private/store".into(),
+            status: 403,
+        });
+        assert!(matches!(refused, TilerError::Io(IoError::Forbidden(_))));
+        assert!(refused.is_fatal(), "UpstreamRefused must remain fatal");
+
+        let timeout = zarr_err_to_tiler_err(ZarrError::UpstreamTimeout {
+            key: "https://example.com/c/0/0".into(),
+            detail: "timed out".into(),
+        });
+        assert!(
+            matches!(
+                timeout,
+                TilerError::Io(IoError::Fs(ref io_e)) if io_e.kind() == std::io::ErrorKind::TimedOut
+            ),
+            "UpstreamTimeout must map to Io(Fs(TimedOut)) -> 504, got {timeout:?}"
+        );
+
+        assert!(matches!(
+            zarr_err_to_tiler_err(ZarrError::UnsupportedCodec {
+                codec: "mystery".into(),
+                chunk_key: "c/0/0".into(),
+                supported: cogzilla_zarr::SUPPORTED_CODECS,
+            }),
+            TilerError::NotImplemented(_)
+        ));
+        assert!(matches!(
+            zarr_err_to_tiler_err(ZarrError::UnsupportedOperation {
+                detail: "branch lookup".into(),
+            }),
+            TilerError::NotImplemented(_)
+        ));
+
+        for err in [
+            ZarrError::MissingChunk {
+                chunk_key: "c/0/0".into(),
+            },
+            ZarrError::Codec {
+                codec: "zstd".into(),
+                chunk_key: "c/0/0".into(),
+                detail: "corrupt".into(),
+            },
+            ZarrError::Io {
+                key: "c/0/0".into(),
+                message: "eof".into(),
+            },
+            ZarrError::UpstreamError {
+                key: "c/0/0".into(),
+                detail: "502".into(),
+            },
+        ] {
+            let mapped = zarr_err_to_tiler_err(err);
+            assert!(
+                matches!(mapped, TilerError::BadGateway(_)),
+                "expected BadGateway, got {mapped:?}"
+            );
+        }
+
+        assert!(matches!(
+            zarr_err_to_tiler_err(ZarrError::NotFound {
+                key: "missing.zarr".into(),
+            }),
+            TilerError::NotFound(_)
+        ));
+
+        for err in [
+            ZarrError::CapExceeded {
+                kind: "chunks",
+                computed: 512,
+                cap: 256,
+            },
+            ZarrError::ChunkTooLarge {
+                chunk_key: "c/0/0".into(),
+                bytes: 999,
+                cap: 100,
+            },
+            ZarrError::GroupNotFound {
+                path: "missing".into(),
+            },
+            ZarrError::VariableNotFound {
+                requested: "nope".into(),
+                available: vec!["temp".into()],
+            },
+            ZarrError::InvalidSelection {
+                detail: "bad".into(),
+            },
+        ] {
+            let mapped = zarr_err_to_tiler_err(err);
+            assert!(
+                matches!(mapped, TilerError::BadRequest(_)),
+                "expected BadRequest, got {mapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_io_err_preserves_upstream_timeouts() {
+        for io_err in [
+            IoError::HttpStatus {
+                status: 504,
+                url: "https://example.com/a".into(),
+            },
+            IoError::HttpStatus {
+                status: 408,
+                url: "https://example.com/a".into(),
+            },
+            IoError::Fs(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+        ] {
+            let err = map_io_err::<()>("https://example.com/a".into(), io_err).unwrap_err();
+            assert!(
+                matches!(err, ZarrError::UpstreamTimeout { .. }),
+                "expected UpstreamTimeout, got {err:?}"
+            );
         }
     }
 }
