@@ -731,3 +731,188 @@ fn mosaic_median_and_styled_match_cpu() {
     }
 }
 
+fn extract_png_chunk<'a>(png: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    if png.len() < 8 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        if data_end + 4 > png.len() {
+            return None;
+        }
+        if kind == tag {
+            return Some(&png[data_start..data_end]);
+        }
+        pos = data_end + 4;
+    }
+    None
+}
+
+#[test]
+fn gpu_indexed_png_palette_matches_cpu_for_all_named_colormaps() {
+    let named: Vec<(&str, ColormapName)> = vec![
+        ("Viridis", ColormapName::Viridis),
+        ("Magma", ColormapName::Magma),
+        ("Plasma", ColormapName::Plasma),
+        ("Inferno", ColormapName::Inferno),
+        ("Turbo", ColormapName::Turbo),
+        ("Terrain", ColormapName::Terrain),
+        ("Coolwarm", ColormapName::Coolwarm),
+        ("Ndvi/RdYlGn", ColormapName::Ndvi),
+        ("Grayscale", ColormapName::Grayscale),
+        ("gray", ColormapName::from_str_opt("gray").unwrap()),
+        ("spectral", ColormapName::from_str_opt("spectral").unwrap()),
+        ("jet", ColormapName::from_str_opt("jet").unwrap()),
+        ("cividis", ColormapName::from_str_opt("cividis").unwrap()),
+        ("bwr", ColormapName::from_str_opt("bwr").unwrap()),
+    ];
+
+    for (label, cmap) in named {
+        let lut = cmap.lut();
+        let (cpu_plte, _) = lut.nodata_plte();
+        let gpu_plte = build_plte_nodata(&lut.rgb);
+        assert_eq!(
+            &gpu_plte, cpu_plte,
+            "GPU indexed-PNG nodata palette drifted from CPU colormap for {label}"
+        );
+    }
+
+    // Reconciled Cubic policy op: single-band and multi-band share GpuColormapMode::to_policy_op.
+    assert_eq!(
+        GpuColormapMode::Cubic.to_policy_op(),
+        GpuOp::FusedColormapCubic
+    );
+}
+
+#[test]
+fn gpu_indexed_png_with_nodata_matches_cpu() {
+    let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU indexed-PNG parity test (no adapter)");
+        return;
+    };
+
+    const N: usize = 256;
+    let w = N as u32;
+    let h = N as u32;
+    let mut slab = cogzilla_codec::AlignedF32Slab::filled(N * N, 0.0);
+    let data = slab.as_mut_slice();
+    for y in 0..N {
+        for x in 0..N {
+            // Mix finite gradient values with nodata (NaN) pixels in border and interior patches.
+            let is_nodata = x < 8 || y < 8 || ((x / 32 + y / 32) % 5 == 0 && x % 32 < 12);
+            data[y * N + x] = if is_nodata {
+                f32::NAN
+            } else {
+                (x as f32 * 0.5 + y as f32 * 0.5) / (N as f32 - 1.0) * 1000.0
+            };
+        }
+    }
+    let band = DecodedBand {
+        width: w,
+        height: h,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: false,
+            min: 0.0,
+            max: 1000.0,
+        },
+    };
+    let blocks = [Some(&band)];
+    let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &blocks);
+
+    let mut u_arr = [0.0f32; N];
+    let mut v_arr = [0.0f32; N];
+    for i in 0..N {
+        u_arr[i] = i as f32;
+        v_arr[i] = i as f32;
+    }
+    let plan = cogzilla_proj::CoordPlan::Separable1D {
+        u: Box::new(u_arr),
+        v: Box::new(v_arr),
+        all_in_bounds: true,
+        src_min_col: 0,
+        src_max_col: (w - 1) as i32,
+        src_min_row: 0,
+        src_max_row: (h - 1) as i32,
+    };
+
+    for cmap in [
+        ColormapName::Viridis,
+        ColormapName::Plasma,
+        ColormapName::Terrain,
+        ColormapName::Ndvi,
+    ] {
+        let style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1000.0,
+            colormap: cmap,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+        };
+        let lut = cmap.lut();
+        let cpu_png = cogzilla_kernel::render_single_band::<N>(&plan, &src, &style);
+        let gpu_png = gpu
+            .try_render_bbox_single_band_with_lut(
+                GpuBackend::cog_slab_key(878, 0, 0, &src),
+                BboxCoordSource::Separable {
+                    u: &u_arr,
+                    v: &v_arr,
+                },
+                &src,
+                &style,
+                &lut.rgb,
+                true,
+            )
+            .expect("GPU must render indexed PNG when policy is Always");
+
+        // 1. Both PNGs must carry bit-identical PLTE and tRNS chunks.
+        let cpu_plte = extract_png_chunk(&cpu_png, b"PLTE").expect("CPU indexed PNG PLTE");
+        let gpu_plte = extract_png_chunk(&gpu_png, b"PLTE").expect("GPU indexed PNG PLTE");
+        assert_eq!(
+            gpu_plte, cpu_plte,
+            "GPU and CPU indexed-PNG PLTE chunks must be bit-identical for {cmap}"
+        );
+        assert_eq!(
+            extract_png_chunk(&gpu_png, b"tRNS"),
+            extract_png_chunk(&cpu_png, b"tRNS"),
+            "GPU and CPU indexed-PNG tRNS chunks must match for {cmap}"
+        );
+
+        // 2. Decoded RGBA pixels must agree on nodata transparency and match RGB closely.
+        let (cw, ch, cpu_rgba) = cogzilla_codec::png::decode_png_rgba(&cpu_png).unwrap();
+        let (gw, gh, gpu_rgba) = cogzilla_codec::png::decode_png_rgba(&gpu_png).unwrap();
+        assert_eq!((gw, gh), (cw, ch));
+        assert_eq!((gw, gh), (w, h));
+        let mut max_rgb_diff = 0i32;
+        let mut nodata_count = 0usize;
+        let mut valid_count = 0usize;
+        for px in 0..(N * N) {
+            let off = px * 4;
+            assert_eq!(
+                gpu_rgba[off + 3],
+                cpu_rgba[off + 3],
+                "alpha/nodata mismatch at pixel {px} for {cmap}"
+            );
+            if cpu_rgba[off + 3] == 0 {
+                nodata_count += 1;
+            } else {
+                valid_count += 1;
+                for ch in 0..3 {
+                    let d = (gpu_rgba[off + ch] as i32 - cpu_rgba[off + ch] as i32).abs();
+                    max_rgb_diff = max_rgb_diff.max(d);
+                }
+            }
+        }
+        assert!(nodata_count > 0 && valid_count > 0);
+        assert!(
+            max_rgb_diff <= 6,
+            "GPU vs CPU indexed-PNG max RGB diff {max_rgb_diff} > 6 for {cmap}"
+        );
+    }
+}
+

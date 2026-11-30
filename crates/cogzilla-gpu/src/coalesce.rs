@@ -1913,7 +1913,7 @@ impl WorkerGpu {
                 output,
             ),
             CoalescedJob::WithJpeg { .. } | CoalescedJob::WithStats { .. } => {
-                Err(GpuError::InvalidDimensions(
+                Err(GpuError::Unsupported(
                     "nested WithJpeg/WithStats is not supported".into(),
                 ))
             }
@@ -2012,7 +2012,7 @@ impl WorkerGpu {
     ) -> Result<PreparedDispatch, GpuError> {
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let alg_mode = alg.gpu_mode().ok_or_else(|| {
-            GpuError::InvalidDimensions("unsupported GPU DEM algorithm".into())
+            GpuError::Unsupported("unsupported GPU DEM algorithm".into())
         })?;
         let (src_w, src_h, src_stride, valid_expr) = match &terrain_src {
             TerrainSource::Direct(s) => (s.width, s.height, s.stride, true),
@@ -2039,7 +2039,7 @@ impl WorkerGpu {
         if (is_pointwise || is_shaded_relief)
             && !matches!(output, CoalescedOutput::Rgba8 | CoalescedOutput::RawF32)
         {
-            return Err(GpuError::InvalidDimensions(
+            return Err(GpuError::Unsupported(
                 "colorized terrain encoding requires Rgba8 or RawF32".into(),
             ));
         }
@@ -2369,7 +2369,7 @@ impl WorkerGpu {
         if output == CoalescedOutput::IndexedU8
             || (output == CoalescedOutput::RawF32 && (is_sar || lupton.is_none()))
         {
-            return Err(GpuError::InvalidDimensions(
+            return Err(GpuError::Unsupported(
                 "Rgb RawF32 requires lupton params; IndexedU8 unsupported".into(),
             ));
         }
@@ -2687,7 +2687,7 @@ impl WorkerGpu {
             ));
         }
         let alg_mode = alg.gpu_mode().ok_or_else(|| {
-            GpuError::InvalidDimensions("unsupported GPU speckle algorithm".into())
+            GpuError::Unsupported("unsupported GPU speckle algorithm".into())
         })?;
         let out_channels = match (&post, output) {
             (GpuSpecklePost::SarRgb, CoalescedOutput::RawF32) => 3,
@@ -2886,18 +2886,18 @@ impl WorkerGpu {
         let (dst_w, dst_h, pan_coord_mode, pan_u_slice, pan_v_slice) =
             Self::validate_plan(pan_plan)?;
         let expected_ms_bands = if params.has_nir { 4u32 } else { 3u32 };
-        if ms_w != dst_w
-            || ms_h != dst_h
-            || ms_slab.num_bands < expected_ms_bands
-            || output == CoalescedOutput::IndexedU8
-        {
+        if output == CoalescedOutput::IndexedU8 {
+            return Err(GpuError::Unsupported(
+                "pansharpen job does not support IndexedU8 output".into(),
+            ));
+        }
+        if ms_w != dst_w || ms_h != dst_h || ms_slab.num_bands < expected_ms_bands {
             return Err(GpuError::InvalidDimensions(
-                "pansharpen job requires matching non-zero MS/PAN dims, 3/4 MS bands, and Rgba8 or RawF32 output"
-                    .into(),
+                "pansharpen job requires matching non-zero MS/PAN dims and 3/4 MS bands".into(),
             ));
         }
         let pan_method = params.method.gpu_mode().ok_or_else(|| {
-            GpuError::InvalidDimensions("unsupported GPU pansharpen method".into())
+            GpuError::Unsupported("unsupported GPU pansharpen method".into())
         })?;
         let out_channels = if output == CoalescedOutput::RawF32 { 3 } else { 1 };
         let out_words = dst_w * dst_h * out_channels;
@@ -3002,7 +3002,7 @@ impl WorkerGpu {
         quality: u8,
     ) -> Result<(), GpuError> {
         if dispatch.output != CoalescedOutput::Rgba8 {
-            return Err(GpuError::InvalidDimensions(
+            return Err(GpuError::Unsupported(
                 "WithJpeg requires an inner Rgba8 job".into(),
             ));
         }
@@ -3054,7 +3054,7 @@ impl WorkerGpu {
             && dispatch.wg_z == 1
             && dispatch.out_words == dispatch.dst_w.saturating_mul(dispatch.dst_h);
         if !valid_inner {
-            return Err(GpuError::InvalidDimensions(
+            return Err(GpuError::Unsupported(
                 "WithStats requires an inner single-band RawF32 job".into(),
             ));
         }
@@ -4288,6 +4288,71 @@ mod tests {
         assert_eq!(
             shader_modes, rust_modes,
             "terrain.wgsl alg_mode literals must match DemAlgorithm::gpu_mode()"
+        );
+    }
+
+    #[test]
+    fn unsupported_mode_returns_unsupported_distinct_from_invalid_dimensions() {
+        let Some(ctx) = GpuContext::new_default().ok() else {
+            eprintln!("skipping GpuError::Unsupported test (no adapter)");
+            return;
+        };
+        let coalescer = GpuCoalescer::new(&ctx, 4, 200);
+        let plane = vec![1.0f32; 16];
+        let slab = Arc::new(
+            GpuMultiBandSlab::upload_bands(&ctx.device, &[&plane, &plane, &plane], 4, 4, 4)
+                .unwrap(),
+        );
+        let plan = OwnedCoordPlan::Separable1D {
+            u: vec![0.0, 1.0, 2.0, 3.0],
+            v: vec![0.0, 1.0, 2.0, 3.0],
+        };
+
+        // Unsupported mode (Rgb with IndexedU8) must return GpuError::Unsupported.
+        let err = coalescer
+            .submit(CoalescedJob::Rgb {
+                slab: Arc::clone(&slab),
+                plan,
+                mode: GpuColormapMode::Nearest,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                nodata_fill: [0.0; 3],
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                lupton: None,
+                output: CoalescedOutput::IndexedU8,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, GpuError::Unsupported(_)),
+            "expected GpuError::Unsupported, got {err:?}"
+        );
+
+        // Zero output dimensions must still return GpuError::InvalidDimensions.
+        let dim_err = coalescer
+            .submit(CoalescedJob::Rgb {
+                slab,
+                plan: OwnedCoordPlan::Separable1D {
+                    u: vec![],
+                    v: vec![],
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                nodata_fill: [0.0; 3],
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                lupton: None,
+                output: CoalescedOutput::Rgba8,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(dim_err, GpuError::InvalidDimensions(_)),
+            "expected GpuError::InvalidDimensions, got {dim_err:?}"
         );
     }
 }

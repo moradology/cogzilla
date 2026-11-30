@@ -13,6 +13,8 @@ pub enum GpuError {
     BufferMap(String),
     #[error("invalid dimensions: {0}")]
     InvalidDimensions(String),
+    #[error("unsupported GPU mode: {0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, Default)]

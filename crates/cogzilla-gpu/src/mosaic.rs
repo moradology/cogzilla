@@ -683,7 +683,7 @@ impl GpuMosaicCompositor {
                     Some(stack_bytes),
                 ))
             }
-            _ => Err(GpuError::InvalidDimensions(
+            _ => Err(GpuError::Unsupported(
                 "single-band mosaic output requires MosaicUpload::Staged or MosaicUpload::Direct"
                     .into(),
             )),
@@ -740,7 +740,7 @@ impl GpuMosaicCompositor {
                     Some(total_bytes),
                 ))
             }
-            _ => Err(GpuError::InvalidDimensions(
+            _ => Err(GpuError::Unsupported(
                 "RGB mosaic output requires MosaicUpload::StagedRgb or MosaicUpload::DirectRgb"
                     .into(),
             )),
@@ -969,7 +969,7 @@ impl GpuMosaicCompositor {
                     self.run_f32_bands_bindings(&bindings, width, height, plane_stride)?;
                 Ok(MosaicCompositeResult::F32Bands(bands))
             }
-            _ => Err(GpuError::InvalidDimensions(
+            _ => Err(GpuError::Unsupported(
                 "F32Bands mosaic output requires MosaicUpload::StagedBands or MosaicUpload::DirectBands"
                     .into(),
             )),
