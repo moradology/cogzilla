@@ -3,6 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use cogzilla_io::{ByteStore, TileByteReq};
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
 use crate::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -109,7 +110,7 @@ impl BoundedQueryCache {
     }
 }
 
-impl GeoparquetCatalog {
+impl<S: ByteStore> GeoparquetCatalog<S> {
     pub async fn query_wgs84(
         &self,
         wgs84_bbox: [f64; 4],
@@ -512,11 +513,25 @@ impl GeoparquetCatalog {
 
         let planned = plan_row_group_leaves(&part.meta, rg_idx, part.file_size, &leaf_indices)
             .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
-        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
-        let fetched = if ranges.is_empty() {
+        let fetched = if planned.is_empty() {
             Vec::new()
+        } else if planned.iter().all(|p| u32::try_from(p.length).is_ok()) {
+            let reqs: Vec<TileByteReq> = planned
+                .iter()
+                .enumerate()
+                .map(|(slot, p)| TileByteReq {
+                    slot,
+                    offset: p.offset,
+                    len: p.length as u32,
+                })
+                .collect();
+            self.io.get_ranges(&part.uri, &reqs, 8).await?
         } else {
-            self.io.fetch_uri_ranges(&part.uri, &ranges).await?
+            let mut out = Vec::with_capacity(planned.len());
+            for p in &planned {
+                out.push(self.io.get_range(&part.uri, p.offset, p.length).await?.bytes);
+            }
+            out
         };
         let mut col_map = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)
             .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
@@ -757,8 +772,8 @@ impl GeoparquetCatalog {
     }
 }
 
-async fn open_partitions_bounded<'a>(
-    cat: &'a GeoparquetCatalog,
+async fn open_partitions_bounded<'a, S: ByteStore>(
+    cat: &'a GeoparquetCatalog<S>,
     parts: &[&'a PartitionSource],
 ) -> Result<Vec<Arc<OpenedPartition>>, CatalogError> {
     if parts.len() == 1 {

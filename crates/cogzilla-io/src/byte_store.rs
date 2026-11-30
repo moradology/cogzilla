@@ -172,6 +172,15 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
             ))
         }
     }
+
+    /// Process-unique identifier for cache isolation (preserved across `Clone`).
+    ///
+    /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
+    /// distinct store instances never share cached payloads. Backends without per-instance
+    /// identity default to `0`.
+    fn store_id(&self) -> u64 {
+        0
+    }
 }
 
 impl<T: ByteStore> ByteStore for Arc<T> {
@@ -233,19 +242,33 @@ impl<T: ByteStore> ByteStore for Arc<T> {
     ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
         (**self).list_prefix(uri_prefix, max_keys)
     }
+
+    fn store_id(&self) -> u64 {
+        (**self).store_id()
+    }
 }
+
+/// Process-unique counter for [`MemoryByteStore`] IDs (disjoint from `CogStore`'s low IDs).
+static NEXT_MEM_STORE_ID: AtomicU64 = AtomicU64::new(1 << 62);
 
 /// Deterministic in-memory [`ByteStore`] with built-in atomic request and byte counters.
 ///
 /// Works identically on native and `wasm32` targets without sockets or filesystem I/O.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct MemoryByteStore {
+    store_id: u64,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     objects: Arc<dashmap::DashMap<String, Bytes, ahash::RandomState>>,
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     objects: Arc<std::sync::RwLock<std::collections::HashMap<String, Bytes>>>,
     requests: Arc<AtomicU64>,
     bytes_read: Arc<AtomicU64>,
+}
+
+impl Default for MemoryByteStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for MemoryByteStore {
@@ -255,6 +278,7 @@ impl std::fmt::Debug for MemoryByteStore {
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         let objects = self.objects.read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("MemoryByteStore")
+            .field("store_id", &self.store_id)
             .field("objects", &objects)
             .field("requests", &self.requests.load(Ordering::Relaxed))
             .field("bytes_read", &self.bytes_read.load(Ordering::Relaxed))
@@ -265,6 +289,7 @@ impl std::fmt::Debug for MemoryByteStore {
 impl MemoryByteStore {
     pub fn new() -> Self {
         Self {
+            store_id: NEXT_MEM_STORE_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             objects: Arc::new(dashmap::DashMap::with_hasher(ahash::RandomState::new())),
             #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
@@ -272,6 +297,10 @@ impl MemoryByteStore {
             requests: Arc::new(AtomicU64::new(0)),
             bytes_read: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn store_id(&self) -> u64 {
+        self.store_id
     }
 
     pub fn insert(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
@@ -483,6 +512,10 @@ impl ByteStore for MemoryByteStore {
             }
             Ok(out)
         }
+    }
+
+    fn store_id(&self) -> u64 {
+        self.store_id
     }
 }
 

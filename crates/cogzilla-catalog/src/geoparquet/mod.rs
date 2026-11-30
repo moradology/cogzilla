@@ -28,7 +28,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cogzilla_io::CogStore;
+use cogzilla_io::{ByteStore, CogStore};
 pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_parquet::{BboxCols, FileMetaData, RowGroupBboxStat};
 use cogzilla_proj::mercator_to_lonlat_deg;
@@ -107,8 +107,8 @@ struct PartitionSource {
     opened: tokio::sync::OnceCell<Arc<OpenedPartition>>,
 }
 
-pub struct GeoparquetCatalog {
-    io: Arc<CogStore>,
+pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
+    io: Arc<S>,
     uri: String,
     is_remote: bool,
     kind: CatalogSourceKind,
@@ -121,7 +121,7 @@ pub struct GeoparquetCatalog {
     query_cache: Mutex<BoundedQueryCache>,
 }
 
-impl std::fmt::Debug for GeoparquetCatalog {
+impl<S: ByteStore> std::fmt::Debug for GeoparquetCatalog<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoparquetCatalog")
             .field("uri", &self.uri)
@@ -135,9 +135,9 @@ impl std::fmt::Debug for GeoparquetCatalog {
     }
 }
 
-impl GeoparquetCatalog {
+impl<S: ByteStore> GeoparquetCatalog<S> {
     pub async fn open(
-        io: Arc<CogStore>,
+        io: Arc<S>,
         uri: impl Into<String>,
         mut opts: GeoparquetOptions,
     ) -> Result<Arc<Self>, CatalogError> {
@@ -147,7 +147,7 @@ impl GeoparquetCatalog {
         let is_remote = uri_is_remote(&uri);
 
         if is_geoparquet_path(&uri) {
-            let opened = open_parquet_partition(&io, &uri).await?;
+            let opened = open_parquet_partition(io.as_ref(), &uri).await?;
             let bounds_wgs84 = opened.bounds_wgs84;
             let total_rows = Some(opened.meta.num_rows.max(0) as usize);
             let known_assets = match &opened.asset_schema {
@@ -182,12 +182,14 @@ impl GeoparquetCatalog {
             }));
         }
 
-        let is_hive_dir = uri.ends_with('/') || (!is_remote && std::path::Path::new(&uri).is_dir());
+        let is_local_dir = !is_remote
+            && std::path::Path::new(uri.strip_prefix("file://").unwrap_or(&uri)).is_dir();
+        let is_hive_dir = uri.ends_with('/') || is_local_dir;
         if is_hive_dir {
-            let keys = if !is_remote {
+            let keys = if is_local_dir {
                 collect_local_hive_keys(&uri, 1000)?
             } else {
-                io.list_uri_prefix(&uri, 1000).await?
+                io.list_prefix(&uri, 1000).await?
             };
             let mut partitions = Vec::new();
             for rel in keys {
@@ -223,13 +225,13 @@ impl GeoparquetCatalog {
         }
 
         // JSON partition manifest or pure-Rust Iceberg metadata.json
-        let raw_bytes = io.fetch_uri_bytes(&uri, MAX_MANIFEST_BYTES).await?;
+        let raw_bytes = io.get_bytes_capped(&uri, MAX_MANIFEST_BYTES).await?;
         let val: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
             CatalogError::BadRequest(format!("invalid GeoParquet manifest JSON at {uri:?}: {e}"))
         })?;
 
         let (kind, partitions, manifest_bounds, known_assets) = if is_iceberg_metadata(&val) {
-            let parts = parse_iceberg_metadata(&io, &uri, is_remote, &val).await?;
+            let parts = parse_iceberg_metadata(io.as_ref(), &uri, is_remote, &val).await?;
             (CatalogSourceKind::IcebergMetadata, parts, None, Vec::new())
         } else if val.get("partitions").and_then(Value::as_array).is_some() {
             parse_json_manifest(&uri, is_remote, &val)?
@@ -281,7 +283,7 @@ impl GeoparquetCatalog {
         &'a self,
         part: &'a PartitionSource,
     ) -> Result<Arc<OpenedPartition>, CatalogError> {
-        let io = &self.io;
+        let io = self.io.as_ref();
         let uri = &part.uri;
         let is_remote = self.is_remote;
         let cell = part
@@ -295,7 +297,7 @@ impl GeoparquetCatalog {
     }
 }
 
-impl SceneCatalog for GeoparquetCatalog {
+impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
         Vec::new()
     }
