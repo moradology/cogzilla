@@ -1034,3 +1034,45 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(poly["type"], "Polygon");
     assert_closed_ring(&poly);
 }
+#[test] fn pgstac_stats_feature_collection_cap_and_width_height_bounds() {
+    let feat = json!({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}, "properties": {}});
+    let fc = json!({"type": "FeatureCollection", "features": vec![feat; 5]});
+    let body = serde_json::to_vec(&fc).unwrap();
+    let err = cogzilla_pgstac::query_params::parse_feature_or_fc_capped(Some(&body), 4).unwrap_err();
+    assert_eq!(param_error(err).status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        cogzilla_pgstac::query_params::parse_feature_or_fc_capped(Some(&body), 5).unwrap().0.len(),
+        5
+    );
+    assert_eq!(part_size_from_query(&query_pairs("width=4097")).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(part_size_from_query(&query_pairs("height=5000")).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(part_size_from_query(&query_pairs("width=4096&height=4096")).is_ok());
+}
+#[test] fn pgstac_point_and_bitemporal_scene_caps() {
+    use std::collections::BTreeMap;
+    let items: Vec<MosaicItem> = (0..50)
+        .map(|i| {
+            let mut assets = BTreeMap::new();
+            assets.insert("visual".to_string(), json!({"href": format!("https://example.com/item-{i}.tif")}));
+            MosaicItem {
+                id: format!("item-{i}"),
+                collection: Some("col".to_string()),
+                bbox: Some([0.0, 0.0, 1.0, 1.0]),
+                assets,
+                self_href: None,
+            }
+        })
+        .collect();
+    let specs = vec![AssetSpec { name: "visual".to_string(), indexes: None, expression: None }];
+    let jobs = point::collect_point_jobs(&items, &specs).unwrap();
+    assert_eq!(jobs.len(), MAX_SCENES_PER_POINT);
+    assert_eq!(jobs[0].0, "col/item-0");
+
+    // Multi-window temporal budgets never exceed the single-window scene cap.
+    for windows in 1..=4usize {
+        let tile_per_win = per_window_scene_cap(MAX_SCENES_PER_TILE, windows);
+        assert!(tile_per_win * windows <= MAX_SCENES_PER_TILE, "windows={windows}, tile_per_win={tile_per_win}");
+        let pt_per_win = per_window_scene_cap(MAX_SCENES_PER_POINT, windows);
+        assert!(pt_per_win * windows <= MAX_SCENES_PER_POINT, "windows={windows}, pt_per_win={pt_per_win}");
+    }
+}

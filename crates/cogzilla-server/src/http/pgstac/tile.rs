@@ -30,15 +30,32 @@ fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<Stri
 }
 
 /// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels without
-/// overflow or wraparound.
-fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> Result<u32, Resp> {
-    match scale {
-        None => Ok(default_tile_size),
+/// overflow or wraparound, enforcing `max_ts` (`COGZILLA_MAX_TILESIZE`).
+pub(super) fn checked_tile_side_with_max(
+    scale: Option<u32>,
+    default_tile_size: u32,
+    max_ts: u32,
+) -> Result<u32, Resp> {
+    let side = match scale {
+        None => default_tile_size,
         Some(s) if (1..=8).contains(&s) => s
             .checked_mul(256)
-            .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
-        Some(_) => Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
+            .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x"))?,
+        Some(_) => return Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
+    };
+    if side == 0 || side > max_ts {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            format!("tile size {side} exceeds maximum {max_ts}"),
+        ));
     }
+    Ok(side)
+}
+
+/// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels, enforcing
+/// `Config::global().max_tilesize`.
+pub(super) fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> Result<u32, Resp> {
+    checked_tile_side_with_max(scale, default_tile_size, crate::config::Config::global().max_tilesize)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,6 +155,11 @@ pub(super) async fn tile(
         let auto_format = explicit.is_empty();
         let engine = ctx.engine;
         let dim = side;
+        if engine.tile_cache.max_bytes() > 0 {
+            let scene_uris: Vec<String> = scenes.iter().flat_map(|s| s.iter().cloned()).collect();
+            let _ = engine.store.ensure_uris_fresh(&scene_uris).await;
+            engine.sync_tile_cache_epoch();
+        }
         let cache_key = format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes));
         let made = engine.tile_cache.get_or_render(cache_key, || async {
             let pq_tile = if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
@@ -199,5 +221,19 @@ mod tests {
             let resp = checked_tile_side(Some(bad), 256).unwrap_err();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "scale={bad}");
         }
+    }
+
+    #[test]
+    fn checked_tile_side_respects_max_tilesize() {
+        assert_eq!(checked_tile_side_with_max(Some(1), 256, 512).unwrap(), 256);
+        assert_eq!(checked_tile_side_with_max(Some(2), 256, 512).unwrap(), 512);
+        // @3x = 768 and @8x = 2048 must be rejected when max_tilesize = 512.
+        for scale in [3u32, 4, 8] {
+            let resp = checked_tile_side_with_max(Some(scale), 256, 512).unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "scale=@{scale}x with max_ts=512");
+        }
+        // Default tile_size exceeding max_tilesize or 0 must also be rejected.
+        assert_eq!(checked_tile_side_with_max(None, 1024, 512).unwrap_err().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(checked_tile_side_with_max(None, 0, 512).unwrap_err().status(), StatusCode::BAD_REQUEST);
     }
 }

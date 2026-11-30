@@ -35,17 +35,19 @@ use crate::http::query::ParsedQuery;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
 use crate::stats::{PolygonMask, encode_rgba_output_colour, extract_geojson_crs};
 
-use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc};
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
 use super::stats::stats_options;
+use super::tile::checked_tile_side;
 use super::validation::{
     MosaicQuery, check_coord_crs, check_mosaic_query, format_error, in_degrees, parse_limits,
     parse_lookup, part_grid, part_size_from_query, path_size, point_coords, point_query_error,
     render_query_error, tile_bounds_error, tile_grid,
 };
 use super::{
-    Ctx, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail, engine_error,
-    invalid_param, item_name, json_resp, no_content, parse_bbox4, placed, placed_as, query_value,
+    Ctx, MAX_SCENES_PER_POINT, MAX_SCENES_PER_TILE, bad_request, bbox_polygon, db_error, detail,
+    engine_error, invalid_param, item_name, json_resp, no_content, parse_bbox4,
+    per_window_scene_cap, placed, placed_as, query_value,
 };
 
 struct WindowPlan {
@@ -128,9 +130,10 @@ fn build_window_scenes(
     plans: &[WindowPlan],
     per_win_items: &[Arc<Vec<MosaicItem>>],
     asset_names: &[String],
+    per_win_cap: usize,
     strict: bool,
 ) -> Result<Vec<TemporalWindowScenes>, EngineError> {
-    let raw = extract_window_scenes(per_win_items, asset_names, MAX_SCENES_PER_TILE, strict)
+    let raw = extract_window_scenes(per_win_items, asset_names, per_win_cap, strict)
         .map_err(|e| match e {
             cogzilla_pgstac::query_params::ParamError::Forbidden(msg) => {
                 EngineError::Io(cogzilla_io::IoError::Forbidden(msg))
@@ -153,12 +156,13 @@ async fn composite_pg_windows_raster(
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
 ) -> Result<(Selected, Vec<String>, Vec<String>), EngineError> {
-    let windows = build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, true)?;
+    let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
+    let windows = build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, per_win_cap, true)?;
     let params = TemporalRasterParams {
         assets: &rw.query.assets, asset_names: &rw.asset_names, bidx: &pq.bidx, expr_raw: &rw.expr_raw,
         resampling: rw.query.resampling, reproject: rw.query.reproject, quality_expr: rw.query.quality_expr.as_deref(),
         nodata: pq.nodata, unscale: pq.unscale, bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask,
-        max_scenes_per_tile: MAX_SCENES_PER_TILE,
+        max_scenes_per_tile: per_win_cap,
     };
     composite_windows_raster(
         &engine.tiler, &windows, &params,
@@ -235,11 +239,13 @@ async fn handle_temporal_point(
     let mut limits = parse_limits(pairs)?;
     (limits.exitwhenfull, limits.skipcovered) = (false, false);
     let rw = resolve_pg_windows(pg, rec, pq, pairs).await?;
+    let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_POINT, rw.plans.len());
+    limits.items_limit = limits.items_limit.min(per_win_cap as i32);
     let per_win = query_window_items(pg, &rw, &json!({ "type": "Point", "coordinates": [lon, lat] }), limits, None, parse_lookup(pairs)?).await?;
-    let windows = build_window_scenes(&rw.plans, &per_win, &rw.asset_names, false).map_err(|e| engine_error(&e))?;
+    let windows = build_window_scenes(&rw.plans, &per_win, &rw.asset_names, per_win_cap, false).map_err(|e| engine_error(&e))?;
     let (values, band_names, band_descriptions, used) = composite_windows_point(
         &ctx.engine.tiler, &windows, &rw.query.assets, &rw.asset_names, rw.query.asset_as_band,
-        &rw.expr_raw, rw.query.quality_expr.as_deref(), pq.nodata, pq.unscale, lon, lat, rw.mode, MAX_SCENES_PER_TILE,
+        &rw.expr_raw, rw.query.quality_expr.as_deref(), pq.nodata, pq.unscale, lon, lat, rw.mode, per_win_cap,
     ).await.map_err(|e| engine_error(&e))?;
     let mut resp = json_resp(StatusCode::OK, &json!({ "coordinates": [x, y], "values": values, "band_names": band_names, "band_descriptions": band_descriptions }));
     attach_x_assets(&mut resp, &used);
@@ -255,16 +261,16 @@ async fn handle_temporal_tile(
     let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))?;
     let (y, scale, ext_opt) = parse_y_scale_ext(ys).ok_or_else(|| invalid_param("path", "y", "Input should be a valid integer"))?;
-    if scale.is_some_and(|s| !(1..=8).contains(&s)) { return Err(bad_request("a tile's scale is from @1x to @8x".into())); }
+    let side = checked_tile_side(scale, pq.tile_size)?;
     let ext = if ys.contains('.') { ext_opt.unwrap_or("") } else { "" };
     if let Some(r) = format_error(Some(ext)) { return Err(r); }
-    let side = scale.map_or(pq.tile_size, |s| s * 256);
     let Some(tg) = resolve_temporal_tile_geom(tms_def, zs, xs, y, pq.buffer, side, crate::http::request_helpers::web_mercator_buffered_3857_bbox)
         .map_err(|e| match e { Ok(n) => invalid_param("path", n, "Input should be a valid integer"), Err(te) => engine_error(&te) })?
     else { return Ok(no_content()); };
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
+    let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let per_win = query_window_items(pg, &rw, &tg.geom, rw.query.limits, tile_grid(scale, &pq), rw.query.lookup).await?;
-    let _ = ctx.engine.store.ensure_uris_fresh(&collect_window_hrefs(&per_win, &rw.asset_names, MAX_SCENES_PER_TILE)).await;
+    let _ = ctx.engine.store.ensure_uris_fresh(&collect_window_hrefs(&per_win, &rw.asset_names, per_win_cap)).await;
     ctx.engine.sync_tile_cache_epoch();
 
     let sig_entries: Vec<_> = rw.plans.iter().zip(&per_win)
@@ -358,7 +364,13 @@ async fn handle_temporal_stats(
     let size = part_size_from_query(pairs)?;
     stats_options(pairs)?;
     let stats_opts = build_stats_options(&pq, false).map_err(|e| engine_error(&e))?;
-    let (features, single) = parse_feature_or_fc(body.map(Bytes::as_ref)).map_err(super::param_error)?;
+    let (features, single) = parse_feature_or_fc_capped(
+        body.map(Bytes::as_ref),
+        crate::http::request_helpers::max_statistics_features(),
+    )
+    .map_err(super::param_error)?;
+    crate::http::request_helpers::check_feature_collection_len(features.len())
+        .map_err(|e| engine_error(&e))?;
     let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
     let mut out = Vec::with_capacity(features.len());
     for (nth, feature) in features.iter().enumerate() {

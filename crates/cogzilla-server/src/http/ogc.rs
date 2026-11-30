@@ -233,7 +233,7 @@ pub(super) fn build_tile_request_for_tms(
         has_color_formula: pq.color_formula.is_some(),
         return_mask: pq.return_mask,
     };
-    core_ogc::build_tile_request_for_tms(
+    let (treq, ct) = core_ogc::build_tile_request_for_tms(
         engine.map(|e| e.tiler.as_ref()),
         tile,
         scale_opt,
@@ -244,7 +244,15 @@ pub(super) fn build_tile_request_for_tms(
         tms_id,
         source_cog,
         typed_arrays,
-    )
+    )?;
+    let max_ts = crate::config::Config::global().max_tilesize;
+    if treq.tile_size > max_ts {
+        return Err(EngineError::BadRequest(format!(
+            "tile size {} exceeds maximum {max_ts}",
+            treq.tile_size
+        )));
+    }
+    Ok((treq, ct))
 }
 
 fn stats_view(pq: &ParsedQuery) -> core_ogc::StatsQueryView<'_> {

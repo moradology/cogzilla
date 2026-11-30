@@ -248,3 +248,15 @@
             assert!(bad.errors.iter().any(|e| e.starts_with("invalid tiff_")), "expected invalid tiff_* error for {bad_qs}, got {:?}", bad.errors);
         }
     }
+
+    #[test]
+    fn scale_param_respects_max_tilesize() {
+        use super::parse_ext::checked_scale_tilesize;
+
+        assert_eq!(checked_scale_tilesize(1, 512).unwrap(), 256);
+        assert_eq!(checked_scale_tilesize(2, 512).unwrap(), 512);
+        assert!(checked_scale_tilesize(3, 512).unwrap_err().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(4, 512).unwrap_err().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(0, 2048).is_err());
+        assert!(checked_scale_tilesize(5, 2048).is_err());
+    }

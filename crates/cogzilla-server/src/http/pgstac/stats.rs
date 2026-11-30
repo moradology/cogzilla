@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{Lookup, PgStac};
-use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc, query_value};
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
 use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
@@ -116,7 +116,13 @@ pub(super) async fn mosaic_statistics(
         };
         let size = part_size_from_query(pairs)?;
         let (opts, cover_scale) = stats_options(pairs)?;
-        let (features, single) = parse_feature_or_fc(body.map(Bytes::as_ref)).map_err(param_error)?;
+        let (features, single) = parse_feature_or_fc_capped(
+            body.map(Bytes::as_ref),
+            crate::http::request_helpers::max_statistics_features(),
+        )
+        .map_err(param_error)?;
+        crate::http::request_helpers::check_feature_collection_len(features.len())
+            .map_err(|e| engine_error(&e))?;
         let req = StatsRequest {
             query, size, opts, cover_scale,
             expression: index_math.or_else(|| query_value(pairs, "expression")),

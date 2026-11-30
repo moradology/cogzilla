@@ -63,8 +63,15 @@ pub(super) use self::validation::{plain_numbers, query_pairs};
 pub(super) use cogzilla_pgstac::item_meta::{asset_math_asked, item_preview_route};
 
 const MAX_SCENES_PER_TILE: usize = 256;
+const MAX_SCENES_PER_POINT: usize = 16;
 const MAX_ASSETS_PER_SCENE: usize = 3;
 const MAX_ASSETS_PER_ITEM: usize = 16;
+
+/// Divide a total scene budget evenly across `window_count` temporal windows so multi-window
+/// requests cannot multiply the scene cap by 4×.
+pub(super) fn per_window_scene_cap(total_budget: usize, window_count: usize) -> usize {
+    (total_budget / window_count.max(1)).max(1)
+}
 
 pub(super) struct Ctx<'a> {
     pub engine: &'a Arc<TileEngine>,
