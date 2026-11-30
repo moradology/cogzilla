@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
 use cogzilla_tiler::{CogBlockStore, TilerContext, ZarrByteStore, ZarrCaches};
-use cogzilla_zonal::BurnedLabels;
+use cogzilla_zonal::{BurnedLabels, quantile_linear_type7_f32};
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 
@@ -150,9 +150,9 @@ impl WelfordChannel {
         } else {
             self.reservoir.sort_by(|a, b| a.total_cmp(b));
             (
-                Some(quantile_sorted(&self.reservoir, 0.02)),
-                Some(quantile_sorted(&self.reservoir, 0.50)),
-                Some(quantile_sorted(&self.reservoir, 0.98)),
+                Some(quantile_linear_type7_f32(&self.reservoir, 0.02)),
+                Some(quantile_linear_type7_f32(&self.reservoir, 0.50)),
+                Some(quantile_linear_type7_f32(&self.reservoir, 0.98)),
             )
         };
         ChannelStatsReport {
@@ -169,18 +169,6 @@ impl WelfordChannel {
             p98,
         }
     }
-}
-
-fn quantile_sorted(sorted: &[f32], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return f64::from(sorted[0]);
-    }
-    let pos = q.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    f64::from(sorted[lo]) * (1.0 - frac) + f64::from(sorted[hi]) * frac
 }
 
 /// Compute streaming Welford normalization statistics and label class weights across `patches`.

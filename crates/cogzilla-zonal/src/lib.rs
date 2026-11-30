@@ -14,8 +14,9 @@ pub mod reducers;
 
 pub use self::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
-    compute_f32_band_stats, compute_f64_band_stats, empty_band_stats_json, format_category_key,
-    percentile_key, quantile_rank,
+    compute_f32_band_stats, compute_f64_band_stats, compute_weighted_step_band_stats,
+    empty_band_stats_json, format_category_key, percentile_key, quantile_linear_type7,
+    quantile_linear_type7_f32, quantile_rank,
 };
 pub use self::burn::{
     BurnMerge, BurnMode, BurnedLabels, DEFAULT_MAX_BURN_BYTES, burn_zone_iter_to_grid,

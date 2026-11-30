@@ -755,9 +755,201 @@ pub struct BandStatsFinalize<'a> {
 /// The rank rio-tiler takes a quantile `q` (0 to 1) at among `n` sorted values: with every
 /// pixel's weight 1, `numpy.searchsorted(cumsum, q * n)` is the first value whose count reaches
 /// `q * n`, so an even count's median is the lower of its two middle values.
+///
+/// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
 pub fn quantile_rank(n: usize, q: f64) -> usize {
     let target = q * n as f64;
     (target.ceil() as usize).saturating_sub(1).min(n.saturating_sub(1))
+}
+
+#[inline]
+fn linear_type7_interp(n: usize, p: f64, at: impl Fn(usize) -> f64) -> f64 {
+    debug_assert!(n > 0);
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return at(0);
+    }
+    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    let a = at(lo);
+    a + frac * (at(hi) - a)
+}
+
+/// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted non-empty
+/// slice of finite values, with probability `p` clamped to `[0.0, 1.0]`.
+///
+/// # Quantile rules across the workspace
+///
+/// | Rule | Location | Used by |
+/// | --- | --- | --- |
+/// | Lower nearest rank (rio-tiler unweighted) | [`quantile_rank`] | CPU `/statistics` (COG, Zarr, STAC, Mosaic) |
+/// | Weighted step (rio-tiler weighted) | [`compute_weighted_step_band_stats`] | pgSTAC `/statistics` (`cogzilla-tiler/src/zonal_grid.rs`) |
+/// | Weighted midpoint-CDF interpolation | `cogzilla_zonal::reducers` | Exact analytical zonal statistics (`exactextract`-style) |
+/// | 1,024-bin CDF interpolation | `cogzilla_gpu::stats` | GPU-accelerated `/statistics` |
+/// | NumPy linear (Hyndman-Fan type 7) | [`quantile_linear_type7`] / [`quantile_linear_type7_f32`] | `rescale=auto` / `rescale=p<lo>,p<hi>` (`cogzilla-tiler`) and ML corpus stats (`cogzilla-ml`) |
+#[inline]
+pub fn quantile_linear_type7(sorted: &[f64], p: f64) -> f64 {
+    linear_type7_interp(sorted.len(), p, |i| sorted[i])
+}
+
+/// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
+#[inline]
+pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
+    linear_type7_interp(sorted.len(), p, |i| f64::from(sorted[i]))
+}
+
+/// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule
+/// (`numpy.searchsorted(cumsum(weights), q * total)`).
+///
+/// Used by pgSTAC `/statistics` (`cogzilla_tiler::zonal_grid::band_statistics`) for rio-tiler
+/// parity over a polygon's sub-pixel coverage grid.
+pub fn compute_weighted_step_band_stats(
+    values: &[f64],
+    coverage: &[f32],
+    description: &str,
+    opts: &StatsOptions,
+) -> BandStats {
+    let mut pairs: Vec<(f64, f32)> = values
+        .iter()
+        .zip(coverage)
+        .filter(|(v, _)| v.is_finite())
+        .map(|(&v, &w)| (v, w))
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let valid = pairs.len();
+    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
+    let valid_percent = if covered == 0 {
+        0.0
+    } else {
+        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
+    };
+
+    let mut keys: Vec<f64> = Vec::new();
+    let mut key_counts: Vec<u64> = Vec::new();
+    for &(v, _) in &pairs {
+        if keys.last() == Some(&v) {
+            *key_counts.last_mut().unwrap_or(&mut 0) += 1;
+        } else {
+            keys.push(v);
+            key_counts.push(1);
+        }
+    }
+
+    let histogram = if opts.categorical {
+        let integral = pairs.iter().all(|(v, _)| v.fract() == 0.0);
+        let wanted: &[f64] = match opts.categories.as_deref() {
+            Some(cats) if !cats.is_empty() => cats,
+            _ => &keys,
+        };
+        let counts: Vec<u64> = wanted
+            .iter()
+            .map(|c| keys.binary_search_by(|k| k.total_cmp(c)).map_or(0, |i| key_counts[i]))
+            .collect();
+        let labels: Vec<serde_json::Value> = wanted
+            .iter()
+            .map(|&v| {
+                if integral && v.fract() == 0.0 && v.abs() < 9.0e15 {
+                    serde_json::json!(v as i64)
+                } else {
+                    serde_json::json!(v)
+                }
+            })
+            .collect();
+        BandHistogram::Categorical(serde_json::json!([counts, labels]))
+    } else {
+        let edges = if let Some(ref e) = opts.histogram_edges {
+            e.clone()
+        } else {
+            let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
+            crate::histogram::bin_edges(
+                opts.histogram_bins,
+                None,
+                opts.histogram_range,
+                min_max,
+                HistDtype::Float64,
+            )
+        };
+        let mut counts = vec![0u64; edges.len().saturating_sub(1)];
+        if !counts.is_empty() {
+            let mut binner = AscendingBins::new(&edges);
+            for &(v, _) in &pairs {
+                if let Some(bin) = binner.bin_of(v) {
+                    counts[bin] += 1;
+                }
+            }
+        }
+        BandHistogram::NumericInt(counts, edges)
+    };
+
+    let mut stats = BandStats {
+        min: None,
+        max: None,
+        mean: None,
+        count: StatCount::Float(0.0),
+        sum: 0.0,
+        std: None,
+        median: None,
+        majority: None,
+        minority: None,
+        unique: StatCount::Float(0.0),
+        valid_percent,
+        masked_pixels: StatCount::Float((values.len() - valid) as f64),
+        valid_pixels: StatCount::Float(valid as f64),
+        percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
+        histogram,
+        categories: None,
+        category_areas: None,
+        area: None,
+        length: None,
+        description: Some(description.to_string()),
+    };
+    if valid == 0 {
+        return stats;
+    }
+
+    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
+    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
+    let mean = sum / count;
+    let variance =
+        pairs.iter().map(|p| f64::from(p.1) * (p.0 - mean).powi(2)).sum::<f64>() / count;
+
+    let mut running = Vec::with_capacity(valid);
+    let mut acc = 0f32;
+    for p in &pairs {
+        acc += p.1;
+        running.push(acc);
+    }
+    let total = f64::from(acc);
+    let quantile = |q: f64| -> f64 {
+        let target = q * total;
+        let at = running.partition_point(|c| f64::from(*c) < target).min(valid - 1);
+        pairs[at].0
+    };
+
+    let most = key_counts.iter().copied().max().unwrap_or(0);
+    let least = key_counts.iter().copied().min().unwrap_or(0);
+    let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
+
+    stats.min = Some(StatScalar::F64(pairs[0].0));
+    stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
+    stats.mean = Some(mean);
+    stats.count = StatCount::Float(count);
+    stats.sum = sum;
+    stats.std = Some(variance.sqrt());
+    stats.median = Some(StatScalar::F64(quantile(0.5)));
+    stats.majority = Some(StatScalar::F64(first_with(most)));
+    stats.minority = Some(StatScalar::F64(first_with(least)));
+    stats.unique = StatCount::Float(keys.len() as f64);
+    stats.percentiles = opts
+        .percentiles
+        .iter()
+        .map(|&p| (p, Some(StatScalar::F64(quantile(p / 100.0)))))
+        .collect();
+    stats
 }
 
 pub fn percentile_key(p: f64) -> String {
@@ -1182,7 +1374,7 @@ impl BandStatsAcc {
 
 #[cfg(test)]
 mod quantile_rank_tests {
-    use super::quantile_rank;
+    use super::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};
 
     #[test]
     fn ranks_are_rio_tilers() {
@@ -1197,5 +1389,20 @@ mod quantile_rank_tests {
         assert_eq!(quantile_rank(50577, 0.02), 1011);
         assert_eq!(quantile_rank(50577, 0.98), 49565);
         assert_eq!((quantile_rank(1, 0.5), quantile_rank(0, 0.5), quantile_rank(7, 0.0), quantile_rank(7, 1.0)), (0, 0, 0, 6));
+    }
+
+    #[test]
+    fn linear_type7_matches_numpy() {
+        let vals = [0.0f64, 10.0, 20.0, 30.0, 40.0];
+        assert!((quantile_linear_type7(&vals, 0.0) - 0.0).abs() < 1e-12);
+        assert!((quantile_linear_type7(&vals, 0.25) - 10.0).abs() < 1e-12);
+        assert!((quantile_linear_type7(&vals, 0.5) - 20.0).abs() < 1e-12);
+        assert!((quantile_linear_type7(&vals, 1.0) - 40.0).abs() < 1e-12);
+        assert!((quantile_linear_type7(&vals, 0.125) - 5.0).abs() < 1e-12);
+        assert!((quantile_linear_type7(&[42.0], 0.5) - 42.0).abs() < 1e-12);
+
+        let vals32 = [0.0f32, 10.0, 20.0, 30.0, 40.0];
+        assert!((quantile_linear_type7_f32(&vals32, 0.125) - 5.0).abs() < 1e-12);
+        assert!((quantile_linear_type7_f32(&[7.5f32], 0.98) - 7.5).abs() < 1e-12);
     }
 }
