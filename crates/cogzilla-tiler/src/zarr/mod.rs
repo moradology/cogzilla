@@ -39,11 +39,15 @@ pub use self::cache::{
     ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrRefCache, ZarrRemoteChunkCache,
     ZarrShardIndexCache,
 };
-pub use self::grid::{
-    BuiltZarrRectCoords, ZarrRectCoords, ZarrRectPlan, build_zarr_rect_coords,
-    build_zarr_tile_plan, crs_is_separable_axis, crs_models_exact_same,
-    multiscale_downsample_factor, plan_zarr_rect_uv, sample_zarr_footprint_grid,
-    sample_zarr_scalar, wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
+pub use self::grid::plan_zarr_rect_uv;
+pub use self::grid::ZarrRectPlan;
+pub use self::grid_coords::{
+    BuiltZarrRectCoords, ZarrRectCoords, build_zarr_rect_coords, crs_is_separable_axis,
+    crs_models_exact_same, sample_zarr_scalar,
+};
+pub use self::grid_plan::{
+    build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
+    wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
 pub use self::render::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
@@ -56,8 +60,10 @@ pub use self::render::{
     try_render_zarr_gpu, zarr_wide_f64_dtype,
 };
 pub use self::store_adapter::{
-    ByteStoreZarrAdapter, ZarrByteStore, is_remote_zarr_uri, map_io_err, open_icechunk_store,
-    open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref, zarr_err_to_tiler_err,
+    ByteStoreZarrAdapter, ZarrByteStore, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,
+};
+pub use self::store_open::{
+    open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
     zarr_validators_hash,
 };
 pub use self::metadata::{
@@ -69,15 +75,16 @@ pub use self::metadata::{
 pub use self::ops::{
     OwnedSelectedVariable, ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
     eval_scalar_plane_expr_f64, format_zarr_metrics_prometheus, format_zarr_stats_json,
-    parse_lon_lat_pair, render_zarr_tile_raster_bytes, reproject_bbox_between_crs,
-    reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
-    resolve_zarr_feature_bounds, resolve_zarr_profile_target, validate_point_query_spec,
-    wrap_feature_statistics, zarr_bbox_to_wgs84,
+    parse_lon_lat_pair, reproject_bbox_between_crs, reproject_zarr_wgs84_bounds,
+    resolve_zarr_bbox_request, resolve_zarr_contours_bounds, resolve_zarr_feature_bounds,
+    resolve_zarr_profile_target, validate_point_query_spec, wrap_feature_statistics,
+    zarr_bbox_to_wgs84,
 };
 pub use self::tile::{
     compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
     extract_zarr_contours_bytes, parse_dims_ext, query_zarr_point_single,
-    render_zarr_contours_full, render_zarr_tile_fast_256, split_bbox_ext,
+    render_zarr_contours_full, render_zarr_tile_fast_256, render_zarr_tile_raster_bytes,
+    split_bbox_ext,
 };
 pub use self::timeseries::{
     PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, TimeseriesPointSeries,

@@ -15,7 +15,7 @@ use cogzilla_zarr::{
 use serde_json::{Value, json};
 
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::grid::{multiscale_downsample_factor, zoom_range_for_zarr_geo};
+use crate::zarr::grid_plan::{multiscale_downsample_factor, zoom_range_for_zarr_geo};
 
 /// Resolve the default multiscale base group (`levels[0]`) when no explicit `group` is pinned.
 pub fn resolve_default_multiscale_group(

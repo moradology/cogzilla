@@ -507,14 +507,3 @@ pub(super) fn fill_adaptive_uv_grid(
         bounds.any_in,
     )
 }
-
-
-pub use super::grid_plan::{
-    build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
-    wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
-};
-
-pub use super::grid_coords::{
-    BuiltZarrRectCoords, ZarrRectCoords, build_zarr_rect_coords, crs_is_separable_axis,
-    crs_models_exact_same, sample_zarr_scalar,
-};

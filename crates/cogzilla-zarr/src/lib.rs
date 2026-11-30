@@ -32,6 +32,7 @@
 //! object to ask it for.
 
 pub mod blosc;
+mod codec_primitives;
 pub mod codecs;
 pub mod crs;
 pub mod curvilinear;
@@ -46,6 +47,7 @@ mod scientific;
 pub mod sel;
 pub mod select;
 pub mod sharding;
+pub mod store;
 pub mod temporal;
 pub mod virtual_store;
 
@@ -58,17 +60,18 @@ pub use codecs::{
     hdf5_fletcher32,
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
-pub use virtual_store::{
-    ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
+pub use store::{
+    BoxFuture, ChunkLocation, MaybeSend, MaybeSync, VirtualChunkResolver, ZarrStore,
     is_local_or_non_remote_uri,
 };
+pub use virtual_store::{VirtualZarrStore, fetch_chunk_payloads};
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 pub use curvilinear::CurvilinearGrid2D;
 pub use geo::{
-    CoordValues, RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d,
-    read_coord_1d_values, read_coord_2d, resolve_geo, resolve_geo_with_caps,
+    RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d, read_coord_1d_values,
+    read_coord_2d, resolve_geo, resolve_geo_with_caps,
 };
-pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
+pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
@@ -85,8 +88,8 @@ pub use reader::{
     read_timeseries_tz_slab, stream_timeseries_chunks,
 };
 pub use sel::{
-    CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,
-    resolve_sel_indices_values, resolve_sel_range_indices,
+    CfCalendar, CfTimeUnits, CoordValues, SelDimSpec, SelMethod, parse_sel_params,
+    resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices,
 };
 pub use select::{
     ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, select_variable,

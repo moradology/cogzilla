@@ -3,7 +3,7 @@
 
 use cogzilla_tiff::RpcCoeffs;
 
-use crate::crs::{
+use crate::zoom::{
     CELL0_CRS84, CELL0_MERC, MAX_Z_CRS84, MAX_Z_MERC, walk_edge_bounds, warped_diagonal_res,
     zoom_range_from_res,
 };

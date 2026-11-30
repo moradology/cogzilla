@@ -10,100 +10,11 @@ use std::sync::Arc;
 use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
-use crate::codecs::MAX_DECODED_CHUNK_BYTES;
-use crate::hierarchy::{BoxFuture, MaybeSend, MaybeSync, ZarrStore};
-
-/// Resolved backing location of a logical Zarr chunk key (or shard object).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChunkLocation {
-    /// Normal Zarr store key relative to the store root.
-    StoreKey(String),
-    /// Inline bytes embedded directly inside a manifest (`base64:` / small literal strings).
-    Inline(Vec<u8>),
-    /// Byte slice `[offset .. offset + length)` inside an external URI or local path.
-    ByteRange {
-        uri: Arc<str>,
-        offset: u64,
-        length: u64,
-    },
-    /// Entire external object (`[uri]` reference in Kerchunk v1).
-    WholeObject { uri: Arc<str> },
-}
-
-/// Async resolver translating logical Zarr keys (e.g. `"temp/0.0"` or `"0/c/0/0"`) into
-/// [`ChunkLocation`]s.
-pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
-    fn resolve_chunk<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>>;
-
-    /// Batch resolution hook allowing stores (e.g. Kerchunk Parquet, Icechunk) to deduplicate
-    /// footer/manifest/row-group reads across all keys in a single window fetch.
-    fn resolve_chunks<'a>(
-        &'a self,
-        keys: &'a [String],
-    ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, ZarrError>> {
-        Box::pin(async move {
-            let fetched: Vec<Result<(usize, Option<ChunkLocation>), ZarrError>> =
-                stream::iter(0..keys.len())
-                    .map(|slot| async move {
-                        let loc = self.resolve_chunk(&keys[slot]).await?;
-                        Ok((slot, loc))
-                    })
-                    .buffer_unordered(16)
-                    .collect()
-                    .await;
-            let mut out = vec![None; keys.len()];
-            for item in fetched {
-                let (slot, loc) = item?;
-                out[slot] = loc;
-            }
-            Ok(out)
-        })
-    }
-}
-
-/// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
-/// bare filesystem paths, relative paths, or unknown schemes like `ftp://`).
-///
-/// Remote virtual manifests must NEVER resolve targets pointing to local files or `file://` URIs
-/// even when `COGZILLA_ALLOWED_URL_PREFIXES` is unset.
-pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    !(trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("s3://")
-        || trimmed.starts_with("gs://")
-        || trimmed.starts_with("az://")
-        || trimmed.starts_with("abfs://")
-        || trimmed.starts_with("abfss://")
-        || trimmed.starts_with("/vsicurl/")
-        || trimmed.starts_with("/vsis3/")
-        || trimmed.starts_with("/vsigs/")
-        || trimmed.starts_with("/vsiaz/"))
-}
-
-/// Normalize a local path or `file://` URI into a plain OS path string.
-/// Returns `Err` for non-local `file://host/...` URIs.
-pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
-    if let Some(rest) = uri.strip_prefix("file://") {
-        if rest.starts_with("localhost/") {
-            Ok(&rest["localhost".len()..])
-        } else if rest == "localhost" {
-            Ok("/")
-        } else if rest.starts_with('/') {
-            Ok(rest)
-        } else {
-            Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            })
-        }
-    } else {
-        Ok(uri)
-    }
-}
+use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
+pub use crate::store::{
+    ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri,
+};
+use crate::store::{BoxFuture, ZarrStore};
 
 /// Fetch raw chunk payloads for `keys` in caller order.
 ///

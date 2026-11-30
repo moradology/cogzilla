@@ -5,9 +5,8 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use bytes::Bytes;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
-use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_kernel::{ColorFormula, CustomColormap};
+use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore,
@@ -17,14 +16,10 @@ use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
 use crate::algorithms::DemParams;
-use crate::cog::EngineStats;
-use crate::gpu::GpuBackend;
 use crate::zarr::cache::{ZarrCacheStats, ZarrCaches};
 use crate::zarr::render::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, render_zarr_coords_to_bytes,
-    resolve_zarr_selection, zarr_wide_f64_dtype,
+    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, resolve_zarr_selection,
 };
-use crate::zarr::tile::render_zarr_tile_fast_256;
 
 /// Owned counterpart to [`SelectedVariable`] for moving across `'static` async closures
 /// (e.g., concurrent FeatureCollection / zones statistics tasks).
@@ -515,90 +510,6 @@ pub fn eval_scalar_plane_expr_f64(plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec
             .collect()
     } else {
         plane.into_iter().map(f64::from).collect()
-    }
-}
-
-/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
-/// and falling back to general rendering otherwise.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    tms_id: &str,
-    tms_epsg: u16,
-    coord: TileCoord,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    tile_size: u32,
-    out_dim: u32,
-    buffer: f32,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Result<Bytes, ZarrError> {
-    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
-        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
-    let styled_tif = fmt == OutputFormat::RawF32
-        && (opts.rescale.is_some()
-            || opts.colormap_explicit
-            || opts.has_colormap_override
-            || opts.has_color_formula);
-    let needs_general = opts.has_algorithm
-        || opts.has_expression
-        || opts.has_color_formula
-        || opts.has_colormap_override
-        || buffer > 0.0
-        || !opts.return_mask;
-
-    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
-        render_zarr_tile_fast_256(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            tms_id,
-            tms_epsg,
-            coord,
-            dst_crs,
-            tile_bounds,
-            opts,
-            fmt,
-        )
-        .await
-    } else {
-        render_zarr_coords_to_bytes(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            dst_crs,
-            tile_bounds,
-            tms_epsg,
-            out_dim,
-            out_dim,
-            None,
-            opts,
-            spec,
-            fmt,
-        )
-        .await
     }
 }
 

@@ -23,16 +23,16 @@ use crate::gpu::{
     ZarrGpuSourceKey,
 };
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::grid::{BuiltZarrRectCoords, build_zarr_rect_coords};
+use crate::zarr::grid_coords::{BuiltZarrRectCoords, build_zarr_rect_coords};
 
 pub use super::render_encode::{
-    configure_band_source, effective_zarr_nodata, encode_zarr_f64_plane, encode_zarr_npy,
+    configure_band_source, encode_zarr_f64_plane, encode_zarr_npy,
     encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
     f32_plane_to_le_bytes, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts,
-    ZarrRenderSpec, coord_range_hint, find_coord_meta, read_zarr_window,
+    ZarrRenderSpec, coord_range_hint, effective_zarr_nodata, find_coord_meta, read_zarr_window,
     resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 

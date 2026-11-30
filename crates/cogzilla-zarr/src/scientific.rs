@@ -6,7 +6,7 @@ use pco::data_types::{Number, NumberType};
 use pco::standalone::{DecompressorItem, FileDecompressor};
 use serde_json::Value;
 
-use crate::codecs::MAX_DECODED_CHUNK_BYTES;
+use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::{Endianness, SampleType, ZarrError, parse_codec_dtype};
 
 /// Platform native byte order.

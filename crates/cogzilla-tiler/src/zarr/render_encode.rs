@@ -15,18 +15,9 @@ use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
 use crate::encode::encode_rgba_output;
 
-use super::selection::{ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec};
-
-#[inline]
-pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
-    nodata.map(|nd| {
-        if dtype == SampleType::Float16 && !nd.is_nan() {
-            cogzilla_codec::quantize_f16_nodata(nd)
-        } else {
-            nd
-        }
-    })
-}
+use super::selection::{
+    ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, effective_zarr_nodata,
+};
 
 pub fn zarr_wide_f64_dtype(
     meta: &ArrayMeta,

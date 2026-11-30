@@ -2,203 +2,13 @@
 //! dataset introspection.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
+pub use crate::store::{BoxFuture, MaybeSend, MaybeSync, ZarrStore};
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
-
-/// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait MaybeSend: Send {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Send + ?Sized> MaybeSend for T {}
-#[cfg(target_arch = "wasm32")]
-pub trait MaybeSend {}
-#[cfg(target_arch = "wasm32")]
-impl<T: ?Sized> MaybeSend for T {}
-
-/// Marker trait requiring `Sync` on native targets and relaxed on single-threaded `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait MaybeSync: Sync {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Sync + ?Sized> MaybeSync for T {}
-#[cfg(target_arch = "wasm32")]
-pub trait MaybeSync {}
-#[cfg(target_arch = "wasm32")]
-impl<T: ?Sized> MaybeSync for T {}
-
-/// Boxed future type for object-safe async [`ZarrStore`] implementations.
-#[cfg(not(target_arch = "wasm32"))]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// Boxed future type on `wasm32` (single-threaded JS event loop; `JsFuture` is `!Send`).
-#[cfg(target_arch = "wasm32")]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
-/// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
-///
-/// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; the server passes an implementation
-/// backed by `cogzilla-io`, while unit and integration tests use [`MemoryStore`] or [`FsStore`].
-pub trait ZarrStore: MaybeSend + MaybeSync {
-    /// Fetch raw bytes at `key` (relative to the store root, forward-slash separated, no leading
-    /// `/`). Returns `Ok(None)` when the key does not exist.
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>;
-
-    /// Fetch byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            let Some(all) = self.get(key).await? else {
-                return Ok(None);
-            };
-            let s = usize::try_from(start).unwrap_or(all.len());
-            let e = usize::try_from(end).unwrap_or(all.len());
-            if s > e || e > all.len() {
-                return Err(ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {start}..{end} out of bounds for len {}", all.len()),
-                });
-            }
-            Ok(Some(all[s..e].to_vec()))
-        })
-    }
-
-    /// Return the byte length of `key`, or `Ok(None)` if missing.
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        Box::pin(async move { Ok(self.get(key).await?.map(|b| b.len() as u64)) })
-    }
-
-    /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
-    /// round-trip when supported (e.g. HTTP/S3 `Range: bytes=-N` + `Content-Range`).
-    /// Clamps `start = total_size.saturating_sub(suffix_bytes)` when the object is smaller than
-    /// `suffix_bytes`.
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
-        Box::pin(async move {
-            let Some(total_size) = self.size(key).await? else {
-                return Ok(None);
-            };
-            let start = total_size.saturating_sub(suffix_bytes);
-            let Some(raw) = self.get_range(key, start, total_size).await? else {
-                return Ok(None);
-            };
-            Ok(Some((raw, total_size)))
-        })
-    }
-
-    /// Fetch multiple `(offset, length)` byte ranges from a single store `key` in caller order.
-    /// Remote backends override this to coalesce adjacent column/chunk reads into fewer HTTP GETs.
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            let mut out = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
-                    key: key.to_string(),
-                    message: format!("range {offset}+{len} overflows u64"),
-                })?;
-                out.push(self.get_range(key, offset, end).await?);
-            }
-            Ok(out)
-        })
-    }
-
-    /// List immediate child directory/node names under `prefix` (empty string `""` for the store
-    /// root). Returns `Ok(None)` when the backend does not support directory listing (e.g. plain
-    /// HTTP without an index).
-    fn list_dir<'a>(
-        &'a self,
-        _prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// List object/entry names (relative to `prefix`, sorted lexicographically, capped at
-    /// `max_keys`) including leaf objects/files (used for Icechunk branch sequence resolution
-    /// under `refs/branch.<name>/`).
-    fn list_prefix_objects<'a>(
-        &'a self,
-        _prefix: &'a str,
-        _max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    /// Optional resolver for virtual Zarr stores (Kerchunk, Icechunk) translating logical chunk
-    /// keys to inline bytes, store keys, or external byte ranges.
-    fn virtual_resolver(&self) -> Option<&dyn crate::virtual_store::VirtualChunkResolver> {
-        None
-    }
-
-    /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.).
-    fn is_remote_store(&self) -> bool {
-        false
-    }
-
-    /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && crate::virtual_store::is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
-        }
-        Ok(())
-    }
-
-    /// Fetch multiple `(offset, length)` byte ranges from an external `uri` in caller order.
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        Box::pin(async move {
-            self.check_external_uri(uri)?;
-            let mut out = Vec::with_capacity(ranges.len());
-            for &(offset, len) in ranges {
-                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Codec {
-                    codec: "byte_range".into(),
-                    chunk_key: uri.to_string(),
-                    detail: format!("byte range {offset}+{len} overflows u64"),
-                })?;
-                out.push(self.get_range(uri, offset, end).await?);
-            }
-            Ok(out)
-        })
-    }
-
-    /// Fetch an entire external object `uri` up to `max_bytes`.
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        Box::pin(async move {
-            self.check_external_uri(uri)?;
-            match self.get(uri).await? {
-                Some(bytes) if bytes.len() > max_bytes => Err(ZarrError::ChunkTooLarge {
-                    chunk_key: uri.to_string(),
-                    bytes: bytes.len(),
-                    cap: max_bytes,
-                }),
-                other => Ok(other),
-            }
-        })
-    }
-}
 
 /// Group metadata (attributes attached to a Zarr group node).
 #[derive(Debug, Clone, Default)]
@@ -1118,7 +928,7 @@ impl ZarrStore for FsStore {
         use std::io::{Read, Seek, SeekFrom};
         Box::pin(async move {
             self.check_external_uri(uri)?;
-            let raw = crate::virtual_store::local_path_from_uri(uri)?;
+            let raw = crate::store::local_path_from_uri(uri)?;
             let p = Path::new(raw);
             let path = if p.is_absolute() {
                 p.to_path_buf()
@@ -1165,7 +975,7 @@ impl ZarrStore for FsStore {
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         Box::pin(async move {
             self.check_external_uri(uri)?;
-            let raw = crate::virtual_store::local_path_from_uri(uri)?;
+            let raw = crate::store::local_path_from_uri(uri)?;
             let p = Path::new(raw);
             let path = if p.is_absolute() {
                 p.to_path_buf()

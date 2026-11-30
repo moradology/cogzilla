@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::SweepAxis;
+use crate::plan::CoordPlan;
+use crate::zoom::zoom_for_res;
 
 #[test]
 fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {

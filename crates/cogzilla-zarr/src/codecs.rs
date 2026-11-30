@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::scientific::{self, native_endian};
 use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
-/// Hard upper bound on a single decoded chunk (128 MiB), matching `cogzilla-codec`'s
-/// `MAX_DECODED_TILE_BYTES` to prevent hostile chunk headers from triggering OOM allocations.
-pub const MAX_DECODED_CHUNK_BYTES: usize = 128 * 1024 * 1024;
+pub use crate::codec_primitives::{
+    MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unshuffle_bytes,
+};
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).
 pub const SUPPORTED_CODECS: &str = "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle, bitround, quantize, fixedscaleoffset, delta, astype, pcodec";
@@ -361,7 +361,7 @@ pub fn decode_chunk_with_shape(
                 }
                 let body_len = buf.len() - 4;
                 let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::sharding::crc32c(&buf[..body_len]);
+                let actual_crc = crate::codec_primitives::crc32c(&buf[..body_len]);
                 if actual_crc != expected_crc {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
@@ -647,7 +647,7 @@ pub fn decode_string_chunk(
                 }
                 let body_len = buf.len() - 4;
                 let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::sharding::crc32c(&buf[..body_len]);
+                let actual_crc = crate::codec_primitives::crc32c(&buf[..body_len]);
                 if actual_crc != expected_crc {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
@@ -951,114 +951,6 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
     Ok(out)
 }
 
-/// Pure-Rust bounds-checked LZ4 raw block decoder.
-pub fn decompress_lz4_block(
-    src: &[u8],
-    out: &mut Vec<u8>,
-    max_out: usize,
-    chunk_key: &str,
-) -> Result<(), ZarrError> {
-    let mut i = 0usize;
-    let start_len = out.len();
-    let limit = start_len.saturating_add(max_out);
-    while i < src.len() {
-        let token = src[i];
-        i += 1;
-
-        // Literal length
-        let mut lit_len = (token >> 4) as usize;
-        if lit_len == 15 {
-            loop {
-                if i >= src.len() {
-                    return Err(ZarrError::Codec {
-                        codec: "lz4".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "truncated literal length extension".into(),
-                    });
-                }
-                let b = src[i] as usize;
-                i += 1;
-                lit_len = lit_len.saturating_add(b);
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        if i + lit_len > src.len() {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated literal run".into(),
-            });
-        }
-        if out.len() + lit_len > limit {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "lz4 output exceeds declared bound".into(),
-            });
-        }
-        out.extend_from_slice(&src[i..i + lit_len]);
-        i += lit_len;
-
-        // End of block (last sequence has no match)
-        if i >= src.len() {
-            break;
-        }
-
-        // Match offset (2 bytes little-endian)
-        if i + 2 > src.len() {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated match offset".into(),
-            });
-        }
-        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
-        i += 2;
-        if offset == 0 || offset > out.len() - start_len {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: format!("invalid lz4 match offset {offset}"),
-            });
-        }
-
-        // Match length
-        let mut match_len = ((token & 0x0F) as usize) + 4;
-        if (token & 0x0F) == 15 {
-            loop {
-                if i >= src.len() {
-                    return Err(ZarrError::Codec {
-                        codec: "lz4".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "truncated match length extension".into(),
-                    });
-                }
-                let b = src[i] as usize;
-                i += 1;
-                match_len = match_len.saturating_add(b);
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        if out.len() + match_len > limit {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "lz4 match exceeds declared bound".into(),
-            });
-        }
-        // Byte-by-byte copy handles overlapping matches (offset < match_len) safely.
-        for _ in 0..match_len {
-            let b = out[out.len() - offset];
-            out.push(b);
-        }
-    }
-    Ok(())
-}
-
 fn decompress_lz4_frame(
     src: &[u8],
     expected: usize,
@@ -1162,100 +1054,6 @@ fn decompress_lz4_frame(
         } else {
             decompress_lz4_block(block, &mut out, remaining, chunk_key)?;
         }
-    }
-    Ok(out)
-}
-
-/// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
-pub fn unshuffle_bytes(
-    src: &[u8],
-    elem_size: usize,
-    chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
-    if elem_size == 0 {
-        return Err(ZarrError::Codec {
-            codec: "shuffle".into(),
-            chunk_key: chunk_key.into(),
-            detail: "elementsize must be >= 1".into(),
-        });
-    }
-    if elem_size == 1 || src.is_empty() {
-        return Ok(src.to_vec());
-    }
-    let count = src.len() / elem_size;
-    let rem = src.len() % elem_size;
-    let mut out = vec![0u8; src.len()];
-    for i in 0..count {
-        for b in 0..elem_size {
-            out[i * elem_size + b] = src[b * count + i];
-        }
-    }
-    if rem > 0 {
-        let tail = count * elem_size;
-        out[tail..].copy_from_slice(&src[tail..]);
-    }
-    Ok(out)
-}
-
-/// Bit-unshuffle (inverse of Blosc/numcodecs bitshuffle).
-///
-/// Groups of 8 elements (`8 * elem_size` bytes) have their bits transposed across the 8 elements;
-/// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
-pub fn unbitshuffle_bytes(
-    src: &[u8],
-    elem_size: usize,
-    chunk_key: &str,
-) -> Result<Vec<u8>, ZarrError> {
-    if elem_size == 0 {
-        return Err(ZarrError::Codec {
-            codec: "bitshuffle".into(),
-            chunk_key: chunk_key.into(),
-            detail: "elementsize must be >= 1".into(),
-        });
-    }
-    if src.is_empty() {
-        return Ok(Vec::new());
-    }
-    let n_elems = src.len() / elem_size;
-    let block_elems = (n_elems / 8) * 8;
-    let block_bytes = block_elems * elem_size;
-    let mut out = vec![0u8; src.len()];
-
-    // Bit-untranspose the main 8-element-aligned region:
-    // Bit `bit_idx` (0..8*elem_size) of element `elem_idx` (0..block_elems) is stored at
-    // bit `(elem_idx % 8)` of byte `(bit_idx * (block_elems / 8) + elem_idx / 8)`.
-    let n_groups = block_elems / 8;
-    let n_bits = elem_size * 8;
-    for g in 0..n_groups {
-        let base_elem = g * 8;
-        for bit in 0..n_bits {
-            let src_byte = src[bit * n_groups + g];
-            if src_byte == 0 {
-                continue;
-            }
-            let dst_byte_in_elem = bit / 8;
-            let dst_bit_mask = 1u8 << (bit % 8);
-            for lane in 0..8 {
-                if (src_byte & (1u8 << lane)) != 0 {
-                    out[(base_elem + lane) * elem_size + dst_byte_in_elem] |= dst_bit_mask;
-                }
-            }
-        }
-    }
-
-    // Trailing elements (< 8) are byte-shuffled by Blosc/bitshuffle.
-    let rem_elems = n_elems - block_elems;
-    if rem_elems > 0 {
-        let rem_bytes = rem_elems * elem_size;
-        let tail_src = &src[block_bytes..block_bytes + rem_bytes];
-        let tail_out = unshuffle_bytes(tail_src, elem_size, chunk_key)?;
-        out[block_bytes..block_bytes + rem_bytes].copy_from_slice(&tail_out);
-    }
-
-    // Any leftover bytes (< elem_size) are copied verbatim.
-    let covered = n_elems * elem_size;
-    if covered < src.len() {
-        out[covered..].copy_from_slice(&src[covered..]);
     }
     Ok(out)
 }
@@ -1554,7 +1352,7 @@ mod tests {
     fn zarr_v3_crc32c_codec_verifies_and_rejects_corrupt_or_truncated_payloads() {
         let vals: [f32; 4] = [1.5, -2.25, 42.0, 0.0];
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let crc = crate::sharding::crc32c(&raw);
+        let crc = crate::codec_primitives::crc32c(&raw);
         let mut with_crc = raw.clone();
         with_crc.extend_from_slice(&crc.to_le_bytes());
 

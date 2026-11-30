@@ -866,25 +866,7 @@ fn check_regular_axis_with_dtype(
     Ok(step)
 }
 
-/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
-#[derive(Debug, Clone, PartialEq)]
-pub enum CoordValues {
-    Numeric(Vec<f64>),
-    String(Vec<String>),
-}
-
-impl CoordValues {
-    pub fn len(&self) -> usize {
-        match self {
-            CoordValues::Numeric(v) => v.len(),
-            CoordValues::String(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
+pub use crate::sel::CoordValues;
 
 /// Read all chunks of a 1-D Zarr coordinate array (numeric or string).
 pub async fn read_coord_1d_values(
