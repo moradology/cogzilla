@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use cogzilla_tiler::zarr::{parse_dims_ext, split_bbox_ext};
 use cogzilla_zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
@@ -16,15 +17,11 @@ use super::metadata::{
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
     handle_tileset_list, handle_validate, handle_wmts,
 };
-use super::query::{ZarrQuery, parse_dims_ext, split_bbox_ext};
+use super::query::ZarrQuery;
 use super::render::{handle_bbox, handle_get_contours, handle_point, handle_preview, handle_tile};
 use super::stats::{handle_post_feature, handle_post_points, handle_post_profile, handle_statistics};
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
 use super::zarr_error_to_response;
-
-fn zarr_cache_control_header() -> &'static HeaderValue {
-    crate::config::Config::global().zarr_cache_control_header()
-}
 
 pub(super) fn json_ok(val: &Value, content_type: &'static str) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
@@ -40,7 +37,7 @@ pub(super) fn binary_ok_with_etag_hdr(
     if_none_match: Option<&str>,
 ) -> Response<Full<Bytes>> {
     let etag = etag_hdr.to_str().unwrap_or("");
-    let cc = zarr_cache_control_header().clone();
+    let cc = crate::config::Config::global().zarr_cache_control_header().clone();
     if let Some(inm) = if_none_match
         && super::super::etag_matches(inm, etag)
     {
@@ -82,15 +79,26 @@ pub(super) fn binary_ok_from_cached_tile(
     binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match)
 }
 
-fn strip_head_body(resp: &mut super::super::Resp) {
+fn finish_head(mut resp: super::super::Resp, is_head: bool) -> super::super::Resp {
     use hyper::body::Body as _;
-    if let Some(len) = resp.body().size_hint().exact()
-        && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
-    {
-        resp.headers_mut()
-            .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+    if is_head {
+        if let Some(len) = resp.body().size_hint().exact()
+            && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+        {
+            resp.headers_mut()
+                .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+        }
+        *resp.body_mut() = super::super::RespBody::empty();
     }
-    *resp.body_mut() = super::super::RespBody::empty();
+    resp
+}
+
+fn finish_engine_resp(
+    res: Result<super::super::Resp, crate::engine::EngineError>,
+    is_head: bool,
+) -> super::super::Resp {
+    let resp = res.unwrap_or_else(|e| super::super::error_to_http_response(&e));
+    finish_head(resp, is_head)
 }
 
 /// Main dispatcher for all `/zarr/*` routes.
@@ -107,12 +115,7 @@ where
     B::Error: std::fmt::Display,
 {
     let super::super::RequestCtx {
-        engine,
-        path,
-        raw_query,
-        host,
-        forwarded_prefix: _,
-        if_none_match,
+        engine, path, raw_query, host, forwarded_prefix: _, if_none_match,
     } = ctx;
     let accept_hdr = req
         .headers()
@@ -129,67 +132,29 @@ where
     };
     let io = &engine.store;
     let is_head = method == Method::HEAD;
-    let dispatch_method = if is_head { Method::GET } else { method };
+    let dm = if is_head { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
 
-    if (dispatch_method == Method::GET || dispatch_method == Method::POST) && sub == ["statistics"]
-    {
-        let mut resp = match handle_statistics(
-            engine,
-            &dispatch_method,
-            &q,
-            accept_hdr.as_deref(),
-            post_body.unwrap_or_default(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => super::super::error_to_http_response(&e),
-        };
-        if is_head {
-            strip_head_body(&mut resp);
-        }
-        return resp;
+    if (dm == Method::GET || dm == Method::POST) && sub == ["statistics"] {
+        let r = handle_statistics(engine, &dm, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
+        return finish_engine_resp(r, is_head);
     }
     if sub == ["timeseries"] {
-        if dispatch_method != Method::POST {
+        if dm != Method::POST {
             return super::super::method_not_allowed_resp("POST");
         }
-        return match handle_post_timeseries(
-            engine,
-            &q,
-            accept_hdr.as_deref(),
-            post_body.unwrap_or_default(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => super::super::error_to_http_response(&e),
-        };
+        let r = handle_post_timeseries(engine, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
+        return finish_engine_resp(r, false);
     }
     if let ["timeseries", coords] = sub {
-        if dispatch_method != Method::GET {
+        if dm != Method::GET {
             return super::super::method_not_allowed_resp("GET, HEAD");
         }
-        let mut resp = match handle_get_timeseries_point(
-            engine,
-            &q,
-            &percent_decode(coords),
-            accept_hdr.as_deref(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => super::super::error_to_http_response(&e),
-        };
-        if is_head {
-            strip_head_body(&mut resp);
-        }
-        return resp;
+        let r = handle_get_timeseries_point(engine, &q, &percent_decode(coords), accept_hdr.as_deref()).await;
+        return finish_engine_resp(r, is_head);
     }
 
-    let result: Result<Response<Full<Bytes>>, ZarrError> = match (dispatch_method, sub) {
-        // Metadata & introspection family (#372)
+    let result: Result<Response<Full<Bytes>>, ZarrError> = match (dm, sub) {
         (Method::GET, ["info"]) => handle_info(io, &q, false).await,
         (Method::GET, ["info.geojson"]) => handle_info(io, &q, true).await,
         (Method::GET, ["bounds"]) => handle_bounds(io, &q).await,
@@ -202,8 +167,6 @@ where
         (Method::GET, ["dataset", "coordinates", name]) => {
             handle_dataset_coordinate(io, &q, &percent_decode(name)).await
         }
-
-        // Raster family (#373): OGC Tilesets, TileJSON, Map HTML, WMTS, Tiles, Point, Preview, BBox
         (Method::GET, ["tiles"]) => handle_tileset_list(io, &q, host, raw_query).await,
         (Method::GET, ["tiles", tms]) => handle_tileset(io, &q, tms, host, raw_query).await,
         (Method::GET, ["tilejson.json"]) => {
@@ -224,88 +187,45 @@ where
             handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match).await
         }
         (Method::GET, ["tiles", zs, xs, ys]) => {
-            handle_tile(
-                engine,
-                &q,
-                path,
-                "WebMercatorQuad",
-                zs,
-                xs,
-                ys,
-                raw_query,
-                if_none_match,
-            )
-            .await
+            handle_tile(engine, &q, path, "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match).await
         }
         (Method::GET, ["point", coords]) => handle_point(io, &q, &percent_decode(coords)).await,
         (Method::GET, ["preview"]) => {
             handle_preview(engine, &q, None, None, raw_query, if_none_match).await
         }
         (Method::GET, [seg]) if seg.starts_with("preview.") => {
-            let ext = seg.strip_prefix("preview.");
-            handle_preview(engine, &q, None, ext, raw_query, if_none_match).await
+            handle_preview(engine, &q, None, seg.strip_prefix("preview."), raw_query, if_none_match).await
         }
         (Method::GET, ["preview", dims_seg]) => match parse_dims_ext(dims_seg) {
-            Ok((dims, ext)) => {
-                handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match).await
-            }
+            Ok((dims, ext)) => handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match).await,
             Err(e) => Err(e),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let (bbox_str, ext) = split_bbox_ext(&percent_decode(bbox_seg));
-            handle_bbox(
-                engine,
-                &q,
-                &bbox_str,
-                None,
-                ext.as_deref(),
-                raw_query,
-                if_none_match,
-            )
-            .await
+            handle_bbox(engine, &q, &bbox_str, None, ext.as_deref(), raw_query, if_none_match).await
         }
         (Method::GET, ["bbox", bbox_seg, dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
-                handle_bbox(
-                    engine,
-                    &q,
-                    &percent_decode(bbox_seg),
-                    Some(dims),
-                    ext,
-                    raw_query,
-                    if_none_match,
-                )
-                .await
+                handle_bbox(engine, &q, &percent_decode(bbox_seg), Some(dims), ext, raw_query, if_none_match).await
             }
             Err(e) => Err(e),
         },
-        (Method::GET, ["contours"]) => {
-            handle_get_contours(engine, &q, raw_query, if_none_match).await
-        }
-        // POST batch points (#733), profile, & feature route (#374)
-        (Method::POST, ["points"]) => {
-            handle_post_points(io, &q, post_body.unwrap_or_default()).await
-        }
-        (_, ["points"]) => {
-            return super::super::method_not_allowed_resp("POST");
-        }
+        (Method::GET, ["contours"]) => handle_get_contours(engine, &q, raw_query, if_none_match).await,
+        (Method::POST, ["points"]) => handle_post_points(io, &q, post_body.unwrap_or_default()).await,
+        (_, ["points"]) => return super::super::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
             handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await
         }
-        (_, ["profile"]) => {
-            return super::super::method_not_allowed_resp("POST");
-        }
+        (_, ["profile"]) => return super::super::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {
             handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
         }
         (Method::POST, [seg]) if seg.starts_with("feature.") => {
-            let ext = seg.strip_prefix("feature.");
-            handle_post_feature(engine, &q, None, ext, post_body.unwrap_or_default()).await
+            handle_post_feature(engine, &q, None, seg.strip_prefix("feature."), post_body.unwrap_or_default()).await
         }
         (Method::POST, ["feature", dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
-                handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default())
-                    .await
+                handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default()).await
             }
             Err(e) => Err(e),
         },
@@ -321,18 +241,12 @@ where
         }
     };
 
-    let mut resp = match result {
+    let resp = match result {
         Ok(resp) => resp.map(super::super::RespBody::Full),
         Err(err) => zarr_error_to_response(&err).map(super::super::RespBody::Full),
     };
     if resp.status() == StatusCode::NOT_MODIFIED {
-        engine
-            .stats
-            .http_304_not_modified
-            .fetch_add(1, Ordering::Relaxed);
+        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
     }
-    if is_head {
-        strip_head_body(&mut resp);
-    }
-    resp
+    finish_head(resp, is_head)
 }

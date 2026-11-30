@@ -564,3 +564,117 @@ pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
     };
     Ok(json!({ "b1": b1 }))
 }
+
+/// Parse a `"{W}x{H}[.{ext}]"` path segment into `((width, height), ext)` within `1..=2048`.
+pub fn parse_dims_ext(seg: &str) -> Result<((u32, u32), Option<&str>), ZarrError> {
+    let (dims_part, ext) = seg
+        .rfind('.')
+        .map_or((seg, None), |p| (&seg[..p], Some(&seg[p + 1..])));
+    let Some((ws, hs)) = dims_part.split_once('x').or_else(|| dims_part.split_once('X')) else {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("invalid dimensions segment {seg:?} (expected WxH)"),
+        });
+    };
+    let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) else {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("invalid width/height in {seg:?}"),
+        });
+    };
+    if w == 0 || h == 0 || w > 2048 || h > 2048 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("dimensions {w}x{h} out of allowed range 1..=2048"),
+        });
+    }
+    Ok(((w, h), ext))
+}
+
+/// Split an optional alphabetic format extension from a `"{minx},{miny},{maxx},{maxy}[.{ext}]"` segment.
+pub fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
+    if let Some(pos) = seg.rfind('.') {
+        let after = &seg[pos + 1..];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return (seg[..pos].to_string(), Some(after.to_string()));
+        }
+    }
+    (seg.to_string(), None)
+}
+
+/// Parse `/zarr/contours` extraction mode and output format, resolve bounds and grid dimensions,
+/// and extract encoded GeoJSON/MVT bytes along with `(dst_bounds, dst_epsg, out_w, out_h, content_type)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_zarr_contours_full<Z: ZarrStore>(
+    gpu: Option<&GpuBackend>,
+    caches: &ZarrCaches,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    algorithm: Option<&str>,
+    format_param: Option<&str>,
+    contour_spec: &ContourExtractSpec,
+    bbox_param: Option<[f64; 4]>,
+    bbox_crs: Option<&(CrsModel, u16)>,
+    coord_crs: Option<u16>,
+    dst_crs_epsg: Option<u16>,
+    width: Option<u32>,
+    height: Option<u32>,
+    max_size: Option<u32>,
+    resample_explicit: bool,
+    resample_mode: ResampleMode,
+    opts: &ZarrRenderOpts,
+    render_spec: ZarrRenderSpec,
+) -> Result<(Vec<u8>, [f64; 4], u16, u32, u32, &'static str), ZarrError> {
+    let mode_extract = VectorExtractMode::from_contours_route_algorithm(algorithm).map_err(|e| {
+        ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }
+    })?;
+    let vfmt = match format_param.map(str::trim) {
+        None | Some("") => VectorTileFormat::GeoJson,
+        Some(ext) => VectorTileFormat::from_ext(ext).ok_or_else(|| ZarrError::InvalidSelection {
+            detail: format!("unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"),
+        })?,
+    };
+    let (dst_crs, dst_epsg, dst_bounds) = crate::zarr::ops::resolve_zarr_contours_bounds(
+        geo,
+        bbox_param,
+        bbox_crs,
+        coord_crs,
+        dst_crs_epsg,
+    )?;
+    let (out_w, out_h) = compute_contour_grid_dims(
+        sel_var.meta.shape[sel_var.dims.x_axis] as u32,
+        sel_var.meta.shape[sel_var.dims.y_axis] as u32,
+        dst_bounds,
+        width,
+        height,
+        max_size,
+    )?;
+    let mode = if resample_explicit {
+        resample_mode
+    } else if mode_extract == VectorExtractMode::Polygonize {
+        ResampleMode::Nearest
+    } else {
+        ResampleMode::Bilinear
+    };
+    let bytes = extract_zarr_contours_bytes(
+        gpu,
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        &dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        opts,
+        render_spec,
+        mode,
+        mode_extract,
+        vfmt,
+        contour_spec,
+    )
+    .await?;
+    Ok((bytes, dst_bounds, dst_epsg, out_w, out_h, vfmt.content_type()))
+}

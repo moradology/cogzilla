@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cogzilla_proj::CrsModel;
+use cogzilla_tms::{ALL_TMS, TmsDef};
 use cogzilla_zarr::{
     ArrayMeta, CfTimeUnits, CoordValues, GroupView, MultiscalePyramid, OpenMode, SelectedVariable,
     ShardingConfig, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrVersion,
@@ -14,7 +15,7 @@ use cogzilla_zarr::{
 use serde_json::{Value, json};
 
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::grid::multiscale_downsample_factor;
+use crate::zarr::grid::{multiscale_downsample_factor, zoom_range_for_zarr_geo};
 
 /// Resolve the default multiscale base group (`levels[0]`) when no explicit `group` is pinned.
 pub fn resolve_default_multiscale_group(
@@ -444,4 +445,172 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
         "attrs": meta.attributes,
         "data": data_val,
     }))
+}
+
+/// Build the OGC Tilesets list JSON for `/zarr/tiles`.
+pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) -> Value {
+    let wgs84 = geo.wgs84_bounds();
+    let qs = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
+    let tilesets: Vec<Value> = ALL_TMS
+        .iter()
+        .map(|tms| {
+            json!({
+                "title": format!("Zarr tileset ({})", tms.id),
+                "dataType": "map",
+                "crs": tms.crs_uri,
+                "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
+                "boundingBox": {
+                    "lowerLeft": [wgs84[0], wgs84[1]],
+                    "upperRight": [wgs84[2], wgs84[3]],
+                    "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+                },
+                "links": [
+                    {
+                        "href": format!("{host}/zarr/tiles/{}{qs}", tms.id),
+                        "rel": "self",
+                        "type": "application/json",
+                    },
+                    {
+                        "href": format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
+                        "rel": "item",
+                        "templated": true,
+                    },
+                ],
+            })
+        })
+        .collect();
+    json!({ "tilesets": tilesets })
+}
+
+/// Build an OGC Tileset JSON document for `/zarr/tiles/{tms}`.
+pub fn build_zarr_tileset_json(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    host: &str,
+    raw_query: &str,
+) -> Value {
+    let wgs84 = geo.wgs84_bounds();
+    let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
+    let limits: Vec<Value> = (minz..=maxz)
+        .filter_map(|z| {
+            let m = tms.matrix(z)?;
+            let (min_col, max_col, min_row, max_row) = tms.tile_limits_for_wgs84_bounds(m, wgs84);
+            Some(json!({
+                "tileMatrix": m.id,
+                "minTileRow": min_row,
+                "maxTileRow": max_row,
+                "minTileCol": min_col,
+                "maxTileCol": max_col,
+            }))
+        })
+        .collect();
+    let qs = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
+    json!({
+        "title": format!("Zarr tileset ({})", tms.id),
+        "dataType": "map",
+        "crs": tms.crs_uri,
+        "tileMatrixSetURI": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", tms.id),
+        "tileMatrixSetLimits": limits,
+        "boundingBox": {
+            "lowerLeft": [wgs84[0], wgs84[1]],
+            "upperRight": [wgs84[2], wgs84[3]],
+            "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
+        },
+        "links": [
+            {
+                "href": format!("{host}/zarr/tiles/{}{qs}", tms.id),
+                "rel": "self",
+                "type": "application/json",
+            },
+            {
+                "href": format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
+                "rel": "item",
+                "templated": true,
+            },
+        ],
+    })
+}
+
+/// Build a TileJSON 3.0 document for `/zarr/{tms}/tilejson.json`.
+pub fn build_zarr_tilejson(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    var_name: &str,
+    host: &str,
+    raw_query: &str,
+) -> Value {
+    let wgs84 = geo.wgs84_bounds();
+    let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
+    let qs = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
+    let tile_url = format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
+    json!({
+        "tilejson": "3.0.0",
+        "name": var_name,
+        "version": "1.0.0",
+        "scheme": "xyz",
+        "tiles": [tile_url],
+        "minzoom": minz,
+        "maxzoom": maxz,
+        "bounds": wgs84,
+        "center": [0.5 * (wgs84[0] + wgs84[2]), 0.5 * (wgs84[1] + wgs84[3]), minz],
+    })
+}
+
+/// Build a WMTS 1.0.0 Capabilities XML document for `/zarr/{tms}/WMTSCapabilities.xml`.
+pub fn build_zarr_wmts_xml(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    var_name: &str,
+    host: &str,
+    raw_query: &str,
+) -> String {
+    let wgs84 = geo.wgs84_bounds();
+    let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
+    let qs_esc = raw_query.replace('&', "&amp;");
+    let tile_href = format!(
+        "{host}/zarr/tiles/{}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.png?{qs_esc}",
+        tms.id
+    );
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0">
+  <Contents>
+    <Layer>
+      <ows:Title>{title}</ows:Title>
+      <ows:Identifier>{title}</ows:Identifier>
+      <ows:WGS84BoundingBox>
+        <ows:LowerCorner>{minx} {miny}</ows:LowerCorner>
+        <ows:UpperCorner>{maxx} {maxy}</ows:UpperCorner>
+      </ows:WGS84BoundingBox>
+      <Format>image/png</Format>
+      <TileMatrixSetLink><TileMatrixSet>{tms_id}</TileMatrixSet></TileMatrixSetLink>
+      <ResourceURL format="image/png" resourceType="tile" template="{tile_href}"/>
+    </Layer>
+    <TileMatrixSet>
+      <ows:Identifier>{tms_id}</ows:Identifier>
+      <ows:SupportedCRS>{crs_uri}</ows:SupportedCRS>
+      <!-- minzoom={minz} maxzoom={maxz} -->
+    </TileMatrixSet>
+  </Contents>
+</Capabilities>"#,
+        title = var_name,
+        minx = wgs84[0],
+        miny = wgs84[1],
+        maxx = wgs84[2],
+        maxy = wgs84[3],
+        tms_id = tms.id,
+        crs_uri = tms.crs_uri,
+    )
 }
