@@ -1,0 +1,1874 @@
+//! Exact analytical (`exactextract`-style) sub-pixel coverage rasterizer,
+//! ellipsoidal area models, and geodesic ring densification.
+
+use std::cell::RefCell;
+
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::Affine2D;
+
+use crate::ZonalError;
+use crate::polygon::PolygonMask;
+
+/// WGS84 ellipsoid constants.
+const WGS84_A: f64 = 6_378_137.0;
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+const WGS84_B2: f64 = WGS84_A * WGS84_A * (1.0 - WGS84_E2);
+
+/// Reusable thread-local scratch buffers so repeated zonal statistics calls avoid re-allocating.
+struct ZonalScratch {
+    area: Vec<f64>,
+    run_delta: Vec<f64>,
+    t_breaks: Vec<f64>,
+}
+
+impl ZonalScratch {
+    fn new() -> Self {
+        Self {
+            area: Vec::new(),
+            run_delta: Vec::new(),
+            t_breaks: Vec::with_capacity(64),
+        }
+    }
+}
+
+thread_local! {
+    static ZONAL_SCRATCH: RefCell<ZonalScratch> = RefCell::new(ZonalScratch::new());
+}
+
+/// WGS84 authalic zone integral `q(phi)` where `phi` is geodetic latitude in radians.
+/// The ellipsoidal surface area between longitudes `[lam0, lam1]` and latitudes `[phi0, phi1]` is:
+/// `A = (b^2 / 2) * |lam1 - lam0| * |q(phi1) - q(phi0)|`.
+#[inline]
+pub fn wgs84_authalic_q(phi_rad: f64) -> f64 {
+    let e = WGS84_E2.sqrt();
+    let s = phi_rad.sin();
+    let es = e * s;
+    s / (1.0 - es * es) + ((1.0 + es) / (1.0 - es)).ln() / (2.0 * e)
+}
+
+/// Exact WGS84 ellipsoidal area (m²) of a geographic cell `[lon0, lon1] × [lat0, lat1]` in degrees.
+#[inline]
+pub fn wgs84_geographic_cell_area_m2(lon0_deg: f64, lon1_deg: f64, lat0_deg: f64, lat1_deg: f64) -> f64 {
+    let dlam = (lon1_deg - lon0_deg).abs().to_radians();
+    let phi0 = lat0_deg.clamp(-90.0, 90.0).to_radians();
+    let phi1 = lat1_deg.clamp(-90.0, 90.0).to_radians();
+    0.5 * WGS84_B2 * dlam * (wgs84_authalic_q(phi1) - wgs84_authalic_q(phi0)).abs()
+}
+
+/// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
+pub const COV_EPS: f64 = 1e-12;
+
+/// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
+/// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
+/// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
+pub const PIXEL_SET_EPS: f64 = 1e-6;
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZonalGeomKind {
+    Polygon,
+    Line,
+    Point,
+}
+
+/// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
+#[inline]
+fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
+    let phi = lat_deg.clamp(-89.9999, 89.9999).to_radians();
+    let s = phi.sin();
+    let denom = 1.0 - WGS84_E2 * s * s;
+    let sqrt_d = denom.sqrt();
+    let rm = WGS84_A * (1.0 - WGS84_E2) / (denom * sqrt_d);
+    let rn = WGS84_A / sqrt_d;
+    (rm, rn, phi.cos().abs())
+}
+
+/// WGS84 ellipsoidal arc length (metres) of a short segment between two pixel coordinates
+/// `(px0, py0)` and `(px1, py1)` using WGS84 meridional and prime-vertical radii of curvature.
+#[inline]
+fn wgs84_segment_length_m(
+    crs: &CrsModel,
+    p2c: &Affine2D,
+    px0: f64,
+    py0: f64,
+    px1: f64,
+    py1: f64,
+) -> f64 {
+    let (sx0, sy0) = p2c.forward(px0, py0);
+    let (sx1, sy1) = p2c.forward(px1, py1);
+    let (lo0, la0) = crs.to_lonlat_deg(sx0, sy0);
+    let (lo1, la1) = crs.to_lonlat_deg(sx1, sy1);
+    if !(lo0.is_finite() && la0.is_finite() && lo1.is_finite() && la1.is_finite()) {
+        return 0.0;
+    }
+    let mut dlo = lo1 - lo0;
+    if dlo > 180.0 {
+        dlo -= 360.0;
+    } else if dlo < -180.0 {
+        dlo += 360.0;
+    }
+    let dla = la1 - la0;
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(0.5 * (la0 + la1));
+    let dx = dlo.to_radians() * rn * cos_phi;
+    let dy = dla.to_radians() * rm;
+    dx.hypot(dy)
+}
+
+#[inline]
+pub fn snap_near_int(v: f64) -> f64 {
+    let r = v.round();
+    if (v - r).abs() < 1e-6 { r } else { v }
+}
+
+/// Local WGS84 ellipsoidal ground area (m²) of 1 pixel centered at `(col + 0.5, row + 0.5)` via
+/// central finite-difference Jacobian of `(col, row) -> (lon, lat)` and WGS84 principal radii of
+/// curvature `R_M * R_N * cos(phi)`.
+fn wgs84_projected_pixel_area_m2(crs: &CrsModel, p2c: &Affine2D, col: f64, row: f64) -> f64 {
+    const EPS: f64 = 1e-3;
+    let cx = col + 0.5;
+    let cy = row + 0.5;
+    let (sxc, syc) = p2c.forward(cx, cy);
+    let (_, lac) = crs.to_lonlat_deg(sxc, syc);
+    let (sxm, sym) = p2c.forward(cx - EPS, cy);
+    let (sxp, syp) = p2c.forward(cx + EPS, cy);
+    let (sxn, syn) = p2c.forward(cx, cy - EPS);
+    let (sxs, sys) = p2c.forward(cx, cy + EPS);
+    let (lom, lam) = crs.to_lonlat_deg(sxm, sym);
+    let (lop, lap) = crs.to_lonlat_deg(sxp, syp);
+    let (lon, lan) = crs.to_lonlat_deg(sxn, syn);
+    let (los, las) = crs.to_lonlat_deg(sxs, sys);
+    if !(lac.is_finite()
+        && lom.is_finite()
+        && lam.is_finite()
+        && lop.is_finite()
+        && lap.is_finite()
+        && lon.is_finite()
+        && lan.is_finite()
+        && los.is_finite()
+        && las.is_finite())
+    {
+        return 0.0;
+    }
+    let wrap_dlon = |d: f64| -> f64 {
+        if d > 180.0 {
+            d - 360.0
+        } else if d < -180.0 {
+            d + 360.0
+        } else {
+            d
+        }
+    };
+    let inv_2eps = 0.5 / EPS;
+    let dlo_dc = wrap_dlon(lop - lom).to_radians() * inv_2eps;
+    let dla_dc = (lap - lam).to_radians() * inv_2eps;
+    let dlo_dr = wrap_dlon(los - lon).to_radians() * inv_2eps;
+    let dla_dr = (las - lan).to_radians() * inv_2eps;
+    let det = (dlo_dc * dla_dr - dlo_dr * dla_dc).abs();
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(lac);
+    det * rm * rn * cos_phi
+}
+
+/// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`cogzilla_zarr::ZarrGeo`]
+/// by projecting the 4 pixel corners to `(lon, lat)` (with local antimeridian unwrapping) and
+/// integrating the planar `(lon_rad, lat_rad)` quad times the local WGS84 metric factor `R_M * R_N * cos(phi)`.
+fn wgs84_zarr_quad_area_m2(geo: &cogzilla_zarr::ZarrGeo, col: f64, row: f64) -> f64 {
+    let corners = [(col, row), (col + 1.0, row), (col + 1.0, row + 1.0), (col, row + 1.0)];
+    let mut pts = [(0.0_f64, 0.0_f64); 4];
+    for (i, &(c, r)) in corners.iter().enumerate() {
+        let (sx, sy) = geo.pixel_to_crs(c, r);
+        if !sx.is_finite() || !sy.is_finite() {
+            return 0.0;
+        }
+        let (lon, lat) = geo.crs.model.to_lonlat_deg(sx, sy);
+        if !lon.is_finite() || !lat.is_finite() {
+            return 0.0;
+        }
+        pts[i] = (lon, lat);
+    }
+    let ref_lon = pts[0].0;
+    for pt in &mut pts[1..] {
+        pt.0 = cogzilla_proj::unwrap_lon_near(pt.0, ref_lon);
+    }
+    let mean_lat = 0.25 * (pts[0].1 + pts[1].1 + pts[2].1 + pts[3].1);
+    let mut twice_area_deg2 = 0.0_f64;
+    for i in 0..4 {
+        let j = (i + 1) & 3;
+        twice_area_deg2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
+    }
+    let area_rad2 = 0.5 * twice_area_deg2.abs() * (std::f64::consts::PI / 180.0).powi(2);
+    let (rm, rn, cos_phi) = wgs84_radii_and_cos(mean_lat);
+    area_rad2 * rm * rn * cos_phi
+}
+
+/// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
+#[derive(Debug)]
+pub enum PixelAreaModel {
+    /// Constant area per pixel (variation `< 1e-6` across the window, e.g. small UTM polygon).
+    /// Allows skipping per-pixel area weighting in mean/std/quantiles (zero overhead).
+    Constant(f64),
+    /// Per-row exact area (m²) for Geographic and Web Mercator rasters (`O(win_h)`).
+    PerRow(Vec<f64>),
+    /// Separable `col_widths[dx] * row_factors[dy]` exact area (m²) for non-uniform 1D geographic grids (`O(win_w + win_h)`).
+    Separable {
+        col_widths: Vec<f64>,
+        row_factors: Vec<f64>,
+    },
+    /// Per-cell exact WGS84 ellipsoidal quad area (m²) for curvilinear / general non-affine grids.
+    PerCell {
+        vals: Vec<f64>,
+        win_w: usize,
+    },
+    /// Coarse `N × N` bilinearly interpolated lattice for large projected polygons.
+    Lattice {
+        nx: usize,
+        ny: usize,
+        vals: Vec<f64>,
+        win_w: usize,
+        win_h: usize,
+    },
+}
+
+impl PixelAreaModel {
+    pub fn build(
+        crs: &CrsModel,
+        p2c: &Affine2D,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Self {
+        if win_w == 0 || win_h == 0 {
+            return Self::Constant(0.0);
+        }
+        // Fast exact O(win_h) closed-form authalic band area for axis-aligned Geographic & EPSG:3857.
+        if p2c.is_axis_aligned() {
+            if crs.is_geographic() {
+                let dlon = p2c.a.abs();
+                return Self::build_per_row(win_h, |dy| {
+                    let r = (r0 + dy) as f64;
+                    let (_, lat0) = p2c.forward(c0 as f64, r);
+                    let (_, lat1) = p2c.forward(c0 as f64, r + 1.0);
+                    wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1)
+                });
+            }
+            if crs.is_web_mercator() {
+                let (mx0, _) = p2c.forward(c0 as f64, r0 as f64);
+                let (mx1, _) = p2c.forward((c0 + 1) as f64, r0 as f64);
+                let (lon0, _) = cogzilla_proj::mercator_to_lonlat_deg(mx0, 0.0);
+                let (lon1, _) = cogzilla_proj::mercator_to_lonlat_deg(mx1, 0.0);
+                let dlon = (lon1 - lon0).abs();
+                return Self::build_per_row(win_h, |dy| {
+                    let r = (r0 + dy) as f64;
+                    let (_, my0) = p2c.forward(c0 as f64, r);
+                    let (_, my1) = p2c.forward(c0 as f64, r + 1.0);
+                    let (_, lat0) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my0);
+                    let (_, lat1) = cogzilla_proj::mercator_to_lonlat_deg(0.0, my1);
+                    wgs84_geographic_cell_area_m2(0.0, dlon, lat0, lat1)
+                });
+            }
+        }
+
+        // Fast exact constant area for WGS84/GRS80 equal-area projections (Albers, LAEA, CEA,
+        // Equal Earth, Sinusoidal): every pixel has identical ellipsoidal ground area |det(p2c)| * unit^2.
+        let equal_area_ellipsoidal = match crs {
+            CrsModel::Albers(p) => p.e2 > 0.0,
+            CrsModel::Laea(p) => p.e2 > 0.0,
+            CrsModel::CylindricalEqualArea(p) => p.e2 > 0.0,
+            CrsModel::EqualEarth(p) => p.e2 > 0.0,
+            CrsModel::Sinusoidal(p) => p.e2 > 0.0,
+            _ => false,
+        };
+        if equal_area_ellipsoidal {
+            let unit = crs.linear_unit_metres();
+            let det = (p2c.a * p2c.e - p2c.b * p2c.d).abs();
+            return Self::Constant(det * unit * unit);
+        }
+
+        // General projected / rotated CRS: evaluate exact WGS84 Jacobian on a 5×5 lattice of
+        // in-bounds pixel centers [c0 .. c0 + win_w - 1] × [r0 .. r0 + win_h - 1].
+        let nx = if win_w <= 1 { 1 } else { 5 };
+        let ny = if win_h <= 1 { 1 } else { 5 };
+        let mut vals = Vec::with_capacity(nx * ny);
+        let mut min_a = f64::INFINITY;
+        let mut max_a = 0.0_f64;
+        let mut sum_a = 0.0_f64;
+        let mut valid_nodes = 0usize;
+        for iy in 0..ny {
+            let fy = if ny == 1 { 0.0 } else { iy as f64 / (ny - 1) as f64 };
+            let row = r0 as f64 + fy * ((win_h - 1) as f64);
+            for ix in 0..nx {
+                let fx = if nx == 1 { 0.0 } else { ix as f64 / (nx - 1) as f64 };
+                let col = c0 as f64 + fx * ((win_w - 1) as f64);
+                let a = wgs84_projected_pixel_area_m2(crs, p2c, col, row);
+                if a > 0.0 {
+                    min_a = min_a.min(a);
+                    max_a = max_a.max(a);
+                    sum_a += a;
+                    valid_nodes += 1;
+                }
+                vals.push(a);
+            }
+        }
+        if valid_nodes == 0 {
+            return Self::Constant(0.0);
+        }
+        let mean_a = sum_a / (valid_nodes as f64);
+        for v in &mut vals {
+            if *v <= 0.0 {
+                *v = mean_a;
+            }
+        }
+        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+            return Self::Constant(mean_a);
+        }
+        Self::Lattice {
+            nx,
+            ny,
+            vals,
+            win_w,
+            win_h,
+        }
+    }
+
+    /// Build a pixel area model for any [`cogzilla_zarr::ZarrGeo`] grid over `[c0..c0+win_w, r0..r0+win_h)`.
+    pub fn build_zarr(
+        geo: &cogzilla_zarr::ZarrGeo,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Self {
+        if win_w == 0 || win_h == 0 {
+            return Self::Constant(0.0);
+        }
+        match &geo.grid {
+            cogzilla_zarr::ZarrGrid::Regular(aff) => {
+                Self::build(&geo.crs.model, aff, c0, r0, win_w, win_h)
+            }
+            cogzilla_zarr::ZarrGrid::Rectilinear1D(rect) => {
+                if geo.crs.model.is_geographic() {
+                    let mut col_widths = Vec::with_capacity(win_w);
+                    let mut min_w = f64::INFINITY;
+                    let mut max_w = 0.0_f64;
+                    for dx in 0..win_w {
+                        let w = (rect.x.edge(c0 + dx + 1) - rect.x.edge(c0 + dx)).abs();
+                        min_w = min_w.min(w);
+                        max_w = max_w.max(w);
+                        col_widths.push(w);
+                    }
+                    let mut row_factors = Vec::with_capacity(win_h);
+                    let mut min_f = f64::INFINITY;
+                    let mut max_f = 0.0_f64;
+                    for dy in 0..win_h {
+                        let lat0 = rect.y.edge(r0 + dy);
+                        let lat1 = rect.y.edge(r0 + dy + 1);
+                        let f = wgs84_geographic_cell_area_m2(0.0, 1.0, lat0, lat1);
+                        min_f = min_f.min(f);
+                        max_f = max_f.max(f);
+                        row_factors.push(f);
+                    }
+                    let min_a = min_w * min_f;
+                    let max_a = max_w * max_f;
+                    if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+                        return Self::Constant(0.5 * (min_a + max_a));
+                    }
+                    return Self::Separable { col_widths, row_factors };
+                }
+                Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
+            }
+            cogzilla_zarr::ZarrGrid::Curvilinear2D(_) => {
+                Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
+            }
+        }
+    }
+
+    fn build_per_row(win_h: usize, mut row_area: impl FnMut(usize) -> f64) -> Self {
+        let mut rows = Vec::with_capacity(win_h);
+        let mut min_a = f64::INFINITY;
+        let mut max_a = 0.0_f64;
+        for dy in 0..win_h {
+            let a = row_area(dy);
+            min_a = min_a.min(a);
+            max_a = max_a.max(a);
+            rows.push(a);
+        }
+        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+            return Self::Constant(0.5 * (min_a + max_a));
+        }
+        Self::PerRow(rows)
+    }
+
+    fn build_zarr_per_cell(
+        geo: &cogzilla_zarr::ZarrGeo,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Self {
+        let mut vals = Vec::with_capacity(win_w * win_h);
+        let mut min_a = f64::INFINITY;
+        let mut max_a = 0.0_f64;
+        let mut sum_a = 0.0_f64;
+        let mut valid = 0usize;
+        for dy in 0..win_h {
+            let r = (r0 + dy) as f64;
+            for dx in 0..win_w {
+                let c = (c0 + dx) as f64;
+                let a = wgs84_zarr_quad_area_m2(geo, c, r);
+                if a > 0.0 {
+                    min_a = min_a.min(a);
+                    max_a = max_a.max(a);
+                    sum_a += a;
+                    valid += 1;
+                }
+                vals.push(a);
+            }
+        }
+        if valid == 0 {
+            return Self::Constant(0.0);
+        }
+        let mean_a = sum_a / (valid as f64);
+        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+            return Self::Constant(mean_a);
+        }
+        Self::PerCell { vals, win_w }
+    }
+
+    #[inline(always)]
+    pub fn is_constant(&self) -> bool {
+        matches!(self, Self::Constant(_))
+    }
+
+    #[inline(always)]
+    pub fn area_at(&self, dx: usize, dy: usize) -> f64 {
+        match self {
+            Self::Constant(a) => *a,
+            Self::PerRow(rows) => rows[dy],
+            Self::Separable { col_widths, row_factors } => col_widths[dx] * row_factors[dy],
+            Self::PerCell { vals, win_w } => vals[dy * win_w + dx],
+            Self::Lattice {
+                nx,
+                ny,
+                vals,
+                win_w,
+                win_h,
+            } => {
+                let fx = if *nx <= 1 || *win_w <= 1 {
+                    0.0
+                } else {
+                    (dx as f64 / ((*win_w - 1) as f64)).clamp(0.0, 1.0) * ((*nx - 1) as f64)
+                };
+                let fy = if *ny <= 1 || *win_h <= 1 {
+                    0.0
+                } else {
+                    (dy as f64 / ((*win_h - 1) as f64)).clamp(0.0, 1.0) * ((*ny - 1) as f64)
+                };
+                let x0 = (fx.floor() as usize).min(nx.saturating_sub(1));
+                let x1 = (x0 + 1).min(nx.saturating_sub(1));
+                let y0 = (fy.floor() as usize).min(ny.saturating_sub(1));
+                let y1 = (y0 + 1).min(ny.saturating_sub(1));
+                let tx = fx - x0 as f64;
+                let ty = fy - y0 as f64;
+                let v00 = vals[y0 * nx + x0];
+                let v10 = vals[y0 * nx + x1];
+                let v01 = vals[y1 * nx + x0];
+                let v11 = vals[y1 * nx + x1];
+                let top = v00 + (v10 - v00) * tx;
+                let bot = v01 + (v11 - v01) * tx;
+                top + (bot - top) * ty
+            }
+        }
+    }
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring so that
+/// every overlapping shift intersects a geographic raster's native `[x_lo, x_hi]` longitude span
+/// without tearing or inverting rings that cross `0°` or `±180°`.
+pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
+    if ring.is_empty() {
+        return vec![0.0];
+    }
+    let (x_lo, x_hi) = if x_span.0 <= x_span.1 {
+        x_span
+    } else {
+        (x_span.1, x_span.0)
+    };
+    let mut r_lo = f64::INFINITY;
+    let mut r_hi = f64::NEG_INFINITY;
+    for &(lon, _) in ring {
+        if lon.is_finite() {
+            r_lo = r_lo.min(lon);
+            r_hi = r_hi.max(lon);
+        }
+    }
+    if !r_lo.is_finite() || !r_hi.is_finite() {
+        return vec![0.0];
+    }
+    let mut shifts = Vec::with_capacity(2);
+    for shift in [0.0_f64, 360.0, -360.0] {
+        if r_lo + shift < x_hi && r_hi + shift > x_lo {
+            shifts.push(shift);
+        }
+    }
+    if shifts.is_empty() {
+        shifts.push(0.0);
+    }
+    shifts
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring against a
+/// COG IFD's native longitude span.
+pub fn geo_ring_lon_shifts(
+    ring: &[(f64, f64)],
+    ifd: &cogzilla_tiff::IfdMeta,
+    is_geo_dataset: bool,
+) -> Vec<f64> {
+    if !is_geo_dataset {
+        return vec![0.0];
+    }
+    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
+    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
+    ring_lon_shifts(ring, (a, b))
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a ring against a
+/// [`cogzilla_zarr::ZarrGeo`] grid without tearing rings that cross `0°` or `±180°`.
+pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &cogzilla_zarr::ZarrGeo) -> Vec<f64> {
+    let Some(x_span) = geo.native_x_span() else {
+        return vec![0.0];
+    };
+    ring_lon_shifts(ring, x_span)
+}
+
+/// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
+/// native `[x_lo, x_hi]` span.
+pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
+    if !is_geo_dataset || !lon.is_finite() {
+        return lon;
+    }
+    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
+    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
+    let (x_lo, x_hi) = if a <= b { (a, b) } else { (b, a) };
+    if lon < x_lo && lon + 360.0 <= x_hi {
+        lon + 360.0
+    } else if lon > x_hi && lon - 360.0 >= x_lo {
+        lon - 360.0
+    } else {
+        lon
+    }
+}
+
+/// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
+/// `lon_shift_deg` across datum-shifted geographic CRSs (e.g. NAD27/OSGB36/Amersfoort/CH1903).
+#[inline]
+fn lonlat_to_dataset_crs(
+    crs: &CrsModel,
+    is_geo_dataset: bool,
+    is_wgs84_geo: bool,
+    lon_shift_deg: f64,
+    lon: f64,
+    lat: f64,
+) -> (f64, f64) {
+    if is_wgs84_geo {
+        (lon + lon_shift_deg, lat)
+    } else if is_geo_dataset {
+        let (gx, gy) = crs.from_lonlat_deg(lon, lat);
+        (gx + lon_shift_deg, gy)
+    } else {
+        crs.from_lonlat_deg(lon + lon_shift_deg, lat)
+    }
+}
+
+/// Densify a ring in WGS84 `(lon, lat)` degrees (when `densify_lonlat` is `true`) and project
+/// each vertex to pixel coordinates with `project_lonlat`, snapping near-integer grid coordinates
+/// via [`snap_near_int`].
+///
+/// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
+/// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
+/// Vertices where `project_lonlat` returns `None` are emitted as `(f64::NAN, f64::NAN)`.
+pub fn densify_ring_lonlat_with(
+    ring: &[(f64, f64)],
+    densify_lonlat: bool,
+    total_vertices_hint: usize,
+    project_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
+) -> Vec<(f64, f64)> {
+    if ring.len() < 2 {
+        return Vec::new();
+    }
+    let map_pt = |lon: f64, lat: f64| -> (f64, f64) {
+        let (col, row) = project_lonlat(lon, lat).unwrap_or((f64::NAN, f64::NAN));
+        // Snap vertices within 1e-6 px of an integer grid line onto it before clipping so
+        // CRS round-trip noise (e.g. UTM -> WGS84 -> UTM ~1e-9 px) never bleeds into neighbors.
+        (snap_near_int(col), snap_near_int(row))
+    };
+    if !densify_lonlat {
+        return ring.iter().map(|&(lo, la)| map_pt(lo, la)).collect();
+    }
+    let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
+    let mut out = Vec::with_capacity(ring.len());
+    for i in 0..ring.len() {
+        let (x0, y0) = ring[i];
+        out.push(map_pt(x0, y0));
+        if i + 1 < ring.len() {
+            let (x1, y1) = ring[i + 1];
+            let dist = (x1 - x0).hypot(y1 - y0);
+            if dist > max_step_deg {
+                let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
+                for k in 1..segs {
+                    let t = k as f64 / segs as f64;
+                    out.push(map_pt(x0 + t * (x1 - x0), y0 + t * (y1 - y0)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Densify a ring in WGS84 `(lon, lat)` degrees before transforming into a non-geographic dataset CRS,
+/// so straight GeoJSON edges do not introduce boundary projection error.
+/// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
+/// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
+#[allow(clippy::too_many_arguments)]
+pub fn densify_ring_lonlat_to_pixel(
+    ring: &[(f64, f64)],
+    crs: &CrsModel,
+    crs_to_pixel: &Affine2D,
+    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
+    is_geo_dataset: bool,
+    densify_lonlat: bool,
+    lon_shift_deg: f64,
+    total_vertices_hint: usize,
+) -> Vec<(f64, f64)> {
+    let is_wgs84_geo = crs.is_wgs84_degrees();
+    densify_ring_lonlat_with(ring, densify_lonlat, total_vertices_hint, |lon, lat| {
+        let (sx, sy) =
+            lonlat_to_dataset_crs(crs, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat);
+        Some(if let Some(poly) = gcp_poly {
+            poly.crs_to_pixel(sx, sy)
+        } else {
+            crs_to_pixel.forward(sx, sy)
+        })
+    })
+}
+
+/// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
+/// [`cogzilla_zarr::ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
+pub fn densify_ring_lonlat_to_pixel_for_zarr(
+    ring: &[(f64, f64)],
+    geo: &cogzilla_zarr::ZarrGeo,
+    lon_shift_deg: f64,
+    total_vertices_hint: usize,
+) -> Vec<(f64, f64)> {
+    let is_geo_dataset = geo.crs.model.is_geographic();
+    if let Some(aff) = geo.regular_affine()
+        && let Some(c2p) = aff.invert()
+    {
+        return densify_ring_lonlat_to_pixel(
+            ring,
+            &geo.crs.model,
+            &c2p,
+            None,
+            is_geo_dataset,
+            !is_geo_dataset,
+            lon_shift_deg,
+            total_vertices_hint,
+        );
+    }
+    let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
+    let use_unwrapped = geo.native_x_span().is_some();
+    densify_ring_lonlat_with(ring, true, total_vertices_hint, |lon, lat| {
+        let (sx, sy) = lonlat_to_dataset_crs(
+            &geo.crs.model,
+            is_geo_dataset,
+            is_wgs84_geo,
+            lon_shift_deg,
+            lon,
+            lat,
+        );
+        if use_unwrapped {
+            geo.crs_to_pixel_unwrapped(sx, sy)
+        } else {
+            geo.crs_to_pixel(sx, sy)
+        }
+    })
+}
+
+/// Compute signed area of a closed ring in pixel coordinates (`> 0` for CCW in standard Cartesian).
+#[inline]
+fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..ring.len() {
+        let (x0, y0) = ring[i];
+        let (x1, y1) = ring[(i + 1) % ring.len()];
+        sum += x0 * y1 - x1 * y0;
+    }
+    0.5 * sum
+}
+
+/// Traverse one directed edge `(x0, y0) -> (x1, y1)` across the pixel grid `[c0..c1) × [r0..r1)`
+/// and accumulate exact Green's-theorem per-cell area and scanline run deltas.
+fn accumulate_edge_exact(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    c0: i64,
+    r0: i64,
+    win_w: usize,
+    win_h: usize,
+    area: &mut [f64],
+    run_delta: &mut [f64],
+    t_breaks: &mut Vec<f64>,
+) {
+    let dy_total = y1 - y0;
+    if dy_total == 0.0 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return;
+    }
+    let r1 = r0 + win_h as i64;
+    let c1 = c0 + win_w as i64;
+
+    // Quick vertical reject if edge is completely outside [r0, r1].
+    let y_min = y0.min(y1);
+    let y_max = y0.max(y1);
+    if y_max <= r0 as f64 || y_min >= r1 as f64 {
+        return;
+    }
+
+    // Clip segment to y ∈ [r0, r1].
+    let mut t_start = 0.0_f64;
+    let mut t_end = 1.0_f64;
+    if dy_total > 0.0 {
+        if y0 < r0 as f64 {
+            t_start = t_start.max((r0 as f64 - y0) / dy_total);
+        }
+        if y1 > r1 as f64 {
+            t_end = t_end.min((r1 as f64 - y0) / dy_total);
+        }
+    } else {
+        if y0 > r1 as f64 {
+            t_start = t_start.max((r1 as f64 - y0) / dy_total);
+        }
+        if y1 < r0 as f64 {
+            t_end = t_end.min((r0 as f64 - y0) / dy_total);
+        }
+    }
+    if t_end <= t_start {
+        return;
+    }
+
+    let dx_total = x1 - x0;
+    let sx0 = x0 + t_start * dx_total;
+    let sy0 = y0 + t_start * dy_total;
+    let sx1 = x0 + t_end * dx_total;
+    let sy1 = y0 + t_end * dy_total;
+
+    t_breaks.clear();
+    t_breaks.push(t_start);
+    t_breaks.push(t_end);
+
+    // Collect all horizontal grid-line crossings y = k strictly inside (t_start, t_end).
+    let ry_lo = sy0.min(sy1).ceil() as i64;
+    let ry_hi = sy0.max(sy1).floor() as i64;
+    for ry in ry_lo.max(r0)..=ry_hi.min(r1) {
+        let t = (ry as f64 - y0) / dy_total;
+        if t > t_start && t < t_end {
+            t_breaks.push(t);
+        }
+    }
+
+    // Collect all vertical grid-line crossings x = k strictly inside (t_start, t_end) and within [c0, c1].
+    if dx_total != 0.0 {
+        let cx_lo = sx0.min(sx1).ceil() as i64;
+        let cx_hi = sx0.max(sx1).floor() as i64;
+        for cx in cx_lo.max(c0)..=cx_hi.min(c1) {
+            let t = (cx as f64 - x0) / dx_total;
+            if t > t_start && t < t_end {
+                t_breaks.push(t);
+            }
+        }
+    }
+
+    t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+
+    let stride_delta = win_w + 1;
+    for k in 0..t_breaks.len() - 1 {
+        let ta = t_breaks[k];
+        let tb = t_breaks[k + 1];
+        if tb - ta <= 1e-15 {
+            continue;
+        }
+        let ax = x0 + ta * dx_total;
+        let ay = y0 + ta * dy_total;
+        let bx = x0 + tb * dx_total;
+        let by = y0 + tb * dy_total;
+        let seg_dy = by - ay;
+        if seg_dy == 0.0 {
+            continue;
+        }
+        let mid_y = 0.5 * (ay + by);
+        let r = mid_y.floor() as i64;
+        if r < r0 || r >= r1 {
+            continue;
+        }
+        let row_idx = (r - r0) as usize;
+        let mid_x = 0.5 * (ax + bx);
+        let c = mid_x.floor() as i64;
+        if c < c0 {
+            // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
+            run_delta[row_idx * stride_delta] += -seg_dy;
+        } else if c < c1 {
+            let col_idx = (c - c0) as usize;
+            area[row_idx * win_w + col_idx] += (mid_x - (c as f64 + 1.0)) * seg_dy;
+            run_delta[row_idx * stride_delta + col_idx + 1] += -seg_dy;
+        }
+        // If c >= c1, segment lies strictly to the right of the window: zero contribution to [c0, c1).
+    }
+}
+
+/// Rasterize exact analytical coverage fractions `∈ [0.0, 1.0]` for a collection of polygons
+/// (each polygon = `[outer_ring, hole1, ...]`, coordinates in native pixel space), optional
+/// polylines (weighted by clipped segment length per cell, clamped to `1.0`), and optional
+/// points (weight `1.0` at the containing pixel) over window `[c0..c0+win_w) × [r0..r0+win_h)`.
+pub fn rasterize_exact_coverage(
+    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    lines_px: &[Vec<(f64, f64)>],
+    points_px: &[(f64, f64)],
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Vec<f64> {
+    let n_px = win_w * win_h;
+    let mut cov = vec![0.0_f64; n_px];
+    if n_px == 0 {
+        return cov;
+    }
+    let c0_i = c0 as i64;
+    let r0_i = r0 as i64;
+    let stride_delta = win_w + 1;
+
+    ZONAL_SCRATCH.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.area.resize(n_px, 0.0);
+        st.run_delta.resize(win_h * stride_delta, 0.0);
+
+        for poly in polygons_px {
+            st.area[..n_px].fill(0.0);
+            st.run_delta[..win_h * stride_delta].fill(0.0);
+
+            for (ring_idx, ring) in poly.iter().enumerate() {
+                if ring.len() < 3 {
+                    continue;
+                }
+                // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices
+                // outside a projected CRS domain) so the ring remains closed instead of leaking
+                // unmatched `run_delta` across scanlines. Zero-alloc on the all-finite hot path.
+                let finite_ring: Vec<(f64, f64)>;
+                let eff_ring: &[(f64, f64)] =
+                    if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+                        ring
+                    } else {
+                        finite_ring = ring
+                            .iter()
+                            .copied()
+                            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                            .collect();
+                        if finite_ring.len() < 3 {
+                            continue;
+                        }
+                        &finite_ring
+                    };
+                let sa = ring_signed_area(eff_ring);
+                if !sa.is_finite() || sa.abs() < 1e-18 {
+                    continue;
+                }
+                // Outer ring (ring_idx == 0) must be positively oriented (CCW: sa > 0);
+                // Holes (ring_idx > 0) must be negatively oriented (CW: sa < 0) so they subtract.
+                let need_reverse = if ring_idx == 0 { sa < 0.0 } else { sa > 0.0 };
+                let n = eff_ring.len();
+                let ZonalScratch {
+                    area,
+                    run_delta,
+                    t_breaks,
+                } = &mut *st;
+                if need_reverse {
+                    for i in 0..n {
+                        let (x0, y0) = eff_ring[(i + 1) % n];
+                        let (x1, y1) = eff_ring[i];
+                        accumulate_edge_exact(
+                            x0, y0, x1, y1, c0_i, r0_i, win_w, win_h, area, run_delta, t_breaks,
+                        );
+                    }
+                } else {
+                    for i in 0..n {
+                        let (x0, y0) = eff_ring[i];
+                        let (x1, y1) = eff_ring[(i + 1) % n];
+                        accumulate_edge_exact(
+                            x0, y0, x1, y1, c0_i, r0_i, win_w, win_h, area, run_delta, t_breaks,
+                        );
+                    }
+                }
+            }
+
+            // Single linear scanline pass per row: combine prefix run with boundary cell area.
+            let area_slice = &st.area[..n_px];
+            let delta_slice = &st.run_delta[..win_h * stride_delta];
+            if n_px >= 65_536 && win_h >= 16 {
+                let threads = std::thread::available_parallelism()
+                    .map(|p| p.get().clamp(2, 8))
+                    .unwrap_or(4);
+                let rows_per = win_h.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (ci, cov_chunk) in cov.chunks_mut(rows_per * win_w).enumerate() {
+                        let r_start = ci * rows_per;
+                        let n_rows = cov_chunk.len() / win_w;
+                        s.spawn(move || {
+                            for r in 0..n_rows {
+                                let row = r_start + r;
+                                let d_off = row * stride_delta;
+                                let a_off = row * win_w;
+                                let c_off = r * win_w;
+                                let mut prefix = 0.0_f64;
+                                for col in 0..win_w {
+                                    prefix += delta_slice[d_off + col];
+                                    let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
+                                    if v > 1e-12 {
+                                        cov_chunk[c_off + col] =
+                                            (cov_chunk[c_off + col] + v).min(1.0);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                for row in 0..win_h {
+                    let d_off = row * stride_delta;
+                    let a_off = row * win_w;
+                    let mut prefix = 0.0_f64;
+                    for col in 0..win_w {
+                        prefix += delta_slice[d_off + col];
+                        let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
+                        if v > 1e-12 {
+                            cov[a_off + col] = (cov[a_off + col] + v).min(1.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // LineString / MultiLineString: weight each touched cell by its segment length inside the cell (clamped to 1.0).
+        let lines_only = polygons_px.is_empty();
+        for_each_clipped_line_cell_segment(
+            lines_px,
+            c0_i,
+            r0_i,
+            win_w,
+            win_h,
+            &mut st.t_breaks,
+            |idx, _ax, _ay, _bx, _by, seg_len| {
+                if lines_only {
+                    cov[idx] += seg_len;
+                } else {
+                    cov[idx] = (cov[idx] + seg_len).min(1.0);
+                }
+            },
+        );
+        // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
+        // hundreds of MiB after a large 4096×4096 polygon request.
+        const MAX_RETAINED_ELEMS: usize = 512 * 512;
+        if st.area.capacity() > MAX_RETAINED_ELEMS {
+            st.area = Vec::new();
+        }
+        if st.run_delta.capacity() > MAX_RETAINED_ELEMS {
+            st.run_delta = Vec::new();
+        }
+        if st.t_breaks.capacity() > 4096 {
+            st.t_breaks = Vec::new();
+        }
+    });
+
+    // Point / MultiPoint: weight 1.0 per point at its containing pixel.
+    // A point lying directly on the right (`px == c0 + win_w`) or bottom (`py == r0 + win_h`)
+    // boundary of its own bounding window (e.g. MultiPoint extrema on a `max_size`-capped grid)
+    // belongs to the last column/row of the window rather than being dropped.
+    let c_min_f = c0_i as f64;
+    let r_min_f = r0_i as f64;
+    let c_max_f = (c0_i + win_w as i64) as f64;
+    let r_max_f = (r0_i + win_h as i64) as f64;
+    const EDGE_EPS: f64 = 1e-9;
+    for &(px, py) in points_px {
+        if px.is_finite() && py.is_finite() {
+            if px < c_min_f - EDGE_EPS
+                || px > c_max_f + EDGE_EPS
+                || py < r_min_f - EDGE_EPS
+                || py > r_max_f + EDGE_EPS
+            {
+                continue;
+            }
+            let c = (px.floor() as i64).clamp(c0_i, c0_i + win_w as i64 - 1);
+            let r = (py.floor() as i64).clamp(r0_i, r0_i + win_h as i64 - 1);
+            let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
+            if polygons_px.is_empty() && lines_px.is_empty() {
+                cov[idx] += 1.0;
+            } else {
+                cov[idx] = 1.0;
+            }
+        }
+    }
+
+    cov
+}
+
+/// Split each polyline segment against integer grid lines inside `[c0..c0+win_w) × [r0..r0+win_h)`
+/// and invoke `visit(cell_idx, ax, ay, bx, by, seg_len_px)` for every sub-segment inside the window.
+fn for_each_clipped_line_cell_segment(
+    lines_px: &[Vec<(f64, f64)>],
+    c0_i: i64,
+    r0_i: i64,
+    win_w: usize,
+    win_h: usize,
+    t_breaks: &mut Vec<f64>,
+    mut visit: impl FnMut(usize, f64, f64, f64, f64, f64),
+) {
+    let c1_i = c0_i + win_w as i64;
+    let r1_i = r0_i + win_h as i64;
+    for line in lines_px {
+        for seg in line.windows(2) {
+            let (x0, y0) = seg[0];
+            let (x1, y1) = seg[1];
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+                continue;
+            }
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len = dx.hypot(dy);
+            if len <= 1e-15 {
+                continue;
+            }
+            t_breaks.clear();
+            t_breaks.push(0.0);
+            t_breaks.push(1.0);
+            if dx != 0.0 {
+                let lo = x0.min(x1).ceil() as i64;
+                let hi = x0.max(x1).floor() as i64;
+                for cx in lo.max(c0_i)..=hi.min(c1_i) {
+                    let t = (cx as f64 - x0) / dx;
+                    if t > 0.0 && t < 1.0 {
+                        t_breaks.push(t);
+                    }
+                }
+            }
+            if dy != 0.0 {
+                let lo = y0.min(y1).ceil() as i64;
+                let hi = y0.max(y1).floor() as i64;
+                for ry in lo.max(r0_i)..=hi.min(r1_i) {
+                    let t = (ry as f64 - y0) / dy;
+                    if t > 0.0 && t < 1.0 {
+                        t_breaks.push(t);
+                    }
+                }
+            }
+            t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+            for k in 0..t_breaks.len() - 1 {
+                let ta = t_breaks[k];
+                let tb = t_breaks[k + 1];
+                if tb - ta <= 1e-15 {
+                    continue;
+                }
+                let mid_t = 0.5 * (ta + tb);
+                let mx = x0 + mid_t * dx;
+                let my = y0 + mid_t * dy;
+                let c = mx.floor() as i64;
+                let r = my.floor() as i64;
+                if c >= c0_i && c < c1_i && r >= r0_i && r < r1_i {
+                    let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
+                    visit(
+                        idx,
+                        x0 + ta * dx,
+                        y0 + ta * dy,
+                        x0 + tb * dx,
+                        y0 + tb * dy,
+                        (tb - ta) * len,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
+/// features over `[c0..c0+win_w) × [r0..r0+win_h)`.
+pub fn rasterize_line_geodesic_lengths_m(
+    lines_px: &[Vec<(f64, f64)>],
+    crs: &CrsModel,
+    p2c: &Affine2D,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Vec<f64> {
+    let mut len_m = vec![0.0_f64; win_w * win_h];
+    if win_w == 0 || win_h == 0 || lines_px.is_empty() {
+        return len_m;
+    }
+    let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
+    for_each_clipped_line_cell_segment(
+        lines_px,
+        c0 as i64,
+        r0 as i64,
+        win_w,
+        win_h,
+        &mut t_breaks,
+        |idx, ax, ay, bx, by, _seg_len| {
+            len_m[idx] += wgs84_segment_length_m(crs, p2c, ax, ay, bx, by);
+        },
+    );
+    len_m
+}
+
+/// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.
+pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let finite: Vec<(f64, f64)>;
+    let eff: &[(f64, f64)] = if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+        ring
+    } else {
+        finite = ring
+            .iter()
+            .copied()
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if finite.len() < 3 {
+            return 0.0;
+        }
+        &finite
+    };
+    let mut sum = 0.0_f64;
+    for i in 0..eff.len() {
+        let (x0, y0) = eff[i];
+        let (x1, y1) = eff[(i + 1) % eff.len()];
+        sum += x0 * y1 - x1 * y0;
+    }
+    0.5 * sum.abs()
+}
+
+/// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
+/// coordinates, including any portion extending outside the raster extent.
+pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
+    let mut total = 0.0_f64;
+    for poly in polys_px {
+        if let Some(outer) = poly.first() {
+            let mut a = ring_area_px(outer);
+            for hole in poly.iter().skip(1) {
+                a -= ring_area_px(hole);
+            }
+            total += a.max(0.0);
+        }
+    }
+    total
+}
+
+
+#[derive(Debug)]
+pub struct ProjectedMaskWindow {
+    pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    pub poly_area_px: f64,
+    pub lines_px: Vec<Vec<(f64, f64)>>,
+    pub pts_px: Vec<(f64, f64)>,
+    pub c0: usize,
+    pub c1: usize,
+    pub r0: usize,
+    pub r1: usize,
+    pub clipped_outside: bool,
+}
+
+impl ProjectedMaskWindow {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.c1 <= self.c0 || self.r1 <= self.r0
+    }
+
+    #[inline]
+    pub fn max_dim(&self) -> usize {
+        (self.c1 - self.c0).max(self.r1 - self.r0)
+    }
+}
+
+#[inline]
+pub fn geom_kind_for_mask(pm: &PolygonMask) -> ZonalGeomKind {
+    if !pm.polygons.is_empty() {
+        ZonalGeomKind::Polygon
+    } else if !pm.lines.is_empty() {
+        ZonalGeomKind::Line
+    } else {
+        ZonalGeomKind::Point
+    }
+}
+
+#[inline]
+pub fn insert_empty_geom_fields(
+    geom_kind: ZonalGeomKind,
+    o: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    match geom_kind {
+        ZonalGeomKind::Polygon => {
+            o.insert("area".into(), serde_json::json!(0.0));
+        }
+        ZonalGeomKind::Line => {
+            o.insert("area".into(), serde_json::Value::Null);
+            o.insert("length".into(), serde_json::json!(0.0));
+        }
+        ZonalGeomKind::Point => {
+            o.insert("area".into(), serde_json::Value::Null);
+        }
+    }
+}
+
+/// Project a [`PolygonMask`] onto `ifd`'s pixel grid, densifying geodesic edges when needed and
+/// returning the clamped `[c0, c1) × [r0, r1)` pixel window.
+pub fn project_mask_to_ifd(
+    pm: &PolygonMask,
+    crs: &CrsModel,
+    ifd: &cogzilla_tiff::IfdMeta,
+    is_geo: bool,
+    densify_lonlat: bool,
+    total_verts: usize,
+) -> Result<ProjectedMaskWindow, ZonalError> {
+    let c2p = ifd
+        .pixel_to_crs
+        .invert()
+        .ok_or(ZonalError::SingularTransform)?;
+    let mut min_c = f64::INFINITY;
+    let mut max_c = f64::NEG_INFINITY;
+    let mut min_r = f64::INFINITY;
+    let mut max_r = f64::NEG_INFINITY;
+
+    let mut polys_px = Vec::with_capacity(pm.polygons.len());
+    let mut poly_area_px = 0.0_f64;
+    for poly in &pm.polygons {
+        let shifts = poly
+            .first()
+            .map(|outer| geo_ring_lon_shifts(outer, ifd, is_geo))
+            .unwrap_or_else(|| vec![0.0]);
+        for (si, shift) in shifts.into_iter().enumerate() {
+            let mut rings_px = Vec::with_capacity(poly.len());
+            for ring in poly {
+                let rp = densify_ring_lonlat_to_pixel(
+                    ring,
+                    crs,
+                    &c2p,
+                    ifd.gcp_poly.as_deref(),
+                    is_geo,
+                    densify_lonlat,
+                    shift,
+                    total_verts,
+                );
+                for &(c, r) in &rp {
+                    if c.is_finite() && r.is_finite() {
+                        min_c = min_c.min(c);
+                        max_c = max_c.max(c);
+                        min_r = min_r.min(r);
+                        max_r = max_r.max(r);
+                    }
+                }
+                rings_px.push(rp);
+            }
+            if si == 0 {
+                poly_area_px += polygon_total_area_px(std::slice::from_ref(&rings_px));
+            }
+            polys_px.push(rings_px);
+        }
+    }
+
+    let mut lines_px = Vec::with_capacity(pm.lines.len());
+    for line in &pm.lines {
+        for shift in geo_ring_lon_shifts(line, ifd, is_geo) {
+            let lp = densify_ring_lonlat_to_pixel(
+                line,
+                crs,
+                &c2p,
+                ifd.gcp_poly.as_deref(),
+                is_geo,
+                densify_lonlat,
+                shift,
+                total_verts,
+            );
+            for &(c, r) in &lp {
+                if c.is_finite() && r.is_finite() {
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c + 1.0);
+                    min_r = min_r.min(r);
+                    max_r = max_r.max(r + 1.0);
+                }
+            }
+            lines_px.push(lp);
+        }
+    }
+
+    let is_wgs84_geo = crs.is_wgs84_degrees();
+    let mut pts_px = Vec::with_capacity(pm.points.len());
+    for &(lon, lat) in &pm.points {
+        let adj_lon = geo_point_lon_shift(lon, ifd, is_geo);
+        let (sx, sy) =
+            lonlat_to_dataset_crs(crs, is_geo, is_wgs84_geo, adj_lon - lon, lon, lat);
+        let (c, r) = ifd.crs_to_pixel_pt(sx, sy);
+        if c.is_finite() && r.is_finite() {
+            min_c = min_c.min(c);
+            max_c = max_c.max(c + 1.0);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r + 1.0);
+            pts_px.push((c, r));
+        }
+    }
+
+    if !min_c.is_finite() || !min_r.is_finite() {
+        return Ok(ProjectedMaskWindow {
+            polys_px,
+            poly_area_px,
+            lines_px,
+            pts_px,
+            c0: 0,
+            c1: 0,
+            r0: 0,
+            r1: 0,
+            clipped_outside: false,
+        });
+    }
+    let clipped_outside = min_c < 0.0
+        || max_c > ifd.width as f64
+        || min_r < 0.0
+        || max_r > ifd.height as f64;
+    let c0 = min_c.floor().clamp(0.0, ifd.width as f64) as usize;
+    let c1 = max_c.ceil().clamp(c0 as f64, ifd.width as f64) as usize;
+    let r0 = min_r.floor().clamp(0.0, ifd.height as f64) as usize;
+    let r1 = max_r.ceil().clamp(r0 as f64, ifd.height as f64) as usize;
+    Ok(ProjectedMaskWindow {
+        polys_px,
+        poly_area_px,
+        lines_px,
+        pts_px,
+        c0,
+        c1,
+        r0,
+        r1,
+        clipped_outside,
+    })
+}
+
+impl PolygonMask {
+    /// Rasterize the polygon onto a `(w, h)` grid covering `bbox` in `dst_crs` using GDAL's
+    /// `ALL_TOUCHED=TRUE` semantics: a pixel is `true` if its center is inside the polygon OR
+    /// any polygon ring edge intersects the pixel cell `[px, px+1] x [py, py+1]`.
+    pub fn rasterize_all_touched(
+        &self,
+        w: usize,
+        h: usize,
+        bbox: [f64; 4],
+        dst_crs: &cogzilla_proj::CrsModel,
+    ) -> Vec<bool> {
+        let mut mask = vec![false; w * h];
+        if w == 0 || h == 0 {
+            return mask;
+        }
+        let dlx = (bbox[2] - bbox[0]) / (w as f64);
+        let dly = (bbox[3] - bbox[1]) / (h as f64);
+        if !dlx.is_finite() || !dly.is_finite() || dlx <= 0.0 || dly <= 0.0 {
+            return mask;
+        }
+        let wrap_hi = self.bbox[2] > 180.0;
+        let wrap_lo = self.bbox[0] < -180.0;
+        if !self.polygons.is_empty() {
+            let is_wgs84_geo = dst_crs.is_wgs84_degrees();
+            let is_merc = matches!(
+                dst_crs,
+                cogzilla_proj::CrsModel::Epsg3857 | cogzilla_proj::CrsModel::WorldMercator
+            );
+            let project_pt = |lon: f64, lat: f64, lon_shift: f64| -> (f64, f64) {
+                let (ax, ay) = if lon_shift != 0.0 && is_wgs84_geo {
+                    (lon + lon_shift, lat)
+                } else {
+                    dst_crs.from_lonlat_deg(lon + lon_shift, lat)
+                };
+                ((ax - bbox[0]) / dlx, (bbox[3] - ay) / dly)
+            };
+            let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(self.polygons.len());
+            let mut push_poly = |poly: &Vec<Vec<(f64, f64)>>, lon_shift: f64| {
+                let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(poly.len());
+                for (ring_idx, ring) in poly.iter().enumerate() {
+                    let mut rpx: Vec<(f64, f64)> = Vec::with_capacity(ring.len());
+                    if is_wgs84_geo {
+                        for &(lon, lat) in ring {
+                            let (px, py) = project_pt(lon, lat, lon_shift);
+                            if px.is_finite() && py.is_finite() {
+                                rpx.push((px, py));
+                            }
+                        }
+                    } else if ring.len() >= 3 {
+                        // Adaptive midpoint densification for curved projected CRSs (Polar Stereo,
+                        // LCC, LAEA, Albers, wide UTM) so straight lon/lat chords stay within 0.15 px.
+                        fn push_densified(
+                            a: (f64, f64),
+                            pa: (f64, f64),
+                            b: (f64, f64),
+                            pb: (f64, f64),
+                            depth: u8,
+                            project: &impl Fn(f64, f64) -> (f64, f64),
+                            out: &mut Vec<(f64, f64)>,
+                        ) {
+                            if depth < 6 {
+                                let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+                                let pm = project(mid.0, mid.1);
+                                if pm.0.is_finite() && pm.1.is_finite() {
+                                    let lin_x = 0.5 * (pa.0 + pb.0);
+                                    let lin_y = 0.5 * (pa.1 + pb.1);
+                                    let err2 = (pm.0 - lin_x).powi(2) + (pm.1 - lin_y).powi(2);
+                                    if err2 > 0.0225 {
+                                        push_densified(a, pa, mid, pm, depth + 1, project, out);
+                                        out.push(pm);
+                                        push_densified(mid, pm, b, pb, depth + 1, project, out);
+                                    }
+                                }
+                            }
+                        }
+                        let proj = |lon: f64, lat: f64| project_pt(lon, lat, lon_shift);
+                        for i in 0..ring.len() {
+                            let a = ring[i];
+                            let b = ring[(i + 1) % ring.len()];
+                            let pa = proj(a.0, a.1);
+                            let pb = proj(b.0, b.1);
+                            if pa.0.is_finite() && pa.1.is_finite() {
+                                rpx.push(pa);
+                                if pb.0.is_finite() && pb.1.is_finite() {
+                                    push_densified(a, pa, b, pb, 0, &proj, &mut rpx);
+                                }
+                            }
+                        }
+                    }
+                    if rpx.len() >= 3 {
+                        rings_px.push(rpx);
+                    } else if ring_idx == 0 {
+                        // Never promote a hole ring to exterior when the outer ring is clipped away.
+                        return;
+                    }
+                }
+                if !rings_px.is_empty() {
+                    polys_px.push(rings_px);
+                }
+            };
+            for poly in &self.polygons {
+                push_poly(poly, 0.0);
+                if is_wgs84_geo || is_merc {
+                    if (is_wgs84_geo && bbox[2] > 180.0) || wrap_lo {
+                        push_poly(poly, 360.0);
+                    }
+                    if (is_wgs84_geo && bbox[0] < -180.0) || wrap_hi {
+                        push_poly(poly, -360.0);
+                    }
+                }
+            }
+            if !polys_px.is_empty() {
+                let cov = rasterize_exact_coverage(&polys_px, &[], &[], 0, 0, w, h);
+                for (m, &c) in mask.iter_mut().zip(cov.iter()) {
+                    if c > 0.0 {
+                        *m = true;
+                    }
+                }
+            }
+        }
+        let mut mark_segment = |ax: f64, ay: f64, bx: f64, by: f64| {
+            let x0 = (ax - bbox[0]) / dlx;
+            let y0 = (bbox[3] - ay) / dly;
+            let x1 = (bx - bbox[0]) / dlx;
+            let y1 = (bbox[3] - by) / dly;
+            traverse_segment_dda(x0, y0, x1, y1, w, h, &mut |col, row| {
+                mask[row * w + col] = true;
+            });
+        };
+        for line in &self.lines {
+            for seg in line.windows(2) {
+                let (ax, ay) = dst_crs.from_lonlat_deg(seg[0].0, seg[0].1);
+                let (bx, by) = dst_crs.from_lonlat_deg(seg[1].0, seg[1].1);
+                mark_segment(ax, ay, bx, by);
+            }
+        }
+        const EDGE_EPS: f64 = 1e-9;
+        for &(lon, lat) in &self.points {
+            let (px_crs, py_crs) = dst_crs.from_lonlat_deg(lon, lat);
+            let fx = (px_crs - bbox[0]) / dlx;
+            let fy = (bbox[3] - py_crs) / dly;
+            if fx.is_finite()
+                && fy.is_finite()
+                && fx >= -EDGE_EPS
+                && fx <= (w as f64) + EDGE_EPS
+                && fy >= -EDGE_EPS
+                && fy <= (h as f64) + EDGE_EPS
+            {
+                let ix = (fx.floor() as isize).clamp(0, (w as isize) - 1);
+                let iy = (fy.floor() as isize).clamp(0, (h as isize) - 1);
+                mask[iy as usize * w + ix as usize] = true;
+            }
+        }
+        mask
+    }
+
+    /// Rasterize the polygon into a compact 1-bit-per-pixel `Vec<u32>` mask (64× smaller than
+    /// `Exact2D` `f32` coords) and return `(mask_bits, covered_pixel_count)`.
+    pub fn rasterize_all_touched_bits(
+        &self,
+        w: usize,
+        h: usize,
+        bbox: [f64; 4],
+        dst_crs: &cogzilla_proj::CrsModel,
+    ) -> (Vec<u32>, usize) {
+        let bools = self.rasterize_all_touched(w, h, bbox, dst_crs);
+        let n = bools.len();
+        let n_words = n.div_ceil(32);
+        let mut words = vec![0u32; n_words];
+        let pack_chunk = |word_start: usize, dst: &mut [u32]| -> usize {
+            let mut covered = 0usize;
+            for (i, w_out) in dst.iter_mut().enumerate() {
+                let base = (word_start + i) * 32;
+                let end = (base + 32).min(n);
+                let mut acc = 0u32;
+                for (bit, &b) in bools[base..end].iter().enumerate() {
+                    if b {
+                        acc |= 1u32 << bit;
+                    }
+                }
+                *w_out = acc;
+                covered += acc.count_ones() as usize;
+            }
+            covered
+        };
+        let covered = if n_words >= 4096 {
+            let threads = std::thread::available_parallelism()
+                .map(|p| p.get().clamp(2, 8))
+                .unwrap_or(4);
+            let words_per = n_words.div_ceil(threads);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = words
+                    .chunks_mut(words_per)
+                    .enumerate()
+                    .map(|(ci, chunk)| {
+                        let w0 = ci * words_per;
+                        s.spawn(move || pack_chunk(w0, chunk))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+            })
+        } else {
+            pack_chunk(0, &mut words)
+        };
+        (words, covered)
+    }
+}
+
+/// Liang-Barsky clip + Amanatides-Woo DDA supercover grid traversal over `[0..width, 0..height)`.
+pub(crate) fn traverse_segment_dda(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    width: usize,
+    height: usize,
+    emit: &mut impl FnMut(usize, usize),
+) {
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return;
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [(-dx, x0), (dx, wf - x0), (-dy, y0), (dy, hf - y0)] {
+        if p.abs() < 1e-15 {
+            if q < 0.0 {
+                return;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    let sx = (x0 + t0 * dx).clamp(0.0, wf);
+    let sy = (y0 + t0 * dy).clamp(0.0, hf);
+    let ex = (x0 + t1 * dx).clamp(0.0, wf);
+    let ey = (y0 + t1 * dy).clamp(0.0, hf);
+    let mut ix = (sx.floor() as isize).clamp(0, width as isize - 1);
+    let mut iy = (sy.floor() as isize).clamp(0, height as isize - 1);
+    let end_x = (ex.floor() as isize).clamp(0, width as isize - 1);
+    let end_y = (ey.floor() as isize).clamp(0, height as isize - 1);
+    emit(ix as usize, iy as usize);
+
+    let sdx = ex - sx;
+    let sdy = ey - sy;
+    let step_x: isize = match end_x.cmp(&ix) {
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let step_y: isize = match end_y.cmp(&iy) {
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let mut t_max_x = if step_x > 0 {
+        ((ix + 1) as f64 - sx) / sdx
+    } else if step_x < 0 {
+        (ix as f64 - sx) / sdx
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((iy + 1) as f64 - sy) / sdy
+    } else if step_y < 0 {
+        (iy as f64 - sy) / sdy
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_x = if step_x != 0 {
+        (1.0 / sdx).abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_y = if step_y != 0 {
+        (1.0 / sdy).abs()
+    } else {
+        f64::INFINITY
+    };
+    let max_steps = (width + height) * 2 + 4;
+    for _ in 0..max_steps {
+        if ix == end_x && iy == end_y {
+            break;
+        }
+        if t_max_x < t_max_y {
+            ix += step_x;
+            t_max_x += t_delta_x;
+        } else if t_max_y < t_max_x {
+            iy += step_y;
+            t_max_y += t_delta_y;
+        } else {
+            ix += step_x;
+            iy += step_y;
+            t_max_x += t_delta_x;
+            t_max_y += t_delta_y;
+        }
+        if ix < 0 || ix >= width as isize || iy < 0 || iy >= height as isize {
+            break;
+        }
+        emit(ix as usize, iy as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor, SampleType};
+    use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs, ZarrGeo, ZarrGrid};
+
+    fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {
+        IfdMeta {
+            width,
+            height,
+            tile_width: width,
+            tile_height: height,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: SampleType::Float32,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs: p2c,
+            crs_to_pixel: p2c.invert().unwrap(),
+            gcp_poly: None,
+            tile_offsets: Box::new([0]),
+            tile_byte_counts: Box::new([0]),
+        }
+    }
+
+    fn test_zarr_geo(crs: CrsModel, grid: ZarrGrid, width: u32, height: u32, bounds: [f64; 4]) -> ZarrGeo {
+        ZarrGeo {
+            crs: ZarrCrs {
+                model: crs,
+                epsg: None,
+                description: "test".to_string(),
+            },
+            grid,
+            width,
+            height,
+            bounds,
+            x_dim: "x".to_string(),
+            y_dim: "y".to_string(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        }
+    }
+
+    #[test]
+    fn ring_lon_shifts_matches_cog_and_zarr_grids() {
+        // 0..360 geographic raster (1° pixels)
+        let p2c_0_360 = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 90.0,
+        };
+        let ifd_0_360 = test_ifd(360, 180, p2c_0_360);
+        let zarr_0_360 = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Regular(p2c_0_360),
+            360,
+            180,
+            [0.0, -90.0, 360.0, 90.0],
+        );
+
+        let west_ring = [(-120.0, 30.0), (-110.0, 30.0), (-110.0, 40.0), (-120.0, 40.0), (-120.0, 30.0)];
+        assert_eq!(ring_lon_shifts(&west_ring, (0.0, 360.0)), vec![360.0]);
+        assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_0_360, true), vec![360.0]);
+        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_0_360), vec![360.0]);
+
+        let prime_meridian_ring = [(-10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (-10.0, 20.0), (-10.0, 10.0)];
+        assert_eq!(ring_lon_shifts(&prime_meridian_ring, (0.0, 360.0)), vec![0.0, 360.0]);
+        assert_eq!(geo_ring_lon_shifts(&prime_meridian_ring, &ifd_0_360, true), vec![0.0, 360.0]);
+        assert_eq!(zarr_ring_lon_shifts(&prime_meridian_ring, &zarr_0_360), vec![0.0, 360.0]);
+
+        // Projected CRS (EPSG:3857) always returns [0.0]
+        let p2c_merc = Affine2D {
+            a: 1000.0,
+            b: 0.0,
+            c: -100_000.0,
+            d: 0.0,
+            e: -1000.0,
+            f: 100_000.0,
+        };
+        let ifd_merc = test_ifd(200, 200, p2c_merc);
+        let zarr_merc = test_zarr_geo(
+            CrsModel::Epsg3857,
+            ZarrGrid::Regular(p2c_merc),
+            200,
+            200,
+            [-100_000.0, -100_000.0, 100_000.0, 100_000.0],
+        );
+        assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_merc, false), vec![0.0]);
+        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_merc), vec![0.0]);
+    }
+
+    #[test]
+    fn densify_ring_lonlat_with_matches_cog_and_zarr_grids() {
+        // 1. Projected Web Mercator grid (densify_lonlat = true)
+        let p2c_merc = Affine2D {
+            a: 1000.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1000.0,
+            f: 6_000_000.0,
+        };
+        let c2p_merc = p2c_merc.invert().unwrap();
+        let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
+        let zarr_reg_merc = test_zarr_geo(
+            CrsModel::Epsg3857,
+            ZarrGrid::Regular(p2c_merc),
+            200,
+            200,
+            [0.0, 5_800_000.0, 200_000.0, 6_000_000.0],
+        );
+        let cog_pts = densify_ring_lonlat_to_pixel(
+            &ring_merc,
+            &CrsModel::Epsg3857,
+            &c2p_merc,
+            None,
+            false,
+            true,
+            0.0,
+            ring_merc.len(),
+        );
+        let zarr_reg_pts = densify_ring_lonlat_to_pixel_for_zarr(&ring_merc, &zarr_reg_merc, 0.0, ring_merc.len());
+        let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
+            let (sx, sy) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+            Some(c2p_merc.forward(sx, sy))
+        });
+        assert!(cog_pts.len() > ring_merc.len(), "projected ring should be densified");
+        assert_eq!(cog_pts, zarr_reg_pts);
+        assert_eq!(cog_pts, closure_pts);
+
+        // 2. Uniform Rectilinear1D geographic Zarr grid vs identical COG Affine2D (with +360° shift)
+        let xs: Vec<f64> = (0..10).map(|i| 240.5 + i as f64).collect();
+        let ys: Vec<f64> = (0..10).map(|i| 49.5 - i as f64).collect();
+        let rect = RectilinearGrid {
+            x: RectilinearAxis::from_centers("lon", &xs).unwrap(),
+            y: RectilinearAxis::from_centers("lat", &ys).unwrap(),
+        };
+        let p2c_geo = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 240.0,
+            d: 0.0,
+            e: -1.0,
+            f: 50.0,
+        };
+        let c2p_geo = p2c_geo.invert().unwrap();
+        let zarr_rect = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Rectilinear1D(rect),
+            10,
+            10,
+            [240.0, 40.0, 250.0, 50.0],
+        );
+        let geo_ring = [(-118.0, 48.0), (-115.0, 48.0), (-115.0, 44.0), (-118.0, 44.0), (-118.0, 48.0)];
+        let cog_geo_pts = densify_ring_lonlat_to_pixel(
+            &geo_ring,
+            &CrsModel::Geographic,
+            &c2p_geo,
+            None,
+            true,
+            true,
+            360.0,
+            geo_ring.len(),
+        );
+        let zarr_rect_pts = densify_ring_lonlat_to_pixel_for_zarr(&geo_ring, &zarr_rect, 360.0, geo_ring.len());
+        assert_eq!(cog_geo_pts.len(), zarr_rect_pts.len());
+        for (a, b) in cog_geo_pts.iter().zip(zarr_rect_pts.iter()) {
+            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "mismatch: {a:?} vs {b:?}");
+        }
+
+        // 3. Returning None from project_lonlat emits (NaN, NaN)
+        let out_none = densify_ring_lonlat_with(&[(0.0, 0.0), (1.0, 0.0)], false, 2, |lon, _| {
+            if lon > 0.5 { None } else { Some((1.0 + 1e-9, 2.0 - 1e-9)) }
+        });
+        assert_eq!(out_none[0], (1.0, 2.0));
+        assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
+    }
+}
+

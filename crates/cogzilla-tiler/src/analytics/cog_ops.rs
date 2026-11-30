@@ -1,0 +1,442 @@
+//! Shared COG metadata/STAC-item assembly, multi-COG point query, and whole-COG DEM statistics.
+
+use std::sync::Arc;
+
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_proj::CrsModel;
+use cogzilla_zonal::StatsOptions;
+use futures_util::future::join_all;
+
+use crate::band_stats::compute_f32_band_stats_with_context;
+use crate::bbox::{
+    render_native_preview, render_native_preview_stats, render_wgs84_bbox_stats_with_ortho,
+};
+use crate::block_store::CogBlockStore;
+use crate::cog::{BandRequest, TilerContext};
+use crate::error::TilerError;
+use crate::geo::{
+    dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
+};
+use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho, resolve_cog_rpc};
+use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::statistics::compute_statistics_with_options;
+
+/// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
+#[derive(Debug, Clone)]
+pub struct CogStacItemOpts {
+    pub id: Option<String>,
+    pub collection: Option<String>,
+    pub collection_url: Option<String>,
+    pub asset_name: Option<String>,
+    pub asset_href: Option<String>,
+    pub asset_media_type: Option<String>,
+    pub asset_roles: Vec<String>,
+    pub extensions: Vec<String>,
+    pub datetime: String,
+    pub with_proj: bool,
+    pub with_raster: bool,
+    pub with_eo: bool,
+}
+
+/// Build a STAC 1.1.0 Item GeoJSON document describing a COG (matching TiTiler / rio-stac).
+pub async fn build_cog_stac_item<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cog: &Arc<OpenedCog>,
+    ortho: &OrthoOptions,
+    opts: CogStacItemOpts,
+) -> Result<serde_json::Value, TilerError> {
+    let (_crs, native_epsg, native_bounds) =
+        dataset_native_crs_and_bounds_with_ortho(tiler, cog, ortho)?;
+    let full = cog.index.full_res();
+    let wgs_bbox = cog_wgs84_bounds_with_ortho(tiler, cog, ortho)?;
+    let [w, s, e, n] = wgs_bbox;
+    let [nw, ns, ne, nn] = native_bounds;
+
+    let item_id = opts.id.unwrap_or_else(|| {
+        std::path::Path::new(&cog.uri)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cog-item")
+            .to_string()
+    });
+    let asset_name = opts.asset_name.unwrap_or_else(|| "data".to_string());
+    let asset_href = opts.asset_href.unwrap_or_else(|| cog.uri.clone());
+    let media_type = match opts.asset_media_type.as_deref() {
+        None | Some("auto") => "image/tiff; application=geotiff".to_string(),
+        Some("cog") => "image/tiff; application=geotiff; profile=cloud-optimized".to_string(),
+        Some(other) => other.to_string(),
+    };
+
+    let mut extensions: Vec<String> = Vec::new();
+    let mut push_ext = |uri: &str| {
+        if !extensions.iter().any(|e| e == uri) {
+            extensions.push(uri.to_string());
+        }
+    };
+    let mut props = serde_json::Map::new();
+    props.insert("datetime".into(), serde_json::json!(opts.datetime));
+    if opts.with_proj {
+        push_ext("https://stac-extensions.github.io/projection/v2.0.0/schema.json");
+        props.insert("proj:epsg".into(), serde_json::json!(native_epsg));
+        props.insert("proj:shape".into(), serde_json::json!([full.height, full.width]));
+        props.insert(
+            "proj:transform".into(),
+            serde_json::json!([
+                full.pixel_to_crs.a,
+                full.pixel_to_crs.b,
+                full.pixel_to_crs.c,
+                full.pixel_to_crs.d,
+                full.pixel_to_crs.e,
+                full.pixel_to_crs.f,
+                0.0,
+                0.0,
+                1.0
+            ]),
+        );
+        props.insert("proj:bbox".into(), serde_json::json!(native_bounds));
+        props.insert(
+            "proj:geometry".into(),
+            serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[[nw, ns], [ne, ns], [ne, nn], [nw, nn], [nw, ns]]]
+            }),
+        );
+    }
+
+    let count = full.samples_per_pixel as usize;
+    let mut asset_obj = serde_json::json!({
+        "href": asset_href,
+        "type": media_type,
+        "roles": opts.asset_roles,
+    });
+    if opts.with_raster {
+        push_ext("https://stac-extensions.github.io/raster/v1.1.0/schema.json");
+        let sampling = if cog.index.geo_keys.raster_type == Some(2) { "point" } else { "area" };
+        let stats_json =
+            compute_statistics_with_options(tiler, cog, 128, None, false, None, &StatsOptions::default())
+                .await
+                .ok();
+        let rb: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let mut b = serde_json::Map::new();
+                b.insert("data_type".into(), serde_json::json!(full.sample_type.gdal_name()));
+                b.insert(
+                    "scale".into(),
+                    serde_json::json!(cog.index.scales_f64.get(i).copied().unwrap_or(1.0)),
+                );
+                b.insert(
+                    "offset".into(),
+                    serde_json::json!(cog.index.offsets_f64.get(i).copied().unwrap_or(0.0)),
+                );
+                b.insert("sampling".into(), serde_json::json!(sampling));
+                if let Some(nd) = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(|v| v as f64)) {
+                    if nd.is_nan() {
+                        b.insert("nodata".into(), serde_json::json!("nan"));
+                    } else {
+                        b.insert("nodata".into(), serde_json::json!(nd));
+                    }
+                }
+                if let Some(bs) = stats_json.as_ref().and_then(|s| s.get(format!("b{}", i + 1))) {
+                    b.insert(
+                        "statistics".into(),
+                        serde_json::json!({
+                            "mean": bs["mean"],
+                            "minimum": bs["min"],
+                            "maximum": bs["max"],
+                            "stddev": bs["std"],
+                            "valid_percent": bs["valid_percent"],
+                        }),
+                    );
+                    if let Some(h) = bs.get("histogram").and_then(|h| h.as_array())
+                        && h.len() == 2
+                        && let (Some(counts), Some(edges)) = (h[0].as_array(), h[1].as_array())
+                        && edges.len() >= 2
+                    {
+                        b.insert(
+                            "histogram".into(),
+                            serde_json::json!({
+                                "count": counts.len() + 1,
+                                "min": edges.first(),
+                                "max": edges.last(),
+                                "buckets": counts,
+                            }),
+                        );
+                    }
+                }
+                serde_json::Value::Object(b)
+            })
+            .collect();
+        asset_obj["raster:bands"] = serde_json::Value::Array(rb);
+    }
+    if opts.with_eo {
+        push_ext("https://stac-extensions.github.io/eo/v1.1.0/schema.json");
+        let eb: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                let name = format!("b{}", i + 1);
+                let desc = cog
+                    .index
+                    .band_descriptions
+                    .get(i)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                serde_json::json!({ "name": name, "description": desc })
+            })
+            .collect();
+        asset_obj["eo:bands"] = serde_json::Value::Array(eb);
+    }
+    for ext in &opts.extensions {
+        push_ext(ext);
+    }
+    let mut links: Vec<serde_json::Value> = Vec::new();
+    if let Some(col_url) = opts.collection_url {
+        links.push(serde_json::json!({
+            "rel": "collection",
+            "type": "application/json",
+            "href": col_url,
+        }));
+    }
+    let mut assets_map = serde_json::Map::new();
+    assets_map.insert(asset_name, asset_obj);
+    let mut item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.1.0",
+        "stac_extensions": extensions,
+        "id": item_id,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+        },
+        "bbox": wgs_bbox,
+        "properties": serde_json::Value::Object(props),
+        "links": links,
+        "assets": serde_json::Value::Object(assets_map),
+    });
+    if let Some(col) = opts.collection {
+        item["collection"] = serde_json::json!(col);
+    }
+    Ok(item)
+}
+
+/// Query a single point on one COG, returning TiTiler's `/point` JSON shape.
+pub async fn query_single_cog_point_with_ortho<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    cog: &OpenedCog,
+    lon: f64,
+    lat: f64,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    ortho: &OrthoOptions,
+) -> Result<serde_json::Value, TilerError> {
+    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
+        return Err(TilerError::NotFound(format!(
+            "point ({lon}, {lat}) is outside dataset bounds"
+        )));
+    };
+    let sampled = sample_cog_points_at_ifd_with_ortho(
+        tiler,
+        cog,
+        0,
+        &[(norm_lon, lat)],
+        None,
+        ResampleMode::Nearest,
+        unscale,
+        nodata_override,
+        0,
+        ortho,
+    )
+    .await?;
+    if sampled.in_bounds_points == 0 {
+        return Err(TilerError::NotFound(format!(
+            "point ({lon}, {lat}) is outside dataset bounds"
+        )));
+    }
+    let vals: Vec<serde_json::Value> = sampled
+        .values_as_json_rows()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "coordinates": [lon, lat],
+        "values": vals,
+        "band_names": sampled.band_names,
+        "band_descriptions": sampled.band_descriptions,
+    }))
+}
+
+/// Query a single point across 1 or N stacked COGs concurrently.
+pub async fn query_cogs_point_with_ortho<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cogs: &[Arc<OpenedCog>],
+    lon: f64,
+    lat: f64,
+    unscale: bool,
+    nodata: Option<f32>,
+    ortho: &OrthoOptions,
+) -> Result<serde_json::Value, TilerError> {
+    if cogs.len() == 1 {
+        return query_single_cog_point_with_ortho(tiler, &cogs[0], lon, lat, unscale, nodata, ortho)
+            .await;
+    }
+    let n = cogs.len();
+    let futs = cogs.iter().map(|cog| {
+        query_single_cog_point_with_ortho(tiler, cog, lon, lat, unscale, nodata, ortho)
+    });
+    let results = join_all(futs).await;
+    let mut vals = vec![serde_json::Value::Null; n];
+    let mut any_ok = false;
+    let mut first_oob: Option<TilerError> = None;
+    for (idx, res) in results.into_iter().enumerate() {
+        match res {
+            Ok(pt) => {
+                any_ok = true;
+                if let Some(v) = pt["values"].as_array().and_then(|a| a.first()) {
+                    vals[idx] = v.clone();
+                }
+            }
+            Err(e @ TilerError::NotFound(_)) => {
+                if first_oob.is_none() {
+                    first_oob = Some(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !any_ok {
+        return Err(first_oob.unwrap_or_else(|| {
+            TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"))
+        }));
+    }
+    let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
+    Ok(serde_json::json!({
+        "coordinates": [lon, lat],
+        "values": vals,
+        "band_names": names,
+        "band_descriptions": names,
+    }))
+}
+
+/// Compute whole-COG DEM/windowed-algorithm statistics over `TilerContext<S>`.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    alg_name: &str,
+    stats_opts: &StatsOptions,
+    ortho: &OrthoOptions,
+) -> Result<serde_json::Value, TilerError> {
+    let use_rpc = resolve_cog_rpc(&cogs[0], ortho)?.is_some();
+    if bands.output_bands() == 1
+        && matches!(
+            bands,
+            BandRequest::Single { .. }
+                | BandRequest::Dem { .. }
+                | BandRequest::CustomExpr { .. }
+                | BandRequest::Spectral { .. }
+                | BandRequest::Speckle { .. }
+        )
+    {
+        let stat = if use_rpc {
+            render_wgs84_bbox_stats_with_ortho(
+                tiler, cogs, bbox, out_w, out_h, None, bands, resample, nodata, unscale, alg_name,
+                stats_opts, ortho,
+            )
+            .await?
+        } else {
+            render_native_preview_stats(
+                tiler, cogs, bbox, out_w, out_h, bands, resample, nodata, unscale, alg_name,
+                stats_opts,
+            )
+            .await?
+        };
+        let mut map = serde_json::Map::new();
+        map.insert("b1".into(), stat);
+        return Ok(serde_json::Value::Object(map));
+    }
+    let raw = render_native_preview(
+        tiler,
+        cogs,
+        bbox,
+        out_w,
+        out_h,
+        bands,
+        resample,
+        OutputFormat::RawF32,
+        nodata,
+        None,
+        None,
+        true,
+        unscale,
+    )
+    .await?;
+    let n_px = (out_w as usize) * (out_h as usize);
+    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
+        (raw.len() / (n_px * 4)).clamp(1, 16)
+    } else {
+        1
+    };
+    let mut map = serde_json::Map::new();
+    for b in 0..nb {
+        let start = b * n_px * 4;
+        let end = (start + n_px * 4).min(raw.len());
+        let plane: Vec<f32> = raw[start..end]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
+        map.insert(
+            format!("b{}", b + 1),
+            compute_f32_band_stats_with_context(tiler, &plane, &desc, stats_opts),
+        );
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+/// Resolve CRS, WGS84 bbox, and output bbox for OGC API - Maps (`GET /cog/map`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_cog_map_crs_and_bboxes<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    cog: &OpenedCog,
+    ortho: &OrthoOptions,
+    native_crs: CrsModel,
+    native_epsg: Option<u16>,
+    native_bounds: [f64; 4],
+    explicit_crs: Option<(CrsModel, u16)>,
+    is_geotiff: bool,
+    resolved_raw_bbox: Option<[f64; 4]>,
+    bbox_crs: Option<&(CrsModel, u16)>,
+) -> Result<(CrsModel, Option<u16>, bool, [f64; 4], [f64; 4]), TilerError> {
+    let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
+        Some((c, e)) => (c, Some(e), native_epsg == Some(e)),
+        None if is_geotiff && native_epsg.is_none() => (CrsModel::Geographic, Some(4326), false),
+        None => (native_crs, native_epsg, true),
+    };
+    let (wgs_bbox, out_bbox) = if let Some(raw_bbox) = resolved_raw_bbox {
+        let wb = crate::geo::bbox_to_wgs84(raw_bbox, bbox_crs.map(|(c, _)| c))?;
+        let ob = if (dst_epsg.is_some() && bbox_crs.map(|(_, e)| *e) == dst_epsg)
+            || (bbox_crs.is_none() && dst_epsg == Some(4326))
+        {
+            normalize_render_bbox(raw_bbox, &dst_crs)?
+        } else {
+            normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
+        };
+        (wb, ob)
+    } else {
+        let wb = cog_wgs84_bounds_with_ortho(tiler, cog, ortho)?;
+        let ob = if !used_native_crs {
+            normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
+        } else {
+            native_bounds
+        };
+        (wb, ob)
+    };
+    Ok((dst_crs, dst_epsg, used_native_crs, wgs_bbox, out_bbox))
+}

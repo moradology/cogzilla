@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Minimal, pure-Rust Apache Parquet reader shared by `#713` (Kerchunk Parquet reference stores)
-//! and `#716` (serverless STAC-GeoParquet catalog).
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+//! Minimal, pure-Rust, IO-free Apache Parquet reader and writer.
 //!
 //! Avoids pulling heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
 //! - Ranged footer open (`PAR1` + 4-byte metadata length) via 1-RTT speculative suffix reads
@@ -8,17 +9,60 @@
 //! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD` pages (`DataPage` v1, `DataPageV2`, `DictionaryPage`)
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), and `MAP<K, V>` (`assets`)
+//!
+//! # Typical read workflow
+//!
+//! 1. Fetch a suffix tail of the file (see [`footer_tail_range`] and [`SPECULATIVE_FOOTER_BYTES`])
+//!    and parse [`FileMetaData`] via [`parse_footer_from_tail`] (or [`parse_footer_with_fetch`]).
+//! 2. Resolve the `[start, end)` byte range for a column with [`FileMetaData::column_byte_range`]
+//!    (or batch multiple columns with [`plan_row_group_leaves`]).
+//! 3. Fetch those bytes and decode with [`decode_column_chunk`] (or [`decode_row_group_leaves`]).
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_parquet::writer::{
+//!     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
+//! };
+//! use cogzilla_parquet::{FooterParse, TypedValues, decode_column_chunk, parse_footer_from_tail};
+//!
+//! let cols = [WriteColumn::required(
+//!     "id",
+//!     WriteColumnData::Int64(vec![Some(1), Some(2)]),
+//! )];
+//! let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
+//!
+//! // 1. Parse footer
+//! let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, bytes.len() as u64)? else {
+//!     unreachable!("full buffer contains footer");
+//! };
+//! assert_eq!(meta.num_rows, 2);
+//!
+//! // 2. Locate column byte range
+//! let (start, end) = meta.column_byte_range(0, "id").unwrap();
+//! let leaf = meta.leaf_by_path(&["id"]).unwrap();
+//! let col_meta = meta.column_meta_by_name(0, "id").unwrap();
+//!
+//! // 3. Decode column chunk
+//! let decoded = decode_column_chunk(leaf, col_meta, &bytes[start as usize..end as usize])?;
+//! assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
+//! # Ok::<(), cogzilla_parquet::ParquetError>(())
+//! ```
+
+use std::collections::HashMap;
+use std::future::Future;
 
 pub mod compact;
 pub mod encoding;
 pub mod geoparquet;
 pub mod metadata;
+pub mod writer;
 
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
 pub use geoparquet::{
     BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoParquetMeta, RowGroupBboxStat,
-    aggregate_rg_bounds, extract_rg_bbox_stat, find_bbox_cols, is_geoparquet_path,
-    parse_geo_metadata,
+    aggregate_rg_bounds, extract_rg_bbox_stat, extract_rg_bbox_stat_with_meta, find_bbox_cols,
+    is_geoparquet_path, parse_geo_metadata,
 };
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
@@ -28,6 +72,7 @@ pub use metadata::{
 };
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ParquetError {
     #[error("invalid Parquet format: {0}")]
     Format(String),
@@ -39,11 +84,157 @@ pub enum ParquetError {
     Unsupported(String),
 }
 
+/// Planned byte range for a single column chunk within a row group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedColumnChunk {
+    pub leaf_index: usize,
+    pub offset: u64,
+    pub length: u64,
+}
+
+impl PlannedColumnChunk {
+    /// Exclusive end byte offset (`offset + length`).
+    #[inline]
+    pub fn end(&self) -> u64 {
+        self.offset.saturating_add(self.length)
+    }
+}
+
+/// Compute `(offset, length)` for a speculative footer tail read of `file_size`.
+#[inline]
+pub fn footer_tail_range(file_size: u64, max_tail_bytes: u64) -> (u64, u64) {
+    let len = max_tail_bytes.min(file_size);
+    (file_size.saturating_sub(len), len)
+}
+
+/// Parse a Parquet [`FileMetaData`] from a speculative `tail` slice, calling
+/// `fetch_range(offset, length)` when the Thrift footer metadata extends earlier than `tail`.
+pub async fn parse_footer_with_fetch<B, E, F, Fut>(
+    tail: &[u8],
+    file_size: u64,
+    fetch_range: F,
+    map_parquet_err: impl FnOnce(ParquetError) -> E,
+) -> Result<FileMetaData, E>
+where
+    B: AsRef<[u8]>,
+    F: FnOnce(u64, u64) -> Fut,
+    Fut: Future<Output = Result<B, E>>,
+{
+    match parse_footer_from_tail(tail, file_size) {
+        Ok(FooterParse::Complete(meta)) => Ok(meta),
+        Ok(FooterParse::NeedBytes { offset, length }) => {
+            let meta_bytes = fetch_range(offset, length).await?;
+            parse_file_metadata(meta_bytes.as_ref()).map_err(map_parquet_err)
+        }
+        Err(e) => Err(map_parquet_err(e)),
+    }
+}
+
+/// Plan deduplicated, sorted column-chunk byte ranges for `leaf_indices` in row group `rg_idx`.
+///
+/// Missing columns (out of range or without `ColumnMetaData`) and zero-length chunks are skipped.
+pub fn plan_row_group_leaves(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    file_size: u64,
+    leaf_indices: &[usize],
+) -> Result<Vec<PlannedColumnChunk>, ParquetError> {
+    let rg = meta.row_groups.get(rg_idx).ok_or_else(|| {
+        ParquetError::Format(format!(
+            "row group index {rg_idx} out of range (len {})",
+            meta.row_groups.len()
+        ))
+    })?;
+    let mut sorted = leaf_indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut planned = Vec::with_capacity(sorted.len());
+    for li in sorted {
+        if let Some(cm) = rg.columns.get(li).and_then(|c| c.meta_data.as_ref()) {
+            let (s, e) = cm.byte_range(file_size)?;
+            if e > s {
+                planned.push(PlannedColumnChunk {
+                    leaf_index: li,
+                    offset: s,
+                    length: e - s,
+                });
+            }
+        }
+    }
+    Ok(planned)
+}
+
+/// Decode a batch of fetched column chunks produced by [`plan_row_group_leaves`].
+///
+/// `raw_chunks` must align 1-to-1 with `planned`.
+pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    planned: &[PlannedColumnChunk],
+    raw_chunks: &[B],
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    if planned.len() != raw_chunks.len() {
+        return Err(ParquetError::Format(format!(
+            "row group chunk count mismatch: planned {} vs fetched {}",
+            planned.len(),
+            raw_chunks.len()
+        )));
+    }
+    let rg = meta.row_groups.get(rg_idx).ok_or_else(|| {
+        ParquetError::Format(format!(
+            "row group index {rg_idx} out of range (len {})",
+            meta.row_groups.len()
+        ))
+    })?;
+    let mut decoded = HashMap::with_capacity(planned.len());
+    for (plan, raw) in planned.iter().zip(raw_chunks.iter()) {
+        let leaf = meta.leaves.get(plan.leaf_index).ok_or_else(|| {
+            ParquetError::Format(format!("leaf index {} out of range", plan.leaf_index))
+        })?;
+        let cm = rg
+            .columns
+            .get(plan.leaf_index)
+            .and_then(|c| c.meta_data.as_ref())
+            .ok_or_else(|| {
+                ParquetError::Format(format!(
+                    "missing ColumnMetaData for leaf {}",
+                    plan.leaf_index
+                ))
+            })?;
+        let dc = decode_column_chunk(leaf, cm, raw.as_ref())?;
+        decoded.insert(plan.leaf_index, dc);
+    }
+    Ok(decoded)
+}
+
+/// Plan and decode `leaf_indices` of row group `rg_idx` directly from an in-memory Parquet buffer.
+pub fn decode_row_group_leaves_from_slice(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    file_bytes: &[u8],
+    leaf_indices: &[usize],
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    let planned = plan_row_group_leaves(meta, rg_idx, file_bytes.len() as u64, leaf_indices)?;
+    let mut slices = Vec::with_capacity(planned.len());
+    for p in &planned {
+        let s = p.offset as usize;
+        let e = p.end() as usize;
+        let slice = file_bytes.get(s..e).ok_or_else(|| {
+            ParquetError::Format(format!(
+                "column chunk range {s}..{e} exceeds buffer length {}",
+                file_bytes.len()
+            ))
+        })?;
+        slices.push(slice);
+    }
+    decode_row_group_leaves(meta, rg_idx, &planned, &slices)
+}
+
+#[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn compress_snappy_for_test(raw: &[u8]) -> Result<Vec<u8>, ParquetError> {
-    snap::raw::Encoder::new()
-        .compress_vec(raw)
-        .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}")))
+    writer::compress_page(raw, CompressionCodec::Snappy, 3)
 }
 
 #[cfg(test)]
@@ -57,33 +248,7 @@ mod tests {
             raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
             raw.extend_from_slice(s);
         }
-        let uncomp = raw.len();
-        let comp = match codec {
-            CompressionCodec::Snappy => snap::raw::Encoder::new().compress_vec(&raw).unwrap(),
-            CompressionCodec::Zstd => cogzilla_codec::compress_zstd(&raw, 3).unwrap(),
-            CompressionCodec::Gzip => cogzilla_codec::compress_gzip(&raw).unwrap(),
-            CompressionCodec::Uncompressed => raw,
-            CompressionCodec::Brotli => unreachable!(),
-        };
-
-        let mut hdr = CompactWriter::new();
-        let mut last = 0i16;
-        hdr.write_i32_field(&mut last, 1, 0); // DATA_PAGE
-        hdr.write_i32_field(&mut last, 2, uncomp as i32);
-        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
-        let mut dh = 0i16;
-        hdr.write_i32_field(&mut dh, 1, strings.len() as i32);
-        hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
-        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-        hdr.write_stop();
-        hdr.write_stop();
-
-        let mut out = hdr.buf;
-        out.extend_from_slice(&comp);
-        let clen = out.len();
-        (out, uncomp, clen)
+        writer::encode_data_page_v1(&raw, strings.len(), Encoding::Plain, codec).unwrap()
     }
 
     #[test]
@@ -438,5 +603,49 @@ mod tests {
             st_bool.min_max_bool(&meta.leaves[4], ColumnOrder::TypeDefinedOrder),
             Some((false, true))
         );
+    }
+
+    #[test]
+    fn file_metadata_column_meta_by_name_and_column_byte_range() {
+        use crate::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet};
+
+        let cols = [
+            WriteColumn::required("id", WriteColumnData::Int64(vec![Some(10), Some(20), Some(30)])),
+            WriteColumn::optional(
+                "name",
+                WriteColumnData::Utf8(vec![Some("alpha".into()), None, Some("gamma".into())]),
+            ),
+        ];
+        let bytes = write_parquet(&cols, &ParquetWriterOptions::default()).unwrap();
+        let FooterParse::Complete(meta) =
+            parse_footer_from_tail(&bytes, bytes.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+
+        // Flat column lookup and decode via column_byte_range
+        let cm_id = meta.column_meta_by_name(0, "id").unwrap();
+        let (start, end) = meta.column_byte_range(0, "id").unwrap();
+        assert!(end > start && end <= bytes.len() as u64);
+        let leaf_id = meta.leaf_by_path(&["id"]).unwrap();
+        let dec = decode_column_chunk(leaf_id, cm_id, &bytes[start as usize..end as usize]).unwrap();
+        assert!(matches!(dec.values, TypedValues::Int64(ref v) if v == &[10, 20, 30]));
+
+        // Second column lookup
+        let (s2, e2) = meta.column_byte_range(0, "name").unwrap();
+        assert!(e2 > s2 && s2 >= end);
+
+        // Missing column / out-of-range row group return None
+        assert!(meta.column_meta_by_name(0, "missing").is_none());
+        assert!(meta.column_byte_range(0, "missing").is_none());
+        assert!(meta.column_meta_by_name(1, "id").is_none());
+        assert!(meta.column_byte_range(1, "id").is_none());
+
+        // Dotted nested path fallback (e.g. "bbox.xmin")
+        let mut nested_meta = meta.clone();
+        nested_meta.leaves[0].path = vec!["bbox".into(), "xmin".into()];
+        assert!(nested_meta.column_meta_by_name(0, "bbox.xmin").is_some());
+        assert_eq!(nested_meta.column_byte_range(0, "bbox.xmin"), Some((start, end)));
+        assert!(nested_meta.column_byte_range(0, "bbox.missing").is_none());
     }
 }

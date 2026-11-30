@@ -427,14 +427,33 @@ dependencies = [
  "cogzilla-io",
  "cogzilla-kernel",
  "cogzilla-proj",
+ "cogzilla-raster",
  "cogzilla-server",
  "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
  "http-body-util",
  "hyper",
  "hyper-util",
  "reqwest",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "cogzilla-catalog"
+version = "0.14.0"
+dependencies = [
+ "ahash",
+ "cogzilla-codec",
+ "cogzilla-io",
+ "cogzilla-parquet",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "futures-util",
+ "serde_json",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -479,6 +498,7 @@ name = "cogzilla-io"
 version = "0.14.0"
 dependencies = [
  "ahash",
+ "base64 0.22.1",
  "bytes",
  "cogzilla-codec",
  "cogzilla-parquet",
@@ -486,19 +506,25 @@ dependencies = [
  "cogzilla-tiff",
  "crc32fast",
  "dashmap",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "js-sys",
  "memmap2",
  "parking_lot",
  "reqwest",
  "ring",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
@@ -509,8 +535,11 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-tiff",
  "crc32fast",
  "flate2",
+ "image-webp",
+ "jpeg-encoder",
  "libdeflater",
  "libwebp-sys",
  "mozjpeg",
@@ -533,6 +562,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-ml"
+version = "0.14.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "cogzilla-catalog",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-parquet",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cogzilla-parquet"
 version = "0.14.0"
 dependencies = [
@@ -546,7 +601,10 @@ dependencies = [
 name = "cogzilla-pgstac"
 version = "0.14.0"
 dependencies = [
+ "base64 0.22.1",
+ "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-tms",
  "deadpool-postgres",
  "parking_lot",
  "rustls",
@@ -564,6 +622,7 @@ name = "cogzilla-pmtiles"
 version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
+ "cogzilla-proj",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -579,6 +638,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-py"
+version = "0.14.0"
+dependencies = [
+ "bytes",
+ "cogzilla-catalog",
+ "cogzilla-codec",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiler",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "futures-util",
+ "half",
+ "numpy",
+ "parking_lot",
+ "pyo3",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cogzilla-raster"
 version = "0.14.0"
 
@@ -589,6 +672,7 @@ dependencies = [
  "ahash",
  "bytes",
  "clap",
+ "cogzilla-catalog",
  "cogzilla-codec",
  "cogzilla-gpu",
  "cogzilla-io",
@@ -599,7 +683,10 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
  "cogzilla-zarr",
+ "cogzilla-zonal",
  "dashmap",
  "futures-util",
  "http-body-util",
@@ -627,19 +714,64 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-tiler"
+version = "0.14.0"
+dependencies = [
+ "ahash",
+ "bytes",
+ "cogzilla-catalog",
+ "cogzilla-codec",
+ "cogzilla-gpu",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-parquet",
+ "cogzilla-pmtiles",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "dashmap",
+ "futures-util",
+ "half",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cogzilla-tms"
+version = "0.14.0"
+dependencies = [
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cogzilla-wasm"
 version = "0.14.0"
 dependencies = [
  "bytes",
- "cogzilla-codec",
+ "cogzilla-catalog",
+ "cogzilla-io",
  "cogzilla-kernel",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
  "cogzilla-zarr",
+ "futures-util",
  "js-sys",
  "serde",
  "serde_json",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -663,6 +795,22 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cogzilla-zonal"
+version = "0.14.0"
+dependencies = [
+ "cogzilla-codec",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-zarr",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1640,6 +1788,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2054,6 +2208,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "matrixmultiply"
+version = "0.3.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f607c237553f086e7043417a51df26b2eb899d3caff94e6a67592ff992fedc7"
+dependencies = [
+ "autocfg",
+ "rawpointer",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2193,6 +2357,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndarray"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "882ed72dce9365842bf196bdeedf5055305f11fc8c03dee7bb0194a6cad34841"
+dependencies = [
+ "matrixmultiply",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "portable-atomic",
+ "portable-atomic-util",
+ "rawpointer",
+]
+
+[[package]]
 name = "ndk-sys"
 version = "0.5.0+25.2.9519653"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2211,10 +2390,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -2223,6 +2420,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "numpy"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa0b9111761885449e894981fa8051dcf69e0bd114aecbd4bcdd830b6be4ed92"
+dependencies = [
+ "libc",
+ "ndarray",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "pyo3",
+ "pyo3-build-config",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]
@@ -2378,6 +2591,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "postgres-protocol"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2443,6 +2671,63 @@ name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
+
+[[package]]
+name = "pyo3"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "229ca13b8a15bb0d1487b81ab975bfcd97513416499a8312011b6036e42e0de4"
+dependencies = [
+ "libc",
+ "once_cell",
+ "portable-atomic",
+ "pyo3-build-config",
+ "pyo3-ffi",
+ "pyo3-macros",
+]
+
+[[package]]
+name = "pyo3-build-config"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70130e2b6dd1ee589a8788026a429561ca5c40fa7a2fa7914c2282eddae24700"
+dependencies = [
+ "target-lexicon",
+]
+
+[[package]]
+name = "pyo3-ffi"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e7ff73c555c286d212d4ce7e5fbda845a973c4f61bd5f160f5f2c3c2a04d1c4"
+dependencies = [
+ "libc",
+ "pyo3-build-config",
+]
+
+[[package]]
+name = "pyo3-macros"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c46d2e5862c7bb8207e3b639f713dda3c499933444784154c11d013c5a691b60"
+dependencies = [
+ "proc-macro2",
+ "pyo3-macros-backend",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "pyo3-macros-backend"
+version = "0.30.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38b89f066f2ae72a2aef52d1537ca2fcd104440ebfadee06e97aa90738a25b9b"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "query_map"
@@ -2590,6 +2875,12 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "rawpointer"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60a357793950651c4ed0f3f52338f53b2f809f32d83a07f72909fa13e4c6c1e3"
 
 [[package]]
 name = "redox_syscall"
@@ -3041,6 +3332,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "target-lexicon"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "termcolor"

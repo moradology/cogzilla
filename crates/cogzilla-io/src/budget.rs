@@ -1,7 +1,8 @@
+#![forbid(unsafe_code)]
 //! Shared lock-free LRU eviction policy used by `SingleflightBlockCache`, `DiskBlockCache`,
-//! `TileCache`, `CogStore`'s URI cache, and `/zarr`'s hierarchy cache.
+//! `TileCache`, `CogStore`'s URI cache, `/zarr`'s caches, and `/pmtiles`'s caches.
 //!
-//! All five caches share:
+//! All caches share:
 //! - atomic usage accounting (`add` / saturating `sub`) or live target-reported count
 //!   (`EvictTarget::current_usage`),
 //! - a shared logical recency clock (`touch`),
@@ -13,7 +14,11 @@
 //!   candidate and the cache is still over budget (keeping memory/count strictly bounded under
 //!   thundering herds).
 
+use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::sync_map::SyncMap;
 
 /// Operations a cache exposes to [`ByteBudget::evict_to_budget`].
 pub trait EvictTarget {
@@ -39,6 +44,7 @@ pub trait EvictTarget {
 }
 
 /// Lock-free byte budget, logical recency clock, and single-evictor controller.
+#[derive(Debug)]
 pub struct ByteBudget {
     current: AtomicU64,
     max: u64,
@@ -226,5 +232,256 @@ impl ByteBudget {
                 return;
             }
         }
+    }
+}
+
+/// Target-agnostic singleflight async lock (`tokio::sync::Mutex` on `native-io`, no-op on `wasm32`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub type FlightLock = Arc<tokio::sync::Mutex<()>>;
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub type FlightLock = Arc<()>;
+
+#[inline]
+pub fn new_flight_lock() -> FlightLock {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    {
+        Arc::new(())
+    }
+}
+
+struct FlightLockGuard<'a> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    mutex_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    inflight: &'a SyncMap<Arc<str>, FlightLock>,
+    key: Arc<str>,
+    lock: FlightLock,
+}
+
+impl Drop for FlightLockGuard<'_> {
+    fn drop(&mut self) {
+        // Release the mutex guard first so `Arc::strong_count` excludes the guard's Arc clone.
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let _ = self.mutex_guard.take();
+        self.inflight.remove_if(&self.key, |_, v| {
+            Arc::ptr_eq(v, &self.lock) && Arc::strong_count(v) <= 2
+        });
+    }
+}
+
+struct LruEntry<V> {
+    value: V,
+    bytes: u64,
+    last_used: AtomicU64,
+}
+
+/// Generic byte-budgeted LRU cache with per-key async singleflight deduplication.
+///
+/// Backed by [`SyncMap`] and [`ByteBudget`]: hits stay lock-free (zero atomic RMWs under steady
+/// state via [`ByteBudget::touch_hit`]), concurrent misses on the same key serialize behind a
+/// per-key [`FlightLock`], and memory stays strictly bounded via two-pass LRU eviction.
+pub struct SingleflightLruCache<V> {
+    map: SyncMap<Arc<str>, LruEntry<V>>,
+    inflight: SyncMap<Arc<str>, FlightLock>,
+    budget: ByteBudget,
+    max_entry_bytes: u64,
+}
+
+impl<V> std::fmt::Debug for SingleflightLruCache<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightLruCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("max_entry_bytes", &self.max_entry_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V> SingleflightLruCache<V> {
+    pub fn new(max_bytes: u64) -> Self {
+        Self::with_max_entry_bytes(max_bytes, u64::MAX)
+    }
+
+    pub fn with_max_entry_bytes(max_bytes: u64, max_entry_bytes: u64) -> Self {
+        Self {
+            map: SyncMap::new(),
+            inflight: SyncMap::new(),
+            budget: ByteBudget::new(max_bytes),
+            max_entry_bytes,
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.map.with_value(key, |entry| {
+            self.budget.touch_hit(&entry.last_used);
+            entry.value.clone()
+        })
+    }
+
+    pub fn put(&self, key: Arc<str>, value: V, bytes: u64) {
+        if bytes == 0 || bytes > self.max_entry_bytes || bytes > self.budget.max_bytes() {
+            return;
+        }
+        let mut now = self.budget.add(bytes);
+        let stamp = self.budget.touch();
+        if let Some(old) = self.map.insert(
+            key,
+            LruEntry {
+                value,
+                bytes,
+                last_used: AtomicU64::new(stamp),
+            },
+        ) {
+            now = self.budget.sub(old.bytes);
+        }
+        if now > self.budget.max_bytes() {
+            self.budget.evict_to_budget(self);
+        }
+    }
+
+    pub fn acquire_lock(&self, key: &Arc<str>) -> FlightLock {
+        self.inflight
+            .get_or_insert_with(Arc::clone(key), new_flight_lock)
+    }
+
+    pub fn release_lock(&self, key: &Arc<str>, lock: &FlightLock) {
+        self.inflight
+            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    }
+
+    async fn lock_key(&self, key: Arc<str>) -> FlightLockGuard<'_> {
+        let lock = self.acquire_lock(&key);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let mutex_guard = Some(Arc::clone(&lock).lock_owned().await);
+        FlightLockGuard {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            mutex_guard,
+            inflight: &self.inflight,
+            key,
+            lock,
+        }
+    }
+
+    /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
+    /// cache every `Ok(value)` result.
+    pub async fn get_or_try_fetch<E, F, Fut>(
+        &self,
+        key: &str,
+        size_of: impl FnOnce(&Arc<str>, &V) -> u64,
+        fetch: F,
+    ) -> Result<V, E>
+    where
+        V: Clone,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<V, E>>,
+    {
+        if let Some(hit) = self.get(key) {
+            return Ok(hit);
+        }
+        let arc_key: Arc<str> = Arc::from(key);
+        let _guard = self.lock_key(Arc::clone(&arc_key)).await;
+        if let Some(hit) = self.get(key) {
+            return Ok(hit);
+        }
+        let res = fetch().await;
+        if let Ok(ref val) = res {
+            let bytes = size_of(&arc_key, val);
+            self.put(arc_key, val.clone(), bytes);
+        }
+        res
+    }
+
+    /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
+    /// cache `Ok(Some(value))` results (leaving `Ok(None)` uncached).
+    pub async fn get_or_try_fetch_opt<E, F, Fut>(
+        &self,
+        key: &str,
+        size_of: impl FnOnce(&Arc<str>, &V) -> u64,
+        fetch: F,
+    ) -> Result<Option<V>, E>
+    where
+        V: Clone,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Option<V>, E>>,
+    {
+        if let Some(hit) = self.get(key) {
+            return Ok(Some(hit));
+        }
+        let arc_key: Arc<str> = Arc::from(key);
+        let _guard = self.lock_key(Arc::clone(&arc_key)).await;
+        if let Some(hit) = self.get(key) {
+            return Ok(Some(hit));
+        }
+        let res = fetch().await;
+        if let Ok(Some(ref val)) = res {
+            let bytes = size_of(&arc_key, val);
+            self.put(arc_key, val.clone(), bytes);
+        }
+        res
+    }
+
+    pub fn clear(&self) {
+        let mut removed = 0u64;
+        self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn current_bytes(&self) -> u64 {
+        self.budget.current_bytes_acquire()
+    }
+
+    #[inline(always)]
+    pub fn max_bytes(&self) -> u64 {
+        self.budget.max_bytes()
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn inflight_len(&self) -> usize {
+        self.inflight.len()
+    }
+}
+
+impl<V> EvictTarget for SingleflightLruCache<V> {
+    type Key = Arc<str>;
+
+    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
+        self.map
+            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), Arc::clone(k)))
+    }
+
+    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
+            .map(|(_, v)| v.bytes)
+    }
+
+    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes)
     }
 }

@@ -19,7 +19,20 @@ pub struct GpuSceneStack {
     pub num_bands: u32,
 }
 
+impl std::fmt::Debug for GpuSceneStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuSceneStack")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("plane_stride", &self.plane_stride)
+            .field("num_scenes", &self.num_scenes)
+            .field("num_bands", &self.num_bands)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Scene upload mode for [`GpuMosaicCompositor::composite`].
+#[derive(Debug)]
 pub enum MosaicUpload<'a> {
     /// Already-resident single-band scene stack.
     Staged(&'a GpuSceneStack),
@@ -49,6 +62,7 @@ pub enum MosaicUpload<'a> {
 }
 
 /// Desired output shape for [`GpuMosaicCompositor::composite`].
+#[derive(Debug)]
 pub enum MosaicOutput<'a> {
     /// Single-band raw `f32` composite (`width * height`).
     F32,
@@ -202,6 +216,15 @@ pub struct GpuMosaicCompositor {
     out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     out_words_cap: usize,
+}
+
+impl std::fmt::Debug for GpuMosaicCompositor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuMosaicCompositor")
+            .field("scene_bytes_cap", &self.scene_bytes_cap)
+            .field("out_words_cap", &self.out_words_cap)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuMosaicCompositor {

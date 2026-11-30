@@ -1,0 +1,742 @@
+//! Host unit & parity tests for `cogzilla-wasm` migrated onto `cogzilla-tiler<WasmByteStore>`.
+//!
+//! Verifies:
+//! 1. Exact #818 default agreement with `cogzilla_tiler::algorithms` (all DEM & speckle algorithms,
+//!    unknown algorithm error rejection, catalog `gray` vs identity `Grayscale`).
+//! 2. Options & `sel` shorthand parsing (`dim=latest` / `dim=first`) + non-Mercator TMS `GeoBox`.
+//! 3. `WasmByteStore` `local://` overlay, cache invalidation on re-registration, and telemetry.
+//! 4. End-to-end `CogReader`, `MultiCogReader`, `MosaicReader`, and `ZarrReader` tile rendering
+//!    parity over `WasmByteStore` (`MemoryByteStore` host backend).
+
+use bytes::Bytes;
+use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_kernel::{ColormapName, CurvatureKind, DemAlgorithm, ResampleMode};
+use cogzilla_raster::{SampleType, SpeckleAlgorithm};
+use cogzilla_tiler::{
+    ALGORITHMS, AlgorithmId, DemParams, RenderStyle, lookup_algorithm, resolve_dem_spec,
+};
+use cogzilla_wasm::{
+    RenderOptions, WasmByteStore, WasmEngine, WasmError, ZarrRenderOptions, build_dem_params,
+    parse_colormap, parse_pixel_selection, parse_resample, resolve_render_style,
+    resolve_tile_geobox, split_zarr_sel_shorthands,
+};
+
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn make_synthetic_geotiff(width: u32, height: u32, bands: usize, base_val: f32) -> Bytes {
+    let n = (width as usize) * (height as usize);
+    let mut raw = Vec::with_capacity(bands * n * 4);
+    for b in 0..bands {
+        for i in 0..n {
+            let v = base_val + (b as f32) * 10.0 + ((i % width as usize) as f32) * 0.5;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    // World extent in EPSG:3857 covering tile (0, 0, 0) cleanly.
+    let half = 20_037_508.342_789_244;
+    write_geotiff_typed_f32_chw_with_options(
+        &raw,
+        width,
+        height,
+        SampleType::Float32,
+        None,
+        [-half, -half, half, half],
+        3857,
+        false,
+        None,
+        |v| v,
+        GeoTiffWriteOptions::default(),
+    )
+}
+
+#[test]
+fn dem_defaults_match_cogzilla_tiler_algorithms_818() {
+    let default_params = DemParams::default();
+    let dem_names = [
+        "hillshade",
+        "multidirectional_hillshade",
+        "shaded_relief",
+        "slope",
+        "aspect",
+        "curvature",
+        "tri",
+        "roughness",
+        "tpi",
+        "svf",
+        "openness",
+        "shadows",
+        "terrarium",
+        "terrainrgb",
+        "contours",
+    ];
+
+    for name in dem_names {
+        let def = lookup_algorithm(name).expect("algorithm must exist in registry");
+        let (expected_alg, expected_defs) =
+            resolve_dem_spec(def.id, &default_params).expect("must resolve as DEM algorithm");
+        let opts = RenderOptions {
+            algorithm: Some(name.to_string()),
+            ..RenderOptions::default()
+        };
+        let style = resolve_render_style(&opts, 1, 1).expect("DEM style must resolve");
+
+        if expected_defs.is_direct_terrain {
+            match style {
+                RenderStyle::Terrain {
+                    band_1based,
+                    algorithm,
+                    math,
+                } => {
+                    assert_eq!(band_1based, 1);
+                    assert_eq!(algorithm, expected_alg, "mismatch for {name}");
+                    assert!(math.is_none());
+                }
+                other => panic!("expected Terrain for {name}, got {other:?}"),
+            }
+        } else {
+            match style {
+                RenderStyle::Dem {
+                    band_1based,
+                    algorithm,
+                    rescale,
+                    colormap,
+                    math,
+                } => {
+                    assert_eq!(band_1based, 1);
+                    assert_eq!(algorithm, expected_alg, "algorithm mismatch for {name}");
+                    assert_eq!(rescale, expected_defs.rescale, "rescale mismatch for {name}");
+                    assert_eq!(
+                        colormap,
+                        expected_defs.colormap.unwrap_or(ColormapName::Grayscale),
+                        "colormap mismatch for {name}"
+                    );
+                    assert!(math.is_none());
+                }
+                other => panic!("expected Dem for {name}, got {other:?}"),
+            }
+        }
+    }
+
+    // Spot-check key #818 drift fixes explicitly:
+    // 1. hillshade uses catalog `gray` (NOT identity `Grayscale`) and z_factor=1.0.
+    let hs = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("hillshade".into()),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    if let RenderStyle::Dem {
+        algorithm,
+        colormap,
+        rescale,
+        ..
+    } = hs
+    {
+        assert_eq!(
+            algorithm,
+            DemAlgorithm::Hillshade {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            }
+        );
+        assert_eq!(rescale, (0.0, 255.0));
+        assert_eq!(colormap, ColormapName::from_str_opt("gray").unwrap());
+        assert_ne!(colormap, ColormapName::Grayscale);
+    } else {
+        panic!("expected Dem");
+    }
+
+    // 2. curvature defaults to CurvatureKind::Mean and (-0.05, 0.05) rescale (was 0..4400).
+    let curv = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("curvature".into()),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    if let RenderStyle::Dem {
+        algorithm, rescale, ..
+    } = curv
+    {
+        assert_eq!(
+            algorithm,
+            DemAlgorithm::Curvature {
+                kind: CurvatureKind::Mean,
+                z_factor: 1.0,
+            }
+        );
+        assert_eq!(rescale, (-0.05, 0.05));
+    } else {
+        panic!("expected Dem");
+    }
+
+    // 3. shaded_relief defaults match DemParams::default (shadow_radius=32, penumbra_deg=0.53, terrain cmap).
+    let sr = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("shaded_relief".into()),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    if let RenderStyle::Dem {
+        algorithm,
+        rescale,
+        colormap,
+        ..
+    } = sr
+    {
+        assert_eq!(
+            algorithm,
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
+            }
+        );
+        assert_eq!(rescale, (0.0, 4000.0));
+        assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap());
+    } else {
+        panic!("expected Dem");
+    }
+
+    // 4. Unknown algorithm name must return an error, never silently drop to plain band.
+    let err = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("definitely_not_an_algorithm".into()),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap_err();
+    assert!(err.contains("unknown algorithm"), "unexpected error: {err}");
+
+    // Ensure registry sanity.
+    assert!(ALGORITHMS.iter().any(|a| a.id == AlgorithmId::Hillshade));
+}
+
+#[test]
+fn speckle_and_demo_options_parsing() {
+    // Default speckle has to_db = false (matching server #818).
+    let default_lee = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("lee".into()),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    if let RenderStyle::Speckle {
+        algorithm,
+        rescale_min,
+        rescale_max,
+        ..
+    } = default_lee
+    {
+        assert_eq!(
+            algorithm,
+            SpeckleAlgorithm::Lee {
+                window: 7,
+                looks: 1.0,
+                to_db: false,
+            }
+        );
+        assert_eq!(rescale_min, [0.0; 3]);
+        assert_eq!(rescale_max, [1.0; 3]);
+    } else {
+        panic!("expected Speckle");
+    }
+
+    // With to_db = true and no explicit rescale, server default is (-25.0, 0.0).
+    let db_lee = resolve_render_style(
+        &RenderOptions {
+            algorithm: Some("lee".into()),
+            to_db: Some(true),
+            ..Default::default()
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    if let RenderStyle::Speckle {
+        rescale_min,
+        rescale_max,
+        ..
+    } = db_lee
+    {
+        assert_eq!(rescale_min, [-25.0; 3]);
+        assert_eq!(rescale_max, [0.0; 3]);
+    } else {
+        panic!("expected Speckle");
+    }
+
+    // Live demo TPI JSON options.
+    let tpi_opts: RenderOptions = serde_json::from_str(
+        r#"{"algorithm":"tpi","radius_m":600,"normalize":true,"colormap_name":"rdbu_r","rescale":[-0.18,0.18]}"#,
+    )
+    .unwrap();
+    let p = build_dem_params(&tpi_opts);
+    assert_eq!(p.tpi_radius_m, Some(600.0));
+    assert!(p.dem_normalize);
+
+    // Pixel selection delegates to cogzilla_kernel::pixel_selection::Selection::parse.
+    assert_eq!(
+        parse_pixel_selection(Some("p25")).unwrap(),
+        Some(Selection::Percentile(25))
+    );
+    assert_eq!(
+        parse_pixel_selection(Some("medoid")).unwrap(),
+        Some(Selection::Medoid)
+    );
+    assert_eq!(
+        parse_pixel_selection(Some("lowest")).unwrap(),
+        Some(Selection::Lowest)
+    );
+    assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
+    assert_eq!(
+        parse_colormap(Some("viridis"), ColormapName::Grayscale).unwrap(),
+        ColormapName::Viridis
+    );
+
+    // Zarr options & `latest`/`first` shorthands.
+    let zopts: ZarrRenderOptions = serde_json::from_str(
+        r#"{"variable":"temperature_2m","sel":["init_time=latest","lead_time=first","level=nearest::500"],"rescale":[-25,40],"colormap_name":"rdylbu_r"}"#,
+    )
+    .unwrap();
+    let split = split_zarr_sel_shorthands(&zopts.sel);
+    assert_eq!(split.latest_dims, vec!["init_time"]);
+    assert_eq!(split.first_dims, vec!["lead_time"]);
+    assert_eq!(split.explicit_sel, vec!["level=nearest::500"]);
+
+    // Non-Mercator TMS GeoBox support.
+    let gb_merc = resolve_tile_geobox(None, 0, 0, 0, 256).unwrap();
+    assert_eq!((gb_merc.width, gb_merc.height), (256, 256));
+    let gb_wgs = resolve_tile_geobox(Some("WorldCRS84Quad"), 0, 0, 0, 256).unwrap();
+    assert_eq!((gb_wgs.width, gb_wgs.height), (256, 256));
+}
+
+#[tokio::test]
+async fn local_cog_overlay_invalidation_and_telemetry() {
+    let engine = WasmEngine::default();
+    let tif_v1 = make_synthetic_geotiff(32, 32, 1, 100.0);
+    engine.register_local_cog("local://rainier.tif".into(), tif_v1);
+
+    let meta1 = engine.open_cog("local://rainier.tif").await.unwrap();
+    assert_eq!((meta1.width, meta1.height, meta1.bands, meta1.epsg), (32, 32, 1, 3857));
+
+    let png = engine
+        .render_tile(
+            "local://rainier.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                algorithm: Some("hillshade".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC), "expected PNG output");
+
+    let stats = engine.cache_stats();
+    assert_eq!(stats.opened_cogs, 1);
+    assert_eq!(stats.tiles_rendered, 1);
+    assert_eq!(
+        stats.remote_bytes_fetched, 0,
+        "local:// reads must not inflate remote_bytes_fetched"
+    );
+
+    // Re-registering under the same `local://` name must invalidate cached metadata.
+    let tif_v2 = make_synthetic_geotiff(64, 48, 3, 20.0);
+    engine.register_local_cog("local://rainier.tif".into(), tif_v2);
+    let meta2 = engine.open_cog("local://rainier.tif").await.unwrap();
+    assert_eq!((meta2.width, meta2.height, meta2.bands), (64, 48, 3));
+}
+
+#[tokio::test]
+async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
+    let store = WasmByteStore::new();
+    store.insert_remote(
+        "https://example.test/b08.tif",
+        make_synthetic_geotiff(32, 32, 1, 800.0),
+    );
+    store.insert_remote(
+        "https://example.test/b04.tif",
+        make_synthetic_geotiff(32, 32, 1, 300.0),
+    );
+    store.insert_remote(
+        "https://example.test/b11_20m.tif",
+        make_synthetic_geotiff(16, 16, 1, 200.0),
+    );
+    store.insert_remote(
+        "https://example.test/rgb1.tif",
+        make_synthetic_geotiff(32, 32, 3, 40.0),
+    );
+    store.insert_remote(
+        "https://example.test/rgb2.tif",
+        make_synthetic_geotiff(32, 32, 3, 180.0),
+    );
+
+    let engine = WasmEngine::new(store);
+
+    // 1. Multi-COG NDVI expression.
+    let ndvi_png = engine
+        .render_tile(
+            "https://example.test/b08.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                extra_urls: vec!["https://example.test/b04.tif".into()],
+                expression: Some("ndvi".into()),
+                colormap_name: Some("rdylgn".into()),
+                rescale: Some([-0.2, 0.8]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ndvi_png.starts_with(PNG_MAGIC));
+
+    // 2. Dual-pol SAR RGB expression.
+    let sar_png = engine
+        .render_tile(
+            "https://example.test/b08.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                extra_urls: vec!["https://example.test/b04.tif".into()],
+                expression: Some("sar_rgb".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sar_png.starts_with(PNG_MAGIC));
+
+    // 2b. Cross-resolution multi-COG (32x32 + 16x16) routed through MultiCogReader::render.
+    let mixed_res_png = engine
+        .render_tile(
+            "https://example.test/b08.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                extra_urls: vec!["https://example.test/b11_20m.tif".into()],
+                expression: Some("(b1-b2)/(b1+b2)".into()),
+                colormap_name: Some("rdylgn".into()),
+                rescale: Some([-1.0, 1.0]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(mixed_res_png.starts_with(PNG_MAGIC));
+
+    // 3. Multi-scene mosaic via MosaicReader<WasmByteStore, InMemoryCatalog>.
+    let mosaic_png = engine
+        .render_tile(
+            "https://example.test/rgb1.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                extra_urls: vec!["https://example.test/rgb2.tif".into()],
+                pixel_selection: Some("lowest".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(mosaic_png.starts_with(PNG_MAGIC));
+
+    let stats = engine.cache_stats();
+    assert_eq!(stats.tiles_rendered, 4);
+    assert!(stats.remote_bytes_fetched > 0);
+    assert!(stats.opened_cogs >= 4);
+}
+
+#[tokio::test]
+async fn zarr_v3_open_shorthands_and_render_parity() {
+    let store = WasmByteStore::new();
+    let base = "https://example.test/gfs.zarr";
+
+    // Minimal Zarr v3 root group + 3D variable (time=2, y=4, x=4) + 1D lat/lon/time coords.
+    store.insert_remote(
+        format!("{base}/zarr.json"),
+        Bytes::from_static(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": {},
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "must_understand": false,
+                    "metadata": {
+                        "temperature_2m": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2, 4, 4],
+                            "data_type": "float32",
+                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4, 4] } },
+                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                            "fill_value": "NaN",
+                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                            "dimension_names": ["init_time", "latitude", "longitude"],
+                            "attributes": {}
+                        },
+                        "latitude": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [4],
+                            "data_type": "float64",
+                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                            "fill_value": "NaN",
+                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                            "dimension_names": ["latitude"],
+                            "attributes": { "standard_name": "latitude" }
+                        },
+                        "longitude": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [4],
+                            "data_type": "float64",
+                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
+                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                            "fill_value": "NaN",
+                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                            "dimension_names": ["longitude"],
+                            "attributes": { "standard_name": "longitude" }
+                        },
+                        "init_time": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [2],
+                            "data_type": "int64",
+                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2] } },
+                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+                            "fill_value": 0,
+                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+                            "dimension_names": ["init_time"],
+                            "attributes": { "units": "seconds since 1970-01-01T00:00:00Z" }
+                        }
+                    }
+                }
+            }"#,
+        ),
+    );
+
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let times: Vec<u8> = [1_700_000_000_i64, 1_700_021_600_i64]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect();
+    let chunk0: Vec<u8> = (0..16)
+        .map(|i| 5.0_f32 + i as f32)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let chunk1: Vec<u8> = (0..16)
+        .map(|i| 20.0_f32 + i as f32)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+
+    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/init_time/c/0"), Bytes::from(times));
+    store.insert_remote(format!("{base}/temperature_2m/c/0/0/0"), Bytes::from(chunk0));
+    store.insert_remote(format!("{base}/temperature_2m/c/1/0/0"), Bytes::from(chunk1));
+
+    let engine = WasmEngine::new(store);
+    let meta_latest = engine
+        .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_latest.variable, "temperature_2m");
+    assert_eq!((meta_latest.width, meta_latest.height), (4, 4));
+    assert_eq!(meta_latest.time_steps, 2);
+    assert_eq!(meta_latest.selected_time_idx, 1);
+
+    let meta_first = engine
+        .open_zarr(base, "temperature_2m", &["init_time=first".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_first.selected_time_idx, 0);
+
+    // Direct `ZarrOpenOpts` selector without shorthands (1_700_021_600 = 2023-11-15T04:13:20Z).
+    let meta_explicit = engine
+        .open_zarr(
+            base,
+            "temperature_2m",
+            &["init_time=nearest::2023-11-15T04:13:20Z".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_explicit.selected_time_idx, 1);
+
+    let png = engine
+        .render_zarr_tile(
+            base,
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                variable: "temperature_2m".into(),
+                sel: vec!["init_time=latest".into()],
+                colormap_name: Some("rdylbu_r".into()),
+                rescale: Some([-25.0, 40.0]),
+                reproject: Some("bilinear".into()),
+                tms: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+    assert_eq!(engine.cache_stats().tiles_rendered, 1);
+}
+
+#[tokio::test]
+async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clear_caches() {
+    // 1. Unknown option keys are rejected rather than silently ignored (#971).
+    assert!(serde_json::from_str::<RenderOptions>(r#"{"bogus_key": 1}"#).is_err());
+    assert!(
+        serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","bogus_key": 1}"#).is_err()
+    );
+
+    // 2. Canonical aliases (`colormap`, `resample`) and legacy keys (`colormap_name`, `reproject`)
+    //    both deserialize cleanly.
+    let canonical: RenderOptions =
+        serde_json::from_str(r#"{"colormap":"viridis","resample":"cubic"}"#).unwrap();
+    assert_eq!(canonical.colormap_name.as_deref(), Some("viridis"));
+    assert_eq!(canonical.reproject.as_deref(), Some("cubic"));
+
+    let legacy: RenderOptions =
+        serde_json::from_str(r#"{"colormap_name":"viridis","reproject":"cubic"}"#).unwrap();
+    assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
+    assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
+
+    // 3. Unknown enum strings return structured BAD_REQUEST errors instead of silent fallbacks.
+    assert!(parse_resample(Some("not_a_filter")).is_err());
+    assert!(parse_colormap(Some("not_a_cmap"), ColormapName::Viridis).is_err());
+    assert!(parse_pixel_selection(Some("not_a_selector")).is_err());
+
+    let engine = WasmEngine::default();
+    engine.register_local_cog(
+        "local://test.tif".into(),
+        make_synthetic_geotiff(32, 32, 1, 50.0),
+    );
+
+    let err_resample = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                reproject: Some("bogus_resample".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_resample.code, WasmError::BAD_REQUEST);
+
+    let err_cmap = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                colormap_name: Some("bogus_cmap".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_cmap.code, WasmError::BAD_REQUEST);
+
+    let err_sel = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                pixel_selection: Some("bogus_sel".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_sel.code, WasmError::BAD_REQUEST);
+
+    let err_zarr_cmap = engine
+        .render_zarr_tile(
+            "https://example.test/unused.zarr",
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                variable: "t2m".into(),
+                colormap_name: Some("bogus_cmap".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_zarr_cmap.code, WasmError::BAD_REQUEST);
+
+    let err_zarr_resample = engine
+        .render_zarr_tile(
+            "https://example.test/unused.zarr",
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                variable: "t2m".into(),
+                reproject: Some("bogus_resample".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_zarr_resample.code, WasmError::BAD_REQUEST);
+
+    // 4. Canonical alias options render a valid PNG, and clear_caches() evicts local + opened state.
+    let png = engine
+        .render_tile("local://test.tif", 0, 0, 0, &canonical)
+        .await
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+    assert_eq!(engine.cache_stats().opened_cogs, 1);
+
+    engine.clear_caches();
+    assert_eq!(engine.cache_stats().opened_cogs, 0);
+    assert!(engine.open_cog("local://test.tif").await.is_err());
+}

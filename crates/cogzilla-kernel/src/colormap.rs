@@ -33,7 +33,7 @@ fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
 /// Custom TiTiler JSON `?colormap=` supporting discrete class maps (`{"10": [r,g,b,a], ...}`),
 /// linear continuous ramps (`?colormap_type=linear&colormap={"0":"#0000ff","255":"#ff0000"}`),
 /// and interval colormaps (`[[[min, max], [r,g,b,a]], ...]`).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum CustomColormap {
     Discrete {
         lut: Box<ColormapLut>,
@@ -268,98 +268,8 @@ impl CustomColormap {
     }
 }
 
-/// L1-resident 256-entry colormap LUT in both RGBA8 (`[u32; 256]`) and opaque RGB8 (`[[u8; 3]; 256]`).
-#[derive(Clone)]
-#[repr(align(64))]
-pub struct ColormapLut {
-    pub rgba_u32: [u32; 256],
-    pub rgb: [[u8; 3]; 256],
-    /// The palette of a palette PNG with empty pixels: index 0 is transparent and the 256
-    /// entries share the other 255. Entry `nodata_merged` shares the index of the entry before
-    /// it, the one nearest it in colour, so the picture is exact for the colour maps that
-    /// repeat a colour next to itself and, for the rest, one entry is drawn with its
-    /// neighbour's colour (one step of one channel for most maps). `nodata_index` places a
-    /// byte value.
-    pub(crate) nodata_plte: [u8; 768],
-    pub(crate) nodata_merged: u8,
-}
-
-/// Where a byte value (rio-tiler's `rescale_u8`) goes in `ColormapLut::nodata_plte`: as
-/// arithmetic, not a table, so the loops that call it stay vectorised.
-#[inline(always)]
-pub(crate) fn nodata_index(v: u8, merged: u8) -> u8 {
-    v + u8::from(v < merged)
-}
-
-impl ColormapLut {
-    pub fn new(rgba_u32: [u32; 256], rgb: [[u8; 3]; 256]) -> Self {
-        let step = |i: usize| -> u32 {
-            (0..3).map(|k| u32::from(rgb[i - 1][k].abs_diff(rgb[i][k])).pow(2)).sum()
-        };
-        let nodata_merged = (1..256).min_by_key(|i| step(*i)).unwrap_or(1) as u8;
-        let mut nodata_plte = [0u8; 768];
-        for v in (0..=255u8).filter(|v| *v != nodata_merged) {
-            let at = usize::from(nodata_index(v, nodata_merged)) * 3;
-            nodata_plte[at..at + 3].copy_from_slice(&rgb[usize::from(v)]);
-        }
-        Self { rgba_u32, rgb, nodata_plte, nodata_merged }
-    }
-
-    pub fn from_rgb_table(rgb: [[u8; 3]; 256]) -> Self {
-        let mut rgba_u32 = [0u32; 256];
-        for i in 0..256 {
-            let c = rgb[i];
-            rgba_u32[i] = u32::from_le_bytes([c[0], c[1], c[2], 255]);
-        }
-        Self::new(rgba_u32, rgb)
-    }
-
-    /// Parse TiTiler custom JSON colormap `{"0":[r,g,b,a], "128":"#rrggbb", ...}`.
-    pub fn from_json_str(json_str: &str) -> Result<Self, String> {
-        let val: serde_json::Value =
-            serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| "colormap JSON must be an object mapping index -> [r,g,b(,a)] or #rrggbb(aa)".to_string())?;
-        let mut rgba_u32 = [0u32; 256];
-        let mut rgb = [[0u8; 3]; 256];
-        for (k, v) in obj {
-            let Ok(idx) = k.parse::<usize>() else {
-                continue;
-            };
-            if idx >= 256 {
-                continue;
-            }
-            if let Some(arr) = v.as_array() {
-                if arr.len() >= 3 {
-                    let r = arr[0].as_u64().unwrap_or(0).min(255) as u8;
-                    let g = arr[1].as_u64().unwrap_or(0).min(255) as u8;
-                    let b = arr[2].as_u64().unwrap_or(0).min(255) as u8;
-                    let a = arr.get(3).and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
-                    rgb[idx] = [r, g, b];
-                    rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
-                }
-            } else if let Some(s) = v.as_str() {
-                let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-                if (hex.len() == 6 || hex.len() == 8) && hex.is_ascii()
-                    && let (Ok(r), Ok(g), Ok(b)) = (
-                        u8::from_str_radix(&hex[0..2], 16),
-                        u8::from_str_radix(&hex[2..4], 16),
-                        u8::from_str_radix(&hex[4..6], 16),
-                    ) {
-                        let a = if hex.len() == 8 {
-                            u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
-                        } else {
-                            255
-                        };
-                        rgb[idx] = [r, g, b];
-                        rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
-                    }
-            }
-        }
-        Ok(Self::new(rgba_u32, rgb))
-    }
-}
+pub use crate::colormap_catalog::ColormapLut;
+pub(crate) use crate::colormap_catalog::nodata_index;
 
 const fn identity_grayscale_rgb() -> [[u8; 3]; 256] {
     let mut table = [[0u8; 3]; 256];
@@ -408,6 +318,16 @@ impl ColormapName {
     #[allow(non_upper_case_globals)]
     pub const Ndvi: Self = Self::Catalog(crate::colormap_catalog::lookup_catalog_index_const("rdylgn"));
 
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grayscale => "grayscale",
+            Self::Catalog(idx) => crate::colormap_catalog::COLORMAP_CATALOG_NAMES
+                .get(usize::from(idx))
+                .copied()
+                .unwrap_or("unknown"),
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         let lower = s.to_ascii_lowercase();
         let canonical = ALIASES
@@ -425,6 +345,24 @@ impl ColormapName {
                 LUT.get_or_init(|| ColormapLut::from_rgb_table(identity_grayscale_rgb()))
             }
         }
+    }
+}
+
+impl std::fmt::Display for ColormapName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ColormapName {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown colormap '{s}' (expected a rio-tiler colormap name such as viridis, magma, plasma, inferno, turbo, terrain, coolwarm, rdylgn)"
+            ))
+        })
     }
 }
 

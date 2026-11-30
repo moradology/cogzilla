@@ -35,6 +35,17 @@ pub struct KerchunkStore<S> {
     unique_external_uris: usize,
 }
 
+impl<S> std::fmt::Debug for KerchunkStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KerchunkStore")
+            .field("refs", &self.refs.len())
+            .field("has_external_meta", &self.has_external_meta)
+            .field("has_v3_root", &self.has_v3_root)
+            .field("unique_external_uris", &self.unique_external_uris)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: ZarrStore> KerchunkStore<S> {
     /// Parse a Kerchunk v1 JSON manifest (`bytes`) opened from `manifest_uri` wrapping `inner`.
     pub fn from_json_bytes(
@@ -551,27 +562,7 @@ pub(crate) fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<Str
     }
 }
 
-fn normalize_rel_segments(base_dir: &str, rel_path: &str, clamp_at_root: bool) -> String {
-    let mut stack: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel_path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if !stack.is_empty() {
-                    if *stack.last().unwrap() == ".." {
-                        stack.push("..");
-                    } else {
-                        stack.pop();
-                    }
-                } else if !clamp_at_root {
-                    stack.push("..");
-                }
-            }
-            other => stack.push(other),
-        }
-    }
-    stack.join("/")
-}
+use cogzilla_raster::text::normalize_path_segments as normalize_rel_segments;
 
 impl<S: ZarrStore> KerchunkStore<S> {
     /// Expected Zarr version (`V2` unless a v3 `zarr.json` was embedded).

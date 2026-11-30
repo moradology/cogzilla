@@ -1,65 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_server::{EngineBootConfig, TileEngine, handle_bytes_request, load_catalog_json_file};
+use cogzilla_server::{Config, TileEngine, boot_engine, handle_bytes_request, is_binary_content_type};
 use lambda_http::{
     Body, Error, Request, RequestExt, Response, request::RequestContext, run, service_fn,
 };
-
-fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(default)
-}
-
-fn build_engine_from_env() -> Arc<TileEngine> {
-    let engine = TileEngine::boot(EngineBootConfig {
-        cache_mb: env_usize("COGZILLA_CACHE_MB", 256),
-        tile_cache_mb: env_usize("COGZILLA_TILE_CACHE_MB", 0),
-        disk_cache_mb: env_usize("COGZILLA_DISK_CACHE_MB", 0) as u64,
-        disk_cache_dir: Some(
-            std::env::var("COGZILLA_DISK_CACHE_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("/tmp/cogzilla-disk-cache")),
-        ),
-    });
-
-    match engine.attach_pgstac_from_env() {
-        Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
-        Ok(false) => {}
-        Err(e) => tracing::warn!(error = %e, "invalid pgSTAC database settings; /searches disabled"),
-    }
-
-    if let Ok(specs) = std::env::var("COGZILLA_MOSAIC") {
-        for spec in specs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((name, path)) = spec.split_once('=') {
-                match load_catalog_json_file(path) {
-                    Ok(cat) => {
-                        let scenes = cat.len();
-                        engine.register_catalog(name, cat);
-                        tracing::info!(mosaic = name, scenes, "registered Lambda mosaic catalog");
-                    }
-                    Err(e) => {
-                        tracing::warn!(mosaic = name, path, error = %e, "failed to load mosaic catalog");
-                    }
-                }
-            }
-        }
-    }
-
-    engine
-}
-
-fn is_binary_content_type(ct: &str) -> bool {
-    ct.starts_with("image/")
-        || ct.starts_with("application/octet-stream")
-        || ct.starts_with("application/x-binary")
-        || ct.starts_with("application/x-npy")
-}
 
 /// Strip a leading `/{stage}` prefix added by API Gateway v1 (REST) or API Gateway v2 named stages
 /// (anything other than `$default`), preserving any query string and mapping `/{stage}` -> `/`.
@@ -173,9 +120,11 @@ async fn main() -> Result<(), Error> {
         .without_time()
         .init();
 
-    let engine = build_engine_from_env();
+    let engine = boot_engine(None, &[], false)
+        .await
+        .expect("non-strict Lambda boot cannot fail");
     tracing::info!(
-        cache_mb = env_usize("COGZILLA_CACHE_MB", 256),
+        cache_mb = Config::global().cache_mb,
         "cogzilla-lambda initialized"
     );
 

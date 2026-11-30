@@ -5,17 +5,15 @@ use std::cell::RefCell;
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::CoordPlan;
 
-use crate::jpeg_fast::{encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_row};
 use crate::source::BandSource;
-use crate::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, coord_plan_scale,
-    empty_tile_bytes, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
-    plan_separable_conv_scale, rescale_u8, rgb_to_rgba_bytes, safe_rescale_denom,
-    sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest, sample_val,
-    widened_plane, widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
+    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
+    plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic,
+    sample_general_unwidened, sample_nearest, sample_val, widened_plane,
+    widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 
 thread_local! {
@@ -496,9 +494,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(x, y) {
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
-                        *s0.blocks.get_unchecked(bidx),
-                        *s1.blocks.get_unchecked(bidx),
-                        *s2.blocks.get_unchecked(bidx),
+                        *s0.blocks().get_unchecked(bidx),
+                        *s1.blocks().get_unchecked(bidx),
+                        *s2.blocks().get_unchecked(bidx),
                     ) && b1.width == b0.width
                         && b1.height == b0.height
                         && b2.width == b0.width
@@ -1077,9 +1075,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
             {
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
-                        *s0.blocks.get_unchecked(bidx),
-                        *s1.blocks.get_unchecked(bidx),
-                        *s2.blocks.get_unchecked(bidx),
+                        *s0.blocks().get_unchecked(bidx),
+                        *s1.blocks().get_unchecked(bidx),
+                        *s2.blocks().get_unchecked(bidx),
                     ) && b1.width == b0.width
                         && b1.height == b0.height
                         && b2.width == b0.width
@@ -1550,16 +1548,7 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                         );
                     }
                 }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgb(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgb(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
             } else {
                 let total = N * N * 4;
                 if sc.img_buf.len() < total {
@@ -1589,16 +1578,7 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
                         }
                     });
                 }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
             }
         }),
     }
@@ -1609,7 +1589,7 @@ pub fn render_rgb_bands<const N: usize>(
     srcs: &[BandSource<'_>; 3],
     style: &RgbStyle,
 ) -> Bytes {
-    if srcs[0].all_nodata && srcs[1].all_nodata && srcs[2].all_nodata {
+    if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
     let fill = [
@@ -1628,13 +1608,13 @@ pub fn render_rgb_bands<const N: usize>(
         (ResampleMode::Nearest, false) => render_rgb_specialized::<N, false, false>(plan, srcs, style),
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
-            let same_dims = srcs[1].ifd_w == srcs[0].ifd_w
-                && srcs[1].ifd_h == srcs[0].ifd_h
-                && srcs[2].ifd_w == srcs[0].ifd_w
-                && srcs[2].ifd_h == srcs[0].ifd_h;
+            let same_dims = srcs[1].ifd_w() == srcs[0].ifd_w()
+                && srcs[1].ifd_h() == srcs[0].ifd_h()
+                && srcs[2].ifd_w() == srcs[0].ifd_w()
+                && srcs[2].ifd_h() == srcs[0].ifd_h();
             if let (true, CoordPlan::Separable1D { u, v, .. }) = (same_dims, plan) {
-                let cols = AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w);
-                let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h);
+                let cols = AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w());
+                let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h());
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
                 if clean
@@ -1696,15 +1676,7 @@ pub fn render_rgb_bands<const N: usize>(
                                 }
                             },
                         );
-                        match style.format {
-                            OutputFormat::Jpeg { quality: jq } => {
-                                encode_jpeg_rgb(N as u32, N as u32, buf, jq)
-                            }
-                            OutputFormat::Webp { quality } => {
-                                encode_webp_rgb(N as u32, N as u32, buf, quality)
-                            }
-                            _ => unreachable!(),
-                        }
+                        encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
                     });
                 }
                 RGB_PLANE_SCRATCH.with(|cell| {
@@ -1852,11 +1824,7 @@ fn render_rgb_planes<const N: usize>(
                     buf[off + 1] = rescale_u8(pg[i], inv[1], mins[1]);
                     buf[off + 2] = rescale_u8(pb[i], inv[2], mins[2]);
                 }
-                return match style.format {
-                    OutputFormat::Jpeg { quality: jq } => encode_jpeg_rgb(N as u32, N as u32, buf, jq),
-                    OutputFormat::Webp { quality } => encode_webp_rgb(N as u32, N as u32, buf, quality),
-                    _ => unreachable!(),
-                };
+                return encode_rgba_or_rgb_tail(N as u32, buf, true, style.format);
             }
             let total = N * N * 4;
             if sc.img_buf.len() < total {
@@ -1878,12 +1846,7 @@ fn render_rgb_planes<const N: usize>(
                     buf[off + 3] = 255;
                 }
             }
-            match style.format {
-                OutputFormat::Jpeg { quality: jq } => encode_jpeg_rgba(N as u32, N as u32, buf, jq),
-                OutputFormat::Webp { quality } => encode_webp_rgba(N as u32, N as u32, buf, quality),
-                OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                _ => unreachable!(),
-            }
+            encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
         }),
     }
 }
@@ -1998,12 +1961,7 @@ fn render_rgb_cubic<const N: usize>(
                     }
                 });
             }
-            match style.format {
-                OutputFormat::Jpeg { quality: jq } => encode_jpeg_rgba(N as u32, N as u32, buf, jq),
-                OutputFormat::Webp { quality } => encode_webp_rgba(N as u32, N as u32, buf, quality),
-                OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                _ => unreachable!(),
-            }
+            encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
         }),
     }
 }
@@ -2080,7 +2038,7 @@ pub fn render_lupton_rgb<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
-    if srcs[0].all_nodata && srcs[1].all_nodata && srcs[2].all_nodata {
+    if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, format, 3);
     }
     let fill = [
@@ -2246,12 +2204,7 @@ pub fn render_lupton_rgb<const N: usize>(
                         }
                     });
                 }
-                match format {
-                    OutputFormat::Jpeg { quality: jq } => encode_jpeg_rgba(N as u32, N as u32, buf, jq),
-                    OutputFormat::Webp { quality } => encode_webp_rgba(N as u32, N as u32, buf, quality),
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_or_rgb_tail(N as u32, buf, false, format)
             })
         }
     }

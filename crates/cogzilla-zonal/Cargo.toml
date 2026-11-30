@@ -1,0 +1,24 @@
+[package]
+name = "cogzilla-zonal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact analytical scanline zonal statistics, band statistics, histograms, and GeoBox vector rasterization"
+
+[dependencies]
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
+cogzilla-io = { path = "../cogzilla-io", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

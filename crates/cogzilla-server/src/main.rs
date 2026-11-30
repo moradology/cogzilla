@@ -5,34 +5,36 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Parser;
-use cogzilla_server::geoparquet_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_path};
-use cogzilla_server::{EngineBootConfig, SceneCatalog, TileEngine, load_catalog_json_file, serve};
+use cogzilla_server::{CliOverrides, Config, ConfigWarning, boot_engine, serve};
 
 #[derive(Parser, Debug)]
-#[command(name = "cogzilla-server", about = "Ultra-fast COG & STAC tile server")]
+#[command(
+    name = "cogzilla-server",
+    version,
+    about = "Ultra-fast COG & STAC tile server"
+)]
 struct Args {
     /// Address to bind HTTP server
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
 
-    /// Decoded block cache size in MiB (tier 1, RAM)
-    #[arg(long, default_value_t = 512)]
-    cache_mb: usize,
+    /// Decoded block cache size in MiB (tier 1, RAM; overrides COGZILLA_CACHE_MB, default 256)
+    #[arg(long)]
+    cache_mb: Option<usize>,
 
-    /// Optional encoded-tile micro-cache size in MiB (0 = singleflight dedup only)
-    #[arg(long, default_value_t = 0)]
-    tile_cache_mb: usize,
+    /// Optional encoded-tile micro-cache size in MiB (overrides COGZILLA_TILE_CACHE_MB, default 0)
+    #[arg(long)]
+    tile_cache_mb: Option<usize>,
 
-    /// Optional directory for persistent compressed-block cache (tier 2, local disk/NVMe)
+    /// Optional directory for persistent compressed-block cache (tier 2, local disk/NVMe; overrides COGZILLA_DISK_CACHE_DIR)
     #[arg(long)]
     disk_cache_dir: Option<PathBuf>,
 
-    /// Maximum disk cache size in MiB (0 disables tier 2 even if --disk-cache-dir is set)
-    #[arg(long, default_value_t = 0)]
-    disk_cache_mb: u64,
+    /// Maximum disk cache size in MiB (overrides COGZILLA_DISK_CACHE_MB, default 0 = tier 2 disabled)
+    #[arg(long)]
+    disk_cache_mb: Option<u64>,
 
     /// Pre-registered local COG datasets as `name=/path/to/file.tif` (repeatable)
     #[arg(long = "dataset")]
@@ -42,13 +44,42 @@ struct Args {
     #[arg(long = "scene")]
     scenes: Vec<String>,
 
-    /// Pre-registered spatial mosaic catalogs as `name=/path/to/catalog.json` (STAC FeatureCollection or JSON array)
+    /// Pre-registered spatial mosaic catalogs as `name=/path/to/catalog.json` (repeatable; overrides COGZILLA_MOSAIC)
     #[arg(long = "mosaic")]
     mosaics: Vec<String>,
 
-    /// Print effective environment configuration (and any parse warnings) and exit
+    /// Print effective configuration (after applying CLI flags over env vars and defaults) and exit
     #[arg(long)]
     print_config: bool,
+}
+
+impl Args {
+    fn cli_overrides(&self) -> CliOverrides {
+        CliOverrides {
+            cache_mb: self.cache_mb,
+            tile_cache_mb: self.tile_cache_mb,
+            disk_cache_mb: self.disk_cache_mb,
+            disk_cache_dir: self.disk_cache_dir.clone(),
+            mosaics: self.mosaics.clone(),
+        }
+    }
+}
+
+fn format_print_config(cfg: &Config, warnings: &[ConfigWarning]) -> (String, Vec<String>) {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for (var, val, source) in cfg.effective_entries_with_sources() {
+        let _ = writeln!(out, "{var}={val} ({source})");
+    }
+    let mut stderr_warnings: Vec<String> = warnings
+        .iter()
+        .map(|w| format!("warning: {w}"))
+        .collect();
+    if let Some(noop) = cfg.disk_cache_noop_warning() {
+        stderr_warnings.push(format!("warning: {noop}"));
+    }
+    (out, stderr_warnings)
 }
 
 fn main() {
@@ -67,6 +98,7 @@ fn main() {
 
 async fn async_main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -74,33 +106,31 @@ async fn async_main() {
         .init();
 
     let args = Args::parse();
+    let overrides = args.cli_overrides();
     if args.print_config {
-        let (cfg, warnings) = cogzilla_server::Config::from_env();
-        for (var, val) in cfg.effective_entries() {
-            println!("{var}={val}");
-        }
-        for w in &warnings {
-            eprintln!("warning: {w}");
+        let (env_cfg, warnings) = Config::from_env();
+        let effective_cfg = env_cfg.with_cli_overrides(&overrides);
+        let (stdout, stderr_warnings) = format_print_config(&effective_cfg, &warnings);
+        print!("{stdout}");
+        for w in &stderr_warnings {
+            eprintln!("{w}");
         }
         return;
     }
-    // Parse and validate environment configuration once at startup so invalid values log early.
-    let _ = cogzilla_server::Config::global();
-    let engine = TileEngine::boot(EngineBootConfig {
-        cache_mb: args.cache_mb,
-        tile_cache_mb: args.tile_cache_mb,
-        disk_cache_mb: args.disk_cache_mb,
-        disk_cache_dir: args.disk_cache_dir.clone(),
-    });
-
-    match engine.attach_pgstac_from_env() {
-        Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
-        Ok(false) => {}
+    let effective_cfg = Config::global().with_cli_overrides(&overrides);
+    let engine = match boot_engine(
+        Some(effective_cfg.engine_boot_config()),
+        &args.mosaics,
+        true,
+    )
+    .await
+    {
+        Ok(engine) => engine,
         Err(e) => {
-            eprintln!("Invalid pgSTAC database settings: {e}");
+            eprintln!("{e}");
             std::process::exit(1);
         }
-    }
+    };
 
     for spec in &args.datasets {
         let Some((name, path)) = spec.split_once('=') else {
@@ -143,39 +173,7 @@ async fn async_main() {
         }
     }
 
-    for spec in &args.mosaics {
-        let Some((name, path)) = spec.split_once('=') else {
-            eprintln!("Invalid --mosaic '{spec}', expected name=/path/to/catalog.json");
-            std::process::exit(1);
-        };
-        if is_geoparquet_path(path) {
-            match GeoparquetCatalog::open(Arc::clone(&engine.store), path, GeoparquetOptions::default()).await {
-                Ok(cat) => {
-                    let count = cat.len();
-                    engine.register_catalog(name, cat);
-                    tracing::info!(mosaic = name, scenes = count, "registered STAC-GeoParquet mosaic catalog");
-                }
-                Err(e) => {
-                    eprintln!("Failed to load GeoParquet mosaic catalog '{name}' ({path}): {e}");
-                    std::process::exit(1);
-                }
-            }
-        } else {
-            match load_catalog_json_file(path) {
-                Ok(cat) => {
-                    let count = cat.len();
-                    engine.register_catalog(name, cat);
-                    tracing::info!(mosaic = name, scenes = count, "registered spatial mosaic catalog");
-                }
-                Err(e) => {
-                    eprintln!("Failed to load mosaic catalog '{name}' ({path}): {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-    }
-
-    tracing::info!(bind = %args.bind, cache_mb = args.cache_mb, "cogzilla-server listening");
+    tracing::info!(bind = %args.bind, cache_mb = effective_cfg.cache_mb, "cogzilla-server listening");
     // A wildcard bind is not an address a browser can open; inside a container
     // the published port may also differ, but this is right for the default.
     let open_host = if args.bind.ip().is_unspecified() {
@@ -189,5 +187,113 @@ async fn async_main() {
     if let Err(e) = serve(engine, args.bind).await {
         eprintln!("server error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+    use cogzilla_server::config::{
+        CACHE_MB_ENV, DEFAULT_CACHE_MB, DEFAULT_DISK_CACHE_MB, DEFAULT_TILE_CACHE_MB,
+        DISK_CACHE_DIR_ENV, DISK_CACHE_MB_ENV, MOSAIC_ENV, TILE_CACHE_MB_ENV,
+    };
+
+    #[test]
+    fn version_flag_reports_package_version() {
+        let err = Args::try_parse_from(["cogzilla-server", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(env!("CARGO_PKG_VERSION")),
+            "expected version {} in '{msg}'",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
+    #[test]
+    fn cli_flag_overrides_env_and_env_overrides_default() {
+        let (env_cfg, warnings) = Config::from_lookup(&|k| match k {
+            CACHE_MB_ENV => Some("128".into()),
+            TILE_CACHE_MB_ENV => Some("32".into()),
+            DISK_CACHE_MB_ENV => Some("64".into()),
+            DISK_CACHE_DIR_ENV => Some("/env/disk".into()),
+            MOSAIC_ENV => Some("env_m=/env/m.json".into()),
+            _ => None,
+        });
+        assert!(warnings.is_empty());
+
+        // No CLI flags: env wins over default.
+        let args_none = Args::try_parse_from(["cogzilla-server"]).unwrap();
+        let eff_env = env_cfg.with_cli_overrides(&args_none.cli_overrides());
+        assert_eq!(eff_env.cache_mb, 128);
+        assert_eq!(eff_env.tile_cache_mb, 32);
+        assert_eq!(eff_env.disk_cache_mb, 64);
+        assert_eq!(eff_env.disk_cache_dir, Some(PathBuf::from("/env/disk")));
+        assert_eq!(eff_env.mosaics, vec!["env_m=/env/m.json"]);
+
+        // CLI flags override env.
+        let args_flags = Args::try_parse_from([
+            "cogzilla-server",
+            "--cache-mb",
+            "1024",
+            "--tile-cache-mb",
+            "16",
+            "--disk-cache-mb",
+            "256",
+            "--disk-cache-dir",
+            "/flag/disk",
+            "--mosaic",
+            "flag_m=/flag/m.json",
+        ])
+        .unwrap();
+        let eff_flag = env_cfg.with_cli_overrides(&args_flags.cli_overrides());
+        assert_eq!(eff_flag.cache_mb, 1024);
+        assert_eq!(eff_flag.tile_cache_mb, 16);
+        assert_eq!(eff_flag.disk_cache_mb, 256);
+        assert_eq!(eff_flag.disk_cache_dir, Some(PathBuf::from("/flag/disk")));
+        assert_eq!(eff_flag.mosaics, vec!["flag_m=/flag/m.json"]);
+
+        // Neither CLI flag nor env: shared default constant wins.
+        let (default_cfg, _) = Config::from_lookup(&|_| None);
+        let eff_default = default_cfg.with_cli_overrides(&args_none.cli_overrides());
+        assert_eq!(eff_default.cache_mb, DEFAULT_CACHE_MB);
+        assert_eq!(eff_default.tile_cache_mb, DEFAULT_TILE_CACHE_MB);
+        assert_eq!(eff_default.disk_cache_mb, DEFAULT_DISK_CACHE_MB);
+        assert_eq!(eff_default.disk_cache_dir, None);
+        assert!(eff_default.mosaics.is_empty());
+    }
+
+    #[test]
+    fn print_config_reflects_cli_overrides_and_sources() {
+        let (env_cfg, warnings) = Config::from_lookup(&|k| match k {
+            CACHE_MB_ENV => Some("128".into()),
+            TILE_CACHE_MB_ENV => Some("32".into()),
+            _ => None,
+        });
+        let args = Args::try_parse_from([
+            "cogzilla-server",
+            "--print-config",
+            "--cache-mb",
+            "768",
+            "--disk-cache-dir",
+            "/tmp/cogzilla-cache",
+        ])
+        .unwrap();
+        assert!(args.print_config);
+        let effective = env_cfg.with_cli_overrides(&args.cli_overrides());
+        let (stdout, stderr_warnings) = format_print_config(&effective, &warnings);
+
+        assert!(stdout.contains("COGZILLA_CACHE_MB=768 (flag)\n"), "{stdout}");
+        assert!(stdout.contains("COGZILLA_TILE_CACHE_MB=32 (env)\n"), "{stdout}");
+        assert!(stdout.contains("COGZILLA_DISK_CACHE_MB=0 (default)\n"), "{stdout}");
+        assert!(
+            stdout.contains("COGZILLA_DISK_CACHE_DIR=/tmp/cogzilla-cache (flag)\n"),
+            "{stdout}"
+        );
+        // --disk-cache-dir without non-zero disk cache size emits a clear warning.
+        assert_eq!(stderr_warnings.len(), 1, "warnings: {stderr_warnings:?}");
+        assert!(stderr_warnings[0].contains("/tmp/cogzilla-cache"));
+        assert!(stderr_warnings[0].contains("0 MiB"));
     }
 }

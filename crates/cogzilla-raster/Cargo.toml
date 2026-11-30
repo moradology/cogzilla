@@ -2,7 +2,11 @@
 name = "cogzilla-raster"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Format-agnostic raster vocabulary (SampleType, Affine2D, and DemAlgorithm) shared across cogzilla crates"
 
 [lints]
 workspace = true

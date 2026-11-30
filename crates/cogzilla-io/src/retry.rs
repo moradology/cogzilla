@@ -10,16 +10,68 @@
 //! - Streaming byte-cap body reads via `read_response_capped`
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::backend::{
+use crate::error::{
     IoError, IoMetrics, RangeResponse, RemoteValidator, io_error_from_reqwest,
-    validate_content_range_start,
+    parse_content_range_total, validate_content_range_start,
 };
-use crate::cloud::read_response_capped;
 use crate::limiter::AimdLimiter;
-use crate::s3::{is_retryable_status, is_retryable_transport_error, retry_backoff_duration};
+
+/// Check if an HTTP status code is transient and safe to retry (`429`, `500`, `502`, `503`, `504`).
+#[inline]
+pub fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+/// Transport-level failures worth retrying for an idempotent (ranged) `GET`: connect/read timeouts,
+/// connections dropped before or during the response, and truncated or undecodable bodies.
+pub fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
+    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
+}
+
+/// Compute exponential backoff delay with deterministic jitter (100ms -> 250ms -> 600ms...).
+pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.min(10));
+    }
+    let base_ms = 100u64.saturating_mul(1u64 << attempt.min(5));
+    // Lightweight jitter from current subsec nanos
+    let jitter = (time::OffsetDateTime::now_utc().nanosecond() as u64) % 50;
+    Duration::from_millis((base_ms + jitter).min(4000))
+}
+
+/// Stream a `reqwest::Response` body up to `max_bytes`, failing cleanly before OOM if exceeded.
+pub async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Bytes, IoError> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(IoError::ResponseTooLarge {
+            limit: max_bytes,
+            actual: Some(cl),
+        });
+    }
+    let init = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = bytes::BytesMut::with_capacity(init);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| IoError::Http(e.without_url()))? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(IoError::ResponseTooLarge {
+                limit: max_bytes,
+                actual: None,
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out.freeze())
+}
 
 /// Retry policy parsed once from `GDAL_HTTP_MAX_RETRY` (clamped to `0..=10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +222,7 @@ where
         }
 
         let content_range_total = if status == 206 {
-            crate::backend::parse_content_range_total(&resp)
+            parse_content_range_total(&resp)
         } else {
             None
         };

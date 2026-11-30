@@ -1,0 +1,472 @@
+//! Zero-extra-RTT overview-backed quantile resolver for `rescale=auto` / `rescale=p<lo>,p<hi>` (#730).
+//!
+//! Store-generic and `wasm32`-clean: singleflight coalescing uses `tokio::sync::OnceCell` on
+//! `native-io` and runs inline on `wasm32` / `!native-io`.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cogzilla_zarr::{
+    MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
+    read_strided_chunk_sample_for_band_with_caps,
+};
+use cogzilla_kernel::ExprProgram;
+
+use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
+use crate::error::TilerError;
+use cogzilla_io::SyncMap;
+
+/// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
+pub const MAX_SKETCH_SAMPLES: usize = 65_536;
+/// Maximum number of source tiles/chunks sampled when estimating quantiles on a cold miss.
+pub const MAX_SAMPLE_BLOCKS: usize = 16;
+/// Maximum number of cached quantile sketches kept in memory per instance.
+const MAX_CACHED_SKETCHES: usize = 4096;
+
+struct CachedSketch {
+    sorted: Arc<Vec<f64>>,
+    stamp: AtomicU64,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type InflightCell = Arc<tokio::sync::OnceCell<Result<Arc<Vec<f64>>, String>>>;
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct InflightGuard<'a> {
+    map: &'a SyncMap<String, InflightCell>,
+    key: String,
+    cell: InflightCell,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.map
+            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
+    }
+}
+
+/// Process-wide singleflight cache mapping `(dataset_validator, band_or_expr, unscale, nodata)`
+/// to a sorted finite `f64` sketch (`<= 65,536` values).
+pub struct AutoRescaleCache {
+    sketches: SyncMap<String, CachedSketch>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    inflight: SyncMap<String, InflightCell>,
+    clock: AtomicU64,
+}
+
+impl std::fmt::Debug for AutoRescaleCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoRescaleCache")
+            .field("sketches_len", &self.sketches.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AutoRescaleCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AutoRescaleCache {
+    pub fn new() -> Self {
+        Self {
+            sketches: SyncMap::new(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            inflight: SyncMap::new(),
+            clock: AtomicU64::new(0),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.sketches.clear();
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        self.inflight.clear();
+    }
+
+    pub fn get_cached(&self, key: &str) -> Option<Arc<Vec<f64>>> {
+        self.sketches.with_value(key, |entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(ts, Ordering::Relaxed);
+            Arc::clone(&entry.sorted)
+        })
+    }
+
+    fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>) {
+        if self.sketches.len() >= MAX_CACHED_SKETCHES
+            && !self.sketches.contains_key(&key)
+            && let Some(oldest) = self
+                .sketches
+                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
+        {
+            self.sketches.remove(&oldest);
+        }
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.sketches.insert(
+            key,
+            CachedSketch {
+                sorted,
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    /// Return cached sketch for `key` or coalesce concurrent callers so `sample_fn` executes once.
+    pub async fn get_or_sample<F, Fut>(
+        &self,
+        key: String,
+        sample_fn: F,
+    ) -> Result<Arc<Vec<f64>>, TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<f64>, TilerError>>,
+    {
+        if let Some(hit) = self.get_cached(&key) {
+            return Ok(hit);
+        }
+
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let mut sample_fn = Some(sample_fn);
+            loop {
+                if let Some(hit) = self.get_cached(&key) {
+                    return Ok(hit);
+                }
+                let (cell, is_owner) = self.inflight.entry_or_insert_with(
+                    key.clone(),
+                    || Arc::new(tokio::sync::OnceCell::new()),
+                    |cell, inserted| (Arc::clone(cell), inserted),
+                );
+                if is_owner {
+                    let _guard = InflightGuard {
+                        map: &self.inflight,
+                        key: key.clone(),
+                        cell: Arc::clone(&cell),
+                    };
+                    let Some(f) = sample_fn.take() else {
+                        return Err(TilerError::BadRequest(
+                            "internal error: singleflight owner executed more than once".into(),
+                        ));
+                    };
+                    let res = f().await;
+                    return match res {
+                        Ok(mut vals) => {
+                            vals.retain(|v| v.is_finite());
+                            vals.sort_by(f64::total_cmp);
+                            let arc = Arc::new(vals);
+                            self.insert_bounded(key, Arc::clone(&arc));
+                            let _ = cell.set(Ok(Arc::clone(&arc)));
+                            Ok(arc)
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let _ = cell.set(Err(msg));
+                            Err(e)
+                        }
+                    };
+                } else {
+                    let mut backoff_ms = 1u64;
+                    loop {
+                        if let Some(res) = cell.get() {
+                            return match res {
+                                Ok(arc) => Ok(Arc::clone(arc)),
+                                Err(msg) => Err(TilerError::BadGateway(msg.clone())),
+                            };
+                        }
+                        if let Some(hit) = self.get_cached(&key) {
+                            return Ok(hit);
+                        }
+                        let still_same = self
+                            .inflight
+                            .with_value(&key, |c| Arc::ptr_eq(c, &cell))
+                            .unwrap_or(false);
+                        if !still_same {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(16);
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let mut vals = sample_fn().await?;
+            vals.retain(|v| v.is_finite());
+            vals.sort_by(f64::total_cmp);
+            let arc = Arc::new(vals);
+            self.insert_bounded(key, Arc::clone(&arc));
+            Ok(arc)
+        }
+    }
+}
+
+/// Linear-interpolated quantile (`numpy.nanpercentile` / Hyndman-Fan type 7) on a sorted non-empty
+/// slice of finite values, with percentile `p_pct` in `[0.0, 100.0]`.
+#[inline]
+pub fn quantile_from_sorted(sorted: &[f64], p_pct: f64) -> f64 {
+    cogzilla_zonal::quantile_linear_type7(sorted, p_pct / 100.0)
+}
+
+#[inline]
+pub fn f64_to_finite_f32(v: f64) -> f32 {
+    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+}
+
+#[inline]
+pub fn apply_unscale_val(raw: f64, unscale: bool, scale: f64, offset: f64) -> f64 {
+    if unscale { raw * scale + offset } else { raw }
+}
+
+/// Compute a safe, non-degenerate `(lo, hi)` f32 rescale range from a sorted quantile sketch,
+/// falling back to `fallback` when the sketch has zero finite samples.
+pub fn range_from_sketch(
+    sorted: &[f64],
+    p_lo: f64,
+    p_hi: f64,
+    fallback: (f32, f32),
+) -> (f32, f32) {
+    if sorted.is_empty() {
+        return fallback;
+    }
+    let lo = quantile_from_sorted(sorted, p_lo);
+    let hi = quantile_from_sorted(sorted, p_hi);
+    if !lo.is_finite() || !hi.is_finite() {
+        return fallback;
+    }
+    let (mut lo_f, mut hi_f) = (f64_to_finite_f32(lo), f64_to_finite_f32(hi));
+    if (hi_f - lo_f).abs() < 1e-6 {
+        let min_v = sorted[0];
+        let max_v = sorted[sorted.len() - 1];
+        if (max_v - min_v).abs() > 1e-6 {
+            lo_f = f64_to_finite_f32(min_v);
+            hi_f = f64_to_finite_f32(max_v);
+        } else {
+            let eps = (lo_f.abs() * 1e-3).max(1.0);
+            lo_f -= eps;
+            hi_f += eps;
+        }
+    }
+    (lo_f, hi_f)
+}
+
+/// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
+/// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_zarr_rescale(
+    cache: &AutoRescaleCache,
+    store: &dyn ZarrStore,
+    hierarchy: &ZarrHierarchy,
+    sel_var: &SelectedVariable<'_>,
+    group_path: Option<&str>,
+    variable: Option<&str>,
+    band_idx: Option<u64>,
+    p_lo: f64,
+    p_hi: f64,
+    expression: Option<&str>,
+    algorithm: Option<&str>,
+    threshold: f32,
+    unscale: bool,
+    nodata: Option<f32>,
+    validator: &str,
+) -> Result<(f32, f32, String), ZarrError> {
+    let zarr_alg_id = if let Some(alg_name) = algorithm {
+        if let Some(def) = lookup_algorithm(alg_name) {
+            if def.kind == AlgorithmKind::Dem {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "rescale=auto / percentile rescale is not supported with DEM algorithm '{}'",
+                        def.name
+                    ),
+                });
+            }
+            Some(def.id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let expr_prog: Option<ExprProgram> = if let Some(raw) = expression {
+        Some(
+            ExprProgram::compile(raw.trim()).map_err(|detail| ZarrError::InvalidSelection {
+                detail,
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let mut sample_group = group_path.map(str::to_string);
+    let mut sample_var_name = variable.map(str::to_string);
+    if group_path.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(hierarchy, &root_g, variable)
+        && let Some(coarsest) = pyr.levels.last()
+    {
+        sample_group = Some(coarsest.group_path.clone());
+        sample_var_name = Some(coarsest.variable.clone());
+    }
+
+    let target_var = cogzilla_zarr::select_variable(
+        hierarchy,
+        sample_group.as_deref(),
+        sample_var_name.as_deref(),
+    )
+    .unwrap_or_else(|_| sel_var.clone());
+
+    let alg_key = algorithm.unwrap_or("");
+    let key = format!(
+        "zarr:{validator}:{}:{}:b{}:u{}:nd{:08x}:ex{}:alg{alg_key}:th{:08x}",
+        sample_group.as_deref().unwrap_or(""),
+        target_var.name,
+        band_idx.unwrap_or(0),
+        u8::from(unscale),
+        nodata.map_or(0u32, f32::to_bits),
+        expression.unwrap_or(""),
+        threshold.to_bits(),
+    );
+
+    let caps = ZarrCaps::from_env();
+    let sample_prefix = target_var.store_prefix.clone();
+    let sample_meta = target_var.meta.clone();
+    let expr_for_sample = expr_prog.clone();
+
+    let sketch = cache
+        .get_or_sample(key, || async move {
+            let sampled = read_strided_chunk_sample_for_band_with_caps(
+                store,
+                &sample_prefix,
+                &sample_meta,
+                band_idx,
+                MAX_SAMPLE_BLOCKS,
+                16,
+                &caps,
+            )
+            .await
+            .map_err(|e| match e {
+                ZarrError::NotFound { key } => TilerError::NotFound(key),
+                ZarrError::UpstreamRefused { .. } => {
+                    TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
+                }
+                ZarrError::UpstreamTimeout { .. } => TilerError::RequestTimeout(e.to_string()),
+                ZarrError::UpstreamError { .. } | ZarrError::MissingChunk { .. } => {
+                    TilerError::BadGateway(e.to_string())
+                }
+                other => TilerError::BadRequest(other.to_string()),
+            })?;
+
+            let tile_w = sampled.tile_w as usize;
+            let (sc, off) = sampled
+                .scale_offset
+                .map_or((1.0, 0.0), |(s, o)| (s as f64, o as f64));
+            let nd_f64 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v as f64) });
+            let mut total_px = 0usize;
+            for b in sampled.blocks.iter().flatten() {
+                total_px += (b.width as usize) * (b.height as usize);
+            }
+            if total_px == 0 {
+                return Ok(Vec::new());
+            }
+            let stride = (total_px / MAX_SKETCH_SAMPLES).max(1);
+            let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
+            let mut counter = 0usize;
+            for b in sampled.blocks.iter().flatten() {
+                let vw = b.width as usize;
+                let vh = b.height as usize;
+                let row_stride = if tile_w > 0 && vh * tile_w <= b.data.len() {
+                    tile_w
+                } else {
+                    vw
+                };
+                for ly in 0..vh {
+                    let row_base = ly * row_stride;
+                    for lx in 0..vw {
+                        let idx = counter;
+                        counter += 1;
+                        if !idx.is_multiple_of(stride) {
+                            continue;
+                        }
+                        let raw = b.data.get_f64(row_base + lx);
+                        if !raw.is_finite() {
+                            continue;
+                        }
+                        if let Some(nd) = nd_f64
+                            && (raw - nd).abs() < 1e-6
+                        {
+                            continue;
+                        }
+                        let val = apply_unscale_val(raw, unscale, sc, off);
+                        let mut final_v = if let Some(ref prog) = expr_for_sample {
+                            f64::from(prog.eval(&[val as f32]))
+                        } else {
+                            val
+                        };
+                        if final_v.is_finite() {
+                            final_v = match zarr_alg_id {
+                                Some(AlgorithmId::Ceil) => final_v.ceil(),
+                                Some(AlgorithmId::Floor) => final_v.floor(),
+                                Some(AlgorithmId::Bitonal) => {
+                                    if final_v > f64::from(threshold) {
+                                        255.0
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                _ => final_v,
+                            };
+                        }
+                        if final_v.is_finite() {
+                            out.push(final_v);
+                            if out.len() >= MAX_SKETCH_SAMPLES {
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| match e {
+            TilerError::NotFound(k) => ZarrError::NotFound { key: k },
+            TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
+                key: String::new(),
+                detail,
+            },
+            TilerError::BadGateway(detail) => ZarrError::UpstreamError {
+                key: String::new(),
+                detail,
+            },
+            TilerError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
+                key: String::new(),
+                status: 403,
+            },
+            other => ZarrError::InvalidSelection {
+                detail: other.to_string(),
+            },
+        })?;
+
+    let fallback = (0.0f32, 1000.0f32);
+    let (lo, hi) = range_from_sketch(&sketch, p_lo, p_hi, fallback);
+    let etag_salt = format!(
+        "aresc:{validator}:{:08x},{:08x}",
+        lo.to_bits(),
+        hi.to_bits()
+    );
+    Ok((lo, hi, etag_salt))
+}
+
+pub mod cog;
+pub mod resolve;
+pub use self::cog::{
+    AutoChannel, band_scale_offset, cog_validator_tag, eval_channel_from_band_vals,
+    resolve_stack_slot, sample_at_cog_px, sample_channel_from_preloaded,
+    sample_single_cog_band_values,
+};
+pub use self::resolve::{
+    AutoChannelQuery, RescaleInput, build_auto_channels, resolve_cog_rescale_core,
+};

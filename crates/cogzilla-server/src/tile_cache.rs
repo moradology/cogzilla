@@ -19,6 +19,17 @@ fn etag_hasher() -> ahash::RandomState {
     )
 }
 
+/// Returns `true` for binary raster/image media types that should be ETag-hashed and
+/// (in AWS Lambda) base64-encoded as `Body::Binary`.
+pub fn is_binary_content_type(ct: &str) -> bool {
+    let media = ct.split(';').next().unwrap_or(ct).trim();
+    media.starts_with("image/")
+        || matches!(
+            media,
+            "application/octet-stream" | "application/x-binary" | "application/x-npy"
+        )
+}
+
 /// Fast, deterministic weak ETag (`W/"cgz-<ahash64>-<len>"`) for rendered tile bytes,
 /// optionally folding in a request/freshness key (e.g. store validator or scene identity).
 pub fn compute_tile_etag(key: Option<&str>, bytes: &[u8]) -> HeaderValue {
@@ -266,11 +277,7 @@ impl TileCache {
                         let f = render_opt.take().expect("render_fn called once");
                         return match f().await {
                             Ok((bytes, content_type, etag_extra)) => {
-                                let is_binary = content_type.starts_with("image/")
-                                    || content_type == "application/octet-stream"
-                                    || content_type == "application/x-binary"
-                                    || content_type == "application/x-npy";
-                                let etag = is_binary.then(|| match etag_extra {
+                                let etag = is_binary_content_type(content_type).then(|| match etag_extra {
                                     Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
                                     None => compute_tile_etag(Some(&key), &bytes),
                                 });
@@ -353,6 +360,18 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+
+    #[test]
+    fn binary_content_type_includes_npy_and_images() {
+        assert!(is_binary_content_type("application/x-npy"));
+        assert!(is_binary_content_type("application/x-npy; charset=binary"));
+        assert!(is_binary_content_type("image/png"));
+        assert!(is_binary_content_type("image/webp"));
+        assert!(is_binary_content_type("application/octet-stream"));
+        assert!(is_binary_content_type("application/x-binary"));
+        assert!(!is_binary_content_type("application/json"));
+        assert!(!is_binary_content_type("text/plain; charset=utf-8"));
+    }
 
     #[tokio::test]
     async fn singleflight_collapses_32_concurrent_renders_into_one() {

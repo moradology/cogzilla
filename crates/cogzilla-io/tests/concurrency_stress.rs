@@ -858,7 +858,7 @@ async fn invalidate_uri_never_deadlocks_inflight_open_waiters_and_revalidate_ret
 
     // 2. revalidate_remote must retry the transient 503 and succeed on 304.
     let validator = cog.remote_validator().expect("ETag validator present");
-    let unchanged = cog.source.revalidate_remote(validator).await.unwrap();
+    let unchanged = cog.source().unwrap().revalidate_remote(validator).await.unwrap();
     assert!(unchanged, "expected revalidate_remote to retry 503 and return Ok(true) on 304");
     assert_eq!(reval_hits.load(Ordering::Relaxed), 2);
 

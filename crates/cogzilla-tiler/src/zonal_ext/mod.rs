@@ -1,0 +1,18 @@
+//! Unified `DatasetReader` zonal statistics pipeline (#856):
+//! - Native-grid exact multi-COG expression & mosaic fold zonal stats (`native`)
+//! - Generic streaming `ZoneSource` (`GeoJSON`, FlatGeobuf `.fgb`, GeoParquet `zones_url`) returning
+//!   structured [`ZoneStatsRecord`]s (`stream`)
+//! - `GeoBox`-aligned zone burning convenience wrapper ([`burn_zones_to_geobox`])
+
+pub mod native;
+pub mod stream;
+
+pub use native::{
+    burn_zones_to_geobox, compute_native_exact_mosaic_fold_stats,
+    compute_native_exact_multi_cog_expr_stats, compute_native_exact_polygon_stats,
+};
+pub use stream::{
+    ZoneStatsRecord, ZoneStreamOptions, collect_zone_stats, compute_dataset_polygon_stats,
+    compute_dataset_zone_stats, intersect_wgs84_bounds, open_zone_stream, parse_crs_identifier,
+    process_zone_batch, resolve_zone_crs_and_bbox,
+};

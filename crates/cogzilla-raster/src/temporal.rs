@@ -105,3 +105,21 @@ impl TemporalOp {
         }
     }
 }
+
+impl std::fmt::Display for TemporalOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TemporalOp {
+    type Err = crate::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            crate::ParseEnumError(format!(
+                "unknown temporal op '{s}' (expected one of: mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"
+            ))
+        })
+    }
+}

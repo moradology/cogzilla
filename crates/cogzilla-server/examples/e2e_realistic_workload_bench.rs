@@ -19,10 +19,10 @@ use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
-use cogzilla_server::stats::{
-    PolygonMask, StatsOptions, render_wgs84_bbox, render_wgs84_bbox_stats,
-};
-use cogzilla_server::zonal::compute_native_exact_polygon_stats;
+use cogzilla_server::stats::{PolygonMask, StatsOptions};
+use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use cogzilla_tiler::ortho::OrthoOptions;
+use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
 /// Build a valid 2048×2048 3-band F32 tiled GeoTIFF (EPSG:4326, `[-10.0, 35.0, -8.0, 37.0]`,
 /// 512×512 tiles, planar configuration = 2).
@@ -318,7 +318,11 @@ async fn run_tile_soak(
                     make_mixed_request(tile, s >> 16, &prog)
                 };
                 let t0 = Instant::now();
-                let res = eng.render_tile(&cog, &req).await.expect("render_tile ok");
+                let res = eng
+                    .tiler
+                    .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                    .await
+                    .expect("render_tile ok");
                 std::hint::black_box(res.len());
                 lats.push(t0.elapsed().as_secs_f64() * 1e3);
                 if max_jitter_ms > 0 {
@@ -369,7 +373,11 @@ async fn run_mixed_contention_soak(
                 let tile = pool[(s as usize) % pool.len()];
                 let req = make_mixed_request(tile, s >> 16, &prog);
                 let t0 = Instant::now();
-                let res = eng.render_tile(&cog, &req).await.expect("live tile ok");
+                let res = eng
+                    .tiler
+                    .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                    .await
+                    .expect("live tile ok");
                 std::hint::black_box(res.len());
                 lats.push(t0.elapsed().as_secs_f64() * 1e3);
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -415,8 +423,7 @@ async fn run_mixed_contention_soak(
                 let t0 = Instant::now();
                 match iter % 3 {
                     0 => {
-                        let b = render_wgs84_bbox(
-                            &eng,
+                        let b = render_wgs84_bbox_with_ortho(&eng.tiler,
                             &cogs,
                             sub_bbox,
                             2048,
@@ -434,14 +441,14 @@ async fn run_mixed_contention_soak(
                             None,
                             false,
                             false,
+                            &OrthoOptions::default(),
                         )
                         .await
                         .expect("bbox ok");
                         std::hint::black_box(b.len());
                     }
                     1 => {
-                        let j = render_wgs84_bbox_stats(
-                            &eng,
+                        let j = render_wgs84_bbox_stats_with_ortho(&eng.tiler,
                             &cogs,
                             sub_bbox,
                             2048,
@@ -457,14 +464,14 @@ async fn run_mixed_contention_soak(
                             false,
                             "ndvi",
                             &stats_opts,
+                            &OrthoOptions::default(),
                         )
                         .await
                         .expect("bbox stats ok");
                         std::hint::black_box(j.is_object());
                     }
                     _ => {
-                        let j = compute_native_exact_polygon_stats(
-                            &eng,
+                        let j = compute_native_exact_polygon_stats(&eng.tiler,
                             &cog,
                             &crs,
                             &pm,

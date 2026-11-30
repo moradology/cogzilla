@@ -3,28 +3,46 @@ use cogzilla_codec::DecodedBand;
 /// Lightweight view over the small rectangular grid of decoded COG blocks (`tx0..=tx1`, `ty0..=ty1`)
 /// needed to render a single output XYZ tile for one band.
 pub struct BandSource<'a> {
-    pub ifd_w: i32,
-    pub ifd_h: i32,
-    pub tile_w: u32,
-    pub tile_h: u32,
-    pub tx0: u32,
-    pub ty0: u32,
-    pub grid_w: u32,
-    pub grid_h: u32,
+    ifd_w: i32,
+    ifd_h: i32,
+    tile_w: u32,
+    tile_h: u32,
+    tx0: u32,
+    ty0: u32,
+    grid_w: u32,
+    grid_h: u32,
     /// `grid_w * grid_h` entries; `None` represents a sparse unwritten all-nodata block.
-    pub blocks: &'a [Option<&'a DecodedBand>],
-    pub all_nodata: bool,
-    pub no_nodata: bool,
-    pub is_complex: bool,
+    blocks: &'a [Option<&'a DecodedBand>],
+    all_nodata: bool,
+    no_nodata: bool,
+    is_complex: bool,
     /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
-    pub nodata_override: Option<f32>,
+    nodata_override: Option<f32>,
     /// Optional GDAL `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
-    pub scale_offset: Option<(f32, f32)>,
+    scale_offset: Option<(f32, f32)>,
     /// Fast path when tile_w/tile_h are powers of two (e.g. 256 or 512).
     shift_x: Option<u32>,
     mask_x: u32,
     shift_y: Option<u32>,
     mask_y: u32,
+}
+
+impl std::fmt::Debug for BandSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BandSource")
+            .field("ifd_w", &self.ifd_w)
+            .field("ifd_h", &self.ifd_h)
+            .field("tile_w", &self.tile_w)
+            .field("tile_h", &self.tile_h)
+            .field("tx0", &self.tx0)
+            .field("ty0", &self.ty0)
+            .field("grid_w", &self.grid_w)
+            .field("grid_h", &self.grid_h)
+            .field("all_nodata", &self.all_nodata)
+            .field("no_nodata", &self.no_nodata)
+            .field("is_complex", &self.is_complex)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> BandSource<'a> {
@@ -39,6 +57,20 @@ impl<'a> BandSource<'a> {
         grid_h: u32,
         blocks: &'a [Option<&'a DecodedBand>],
     ) -> Self {
+        let Some(expected_blocks) = grid_w
+            .checked_mul(grid_h)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            panic!("BandSource::new: grid_w * grid_h overflows");
+        };
+        assert!(
+            blocks.len() == expected_blocks,
+            "BandSource::new: blocks.len() ({}) != grid_w * grid_h ({} * {} = {})",
+            blocks.len(),
+            grid_w,
+            grid_h,
+            expected_blocks,
+        );
         let mut all_nodata = true;
         let mut no_nodata = true;
         let mut is_complex = false;
@@ -99,6 +131,77 @@ impl<'a> BandSource<'a> {
             self.no_nodata = false;
         }
         self
+    }
+
+    #[inline(always)]
+    pub fn without_scale_offset(mut self) -> Self {
+        self.scale_offset = None;
+        self
+    }
+
+    #[inline(always)]
+    pub fn ifd_w(&self) -> i32 {
+        self.ifd_w
+    }
+
+    #[inline(always)]
+    pub fn ifd_h(&self) -> i32 {
+        self.ifd_h
+    }
+
+    #[inline(always)]
+    pub fn tile_w(&self) -> u32 {
+        self.tile_w
+    }
+
+    #[inline(always)]
+    pub fn tile_h(&self) -> u32 {
+        self.tile_h
+    }
+
+    #[inline(always)]
+    pub fn tx0(&self) -> u32 {
+        self.tx0
+    }
+
+    #[inline(always)]
+    pub fn ty0(&self) -> u32 {
+        self.ty0
+    }
+
+    #[inline(always)]
+    pub fn grid_w(&self) -> u32 {
+        self.grid_w
+    }
+
+    #[inline(always)]
+    pub fn grid_h(&self) -> u32 {
+        self.grid_h
+    }
+
+    #[inline(always)]
+    pub fn blocks(&self) -> &'a [Option<&'a DecodedBand>] {
+        self.blocks
+    }
+
+    #[inline(always)]
+    pub fn all_nodata(&self) -> bool {
+        self.all_nodata
+    }
+
+    #[inline(always)]
+    pub fn no_nodata(&self) -> bool {
+        self.no_nodata
+    }
+
+    #[inline(always)]
+    pub fn nodata_override(&self) -> Option<f32> {
+        self.nodata_override
+    }
+
+    #[inline(always)]
+    pub fn scale_offset(&self) -> Option<(f32, f32)> {
+        self.scale_offset
     }
 
     /// The scaled scalar nodata value for this band, used to restore a single band's
@@ -932,6 +1035,43 @@ pub fn copy_band_data_rect_to_f32(
     if copy_w == 0 || copy_h == 0 {
         return;
     }
+
+    // Validate source and destination bounds once up front (O(1), zero per-pixel cost)
+    // so malformed caller strides/offsets/slices never panic inside the row loops.
+    let Some(src_end) = ly0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(src_stride))
+        .and_then(|row| row.checked_add(lx0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    let Some(dst_end) = dst_y0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(dst_stride))
+        .and_then(|row| row.checked_add(dst_x0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    if dst_end > dst.len() {
+        return;
+    }
+    let src_ok = match data {
+        BandData::F32(slab) => src_end <= slab.len(),
+        BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::RgbU8Channel { rgb, channel, .. } => {
+            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
+        }
+        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
+        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
+    };
+    if !src_ok {
+        return;
+    }
+
     let nd_ovr = nodata_override.filter(|nd| !nd.is_nan());
 
     match data {
@@ -1411,5 +1551,60 @@ mod tests {
         assert!(BandSource::dims_contain_sample(10, 20, 9.5, 19.5));
         assert!(!BandSource::dims_contain_sample(10, 20, 9.6, 19.5));
         assert!(!BandSource::axis_contains_sample(0.0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: blocks.len()")]
+    fn band_source_new_rejects_short_blocks_slice() {
+        let blocks: [Option<&DecodedBand>; 1] = [None];
+        let _ = BandSource::new(512, 512, 256, 256, 0, 0, 2, 2, &blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: blocks.len()")]
+    fn band_source_new_rejects_long_blocks_slice() {
+        let blocks: [Option<&DecodedBand>; 3] = [None, None, None];
+        let _ = BandSource::new(512, 256, 256, 256, 0, 0, 2, 1, &blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: grid_w * grid_h overflows")]
+    fn band_source_new_rejects_grid_overflow() {
+        let blocks: [Option<&DecodedBand>; 0] = [];
+        let _ = BandSource::new(512, 512, 256, 256, 0, 0, u32::MAX, 2, &blocks);
+    }
+
+    #[test]
+    fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
+        use std::sync::Arc;
+        use cogzilla_codec::BandData;
+
+        let u8_band = BandData::U8 {
+            data: vec![1u8, 2, 3, 4].into_boxed_slice(),
+            nodata: None,
+        };
+        let mut dst = vec![-1.0f32; 4];
+
+        // Source too short for 4x4 copy
+        copy_band_data_rect_to_f32(&u8_band, 4, 0, 0, 4, 4, &mut dst, 4, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
+
+        // Destination too short
+        let mut small_dst = vec![-1.0f32; 2];
+        copy_band_data_rect_to_f32(&u8_band, 2, 0, 0, 2, 2, &mut small_dst, 2, 0, 0, None, None, false);
+        assert_eq!(small_dst, vec![-1.0; 2]);
+
+        // Overflowing stride/offset
+        copy_band_data_rect_to_f32(&u8_band, usize::MAX, 0, 1, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
+
+        // Invalid RGB channel >= 3
+        let rgb_band = BandData::RgbU8Channel {
+            rgb: Arc::from([10u8; 12]),
+            channel: 3,
+            nodata: None,
+        };
+        copy_band_data_rect_to_f32(&rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
     }
 }

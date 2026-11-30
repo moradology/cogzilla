@@ -1,0 +1,1184 @@
+//! Unified [`ByteStoreZarrAdapter<S>`] bridging any [`cogzilla_io::ByteStore`] (plus native
+//! `FsStore` local fast path and layered Kerchunk/Icechunk virtual stores) into
+//! [`cogzilla_zarr::ZarrStore`] on both native and `wasm32` targets.
+
+use std::future::Future;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use cogzilla_io::{ByteStore, IoError, MaybeSend, MemoryByteStore, TileByteReq};
+use cogzilla_zarr::hierarchy::BoxFuture;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use cogzilla_zarr::FsStore;
+use cogzilla_zarr::{ZarrError, ZarrStore};
+
+use crate::error::TilerError;
+use crate::zarr::cache::ZarrCaches;
+
+/// Optional Zarr-oriented storage hooks extending [`ByteStore`].
+///
+/// Generic stores (`MemoryByteStore`, `FetchByteStore`, `CogSource`) inherit the default
+/// `ByteStore`-backed implementations; `cogzilla_io::CogStore` overrides them to preserve
+/// `list_uri_prefix`, `head_uri_validator`, `remote_cache_ttl`, `max_open_uris`, local
+/// `FsStore` directory walking, and direct `fetch_uri_*` paths.
+pub trait ZarrByteStore: ByteStore {
+    /// List object names under `uri_prefix` (for Icechunk branch sequence resolution).
+    fn zarr_list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let prefix = uri_prefix.to_string();
+        async move { store.list_prefix(&prefix, max_keys).await.map(Some) }
+    }
+
+    /// Cheap freshness validator probe (`ETag` / `Last-Modified` via HEAD).
+    fn zarr_head_validator(
+        &self,
+        _uri: &str,
+    ) -> impl Future<Output = Option<String>> + MaybeSend {
+        async { None }
+    }
+
+    /// Remote metadata cache TTL (`Duration::ZERO` disables TTL short-circuiting).
+    fn zarr_remote_cache_ttl(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Maximum cached open Zarr hierarchies in [`ZarrCaches`].
+    fn zarr_max_open_uris(&self) -> usize {
+        1024
+    }
+
+    /// Whether non-remote URIs (`file://` or bare paths) should resolve against the local OS
+    /// filesystem (`FsStore`) on native targets. False for in-memory / browser stores.
+    fn zarr_is_local_fs(&self) -> bool {
+        false
+    }
+
+    /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order.
+    ///
+    /// Note: unlike [`Self::zarr_fetch_range`] (which takes half-open `[start, end)` bounds),
+    /// each tuple here is `(offset, len)`. The default `ByteStore`-backed implementation
+    /// delegates to [`ByteStore::get_ranges`], which uses 32-bit [`TileByteReq::len`] and
+    /// therefore rejects any range with `len > u32::MAX` (returning [`IoError::ResponseTooLarge`])
+    /// or `offset + len` overflowing `u64` (returning [`IoError::InvalidUri`]) instead of
+    /// silently truncating.
+    fn zarr_fetch_ranges(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
+            .iter()
+            .enumerate()
+            .map(|(slot, &(offset, len))| {
+                if offset.checked_add(len).is_none() {
+                    return Err(IoError::InvalidUri(format!(
+                        "byte range {offset}+{len} overflows u64 for {}",
+                        cogzilla_io::redact_http_url(&uri_owned)
+                    )));
+                }
+                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
+                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                    actual: Some(len),
+                })?;
+                Ok(TileByteReq {
+                    slot,
+                    offset,
+                    len: len32,
+                })
+            })
+            .collect();
+        async move {
+            let reqs = reqs_res?;
+            store.get_ranges(&uri_owned, &reqs, 16).await
+        }
+    }
+
+    /// Fetch the last `suffix_bytes` of `uri` together with `total_size` in 1 RTT if supported.
+    fn zarr_fetch_suffix_with_size(
+        &self,
+        uri: &str,
+        suffix_bytes: u64,
+    ) -> impl Future<Output = Result<Option<(Bytes, u64)>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            match store.get_suffix(&uri_owned, suffix_bytes).await? {
+                Some(resp) => Ok(resp.total_size.map(|total| (resp.bytes, total))),
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Return total object byte size (`Ok(None)` if missing).
+    fn zarr_fetch_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move { store.get_size(&uri_owned).await }
+    }
+
+    /// Fetch half-open byte range `[start, end)` from `uri`.
+    ///
+    /// Note: single-range `zarr_fetch_range` uses `[start, end)` (matching `ZarrStore::get_range`
+    /// and `CogStore::fetch_uri_range`), whereas batched [`Self::zarr_fetch_ranges`] uses
+    /// `(offset, len)` (matching `ZarrStore::get_ranges_for_key` and `CogStore::fetch_uri_ranges`).
+    fn zarr_fetch_range(
+        &self,
+        uri: &str,
+        start: u64,
+        end: u64,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            let len = end.saturating_sub(start);
+            let resp = store.get_range(&uri_owned, start, len).await?;
+            Ok(resp.bytes)
+        }
+    }
+}
+
+impl ZarrByteStore for MemoryByteStore {}
+
+#[cfg(target_arch = "wasm32")]
+impl ZarrByteStore for cogzilla_io::FetchByteStore {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl ZarrByteStore for cogzilla_io::CogSource {}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl ZarrByteStore for cogzilla_io::CogStore {
+    fn zarr_list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, IoError>> + MaybeSend {
+        let io = self.clone();
+        let prefix = uri_prefix.to_string();
+        async move { io.list_uri_prefix(&prefix, max_keys).await.map(Some) }
+    }
+
+    fn zarr_head_validator(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Option<String>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        async move { io.head_uri_validator(&uri_owned).await }
+    }
+
+    fn zarr_remote_cache_ttl(&self) -> Duration {
+        self.remote_cache_ttl()
+    }
+
+    fn zarr_max_open_uris(&self) -> usize {
+        self.max_open_uris()
+    }
+
+    fn zarr_is_local_fs(&self) -> bool {
+        true
+    }
+
+    fn zarr_fetch_ranges(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        let reqs = ranges.to_vec();
+        async move { io.fetch_uri_ranges(&uri_owned, &reqs).await }
+    }
+
+    fn zarr_fetch_suffix_with_size(
+        &self,
+        uri: &str,
+        suffix_bytes: u64,
+    ) -> impl Future<Output = Result<Option<(Bytes, u64)>, IoError>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        async move { io.fetch_uri_suffix_with_size(&uri_owned, suffix_bytes).await }
+    }
+
+    fn zarr_fetch_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        async move { io.fetch_uri_size(&uri_owned).await }
+    }
+
+    fn zarr_fetch_range(
+        &self,
+        uri: &str,
+        start: u64,
+        end: u64,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let io = self.clone();
+        let uri_owned = uri.to_string();
+        async move { io.fetch_uri_range(&uri_owned, start, end).await }
+    }
+}
+
+impl<T: ZarrByteStore> ZarrByteStore for Arc<T> {
+    fn zarr_list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Option<Vec<String>>, IoError>> + MaybeSend {
+        (**self).zarr_list_prefix(uri_prefix, max_keys)
+    }
+
+    fn zarr_head_validator(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Option<String>> + MaybeSend {
+        (**self).zarr_head_validator(uri)
+    }
+
+    fn zarr_remote_cache_ttl(&self) -> Duration {
+        (**self).zarr_remote_cache_ttl()
+    }
+
+    fn zarr_max_open_uris(&self) -> usize {
+        (**self).zarr_max_open_uris()
+    }
+
+    fn zarr_is_local_fs(&self) -> bool {
+        (**self).zarr_is_local_fs()
+    }
+
+    fn zarr_fetch_ranges(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        (**self).zarr_fetch_ranges(uri, ranges)
+    }
+
+    fn zarr_fetch_suffix_with_size(
+        &self,
+        uri: &str,
+        suffix_bytes: u64,
+    ) -> impl Future<Output = Result<Option<(Bytes, u64)>, IoError>> + MaybeSend {
+        (**self).zarr_fetch_suffix_with_size(uri, suffix_bytes)
+    }
+
+    fn zarr_fetch_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        (**self).zarr_fetch_size(uri)
+    }
+
+    fn zarr_fetch_range(
+        &self,
+        uri: &str,
+        start: u64,
+        end: u64,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        (**self).zarr_fetch_range(uri, start, end)
+    }
+}
+
+/// Unified [`ZarrStore`] adapter over any `S: ByteStore` (`Local`, `Remote`/`ByteStore`, and
+/// layered `Virtual` Kerchunk/Icechunk stores).
+pub enum ByteStoreZarrAdapter<S: ByteStore> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    Local {
+        fs: FsStore,
+        store: S,
+        caches: Arc<ZarrCaches>,
+        single_file: Option<PathBuf>,
+    },
+    ByteStore {
+        base_uri: String,
+        store: S,
+        caches: Arc<ZarrCaches>,
+        is_remote: bool,
+    },
+    Virtual(Arc<dyn ZarrStore>),
+}
+
+impl<S: ByteStore> std::fmt::Debug for ByteStoreZarrAdapter<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, single_file, .. } => f
+                .debug_struct("Local")
+                .field("root", &fs.root())
+                .field("single_file", single_file)
+                .finish_non_exhaustive(),
+            Self::ByteStore { base_uri, is_remote, .. } => f
+                .debug_struct("ByteStore")
+                .field("base_uri", &cogzilla_io::redact_http_url(base_uri))
+                .field("is_remote", is_remote)
+                .finish_non_exhaustive(),
+            Self::Virtual(_) => f.debug_tuple("Virtual").field(&"..").finish(),
+        }
+    }
+}
+
+impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
+    fn clone(&self) -> Self {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local {
+                fs,
+                store,
+                caches,
+                single_file,
+            } => Self::Local {
+                fs: FsStore::new(fs.root()),
+                store: store.clone(),
+                caches: Arc::clone(caches),
+                single_file: single_file.clone(),
+            },
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                is_remote,
+            } => Self::ByteStore {
+                base_uri: base_uri.clone(),
+                store: store.clone(),
+                caches: Arc::clone(caches),
+                is_remote: *is_remote,
+            },
+            Self::Virtual(vs) => Self::Virtual(Arc::clone(vs)),
+        }
+    }
+}
+
+/// Returns `true` when `uri` uses an explicit remote/VSI protocol scheme.
+pub fn is_remote_zarr_uri(uri: &str) -> bool {
+    uri.starts_with("http://")
+        || uri.starts_with("https://")
+        || uri.starts_with("s3://")
+        || uri.starts_with("gs://")
+        || uri.starts_with("az://")
+        || uri.starts_with("abfs://")
+        || uri.starts_with("abfss://")
+        || uri.starts_with("/vsicurl/")
+        || uri.starts_with("/vsis3/")
+        || uri.starts_with("/vsigs/")
+        || uri.starts_with("/vsiaz/")
+}
+
+/// Map a [`cogzilla_io::IoError`] into `Result<Option<T>, ZarrError>` (404 / NotFound -> `Ok(None)`).
+pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> {
+    let key = cogzilla_io::redact_http_url(&key);
+    match err.root() {
+        IoError::HttpStatus { status: 404, .. } => Ok(None),
+        IoError::HttpStatus {
+            status: status @ (401 | 403),
+            ..
+        } => Err(ZarrError::UpstreamRefused {
+            key,
+            status: *status,
+        }),
+        IoError::Forbidden(_) => Err(ZarrError::UpstreamRefused { key, status: 403 }),
+        IoError::Unsupported(detail) => Err(ZarrError::UnsupportedOperation {
+            detail: detail.clone(),
+        }),
+        IoError::ResponseTooLarge { limit, actual } => Err(ZarrError::CapExceeded {
+            kind: "remote_response_bytes",
+            computed: actual
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| limit.saturating_add(1)),
+            cap: *limit,
+        }),
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        IoError::Http(e) if e.is_timeout() => Err(ZarrError::UpstreamTimeout {
+            key,
+            detail: e.to_string(),
+        }),
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        other => Err(ZarrError::UpstreamError {
+            key,
+            detail: other.to_string(),
+        }),
+    }
+}
+
+/// Map a [`ZarrError`] into [`TilerError`].
+pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
+    match err {
+        ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
+        ZarrError::GroupNotFound { path } => TilerError::NotFound(path),
+        ZarrError::VariableNotFound { .. } => TilerError::NotFound(err.to_string()),
+        ZarrError::UpstreamRefused { key, status } => {
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::BadRequest(format!("upstream refused ({status}) for {safe}"))
+        }
+        ZarrError::CapExceeded {
+            kind,
+            computed,
+            cap,
+        } => TilerError::PayloadTooLarge(format!("Zarr cap exceeded ({kind}: {computed} > {cap})")),
+        ZarrError::ChunkTooLarge {
+            chunk_key,
+            bytes,
+            cap,
+        } => TilerError::PayloadTooLarge(format!(
+            "Zarr chunk '{}' too large ({bytes} > {cap})",
+            cogzilla_io::redact_http_url(&chunk_key)
+        )),
+        ZarrError::UpstreamTimeout { key, detail } => {
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::RequestTimeout(format!("Zarr upstream timeout for '{safe}': {detail}"))
+        }
+        ZarrError::UpstreamError { key, detail } => {
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::BadGateway(format!("Zarr upstream error for '{safe}': {detail}"))
+        }
+        other => TilerError::BadRequest(other.to_string()),
+    }
+}
+
+async fn store_get_ranges<S: ZarrByteStore>(
+    store: &S,
+    caches: &ZarrCaches,
+    uri: &str,
+    ranges: &[(u64, u64)],
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges.len()];
+    let mut misses: Vec<(usize, u64, u64)> = Vec::new();
+    for (idx, &(start, len)) in ranges.iter().enumerate() {
+        if len == 0 {
+            out[idx] = Some(Vec::new());
+            continue;
+        }
+        let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: cogzilla_io::redact_http_url(uri),
+            detail: format!("byte range {start}+{len} overflows u64"),
+        })?;
+        let cache_key = format!("{uri}#r:{start}-{end}");
+        if let Some(hit) = caches.remote_chunks.get(&cache_key) {
+            out[idx] = Some(hit.to_vec());
+        } else {
+            misses.push((idx, start, len));
+        }
+    }
+    if !misses.is_empty() {
+        let reqs: Vec<(u64, u64)> = misses.iter().map(|&(_, s, l)| (s, l)).collect();
+        match store.zarr_fetch_ranges(uri, &reqs).await {
+            Ok(fetched) => {
+                for ((idx, start, len), data) in misses.into_iter().zip(fetched) {
+                    let end = start + len;
+                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    caches
+                        .remote_chunks
+                        .put(Arc::from(cache_key), data.clone());
+                    out[idx] = Some(data.to_vec());
+                }
+            }
+            Err(err) => match map_io_err::<Vec<u8>>(cogzilla_io::redact_http_url(uri), err) {
+                Ok(None) => return Ok(vec![None; ranges.len()]),
+                Err(e) => return Err(e),
+                Ok(Some(_)) => unreachable!(),
+            },
+        }
+    }
+    Ok(out)
+}
+
+async fn store_get_object<S: ZarrByteStore>(
+    store: &S,
+    caches: &ZarrCaches,
+    uri: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ZarrError> {
+    caches
+        .remote_chunks
+        .get_or_fetch(uri, || async {
+            match store.get_bytes_capped(uri, max_bytes).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) => map_io_err(cogzilla_io::redact_http_url(uri), err),
+            }
+        })
+        .await
+}
+
+impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
+    /// Construct a [`ByteStoreZarrAdapter`] from a store URL/path, `ByteStore`, and [`ZarrCaches`].
+    ///
+    /// Enforces `COGZILLA_ALLOWED_URL_PREFIXES` via [`cogzilla_io::check_uri_allowed`] on native
+    /// targets, routes local filesystem paths through `FsStore` when `store.zarr_is_local_fs()`
+    /// is true, and routes all other URIs (`http://`, `s3://`, `gs://`, `az://`, `mem://`, etc.)
+    /// through `ByteStore`.
+    pub fn from_url(raw_url: &str, store: S, caches: Arc<ZarrCaches>) -> Result<Self, ZarrError> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err(ZarrError::InvalidSelection {
+                detail: "missing required query parameter 'url'".into(),
+            });
+        }
+        if cogzilla_io::check_uri_allowed(trimmed).is_err() {
+            return Err(ZarrError::UpstreamRefused {
+                key: cogzilla_io::redact_http_url(trimmed),
+                status: 403,
+            });
+        }
+        if is_remote_zarr_uri(trimmed) {
+            return Ok(Self::ByteStore {
+                base_uri: trimmed.trim_end_matches('/').to_string(),
+                store,
+                caches,
+                is_remote: true,
+            });
+        }
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if store.zarr_is_local_fs() {
+            if let Some(scheme_pos) = trimmed.find("://") {
+                let scheme = &trimmed[..scheme_pos];
+                if scheme != "file" {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!("unsupported Zarr URL scheme '{scheme}://'"),
+                    });
+                }
+            }
+            let local_path = match cogzilla_io::strip_file_uri_prefix(trimmed) {
+                Ok(Some(p)) => p,
+                Ok(None) => trimmed,
+                Err(()) => {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "invalid file:// URI {:?}",
+                            cogzilla_io::redact_http_url(trimmed)
+                        ),
+                    });
+                }
+            };
+            let p = PathBuf::from(local_path);
+            if !p.exists() {
+                return Err(ZarrError::NotFound {
+                    key: cogzilla_io::redact_http_url(trimmed),
+                });
+            }
+            if p.is_file() {
+                let root = p
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                return Ok(Self::Local {
+                    fs: FsStore::new(root),
+                    store,
+                    caches,
+                    single_file: Some(p),
+                });
+            }
+            return Ok(Self::Local {
+                fs: FsStore::new(p),
+                store,
+                caches,
+                single_file: None,
+            });
+        }
+        // Generic ByteStore (e.g. MemoryByteStore `mem://...`, FetchByteStore, etc.)
+        Ok(Self::ByteStore {
+            base_uri: trimmed.trim_end_matches('/').to_string(),
+            store,
+            caches,
+            is_remote: false,
+        })
+    }
+}
+
+impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get(key),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    caches
+                        .remote_chunks
+                        .get_or_fetch(&uri, || async {
+                            match store
+                                .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                                .await
+                            {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
+                })
+            }
+            Self::Virtual(vs) => vs.get(key),
+        }
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get_range(key, start, end),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    if start >= end {
+                        return Ok(Some(Vec::new()));
+                    }
+                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    caches
+                        .remote_chunks
+                        .get_or_fetch(&cache_key, || async {
+                            match store.zarr_fetch_range(&uri, start, end).await {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
+                })
+            }
+            Self::Virtual(vs) => vs.get_range(key, start, end),
+        }
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.size(key),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    caches
+                        .remote_chunks
+                        .get_or_fetch_size(&uri, || async {
+                            match store.zarr_fetch_size(&uri).await {
+                                Ok(size) => Ok(size),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
+                })
+            }
+            Self::Virtual(vs) => vs.size(key),
+        }
+    }
+
+    fn get_suffix_with_size<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get_suffix_with_size(key, suffix_bytes),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    let cache_key = format!("{uri}#suffix:{suffix_bytes}");
+                    caches
+                        .shard_indexes
+                        .get_or_fetch(&cache_key, || async {
+                            match store.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await {
+                                Ok(Some((bytes, total_size))) => {
+                                    caches.remote_chunks.record_size(&uri, Some(total_size));
+                                    return Ok(Some((bytes, total_size)));
+                                }
+                                Ok(None) => {}
+                                Err(err) => return map_io_err(key_owned.clone(), err),
+                            }
+                            let Some(total_size) = caches
+                                .remote_chunks
+                                .get_or_fetch_size(&uri, || async {
+                                    match store.zarr_fetch_size(&uri).await {
+                                        Ok(sz) => Ok(sz),
+                                        Err(err) => map_io_err(key_owned.clone(), err),
+                                    }
+                                })
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            let start = total_size.saturating_sub(suffix_bytes);
+                            match store.zarr_fetch_range(&uri, start, total_size).await {
+                                Ok(bytes) => Ok(Some((bytes, total_size))),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
+                })
+            }
+            Self::Virtual(vs) => vs.get_suffix_with_size(key, suffix_bytes),
+        }
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.get_ranges_for_key(key, ranges),
+            Self::ByteStore {
+                base_uri,
+                store,
+                caches,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                Box::pin(async move { store_get_ranges(&store, &caches, &uri, ranges).await })
+            }
+            Self::Virtual(vs) => vs.get_ranges_for_key(key, ranges),
+        }
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.list_dir(prefix),
+            Self::ByteStore { .. } => Box::pin(async { Ok(None) }),
+            Self::Virtual(vs) => vs.list_dir(prefix),
+        }
+    }
+
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        match self {
+            Self::Virtual(s) => s.list_prefix_objects(prefix, max_keys),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, .. } => fs.list_prefix_objects(prefix, max_keys),
+            Self::ByteStore {
+                base_uri, store, ..
+            } => {
+                let p = prefix.trim_start_matches('/');
+                let uri_prefix = if p.is_empty() {
+                    format!("{base_uri}/")
+                } else {
+                    format!("{base_uri}/{p}")
+                };
+                let store = store.clone();
+                Box::pin(async move {
+                    match store.zarr_list_prefix(&uri_prefix, max_keys).await {
+                        Ok(list) => Ok(list),
+                        Err(IoError::Unsupported(d)) => {
+                            Err(ZarrError::UnsupportedOperation { detail: d })
+                        }
+                        Err(e) => map_io_err(cogzilla_io::redact_http_url(&uri_prefix), e),
+                    }
+                })
+            }
+        }
+    }
+
+    fn virtual_resolver(&self) -> Option<&dyn cogzilla_zarr::VirtualChunkResolver> {
+        match self {
+            Self::Virtual(vs) => vs.virtual_resolver(),
+            _ => None,
+        }
+    }
+
+    fn is_remote_store(&self) -> bool {
+        match self {
+            Self::ByteStore { is_remote, .. } => *is_remote,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => false,
+            Self::Virtual(vs) => vs.is_remote_store(),
+        }
+    }
+
+    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
+            return Err(ZarrError::UpstreamRefused {
+                key: cogzilla_io::redact_http_url(uri),
+                status: 403,
+            });
+        }
+        if cogzilla_io::check_uri_allowed(uri).is_err() {
+            return Err(ZarrError::UpstreamRefused {
+                key: cogzilla_io::redact_http_url(uri),
+                status: 403,
+            });
+        }
+        Ok(())
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local {
+                fs, store, caches, ..
+            } => {
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if is_remote_zarr_uri(uri) {
+                        store_get_ranges(&store, &caches, uri, ranges).await
+                    } else {
+                        fs.get_external_ranges(uri, ranges).await
+                    }
+                })
+            }
+            Self::ByteStore { store, caches, .. } => {
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    store_get_ranges(&store, &caches, uri, ranges).await
+                })
+            }
+            Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
+        }
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local {
+                fs, store, caches, ..
+            } => {
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if is_remote_zarr_uri(uri) {
+                        store_get_object(&store, &caches, uri, max_bytes).await
+                    } else {
+                        fs.get_external_object(uri, max_bytes).await
+                    }
+                })
+            }
+            Self::ByteStore { store, caches, .. } => {
+                let store = store.clone();
+                let caches = Arc::clone(caches);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    store_get_object(&store, &caches, uri, max_bytes).await
+                })
+            }
+            Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zarr_fetch_ranges_rejects_range_exceeding_u32_max() {
+        let store = MemoryByteStore::new();
+        let data: Vec<u8> = (0u8..16).collect();
+        store.insert("mem://bucket/shard.bin", data);
+
+        let oversized_len = u64::from(u32::MAX) + 1;
+        let err = store
+            .zarr_fetch_ranges("mem://bucket/shard.bin", &[(0, oversized_len)])
+            .await
+            .expect_err("range > u32::MAX must return an error instead of truncating");
+
+        match err {
+            IoError::ResponseTooLarge { limit, actual } => {
+                assert_eq!(limit, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+                assert_eq!(actual, Some(oversized_len));
+            }
+            other => panic!("expected IoError::ResponseTooLarge, got {other:?}"),
+        }
+        assert_eq!(
+            store.requests(),
+            0,
+            "oversized range must be rejected before issuing any ByteStore request"
+        );
+    }
+
+    #[tokio::test]
+    async fn zarr_fetch_ranges_rejects_u64_offset_len_overflow() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://bucket/shard.bin", vec![0u8; 8]);
+
+        let err = store
+            .zarr_fetch_ranges("mem://bucket/shard.bin", &[(u64::MAX - 4, 10)])
+            .await
+            .expect_err("offset + len overflow must return an error");
+
+        assert!(
+            matches!(err, IoError::InvalidUri(_)),
+            "expected IoError::InvalidUri, got {err:?}"
+        );
+        assert_eq!(store.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn adapter_get_ranges_for_key_rejects_range_exceeding_u32_max() {
+        let store = MemoryByteStore::new();
+        let data: Vec<u8> = (0u8..16).collect();
+        store.insert("mem://bucket/shard.bin", data);
+
+        let caches = Arc::new(ZarrCaches::default());
+        let adapter =
+            ByteStoreZarrAdapter::from_url("mem://bucket", store.clone(), caches).unwrap();
+
+        let oversized_len = u64::from(u32::MAX) + 1;
+        let err = adapter
+            .get_ranges_for_key("shard.bin", &[(0, oversized_len)])
+            .await
+            .expect_err("ZarrStore::get_ranges_for_key must reject ranges > u32::MAX");
+
+        match err {
+            ZarrError::CapExceeded {
+                kind,
+                computed,
+                cap,
+            } => {
+                assert_eq!(kind, "remote_response_bytes");
+                assert_eq!(cap, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+                assert!(computed > cap);
+            }
+            other => panic!("expected ZarrError::CapExceeded, got {other:?}"),
+        }
+        assert_eq!(store.requests(), 0);
+
+        // Sanity check: valid range still succeeds.
+        let ok = adapter
+            .get_ranges_for_key("shard.bin", &[(2, 4)])
+            .await
+            .unwrap();
+        assert_eq!(ok, vec![Some(vec![2, 3, 4, 5])]);
+    }
+
+    #[tokio::test]
+    async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
+        let signed = "https://user:secret@example.com/store.zarr?X-Amz-Signature=TOPSECRET#frag";
+        let expected_clean = "https://example.com/store.zarr";
+
+        let assert_redacted = |msg: &str, ctx: &str| {
+            assert!(
+                !msg.contains("TOPSECRET"),
+                "{ctx}: leaked query signature in {msg:?}"
+            );
+            assert!(
+                !msg.contains("secret"),
+                "{ctx}: leaked password in {msg:?}"
+            );
+            assert!(
+                !msg.contains("X-Amz-Signature"),
+                "{ctx}: leaked query key in {msg:?}"
+            );
+            assert!(
+                msg.contains(expected_clean),
+                "{ctx}: expected clean URL {expected_clean:?} in {msg:?}"
+            );
+        };
+
+        // 1. map_io_err: 403 -> UpstreamRefused, Forbidden -> UpstreamRefused, 500 -> UpstreamError.
+        let refused = map_io_err::<()>(
+            signed.to_string(),
+            IoError::HttpStatus {
+                status: 403,
+                url: cogzilla_io::redact_http_url(signed),
+            },
+        )
+        .unwrap_err();
+        assert_redacted(&refused.to_string(), "map_io_err 403");
+
+        let forbidden = map_io_err::<()>(
+            signed.to_string(),
+            IoError::Forbidden(cogzilla_io::redact_http_url(signed)),
+        )
+        .unwrap_err();
+        assert_redacted(&forbidden.to_string(), "map_io_err Forbidden");
+
+        let upstream = map_io_err::<()>(
+            signed.to_string(),
+            IoError::HttpStatus {
+                status: 500,
+                url: cogzilla_io::redact_http_url(signed),
+            },
+        )
+        .unwrap_err();
+        assert_redacted(&upstream.to_string(), "map_io_err 500");
+
+        // 2. store_get_ranges overflow & fetch failure redact external URI.
+        #[derive(Clone)]
+        struct RefusingByteStore;
+
+        impl ByteStore for RefusingByteStore {
+            async fn get_range(
+                &self,
+                uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<cogzilla_io::RangeResponse, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_suffix(
+                &self,
+                uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                uri: &str,
+                _reqs: &[TileByteReq],
+                _max_concurrency: usize,
+            ) -> Result<Vec<Bytes>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_bytes_capped(
+                &self,
+                uri: &str,
+                _max_bytes: usize,
+            ) -> Result<Bytes, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 500,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+        }
+        impl ZarrByteStore for RefusingByteStore {}
+
+        let store = MemoryByteStore::new();
+        let caches = Arc::new(ZarrCaches::default());
+        let overflow_err = store_get_ranges(&store, &caches, signed, &[(u64::MAX - 2, 10)])
+            .await
+            .unwrap_err();
+        assert_redacted(&overflow_err.to_string(), "store_get_ranges overflow");
+
+        let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, &[(0, 4)])
+            .await
+            .unwrap_err();
+        assert_redacted(&fetch_err.to_string(), "store_get_ranges fetch failure");
+
+        let obj_err = store_get_object(&RefusingByteStore, &caches, signed, 1024)
+            .await
+            .unwrap_err();
+        assert_redacted(&obj_err.to_string(), "store_get_object fetch failure");
+
+        // 3. zarr_fetch_ranges overflow redacts URI in IoError::InvalidUri.
+        let io_overflow = store
+            .zarr_fetch_ranges(signed, &[(u64::MAX - 2, 10)])
+            .await
+            .unwrap_err();
+        assert_redacted(&io_overflow.to_string(), "zarr_fetch_ranges overflow");
+
+        // 4. ByteStoreZarrAdapter Debug output redacts base_uri.
+        let adapter = ByteStoreZarrAdapter::from_url(signed, store, caches).unwrap();
+        let dbg = format!("{adapter:?}");
+        assert_redacted(&dbg, "ByteStoreZarrAdapter Debug");
+
+        // 5. check_external_uri refusal on non-remote URI from remote store redacts query/creds.
+        let local_with_secret = "file://user:secret@localhost/etc/passwd?sig=TOPSECRET";
+        let ext_err = adapter.check_external_uri(local_with_secret).unwrap_err();
+        let ext_msg = ext_err.to_string();
+        assert!(!ext_msg.contains("TOPSECRET"), "check_external_uri leaked query: {ext_msg:?}");
+        assert!(!ext_msg.contains("secret"), "check_external_uri leaked password: {ext_msg:?}");
+
+        // 6. zarr_err_to_tiler_err defense-in-depth redaction.
+        for err in [
+            ZarrError::UpstreamRefused {
+                key: signed.to_string(),
+                status: 403,
+            },
+            ZarrError::UpstreamError {
+                key: signed.to_string(),
+                detail: "truncated".into(),
+            },
+            ZarrError::UpstreamTimeout {
+                key: signed.to_string(),
+                detail: "timed out".into(),
+            },
+            ZarrError::NotFound {
+                key: signed.to_string(),
+            },
+        ] {
+            let tiler_err = zarr_err_to_tiler_err(err);
+            assert_redacted(&tiler_err.to_string(), "zarr_err_to_tiler_err");
+        }
+    }
+}

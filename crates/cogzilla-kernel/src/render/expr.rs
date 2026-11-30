@@ -1,25 +1,19 @@
 //! Fused spectral band-math, SAR RGB, and expression-VM tile renderers.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
-use crate::colormap::{ColormapLut, nodata_index};
 use crate::expr_vm::ExprProgram;
-use crate::jpeg_fast::encode_jpeg_rgba;
-use crate::png_fast::{
-    encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_rgba_row,
-    filter_sub_u8_row,
-};
+use crate::png_fast::{encode_filtered_png, filter_sub_rgba_row};
 use crate::source::BandSource;
-use crate::webp_fast::encode_webp_rgba;
 
+use super::single_band::render_single_from_rows;
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    for_each_pixel_in_row, index_plan, plan_separable_conv_scale, plan_widened_scale, plane_at, rescale_u8,
-    safe_rescale_denom, sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest,
-    widened_plane,
+    coord_plan_scale, empty_tile_bytes, encode_rgba_or_rgb_tail, for_each_pixel_in_row, index_plan,
+    plan_separable_conv_scale, plan_widened_scale, plane_at, rescale_u8, safe_rescale_denom,
+    sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -32,163 +26,25 @@ pub(super) fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
     style: &SingleBandStyle,
     eval_uv: F,
 ) -> Bytes {
-    let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let inv_range = 255.0 / range;
-    let min_val = style.rescale_min;
-
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(N * N * 4);
-            for py in 0..N {
-                for_each_pixel_in_row(plan, py, |_px, u, v| {
-                    out.put_slice(&eval_uv(u, v).to_le_bytes());
-                });
-            }
-            out.freeze()
-        }
-        OutputFormat::Png => {
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let sc = &mut *guard;
-                    let ga_stride = 1 + N * 2;
-                    let ga_total = N * ga_stride;
-                    if sc.img_buf.len() < ga_total {
-                        sc.img_buf.resize(ga_total, 0);
-                    }
-                    if sc.row_buf.len() < N * 2 {
-                        sc.row_buf.resize(N * 2, 0);
-                    }
-                    for py in 0..N {
-                        let row_ga = &mut sc.row_buf[..N * 2];
-                        for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let val = eval_uv(u, v);
-                            let off = px * 2;
-                            if val.is_nan() {
-                                row_ga[off] = 0;
-                                row_ga[off + 1] = 0;
-                            } else {
-                                row_ga[off] = rescale_u8(val, inv_range, min_val);
-                                row_ga[off + 1] = 255;
-                            }
-                        });
-                        filter_sub_ga_row(
-                            row_ga,
-                            &mut sc.img_buf[py * ga_stride..(py + 1) * ga_stride],
-                        );
-                    }
-                    encode_filtered_png(N as u32, N as u32, 4, &sc.img_buf[..ga_total])
-                })
-            } else {
-                let lut: &ColormapLut = style.colormap.lut();
-                let (plte, merged) = build_plte_nodata(lut);
-                SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let sc = &mut *guard;
-                    let stride = 1 + N;
-                    let total = N * stride;
-                    if sc.img_buf.len() < total {
-                        sc.img_buf.resize(total, 0);
-                    }
-                    if sc.row_buf.len() < N {
-                        sc.row_buf.resize(N, 0);
-                    }
-                    for py in 0..N {
-                        let row_idx = &mut sc.row_buf[..N];
-                        for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let val = eval_uv(u, v);
-                            row_idx[px] = if val.is_nan() {
-                                0
-                            } else {
-                                nodata_index(rescale_u8(val, inv_range, min_val), merged)
-                            };
-                        });
-                        filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                    }
-                    encode_indexed_png(
-                        N as u32,
-                        N as u32,
-                        plte,
-                        Some(&[0u8]),
-                        &sc.img_buf[..total],
-                    )
-                })
-            }
-        }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            let lut: &ColormapLut = style.colormap.lut();
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for py in 0..N {
-                    let row_off = py * N * 4;
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let val = eval_uv(u, v);
-                        let px_u32 = if val.is_nan() {
-                            0
-                        } else {
-                            let idx = rescale_u8(val, inv_range, min_val) as usize;
-                            unsafe { *lut.rgba_u32.get_unchecked(idx) }
-                        };
-                        let off = row_off + px * 4;
-                        buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
-                    });
-                }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
-            })
-        }
-    }
+    render_single_from_rows::<N, false>(style, |py, row_f32| {
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            row_f32[px] = eval_uv(u, v);
+        });
+    })
 }
 
 /// Encode a precomputed single-band `N x N` plane (`NaN` = no data, see [`widened_plane`]). A
 /// fully valid PNG is written opaque (grey or indexed without transparency), as the clean
-/// specialised samplers do; everything else goes through [`render_eval_fn`].
+/// specialised samplers do; everything else goes through the non-clean row encoder.
 pub(super) fn render_plane_single<const N: usize>(plane: &[f32], style: &SingleBandStyle) -> Bytes {
+    let copy_row = |py: usize, row_f32: &mut [f32; N]| {
+        row_f32.copy_from_slice(&plane[py * N..(py + 1) * N]);
+    };
     if matches!(style.format, OutputFormat::Png) && !plane.iter().any(|v| v.is_nan()) {
-        let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
-        let min_val = style.rescale_min;
-        let lut: &ColormapLut = style.colormap.lut();
-        let plte = build_plte_opaque(lut);
-        return SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            let stride = 1 + N;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N {
-                sc.row_buf.resize(N, 0);
-            }
-            for py in 0..N {
-                let row_idx = &mut sc.row_buf[..N];
-                for (o, &val) in row_idx.iter_mut().zip(&plane[py * N..(py + 1) * N]) {
-                    *o = rescale_u8(val, inv_range, min_val);
-                }
-                filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total])
-            } else {
-                encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total])
-            }
-        });
+        render_single_from_rows::<N, true>(style, copy_row)
+    } else {
+        render_single_from_rows::<N, false>(style, copy_row)
     }
-    render_eval_fn(&index_plan::<N>(), style, |u, v| plane_at::<N>(plane, u, v))
 }
 
 /// Shared const-generic N-band spectral evaluation dispatcher across all `ResampleMode`s,
@@ -199,7 +55,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
     style: &SingleBandStyle,
     eval: impl Fn([f32; B]) -> f32,
 ) -> Bytes {
-    if srcs.iter().any(|s| s.all_nodata) {
+    if srcs.iter().any(|s| s.all_nodata()) {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
@@ -267,7 +123,7 @@ pub fn render_sar_rgb<const N: usize>(
     srcs: &[BandSource<'_>; 2],
     style: &RgbStyle,
 ) -> Bytes {
-    if srcs[0].all_nodata || srcs[1].all_nodata {
+    if srcs[0].all_nodata() || srcs[1].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
@@ -403,16 +259,7 @@ pub fn render_sar_rgb<const N: usize>(
                     }
                 });
             }
-            match style.format {
-                OutputFormat::Jpeg { quality } => {
-                    encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                }
-                OutputFormat::Webp { quality } => {
-                    encode_webp_rgba(N as u32, N as u32, buf, quality)
-                }
-                OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                _ => unreachable!(),
-            }
+            encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
         }),
     }
 }
@@ -492,7 +339,7 @@ pub fn render_expr_vm<const N: usize>(
 ) -> Bytes {
     if !srcs.is_empty()
         && !prog.contains_where()
-        && srcs.iter().any(|s| s.all_nodata)
+        && srcs.iter().any(|s| s.all_nodata())
     {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
@@ -506,22 +353,23 @@ pub fn render_expr_vm<const N: usize>(
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let all_clean =
         plan.all_in_bounds() && srcs[..nb].iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
-    let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let inv_range = 255.0 / range;
-    let min_val = style.rescale_min;
 
-    let single_bands: Vec<Option<SingleBlockRef<'_>>> =
+    let single_bands: Vec<SingleBlockRef<'_>> =
         if all_clean && matches!(style.resample, ResampleMode::Bilinear | ResampleMode::Nearest) {
-            srcs[..nb].iter().map(SingleBlockRef::from_source).collect()
+            srcs[..nb]
+                .iter()
+                .map(SingleBlockRef::from_source)
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
-    let all_single = !single_bands.is_empty() && single_bands.iter().all(|s| s.is_some());
+    let all_single = !single_bands.is_empty();
     let nearest_x_idxs: Vec<[usize; N]> = if all_single && style.resample == ResampleMode::Nearest {
         if let CoordPlan::Separable1D { u, .. } = plan {
             single_bands
                 .iter()
-                .map(|b| b.unwrap().precompute_nearest_x(u))
+                .map(|b| b.precompute_nearest_x(u))
                 .collect()
         } else {
             Vec::new()
@@ -554,9 +402,7 @@ pub fn render_expr_vm<const N: usize>(
                 {
                     let vy = v[py];
                     for b in 0..nb {
-                        single_bands[b]
-                            .unwrap()
-                            .sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
+                        single_bands[b].sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
                     }
                     return;
                 }
@@ -579,7 +425,7 @@ pub fn render_expr_vm<const N: usize>(
                 {
                     let vy = v[py];
                     for b in 0..nb {
-                        single_bands[b].unwrap().sample_nearest_row_f32(
+                        single_bands[b].sample_nearest_row_f32(
                             &nearest_x_idxs[b],
                             vy,
                             &mut band_rows[b],
@@ -621,7 +467,6 @@ pub fn render_expr_vm<const N: usize>(
 
     let mut band_rows = vec![[0.0f32; N]; nb];
     let mut expr_scratch: Vec<[f32; N]> = Vec::new();
-    let mut out_row = [0.0f32; N];
     let eval_masked_row = |py: usize,
                            band_rows: &[[f32; N]],
                            expr_scratch: &mut Vec<[f32; N]>,
@@ -636,130 +481,10 @@ pub fn render_expr_vm<const N: usize>(
         }
     };
 
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(N * N * 4);
-            for py in 0..N {
-                sample_row(py, &mut band_rows);
-                eval_masked_row(py, &band_rows, &mut expr_scratch, &mut out_row);
-                for &v in &out_row {
-                    out.put_slice(&v.to_le_bytes());
-                }
-            }
-            out.freeze()
-        }
-        OutputFormat::Png => {
-            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let sc = &mut *guard;
-                    let ga_stride = 1 + N * 2;
-                    let ga_total = N * ga_stride;
-                    if sc.img_buf.len() < ga_total {
-                        sc.img_buf.resize(ga_total, 0);
-                    }
-                    if sc.row_buf.len() < N * 2 {
-                        sc.row_buf.resize(N * 2, 0);
-                    }
-                    for py in 0..N {
-                        sample_row(py, &mut band_rows);
-                        eval_masked_row(py, &band_rows, &mut expr_scratch, &mut out_row);
-                        let row_ga = &mut sc.row_buf[..N * 2];
-                        for px in 0..N {
-                            let val = out_row[px];
-                            let off = px * 2;
-                            if val.is_nan() {
-                                row_ga[off] = 0;
-                                row_ga[off + 1] = 0;
-                            } else {
-                                row_ga[off] = rescale_u8(val, inv_range, min_val);
-                                row_ga[off + 1] = 255;
-                            }
-                        }
-                        filter_sub_ga_row(
-                            row_ga,
-                            &mut sc.img_buf[py * ga_stride..(py + 1) * ga_stride],
-                        );
-                    }
-                    encode_filtered_png(N as u32, N as u32, 4, &sc.img_buf[..ga_total])
-                })
-            } else {
-                let lut: &ColormapLut = style.colormap.lut();
-                let (plte, merged) = build_plte_nodata(lut);
-                SCRATCH.with(|cell| {
-                    let mut guard = cell.borrow_mut();
-                    let sc = &mut *guard;
-                    let stride = 1 + N;
-                    let total = N * stride;
-                    if sc.img_buf.len() < total {
-                        sc.img_buf.resize(total, 0);
-                    }
-                    if sc.row_buf.len() < N {
-                        sc.row_buf.resize(N, 0);
-                    }
-                    for py in 0..N {
-                        sample_row(py, &mut band_rows);
-                        eval_masked_row(py, &band_rows, &mut expr_scratch, &mut out_row);
-                        let row_idx = &mut sc.row_buf[..N];
-                        for px in 0..N {
-                            let val = out_row[px];
-                            row_idx[px] = if val.is_nan() {
-                                0
-                            } else {
-                                nodata_index(rescale_u8(val, inv_range, min_val), merged)
-                            };
-                        }
-                        filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                    }
-                    encode_indexed_png(
-                        N as u32,
-                        N as u32,
-                        plte,
-                        Some(&[0u8]),
-                        &sc.img_buf[..total],
-                    )
-                })
-            }
-        }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            let lut: &ColormapLut = style.colormap.lut();
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for py in 0..N {
-                    sample_row(py, &mut band_rows);
-                    eval_masked_row(py, &band_rows, &mut expr_scratch, &mut out_row);
-                    let row_off = py * N * 4;
-                    for px in 0..N {
-                        let val = out_row[px];
-                        let px_u32 = if val.is_nan() {
-                            0
-                        } else {
-                            let idx = rescale_u8(val, inv_range, min_val) as usize;
-                            unsafe { *lut.rgba_u32.get_unchecked(idx) }
-                        };
-                        let off = row_off + px * 4;
-                        buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
-                    }
-                }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
-            })
-        }
-    }
+    render_single_from_rows::<N, false>(style, |py, out_row| {
+        sample_row(py, &mut band_rows);
+        eval_masked_row(py, &band_rows, &mut expr_scratch, out_row);
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

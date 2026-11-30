@@ -6,7 +6,7 @@ use pco::data_types::{Number, NumberType};
 use pco::standalone::{DecompressorItem, FileDecompressor};
 use serde_json::Value;
 
-use crate::codecs::MAX_DECODED_CHUNK_BYTES;
+use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::{Endianness, SampleType, ZarrError, parse_codec_dtype};
 
 /// Platform native byte order.
@@ -17,76 +17,6 @@ pub(crate) const fn native_endian() -> Endianness {
     } else {
         Endianness::Little
     }
-}
-
-/// Convert IEEE 754 binary16 bits to `f32`.
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x03FF) as u32;
-    let f_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
-}
-
-/// Round an `f64` directly to IEEE 754 binary16 (round-to-nearest-even, no double rounding).
-pub(crate) fn f64_to_f16_bits(v: f64) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 63) as u16) << 15;
-    let exp64 = ((bits >> 52) & 0x7FF) as i32;
-    let mant64 = bits & 0x000F_FFFF_FFFF_FFFF;
-
-    if exp64 == 0x7FF {
-        if mant64 == 0 {
-            return sign | 0x7C00;
-        }
-        let payload = ((mant64 >> 42) as u16).max(1);
-        return sign | 0x7E00 | payload;
-    }
-    if exp64 == 0 {
-        return sign;
-    }
-
-    let unbiased = exp64 - 1023;
-    if unbiased > 15 {
-        return sign | 0x7C00;
-    }
-    if unbiased >= -14 {
-        let exp16 = (unbiased + 15) as u16;
-        let mant10 = (mant64 >> 42) as u16;
-        let rem = mant64 & ((1u64 << 42) - 1);
-        let halfway = 1u64 << 41;
-        let round_up = rem > halfway || (rem == halfway && (mant10 & 1) != 0);
-        let val16 = ((exp16 << 10) | mant10) + u16::from(round_up);
-        return sign | val16;
-    }
-    if unbiased >= -25 {
-        let sig53 = (1u64 << 52) | mant64;
-        let shift = (28 - unbiased) as u32;
-        let mant10 = (sig53 >> shift) as u16;
-        let rem = sig53 & ((1u64 << shift) - 1);
-        let halfway = 1u64 << (shift - 1);
-        let round_up = rem > halfway || (rem == halfway && (mant10 & 1) != 0);
-        let val16 = mant10 + u16::from(round_up);
-        return sign | val16;
-    }
-    sign
 }
 
 fn codec_err(codec: &str, chunk_key: &str, detail: impl Into<String>) -> ZarrError {
@@ -382,7 +312,7 @@ impl Scalar {
         match self {
             Self::I64(v) => v,
             Self::U64(v) => v as i64,
-            Self::F16(bits) => f16_to_f32(bits) as i64,
+            Self::F16(bits) => f16::from_bits(bits).to_f32() as i64,
             Self::F32(v) => v as i64,
             Self::F64(v) => v as i64,
         }
@@ -393,7 +323,7 @@ impl Scalar {
         match self {
             Self::I64(v) => v as u64,
             Self::U64(v) => v,
-            Self::F16(bits) => f16_to_f32(bits) as u64,
+            Self::F16(bits) => f16::from_bits(bits).to_f32() as u64,
             Self::F32(v) => v as u64,
             Self::F64(v) => v as u64,
         }
@@ -404,7 +334,7 @@ impl Scalar {
         match self {
             Self::I64(v) => v as f32,
             Self::U64(v) => v as f32,
-            Self::F16(bits) => f16_to_f32(bits),
+            Self::F16(bits) => f16::from_bits(bits).to_f32(),
             Self::F32(v) => v,
             Self::F64(v) => v as f32,
         }
@@ -415,7 +345,7 @@ impl Scalar {
         match self {
             Self::I64(v) => v as f64,
             Self::U64(v) => v as f64,
-            Self::F16(bits) => f16_to_f32(bits) as f64,
+            Self::F16(bits) => f16::from_bits(bits).to_f64(),
             Self::F32(v) => v as f64,
             Self::F64(v) => v,
         }
@@ -425,7 +355,7 @@ impl Scalar {
     fn as_f16_bits(self) -> u16 {
         match self {
             Self::F16(bits) => bits,
-            other => f64_to_f16_bits(other.as_f64()),
+            other => f16::from_f64(other.as_f64()).to_bits(),
         }
     }
 }
@@ -572,12 +502,12 @@ pub(crate) fn decode_fixedscaleoffset(
 
     match in_dtype {
         SampleType::Float16 => {
-            let s16 = f16_to_f32(f64_to_f16_bits(scale));
-            let o16 = f16_to_f32(f64_to_f16_bits(offset));
+            let s16 = f16::from_f64(scale).to_f32();
+            let o16 = f16::from_f64(offset).to_f32();
             for chunk in src.chunks_exact(in_bps) {
-                let x = f16_to_f32(read_u16(chunk, in_endian));
-                let q1 = f16_to_f32(f64_to_f16_bits((x / s16) as f64));
-                let q2 = f64_to_f16_bits((q1 + o16) as f64);
+                let x = f16::from_bits(read_u16(chunk, in_endian)).to_f32();
+                let q1 = f16::from_f64((x / s16) as f64).to_f32();
+                let q2 = f16::from_f64((q1 + o16) as f64).to_bits();
                 write_scalar_ne(&mut out, out_dtype, Scalar::F16(q2));
             }
         }
@@ -639,9 +569,9 @@ pub(crate) fn decode_delta(
             let mut acc: f32 = 0.0;
             for chunk in src.chunks_exact(in_bps) {
                 let x = read_scalar(chunk, in_dtype, in_endian).as_f32();
-                let bits = f64_to_f16_bits((acc + x) as f64);
-                acc = f16_to_f32(bits);
-                out.extend_from_slice(&bits.to_ne_bytes());
+                let f = f16::from_f64((acc + x) as f64);
+                acc = f.to_f32();
+                out.extend_from_slice(&f.to_bits().to_ne_bytes());
             }
         }
         SampleType::Float32 => {

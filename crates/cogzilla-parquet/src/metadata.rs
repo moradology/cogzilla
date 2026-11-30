@@ -49,6 +49,16 @@ pub enum CompressionCodec {
 }
 
 impl CompressionCodec {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncompressed => "uncompressed",
+            Self::Snappy => "snappy",
+            Self::Gzip => "gzip",
+            Self::Brotli => "brotli",
+            Self::Zstd => "zstd",
+        }
+    }
+
     fn from_i32(v: i32) -> Result<Self, ParquetError> {
         match v {
             0 => Ok(Self::Uncompressed),
@@ -58,6 +68,29 @@ impl CompressionCodec {
             6 => Ok(Self::Zstd),
             other => Err(ParquetError::Unsupported(format!(
                 "Parquet compression codec {other}"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for CompressionCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CompressionCodec {
+    type Err = ParquetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "uncompressed" | "none" => Ok(Self::Uncompressed),
+            "snappy" => Ok(Self::Snappy),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" => Ok(Self::Brotli),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(ParquetError::Unsupported(format!(
+                "unknown Parquet compression codec '{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd)"
             ))),
         }
     }
@@ -390,6 +423,44 @@ impl FileMetaData {
         })
     }
 
+    fn leaf_by_name(&self, name: &str) -> Option<&LeafColumn> {
+        if let Some(leaf) = self.leaf_by_path(&[name]) {
+            return Some(leaf);
+        }
+        if name.contains('.') {
+            let parts: Vec<&str> = name.split('.').collect();
+            return self.leaf_by_path(&parts);
+        }
+        None
+    }
+
+    /// Look up the [`ColumnMetaData`] for column `name` in row group `rg_idx`.
+    ///
+    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
+    /// paths (e.g. `"bbox.xmin"`). Returns `None` if `rg_idx` is out of range, no leaf matches
+    /// `name`, or the column chunk has no inline `ColumnMetaData`.
+    pub fn column_meta_by_name(&self, rg_idx: usize, name: &str) -> Option<&ColumnMetaData> {
+        let leaf = self.leaf_by_name(name)?;
+        self.row_groups
+            .get(rg_idx)?
+            .columns
+            .get(leaf.leaf_index)?
+            .meta_data
+            .as_ref()
+    }
+
+    /// Return the `[start, end)` byte range needed to read all pages (dictionary + data) of
+    /// column `name` in row group `rg_idx`.
+    ///
+    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
+    /// paths (e.g. `"bbox.xmin"`). Returns `None` if the row group or column is missing or its
+    /// offset/length metadata is invalid.
+    pub fn column_byte_range(&self, rg_idx: usize, name: &str) -> Option<(u64, u64)> {
+        self.column_meta_by_name(rg_idx, name)?
+            .byte_range(u64::MAX)
+            .ok()
+    }
+
     /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring `FileMetaData.column_orders`
     /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
     /// `Undefined` when `column_orders` was omitted by the writer.
@@ -415,6 +486,7 @@ impl FileMetaData {
 }
 
 /// Outcome of inspecting a suffix tail of a Parquet file.
+#[derive(Debug)]
 pub enum FooterParse {
     Complete(FileMetaData),
     NeedBytes { offset: u64, length: u64 },
@@ -435,11 +507,10 @@ pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse
             "missing trailing PAR1 magic bytes".into(),
         ));
     }
-    let meta_len = u32::from_le_bytes(
-        tail[tail.len() - 8..tail.len() - 4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
+    let len_bytes: [u8; 4] = tail[tail.len() - 8..tail.len() - 4]
+        .try_into()
+        .map_err(|_| ParquetError::Format("Parquet tail buffer < 8 bytes".into()))?;
+    let meta_len = u32::from_le_bytes(len_bytes) as usize;
     if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
         return Err(ParquetError::Format(format!(
             "invalid Parquet footer length {meta_len} bytes"
@@ -996,8 +1067,8 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
             }
             (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
-            (5, CompactType::Struct) => data_hdr = Some(read_data_page_header(&mut r)?),
-            (7, CompactType::Struct) => dict_hdr = Some(read_dict_page_header(&mut r)?),
+            (5, CompactType::Struct) => data_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
+            (7, CompactType::Struct) => dict_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
             (8, CompactType::Struct) => v2_hdr = Some(read_data_page_header_v2(&mut r)?),
             (_, w) => r.skip_value(w)?,
         }
@@ -1042,21 +1113,9 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
     ))
 }
 
-fn read_data_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
-    let mut last = 0i16;
-    let mut num_values = 0i32;
-    let mut encoding = Encoding::Plain;
-    while let Some((fid, wire)) = r.read_field_header(&mut last)? {
-        match (fid, wire) {
-            (1, CompactType::I32) => num_values = r.read_i32()?,
-            (2, CompactType::I32) => encoding = Encoding::from_i32(r.read_i32()?)?,
-            (_, w) => r.skip_value(w)?,
-        }
-    }
-    Ok((num_values.max(0) as usize, encoding))
-}
-
-fn read_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
+/// Both `DataPageHeader` and `DictionaryPageHeader` carry `(1: num_values, 2: encoding)` as their
+/// first two i32 fields; all other fields are skipped.
+fn read_v1_or_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
     let mut last = 0i16;
     let mut num_values = 0i32;
     let mut encoding = Encoding::Plain;
@@ -1095,4 +1154,25 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
         rep_levels_byte_len: rep_len.max(0) as usize,
         is_compressed,
     })
+}
+
+#[cfg(test)]
+mod compression_codec_tests {
+    use super::*;
+
+    #[test]
+    fn compression_codec_display_and_from_str_roundtrip() {
+        for c in [
+            CompressionCodec::Uncompressed,
+            CompressionCodec::Snappy,
+            CompressionCodec::Gzip,
+            CompressionCodec::Brotli,
+            CompressionCodec::Zstd,
+        ] {
+            assert_eq!(c.to_string().parse::<CompressionCodec>().unwrap(), c);
+        }
+        assert_eq!("none".parse::<CompressionCodec>().unwrap(), CompressionCodec::Uncompressed);
+        let err = "lz4".parse::<CompressionCodec>().unwrap_err();
+        assert!(err.to_string().contains("zstd"));
+    }
 }

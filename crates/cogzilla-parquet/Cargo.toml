@@ -2,13 +2,23 @@
 name = "cogzilla-parquet"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Minimal pure-Rust ranged Apache Parquet reader for Kerchunk reference stores and STAC-GeoParquet catalogs"
+
+[features]
+test-util = []
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }
 
 [lints]
 workspace = true

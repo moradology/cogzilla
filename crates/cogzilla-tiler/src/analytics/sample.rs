@@ -1,0 +1,678 @@
+//! Multi-COG, STAC, Mosaic, and Zarr batch point/profile sampling orchestration.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
+use cogzilla_kernel::pixel_selection::{Fold, Selection};
+use cogzilla_kernel::point_expr::Program as PointProgram;
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::ResampleMode;
+use cogzilla_proj::CrsModel;
+use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
+use futures_util::future::try_join_all;
+
+use crate::block_store::CogBlockStore;
+use crate::cog::TilerContext;
+use crate::error::{TilerError, asset_fetch_error};
+use crate::ortho::OrthoOptions;
+use crate::point_batch::{
+    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
+    sample_zarr_points,
+};
+use crate::profile::{DiscretizedProfile, select_cog_profile_ifd};
+
+use super::parse::{
+    apply_batch_expression, build_points_response_json, build_profile_response_json,
+    expression_parts, names_in_expression, parse_points_body, select_matrix_bands,
+};
+
+/// Sample one or more COGs at `lonlat_pts`, applying `expr_raw` or `bidx` selection.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_cog_matrix<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cogs: Vec<Arc<OpenedCog>>,
+    lonlat_pts: &[(f64, f64)],
+    bidx: &[u16],
+    expr_raw: Option<&str>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+    max_batch_blocks: usize,
+    ortho: &OrthoOptions,
+    ds_m: Option<f64>,
+) -> Result<SampledPointMatrix, TilerError> {
+    if cogs.len() == 1 {
+        let band_sel = (expr_raw.is_none() && !bidx.is_empty()).then_some(bidx);
+        let ifd_idx = match ds_m {
+            Some(d) if d > 0.0 => {
+                let crs = tiler.get_or_build_crs(&cogs[0])?;
+                select_cog_profile_ifd(&cogs[0], &crs, d)
+            }
+            _ => 0,
+        };
+        let mut mat = sample_cog_points_at_ifd_with_ortho(
+            tiler,
+            &cogs[0],
+            ifd_idx,
+            lonlat_pts,
+            band_sel,
+            resample,
+            unscale,
+            nodata,
+            max_batch_blocks,
+            ortho,
+        )
+        .await?;
+        if expr_raw.is_some() {
+            mat = apply_batch_expression(mat, expr_raw)?;
+        }
+        Ok(mat)
+    } else {
+        let n = cogs.len();
+        let futs = cogs.into_iter().map(|cog| async move {
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = tiler.get_or_build_crs(&cog)?;
+                    select_cog_profile_ifd(&cog, &crs, d)
+                }
+                _ => 0,
+            };
+            sample_cog_points_at_ifd_with_ortho(
+                tiler,
+                &cog,
+                ifd_idx,
+                lonlat_pts,
+                None,
+                resample,
+                unscale,
+                nodata,
+                max_batch_blocks,
+                ortho,
+            )
+            .await
+        });
+        let ordered = try_join_all(futs).await?;
+        let mut rows: Vec<Vec<f64>> = vec![vec![f64::NAN; n]; lonlat_pts.len()];
+        let mut total_blocks = 0usize;
+        let mut max_in_bounds = 0usize;
+        for (idx, mat) in ordered.into_iter().enumerate() {
+            total_blocks += mat.blocks_fetched;
+            max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
+            for (r_i, src_row) in mat.rows.iter().enumerate() {
+                if let Some(&v) = src_row.first() {
+                    rows[r_i][idx] = v;
+                }
+            }
+        }
+        let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
+        let mut mat = SampledPointMatrix {
+            band_names: names.clone(),
+            band_descriptions: names,
+            rows,
+            blocks_fetched: total_blocks,
+            in_bounds_points: max_in_bounds,
+        };
+        if expr_raw.is_some() {
+            mat = apply_batch_expression(mat, expr_raw)?;
+        } else if !bidx.is_empty() {
+            mat = select_matrix_bands(mat, bidx)?;
+        }
+        Ok(mat)
+    }
+}
+
+/// Options for [`sample_stac_matrix`].
+#[derive(Debug, Clone)]
+pub struct StacSampleOpts<'a> {
+    pub stac_prefix: &'a str,
+    pub entry_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
+    pub expr_raw: Option<&'a str>,
+    pub bidx: &'a [u16],
+    pub asset_as_band: bool,
+    pub unscale: bool,
+    pub nodata: Option<f32>,
+    pub max_batch_blocks: usize,
+    pub ortho: OrthoOptions,
+}
+
+/// Sample a single-epoch STAC item's resolved COG assets at `lonlat_pts`.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_stac_matrix<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    opts: StacSampleOpts<'_>,
+    names: Vec<String>,
+    cogs: Vec<Arc<OpenedCog>>,
+    rewritten_expr: Option<String>,
+    lonlat_pts: &[(f64, f64)],
+    resample: ResampleMode,
+    ds_m: Option<f64>,
+) -> Result<SampledPointMatrix, TilerError> {
+    let entry_opts = opts.entry_opts;
+    let named = opts.stac_prefix == "stac"
+        && names.len() > 1
+        && opts.expr_raw.is_some_and(|expr| names_in_expression(expr, &names));
+    if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
+        return Err(TilerError::BadRequest(
+            "an expression over the results of the assets' own band math takes b1..bn, not asset names".into(),
+        ));
+    }
+
+    let single_pick: Option<Vec<u16>> = match entry_opts.as_slice() {
+        [(None, Some(sel))] if rewritten_expr.is_some() => Some(sel.clone()),
+        _ => None,
+    };
+    let single_asset_expr = names.len() == 1
+        && rewritten_expr.is_some()
+        && (single_pick.is_some()
+            || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
+
+    let n_assets = names.len();
+    let futs = cogs.into_iter().enumerate().map(|(idx, cog)| {
+        let sel = if !single_asset_expr { entry_opts[idx].1.clone() } else { None };
+        let ortho_ref = &opts.ortho;
+        let unscale = opts.unscale;
+        let nodata = opts.nodata;
+        let max_blocks = opts.max_batch_blocks;
+        async move {
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = tiler.get_or_build_crs(&cog)?;
+                    select_cog_profile_ifd(&cog, &crs, d)
+                }
+                _ => 0,
+            };
+            sample_cog_points_at_ifd_with_ortho(
+                tiler,
+                &cog,
+                ifd_idx,
+                lonlat_pts,
+                sel.as_deref(),
+                resample,
+                unscale,
+                nodata,
+                max_blocks,
+                ortho_ref,
+            )
+            .await
+        }
+    });
+    let ordered = try_join_all(futs).await?;
+
+    let n_pts = lonlat_pts.len();
+    let mut stack_rows: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+    let mut stack_descs: Vec<String> = Vec::new();
+    let mut stacked_bands: Vec<Vec<u16>> = Vec::with_capacity(n_assets);
+    let mut total_blocks = 0usize;
+    let mut max_in_bounds = 0usize;
+
+    for ((name, mat), (own, sel)) in names.iter().zip(ordered).zip(&entry_opts) {
+        total_blocks += mat.blocks_fetched;
+        max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
+        let mut on_stack = Vec::new();
+        let nb = mat.band_names.len();
+        if opts.asset_as_band {
+            let gives = match (own.as_deref(), sel.as_deref()) {
+                (Some(own), _) => expression_parts(own).count(),
+                (None, Some(sel)) => sel.len(),
+                (None, None) => nb,
+            };
+            if gives > 1 {
+                return Err(TilerError::BadRequest(format!(
+                    "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
+                )));
+            }
+        }
+        if !single_asset_expr && let Some(own_expr) = own.as_deref() {
+            let prog = PointProgram::parse(own_expr, nb).map_err(TilerError::BadRequest)?;
+            for (r_i, row) in mat.rows.iter().enumerate() {
+                for part in 0..prog.len() {
+                    stack_rows[r_i].push(prog.eval(part, row));
+                }
+            }
+            for part_str in expression_parts(own_expr) {
+                stack_descs.push(format!("{name}_{part_str}"));
+                on_stack.push(0);
+            }
+        } else {
+            let keep_cols: usize =
+                if opts.asset_as_band && single_pick.is_none() { nb.min(1) } else { nb };
+            for c in 0..keep_cols {
+                let desc = if opts.asset_as_band {
+                    name.clone()
+                } else if let Some(sel) = sel.as_deref()
+                    && !single_asset_expr
+                {
+                    format!("{name}_b{}", sel[c])
+                } else {
+                    format!("{name}_b{}", c + 1)
+                };
+                stack_descs.push(desc);
+                let orig_b = if let Some(sel) = sel.as_deref()
+                    && !single_asset_expr
+                {
+                    sel[c]
+                } else {
+                    (c + 1) as u16
+                };
+                on_stack.push(orig_b);
+            }
+            for (r_i, row) in mat.rows.iter().enumerate() {
+                stack_rows[r_i].extend_from_slice(&row[..keep_cols]);
+            }
+        }
+        stacked_bands.push(on_stack);
+    }
+
+    let effective_expr = match opts.expr_raw {
+        Some(expr) if named => {
+            let mut at = 0usize;
+            let offsets: Vec<usize> = stacked_bands
+                .iter()
+                .map(|b| {
+                    let first = at;
+                    at += b.len();
+                    first
+                })
+                .collect();
+            Some(crate::stac::item::rewrite_stac_expr_to(expr, &names, |asset, name, band| {
+                let place = match band {
+                    None => Some(0),
+                    Some(k) => {
+                        stacked_bands[asset - 1].iter().position(|&b| usize::from(b) == k)
+                    }
+                };
+                place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
+                    TilerError::BadRequest(format!(
+                        "band {} of asset '{name}' is not read",
+                        band.unwrap_or(0)
+                    ))
+                })
+            })?)
+        }
+        _ => rewritten_expr,
+    };
+
+    let stack_names: Vec<String> = (1..=stack_descs.len()).map(|i| format!("b{i}")).collect();
+    let mut matrix = SampledPointMatrix {
+        band_names: stack_names,
+        band_descriptions: stack_descs,
+        rows: stack_rows,
+        blocks_fetched: total_blocks,
+        in_bounds_points: max_in_bounds,
+    };
+
+    if let Some(ref expr_str) = effective_expr {
+        if let Some(sel) = single_pick {
+            matrix = select_matrix_bands(matrix, &sel)?;
+        }
+        matrix = apply_batch_expression(matrix, Some(expr_str))?;
+    } else if !opts.bidx.is_empty() && entry_opts.iter().all(|(o, s)| o.is_none() && s.is_none()) {
+        matrix = select_matrix_bands(matrix, opts.bidx)?;
+    }
+    Ok(matrix)
+}
+
+/// Options for [`sample_mosaic_matrix`].
+#[derive(Debug, Clone)]
+pub struct MosaicSampleOpts<'a> {
+    pub assets: &'a [String],
+    pub bidx: &'a [u16],
+    pub expr_raw: Option<&'a str>,
+    pub pixel_selection: Selection,
+    pub coord_crs_3857: bool,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub max_batch_blocks: usize,
+    pub ortho: OrthoOptions,
+}
+
+/// Group coordinates per intersecting mosaic scene, sample each asset once in Morton block order,
+/// and fold overlapping scenes with `opts.pixel_selection`.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_mosaic_matrix<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    opts: MosaicSampleOpts<'_>,
+    catalog: &dyn SceneCatalog,
+    build_query: impl Fn([f64; 4]) -> CatalogQuery,
+    with_nodata: impl Fn(&Arc<OpenedCog>, Option<f64>) -> Arc<OpenedCog>,
+    lonlat_pts: &[(f64, f64)],
+    raw_3857_coords: Option<&[[f64; 2]]>,
+    resample: ResampleMode,
+    ds_m: Option<f64>,
+) -> Result<SampledPointMatrix, TilerError> {
+    let n_pts = lonlat_pts.len();
+    let allow_flat_fallback = !catalog.supports_named_assets();
+    let mut asset_point_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut asset_seen_pts: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut point_scene_order: Vec<Vec<Vec<String>>> = vec![Vec::new(); n_pts];
+    let mut ordered_assets: Vec<String> = Vec::new();
+    let mut seen_assets: HashSet<String> = HashSet::new();
+
+    for (idx, &(lon, lat)) in lonlat_pts.iter().enumerate() {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
+            continue;
+        }
+        let (mx, my) = if let Some(raw_3857) = raw_3857_coords
+            && opts.coord_crs_3857
+        {
+            (raw_3857[idx][0], raw_3857[idx][1])
+        } else {
+            cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat)
+        };
+        let q = build_query([mx, my, mx, my]);
+        let scenes = catalog.query_scenes_3857_async(&q).await.map_err(|err| match err {
+            cogzilla_catalog::CatalogError::Io(e) => TilerError::Io(e),
+            cogzilla_catalog::CatalogError::NotFound(m) => TilerError::NotFound(m),
+            other => TilerError::BadRequest(other.to_string()),
+        })?;
+        let mut kept_scenes = 0usize;
+        for scene in scenes {
+            let Some(hrefs) = scene.resolve_hrefs(opts.assets, allow_flat_fallback) else {
+                continue;
+            };
+            if hrefs.is_empty() {
+                continue;
+            }
+            for asset_url in &hrefs {
+                if seen_assets.insert(asset_url.clone()) {
+                    ordered_assets.push(asset_url.clone());
+                }
+                if asset_seen_pts.entry(asset_url.clone()).or_default().insert(idx) {
+                    asset_point_indices.entry(asset_url.clone()).or_default().push(idx);
+                }
+            }
+            point_scene_order[idx].push(hrefs);
+            kept_scenes += 1;
+            if kept_scenes >= 16 {
+                break;
+            }
+        }
+    }
+
+    if ordered_assets.is_empty() {
+        let mut empty = SampledPointMatrix::empty(vec!["b1".into()], vec!["b1".into()], n_pts);
+        if opts.pixel_selection == Selection::Count {
+            empty.rows = vec![vec![0.0]; n_pts];
+        }
+        return Ok(empty);
+    }
+
+    let is_multi_asset_scene = point_scene_order.iter().flatten().any(|scene| scene.len() > 1);
+    let single_band_slice = [1u16];
+    let band_sel = if is_multi_asset_scene {
+        Some(single_band_slice.as_slice())
+    } else if opts.expr_raw.is_none() && !opts.bidx.is_empty() {
+        Some(opts.bidx)
+    } else {
+        None
+    };
+    let mut asset_samples: HashMap<String, SampledPointMatrix> = HashMap::new();
+    let mut total_blocks = 0usize;
+    let mut max_in_bounds = 0usize;
+    let mut last_open_err: Option<TilerError> = None;
+    let mut opened_any = false;
+    let mut ref_names: Option<(Vec<String>, Vec<String>)> = None;
+
+    let with_nodata_ref = &with_nodata;
+    let ortho_ref = &opts.ortho;
+    let unscale = opts.unscale;
+    let nodata = opts.nodata;
+    let max_blocks = opts.max_batch_blocks;
+
+    let futs = ordered_assets.into_iter().map(|asset_url| {
+        let sub_pts: Vec<(f64, f64)> = asset_point_indices[&asset_url]
+            .iter()
+            .map(|&i| lonlat_pts[i])
+            .collect();
+        async move {
+            let cog = match tiler
+                .open_cog(&asset_url)
+                .await
+                .map(|c| with_nodata_ref(&c, nodata))
+            {
+                Ok(c) => c,
+                Err(TilerError::Io(e)) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(TilerError::Io(e)) => {
+                    return Ok((asset_url.clone(), Err(asset_fetch_error(&asset_url, e))));
+                }
+                Err(e) => return Ok((asset_url, Err(e))),
+            };
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = tiler.get_or_build_crs(&cog)?;
+                    select_cog_profile_ifd(&cog, &crs, d)
+                }
+                _ => 0,
+            };
+            let mat = sample_cog_points_at_ifd_with_ortho(
+                tiler,
+                &cog,
+                ifd_idx,
+                &sub_pts,
+                band_sel,
+                resample,
+                unscale,
+                None,
+                max_blocks,
+                ortho_ref,
+            )
+            .await?;
+            Ok((asset_url, Ok(mat)))
+        }
+    });
+    let sampled_assets = try_join_all(futs).await?;
+
+    for (asset_url, res) in sampled_assets {
+        match res {
+            Ok(mat) => {
+                opened_any = true;
+                total_blocks += mat.blocks_fetched;
+                max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
+                if !is_multi_asset_scene && ref_names.is_none() {
+                    ref_names = Some((mat.band_names.clone(), mat.band_descriptions.clone()));
+                }
+                asset_samples.insert(asset_url, mat);
+            }
+            Err(e) => {
+                last_open_err = Some(e);
+            }
+        }
+    }
+
+    if !opened_any
+        && let Some(err) = last_open_err
+    {
+        return Err(err);
+    }
+
+    let (mut band_names, mut band_descriptions) = if is_multi_asset_scene {
+        let n_assets = opts
+            .assets
+            .len()
+            .max(point_scene_order.iter().flatten().map(Vec::len).max().unwrap_or(1));
+        let bnames: Vec<String> = (1..=n_assets).map(|i| format!("b{i}")).collect();
+        let bdescs: Vec<String> = (0..n_assets)
+            .map(|i| opts.assets.get(i).cloned().unwrap_or_else(|| format!("b{}", i + 1)))
+            .collect();
+        (bnames, bdescs)
+    } else {
+        ref_names.unwrap_or_else(|| (vec!["b1".into()], vec!["b1".into()]))
+    };
+    let raw_nb = band_names.len().max(1);
+    if opts.pixel_selection.by_last_band() && raw_nb < 2 {
+        return Err(TilerError::BadRequest(
+            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
+        ));
+    }
+
+    let mut scene_local_pos: HashMap<String, HashMap<usize, usize>> = HashMap::new();
+    for (url, idxs) in &asset_point_indices {
+        let mut m = HashMap::with_capacity(idxs.len());
+        for (slot, &pt_i) in idxs.iter().enumerate() {
+            m.insert(pt_i, slot);
+        }
+        scene_local_pos.insert(url.clone(), m);
+    }
+
+    let out_nb = if opts.pixel_selection == Selection::Count {
+        band_names = vec!["count".into()];
+        band_descriptions = vec!["count".into()];
+        1
+    } else if opts.pixel_selection.by_last_band() {
+        band_names.truncate(raw_nb - 1);
+        band_descriptions.truncate(raw_nb - 1);
+        raw_nb - 1
+    } else {
+        raw_nb
+    };
+
+    let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
+    for (pt_i, scenes) in point_scene_order.iter().enumerate() {
+        let mut fold = Fold::<f64>::new(opts.pixel_selection, raw_nb, 1, false);
+        if let Some(nd) = opts.nodata {
+            fold = fold.absent_as(nd);
+        }
+        for scene_hrefs in scenes {
+            if scene_hrefs.len() == 1 {
+                let url = &scene_hrefs[0];
+                if let Some(mat) = asset_samples.get(url)
+                    && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
+                {
+                    let row = &mat.rows[local_i];
+                    if row.len() == raw_nb {
+                        fold.add(row.iter().copied());
+                        if fold.is_done() {
+                            break;
+                        }
+                    }
+                }
+            } else if scene_hrefs.len() == raw_nb {
+                let mut stacked = Vec::with_capacity(raw_nb);
+                let mut ok = true;
+                for url in scene_hrefs {
+                    if let Some(mat) = asset_samples.get(url)
+                        && let Some(&local_i) =
+                            scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
+                        && let Some(&v) = mat.rows[local_i].first()
+                    {
+                        stacked.push(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && stacked.len() == raw_nb {
+                    fold.add(stacked.into_iter());
+                    if fold.is_done() {
+                        break;
+                    }
+                }
+            }
+        }
+        let folded = match fold.finish() {
+            Some(sel) => sel.values,
+            None => {
+                if opts.pixel_selection == Selection::Count {
+                    vec![0.0]
+                } else {
+                    vec![f64::NAN; out_nb]
+                }
+            }
+        };
+        out_rows.push(folded);
+    }
+
+    let mut matrix = SampledPointMatrix {
+        band_names,
+        band_descriptions,
+        rows: out_rows,
+        blocks_fetched: total_blocks,
+        in_bounds_points: max_in_bounds,
+    };
+    if opts.expr_raw.is_some() {
+        matrix = apply_batch_expression(matrix, opts.expr_raw)?;
+    }
+    Ok(matrix)
+}
+
+/// Sample Zarr batch points and build the JSON response object.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_zarr_points_json(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    band_idx: Option<u64>,
+    coord_crs: Option<&CrsModel>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+    expression: Option<&str>,
+    body_bytes: &[u8],
+    max_batch_points: usize,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+) -> Result<serde_json::Value, TilerError> {
+    let (raw_coords, body_crs) = parse_points_body(body_bytes, max_batch_points)?;
+    let eff_crs = coord_crs.or(body_crs.as_ref());
+    let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, max_batch_points)?;
+    let mat = sample_zarr_points(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        band_idx,
+        &lonlat_pts,
+        resample,
+        unscale,
+        nodata,
+        max_batch_blocks,
+    )
+    .await
+    .map_err(map_zarr_err)?;
+    let mat = apply_batch_expression(mat, expression)?;
+    Ok(build_points_response_json(&raw_coords, &mat))
+}
+
+/// Complete Zarr profile sampling and build the JSON response object.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_zarr_profile_json(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    x_axis: usize,
+    y_axis: usize,
+    geo: &ZarrGeo,
+    band_idx: Option<u64>,
+    prof: &DiscretizedProfile,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+    expression: Option<&str>,
+    max_batch_blocks: usize,
+    map_zarr_err: impl FnOnce(cogzilla_zarr::ZarrError) -> TilerError,
+) -> Result<serde_json::Value, TilerError> {
+    let mat = sample_zarr_points(
+        store,
+        array_prefix,
+        meta,
+        x_axis,
+        y_axis,
+        geo,
+        band_idx,
+        &prof.lonlat_pts,
+        resample,
+        unscale,
+        nodata,
+        max_batch_blocks,
+    )
+    .await
+    .map_err(map_zarr_err)?;
+    let mat = apply_batch_expression(mat, expression)?;
+    build_profile_response_json(prof, &mat)
+}

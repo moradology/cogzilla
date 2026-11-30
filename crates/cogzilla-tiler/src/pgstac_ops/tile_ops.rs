@@ -1,0 +1,429 @@
+//! Core WebMercator mosaic tile rendering pipeline for pgSTAC routes.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
+use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
+use cogzilla_raster::SampleType;
+
+use crate::cog::{BandRequest, TileRequest, TilerContext};
+use crate::error::TilerError;
+use crate::array_type::wider_type;
+use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
+
+use super::encoding::{
+    MapAfterFormula, MosaicColormap, as_geotiff, encode_picture, npy_array, one_grey_band,
+    rescale_byte,
+};
+use super::planes::{Look, PlanesTile, Window};
+use super::warp_math::{
+    AssetSpec, engine_gathers_too_little, f32s, fold_within_limits,
+};
+
+/// Parameters for [`render_web_mercator_mosaic_tile`].
+#[derive(Debug)]
+pub struct WebMercatorTileParams<'a> {
+    pub scenes: &'a [Vec<String>],
+    pub specs: &'a [AssetSpec],
+    pub tile: TileCoord,
+    pub dim: u32,
+    pub explicit: &'a str,
+    pub tiff: bool,
+    pub auto_format: bool,
+    pub resampling: ResampleMode,
+    pub reproject: ResampleMode,
+    pub asset_as_band: bool,
+    pub selection: Option<Selection>,
+    pub quality_expr: Option<&'a str>,
+    pub expression: Option<&'a str>,
+    pub has_algorithm: bool,
+    pub nodata: Option<f32>,
+    pub unscale: bool,
+    pub return_mask: bool,
+    pub jpeg_quality: u8,
+    pub colormap: ColormapName,
+    pub colormap_explicit: bool,
+    pub custom: Option<&'a MosaicColormap>,
+    pub color_formula: Option<&'a str>,
+    pub has_rescale: bool,
+    pub planes_wanted: bool,
+    pub planes_can: bool,
+    pub planes_preferred: bool,
+    pub index: bool,
+    pub geotiff_opts: GeoTiffWriteOptions,
+}
+
+/// Callbacks bridging server-side `ParsedQuery` / `BandRequest` / `Paint` / `ArrayRule`.
+pub struct WebMercatorTileCallbacks<FParseFmt, FNumRescale, FFirstRescale, FBuildReq, FPalette, FWhole, FPaint, FWrapTiff, FArrKind, FPlanesKind> {
+    pub parse_format: FParseFmt,
+    pub numeric_rescales: FNumRescale,
+    pub first_numeric_rescale: FFirstRescale,
+    pub build_tile_request: FBuildReq,
+    pub has_embedded_palette: FPalette,
+    pub reads_whole_numbers: FWhole,
+    pub paint_selected: FPaint,
+    pub wrap_geotiff: FWrapTiff,
+    pub resolve_array_kind: FArrKind,
+    pub resolve_planes_kind: FPlanesKind,
+}
+
+impl<
+    FParseFmt,
+    FNumRescale,
+    FFirstRescale,
+    FBuildReq,
+    FPalette,
+    FWhole,
+    FPaint,
+    FWrapTiff,
+    FArrKind,
+    FPlanesKind,
+> std::fmt::Debug
+    for WebMercatorTileCallbacks<
+        FParseFmt,
+        FNumRescale,
+        FFirstRescale,
+        FBuildReq,
+        FPalette,
+        FWhole,
+        FPaint,
+        FWrapTiff,
+        FArrKind,
+        FPlanesKind,
+    >
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebMercatorTileCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).
+#[allow(clippy::too_many_arguments)]
+pub async fn render_web_mercator_mosaic_tile<
+    FParseFmt,
+    FNumRescale,
+    FFirstRescale,
+    FBuildReq,
+    FPalette,
+    FWhole,
+    FPaint,
+    FWrapTiff,
+    FArrKind,
+    FPlanesKind,
+>(
+    tiler: &TilerContext<CogStore>,
+    p: &WebMercatorTileParams<'_>,
+    cb: WebMercatorTileCallbacks<
+        FParseFmt,
+        FNumRescale,
+        FFirstRescale,
+        FBuildReq,
+        FPalette,
+        FWhole,
+        FPaint,
+        FWrapTiff,
+        FArrKind,
+        FPlanesKind,
+    >,
+) -> Result<(Bytes, &'static str), TilerError>
+where
+    FParseFmt: FnOnce(&str) -> Result<(OutputFormat, &'static str), TilerError>,
+    FNumRescale: FnOnce() -> Result<Vec<(f32, f32)>, TilerError>,
+    FFirstRescale: FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
+    FBuildReq: FnOnce(u16, SampleType, &Arc<OpenedCog>) -> Result<(TileRequest, &'static str), TilerError>,
+    FPalette: Fn(&OpenedCog, &BandRequest) -> bool,
+    FWhole: Fn(&BandRequest, SampleType) -> bool,
+    FPaint: Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    FWrapTiff: FnOnce(Bytes, &'static str, OutputFormat, u32, [f64; 4]) -> Bytes,
+    FArrKind: FnOnce(&[SampleType], bool) -> Option<SampleType>,
+    FPlanesKind: Fn(&PlanesTile, SampleType, bool) -> SampleType,
+{
+    let (west, south, east, north) = tile_bounds_3857(p.tile);
+    let lies = [west, south, east, north];
+    let made: Result<(Bytes, &'static str), TilerError> = async {
+        for uri in p.scenes.iter().skip(1).take(MOSAIC_SCENES_AHEAD - 1).flatten() {
+            let (store, uri) = (tiler.store.clone(), uri.clone());
+            tokio::spawn(async move {
+                let _ = store.open_uri(&uri).await;
+            });
+        }
+        let first = tiler.store.open_uri(&p.scenes[0][0]).await?;
+        let full = first.index.full_res();
+        let formula = p
+            .color_formula
+            .map(ColorFormula::parse)
+            .transpose()
+            .map_err(TilerError::BadRequest)?;
+        let mut one_grid = true;
+        if !p.planes_wanted && p.scenes[0].len() > 1 {
+            let mut cogs = vec![first.clone()];
+            for uri in &p.scenes[0][1..] {
+                cogs.push(tiler.store.open_uri(uri).await?);
+            }
+            one_grid = on_one_grid(&cogs);
+        }
+        let raw = matches!(p.explicit, "bin" | "raw" | "f32");
+        let array = p.explicit == "npy";
+        let preferred = p.planes_preferred
+            && !raw
+            && full.extra_samples.is_empty()
+            && (array || p.scenes[0].len() > 1 || matches!(full.samples_per_pixel, 1 | 3));
+        let mut specs = p.specs.to_vec();
+        if !p.planes_wanted && one_grid && preferred && specs.len() == 1 && p.scenes[0].len() == 1 {
+            let spec = &mut specs[0];
+            if spec.indexes.is_none() && spec.expression.is_none() {
+                spec.indexes = Some((1..=full.samples_per_pixel).collect());
+            }
+        }
+        let first_crs = tiler.get_or_build_crs(&first)?;
+        let first_resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };
+        let too_little = engine_gathers_too_little(&first_crs, &first, first_resample, p.tile.z);
+        let odd_size = (!matches!(p.dim, 256 | 512) || too_little) && p.planes_can && !raw && full.extra_samples.is_empty();
+        if p.planes_wanted || !one_grid || preferred || odd_size {
+            if p.has_algorithm {
+                return Err(TilerError::BadRequest("`algorithm` is not supported with these assets and options yet".into()));
+            }
+            let asked = if p.auto_format {
+                None
+            } else {
+                let (format, content_type) = (cb.parse_format)(p.explicit)?;
+                if matches!(format, OutputFormat::RawF32) {
+                    return Err(TilerError::BadRequest("raw array formats are not supported with these assets and options yet".into()));
+                }
+                Some((format, if p.explicit == "jpg" { "image/jpg" } else { content_type }))
+            };
+            let job = PlanesTile {
+                assets: specs,
+                as_band: p.asset_as_band,
+                expression: p.expression.map(str::to_string),
+                selection: p.selection.unwrap_or(Selection::First),
+                quality_expr: p.quality_expr.map(str::to_string),
+                resampling: p.resampling,
+                reproject: p.reproject,
+                nodata: p.nodata,
+                array,
+                window: Window::Tile(TileRequest {
+                    tile: p.tile,
+                    tile_size: p.dim,
+                    bands: BandRequest::Single { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+                    resample: p.reproject,
+                    format: OutputFormat::RawF32,
+                    unscale: p.unscale,
+                }),
+                pool: p.scenes.len() * p.specs.len() > 1,
+                index: p.index,
+            };
+            let numeric_rescale = (cb.numeric_rescales)()?;
+            let look = Look {
+                rescale: &numeric_rescale,
+                colormap: p.colormap,
+                mapped: p.colormap_explicit,
+                custom: p.custom,
+                formula: formula.as_ref(),
+                asked,
+                jpeg_quality: p.jpeg_quality,
+                return_mask: p.return_mask,
+            };
+            return job
+                .picture(tiler, p.scenes, p.dim as usize, p.dim as usize, &look, |widest, math| {
+                    (cb.resolve_planes_kind)(&job, widest, math)
+                })
+                .await;
+        }
+        if p.asset_as_band && full.samples_per_pixel > 1 {
+            return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
+        }
+        let default_bands = if p.scenes[0].len() > 1 {
+            p.scenes[0].len() as u16
+        } else {
+            crate::server_core::format::data_band_count(full)
+        };
+        let (mut treq, content_type) = (cb.build_tile_request)(default_bands, full.sample_type, &first)?;
+        treq.resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };
+        if engine_gathers_too_little(&first_crs, &first, treq.resample, treq.tile.z) {
+            return Err(TilerError::BadRequest(
+                "this resampling method is drawn at a zoom this far below the raster's coarsest overview without `algorithm`, and with band math planes can read; use nearest, bilinear or cubic, or a `bbox`".into(),
+            ));
+        }
+        if treq.tile_size != 256 && treq.tile_size != 512 {
+            return Err(TilerError::BadRequest(format!(
+                "tilesize={} is drawn without `algorithm`, as a picture or `.npy`, and with band math planes can read; use 256 or 512 otherwise",
+                treq.tile_size
+            )));
+        }
+        let dim = treq.tile_size as usize;
+        let raw_array = matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy);
+        let content_type = if p.explicit == "jpg" { "image/jpg" } else { content_type };
+        let asked = treq.format;
+        let map_after = match &formula {
+            Some(formula) if p.colormap_explicit && !raw_array => MapAfterFormula::take(formula, &mut treq.bands),
+            _ => None,
+        };
+        let own_bands = matches!(treq.bands, BandRequest::Single { .. } | BandRequest::Rgb { .. });
+        let is_band_math = p.expression.is_some()
+            && matches!(treq.bands, BandRequest::Spectral { .. } | BandRequest::CustomExpr { .. });
+        if matches!(treq.format, OutputFormat::Npy)
+            && (own_bands && p.expression.is_none() || is_band_math)
+            && p.selection.is_none()
+            && !p.colormap_explicit
+            && formula.is_none()
+            && !p.has_algorithm
+            && full.extra_samples.is_empty()
+            && !(cb.has_embedded_palette)(&first, &treq.bands)
+        {
+            let bands = value_bands(&treq.bands);
+            treq.format = OutputFormat::RawF32;
+            let raw = tiler.render_mosaic_scenes_ahead(p.scenes, &treq, MOSAIC_SCENES_AHEAD).await?;
+            if raw.len() == bands * dim * dim * 4 {
+                let mut reads = Vec::with_capacity(p.scenes[0].len());
+                reads.push(full.sample_type);
+                for uri in p.scenes[0].iter().skip(1) {
+                    reads.push(tiler.store.open_uri(uri).await?.index.full_res().sample_type);
+                }
+                let kind = (cb.resolve_array_kind)(&reads, is_band_math).unwrap_or(full.sample_type);
+                let whole = !is_band_math
+                    && !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
+                let read = raw
+                    .chunks_exact(4)
+                    .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                    .map(|v| if whole { v.round() } else { v });
+                if p.has_rescale {
+                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
+                    let range = |band: usize| match &treq.bands {
+                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
+                        BandRequest::Single { rescale, .. } => *rescale,
+                        _ => fallback,
+                    };
+                    let values: Vec<f32> = read
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let (min, max) = range(i / (dim * dim));
+                            if v.is_nan() { v } else { f32::from(rescale_byte(v, min, max)) }
+                        })
+                        .collect();
+                    return Ok((npy_array(&values, bands, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
+                }
+                let values: Vec<f32> = read.collect();
+                return Ok((npy_array(&values, bands, dim, dim, kind, p.return_mask, None), content_type));
+            }
+            treq.format = OutputFormat::Npy;
+        }
+        let exact = formula.is_some()
+            && !raw_array
+            && one_grey_band(&treq.bands)
+            && !(cb.has_embedded_palette)(&first, &treq.bands);
+        let mut rgba = if let (None, true) = (p.selection, exact) {
+            if (cb.paint_selected)(&treq.bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                return Err(TilerError::BadRequest("not a band of values".into()));
+            }
+            treq.format = OutputFormat::RawF32;
+            let raw = tiler.render_mosaic_scenes_ahead(p.scenes, &treq, MOSAIC_SCENES_AHEAD).await?;
+            let values = f32s(&raw);
+            if values.len() == dim * dim {
+                (cb.paint_selected)(&treq.bands, &Selected { bands: 1, values }, dim * dim).unwrap_or_else(|| vec![0u8; dim * dim * 4])
+            } else {
+                vec![0u8; dim * dim * 4]
+            }
+        } else if let Some(method) = p.selection {
+            if (cb.paint_selected)(&treq.bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                return Err(TilerError::BadRequest("pixel_selection other than 'first' cannot be used with a terrain encoding".into()));
+            }
+            let array = matches!(treq.format, OutputFormat::Npy)
+                && own_bands
+                && !p.colormap_explicit
+                && formula.is_none()
+                && p.expression.is_none()
+                && !p.has_algorithm
+                && full.extra_samples.is_empty()
+                && !(cb.has_embedded_palette)(&first, &treq.bands);
+            if raw_array && !array {
+                return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
+            }
+            let integer = (cb.reads_whole_numbers)(&treq.bands, full.sample_type);
+            let bands = value_bands(&treq.bands);
+            let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, integer, true)?;
+            if array && integer {
+                let pixels = bands * dim * dim * 4;
+                tiler
+                    .mosaic_scene_values(p.scenes, &treq, |scene| {
+                        if scene.len() == pixels {
+                            fold.add(scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()));
+                        }
+                    })
+                    .await?;
+            } else {
+                tiler.mosaic_scene_values(p.scenes, &treq, |scene| fold.add_le_bytes(scene)).await?;
+            }
+            let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
+            if array {
+                let mut kind = full.sample_type;
+                for uri in p.scenes[0].iter().skip(1) {
+                    kind = wider_type(kind, tiler.store.open_uri(uri).await?.index.full_res().sample_type);
+                }
+                let kind = match method {
+                    Selection::Count => SampleType::Uint8,
+                    s if s.is_dispersion() => SampleType::Float64,
+                    _ if p.unscale => SampleType::Float32,
+                    _ => kind,
+                };
+                let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
+                let values: Vec<f32> = match selected {
+                    Some(selected) => selected.values.iter().map(|v| if whole { v.round() } else { *v }).collect(),
+                    None => vec![f32::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
+                };
+                let shown = values.len() / (dim * dim);
+                if p.has_rescale {
+                    let fallback = (cb.first_numeric_rescale)()?.unwrap_or((0.0, 255.0));
+                    let range = |band: usize| match &treq.bands {
+                        BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
+                        BandRequest::Single { rescale, .. } => *rescale,
+                        _ => fallback,
+                    };
+                    let bytes: Vec<f32> = values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let (min, max) = range(i / (dim * dim));
+                            if v.is_nan() { *v } else { f32::from(rescale_byte(*v, min, max)) }
+                        })
+                        .collect();
+                    return Ok((npy_array(&bytes, shown, dim, dim, SampleType::Uint8, p.return_mask, None), content_type));
+                }
+                return Ok((npy_array(&values, shown, dim, dim, kind, p.return_mask, None), content_type));
+            }
+            match selected {
+                Some(selected) => (cb.paint_selected)(&treq.bands, &selected, dim * dim).unwrap_or_else(|| vec![0u8; dim * dim * 4]),
+                None => vec![0u8; dim * dim * 4],
+            }
+        } else {
+            if !p.auto_format && (raw_array || (formula.is_none() && p.return_mask)) {
+                let made = tiler.render_mosaic_scenes_ahead(p.scenes, &treq, MOSAIC_SCENES_AHEAD).await?;
+                let made = (cb.wrap_geotiff)(made, content_type, treq.format, dim as u32, lies);
+                return Ok((made, content_type));
+            }
+            treq.format = OutputFormat::RawRgba;
+            tiler.render_mosaic_scenes_ahead(p.scenes, &treq, MOSAIC_SCENES_AHEAD).await?.to_vec()
+        };
+        let asked = (!p.auto_format).then_some((asked, content_type));
+        let one_grey = one_grey_band(&treq.bands)
+            && !(cb.has_embedded_palette)(&first, &treq.bands)
+            && rgba.chunks_exact(4).all(|px| px[3] == 0 || (px[0] == px[1] && px[1] == px[2]));
+        let grey = (one_grey || p.selection.is_some_and(|method| method == Selection::Count || value_bands(&treq.bands) == 1))
+            && !p.colormap_explicit;
+        let formula = match &map_after {
+            Some(map_after) => {
+                map_after.colour(&mut rgba);
+                None
+            }
+            None => formula.as_ref(),
+        };
+        encode_picture(rgba, dim, dim, formula, asked, p.jpeg_quality, p.return_mask, grey)
+    }
+    .await;
+    made.map(|made| as_geotiff(made, p.tiff, lies, 3857, p.return_mask, p.geotiff_opts))
+}

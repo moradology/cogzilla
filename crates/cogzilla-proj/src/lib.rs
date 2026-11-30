@@ -1,20 +1,48 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
+//! Pure-Rust closed-form coordinate reference system (CRS) projections, EPSG lookups,
+//! geodesic math, and adaptive reprojection grids.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_proj::CrsModel;
+//!
+//! let crs = CrsModel::from_epsg(3857)?;
+//! assert!(crs.is_web_mercator());
+//! let (x, y) = crs.from_lonlat_deg(-122.4194, 37.7749);
+//! let (lon, lat) = crs.to_lonlat_deg(x, y);
+//! assert!((lon - (-122.4194)).abs() < 1e-6);
+//! assert!((lat - 37.7749).abs() < 1e-6);
+//! # Ok::<(), cogzilla_proj::ProjError>(())
+//! ```
 
 pub mod crs;
 pub mod ellipsoid;
 pub mod epsg;
+mod epsg_def;
 pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
+pub mod parse;
 pub mod plan;
 pub mod rpc;
+mod zoom;
 
-pub use crs::{CrsModel, ProjError};
+pub use cogzilla_raster::Affine2D;
+pub use cogzilla_tiff::GcpPoly;
+pub use crs::{CrsModel, LonDomain, ProjError};
+pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,
 };
-pub use plan::{CoordPlan, GRID_DIM};
+pub use plan::{
+    AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, fill_adaptive_grid,
+    fill_cell,
+};
 pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
@@ -24,8 +52,8 @@ pub use ellipsoid::{
     Sinusoidal, SweepAxis, SwissObliqueMercator, TransverseMercator,
 };
 pub use mercator::{
-    ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_R, mercator_cos_lat, mercator_to_lonlat_deg,
-    mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
+    ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R, mercator_cos_lat,
+    mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
 
 /// Symmetric longitude normalisation for geographic (`EPSG:4326` / CRS84) coordinates.

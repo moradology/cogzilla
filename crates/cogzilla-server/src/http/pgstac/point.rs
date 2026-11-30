@@ -1,0 +1,124 @@
+
+use cogzilla_pgstac::{MosaicItem, PgStac};
+use cogzilla_pgstac::item_meta::asset_math_asked;
+use cogzilla_pgstac::query_params::{entry_selections, own_error, query_value};
+use cogzilla_tiler::pgstac_ops::{AssetSpec, apply_point_asset_math, sample_mosaic_points};
+use crate::http::Resp;
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content};
+use crate::http::pgstac::search::collect_named_scenes;
+use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error, query_pairs};
+use crate::http::query::{ParsedQuery, parse_bool};
+use hyper::StatusCode;
+use serde_json::{Value, json};
+use std::sync::Arc;
+pub(super) fn point_asset_math(doc: &mut Value, pairs: &[(String, String)]) -> Result<(), String> {
+    if !asset_math_asked(pairs) {
+        return Ok(());
+    }
+    let Ok(specs) = parse_assets(pairs) else { return Ok(()) };
+    let chosen = entry_selections(pairs);
+    let as_band = query_value(pairs, "asset_as_band").and_then(parse_bool).unwrap_or(false);
+    apply_point_asset_math(doc, &specs, chosen, as_band)
+}
+
+pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, raw_query: &str) {
+    let Ok(specs) = parse_assets(&query_pairs(raw_query)) else { return };
+    pq.asset_bidx.clear();
+    pq.assets = specs.into_iter().map(|s| s.name).collect();
+    pq.bidx.clear();
+    pq.asset_exprs.clear();
+    pq.forget_asset_entries();
+    pq.asset_as_band = false;
+}
+
+const POINT_ITEMS_IN_FLIGHT: usize = 8;
+
+#[allow(clippy::type_complexity)]
+pub(super) fn collect_point_jobs(
+    items: &[MosaicItem],
+    specs: &[AssetSpec],
+) -> Result<Vec<(String, Vec<(AssetSpec, String)>)>, Resp> {
+    let names: Vec<String> = specs.iter().map(|spec| spec.name.clone()).collect();
+    let named = collect_named_scenes(items, &names, MAX_SCENES_PER_POINT)?;
+    Ok(named
+        .into_iter()
+        .map(|(name, hrefs)| (name, specs.iter().cloned().zip(hrefs).collect()))
+        .collect())
+}
+
+pub(super) async fn point_values(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    hash: &str,
+    coord: &str,
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+) -> Resp {
+    match point_values_inner(ctx, pg, hash, coord, pq, pairs).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn point_values_inner(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    hash: &str,
+    coord: &str,
+    pq: &ParsedQuery,
+    pairs: &[(String, String)],
+) -> Result<Resp, Resp> {
+    let (x, y) = point_coords(coord)?;
+    if pq.assets.is_empty() {
+        return Err(missing_query_param("assets"));
+    }
+    if let Some(resp) = point_query_error(pairs) {
+        return Err(resp);
+    }
+    if let Some(e) = pq.errors.iter().find(|e| !own_error(e)) {
+        return Err(parse_error(e));
+    }
+    parse_resample(pairs, "reproject")?;
+    let specs = parse_assets(pairs)?;
+    if specs.is_empty() {
+        return Err(missing_query_param("assets"));
+    }
+    let as_band = match query_value(pairs, "asset_as_band").map(parse_bool) {
+        None => false,
+        Some(Some(flag)) => flag,
+        Some(None) => return Err(invalid_param("query", "asset_as_band", "Input should be a valid boolean")),
+    };
+    let expression = query_value(pairs, "expression").map(str::to_string);
+    let (lon, lat) = in_degrees(pq, pairs, x, y)?;
+    let mut limits = parse_limits(pairs)?;
+    limits.items_limit = limits.items_limit.min(MAX_SCENES_PER_POINT as i32);
+    limits.exitwhenfull = false;
+    limits.skipcovered = false;
+    let point = json!({ "type": "Point", "coordinates": [lon, lat] });
+    let lookup = parse_lookup(pairs)?;
+    let names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+    let items = pg
+        .items_for_pixels(&point, hash, limits, &names, None, lookup)
+        .await
+        .map_err(|e| db_error(&e))?;
+    if items.is_empty() {
+        return Ok(no_content());
+    }
+    let jobs = collect_point_jobs(&items, &specs)?;
+    let assets = sample_mosaic_points(
+        Arc::clone(&ctx.engine.tiler),
+        jobs,
+        lon,
+        lat,
+        as_band,
+        expression,
+        pq.unscale,
+        pq.nodata.map(|v| v as f32),
+        POINT_ITEMS_IN_FLIGHT,
+    )
+    .await
+    .map_err(|e| engine_error(&e))?;
+    if assets.is_empty() {
+        return Ok(no_content());
+    }
+    Ok(json_resp(StatusCode::OK, &json!({ "coordinates": [x, y], "assets": assets })))
+}

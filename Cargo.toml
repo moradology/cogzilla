@@ -5,23 +5,32 @@ members = [
     "crates/cogzilla-tiff",
     "crates/cogzilla-codec",
     "crates/cogzilla-proj",
+    "crates/cogzilla-tms",
     "crates/cogzilla-kernel",
     "crates/cogzilla-gpu",
     "crates/cogzilla-io",
     "crates/cogzilla-parquet",
     "crates/cogzilla-zarr",
+    "crates/cogzilla-zonal",
     "crates/cogzilla-pmtiles",
+    "crates/cogzilla-catalog",
     "crates/cogzilla-pgstac",
+    "crates/cogzilla-tiler",
+    "crates/cogzilla-ml",
     "crates/cogzilla-server",
     "crates/cogzilla-lambda",
     "crates/cogzilla-wasm",
+    "crates/cogzilla-py",
     "benches/cogmark",
 ]
 
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
+repository = "https://github.com/moradology/cogzilla"
+homepage = "https://github.com/moradology/cogzilla"
 
 [workspace.lints.clippy]
 # SIMD kernels, raster resamplers, and multi-band tile helpers routinely take
@@ -41,6 +50,7 @@ brotli = { version = "8", default-features = false, features = ["std"] }
 zstd-sys = "2"
 libwebp-sys = "0.11"
 mozjpeg = { version = "0.10", default-features = false, features = ["nasm_simd", "parallel"] }
+jpeg-encoder = "0.7"
 zune-jpeg = "0.4"
 pco = "1.1"
 half = "2"

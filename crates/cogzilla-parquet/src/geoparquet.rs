@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::ParquetError;
-use crate::metadata::{FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
+use crate::metadata::{ColumnOrder, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
 
 /// Return `true` when `uri` has a `.parquet`, `.geoparquet`, or `.parq` extension (ignoring
 /// query strings and fragments).
@@ -142,8 +142,15 @@ impl GeoCrs {
             }
         }
         if let Some(s) = self.raw.as_str() {
-            let up = s.to_ascii_uppercase();
-            return up.contains("4326") || up.contains("CRS84") || up.contains("WGS 84");
+            let up = s.trim().to_ascii_uppercase();
+            if up.contains("PROJCRS") || up.contains("PROJCS") {
+                return false;
+            }
+            return up == "WGS 84"
+                || up == "WGS84"
+                || up.contains("4326")
+                || up.contains("CRS84")
+                || up.contains("CRS 84");
         }
         self.name.as_deref().is_some_and(|n| {
             let up = n.trim().to_ascii_uppercase();
@@ -180,6 +187,28 @@ impl GeoParquetMeta {
     }
 }
 
+/// Parse a 2D (`[xmin, ymin, xmax, ymax]`) or 3D (`[xmin, ymin, zmin, xmax, ymax, zmax]`) JSON
+/// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates.
+pub fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
+    let arr = v.as_array()?;
+    let coords = match arr.len() {
+        4 => [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[2].as_f64()?,
+            arr[3].as_f64()?,
+        ],
+        6 => [
+            arr[0].as_f64()?,
+            arr[1].as_f64()?,
+            arr[3].as_f64()?,
+            arr[4].as_f64()?,
+        ],
+        _ => return None,
+    };
+    coords.iter().all(|x| x.is_finite()).then_some(coords)
+}
+
 /// Parse the Parquet `"geo"` key-value metadata JSON, if present.
 ///
 /// Returns `Ok(None)` when no `"geo"` key exists in `FileMetaData.key_value_metadata`.
@@ -214,27 +243,7 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                 })
                 .unwrap_or_default();
             let crs = col.get("crs").and_then(GeoCrs::from_json);
-            let bbox = col.get("bbox").and_then(Value::as_array).and_then(|arr| {
-                // GeoParquet allows 4-element [xmin, ymin, xmax, ymax] or 6-element [xmin, ymin, zmin, xmax, ymax, zmax].
-                let coords = if arr.len() == 6 {
-                    [
-                        arr[0].as_f64()?,
-                        arr[1].as_f64()?,
-                        arr[3].as_f64()?,
-                        arr[4].as_f64()?,
-                    ]
-                } else if arr.len() >= 4 {
-                    [
-                        arr[0].as_f64()?,
-                        arr[1].as_f64()?,
-                        arr[2].as_f64()?,
-                        arr[3].as_f64()?,
-                    ]
-                } else {
-                    return None;
-                };
-                coords.iter().all(|v| v.is_finite()).then_some(coords)
-            });
+            let bbox = col.get("bbox").and_then(parse_bbox_json);
             let covering_bbox = col
                 .get("covering")
                 .and_then(|c| c.get("bbox"))
@@ -349,22 +358,11 @@ pub fn find_bbox_cols(
     None
 }
 
-fn stat_f64(raw: &[u8], ptype: PhysicalType) -> Option<f64> {
-    match ptype {
-        PhysicalType::Double if raw.len() == 8 => Some(f64::from_le_bytes(raw.try_into().ok()?)),
-        PhysicalType::Float if raw.len() == 4 => {
-            Some(f32::from_le_bytes(raw.try_into().ok()?) as f64)
-        }
-        _ => None,
-    }
-}
-
-/// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
-/// returning `None` for empty/all-null RowGroups or non-finite/inverted statistics.
-pub fn extract_rg_bbox_stat(
+fn extract_rg_bbox_stat_inner(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
     leaves: &[LeafColumn],
+    column_order: impl Fn(usize) -> ColumnOrder,
 ) -> Option<RowGroupBboxStat> {
     if rg.num_rows <= 0 {
         return None;
@@ -376,10 +374,8 @@ pub fn extract_rg_bbox_stat(
         if st.null_count.is_some_and(|nc| nc >= rg.num_rows) {
             return None;
         }
-        let pt = leaves.get(li)?.physical_type;
-        let min_v = stat_f64(st.min_value.as_deref()?, pt)?;
-        let max_v = stat_f64(st.max_value.as_deref()?, pt)?;
-        (min_v.is_finite() && max_v.is_finite()).then_some((min_v, max_v))
+        let leaf = leaves.get(li)?;
+        st.min_max_f64(leaf, column_order(li))
     };
     let (xmin, _) = stat_for(bb.xmin)?;
     let (ymin, _) = stat_for(bb.ymin)?;
@@ -394,6 +390,31 @@ pub fn extract_rg_bbox_stat(
         xmax,
         ymax,
     })
+}
+
+/// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
+/// returning `None` for empty/all-null RowGroups, legacy `min`/`max` statistics, or
+/// non-finite/inverted statistics.
+///
+/// Prefer [`extract_rg_bbox_stat_with_meta`] when a full [`FileMetaData`] is available so explicit
+/// `ColumnOrder::Undefined` entries are also rejected.
+pub fn extract_rg_bbox_stat(
+    rg: &RowGroupMetaData,
+    bbox_cols: Option<BboxCols>,
+    leaves: &[LeafColumn],
+) -> Option<RowGroupBboxStat> {
+    extract_rg_bbox_stat_inner(rg, bbox_cols, leaves, |_| ColumnOrder::TypeDefinedOrder)
+}
+
+/// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
+/// enforcing `FileMetaData::column_order` (`ColumnOrder::TypeDefinedOrder`), rejecting legacy
+/// `min`/`max` statistics, empty/all-null RowGroups, and non-finite/inverted bounds.
+pub fn extract_rg_bbox_stat_with_meta(
+    rg: &RowGroupMetaData,
+    bbox_cols: Option<BboxCols>,
+    meta: &FileMetaData,
+) -> Option<RowGroupBboxStat> {
+    extract_rg_bbox_stat_inner(rg, bbox_cols, &meta.leaves, |li| meta.column_order(li))
 }
 
 /// Aggregate file-wide `[xmin, ymin, xmax, ymax]` bounds from per-RowGroup bbox statistics.
@@ -543,5 +564,159 @@ mod tests {
             parsed.leaf_by_path(&["meta"]).unwrap().logical_type,
             Some(LogicalType::Json)
         );
+    }
+
+    #[test]
+    fn crs_is_wgs84_rejects_utm_without_epsg_id_and_accepts_4326_and_crs84() {
+        // ProjectedCRS without an id block (only type + name containing "WGS 84")
+        let utm_no_id = serde_json::json!({
+            "type": "ProjectedCRS",
+            "name": "WGS 84 / UTM zone 33N"
+        });
+        assert!(!GeoCrs::from_json(&utm_no_id).unwrap().is_wgs84());
+
+        // Raw string containing "WGS 84" for a projected CRS
+        let utm_str = serde_json::json!("WGS 84 / UTM zone 33N");
+        assert!(!GeoCrs::from_json(&utm_str).unwrap().is_wgs84());
+
+        // WKT2 projected CRS embedding base EPSG:4326
+        let utm_wkt = serde_json::json!(
+            r#"PROJCRS["WGS 84 / UTM zone 33N",BASEGEOGCRS["WGS 84",ID["EPSG",4326]]]"#
+        );
+        assert!(!GeoCrs::from_json(&utm_wkt).unwrap().is_wgs84());
+
+        // Accepted geographic WGS84 representations
+        for ok in [
+            serde_json::json!("EPSG:4326"),
+            serde_json::json!("OGC:CRS84"),
+            serde_json::json!("CRS84"),
+            serde_json::json!({
+                "type": "GeographicCRS",
+                "name": "WGS 84",
+                "id": { "authority": "EPSG", "code": 4326 }
+            }),
+            serde_json::json!({
+                "type": "GeographicCRS",
+                "name": "WGS 84 (CRS84)",
+                "id": { "authority": "OGC", "code": "CRS84" }
+            }),
+        ] {
+            assert!(
+                GeoCrs::from_json(&ok).unwrap().is_wgs84(),
+                "expected {ok} to be accepted as WGS84"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
+        use crate::metadata::{
+            ColumnChunkMetaData, ColumnMetaData, ColumnStats, CompressionCodec,
+        };
+
+        let make_leaf = |idx: usize, name: &str| LeafColumn {
+            leaf_index: idx,
+            path: vec!["bbox".to_string(), name.to_string()],
+            physical_type: PhysicalType::Double,
+            type_length: None,
+            max_def_level: 1,
+            max_rep_level: 0,
+            converted_type: None,
+            logical_type: None,
+        };
+        let leaves = vec![
+            make_leaf(0, "xmin"),
+            make_leaf(1, "ymin"),
+            make_leaf(2, "xmax"),
+            make_leaf(3, "ymax"),
+        ];
+        let bbox_cols = Some(BboxCols {
+            xmin: 0,
+            ymin: 1,
+            xmax: 2,
+            ymax: 3,
+        });
+
+        let make_col = |lo: f64, hi: f64, null_count: Option<i64>, is_legacy: bool| {
+            ColumnChunkMetaData {
+                file_path: None,
+                file_offset: 0,
+                meta_data: Some(ColumnMetaData {
+                    physical_type: PhysicalType::Double,
+                    encodings: vec![],
+                    path_in_schema: vec![],
+                    codec: CompressionCodec::Uncompressed,
+                    num_values: 2,
+                    total_uncompressed_size: 16,
+                    total_compressed_size: 16,
+                    data_page_offset: 0,
+                    index_page_offset: None,
+                    dictionary_page_offset: None,
+                    statistics: Some(ColumnStats {
+                        min_value: Some(lo.to_le_bytes().to_vec()),
+                        max_value: Some(hi.to_le_bytes().to_vec()),
+                        null_count,
+                        is_legacy_min_max: is_legacy,
+                    }),
+                }),
+            }
+        };
+
+        let make_rg = |num_rows: i64, null_count: Option<i64>, is_legacy: bool| RowGroupMetaData {
+            columns: vec![
+                make_col(-10.0, -5.0, null_count, is_legacy),
+                make_col(20.0, 25.0, null_count, is_legacy),
+                make_col(5.0, 10.0, null_count, is_legacy),
+                make_col(30.0, 35.0, null_count, is_legacy),
+            ],
+            total_byte_size: 64,
+            num_rows,
+        };
+
+        // Valid modern stats succeed
+        let valid_rg = make_rg(2, Some(0), false);
+        assert_eq!(
+            extract_rg_bbox_stat(&valid_rg, bbox_cols, &leaves),
+            Some(RowGroupBboxStat {
+                xmin: -10.0,
+                ymin: 20.0,
+                xmax: 10.0,
+                ymax: 35.0,
+            })
+        );
+
+        // Legacy min/max stats are rejected
+        let legacy_rg = make_rg(2, Some(0), true);
+        assert_eq!(extract_rg_bbox_stat(&legacy_rg, bbox_cols, &leaves), None);
+
+        // All-null row group is rejected
+        let all_null_rg = make_rg(2, Some(2), false);
+        assert_eq!(extract_rg_bbox_stat(&all_null_rg, bbox_cols, &leaves), None);
+
+        // Empty row group is rejected
+        let empty_rg = make_rg(0, Some(0), false);
+        assert_eq!(extract_rg_bbox_stat(&empty_rg, bbox_cols, &leaves), None);
+
+        // Explicit ColumnOrder::Undefined is rejected by extract_rg_bbox_stat_with_meta
+        let meta_undef = FileMetaData {
+            version: 2,
+            schema: vec![],
+            leaves: leaves.clone(),
+            num_rows: 2,
+            row_groups: vec![valid_rg.clone()],
+            key_value_metadata: HashMap::new(),
+            column_orders: vec![ColumnOrder::Undefined; 4],
+        };
+        assert_eq!(
+            extract_rg_bbox_stat_with_meta(&valid_rg, bbox_cols, &meta_undef),
+            None
+        );
+
+        // Explicit ColumnOrder::TypeDefinedOrder is accepted
+        let meta_ok = FileMetaData {
+            column_orders: vec![ColumnOrder::TypeDefinedOrder; 4],
+            ..meta_undef
+        };
+        assert!(extract_rg_bbox_stat_with_meta(&valid_rg, bbox_cols, &meta_ok).is_some());
     }
 }

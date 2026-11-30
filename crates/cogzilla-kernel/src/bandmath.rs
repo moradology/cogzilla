@@ -1,25 +1,4 @@
-/// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
-/// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
-/// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
-#[inline(always)]
-pub fn fast_db_from_power(power: f32) -> f32 {
-    if power <= 0.0 || power.is_nan() {
-        return f32::NAN;
-    }
-    if !power.is_finite() {
-        return f32::INFINITY;
-    }
-    let bits = power.to_bits();
-    let exp = ((bits >> 23) as i32 - 127) as f32;
-    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // m in [1.0, 2.0)
-    // Degree-4 minimax polynomial for log2(m) on [1, 2) via t = m - 1 in [0, 1)
-    let t = m - 1.0;
-    // 1.442_695 is a fitted polynomial coefficient, not LOG2_E.
-    #[allow(clippy::approx_constant)]
-    let log2_m = (((-0.081_615_807 * t + 0.345_287_06) * t - 0.706_980_2) * t + 1.442_695) * t;
-    // 10 * log10(2) = 3.010299956639812
-    3.010_3 * (exp + log2_m)
-}
+pub use crate::expr_vm::fast_db_from_power;
 
 /// Fused satellite spectral & SAR band-math expressions evaluated directly in registers
 /// during tile resampling (zero intermediate `f32` tile buffer).
@@ -53,7 +32,41 @@ pub enum SpectralExpr {
     Bsi,
 }
 
+impl std::fmt::Display for SpectralExpr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SpectralExpr {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown spectral expression '{s}' (expected one of: db, sar_rgb, ndvi, savi, ratio, diff, evi, evi2, msavi, rvi, bsi)"
+            ))
+        })
+    }
+}
+
 impl SpectralExpr {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Db => "db",
+            Self::SarRgb => "sar_rgb",
+            Self::NormalizedDiff => "ndvi",
+            Self::Savi => "savi",
+            Self::Ratio => "ratio",
+            Self::Diff => "diff",
+            Self::Evi => "evi",
+            Self::Evi2 => "evi2",
+            Self::Msavi => "msavi",
+            Self::Rvi => "rvi",
+            Self::Bsi => "bsi",
+        }
+    }
+
     pub fn from_str_opt(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         if b.len() > 16 {
@@ -103,13 +116,26 @@ impl SpectralExpr {
     }
 
     /// Evaluate any single-output preset over `b[..self.required_bands()]`.
+    /// Returns `f32::NAN` if `b.len() < self.required_bands()`.
     #[inline(always)]
     pub fn eval_slice(self, b: &[f32]) -> f32 {
         match self.required_bands() {
-            1 => self.eval1(b[0]),
-            2 => self.eval2(b[0], b[1]),
-            3 => self.eval3(b[0], b[1], b[2]),
-            4 => self.eval4(b[0], b[1], b[2], b[3]),
+            1 => match b {
+                [b0, ..] => self.eval1(*b0),
+                _ => f32::NAN,
+            },
+            2 => match b {
+                [b0, b1, ..] => self.eval2(*b0, *b1),
+                _ => f32::NAN,
+            },
+            3 => match b {
+                [b0, b1, b2, ..] => self.eval3(*b0, *b1, *b2),
+                _ => f32::NAN,
+            },
+            4 => match b {
+                [b0, b1, b2, b3, ..] => self.eval4(*b0, *b1, *b2, *b3),
+                _ => f32::NAN,
+            },
             _ => f32::NAN,
         }
     }
@@ -422,5 +448,30 @@ mod tests {
             }
         }
         assert!(SpectralExpr::SarRgb.to_ops().is_none());
+    }
+
+    #[test]
+    fn eval_slice_short_input_returns_nan_without_panicking() {
+        for expr in [
+            SpectralExpr::Db,
+            SpectralExpr::NormalizedDiff,
+            SpectralExpr::Savi,
+            SpectralExpr::Ratio,
+            SpectralExpr::Diff,
+            SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
+        ] {
+            let req = expr.required_bands();
+            for len in 0..req {
+                let short = vec![0.5f32; len];
+                assert!(
+                    expr.eval_slice(&short).is_nan(),
+                    "{expr:?} with len {len} (< {req}) must return NaN"
+                );
+            }
+        }
     }
 }

@@ -1,0 +1,237 @@
+//! Native async COG warping and resampled plane reads for pgSTAC mosaics.
+
+use std::sync::Arc;
+
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_proj::{CrsModel, mercator_to_lonlat_deg};
+use cogzilla_zonal::PolygonMask;
+
+use crate::bbox::{render_mercator_bbox_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::ortho::OrthoOptions;
+use crate::cog::{BandRequest, TilerContext};
+use crate::error::TilerError;
+
+use super::warp_math::{
+    MAX_PART_SIDE, MAX_WORKING_BYTES, WarpPath, f32s, gdal_overview_level, nodata_fits,
+    row_source_positions, source_cell,
+};
+
+/// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
+/// read the way GDAL's nearest-neighbour warp reads it.
+#[allow(clippy::too_many_arguments)]
+pub async fn warp_nearest(
+    tiler: &TilerContext<CogStore>,
+    cog: &Arc<OpenedCog>,
+    crs: &CrsModel,
+    bounds: [f64; 4],
+    mercator: bool,
+    (width, height): (usize, usize),
+    native: (u64, u64),
+    path: WarpPath,
+    unscale: bool,
+    pool: bool,
+    only: &[u16],
+    every_pixel: bool,
+    nodata: Option<f32>,
+) -> Result<Vec<Vec<f32>>, TilerError> {
+    if let (Some(named), Some(ifd)) = (nodata, cog.index.ifds.first())
+        && !nodata_fits(named, ifd.sample_type)
+    {
+        return Err(TilerError::BadRequest(format!(
+            "`nodata` of {named} is not a value the raster's samples can hold"
+        )));
+    }
+    let sizes: Vec<(u32, u32)> = cog.index.ifds.iter().map(|i| (i.width, i.height)).collect();
+    let (level, (grid_w, grid_h), block) = match path {
+        WarpPath::Direct => (gdal_overview_level(&sizes, native, (width, height)), (width, height), width),
+        WarpPath::Blocks => {
+            let (full_w, full_h) = sizes.first().copied().unwrap_or((1, 1));
+            let reduced: Vec<(u32, u32)> = sizes
+                .iter()
+                .map(|&(w, h)| {
+                    let across = native.0 as f64 / (f64::from(full_w) / f64::from(w.max(1)));
+                    let down = native.1 as f64 / (f64::from(full_h) / f64::from(h.max(1)));
+                    (((across + 0.5) as u32).max(1), ((down + 0.5) as u32).max(1))
+                })
+                .collect();
+            let level = gdal_overview_level(&reduced, native, (width, height));
+            let grid = if level == 0 {
+                (native.0 as usize, native.1 as usize)
+            } else {
+                (reduced[level].0 as usize, reduced[level].1 as usize)
+            };
+            if grid.0 > 16 * width.max(MAX_PART_SIDE as usize) {
+                (gdal_overview_level(&sizes, native, (width, height)), (width, height), width)
+            } else {
+                (level, grid, grid.0.min(512))
+            }
+        }
+    };
+    let ifd = &cog.index.ifds[level];
+    let bands = ifd.samples_per_pixel as usize;
+    let (dx, dy) = ((bounds[2] - bounds[0]) / grid_w as f64, (bounds[3] - bounds[1]) / grid_h as f64);
+
+    let (cog_for_cells, crs_for_cells) = (cog.clone(), crs.clone());
+    let work = move || {
+        let (cog, crs) = (cog_for_cells, crs_for_cells);
+        let ifd = &cog.index.ifds[level];
+        let mut cells: Vec<(i32, i32)> = Vec::with_capacity(width * height);
+        let mut row_positions = vec![(0f64, 0f64); grid_w];
+        let (mut c0, mut c1, mut r0, mut r1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        let mut worked_row = usize::MAX;
+        for j in 0..height {
+            let grid_row = if grid_h == height { j } else { ((2 * j + 1) * grid_h / (2 * height)).min(grid_h - 1) };
+            let lat = bounds[3] - (grid_row as f64 + 0.5) * dy;
+            let exact = |i: usize| {
+                let across = bounds[0] + (i as f64 + 0.5) * dx;
+                if mercator && matches!(crs, CrsModel::Epsg3857) {
+                    return ifd.crs_to_pixel.forward(across, lat);
+                }
+                let (lon, lat) = if mercator { mercator_to_lonlat_deg(across, lat) } else { (across, lat) };
+                let (x, y) = crs.from_lonlat_deg(lon, lat);
+                ifd.crs_to_pixel.forward(x, y)
+            };
+            if grid_row != worked_row {
+                row_source_positions(&exact, block, every_pixel, &mut row_positions);
+                worked_row = grid_row;
+            }
+            for i in 0..width {
+                let grid_col = if grid_w == width { i } else { ((2 * i + 1) * grid_w / (2 * width)).min(grid_w - 1) };
+                match source_cell(row_positions[grid_col], (ifd.width, ifd.height), every_pixel, || exact(grid_col)) {
+                    Some((col, row)) => {
+                        (c0, c1, r0, r1) = (c0.min(col), c1.max(col), r0.min(row), r1.max(row));
+                        cells.push((col, row));
+                    }
+                    None => cells.push((-1, -1)),
+                }
+            }
+        }
+        (cells, c0, c1, r0, r1)
+    };
+    let (cells, c0, c1, r0, r1) = if pool { tiler.store.run_heavy_cpu(work).await? } else { work() };
+    let read = |band: usize| only.is_empty() || only.contains(&(band as u16 + 1));
+    if c0 > c1 {
+        return Ok((0..bands).map(|b| if read(b) { vec![f32::NAN; width * height] } else { Vec::new() }).collect());
+    }
+
+    let (tx0, tx1) = (c0 as u32 / ifd.tile_width, c1 as u32 / ifd.tile_width);
+    let (ty0, ty1) = (r0 as u32 / ifd.tile_height, r1 as u32 / ifd.tile_height);
+    let (grid_w, grid_h) = (tx1 - tx0 + 1, ty1 - ty0 + 1);
+    let planar = ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
+    let fetches = if planar { bands } else { 1 };
+    let mut tiles = Vec::with_capacity(fetches);
+    let held = (0..fetches).filter(|b| !planar || read(*b)).count() as u64
+        * u64::from(grid_w) * u64::from(grid_h) * u64::from(ifd.tile_width) * u64::from(ifd.tile_height) * 4;
+    if planar && held > MAX_WORKING_BYTES as u64 {
+        return Err(TilerError::BadRequest(
+            "the bands asked for are too many to read at this size; choose fewer with `bidx`".into(),
+        ));
+    }
+    for plane in 0..fetches {
+        if planar && !read(plane) {
+            tiles.push(Vec::new());
+            continue;
+        }
+        let mut indices = Vec::with_capacity((grid_w * grid_h) as usize);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                indices.push(Some(ifd.tile_index(tx, ty, plane as u16) as u32));
+            }
+        }
+        tiles.push(tiler.store.get_blocks(cog, level, &indices).await?);
+    }
+
+    let cog_for_planes = cog.clone();
+    let skip: Vec<bool> = if only.is_empty() { Vec::new() } else { (0..bands).map(|b| !read(b)).collect() };
+    let work = move || {
+        let cog = cog_for_planes;
+        let ifd = &cog.index.ifds[level];
+        let mut planes = Vec::with_capacity(bands);
+        for band in 0..bands {
+            if !skip.is_empty() && skip[band] {
+                planes.push(Vec::new());
+                continue;
+            }
+            let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = if planar {
+                tiles[band].iter().map(|t| t.as_ref().and_then(|t| t.bands.first())).collect()
+            } else {
+                tiles[0].iter().map(|t| t.as_ref().and_then(|t| t.bands.get(band))).collect()
+            };
+            let mut source = cogzilla_kernel::BandSource::new(
+                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                tx0, ty0, grid_w, grid_h, &blocks,
+            );
+            if unscale && nodata.is_none() {
+                let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
+                let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
+                source = source.with_scale_offset(scale, offset);
+            }
+            planes.push(cells.iter().map(|&(col, row)| source.sample_checked(col, row)).collect::<Vec<f32>>());
+        }
+        if let Some(named) = nodata {
+            let own = cog.index.nodata.filter(|n| !n.is_nan());
+            for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
+                for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
+                    if col < 0 {
+                        continue;
+                    }
+                    if let (true, Some(own)) = (v.is_nan(), own) {
+                        *v = own;
+                    }
+                    if *v == named {
+                        *v = f32::NAN;
+                    }
+                }
+            }
+            if unscale {
+                for (band, plane) in planes.iter_mut().enumerate() {
+                    let scale = cog.index.scales.get(band).copied().unwrap_or(1.0);
+                    let offset = cog.index.offsets.get(band).copied().unwrap_or(0.0);
+                    if scale != 1.0 || offset != 0.0 {
+                        plane.iter_mut().for_each(|v| *v = *v * scale + offset);
+                    }
+                }
+            }
+        }
+        planes
+    };
+    Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
+}
+
+/// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.
+#[allow(clippy::too_many_arguments)]
+pub async fn resampled_planes(
+    tiler: &TilerContext<CogStore>,
+    cog: &Arc<OpenedCog>,
+    bounds: [f64; 4],
+    mercator: bool,
+    (width, height): (usize, usize),
+    bands: &[u16],
+    shape: Option<&PolygonMask>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f32>,
+) -> Result<Vec<Vec<f32>>, TilerError> {
+    let mut planes = Vec::with_capacity(bands.len());
+    let cogs = std::slice::from_ref(cog);
+    let (w, h) = (width as u32, height as u32);
+    for band in bands {
+        let one = BandRequest::Single {
+            band_1based: *band,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let ortho = OrthoOptions::default();
+        let raw = if mercator {
+            render_mercator_bbox_with_ortho(tiler, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale, &ortho).await?
+        } else {
+            render_wgs84_bbox_with_ortho(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale, &ortho).await?
+        };
+        if raw.len() != width * height * 4 {
+            return Err(TilerError::BadRequest("unexpected array size from the renderer".into()));
+        }
+        planes.push(f32s(&raw));
+    }
+    Ok(planes)
+}

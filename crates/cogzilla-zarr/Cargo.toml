@@ -2,11 +2,20 @@
 name = "cogzilla-zarr"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and codec pipeline support for cogzilla"
+
+[features]
+default = ["c-codecs", "native-io"]
+c-codecs = ["cogzilla-codec/c-codecs", "cogzilla-kernel/c-codecs"]
+native-io = ["dep:tokio"]
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec" }
-cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -17,6 +26,9 @@ pco.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 futures-util.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 cogzilla-tiff = { path = "../cogzilla-tiff" }

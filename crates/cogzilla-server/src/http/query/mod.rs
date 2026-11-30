@@ -1,0 +1,232 @@
+//! Shared query-string parser and request-parameter primitives for all HTTP route families
+//! (`/cog`, `/stac`, `/mosaicjson`, `/searches`, and `/zarr`).
+
+#[cfg(test)]
+use cogzilla_kernel::ColormapName;
+use cogzilla_kernel::ResampleMode;
+
+use super::{parse_coord_crs_with_epsg, query_key};
+use crate::http::parsing::{parse_u8_like, percent_decode};
+
+pub(super) type RequestParams = ParsedQuery;
+
+/// Push a Zarr `sel` selector string, splitting comma-separated `dim1=val1,dim2=val2` pairs
+/// when every comma-separated component contains `=` while preserving single-dim selectors.
+fn push_sel_spec(out: &mut Vec<String>, spec: &str) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.contains(',') && trimmed.split(',').all(|part| part.contains('=')) {
+        out.extend(trimmed.split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string));
+    } else {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn decode_non_empty(v: &str) -> Option<String> {
+    let dec = percent_decode(v);
+    let trimmed = dec.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_zarr_epsg(v: &str) -> Option<u16> {
+    let dec = percent_decode(v);
+    if let Ok((_, epsg)) = parse_coord_crs_with_epsg(&dec) {
+        return Some(epsg);
+    }
+    let trimmed = dec.trim();
+    let digits = trimmed
+        .strip_prefix("EPSG:")
+        .or_else(|| trimmed.strip_prefix("epsg:"))
+        .unwrap_or(trimmed);
+    digits.trim().parse::<u16>().ok()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ZarrParams {
+    pub(super) variable: Option<String>,
+    pub(super) group: Option<String>,
+    pub(super) sel: Vec<String>,
+    pub(super) snapshot: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) tag: Option<String>,
+    pub(super) decode_times: bool,
+    pub(super) show_times: bool,
+    pub(super) temporal_op: Option<String>,
+    pub(super) trend_unit: Option<String>,
+    pub(super) threshold_explicit: Option<f64>,
+    pub(super) bidx: Option<u64>,
+    pub(super) resample: ResampleMode,
+    pub(super) tilesize: Option<u32>,
+    pub(super) coord_crs_raw_epsg: Option<u16>,
+    pub(super) dst_crs_raw_epsg: Option<u16>,
+}
+
+impl Default for ZarrParams {
+    fn default() -> Self {
+        Self {
+            variable: None, group: None, sel: Vec::new(), snapshot: None, branch: None, tag: None,
+            decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
+            threshold_explicit: None, bidx: None, resample: ResampleMode::Nearest,
+            tilesize: None, coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PmTilesParams {
+    pub(super) terrain_encoding: Option<cogzilla_pmtiles::TerrainEncoding>,
+    pub(super) encoding_error: Option<String>,
+    pub(super) z: Option<u8>,
+}
+
+#[derive(Clone)]
+pub(super) enum FamilyParams {
+    Cog,
+    Stac,
+    MosaicJson,
+    Searches,
+    Zarr(Box<ZarrParams>),
+    PmTiles(PmTilesParams),
+}
+
+#[derive(Clone)]
+pub(super) struct FamilyRequestParams {
+    pub(super) common: RequestParams,
+    pub(super) family: FamilyParams,
+}
+
+fn parse_simple_family(raw_query: &str, family: FamilyParams) -> FamilyRequestParams {
+    FamilyRequestParams {
+        common: parse_query((!raw_query.is_empty()).then_some(raw_query)),
+        family,
+    }
+}
+
+pub(super) fn parse_cog_request(raw_query: &str) -> FamilyRequestParams {
+    parse_simple_family(raw_query, FamilyParams::Cog)
+}
+
+pub(super) fn parse_stac_request(raw_query: &str) -> FamilyRequestParams {
+    parse_simple_family(raw_query, FamilyParams::Stac)
+}
+
+pub(super) fn parse_mosaic_request(raw_query: &str) -> FamilyRequestParams {
+    parse_simple_family(raw_query, FamilyParams::MosaicJson)
+}
+
+pub(super) fn parse_searches_request(raw_query: &str) -> FamilyRequestParams {
+    parse_simple_family(raw_query, FamilyParams::Searches)
+}
+
+pub(super) fn parse_family_request(family_segment: Option<&str>, raw_query: &str) -> FamilyRequestParams {
+    match family_segment {
+        Some("stac") => parse_stac_request(raw_query),
+        Some("mosaicjson" | "mosaic") => parse_mosaic_request(raw_query),
+        Some("searches" | "collections") => parse_searches_request(raw_query),
+        Some("zarr") => parse_zarr_request(raw_query),
+        Some("pmtiles") => parse_pmtiles_request(raw_query),
+        _ => parse_cog_request(raw_query),
+    }
+}
+
+pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
+    let common = parse_query((!raw_query.is_empty()).then_some(raw_query));
+    let mut pp = PmTilesParams::default();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = query_key(k);
+        match key.as_ref() {
+            "terrain_encoding" | "encoding" => {
+                let dec = percent_decode(v);
+                if let Some(enc) = cogzilla_pmtiles::TerrainEncoding::parse(&dec) {
+                    pp.terrain_encoding = Some(enc);
+                    pp.encoding_error = None;
+                } else {
+                    pp.encoding_error = Some(format!(
+                        "unsupported {} '{dec}' (expected 'terrarium' or 'terrainrgb')",
+                        key.as_ref()
+                    ));
+                }
+            }
+            "z" => {
+                let dec = percent_decode(v);
+                if let Some(zv) = parse_u8_like(&dec) {
+                    pp.z = Some(zv);
+                } else {
+                    pp.encoding_error = Some(format!("invalid zoom parameter z='{dec}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+    FamilyRequestParams { common, family: FamilyParams::PmTiles(pp) }
+}
+
+pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
+    let common = parse_query(Some(raw_query));
+    let mut zp = ZarrParams::default();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        match query_key(k).as_ref() {
+            "variable" => zp.variable = Some(percent_decode(v)),
+            "group" => zp.group = Some(percent_decode(v)),
+            "sel" => zp.sel.push(percent_decode(v)),
+            "snapshot" => zp.snapshot = Some(percent_decode(v)),
+            "branch" => zp.branch = Some(percent_decode(v)),
+            "tag" => zp.tag = Some(percent_decode(v)),
+            "decode_times" => if let Some(b) = parse_bool_encoded(v) { zp.decode_times = b; },
+            "show_times" => if let Some(b) = parse_bool_encoded(v) { zp.show_times = b; },
+            "temporal_op" => if let Some(s) = decode_non_empty(v) { zp.temporal_op = Some(s); },
+            "trend_unit" => if let Some(s) = decode_non_empty(v) { zp.trend_unit = Some(s); },
+            "threshold" => {
+                zp.threshold_explicit = percent_decode(v).trim().parse::<f64>().ok().filter(|t| t.is_finite());
+            }
+            "bidx" | "indexes" => {
+                for part in percent_decode(v).split(',') {
+                    if let Ok(b) = part.trim().parse::<u64>() && b >= 1 {
+                        zp.bidx = Some(b - 1);
+                    }
+                }
+            }
+            "resample" | "resampling" | "reproject" => {
+                if let Some(m) = parse_resample_mode(&percent_decode(v).to_ascii_lowercase()) {
+                    zp.resample = m;
+                }
+            }
+            "tilesize" | "tile_size" | "size" => {
+                if let Ok(sz) = percent_decode(v).trim().parse::<u32>() {
+                    zp.tilesize = Some(sz);
+                }
+            }
+            "scale" => {
+                if let Ok(sc) = percent_decode(v).trim().parse::<u32>() && (1..=4).contains(&sc) {
+                    zp.tilesize = Some(sc * 256);
+                }
+            }
+            "coord_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.coord_crs_raw_epsg = Some(c); },
+            "dst_crs" => if let Some(c) = parse_zarr_epsg(v) { zp.dst_crs_raw_epsg = Some(c); },
+            _ => {}
+        }
+    }
+    FamilyRequestParams { common, family: FamilyParams::Zarr(Box::new(zp)) }
+}
+
+mod parse;
+mod parse_ext;
+mod types;
+
+pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
+pub(super) use self::types::{parse_bool_encoded, parse_resample_mode};
+#[cfg(any(feature = "pgstac", test))]
+pub(super) use self::types::{
+    HistogramBinsSpec, looks_like_rfc3339_datetime, parse_bool, parse_histogram_bins_spec,
+    parse_histogram_range_strict,
+};
+#[cfg(feature = "pgstac")]
+pub(super) use self::types::parse_resample_mode_strict;
+pub(super) use self::parse::parse_query;
+
+#[cfg(test)]
+mod tests;

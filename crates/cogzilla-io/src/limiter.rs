@@ -28,6 +28,19 @@ pub struct AimdLimiter {
     state: Mutex<LimiterState>,
 }
 
+impl std::fmt::Debug for AimdLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.state.lock();
+        f.debug_struct("AimdLimiter")
+            .field("min_limit", &self.min_limit)
+            .field("max_limit", &self.max_limit)
+            .field("current_limit", &self.effective_limit(st.limit))
+            .field("in_flight", &st.in_flight)
+            .field("throttles", &st.throttles)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AimdLimiter {
     pub fn new(min_limit: usize, max_limit: usize) -> Self {
         let max_limit = max_limit.max(1);
@@ -162,6 +175,14 @@ impl AimdLimiter {
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
     finished: bool,
+}
+
+impl std::fmt::Debug for AimdPermit<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AimdPermit")
+            .field("finished", &self.finished)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AimdPermit<'_> {

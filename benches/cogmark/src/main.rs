@@ -9,8 +9,13 @@ use clap::Parser;
 use cogzilla_codec::decode_tile;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, SpectralExpr};
 use cogzilla_proj::TileCoord;
-use cogzilla_server::{BandRequest, TileEngine, TileRequest, serve_listener};
+use cogzilla_server::{TileEngine, serve_listener};
 use cogzilla_tiff::parse_cog;
+use cogzilla_tiler::{
+    CogReader, DatasetReader, MultiCogReader, RenderPath, RenderPlan, RenderStyle,
+    TilerOutputFormat,
+};
+use cogzilla_tms::{GeoBox, lookup_tms};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue};
@@ -50,21 +55,55 @@ fn summarize_us(mut samples: Vec<f64>) -> (f64, f64) {
     (median, p99)
 }
 
+#[derive(Clone)]
+struct BenchTile {
+    tile: TileCoord,
+    tile_size: u32,
+    plan: RenderPlan,
+}
+
+impl BenchTile {
+    fn new(
+        tile: TileCoord,
+        tile_size: u32,
+        style: RenderStyle,
+        resample: ResampleMode,
+        format: OutputFormat,
+    ) -> Self {
+        let mut plan = RenderPlan::new(style, TilerOutputFormat::Raster(format));
+        plan.resample = resample;
+        Self {
+            tile,
+            tile_size,
+            plan,
+        }
+    }
+
+    fn geobox(&self) -> GeoBox {
+        let tms = lookup_tms("WebMercatorQuad").unwrap();
+        GeoBox::from_tms_tile(tms, self.tile.z, self.tile.x, self.tile.y, Some(self.tile_size))
+            .unwrap()
+    }
+}
+
 async fn bench_tile_sync(
     engine: &TileEngine,
-    cog: &cogzilla_io::OpenedCog,
-    req: &TileRequest,
+    cog: &Arc<cogzilla_io::OpenedCog>,
+    req: &BenchTile,
     iters: usize,
     clear_cache_each: bool,
 ) -> (f64, f64, usize) {
+    let reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog));
+    let geobox = req.geobox();
     // Warmup
     let mut last_len = 0usize;
     for _ in 0..5 {
         if clear_cache_each {
             engine.store.cache.clear();
         }
-        let b = engine.render_tile(cog, req).await.unwrap();
-        last_len = b.len();
+        let out = reader.render(&geobox, &req.plan).await.unwrap();
+        assert_ne!(out.path, RenderPath::Generic);
+        last_len = out.bytes.len();
     }
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
@@ -72,13 +111,65 @@ async fn bench_tile_sync(
             engine.store.cache.clear();
         }
         let t0 = Instant::now();
-        let b = engine.render_tile(cog, req).await.unwrap();
+        let out = reader.render(&geobox, &req.plan).await.unwrap();
         let us = t0.elapsed().as_secs_f64() * 1e6;
-        last_len = b.len();
+        last_len = out.bytes.len();
         samples.push(us);
     }
     let (med, p99) = summarize_us(samples);
     (med, p99, last_len)
+}
+
+/// Benchmark `CogReader::render` on the exact same fixture/tile/style as `bench_tile_sync`,
+/// asserting non-`Generic` execution path (or exact `Passthrough`).
+async fn bench_reader_route(
+    engine: &Arc<TileEngine>,
+    cog: &Arc<cogzilla_io::OpenedCog>,
+    req: &BenchTile,
+    iters: usize,
+    clear_cache_each: bool,
+    expect_passthrough: bool,
+) -> (f64, f64, usize, RenderPath) {
+    let reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog));
+    let geobox = req.geobox();
+
+    let first = reader.render(&geobox, &req.plan).await.unwrap();
+    assert_ne!(
+        first.path,
+        RenderPath::Generic,
+        "CogReader::render fell back to RenderPath::Generic"
+    );
+    if expect_passthrough {
+        assert_eq!(
+            first.path,
+            RenderPath::Passthrough,
+            "expected RenderPath::Passthrough for aligned JPEG/WebP tile"
+        );
+    }
+    let path = first.path;
+
+    // Warmup
+    let mut last_len = first.bytes.len();
+    for _ in 0..5 {
+        if clear_cache_each {
+            engine.store.cache.clear();
+        }
+        let out = reader.render(&geobox, &req.plan).await.unwrap();
+        last_len = out.bytes.len();
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        if clear_cache_each {
+            engine.store.cache.clear();
+        }
+        let t0 = Instant::now();
+        let out = reader.render(&geobox, &req.plan).await.unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        last_len = out.bytes.len();
+        samples.push(us);
+    }
+    let (med, p99) = summarize_us(samples);
+    (med, p99, last_len, path)
 }
 
 /// Mock HTTP Range server with injected per-request RTT for BM-08.
@@ -275,108 +366,103 @@ async fn main() {
     // Optional parity dump for GDAL oracle comparison
     if let Some(dump_dir) = &args.dump_parity {
         std::fs::create_dir_all(dump_dir).unwrap();
-        let dumps: Vec<(&str, &Arc<cogzilla_io::OpenedCog>, TileRequest)> = vec![
+        let dumps: Vec<(&str, &Arc<cogzilla_io::OpenedCog>, BenchTile)> = vec![
             (
                 "mercator_z12_f32.bin",
                 &cog_merc,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 657, y: 1582 },
-                    tile_size: 256,
-                    bands: BandRequest::Single {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 657, y: 1582 },
+                    256,
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 1000.0),
                         colormap: ColormapName::Viridis,
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                ),
             ),
             (
                 "mercator_z12.png",
                 &cog_merc,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 657, y: 1582 },
-                    tile_size: 256,
-                    bands: BandRequest::Single {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 657, y: 1582 },
+                    256,
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 1000.0),
                         colormap: ColormapName::Viridis,
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::Png,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
             ),
             (
                 "geo4326_z12_f32.bin",
                 &cog_4326,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 657, y: 1583 },
-                    tile_size: 256,
-                    bands: BandRequest::Single {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 657, y: 1583 },
+                    256,
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 1000.0),
                         colormap: ColormapName::Viridis,
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                ),
             ),
             (
                 "sat_utm10n_rgb_z12_f32.bin",
                 &cog_sat,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 652, y: 1583 },
-                    tile_size: 256,
-                    bands: BandRequest::Rgb {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 652, y: 1583 },
+                    256,
+                    RenderStyle::Rgb {
                         bands_1based: [1, 2, 3],
                         rescale_min: [0.0; 3],
                         rescale_max: [0.35; 3],
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                ),
             ),
             (
                 "sat_utm10n_ndvi_z12_f32.bin",
                 &cog_sat,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 652, y: 1583 },
-                    tile_size: 256,
-                    bands: BandRequest::Spectral {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 652, y: 1583 },
+                    256,
+                    RenderStyle::Spectral {
                         expr: SpectralExpr::NormalizedDiff,
                         bands_1based: [1, 2, 3, 4],
                         rescale: (-0.5, 0.5),
                         colormap: ColormapName::Ndvi,
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                ),
             ),
             (
                 "albers5070_z12_f32.bin",
                 &cog_albers,
-                TileRequest {
-                    tile: TileCoord { z: 12, x: 662, y: 1595 },
-                    tile_size: 256,
-                    bands: BandRequest::Single {
+                BenchTile::new(
+                    TileCoord { z: 12, x: 662, y: 1595 },
+                    256,
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 1000.0),
                         colormap: ColormapName::Viridis,
                     },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::RawF32,
-                    unscale: false,
-                },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                ),
             ),
         ];
         for (fname, cog, treq) in dumps {
-            let data = engine.render_tile(cog, &treq).await.unwrap();
-            std::fs::write(dump_dir.join(fname), &data).unwrap();
+            let reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog));
+            let out = reader.render(&treq.geobox(), &treq.plan).await.unwrap();
+            std::fs::write(dump_dir.join(fname), &out.bytes).unwrap();
         }
         println!("Dumped parity tiles to {}", dump_dir.display());
     }
@@ -391,18 +477,17 @@ async fn main() {
         ("WebP_Lossless", OutputFormat::Webp { quality: None }),
         ("RawF32", OutputFormat::RawF32),
     ] {
-        let req = TileRequest {
-            tile: merc_tile,
-            tile_size: 256,
-            bands: BandRequest::Single {
+        let req = BenchTile::new(
+            merc_tile,
+            256,
+            RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 1000.0),
                 colormap: ColormapName::Viridis,
             },
-            resample: ResampleMode::Bilinear,
-            format: fmt,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            fmt,
+        );
         let (med_cold, p99_cold, bytes_len) = bench_tile_sync(&engine, &cog_merc, &req, 80, true).await;
         let (med_warm, p99_warm, _) = bench_tile_sync(&engine, &cog_merc, &req, 200, false).await;
         println!(
@@ -430,18 +515,17 @@ async fn main() {
     // BM-04: Reproj4326 (EPSG:4326 DEFLATE+Pred3 -> Web Mercator PNG & RawF32)
     // ------------------------------------------------------------------------
     {
-        let req = TileRequest {
-            tile: TileCoord { z: 12, x: 657, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::Single {
+        let req = BenchTile::new(
+            TileCoord { z: 12, x: 657, y: 1583 },
+            256,
+            RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 1000.0),
                 colormap: ColormapName::Viridis,
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
         let (med_cold, p99_cold, sz) = bench_tile_sync(&engine, &cog_4326, &req, 60, true).await;
         let (med_warm, p99_warm, _) = bench_tile_sync(&engine, &cog_4326, &req, 200, false).await;
         println!("BM-04 Reproj4326 [PNG]: cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz} B)");
@@ -467,18 +551,17 @@ async fn main() {
     // BM-05: ReprojProjected (Satellite 3-band UTM 10N RGB, UTM LZW, Albers 5070)
     // ------------------------------------------------------------------------
     {
-        let req_sat_png = TileRequest {
-            tile: TileCoord { z: 12, x: 652, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::Rgb {
+        let req_sat_png = BenchTile::new(
+            TileCoord { z: 12, x: 652, y: 1583 },
+            256,
+            RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [0.35; 3],
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
         let (mc, pc, sz) = bench_tile_sync(&engine, &cog_sat, &req_sat_png, 50, true).await;
         let (mw, pw, _) = bench_tile_sync(&engine, &cog_sat, &req_sat_png, 150, false).await;
         println!("BM-05a Satellite UTM10N 3-band RGB [PNG]: cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)");
@@ -499,18 +582,17 @@ async fn main() {
             extra: serde_json::json!({"bytes": sz}),
         });
 
-        let req_utm_lzw = TileRequest {
-            tile: TileCoord { z: 12, x: 652, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::Single {
+        let req_utm_lzw = BenchTile::new(
+            TileCoord { z: 12, x: 652, y: 1583 },
+            256,
+            RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 0.35),
                 colormap: ColormapName::Viridis,
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
         let (mc, pc, sz) = bench_tile_sync(&engine, &cog_utm_lzw, &req_utm_lzw, 50, true).await;
         let (mw, pw, _) = bench_tile_sync(&engine, &cog_utm_lzw, &req_utm_lzw, 150, false).await;
         println!("BM-05b UTM10N LZW+Pred3 [PNG]:            cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)");
@@ -531,18 +613,17 @@ async fn main() {
             extra: serde_json::json!({"bytes": sz}),
         });
 
-        let req_alb = TileRequest {
-            tile: TileCoord { z: 12, x: 662, y: 1595 },
-            tile_size: 256,
-            bands: BandRequest::Single {
+        let req_alb = BenchTile::new(
+            TileCoord { z: 12, x: 662, y: 1595 },
+            256,
+            RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 1000.0),
                 colormap: ColormapName::Viridis,
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
         let (mc, pc, sz) = bench_tile_sync(&engine, &cog_albers, &req_alb, 50, true).await;
         let (mw, pw, _) = bench_tile_sync(&engine, &cog_albers, &req_alb, 150, false).await;
         println!("BM-05c Albers EPSG:5070 [PNG]:            cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)");
@@ -563,19 +644,18 @@ async fn main() {
             extra: serde_json::json!({"bytes": sz}),
         });
 
-        let req_ndvi = TileRequest {
-            tile: TileCoord { z: 12, x: 652, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::Spectral {
+        let req_ndvi = BenchTile::new(
+            TileCoord { z: 12, x: 652, y: 1583 },
+            256,
+            RenderStyle::Spectral {
                 expr: SpectralExpr::NormalizedDiff,
                 bands_1based: [1, 2, 3, 4],
                 rescale: (-0.5, 0.5),
                 colormap: ColormapName::Ndvi,
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
         let (mc, pc, sz) = bench_tile_sync(&engine, &cog_sat, &req_ndvi, 50, true).await;
         let (mw, pw, _) = bench_tile_sync(&engine, &cog_sat, &req_ndvi, 150, false).await;
         println!("BM-05d Satellite Fused NDVI [PNG]:        cold={mc:7.1} us  warm={mw:6.1} us  (size={sz} B)");
@@ -608,40 +688,30 @@ async fn main() {
                 tiles.push(TileCoord { z: 12, x, y });
             }
         }
+        let coast_reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cog_coast));
+        let coast_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 1000.0),
+                colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        let tms = lookup_tms("WebMercatorQuad").unwrap();
+        let geoboxes: Vec<GeoBox> = tiles
+            .iter()
+            .map(|t| GeoBox::from_tms_tile(tms, t.z, t.x, t.y, Some(256)).unwrap())
+            .collect();
         // Warmup once
-        for &t in &tiles {
-            let req = TileRequest {
-                tile: t,
-                tile_size: 256,
-                bands: BandRequest::Single {
-                    band_1based: 1,
-                    rescale: (0.0, 1000.0),
-                    colormap: ColormapName::Viridis,
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            };
-            let _ = engine.render_tile(&cog_coast, &req).await.unwrap();
+        for gb in &geoboxes {
+            let _ = coast_reader.render(gb, &coast_plan).await.unwrap();
         }
         let mut samples = Vec::with_capacity(60);
         for _ in 0..60 {
             let t0 = Instant::now();
-            for &t in &tiles {
-                let req = TileRequest {
-                    tile: t,
-                    tile_size: 256,
-                    bands: BandRequest::Single {
-                        band_1based: 1,
-                        rescale: (0.0, 1000.0),
-                        colormap: ColormapName::Viridis,
-                    },
-                    resample: ResampleMode::Bilinear,
-                    format: OutputFormat::Png,
-                    unscale: false,
-                };
-                let b = engine.render_tile(&cog_coast, &req).await.unwrap();
-                std::hint::black_box(&b);
+            for gb in &geoboxes {
+                let out = coast_reader.render(gb, &coast_plan).await.unwrap();
+                std::hint::black_box(&out.bytes);
             }
             samples.push(t0.elapsed().as_secs_f64() * 1e6 / 32.0);
         }
@@ -796,26 +866,27 @@ async fn main() {
         let open_ms = t0.elapsed().as_secs_f64() * 1e3;
         let open_reqs = req_count.load(Ordering::Relaxed);
 
-        let req = TileRequest {
-            tile: TileCoord { z: 12, x: 657, y: 1582 },
-            tile_size: 256,
-            bands: BandRequest::Single {
+        let reader = CogReader::from_opened(Arc::clone(&remote_eng.tiler), Arc::clone(&cog));
+        let req = BenchTile::new(
+            TileCoord { z: 12, x: 657, y: 1582 },
+            256,
+            RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 1000.0),
                 colormap: ColormapName::Viridis,
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
+        let geobox = req.geobox();
         let t1 = Instant::now();
-        let _ = remote_eng.render_tile(&cog, &req).await.unwrap();
+        let _ = reader.render(&geobox, &req.plan).await.unwrap();
         let first_tile_ms = t1.elapsed().as_secs_f64() * 1e3;
         let total_reqs = req_count.load(Ordering::Relaxed);
         let total_bytes = bytes_sent.load(Ordering::Relaxed);
 
         let t2 = Instant::now();
-        let _ = remote_eng.render_tile(&cog, &req).await.unwrap();
+        let _ = reader.render(&geobox, &req.plan).await.unwrap();
         let warm_tile_us = t2.elapsed().as_secs_f64() * 1e6;
 
         println!(
@@ -868,33 +939,36 @@ async fn main() {
             )
             .unwrap();
 
-        let lsat_req = TileRequest {
-            tile: TileCoord { z: 12, x: 652, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::Rgb {
+        let landsat_reader = MultiCogReader::new(Arc::clone(&engine.tiler), landsat_scene.clone());
+        let sar_reader = MultiCogReader::new(Arc::clone(&engine.tiler), sar_scene.clone());
+        let lsat_req = BenchTile::new(
+            TileCoord { z: 12, x: 652, y: 1583 },
+            256,
+            RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [7500.0; 3],
                 rescale_max: [22500.0; 3],
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
+        let lsat_geobox = lsat_req.geobox();
         // Cold + Warm BM-09
         let mut cold_s = Vec::new();
         for _ in 0..30 {
             engine.store.cache.clear();
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
-            std::hint::black_box(&b);
+            let out = landsat_reader.render(&lsat_geobox, &lsat_req.plan).await.unwrap();
+            assert_ne!(out.path, RenderPath::Generic);
+            std::hint::black_box(&out.bytes);
             cold_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         let mut warm_s = Vec::new();
         let mut lsat_sz = 0;
         for _ in 0..100 {
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&landsat_scene, &lsat_req).await.unwrap();
-            lsat_sz = b.len();
+            let out = landsat_reader.render(&lsat_geobox, &lsat_req.plan).await.unwrap();
+            lsat_sz = out.bytes.len();
             warm_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         let (mc, pc) = summarize_us(cold_s);
@@ -920,32 +994,33 @@ async fn main() {
         });
 
         // BM-10: OPERA RTC-S1 Dual-Pol SAR False-Color RGB ([VV_dB, VH_dB, VV_dB - VH_dB])
-        let sar_req = TileRequest {
-            tile: TileCoord { z: 12, x: 652, y: 1583 },
-            tile_size: 256,
-            bands: BandRequest::SarRgb {
+        let sar_req = BenchTile::new(
+            TileCoord { z: 12, x: 652, y: 1583 },
+            256,
+            RenderStyle::SarRgb {
                 bands_1based: [1, 2],
                 rescale_min: [-20.0, -25.0, 0.0],
                 rescale_max: [0.0, -5.0, 15.0],
             },
-            resample: ResampleMode::Bilinear,
-            format: OutputFormat::Png,
-            unscale: false,
-        };
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
+        let sar_geobox = sar_req.geobox();
         let mut cold_s = Vec::new();
         for _ in 0..30 {
             engine.store.cache.clear();
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
-            std::hint::black_box(&b);
+            let out = sar_reader.render(&sar_geobox, &sar_req.plan).await.unwrap();
+            assert_ne!(out.path, RenderPath::Generic);
+            std::hint::black_box(&out.bytes);
             cold_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         let mut warm_s = Vec::new();
         let mut sar_sz = 0;
         for _ in 0..100 {
             let t0 = Instant::now();
-            let b = engine.render_multi_cog_tile(&sar_scene, &sar_req).await.unwrap();
-            sar_sz = b.len();
+            let out = sar_reader.render(&sar_geobox, &sar_req.plan).await.unwrap();
+            sar_sz = out.bytes.len();
             warm_s.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         let (mc, pc) = summarize_us(cold_s);
@@ -982,24 +1057,24 @@ async fn main() {
         ];
         println!("BM-11 Multi-Zoom Pyramid (Landsat C2 uint16 3-File RGB PNG):");
         for (z, x, y) in zoom_tiles {
-            let zreq = TileRequest {
-                tile: TileCoord { z, x, y },
-                tile_size: 256,
-                bands: BandRequest::Rgb {
+            let zreq = BenchTile::new(
+                TileCoord { z, x, y },
+                256,
+                RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [7500.0; 3],
                     rescale_max: [22500.0; 3],
                 },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            };
+                ResampleMode::Bilinear,
+                OutputFormat::Png,
+            );
+            let zgb = zreq.geobox();
             // Warmup + measure warm
-            let b0 = engine.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
+            let b0 = landsat_reader.render(&zgb, &zreq.plan).await.unwrap().bytes;
             let mut zs = Vec::with_capacity(50);
             for _ in 0..50 {
                 let t0 = Instant::now();
-                let b = engine.render_multi_cog_tile(&landsat_scene, &zreq).await.unwrap();
+                let b = landsat_reader.render(&zgb, &zreq.plan).await.unwrap().bytes;
                 std::hint::black_box(&b);
                 zs.push(t0.elapsed().as_secs_f64() * 1e6);
             }
@@ -1017,57 +1092,213 @@ async fn main() {
 
         // Dump parity tiles for Landsat uint16 RGB, OPERA SAR-RGB, and multi-zoom z=8 & z=14!
         if let Some(dump_dir) = &args.dump_parity {
-            let lsat_f32 = engine
-                .render_multi_cog_tile(
-                    &landsat_scene,
-                    &TileRequest {
-                        format: OutputFormat::RawF32,
-                        unscale: false,
-                        ..lsat_req.clone()
-                    },
-                )
-                .await
-                .unwrap();
+            let mut lsat_f32_plan = lsat_req.plan.clone();
+            lsat_f32_plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
+            let lsat_f32 = landsat_reader.render(&lsat_geobox, &lsat_f32_plan).await.unwrap().bytes;
             std::fs::write(dump_dir.join("landsat_c2_rgb_z12_f32.bin"), &lsat_f32).unwrap();
 
-            let sar_f32 = engine
-                .render_multi_cog_tile(
-                    &sar_scene,
-                    &TileRequest {
-                        format: OutputFormat::RawF32,
-                        unscale: false,
-                        ..sar_req.clone()
-                    },
-                )
-                .await
-                .unwrap();
+            let mut sar_f32_plan = sar_req.plan.clone();
+            sar_f32_plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
+            let sar_f32 = sar_reader.render(&sar_geobox, &sar_f32_plan).await.unwrap().bytes;
             std::fs::write(dump_dir.join("opera_sar_rgb_z12_f32.bin"), &sar_f32).unwrap();
 
             for (z, x, y) in [(8u8, 40u32, 98u32), (10, 163, 395), (14, 2608, 6332)] {
-                let z_f32 = engine
-                    .render_multi_cog_tile(
-                        &landsat_scene,
-                        &TileRequest {
-                            tile: TileCoord { z, x, y },
-                            tile_size: 256,
-                            bands: BandRequest::Rgb {
-                                bands_1based: [1, 2, 3],
-                                rescale_min: [7500.0; 3],
-                                rescale_max: [22500.0; 3],
-                            },
-                            resample: ResampleMode::Bilinear,
-                            format: OutputFormat::RawF32,
-                            unscale: false,
-                        },
-                    )
-                    .await
-                    .unwrap();
+                let zreq = BenchTile::new(
+                    TileCoord { z, x, y },
+                    256,
+                    RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [7500.0; 3],
+                        rescale_max: [22500.0; 3],
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::RawF32,
+                );
+                let z_f32 = landsat_reader.render(&zreq.geobox(), &zreq.plan).await.unwrap().bytes;
                 std::fs::write(dump_dir.join(format!("landsat_c2_z{z}_f32.bin")), &z_f32).unwrap();
             }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // BM-12: Reader-Route (`CogReader::render` fast-path verification, #871)
+    // ------------------------------------------------------------------------
+    {
+        let reader_cases: Vec<(&str, &Arc<cogzilla_io::OpenedCog>, BenchTile)> = vec![
+            (
+                "NativeMercator-PNG",
+                &cog_merc,
+                BenchTile::new(
+                    merc_tile,
+                    256,
+                    RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Viridis,
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
+            ),
+            (
+                "Reproj4326-PNG",
+                &cog_4326,
+                BenchTile::new(
+                    TileCoord { z: 12, x: 657, y: 1583 },
+                    256,
+                    RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Viridis,
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
+            ),
+            (
+                "SatUTM10N-RGB-PNG",
+                &cog_sat,
+                BenchTile::new(
+                    TileCoord { z: 12, x: 652, y: 1583 },
+                    256,
+                    RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0; 3],
+                        rescale_max: [0.35; 3],
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
+            ),
+        ];
+        for (label, cog, req) in reader_cases {
+            let (med_cold, p99_cold, sz, path) =
+                bench_reader_route(&engine, cog, &req, 60, true, false).await;
+            let (med_warm, p99_warm, _, _) =
+                bench_reader_route(&engine, cog, &req, 200, false, false).await;
+            println!(
+                "BM-12 ReaderRoute [{label:18}] ({path:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz} B)"
+            );
+            results.push(BenchResult {
+                id: format!("BM-12-{label}-cold"),
+                name: format!("ReaderRoute {label} (cold)"),
+                median_us: med_cold,
+                p99_us: p99_cold,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
+                extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+            });
+            results.push(BenchResult {
+                id: format!("BM-12-{label}-warm"),
+                name: format!("ReaderRoute {label} (warm)"),
+                median_us: med_warm,
+                p99_us: p99_warm,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
+                extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+            });
         }
     }
 
     let out_json = args.results_dir.join("cogzilla_results.json");
     std::fs::write(&out_json, serde_json::to_string_pretty(&results).unwrap()).unwrap();
     println!("Saved results to {}", out_json.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::{MemoryByteStore, OpenedCog};
+    use cogzilla_proj::tile_bounds_3857;
+    use cogzilla_raster::{Affine2D, SampleType};
+    use cogzilla_tiff::{
+        ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+    };
+    use cogzilla_tiler::TilerContext;
+
+    #[tokio::test]
+    async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
+        let tile = TileCoord { z: 12, x: 655, y: 1583 };
+        let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_COGMARK_PASSTHROUGH\xFF\xD9";
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let tile_px = 256u32;
+        let res_x = (max_x - min_x) / f64::from(tile_px);
+        let res_y = (max_y - min_y) / f64::from(tile_px);
+        let pixel_to_crs = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: min_x,
+            d: 0.0,
+            e: -res_y,
+            f: max_y,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().unwrap();
+        let ifd = IfdMeta {
+            width: tile_px,
+            height: tile_px,
+            tile_width: tile_px,
+            tile_height: tile_px,
+            tiles_across: 1,
+            tiles_down: 1,
+            samples_per_pixel: 3,
+            sample_type: SampleType::Uint8,
+            compression: Compression::Jpeg,
+            predictor: Predictor::None,
+            planar_config: PlanarConfig::Chunky,
+            photometric: 6,
+            is_stripped: false,
+            extra_samples: Vec::new(),
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: vec![0].into_boxed_slice(),
+            tile_byte_counts: vec![payload.len() as u32].into_boxed_slice(),
+            jpeg_tables: None,
+            mask_ifd: None,
+        };
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+            nodata: None,
+            nodata_f64: None,
+            scales: vec![1.0; 3],
+            offsets: vec![0.0; 3],
+            scales_f64: vec![1.0; 3],
+            offsets_f64: vec![0.0; 3],
+            band_metadata: vec![Vec::new(); 3],
+            band_descriptions: vec![String::new(); 3],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+        let store = MemoryByteStore::new();
+        store.insert("mem://cogmark_pass.tif", payload.to_vec());
+        let cog = Arc::new(OpenedCog::from_index(12345, "mem://cogmark_pass.tif", index));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cog));
+
+        let req = BenchTile::new(
+            tile,
+            256,
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [255.0; 3],
+            },
+            ResampleMode::Bilinear,
+            OutputFormat::Jpeg { quality: 85 },
+        );
+        let out = reader.render(&req.geobox(), &req.plan).await.unwrap();
+        assert_eq!(out.path, RenderPath::Passthrough);
+        assert_eq!(out.bytes.as_ref(), payload);
+    }
 }

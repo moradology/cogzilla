@@ -1,0 +1,374 @@
+
+use bytes::Bytes;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::{Resp, RespBody};
+use crate::http::array_resolve::attach_x_assets;
+use crate::http::ogc::method_not_allowed_opt;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{plain_full_resp, plain_resp, web_mercator_buffered_3857_bbox};
+use http_body_util::Full;
+#[cfg(feature = "pgstac")]
+use hyper::Method;
+use hyper::{Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, ETAG, HeaderName, HeaderValue};
+use std::sync::atomic::Ordering;
+#[cfg(feature = "pgstac")]
+pub(super) fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
+    if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
+        resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
+    }
+    resp
+}
+
+pub(super) fn cache_control_header() -> &'static HeaderValue {
+    crate::config::Config::global().cache_control_header()
+}
+
+pub(super) fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    trimmed.split(',').any(|part| {
+        let p = part.trim();
+        p.strip_prefix("W/").unwrap_or(p) == target
+    })
+}
+
+pub(super) fn attach_geo_headers<B>(
+    resp: &mut Response<B>,
+    bbox: [f64; 4],
+    epsg: Option<u16>,
+    is_crs84: bool,
+) {
+    if resp.status() != StatusCode::OK {
+        return;
+    }
+    if let Ok(hv) = HeaderValue::from_str(&format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])) {
+        resp.headers_mut().insert(HeaderName::from_static("content-bbox"), hv);
+    }
+    let crs_hv = if is_crs84 {
+        Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/OGC/0/CRS84>"))
+    } else {
+        match epsg {
+            Some(3857) => Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/3857>")),
+            Some(4326) => Some(HeaderValue::from_static("<http://www.opengis.net/def/crs/EPSG/0/4326>")),
+            Some(other) => HeaderValue::from_str(&format!("<http://www.opengis.net/def/crs/EPSG/0/{other}>")).ok(),
+            None => None,
+        }
+    };
+    if let Some(hv) = crs_hv {
+        resp.headers_mut().insert(HeaderName::from_static("content-crs"), hv);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct TileGeoOpts {
+    buffer: f32,
+    tile_size: u32,
+    has_explicit_ts: bool,
+}
+
+impl TileGeoOpts {
+    pub(super) fn from_pq(pq: &ParsedQuery) -> Self {
+        Self { buffer: pq.buffer, tile_size: pq.tile_size, has_explicit_ts: pq.has_explicit_tile_size() }
+    }
+}
+
+pub(super) fn attach_tile_geo_headers<B>(
+    resp: &mut Response<B>,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    scale_opt: Option<u32>,
+    pq: &ParsedQuery,
+) {
+    attach_tile_geo_headers_opts(resp, tms, z, x, y, scale_opt, TileGeoOpts::from_pq(pq));
+}
+
+pub(super) fn attach_tile_geo_headers_opts<B>(
+    resp: &mut Response<B>,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    scale_opt: Option<u32>,
+    opts: TileGeoOpts,
+) {
+    if resp.status() != StatusCode::OK {
+        return;
+    }
+    let eff_ts = |base: u32| {
+        scale_opt.map(|sc| sc.saturating_mul(base)).unwrap_or(if opts.has_explicit_ts { opts.tile_size } else { base })
+    };
+    if tms == "WebMercatorQuad" {
+        let bbox = web_mercator_buffered_3857_bbox(z, x, y, opts.buffer, eff_ts(256));
+        attach_geo_headers(resp, bbox, Some(3857), false);
+    } else if let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
+        && let Some(m) = tms_def.matrix(z)
+        && let Some(bbox) = tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
+    {
+        attach_geo_headers(resp, bbox, Some(tms_def.epsg), tms == "WorldCRS84Quad");
+    }
+}
+
+pub(super) fn attach_geo_and_assets(
+    resp: &mut Resp,
+    geo_meta: Option<([f64; 4], Option<u16>, bool)>,
+    x_assets: &[String],
+) {
+    if let Some((bbox, epsg, is_crs84)) = geo_meta {
+        attach_geo_headers(resp, bbox, epsg, is_crs84);
+    }
+    attach_x_assets(resp, x_assets);
+}
+
+pub(super) fn json_full_ok(val: &serde_json::Value, content_type: &'static str) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(val).unwrap_or_default();
+    let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
+    super::html::append_vary_accept(resp.headers_mut());
+    resp
+}
+
+pub(super) fn json_ok(val: &serde_json::Value, content_type: &'static str) -> Resp {
+    json_full_ok(val, content_type).map(RespBody::Full)
+}
+
+#[inline]
+pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), EngineError> {
+    Ok((Bytes::from(body.to_string()), "application/json"))
+}
+
+pub(super) fn to_http_response(
+    engine: &TileEngine,
+    res: Result<(Bytes, &'static str), EngineError>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    match res {
+        Ok((bytes, content_type)) => {
+            let etag = crate::is_binary_content_type(content_type)
+                .then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
+            binary_or_plain_response(engine, bytes, content_type, etag, if_none_match)
+        }
+        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
+        Err(e) => error_to_http_response(&e),
+    }
+}
+
+pub(super) fn to_http_response_cached(
+    engine: &TileEngine,
+    res: Result<crate::tile_cache::CachedTile, EngineError>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    match res {
+        Ok(tile) => binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match),
+        Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
+        Err(e) => error_to_http_response(&e),
+    }
+}
+
+fn binary_or_plain_response(
+    engine: &TileEngine,
+    bytes: Bytes,
+    content_type: &'static str,
+    etag: Option<HeaderValue>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let Some(etag_hv) = etag else {
+        return plain_resp(StatusCode::OK, bytes, content_type);
+    };
+    if let Some(inm) = if_none_match
+        && etag_hv.to_str().is_ok_and(|s| etag_matches(inm, s))
+    {
+        engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
+        let mut resp = Response::new(RespBody::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().insert(ETAG, etag_hv);
+        resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        return resp;
+    }
+    let mut resp = plain_resp(StatusCode::OK, bytes, content_type);
+    resp.headers_mut().insert(ETAG, etag_hv);
+    resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
+    resp
+}
+
+fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    plain_full_resp(status, Bytes::from(serde_json::json!({ "detail": msg }).to_string()), "application/json")
+}
+
+pub(super) fn json_error_resp(status: StatusCode, msg: &str) -> Resp {
+    json_error_full_resp(status, msg).map(RespBody::Full)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpErrorClass {
+    ClientFault,
+    Forbidden,
+    NotFound,
+    NotImplemented,
+    UpstreamFault,
+    UpstreamTimeout,
+    Internal,
+}
+
+impl HttpErrorClass {
+    pub(crate) const fn status(self) -> StatusCode {
+        match self {
+            Self::ClientFault => StatusCode::BAD_REQUEST,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+            Self::UpstreamFault => StatusCode::BAD_GATEWAY,
+            Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+pub(crate) fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> HttpErrorClass {
+    use cogzilla_tiff::TiffError;
+    match err {
+        TiffError::UnsupportedCompression(_)
+        | TiffError::UnsupportedPredictor(_)
+        | TiffError::UnsupportedSampleFormat { .. }
+        | TiffError::UnsupportedGcpGeoreferencing(_) => HttpErrorClass::NotImplemented,
+        _ => HttpErrorClass::ClientFault,
+    }
+}
+
+fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a cogzilla_io::IoError> {
+    let mut src = err.source();
+    while let Some(s) = src {
+        if let Some(io_e @ cogzilla_io::IoError::Forbidden(_)) = s.downcast_ref::<cogzilla_io::IoError>() {
+            return Some(io_e);
+        }
+        src = s.source();
+    }
+    None
+}
+
+pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
+    use cogzilla_io::IoError;
+    match io_e.root() {
+        IoError::InvalidUri(_) | IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
+        IoError::Unsupported(_) | IoError::Codec(cogzilla_codec::CodecError::Unsupported(_)) => {
+            HttpErrorClass::NotImplemented
+        }
+        IoError::Tiff(e) => classify_tiff_error(e),
+        IoError::Forbidden(_) | IoError::HttpStatus { status: 401 | 403, .. } => HttpErrorClass::Forbidden,
+        IoError::HttpStatus { status: 404, .. } => HttpErrorClass::NotFound,
+        IoError::HttpStatus { status: 408 | 504, .. } => HttpErrorClass::UpstreamTimeout,
+        IoError::Codec(_)
+        | IoError::Transport(_)
+        | IoError::HttpStatus { .. }
+        | IoError::RangeNotSupported { .. }
+        | IoError::SourceChanged { .. }
+        | IoError::ResponseTooLarge { .. } => HttpErrorClass::UpstreamFault,
+        IoError::Http(req_err) => {
+            if find_forbidden_source(req_err).is_some() {
+                HttpErrorClass::Forbidden
+            } else if req_err.is_timeout() {
+                HttpErrorClass::UpstreamTimeout
+            } else {
+                HttpErrorClass::UpstreamFault
+            }
+        }
+        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => HttpErrorClass::NotFound,
+        IoError::Fs(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => HttpErrorClass::UpstreamTimeout,
+        _ => HttpErrorClass::Internal,
+    }
+}
+
+pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<Bytes>> {
+    match err {
+        EngineError::Shared(inner) => error_to_full_http_response(inner),
+        EngineError::NoContent => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("access-control-allow-origin", "*")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        EngineError::MethodNotAllowed(allow) => method_not_allowed_opt(Some(allow)).map(|b| match b {
+            RespBody::Full(f) => f,
+            RespBody::Stream(_) => Full::new(Bytes::new()),
+        }),
+        EngineError::NotFound(msg) => json_error_full_resp(HttpErrorClass::NotFound.status(), msg),
+        EngineError::NotImplemented(msg) => json_error_full_resp(HttpErrorClass::NotImplemented.status(), msg),
+        EngineError::BadGateway(msg) => json_error_full_resp(HttpErrorClass::UpstreamFault.status(), msg),
+        EngineError::BadRequest(msg) => json_error_full_resp(HttpErrorClass::ClientFault.status(), msg),
+        EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
+        EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        EngineError::Tms(e @ cogzilla_tms::TmsError::UnknownTileMatrixSet(_)) => {
+            json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
+        }
+        EngineError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        EngineError::Zarr(e) => super::zarr::zarr_error_to_response(e),
+        EngineError::Io(io_e) => {
+            let class = classify_io_error(io_e);
+            let status = class.status();
+            match io_e.root() {
+                cogzilla_io::IoError::HttpStatus { status: code @ (401 | 403), url } => {
+                    json_error_full_resp(status, &format!("origin refused access (HTTP {code}) fetching {url}"))
+                }
+                e @ cogzilla_io::IoError::SourceChanged { .. } => {
+                    let mut r = json_error_full_resp(status, &e.to_string());
+                    r.headers_mut().insert("x-cogzilla-retry", HeaderValue::from_static("1"));
+                    r
+                }
+                e @ cogzilla_io::IoError::Http(req_err) => {
+                    if let Some(forb) = find_forbidden_source(req_err) {
+                        json_error_full_resp(status, &forb.to_string())
+                    } else if req_err.is_timeout() {
+                        json_error_full_resp(status, &format!("upstream timeout: {e}"))
+                    } else {
+                        json_error_full_resp(status, &e.to_string())
+                    }
+                }
+                e => {
+                    if class == HttpErrorClass::Internal {
+                        tracing::warn!(error = %e, "request failed with 500");
+                    }
+                    json_error_full_resp(status, &e.to_string())
+                }
+            }
+        }
+        other => {
+            tracing::warn!(error = %other, "request failed with 500");
+            json_error_full_resp(HttpErrorClass::Internal.status(), &other.to_string())
+        }
+    }
+}
+
+pub(super) fn error_to_http_response(err: &EngineError) -> Resp {
+    error_to_full_http_response(err).map(RespBody::Full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncached_npy_response_receives_etag_and_304() {
+        let engine = TileEngine::new(1024 * 1024);
+        let payload = Bytes::from_static(b"\x93NUMPY\x01\x00test");
+        let resp = to_http_response(&engine, Ok((payload.clone(), "application/x-npy")), None);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .expect("uncached NPY response must include an ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with("W/\"cgz-"));
+        assert!(resp.headers().contains_key(CACHE_CONTROL));
+
+        let resp_304 = to_http_response(&engine, Ok((payload, "application/x-npy")), Some(&etag));
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+    }
+}

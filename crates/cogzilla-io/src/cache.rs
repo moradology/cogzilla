@@ -1,13 +1,124 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+use std::future::Future;
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
-use dashmap::DashMap;
-use tokio::sync::Notify;
 
 use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget};
+use crate::sync_map::SyncMap;
+
+/// Target-agnostic singleflight notifier: delegates to `tokio::sync::Notify` under `native-io`
+/// and uses a lightweight generation counter + waker list under `!native-io` / `wasm32`.
+pub struct SingleflightNotify {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    inner: tokio::sync::Notify,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    state: Mutex<(u64, Vec<std::task::Waker>)>,
+}
+
+impl std::fmt::Debug for SingleflightNotify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightNotify").finish_non_exhaustive()
+    }
+}
+
+impl SingleflightNotify {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            inner: tokio::sync::Notify::new(),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            state: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    pub fn notify_waiters(&self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.notify_waiters();
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let wakers = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 = guard.0.wrapping_add(1);
+                std::mem::take(&mut guard.1)
+            };
+            for w in wakers {
+                w.wake();
+            }
+        }
+    }
+
+    pub fn notified(&self) -> SingleflightNotified<'_> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.notified()
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let start_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+            SingleflightNotified {
+                notify: self,
+                start_gen,
+            }
+        }
+    }
+}
+
+impl Default for SingleflightNotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub type SingleflightNotified<'a> = tokio::sync::futures::Notified<'a>;
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub struct SingleflightNotified<'a> {
+    notify: &'a SingleflightNotify,
+    start_gen: u64,
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+impl std::fmt::Debug for SingleflightNotified<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightNotified").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+impl SingleflightNotified<'_> {
+    pub fn enable(self: Pin<&mut Self>) -> bool {
+        // `start_gen` is captured eagerly in `notified()`.
+        false
+    }
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+impl Future for SingleflightNotified<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != self.start_gen {
+            Poll::Ready(())
+        } else {
+            guard.1.push(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
@@ -24,19 +135,25 @@ pub struct BlockKey {
 ///   in 1 RTT instead of triggering `K` serialized retry storms).
 /// - `None`: leader was cancelled/dropped before completing (waiters retry and elect a new leader).
 pub struct InFlightBlock {
-    pub notify: Notify,
+    pub notify: SingleflightNotify,
     outcome: Mutex<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
+}
+
+impl std::fmt::Debug for InFlightBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightBlock").finish_non_exhaustive()
+    }
 }
 
 impl InFlightBlock {
     fn new() -> Self {
         Self {
-            notify: Notify::new(),
+            notify: SingleflightNotify::new(),
             outcome: Mutex::new(None),
         }
     }
 
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+    pub fn notified(&self) -> SingleflightNotified<'_> {
         self.notify.notified()
     }
 
@@ -73,7 +190,7 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 /// stamps the entry from a shared counter, and eviction removes the entries with the oldest stamps.
 /// Hits stay lock-free (one relaxed store into the entry).
 pub struct SingleflightBlockCache {
-    map: DashMap<BlockKey, CacheEntry, ahash::RandomState>,
+    map: SyncMap<BlockKey, CacheEntry>,
     budget: ByteBudget,
     /// Optional peer L2 compressed-block cache sharing the same total `--cache-mb` RAM budget.
     peer_raw: Option<Arc<RawBlockCache>>,
@@ -82,6 +199,20 @@ pub struct SingleflightBlockCache {
     pub coalesced_waiters: AtomicU64,
 }
 
+impl std::fmt::Debug for SingleflightBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingleflightBlockCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .field("coalesced_waiters", &self.coalesced_waiters.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
 pub enum LookupResult {
     Hit(Arc<DecodedTile>),
     /// Caller owns the miss and MUST call `complete(key, tile)`, `fail(key, err)`, or `abort(key)`!
@@ -97,7 +228,7 @@ impl SingleflightBlockCache {
 
     pub fn new_with_peer(max_bytes: usize, peer_raw: Option<Arc<RawBlockCache>>) -> Self {
         Self {
-            map: DashMap::with_capacity_and_hasher(2048, ahash::RandomState::new()),
+            map: SyncMap::with_capacity(2048),
             budget: ByteBudget::new(max_bytes as u64),
             peer_raw,
             hits: AtomicU64::new(0),
@@ -127,7 +258,7 @@ impl SingleflightBlockCache {
     /// in-flight (returning the live owner's `InFlightBlock`), or `None` if removed/aborted.
     #[inline(always)]
     pub fn peek_state(&self, key: &BlockKey) -> Option<Result<Arc<DecodedTile>, Arc<InFlightBlock>>> {
-        self.map.get(key).map(|entry| match entry.value() {
+        self.map.with_value(key, |val| match val {
             CacheEntry::Ready { tile, last_used } => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.budget.touch_hit(last_used);
@@ -139,13 +270,16 @@ impl SingleflightBlockCache {
 
     #[inline(always)]
     pub fn try_get_fast(&self, key: &BlockKey) -> Option<Arc<DecodedTile>> {
-        if let Some(entry) = self.map.get(key)
-            && let CacheEntry::Ready { tile, last_used } = entry.value() {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.budget.touch_hit(last_used);
-                return Some(tile.clone());
-            }
-        None
+        self.map
+            .with_value(key, |val| match val {
+                CacheEntry::Ready { tile, last_used } => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.budget.touch_hit(last_used);
+                    Some(tile.clone())
+                }
+                CacheEntry::InFlight(_) => None,
+            })
+            .flatten()
     }
 
     /// Acquire either a cached tile, singleflight ownership to fetch it, or a waiter handle.
@@ -154,9 +288,9 @@ impl SingleflightBlockCache {
             return LookupResult::Hit(tile);
         }
 
-        use dashmap::mapref::entry::Entry;
-        match self.map.entry(key) {
-            Entry::Occupied(occ) => match occ.get() {
+        self.map.acquire_or_insert(
+            key,
+            |val| match val {
                 CacheEntry::Ready { tile, last_used } => {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     self.budget.touch_hit(last_used);
@@ -167,12 +301,14 @@ impl SingleflightBlockCache {
                     LookupResult::Wait(flight.clone())
                 }
             },
-            Entry::Vacant(vac) => {
+            || {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                vac.insert(CacheEntry::InFlight(Arc::new(InFlightBlock::new())));
-                LookupResult::Owner
-            }
-        }
+                (
+                    CacheEntry::InFlight(Arc::new(InFlightBlock::new())),
+                    LookupResult::Owner,
+                )
+            },
+        )
     }
 
     /// Complete an in-flight fetch, storing the decoded tile and waking all singleflight waiters.
@@ -260,21 +396,24 @@ impl SingleflightBlockCache {
 
     /// Recompute actual Ready bytes in the map (for diagnostics and invariant tests).
     pub fn exact_ready_bytes(&self) -> usize {
-        self.map
-            .iter()
-            .map(|item| match item.value() {
-                CacheEntry::Ready { tile, .. } => tile_bytes(tile),
-                CacheEntry::InFlight(_) => 0,
-            })
-            .sum()
+        let mut total = 0usize;
+        self.map.for_each(|_, val| {
+            if let CacheEntry::Ready { tile, .. } = val {
+                total += tile_bytes(tile);
+            }
+        });
+        total
     }
 
     /// Number of currently in-flight entries (should be 0 when idle).
     pub fn in_flight_count(&self) -> usize {
-        self.map
-            .iter()
-            .filter(|item| matches!(item.value(), CacheEntry::InFlight(_)))
-            .count()
+        let mut count = 0usize;
+        self.map.for_each(|_, val| {
+            if matches!(val, CacheEntry::InFlight(_)) {
+                count += 1;
+            }
+        });
+        count
     }
 }
 
@@ -282,15 +421,13 @@ impl EvictTarget for SingleflightBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.map
-            .iter()
-            .filter_map(|item| match item.value() {
-                CacheEntry::Ready { last_used, .. } => {
-                    Some((last_used.load(Ordering::Relaxed), *item.key()))
-                }
-                CacheEntry::InFlight(_) => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.map.for_each(|k, val| {
+            if let CacheEntry::Ready { last_used, .. } = val {
+                out.push((last_used.load(Ordering::Relaxed), *k));
+            }
+        });
+        out
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
@@ -321,6 +458,15 @@ pub struct InFlightGuard {
     cache: Arc<SingleflightBlockCache>,
     key: BlockKey,
     done: bool,
+}
+
+impl std::fmt::Debug for InFlightGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InFlightGuard")
+            .field("key", &self.key)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InFlightGuard {
@@ -359,16 +505,28 @@ struct RawEntry {
 /// pressure, L2 serves the compressed block in ~0.2ms of local CPU instead of a 10-150ms remote
 /// Range request, multiplying effective RAM cache capacity 2-10x within the same `--cache-mb`.
 pub struct RawBlockCache {
-    map: DashMap<BlockKey, RawEntry, ahash::RandomState>,
+    map: SyncMap<BlockKey, RawEntry>,
     budget: ByteBudget,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
 }
 
+impl std::fmt::Debug for RawBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawBlockCache")
+            .field("entries", &self.map.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl RawBlockCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
+            map: SyncMap::new(),
             budget: ByteBudget::new(max_bytes as u64),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -380,10 +538,12 @@ impl RawBlockCache {
         if self.budget.max_bytes() == 0 {
             return None;
         }
-        if let Some(entry) = self.map.get(key) {
+        if let Some(bytes) = self.map.with_value(key, |entry| {
             self.hits.fetch_add(1, Ordering::Relaxed);
             self.budget.touch_hit(&entry.last_used);
-            return Some(entry.bytes.clone());
+            entry.bytes.clone()
+        }) {
+            return Some(bytes);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
@@ -434,10 +594,11 @@ impl EvictTarget for RawBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.map
-            .iter()
-            .map(|item| (item.value().last_used.load(Ordering::Relaxed), *item.key()))
-            .collect()
+        let mut out = Vec::new();
+        self.map.for_each(|k, v| {
+            out.push((v.last_used.load(Ordering::Relaxed), *k));
+        });
+        out
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {

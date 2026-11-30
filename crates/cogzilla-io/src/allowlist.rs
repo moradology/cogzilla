@@ -8,9 +8,10 @@
 //! restricts every dynamically opened location to that list. Datasets
 //! registered at startup (`--dataset`, `--scene`, `--mosaic`) are not affected.
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 
-use crate::backend::IoError;
+use crate::error::IoError;
 
 pub const ALLOWED_URL_PREFIXES_ENV: &str = "COGZILLA_ALLOWED_URL_PREFIXES";
 pub const ALLOWLIST_RESOLVE_SYMLINKS_ENV: &str = "COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS";
@@ -34,6 +35,62 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, ()> {
     }
     Err(())
 }
+
+/// Returns `true` if `uri` uses an explicit remote protocol (`http://`, `https://`, `s3://`,
+/// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`).
+pub fn is_remote_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("s3://")
+        || trimmed.starts_with("gs://")
+        || trimmed.starts_with("az://")
+        || trimmed.starts_with("abfs://")
+        || trimmed.starts_with("abfss://")
+        || trimmed
+            .strip_prefix("/vsicurl/")
+            .is_some_and(|r| r.starts_with("http://") || r.starts_with("https://"))
+        || trimmed.starts_with("/vsis3/")
+        || trimmed.starts_with("/vsigs/")
+        || trimmed.starts_with("/vsiaz/")
+}
+
+/// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
+/// bare filesystem paths, relative paths, or unknown schemes).
+pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
+    !is_remote_uri(uri)
+}
+
+/// Enforce that a child/asset URI referenced from `parent_uri` does not cross from a remote
+/// document into a local filesystem path (`file://`, bare path, `/...`, or non-remote scheme),
+/// and also satisfies `COGZILLA_ALLOWED_URL_PREFIXES` when configured.
+pub fn check_child_uri_allowed(
+    parent_uri: &str,
+    child_uri: &str,
+    context: &str,
+) -> Result<(), IoError> {
+    if is_remote_uri(parent_uri) && is_local_or_non_remote_uri(child_uri) {
+        return Err(IoError::Forbidden(format!(
+            "remote {context} forbidden from referencing local href {}",
+            crate::error::redact_http_url(child_uri)
+        )));
+    }
+    check_uri_allowed(child_uri)
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub fn check_uri_allowed(_uri: &str) -> Result<(), IoError> {
+    Ok(())
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub fn allowlist_enabled() -> bool {
+    false
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod native {
+    use super::*;
 
 fn resolve_symlinks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -311,7 +368,7 @@ pub fn matches_any_prefix_with_opts(
 pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
     match configured() {
         Some(prefixes) if !matches_any_prefix_with_opts(prefixes, uri, resolve_symlinks_enabled()) => {
-            Err(IoError::Forbidden(crate::backend::redact_http_url(uri)))
+            Err(IoError::Forbidden(crate::error::redact_http_url(uri)))
         }
         _ => Ok(()),
     }
@@ -574,3 +631,7 @@ mod tests {
         ));
     }
 }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use native::{allowlist_enabled, check_uri_allowed, matches_any_prefix};

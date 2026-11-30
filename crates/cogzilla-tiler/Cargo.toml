@@ -1,0 +1,57 @@
+[package]
+name = "cogzilla-tiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core dataset reading, tile rendering, orthorectification, vector extraction, and zonal statistics engine for cogzilla"
+
+[features]
+default = ["native"]
+native = ["native-io", "c-codecs", "mozjpeg"]
+native-io = [
+    "cogzilla-io/native-io",
+    "cogzilla-catalog/native-io",
+    "dep:tokio",
+    "dep:dashmap",
+    "dep:ahash",
+]
+c-codecs = ["cogzilla-kernel/c-codecs", "cogzilla-codec/c-codecs", "cogzilla-zarr/c-codecs"]
+mozjpeg = ["cogzilla-kernel/mozjpeg"]
+gpu = ["dep:cogzilla-gpu", "dep:tokio"]
+server-compat = ["native-io"]
+
+[dependencies]
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-tms = { path = "../cogzilla-tms" }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
+cogzilla-io = { path = "../cogzilla-io", default-features = false }
+cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
+bytes.workspace = true
+futures-util.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
+dashmap = { workspace = true, optional = true }
+ahash = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

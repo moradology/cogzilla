@@ -24,6 +24,8 @@ pub enum Compression {
 }
 
 impl Compression {
+    /// Decode a PMTiles v3 compression wire byte (`0 = Unknown`, `1 = None`, `2 = Gzip`,
+    /// `3 = Brotli`, `4 = Zstd`, anything else = `Other(v)`).
     pub const fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Unknown,
@@ -32,6 +34,22 @@ impl Compression {
             3 => Self::Brotli,
             4 => Self::Zstd,
             other => Self::Other(other),
+        }
+    }
+
+    /// Alias for [`Self::from_u8`].
+    #[inline]
+    pub const fn from_byte(v: u8) -> Self {
+        Self::from_u8(v)
+    }
+
+    /// Canonicalize any `Other(v)` variant whose wire code corresponds to a known compression
+    /// (for example, `Compression::Other(1)` normalizes to `Compression::None`).
+    #[inline]
+    pub const fn normalize(self) -> Self {
+        match self {
+            Self::Other(v) => Self::from_u8(v),
+            known => known,
         }
     }
 
@@ -47,13 +65,36 @@ impl Compression {
     }
 
     pub const fn as_str(self) -> &'static str {
-        match self {
+        match self.normalize() {
             Self::Unknown => "unknown",
             Self::None => "none",
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
             Self::Zstd => "zstd",
             Self::Other(_) => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for Compression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Compression {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "none" => Ok(Self::None),
+            "gzip" => Ok(Self::Gzip),
+            "brotli" => Ok(Self::Brotli),
+            "zstd" => Ok(Self::Zstd),
+            _ => Err(format!(
+                "unknown PMTiles compression '{s}' (expected one of: unknown, none, gzip, brotli, zstd)"
+            )),
         }
     }
 }
@@ -130,6 +171,30 @@ impl TileType {
     }
 }
 
+impl std::fmt::Display for TileType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TileType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "unknown" => Ok(Self::Unknown),
+            "mvt" => Ok(Self::Mvt),
+            "png" => Ok(Self::Png),
+            "jpeg" | "jpg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::Webp),
+            "avif" => Ok(Self::Avif),
+            _ => Err(format!(
+                "unknown PMTiles tile type '{s}' (expected one of: unknown, mvt, png, jpeg, webp, avif)"
+            )),
+        }
+    }
+}
+
 /// Parsed 127-byte PMTiles v3 archive header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PmTilesHeader {
@@ -161,12 +226,21 @@ pub struct PmTilesHeader {
 
 #[inline]
 fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
 }
 
 #[inline]
 fn read_i32_le(buf: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
 impl PmTilesHeader {
@@ -303,7 +377,12 @@ impl PmTilesHeader {
                 (self.max_lat_e7 as f64) / 1e7,
             ]
         } else {
-            [-180.0, -85.051_128_78, 180.0, 85.051_128_78]
+            [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]
         }
     }
 
@@ -346,7 +425,11 @@ impl PmTilesHeader {
 
     /// True if `(lon, lat)` falls within `[min_lon..=max_lon] × [min_lat..=max_lat]` (or global WebMercator).
     pub fn point_within_bounds(&self, lon: f64, lat: f64) -> bool {
-        if !lon.is_finite() || !lat.is_finite() || !(-85.051_129..=85.051_129).contains(&lat) {
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-cogzilla_proj::WEB_MERCATOR_MAX_LAT..=cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+                .contains(&lat)
+        {
             return false;
         }
         if !self.has_explicit_bounds() {
@@ -359,16 +442,104 @@ impl PmTilesHeader {
 
 /// WGS84 `[min_lon, min_lat, max_lon, max_lat]` of WebMercator XYZ tile `(z, x, y)`.
 pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
-    let n = (1u64 << (z as u32)) as f64;
-    let min_lon = (x as f64) / n * 360.0 - 180.0;
-    let max_lon = ((x as f64 + 1.0) / n) * 360.0 - 180.0;
-    let max_lat = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64) / n))
-        .sinh()
-        .atan()
-        .to_degrees();
-    let min_lat = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64 + 1.0) / n))
-        .sinh()
-        .atan()
-        .to_degrees();
+    let (min_x, min_y, max_x, max_y) =
+        cogzilla_proj::mercator::tile_bounds_3857(cogzilla_proj::mercator::TileCoord { z, x, y });
+    let (min_lon, min_lat) = cogzilla_proj::mercator::mercator_to_lonlat_deg(min_x, min_y);
+    let (max_lon, max_lat) = cogzilla_proj::mercator::mercator_to_lonlat_deg(max_x, max_y);
     [min_lon, min_lat, max_lon, max_lat]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn global_header() -> PmTilesHeader {
+        PmTilesHeader {
+            root_dir_offset: 127,
+            root_dir_bytes: 0,
+            json_metadata_offset: 127,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 127,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: 127,
+            tile_data_bytes: 0,
+            addressed_tiles_count: 0,
+            tile_entries_count: 0,
+            tile_contents_count: 0,
+            clustered: false,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 4,
+            min_lon_e7: 0,
+            min_lat_e7: 0,
+            max_lon_e7: 0,
+            max_lat_e7: 0,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        }
+    }
+
+    #[test]
+    fn point_within_bounds_rejects_past_web_mercator_max_lat() {
+        let h = global_header();
+        assert_eq!(
+            h.wgs84_bounds(),
+            [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ]
+        );
+        assert!(h.point_within_bounds(0.0, cogzilla_proj::WEB_MERCATOR_MAX_LAT));
+        assert!(h.point_within_bounds(0.0, -cogzilla_proj::WEB_MERCATOR_MAX_LAT));
+        assert!(!h.point_within_bounds(0.0, 85.051129));
+        assert!(!h.point_within_bounds(0.0, -85.051129));
+    }
+
+    #[test]
+    fn compression_and_tile_type_display_from_str() {
+        for c in [
+            Compression::Unknown,
+            Compression::None,
+            Compression::Gzip,
+            Compression::Brotli,
+            Compression::Zstd,
+        ] {
+            assert_eq!(c.to_string().parse::<Compression>().unwrap(), c);
+        }
+        assert!("bogus".parse::<Compression>().unwrap_err().contains("gzip"));
+
+        for t in [
+            TileType::Unknown,
+            TileType::Mvt,
+            TileType::Png,
+            TileType::Jpeg,
+            TileType::Webp,
+            TileType::Avif,
+        ] {
+            assert_eq!(t.to_string().parse::<TileType>().unwrap(), t);
+        }
+        assert_eq!("jpg".parse::<TileType>().unwrap(), TileType::Jpeg);
+        assert!("bogus".parse::<TileType>().unwrap_err().contains("mvt"));
+    }
+
+    #[test]
+    fn compression_from_byte_and_other_normalization() {
+        assert_eq!(Compression::from_byte(0), Compression::Unknown);
+        assert_eq!(Compression::from_byte(1), Compression::None);
+        assert_eq!(Compression::from_byte(2), Compression::Gzip);
+        assert_eq!(Compression::from_byte(3), Compression::Brotli);
+        assert_eq!(Compression::from_byte(4), Compression::Zstd);
+        assert_eq!(Compression::from_byte(99), Compression::Other(99));
+
+        assert_eq!(Compression::Other(1).normalize(), Compression::None);
+        assert_eq!(Compression::Other(1).as_str(), "none");
+        assert_eq!(Compression::Other(2).normalize(), Compression::Gzip);
+        assert_eq!(Compression::Other(99).normalize(), Compression::Other(99));
+        assert_eq!(Compression::Other(99).as_str(), "other");
+    }
 }

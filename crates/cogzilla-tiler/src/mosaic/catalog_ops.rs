@@ -1,0 +1,859 @@
+//! Native MosaicJSON / `SceneCatalog` / GeoParquet resolution, antimeridian-aware scene queries,
+//! catalog registration, and mosaic point querying.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use cogzilla_catalog::catalog::{
+    CatalogQuery, CatalogScene, SceneCatalog, load_catalog_json_str_for_uri,
+};
+use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
+use cogzilla_catalog::MosaicJsonCatalog;
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_raster::coverage::SampleGrid;
+use dashmap::DashMap;
+use serde_json::{Value, json};
+
+use crate::cog::TilerContext;
+use crate::error::{TilerError, asset_fetch_error};
+use crate::ortho::OrthoOptions;
+use crate::stac::server_helpers::apply_point_filters;
+use crate::stac::server_ops::query_cog_point_json;
+
+const MAX_CATALOG_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Unified resolved mosaic backend: either a MosaicJSON document or any [`SceneCatalog`].
+#[derive(Clone)]
+pub enum ResolvedMosaic {
+    MosaicJson(Arc<MosaicJsonCatalog>),
+    Catalog { catalog: Arc<dyn SceneCatalog> },
+}
+
+impl std::fmt::Debug for ResolvedMosaic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MosaicJson(mj) => f.debug_tuple("MosaicJson").field(mj).finish(),
+            Self::Catalog { catalog } => f
+                .debug_struct("Catalog")
+                .field("bounds_wgs84", &catalog.bounds_wgs84())
+                .field("minzoom", &catalog.minzoom())
+                .field("maxzoom", &catalog.maxzoom())
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl ResolvedMosaic {
+    pub fn as_catalog(&self) -> Arc<dyn SceneCatalog> {
+        match self {
+            Self::MosaicJson(mj) => mj.clone() as Arc<dyn SceneCatalog>,
+            Self::Catalog { catalog } => Arc::clone(catalog),
+        }
+    }
+
+    pub fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::MosaicJson(mj) => Some(mj.bounds),
+            Self::Catalog { catalog } => catalog.bounds_wgs84(),
+        }
+    }
+
+    pub fn effective_bounds_wgs84(&self) -> [f64; 4] {
+        self.bounds_wgs84().unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ])
+    }
+
+    pub fn minzoom(&self) -> u8 {
+        match self {
+            Self::MosaicJson(mj) => mj.minzoom,
+            Self::Catalog { catalog } => catalog.minzoom(),
+        }
+    }
+
+    pub fn maxzoom(&self) -> u8 {
+        match self {
+            Self::MosaicJson(mj) => mj.maxzoom,
+            Self::Catalog { catalog } => catalog.maxzoom(),
+        }
+    }
+
+    pub fn doc_version(&self) -> &str {
+        match self {
+            Self::MosaicJson(mj) => &mj.doc_version,
+            Self::Catalog { catalog } => catalog.doc_version(),
+        }
+    }
+
+    pub fn info_json(&self) -> Value {
+        match self {
+            Self::MosaicJson(mj) => mj.info_json(),
+            Self::Catalog { catalog } => catalog.info_json(),
+        }
+    }
+
+    pub fn supports_named_assets(&self) -> bool {
+        match self {
+            Self::MosaicJson(_) => false,
+            Self::Catalog { catalog } => catalog.supports_named_assets(),
+        }
+    }
+}
+
+/// Request-scoped catalog filter parameters decoupled from HTTP query parsing.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogFilterParams {
+    pub assets: Vec<String>,
+    pub datetime: Option<String>,
+    pub collections: Vec<String>,
+    pub filter: Option<String>,
+    pub filter_lang: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub sort_by_datetime: Option<bool>,
+}
+
+impl CatalogFilterParams {
+    pub fn to_catalog_query(&self, bbox_3857: [f64; 4], grid: Option<SampleGrid>) -> CatalogQuery {
+        CatalogQuery {
+            bbox_3857,
+            grid,
+            assets: self.assets.clone(),
+            datetime: self.datetime.clone(),
+            collections: self.collections.clone(),
+            filter: self.filter.clone(),
+            filter_lang: self.filter_lang.clone(),
+            scan_limit: self.scan_limit,
+            sort_by_datetime: self.sort_by_datetime,
+        }
+    }
+}
+
+pub fn flatten_grouped_hrefs(grouped: &[Vec<String>]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for scene in grouped {
+        for href in scene {
+            if seen.insert(href.clone()) {
+                out.push(href.clone());
+            }
+        }
+    }
+    out
+}
+
+pub async fn query_scenes_wgs84(
+    mosaic: &ResolvedMosaic,
+    wgs_bbox: [f64; 4],
+    params: &CatalogFilterParams,
+    grid: Option<SampleGrid>,
+) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
+    let catalog = mosaic.as_catalog();
+    let allow_flat_fallback = !mosaic.supports_named_assets();
+    let [w, s, e, n] = wgs_bbox;
+
+    let mut scenes = if e > 180.0 || w > e {
+        let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
+        let (mx0, my0) = lonlat_deg_to_mercator(w.clamp(-180.0, 180.0), s);
+        let (mx1, my1) = lonlat_deg_to_mercator(180.0, n);
+        let q1 = params.to_catalog_query([mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)], grid);
+        let mut out = catalog
+            .query_scenes_3857_async(&q1)
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+
+        let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s);
+        let (wx1, wy1) = lonlat_deg_to_mercator(e_wrapped.clamp(-180.0, 180.0), n);
+        let q2 = params.to_catalog_query([wx0.min(wx1), wy0.min(wy1), wx0.max(wx1), wy0.max(wy1)], grid);
+        for sc in catalog
+            .query_scenes_3857_async(&q2)
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+        {
+            if !out.contains(&sc) {
+                out.push(sc);
+            }
+        }
+        out
+    } else {
+        let (mx0, my0) = lonlat_deg_to_mercator(w.clamp(-180.0, 180.0), s);
+        let (mx1, my1) = lonlat_deg_to_mercator(e.clamp(-180.0, 180.0), n);
+        let q = params.to_catalog_query([mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1)], grid);
+        catalog
+            .query_scenes_3857_async(&q)
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+    };
+
+    let mut grouped = Vec::with_capacity(scenes.len());
+    scenes.retain(|sc| {
+        if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
+            && !hrefs.is_empty()
+        {
+            grouped.push(hrefs);
+            true
+        } else {
+            false
+        }
+    });
+    Ok((scenes, grouped))
+}
+
+pub async fn query_scenes_3857(
+    mosaic: &ResolvedMosaic,
+    bbox_3857: [f64; 4],
+    params: &CatalogFilterParams,
+    grid: Option<SampleGrid>,
+) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
+    let catalog = mosaic.as_catalog();
+    let allow_flat_fallback = !mosaic.supports_named_assets();
+    let q = params.to_catalog_query(bbox_3857, grid);
+    let mut scenes = catalog
+        .query_scenes_3857_async(&q)
+        .await
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+    let mut grouped = Vec::with_capacity(scenes.len());
+    scenes.retain(|sc| {
+        if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
+            && !hrefs.is_empty()
+        {
+            grouped.push(hrefs);
+            true
+        } else {
+            false
+        }
+    });
+    Ok((scenes, grouped))
+}
+
+pub fn parse_string_list_json(v: &Value) -> Vec<String> {
+    match v {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn geoparquet_opts_from_json(spec: &Value) -> GeoparquetOptions {
+    let mut opts = GeoparquetOptions::default();
+    if let Some(v) = spec.get("assets") {
+        opts.assets = parse_string_list_json(v);
+    }
+    if let Some(v) = spec.get("collections") {
+        opts.collections = parse_string_list_json(v);
+    }
+    if let Some(n) = spec.get("scan_limit").and_then(|v| v.as_u64()) {
+        opts.scan_limit = n as usize;
+    }
+    if let Some(b) = spec.get("sort_by_datetime").and_then(|v| v.as_bool()) {
+        opts.sort_by_datetime = b;
+    }
+    opts
+}
+
+const REMOTE_GEOPARQUET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalCatalogStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GeoparquetCacheValidator {
+    Local(LocalCatalogStamp),
+    Remote { fetched_at: std::time::Instant },
+}
+
+fn geoparquet_cache_validators()
+-> &'static DashMap<String, GeoparquetCacheValidator, ahash::RandomState> {
+    static VALIDATORS: std::sync::OnceLock<
+        DashMap<String, GeoparquetCacheValidator, ahash::RandomState>,
+    > = std::sync::OnceLock::new();
+    VALIDATORS.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
+}
+
+fn local_catalog_stamp(uri: &str) -> Option<LocalCatalogStamp> {
+    if cogzilla_io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalCatalogStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+pub async fn resolve_geoparquet_catalog_cached(
+    cache: &DashMap<String, Arc<GeoparquetCatalog>, ahash::RandomState>,
+    store: &Arc<CogStore>,
+    url: &str,
+    opts: GeoparquetOptions,
+) -> Result<Arc<GeoparquetCatalog>, TilerError> {
+    let key = if opts.assets.is_empty()
+        && opts.collections.is_empty()
+        && opts.scan_limit == GeoparquetOptions::default().scan_limit
+        && !opts.sort_by_datetime
+    {
+        url.to_string()
+    } else {
+        format!(
+            "{url}|a={}|c={}|l={}|s={}",
+            opts.assets.join(","),
+            opts.collections.join(","),
+            opts.scan_limit,
+            opts.sort_by_datetime
+        )
+    };
+    let validators = geoparquet_cache_validators();
+    if let Some(cached) = cache.get(&key) {
+        let fresh = validators.get(&key).is_some_and(|v| match *v {
+            GeoparquetCacheValidator::Local(prev) => {
+                local_catalog_stamp(url).is_some_and(|cur| cur == prev)
+            }
+            GeoparquetCacheValidator::Remote { fetched_at } => {
+                fetched_at.elapsed() < REMOTE_GEOPARQUET_CACHE_TTL
+            }
+        });
+        if fresh {
+            return Ok(cached.value().clone());
+        }
+        drop(cached);
+        cache.remove(&key);
+        validators.remove(&key);
+    }
+    let pre_stamp = local_catalog_stamp(url);
+    let cat = GeoparquetCatalog::open(Arc::clone(store), url, opts)
+        .await
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+    if cache.len() >= 64 {
+        cache.clear();
+        validators.clear();
+    }
+    let validator = match pre_stamp {
+        Some(stamp) => GeoparquetCacheValidator::Local(stamp),
+        None => GeoparquetCacheValidator::Remote {
+            fetched_at: std::time::Instant::now(),
+        },
+    };
+    validators.insert(key.clone(), validator);
+    cache.insert(key, Arc::clone(&cat));
+    Ok(cat)
+}
+
+/// Resolve a `SceneCatalog` from a JSON registration body (`catalog`, `stac_api_url`, or `geoparquet_url`).
+pub async fn resolve_catalog_from_register_spec(
+    store: &Arc<CogStore>,
+    spec: &Value,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    if let Some(cat_val) = spec.get("catalog") {
+        load_catalog_json_str_for_uri(&cat_val.to_string(), "")
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+    } else if let Some(search_url) = spec.get("stac_api_url").and_then(|v| v.as_str()) {
+        cogzilla_io::check_uri_allowed(search_url)?;
+        let mut search_body = serde_json::Map::new();
+        for k in ["collections", "bbox", "datetime", "limit", "query", "filter"] {
+            if let Some(v) = spec.get(k) {
+                search_body.insert(k.to_string(), v.clone());
+            }
+        }
+        let resp = store
+            .client
+            .post(search_url)
+            .header("content-type", "application/json")
+            .body(Value::Object(search_body).to_string())
+            .send()
+            .await
+            .map_err(|e| match cogzilla_io::io_error_from_reqwest(e) {
+                io_err if io_err.is_fatal() => TilerError::Io(io_err),
+                other => TilerError::BadRequest(format!("STAC API search failed: {other}")),
+            })?;
+        if !resp.status().is_success() {
+            return Err(TilerError::BadRequest(format!(
+                "STAC API search returned HTTP {}",
+                resp.status()
+            )));
+        }
+        let body_bytes = cogzilla_io::read_response_capped(resp, MAX_CATALOG_BODY_BYTES)
+            .await
+            .map_err(|e| TilerError::BadRequest(format!("STAC API response read failed: {e}")))?;
+        load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+    } else if let Some(gp_url) = spec
+        .get("geoparquet_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            spec.get("url")
+                .and_then(|v| v.as_str())
+                .filter(|u| is_geoparquet_catalog_uri(u))
+        })
+    {
+        let opts = geoparquet_opts_from_json(spec);
+        let cat = GeoparquetCatalog::open(Arc::clone(store), gp_url, opts)
+            .await
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        Ok(cat as Arc<dyn SceneCatalog>)
+    } else {
+        Err(TilerError::BadRequest(
+            "expected 'catalog', 'stac_api_url', or 'geoparquet_url' in /mosaic/register body"
+                .into(),
+        ))
+    }
+}
+
+/// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
+pub async fn resolve_catalog_from_uri(
+    cache: &DashMap<String, Arc<GeoparquetCatalog>, ahash::RandomState>,
+    store: &Arc<CogStore>,
+    uri: &str,
+    geoparquet_opts: GeoparquetOptions,
+) -> Result<Arc<dyn SceneCatalog>, TilerError> {
+    cogzilla_io::check_uri_allowed(uri)?;
+    if cogzilla_catalog::geoparquet::is_geoparquet_path(uri) {
+        let cat = resolve_geoparquet_catalog_cached(cache, store, uri, geoparquet_opts).await?;
+        return Ok(cat as Arc<dyn SceneCatalog>);
+    }
+    let bytes = store.fetch_uri_bytes(uri, MAX_CATALOG_BODY_BYTES).await?;
+    let decoded_buf: Vec<u8>;
+    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)
+            .map_err(|e| TilerError::BadRequest(format!("invalid gzipped catalog: {e}")))?;
+        &decoded_buf
+    } else {
+        &bytes
+    };
+    load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+}
+
+async fn open_scene_cogs(
+    store: &CogStore,
+    hrefs: &[String],
+    nodata: Option<f64>,
+) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    let mut out = Vec::with_capacity(hrefs.len());
+    for h in hrefs {
+        let cog = store
+            .open_uri(h)
+            .await
+            .map_err(|e| asset_fetch_error(h, e))?;
+        out.push(store.with_nodata(&cog, nodata));
+    }
+    Ok(out)
+}
+
+/// Query a point against a [`ResolvedMosaic`] across up to 16 overlapping scenes.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_mosaic_point_native(
+    ctx: &TilerContext<CogStore>,
+    mosaic: &ResolvedMosaic,
+    params: &CatalogFilterParams,
+    (x, y): (f64, f64),
+    (lon, lat): (f64, f64),
+    (mx, my): (f64, f64),
+    expr_raw: Option<&str>,
+    bidx: &[u16],
+    unscale: bool,
+    nodata: Option<f64>,
+) -> Result<Value, TilerError> {
+    let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], params, None).await?;
+    let mut assets_out = Vec::new();
+    let mut opened_any = false;
+    let mut last_open_err: Option<TilerError> = None;
+    let default_ortho = OrthoOptions::default();
+
+    for (scene_meta, scene_hrefs) in scenes.into_iter().zip(grouped).take(16) {
+        let cogs = match open_scene_cogs(&ctx.store, &scene_hrefs, nodata).await {
+            Ok(c) => {
+                opened_any = true;
+                c
+            }
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(e) => {
+                last_open_err = Some(e);
+                continue;
+            }
+        };
+        let mut pt = if cogs.len() == 1 {
+            match query_cog_point_json(ctx, &cogs[0], lon, lat, unscale, None, &default_ortho).await {
+                Ok(p) => p,
+                Err(TilerError::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        } else {
+            let mut combined_vals = Vec::with_capacity(cogs.len());
+            let mut combined_names = Vec::with_capacity(cogs.len());
+            let mut combined_descs = Vec::with_capacity(cogs.len());
+            let mut out_of_bounds = false;
+            for (bi, cog) in cogs.iter().enumerate() {
+                match query_cog_point_json(ctx, cog, lon, lat, unscale, None, &default_ortho).await {
+                    Ok(p) => {
+                        let val = p["values"]
+                            .as_array()
+                            .and_then(|a| a.first())
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        combined_vals.push(val);
+                        combined_names.push(format!("b{}", bi + 1));
+                        let desc = params
+                            .assets
+                            .get(bi)
+                            .cloned()
+                            .unwrap_or_else(|| format!("b{}", bi + 1));
+                        combined_descs.push(Value::String(desc));
+                    }
+                    Err(TilerError::NotFound(_)) => {
+                        out_of_bounds = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if out_of_bounds {
+                continue;
+            }
+            json!({
+                "values": combined_vals,
+                "band_names": combined_names,
+                "band_descriptions": combined_descs,
+            })
+        };
+        apply_point_filters(&mut pt, expr_raw, bidx)?;
+        let vals = pt["values"].clone();
+        let names = pt["band_names"].clone();
+        let descs = pt.get("band_descriptions").cloned().unwrap_or_else(|| names.clone());
+        let default_name = if cogs.len() == 1 {
+            scene_hrefs[0].clone()
+        } else {
+            scene_hrefs.join(",")
+        };
+        assets_out.push(json!({
+            "name": scene_meta.id.unwrap_or(default_name),
+            "values": vals,
+            "band_names": names,
+            "band_descriptions": descs,
+        }));
+    }
+    if assets_out.is_empty() {
+        if !opened_any
+            && let Some(err) = last_open_err
+        {
+            return Err(err);
+        }
+        return Err(TilerError::NoContent);
+    }
+    Ok(json!({ "coordinates": [x, y], "assets": assets_out }))
+}
+
+/// Validate a `/mosaic/register` catalog name.
+pub fn validate_catalog_name(spec: &Value) -> Result<String, TilerError> {
+    spec.get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "tiles"
+                && *s != "register"
+                && !s.contains('/')
+                && !s.contains('?')
+                && !s.contains('#')
+                && !s.chars().any(|c| c.is_whitespace())
+        })
+        .map(str::to_string)
+        .ok_or_else(|| TilerError::BadRequest("missing valid 'name' for mosaic catalog".into()))
+}
+
+/// Build the JSON response for `POST /mosaic/register`.
+pub fn build_register_response_json(
+    name: &str,
+    scenes: usize,
+    bounds: Option<[f64; 4]>,
+    forwarded_prefix: &str,
+) -> Value {
+    let mut resp_json = json!({
+        "name": name,
+        "scenes": scenes,
+        "tiles_url": format!("{forwarded_prefix}/mosaic/{name}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}.png"),
+    });
+    if let Some(b) = bounds
+        && let Some(obj) = resp_json.as_object_mut()
+    {
+        obj.insert("bounds".into(), json!(b));
+    }
+    resp_json
+}
+
+/// Build GeoJSON Feature for `/{prefix}/info.geojson`.
+pub fn build_mosaic_info_geojson(bounds: [f64; 4], props: Value) -> Value {
+    let [w, s, e, n] = bounds;
+    json!({
+        "type": "Feature",
+        "bbox": bounds,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]
+        },
+        "properties": props
+    })
+}
+
+/// Build base TileJSON 3.0.0 object for a mosaic.
+pub fn build_mosaic_tilejson(doc_version: &str, bounds: [f64; 4], minzoom: u8, maxzoom: u8) -> Value {
+    json!({
+        "tilejson": "3.0.0",
+        "version": doc_version,
+        "scheme": "xyz",
+        "tiles": [],
+        "minzoom": minzoom,
+        "maxzoom": maxzoom,
+        "bounds": bounds,
+        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
+        "raster_layers": {},
+    })
+}
+
+/// Encode an empty mosaic tile payload for non-auto formats (PNG/JPEG/WebP/RawF32/Npy).
+pub fn empty_mosaic_tile_bytes(
+    fmt: cogzilla_kernel::OutputFormat,
+    out_dim: u32,
+    nb: usize,
+    return_mask: bool,
+) -> bytes::Bytes {
+    if fmt == cogzilla_kernel::OutputFormat::Npy {
+        let raw = cogzilla_kernel::empty_tile_bytes(out_dim, cogzilla_kernel::OutputFormat::RawF32, nb);
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, out_dim, out_dim, return_mask)
+    } else {
+        cogzilla_kernel::empty_tile_bytes(out_dim, fmt, nb)
+    }
+}
+
+/// Check if a subroute under `/mosaicjson/*` or `/mosaic/*` supports multi-window temporal differencing.
+pub fn is_temporal_mosaic_subroute(is_get: bool, is_post: bool, sub: &[&str], valid_tile: bool) -> bool {
+    if is_get {
+        match sub {
+            ["point", _] | ["bbox", _] | ["bbox", _, _] | ["statistics"] => true,
+            ["tiles", _, _, _, _] | ["tiles", _, _, _] => valid_tile,
+            _ => false,
+        }
+    } else if is_post {
+        match sub {
+            ["points"] | ["profile"] | ["statistics"] | ["feature", _] => true,
+            [s] if *s == "feature" || s.starts_with("feature.") => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Resolve output `(dst_crs, dst_epsg, out_bbox, out_w, out_h)` for a mosaic `/bbox` request.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_mosaic_bbox_grid(
+    bbox: [f64; 4],
+    wgs_bbox: [f64; 4],
+    resolved_dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
+    coord_crs_epsg: Option<u16>,
+    coord_crs_3857: bool,
+    explicit_dims: Option<(u32, u32)>,
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
+    let (dst_crs, dst_epsg) = resolved_dst_crs.unwrap_or(if coord_crs_3857 {
+        (cogzilla_proj::CrsModel::Epsg3857, 3857)
+    } else {
+        (cogzilla_proj::CrsModel::Geographic, 4326)
+    });
+    let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
+        bbox
+    } else {
+        crate::stac::server_helpers::reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
+    };
+    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
+        let (dw, dh) = crate::stac::server_helpers::aspect_preserving_dims(out_bbox, max_size);
+        crate::stac::server_helpers::resolve_query_dims(dw, dh, width, height)
+    });
+    Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
+}
+
+/// Resolve output `(dst_crs, dst_epsg, out_bbox, out_w, out_h)` for a mosaic `/feature` request.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_mosaic_feature_grid(
+    mask: &cogzilla_zonal::PolygonMask,
+    bbox: [f64; 4],
+    resolved_dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
+    coord_crs_epsg: Option<u16>,
+    explicit_dims: Option<(u32, u32)>,
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<(cogzilla_proj::CrsModel, u16, [f64; 4], u32, u32), TilerError> {
+    let (dst_crs, dst_epsg) =
+        resolved_dst_crs.unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
+    let out_bbox = if coord_crs_epsg == Some(dst_epsg) {
+        mask.raw_bbox
+    } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
+        b
+    } else {
+        crate::stac::server_helpers::reproject_wgs84_bounds(bbox, &dst_crs)?
+    };
+    let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
+        let (dw, dh) = crate::stac::server_helpers::aspect_preserving_dims(out_bbox, max_size);
+        crate::stac::server_helpers::resolve_query_dims(dw, dh, width, height)
+    });
+    Ok((dst_crs, dst_epsg, out_bbox, out_w, out_h))
+}
+
+/// Query flattened scene asset hrefs intersecting a TMS tile `(z, x, y)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_mosaic_tile_assets(
+    mosaic: &ResolvedMosaic,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    buffer: f32,
+    tile_size: u32,
+    params: &CatalogFilterParams,
+) -> Result<Vec<String>, TilerError> {
+    if z > 30 {
+        return Err(TilerError::NotFound(format!(
+            "invalid zoom level z={z} (expected 0..=30)"
+        )));
+    }
+    let (_, grouped) = if tms == "WebMercatorQuad" {
+        let max_xy = 1u64 << (z as u32);
+        if (x as u64) >= max_xy || (y as u64) >= max_xy {
+            return Err(TilerError::NotFound(format!(
+                "tile coordinate ({x}, {y}) out of range for WebMercatorQuad z={z} (expected x, y < {max_xy})"
+            )));
+        }
+        let b = crate::geo::web_mercator_buffered_3857_bbox(z, x, y, buffer, tile_size);
+        query_scenes_3857(mosaic, b, params, None).await?
+    } else {
+        let tms_def = cogzilla_tms::lookup_tms(tms)
+            .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+        let tb = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(|| {
+            TilerError::NotFound(format!(
+                "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"
+            ))
+        })?;
+        let wgs = crate::geo::bbox_to_wgs84(tb, Some(&tms_def.crs_model()?))?;
+        query_scenes_wgs84(mosaic, wgs, params, None).await?
+    };
+    Ok(flatten_grouped_hrefs(&grouped))
+}
+
+/// Validate a MosaicJSON tile miss when `empty_as_200` is false: returns `404` outside mosaic
+/// bounds or `204 No Content` inside mosaic bounds.
+pub fn empty_mosaic_tile_error(
+    mosaic: &ResolvedMosaic,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    tile_wgs: [f64; 4],
+) -> TilerError {
+    let mb = mosaic.effective_bounds_wgs84();
+    if !crate::stac::server_helpers::wgs84_boxes_intersect(tile_wgs, mb) {
+        return TilerError::NotFound(format!(
+            "Tile {tms}/{z}/{x}/{y} is outside mosaic bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
+            mb[0], mb[1], mb[2], mb[3]
+        ));
+    }
+    TilerError::NoContent
+}
+
+/// Compute empty-mask statistics fallback for mosaic zonal statistics (`{"b1": ...}`).
+pub fn empty_mosaic_b1_stats(opts: &cogzilla_zonal::StatsOptions) -> (Value, Vec<String>) {
+    let mut empty = cogzilla_zonal::compute_f32_band_stats(&[], "b1", opts);
+    if let Some(o) = empty.as_object_mut() {
+        o.insert("area".into(), Value::Null);
+    }
+    (json!({"b1": empty}), Vec::new())
+}
+
+/// Build `/mosaic*/bounds` JSON response with optional `bounds_crs` reprojection.
+pub fn build_mosaic_bounds_json(
+    mosaic: &ResolvedMosaic,
+    bounds_crs: Option<&cogzilla_proj::CrsModel>,
+) -> Result<Value, TilerError> {
+    let bounds_opt = match mosaic.bounds_wgs84() {
+        Some(b) => Some(match bounds_crs {
+            Some(dst) => crate::stac::server_helpers::reproject_wgs84_bounds(b, dst)?,
+            None => b,
+        }),
+        None => None,
+    };
+    Ok(match mosaic {
+        ResolvedMosaic::MosaicJson(_) => json!({ "bounds": bounds_opt }),
+        ResolvedMosaic::Catalog { catalog } => json!({ "bounds": bounds_opt, "scenes": catalog.len() }),
+    })
+}
+
+/// Query flattened scene asset hrefs intersecting a point `(lon, lat)` in WebMercator.
+pub async fn query_mosaic_point_assets(
+    mosaic: &ResolvedMosaic,
+    lon: f64,
+    lat: f64,
+    params: &CatalogFilterParams,
+) -> Result<Vec<String>, TilerError> {
+    let (mx, my) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+    let (_, grouped) =
+        query_scenes_3857(mosaic, [mx - 1e-6, my - 1e-6, mx + 1e-6, my + 1e-6], params, None)
+            .await?;
+    Ok(flatten_grouped_hrefs(&grouped))
+}
+
+/// Validate a POST `/mosaicjson/validate` body and return its parsed raw JSON.
+pub fn validate_mosaicjson_bytes(body: &[u8]) -> Result<Value, TilerError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|e| TilerError::BadRequest(format!("invalid UTF-8 body: {e}")))?;
+    let mj = cogzilla_catalog::MosaicJsonCatalog::from_json_str(text)
+        .map_err(TilerError::BadRequest)?;
+    Ok(mj.raw_json)
+}
+
+/// Validate zoom and `?url=` count for dynamic `/mosaic/tiles/{z}/{x}/{y}`.
+pub fn validate_dynamic_mosaic_tile_urls(z: u8, urls: &[String]) -> Result<(), TilerError> {
+    if z > 30 {
+        return Err(TilerError::BadRequest(format!(
+            "invalid zoom level z={z} (expected 0..=30)"
+        )));
+    }
+    if urls.is_empty() {
+        return Err(TilerError::BadRequest(
+            "missing required ?url= parameter(s) for /mosaic/tiles".into(),
+        ));
+    }
+    if urls.len() > 16 {
+        return Err(TilerError::BadRequest(format!(
+            "too many ?url= parameters ({}; max 16)",
+            urls.len()
+        )));
+    }
+    Ok(())
+}

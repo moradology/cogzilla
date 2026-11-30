@@ -38,7 +38,7 @@ fn eval_expr_vm_range(
                 sp -= 1u;
                 stack[sp - 1u] = stack[sp - 1u] * stack[sp];
             }
-            case 5u: { // Div
+            case 5u: { // Div (tile-rendering policy: |denom| < 1e-12 -> NaN/transparent, matching CPU expr_vm)
                 sp -= 1u;
                 let denom = stack[sp];
                 if (abs(denom) < 1e-12 || is_nan_f32(denom)) {
@@ -185,7 +185,7 @@ fn eval_expr_vm_range(
             case 29u: { // Floor
                 stack[sp - 1u] = floor(stack[sp - 1u]);
             }
-            case 30u: { // Round
+            case 30u: { // Round (WGSL round() is round-half-to-even per WGSL spec §17.4.37, matching CPU f32::round_ties_even, point_expr f64::round_ties_even, and NumPy)
                 stack[sp - 1u] = round(stack[sp - 1u]);
             }
             case 31u: { // Mod (floored remainder matching Python/NumPy & CPU)

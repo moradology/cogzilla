@@ -1,0 +1,190 @@
+use std::sync::Arc;
+
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::Response;
+
+use crate::engine::TileEngine;
+
+mod algorithm_params;
+mod analytics;
+mod array_resolve;
+pub(crate) mod array_type;
+#[cfg(test)]
+mod asset_query_pins;
+mod band_request;
+mod cog;
+mod contours;
+pub mod dataset;
+mod dispatch;
+mod format;
+pub(crate) mod geo;
+mod html;
+mod metrics;
+mod mosaic_bitemporal;
+mod mosaic_composite;
+mod mosaic_render;
+mod mosaicjson;
+mod ogc;
+mod paint;
+mod parsing;
+#[cfg(feature = "pgstac")]
+mod pgstac;
+mod pmtiles;
+pub(crate) mod query;
+mod request_helpers;
+mod responses;
+mod router;
+mod server;
+mod stac;
+mod stac_helpers;
+mod statistics;
+mod wms;
+pub(crate) mod zarr;
+#[cfg(test)]
+mod tests;
+
+/// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
+fn build_git_sha() -> Option<String> {
+    let raw = std::env::var("COGZILLA_GIT_SHA").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Streaming response body wrapper holding an optional AIMD admission permit until completion.
+pub struct StreamBody {
+    stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
+    >,
+    permit: Option<crate::aimd::OwnedAimdPermit>,
+    ignore_rtt: bool,
+}
+
+impl StreamBody {
+    pub(super) fn new<S>(stream: S) -> Self
+    where
+        S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        Self {
+            stream: Box::pin(stream),
+            permit: None,
+            ignore_rtt: false,
+        }
+    }
+
+    pub(super) fn with_ignore_rtt(mut self) -> Self {
+        self.ignore_rtt = true;
+        self
+    }
+
+    pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
+        self.permit = Some(permit);
+    }
+}
+
+/// Unified HTTP response body supporting buffered payloads (`Full`) and chunked streaming (`Stream`).
+pub enum RespBody {
+    Full(Full<Bytes>),
+    Stream(StreamBody),
+}
+
+impl std::fmt::Debug for RespBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(full) => f.debug_tuple("RespBody::Full").field(full).finish(),
+            Self::Stream(_) => f.write_str("RespBody::Stream(..)"),
+        }
+    }
+}
+
+impl RespBody {
+    pub(super) fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+}
+
+impl From<Full<Bytes>> for RespBody {
+    fn from(full: Full<Bytes>) -> Self {
+        Self::Full(full)
+    }
+}
+
+impl hyper::body::Body for RespBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        match &mut *self {
+            Self::Full(full) => match std::pin::Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(f))) => Poll::Ready(Some(Ok(f))),
+                Poll::Ready(Some(Err(inf))) => match inf {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(sb) => match sb.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    if let Some(mut p) = sb.permit.take() {
+                        p.ignore_rtt();
+                    }
+                    Poll::Ready(Some(Err(err)))
+                }
+                Poll::Ready(None) => {
+                    let _ = sb.permit.take();
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(_) => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
+/// Shared HTTP response type returned by every route-family handler.
+pub(super) type Resp = Response<RespBody>;
+
+/// Request context shared by all route-family handlers (`/cog`, `/stac`,
+/// `/mosaicjson`/`/mosaic`, `/zarr`, `/searches`/`/collections`).
+#[derive(Clone, Copy)]
+pub(super) struct RequestCtx<'a> {
+    pub(super) engine: &'a Arc<TileEngine>,
+    pub(super) path: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) host: &'a str,
+    pub(super) forwarded_prefix: &'a str,
+    pub(super) if_none_match: Option<&'a str>,
+}
+
+pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
+pub use self::router::{handle_bytes_request, handle_request};
+pub(crate) use self::band_request::to_auto_channel_query;
+pub(crate) use self::geo::parse_coord_crs_with_epsg;
+pub(crate) use self::parsing::query_key;
+pub(crate) use self::responses::HttpErrorClass;

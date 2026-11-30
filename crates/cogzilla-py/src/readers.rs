@@ -1,0 +1,1506 @@
+//! Unified GIL-free dataset readers (`DatasetReader`, `CogReader`, `ZarrReader`, `StacReader`,
+//! `Catalog`, `MosaicReader`) and top-level `open_*` / `read_batch` functions (zero `unsafe`).
+
+use std::future::Future;
+use std::sync::Arc;
+
+use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_catalog::{
+    CatalogQuery, GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog, SceneCatalog,
+    is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,
+};
+use cogzilla_io::{ByteStore, MaybeSend};
+use cogzilla_kernel::ResampleMode;
+use cogzilla_tiler::stac_item_from_json;
+use cogzilla_tiler::{
+    CogReader, DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput,
+    MosaicQuery, MosaicReader, OrthoOptions, PointOpts, PointResult, RasterBuffer, ReadOpts,
+    RenderOptions, RenderPlan, StacReader, TilerContext, TilerError, ZarrOpenOpts, ZarrReader,
+    parse_resample_mode,
+};
+use cogzilla_tms::{GeoBox, lookup_tms};
+use cogzilla_zonal::StatsOptions;
+use futures_util::stream::{self, StreamExt};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+
+use crate::context::{ContextInner, PyContext, resolve_context};
+use crate::error::{BadRequestError, CogzillaError, catalog_err, io_err, tiler_err, tms_err};
+use crate::ffi_buffer::py_buffer_to_bytes;
+use crate::geobox::PyGeoBox;
+use crate::raster::PyRasterArray;
+use crate::store::PyByteStore;
+use crate::table::{PyTable, json_to_py, py_to_json};
+
+/// Parse a resampling algorithm name (e.g. `"nearest"`, `"bilinear"`, `"cubic"`, `"lanczos"`).
+pub fn parse_resample(name: &str) -> PyResult<ResampleMode> {
+    parse_resample_mode(name).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+fn build_ortho_opts(ortho_dem: Option<String>) -> OrthoOptions {
+    let mut ortho = OrthoOptions::default();
+    if let Some(dem_url) = ortho_dem {
+        ortho.dem_url = Some(dem_url);
+    }
+    ortho
+}
+
+/// Build [`ReadOpts`] from Python keyword arguments via [`cogzilla_tiler::RenderOptions`].
+pub fn build_read_opts(
+    bands: Option<Vec<u16>>,
+    expression: Option<&str>,
+    resample: &str,
+    unscale: bool,
+    nodata: Option<f64>,
+    ortho_dem: Option<String>,
+) -> PyResult<ReadOpts> {
+    RenderOptions {
+        bands,
+        expression: expression.map(str::to_string),
+        resample: Some(resample.to_string()),
+        unscale,
+        nodata,
+        ortho: build_ortho_opts(ortho_dem),
+        ..Default::default()
+    }
+    .into_read_opts()
+    .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_render_plan(
+    band_count: impl FnOnce() -> u16,
+    bands: Option<Vec<u16>>,
+    expression: Option<&str>,
+    format: &str,
+    resample: &str,
+    rescale: Option<(f32, f32)>,
+    colormap: Option<&str>,
+    unscale: bool,
+    nodata: Option<f64>,
+    ortho_dem: Option<String>,
+) -> PyResult<RenderPlan> {
+    RenderOptions {
+        bands,
+        expression: expression.map(str::to_string),
+        format: Some(format.to_string()),
+        resample: Some(resample.to_string()),
+        rescale,
+        colormap: colormap.map(str::to_string),
+        unscale,
+        nodata,
+        ortho: build_ortho_opts(ortho_dem),
+        ..Default::default()
+    }
+    .into_render_plan(band_count)
+    .map_err(|e| BadRequestError::new_err(e.to_string()))
+}
+
+fn tile_geobox_for(tms: &str, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> PyResult<GeoBox> {
+    let def = lookup_tms(tms)
+        .ok_or_else(|| BadRequestError::new_err(format!("unknown TileMatrixSet '{tms}'")))?;
+    GeoBox::from_tms_tile(def, z, x, y, tile_size).map_err(tms_err)
+}
+
+fn info_to_pydict<'py>(py: Python<'py>, info: &DatasetInfo) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("bounds_wgs84", info.bounds_wgs84.to_vec())?;
+    d.set_item("minzoom", info.minzoom)?;
+    d.set_item("maxzoom", info.maxzoom)?;
+    d.set_item("width", info.width)?;
+    d.set_item("height", info.height)?;
+    d.set_item("band_count", info.band_count)?;
+    d.set_item("sample_type", format!("{:?}", info.sample_type))?;
+    d.set_item("nodata", info.nodata)?;
+    d.set_item("band_descriptions", info.band_descriptions.clone())?;
+    Ok(d)
+}
+
+async fn read_batch_async<R: DatasetReader + 'static>(
+    reader: Arc<R>,
+    geoboxes: Vec<GeoBox>,
+    opts: ReadOpts,
+    max_concurrency: usize,
+) -> Result<Vec<PyRasterArray>, TilerError> {
+    let conc = max_concurrency.max(1);
+    let opts = Arc::new(opts);
+    let mut results: Vec<Option<PyRasterArray>> = vec![None; geoboxes.len()];
+    let mut futs = stream::iter(geoboxes.into_iter().enumerate().map(|(idx, gbox)| {
+        let r = Arc::clone(&reader);
+        let o = Arc::clone(&opts);
+        async move {
+            let buf = r.read(&gbox, &o).await?;
+            Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(buf)))
+        }
+    }))
+    .buffer_unordered(conc);
+
+    while let Some(res) = futs.next().await {
+        let (idx, arr) = res?;
+        results[idx] = Some(arr);
+    }
+    Ok(results.into_iter().flatten().collect())
+}
+
+async fn read_pairs_async(
+    pairs: Vec<(AnyReader, GeoBox)>,
+    opts: ReadOpts,
+    max_concurrency: usize,
+) -> Result<Vec<PyRasterArray>, TilerError> {
+    let conc = max_concurrency.max(1);
+    let opts = Arc::new(opts);
+    let mut results: Vec<Option<PyRasterArray>> = vec![None; pairs.len()];
+    let mut futs = stream::iter(pairs.into_iter().enumerate().map(|(idx, (r, gbox))| {
+        let o = Arc::clone(&opts);
+        async move {
+            let buf = r.read(&gbox, &o).await?;
+            Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(buf)))
+        }
+    }))
+    .buffer_unordered(conc);
+
+    while let Some(res) = futs.next().await {
+        let (idx, arr) = res?;
+        results[idx] = Some(arr);
+    }
+    Ok(results.into_iter().flatten().collect())
+}
+
+// ---------------------------------------------------------------------------
+// AnyReader + shared DatasetReader base class
+// ---------------------------------------------------------------------------
+
+/// Concrete sum type unifying all four Python dataset readers under [`DatasetReader`].
+#[derive(Clone)]
+pub enum AnyReader {
+    Cog(Arc<CogReader<PyByteStore>>),
+    Zarr(Arc<ZarrReader<PyByteStore>>),
+    Stac {
+        reader: Arc<StacReader<PyByteStore>>,
+        default_nodata: Option<f64>,
+    },
+    Mosaic(Arc<MosaicReader<PyByteStore, dyn SceneCatalog>>),
+}
+
+impl AnyReader {
+    /// Fast band count lookup without computing full `DatasetInfo` (bounds, zoom range,
+    /// band descriptions) on every `render_tile` / `render_geobox` call (#955).
+    fn band_count(&self) -> u16 {
+        match self {
+            Self::Cog(r) => r.cog.index.full_res().samples_per_pixel,
+            Self::Zarr(r) => r.info().band_count,
+            Self::Stac { reader, .. } => reader.info().band_count,
+            Self::Mosaic(r) => r.info().band_count,
+        }
+    }
+}
+
+impl DatasetReader for AnyReader {
+    fn info(&self) -> DatasetInfo {
+        match self {
+            Self::Cog(r) => r.info(),
+            Self::Zarr(r) => r.info(),
+            Self::Stac { reader, .. } => reader.info(),
+            Self::Mosaic(r) => r.info(),
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
+        let this = self.clone();
+        let gbox = geobox.clone();
+        let mut opts = opts.clone();
+        async move {
+            match this {
+                Self::Cog(r) => r.read(&gbox, &opts).await,
+                Self::Zarr(r) => r.read(&gbox, &opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata;
+                    }
+                    reader.read(&gbox, &opts).await
+                }
+                Self::Mosaic(r) => r.read(&gbox, &opts).await,
+            }
+        }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        let this = self.clone();
+        let gbox = geobox.clone();
+        let mut plan = plan.clone();
+        async move {
+            match this {
+                Self::Cog(r) => r.render(&gbox, &plan).await,
+                Self::Zarr(r) => r.render(&gbox, &plan).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if plan.nodata_override.is_none() {
+                        plan.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.render(&gbox, &plan).await
+                }
+                Self::Mosaic(r) => r.render(&gbox, &plan).await,
+            }
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
+        let this = self.clone();
+        let mut opts = opts.clone();
+        async move {
+            match this {
+                Self::Cog(r) => r.point(lon, lat, &opts).await,
+                Self::Zarr(r) => r.point(lon, lat, &opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.point(lon, lat, &opts).await
+                }
+                Self::Mosaic(r) => r.point(lon, lat, &opts).await,
+            }
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
+        let this = self.clone();
+        let mut opts = opts.clone();
+        async move {
+            match this {
+                Self::Cog(r) => r.statistics(&opts).await,
+                Self::Zarr(r) => r.statistics(&opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.statistics(&opts).await
+                }
+                Self::Mosaic(r) => r.statistics(&opts).await,
+            }
+        }
+    }
+}
+
+/// Shared base class for [`PyCogReader`], [`PyZarrReader`], [`PyStacReader`], and
+/// [`PyMosaicReader`], providing a uniform GIL-free API across all four dataset readers.
+#[pyclass(name = "DatasetReader", subclass)]
+#[derive(Clone)]
+pub struct PyDatasetReader {
+    pub ctx: ContextInner,
+    pub reader: AnyReader,
+}
+
+impl PyDatasetReader {
+    #[allow(clippy::too_many_arguments)]
+    fn render_geobox<'py>(
+        &self,
+        py: Python<'py>,
+        gbox: GeoBox,
+        format: &str,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        rescale: Option<(f32, f32)>,
+        colormap: Option<&str>,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let plan = build_render_plan(
+            || self.reader.band_count(),
+            bands,
+            expression,
+            format,
+            resample,
+            rescale,
+            colormap,
+            unscale,
+            nodata,
+            ortho_dem,
+        )?;
+        let reader = self.reader.clone();
+        let out = self
+            .ctx
+            .run_gil_free(py, async move { reader.render(&gbox, &plan).await }, tiler_err)?;
+        Ok(PyBytes::new(py, &out.bytes))
+    }
+}
+
+#[pymethods]
+impl PyDatasetReader {
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        info_to_pydict(py, &self.reader.info())
+    }
+
+    #[pyo3(signature = (
+        geobox,
+        bands=None,
+        expression=None,
+        resample="bilinear",
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn read(
+        &self,
+        py: Python<'_>,
+        geobox: &PyGeoBox,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<PyRasterArray> {
+        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let reader = self.reader.clone();
+        let gbox = geobox.inner.clone();
+        let buf = self
+            .ctx
+            .run_gil_free(py, async move { reader.read(&gbox, &opts).await }, tiler_err)?;
+        Ok(PyRasterArray::from_buffer(buf))
+    }
+
+    #[pyo3(signature = (
+        z,
+        x,
+        y,
+        tms="WebMercatorQuad",
+        tile_size=256,
+        bands=None,
+        expression=None,
+        resample="bilinear",
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_tile(
+        &self,
+        py: Python<'_>,
+        z: u8,
+        x: u32,
+        y: u32,
+        tms: &str,
+        tile_size: u32,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<PyRasterArray> {
+        let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
+        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let reader = self.reader.clone();
+        let buf = self
+            .ctx
+            .run_gil_free(py, async move { reader.read(&gbox, &opts).await }, tiler_err)?;
+        Ok(PyRasterArray::from_buffer(buf))
+    }
+
+    #[pyo3(signature = (
+        geobox,
+        format="png",
+        bands=None,
+        expression=None,
+        resample="bilinear",
+        rescale=None,
+        colormap=None,
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn render<'py>(
+        &self,
+        py: Python<'py>,
+        geobox: &PyGeoBox,
+        format: &str,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        rescale: Option<(f32, f32)>,
+        colormap: Option<&str>,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.render_geobox(
+            py,
+            geobox.inner.clone(),
+            format,
+            bands,
+            expression,
+            resample,
+            rescale,
+            colormap,
+            unscale,
+            nodata,
+            ortho_dem,
+        )
+    }
+
+    #[pyo3(signature = (
+        z,
+        x,
+        y,
+        tms="WebMercatorQuad",
+        tile_size=256,
+        format="png",
+        bands=None,
+        expression=None,
+        resample="bilinear",
+        rescale=None,
+        colormap=None,
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_tile<'py>(
+        &self,
+        py: Python<'py>,
+        z: u8,
+        x: u32,
+        y: u32,
+        tms: &str,
+        tile_size: u32,
+        format: &str,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        rescale: Option<(f32, f32)>,
+        colormap: Option<&str>,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let gbox = tile_geobox_for(tms, z, x, y, Some(tile_size))?;
+        self.render_geobox(
+            py, gbox, format, bands, expression, resample, rescale, colormap, unscale, nodata,
+            ortho_dem,
+        )
+    }
+
+    #[pyo3(signature = (
+        geoboxes,
+        max_concurrency=32,
+        bands=None,
+        expression=None,
+        resample="bilinear",
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_batch(
+        &self,
+        py: Python<'_>,
+        geoboxes: Vec<PyGeoBox>,
+        max_concurrency: usize,
+        bands: Option<Vec<u16>>,
+        expression: Option<&str>,
+        resample: &str,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Vec<PyRasterArray>> {
+        let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+        let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
+        let reader = Arc::new(self.reader.clone());
+        self.ctx.run_gil_free(
+            py,
+            read_batch_async(reader, gboxes, opts, max_concurrency),
+            tiler_err,
+        )
+    }
+
+    #[pyo3(signature = (lon, lat, unscale=false, nodata=None, ortho_dem=None))]
+    fn point<'py>(
+        &self,
+        py: Python<'py>,
+        lon: f64,
+        lat: f64,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let opts = PointOpts {
+            unscale,
+            nodata_override: nodata.map(|v| v as f32),
+            ortho: build_ortho_opts(ortho_dem),
+        };
+        let reader = self.reader.clone();
+        let res = self
+            .ctx
+            .run_gil_free(py, async move { reader.point(lon, lat, &opts).await }, tiler_err)?;
+        let d = PyDict::new(py);
+        d.set_item("coordinates", res.coordinates.to_vec())?;
+        d.set_item("values", res.values)?;
+        d.set_item("band_names", res.band_names)?;
+        Ok(d)
+    }
+
+    #[pyo3(signature = (
+        bands=None,
+        max_size=1024,
+        percentiles=None,
+        histogram_bins=None,
+        categorical=false,
+        resample="nearest",
+        unscale=false,
+        nodata=None,
+        ortho_dem=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn statistics(
+        &self,
+        py: Python<'_>,
+        bands: Option<Vec<u16>>,
+        max_size: u32,
+        percentiles: Option<Vec<f64>>,
+        histogram_bins: Option<usize>,
+        categorical: bool,
+        resample: &str,
+        unscale: bool,
+        nodata: Option<f64>,
+        ortho_dem: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let mut stats_opts = StatsOptions::default();
+        if let Some(b) = bands {
+            stats_opts.bidx = Some(b);
+        }
+        if let Some(p) = percentiles {
+            stats_opts.percentiles = p;
+        }
+        if let Some(bins) = histogram_bins {
+            stats_opts.histogram_bins = bins;
+        }
+        stats_opts.categorical = categorical;
+        stats_opts.resample = parse_resample(resample)?;
+        let opts = DatasetStatsOpts {
+            max_size,
+            unscale,
+            nodata_override: nodata.map(|v| v as f32),
+            stats: stats_opts,
+            ortho: build_ortho_opts(ortho_dem),
+        };
+        let reader = self.reader.clone();
+        let res = self
+            .ctx
+            .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
+        json_to_py(py, &res.to_json())
+    }
+
+    /// Explicit idempotent close hook for context-manager lifecycle parity.
+    fn close(&self) {}
+
+    fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thin DatasetReader subclasses
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "CogReader", extends = PyDatasetReader)]
+pub struct PyCogReader;
+
+#[pymethods]
+impl PyCogReader {
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        if let AnyReader::Cog(r) = &slf.as_super().reader {
+            let full = r.cog.index.full_res();
+            return format!(
+                "CogReader(width={}, height={}, bands={})",
+                full.width, full.height, full.samples_per_pixel
+            );
+        }
+        let info = slf.as_super().reader.info();
+        format!(
+            "CogReader(width={}, height={}, bands={})",
+            info.width, info.height, info.band_count
+        )
+    }
+}
+
+#[pyclass(name = "ZarrReader", extends = PyDatasetReader)]
+pub struct PyZarrReader;
+
+#[pymethods]
+impl PyZarrReader {
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        let info = slf.as_super().reader.info();
+        format!(
+            "ZarrReader(width={}, height={}, bands={})",
+            info.width, info.height, info.band_count
+        )
+    }
+}
+
+#[pyclass(name = "StacReader", extends = PyDatasetReader)]
+pub struct PyStacReader;
+
+#[pymethods]
+impl PyStacReader {
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        if let AnyReader::Stac { reader, .. } = &slf.as_super().reader {
+            format!("StacReader(assets={:?})", reader.asset_names)
+        } else {
+            "StacReader()".to_string()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog & MosaicReader
+// ---------------------------------------------------------------------------
+
+#[pyclass(name = "Catalog")]
+#[derive(Clone)]
+pub struct PyCatalog {
+    pub ctx: ContextInner,
+    pub inner: Arc<dyn SceneCatalog>,
+    pub uri: String,
+}
+
+#[pymethods]
+impl PyCatalog {
+    /// Query matching scenes from the catalog, returning a [`Table`] implementing
+    /// `__arrow_c_stream__` and `.to_dicts()`.
+    #[pyo3(signature = (
+        bbox=None,
+        datetime=None,
+        collections=None,
+        filter=None,
+        assets=None,
+        limit=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn search(
+        &self,
+        py: Python<'_>,
+        bbox: Option<[f64; 4]>,
+        datetime: Option<String>,
+        collections: Option<Vec<String>>,
+        filter: Option<String>,
+        assets: Option<Vec<String>>,
+        limit: Option<usize>,
+    ) -> PyResult<PyTable> {
+        let bbox_wgs84 = bbox.unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ]);
+        let bbox_3857 = wgs84_bbox_to_3857(bbox_wgs84);
+        let q = CatalogQuery {
+            bbox_3857,
+            grid: None,
+            assets: assets.unwrap_or_default(),
+            datetime,
+            collections: collections.unwrap_or_default(),
+            filter,
+            filter_lang: None,
+            scan_limit: limit,
+            sort_by_datetime: None,
+        };
+        let cat = Arc::clone(&self.inner);
+        let mut scenes = self
+            .ctx
+            .run_gil_free(py, async move { cat.query_scenes_3857_async(&q).await }, catalog_err)?;
+        if let Some(lim) = limit {
+            scenes.truncate(lim);
+        }
+        let rows: Vec<serde_json::Map<String, serde_json::Value>> = scenes
+            .into_iter()
+            .map(|sc| {
+                let mut m = serde_json::Map::new();
+                let primary_href = sc.primary_href().map(str::to_string);
+                m.insert(
+                    "id".to_string(),
+                    sc.id
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                m.insert(
+                    "collection".to_string(),
+                    sc.collection
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                m.insert(
+                    "primary_href".to_string(),
+                    primary_href
+                        .map(serde_json::Value::String)
+                        .unwrap_or(serde_json::Value::Null),
+                );
+                m.insert(
+                    "assets_json".to_string(),
+                    serde_json::Value::String(
+                        serde_json::to_string(&sc.assets).unwrap_or_else(|_| "{}".to_string()),
+                    ),
+                );
+                if let Some([x0, y0, x1, y1]) = sc.bbox_wgs84 {
+                    m.insert("min_lon".to_string(), serde_json::Value::from(x0));
+                    m.insert("min_lat".to_string(), serde_json::Value::from(y0));
+                    m.insert("max_lon".to_string(), serde_json::Value::from(x1));
+                    m.insert("max_lat".to_string(), serde_json::Value::from(y1));
+                }
+                m
+            })
+            .collect();
+        Ok(PyTable::from_json_rows(rows))
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Catalog(uri={:?})", self.uri)
+    }
+}
+
+#[pyclass(name = "MosaicReader", extends = PyDatasetReader)]
+pub struct PyMosaicReader;
+
+#[pymethods]
+impl PyMosaicReader {
+    #[new]
+    #[pyo3(signature = (
+        catalog,
+        assets=None,
+        pixel_selection="first",
+        filter=None,
+        datetime=None,
+        collections=None,
+        max_scenes=64,
+        ctx=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        catalog: &PyCatalog,
+        assets: Option<Vec<String>>,
+        pixel_selection: &str,
+        filter: Option<String>,
+        datetime: Option<String>,
+        collections: Option<Vec<String>>,
+        max_scenes: usize,
+        ctx: Option<&PyContext>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let sel = Selection::parse(&pixel_selection.to_ascii_lowercase()).ok_or_else(|| {
+            BadRequestError::new_err(format!("unknown pixel_selection '{pixel_selection}'"))
+        })?;
+        let context = match ctx {
+            Some(c) => c.inner.clone(),
+            None => catalog.ctx.clone(),
+        };
+        let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+        let query = MosaicQuery {
+            cql2_filter: filter,
+            datetime,
+            collections: collections.unwrap_or_default(),
+            assets: assets.unwrap_or_default(),
+            pixel_selection: sel,
+            max_scenes: max_scenes.max(1),
+            ..MosaicQuery::default()
+        };
+        let reader = Arc::new(MosaicReader::<PyByteStore, dyn SceneCatalog>::new(
+            tiler,
+            Arc::clone(&catalog.inner),
+            query,
+        ));
+        Ok(PyClassInitializer::from(PyDatasetReader {
+            ctx: context,
+            reader: AnyReader::Mosaic(reader),
+        })
+        .add_subclass(Self))
+    }
+
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        if let AnyReader::Mosaic(r) = &slf.as_super().reader {
+            format!(
+                "MosaicReader(pixel_selection='{}', assets={:?})",
+                r.query.pixel_selection.name(),
+                r.query.assets
+            )
+        } else {
+            "MosaicReader()".to_string()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level open_* and read_batch functions
+// ---------------------------------------------------------------------------
+
+/// Open a Cloud Optimized GeoTIFF from a URL, local path, or Python buffer
+/// (`bytes` and full-span `memoryview(bytes)` are wrapped zero-copy; `bytearray` and sliced
+/// buffers are copied into owned `Bytes`).
+#[pyfunction]
+#[pyo3(signature = (url_or_bytes, ctx=None))]
+pub fn open_cog(
+    py: Python<'_>,
+    url_or_bytes: &Bound<'_, PyAny>,
+    ctx: Option<&PyContext>,
+) -> PyResult<Py<PyCogReader>> {
+    let context = resolve_context(ctx)?;
+    let reader = if let Ok(uri) = url_or_bytes.extract::<String>() {
+        let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+        context.run_gil_free(
+            py,
+            async move { CogReader::open(tiler, &uri).await },
+            tiler_err,
+        )?
+    } else {
+        // Python buffer -> MemoryByteStore (zero-copy for `bytes` and full-span `memoryview(bytes)`,
+        // copied for `bytearray` and sliced buffers), honouring `ctx`'s cache capacity and GPU setting.
+        let bytes = py_buffer_to_bytes(url_or_bytes)?;
+        let mem_uri = "memory://cogzilla_py_buffer.tif";
+        let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes);
+        let mut mem_tiler = TilerContext::new(py_store, context.cache_bytes);
+        mem_tiler.gpu = if context.gpu {
+            context.tiler().map_err(CogzillaError::new_err)?.gpu.clone()
+        } else {
+            None
+        };
+        let mem_tiler = Arc::new(mem_tiler);
+        context.run_gil_free(
+            py,
+            async move { CogReader::open(mem_tiler, mem_uri).await },
+            tiler_err,
+        )?
+    };
+    Py::new(
+        py,
+        PyClassInitializer::from(PyDatasetReader {
+            ctx: context,
+            reader: AnyReader::Cog(Arc::new(reader)),
+        })
+        .add_subclass(PyCogReader),
+    )
+}
+
+/// Open a Zarr v2/v3, Kerchunk, or Icechunk dataset.
+#[pyfunction]
+#[pyo3(signature = (url, variable=None, group=None, sel=None, ctx=None))]
+pub fn open_zarr(
+    py: Python<'_>,
+    url: String,
+    variable: Option<String>,
+    group: Option<String>,
+    sel: Option<Vec<String>>,
+    ctx: Option<&PyContext>,
+) -> PyResult<Py<PyZarrReader>> {
+    let context = resolve_context(ctx)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+    let reader = context.run_gil_free(
+        py,
+        async move {
+            let sel_vec = sel.unwrap_or_default();
+            let opts = if sel_vec.is_empty() {
+                ZarrOpenOpts::default()
+            } else {
+                ZarrOpenOpts {
+                    sel: sel_vec,
+                    ..ZarrOpenOpts::default_pinned()
+                }
+            };
+            ZarrReader::open(
+                &tiler.store,
+                &tiler.zarr_caches,
+                tiler.gpu.clone(),
+                Some(Arc::clone(&tiler.stats)),
+                &url,
+                variable.as_deref(),
+                group.as_deref(),
+                &opts,
+            )
+            .await
+        },
+        tiler_err,
+    )?;
+    Py::new(
+        py,
+        PyClassInitializer::from(PyDatasetReader {
+            ctx: context,
+            reader: AnyReader::Zarr(reader),
+        })
+        .add_subclass(PyZarrReader),
+    )
+}
+
+/// Open a STAC Item from a URL/path or Python `dict`.
+#[pyfunction]
+#[pyo3(signature = (item_url_or_dict, assets=None, expression=None, nodata=None, ctx=None))]
+pub fn open_stac(
+    py: Python<'_>,
+    item_url_or_dict: &Bound<'_, PyAny>,
+    assets: Option<Vec<String>>,
+    expression: Option<String>,
+    nodata: Option<f64>,
+    ctx: Option<&PyContext>,
+) -> PyResult<Py<PyStacReader>> {
+    let context = resolve_context(ctx)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
+    let req_assets = assets.unwrap_or_default();
+    let nodata_f32 = nodata.map(|v| v as f32);
+
+    let reader = if let Ok(uri) = item_url_or_dict.extract::<String>() {
+        context.run_gil_free(
+            py,
+            async move {
+                StacReader::open(tiler, &uri, &req_assets, expression.as_deref(), nodata_f32).await
+            },
+            tiler_err,
+        )?
+    } else {
+        let json_val = py_to_json(py, item_url_or_dict)?;
+        let item = Arc::new(stac_item_from_json(&json_val, "memory://stac_item.json"));
+        context.run_gil_free(
+            py,
+            async move {
+                StacReader::from_item(tiler, item, &req_assets, expression.as_deref(), nodata_f32)
+                    .await
+            },
+            tiler_err,
+        )?
+    };
+    Py::new(
+        py,
+        PyClassInitializer::from(PyDatasetReader {
+            ctx: context,
+            reader: AnyReader::Stac {
+                reader: Arc::new(reader),
+                default_nodata: nodata,
+            },
+        })
+        .add_subclass(PyStacReader),
+    )
+}
+
+/// Open a spatial scene catalog (STAC-GeoParquet, MosaicJSON, or JSON scene list).
+#[pyfunction]
+#[pyo3(signature = (url, ctx=None))]
+pub fn open_catalog(
+    py: Python<'_>,
+    url: String,
+    ctx: Option<&PyContext>,
+) -> PyResult<PyCatalog> {
+    let context = resolve_context(ctx)?;
+    let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
+    let uri_clone = url.clone();
+
+    let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(&url) {
+        context.run_gil_free(
+            py,
+            async move {
+                GeoparquetCatalog::open(cog_store, uri_clone, GeoparquetOptions::default()).await
+            },
+            catalog_err,
+        )?
+    } else {
+        let store = tiler.store.clone();
+        let bytes = context.run_gil_free(
+            py,
+            async move { store.get_bytes_capped(&uri_clone, 64 * 1024 * 1024).await },
+            io_err,
+        )?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| PyValueError::new_err(format!("catalog is not valid UTF-8: {e}")))?;
+        if let Ok(mosaic) = MosaicJsonCatalog::from_json_str(text) {
+            Arc::new(mosaic)
+        } else {
+            load_catalog_json_str(text).map_err(PyValueError::new_err)?
+        }
+    };
+
+    Ok(PyCatalog {
+        ctx: context,
+        inner: catalog,
+        uri: url,
+    })
+}
+
+/// Concurrent Rust-side batch reader: reads either a list of `GeoBox`es from a single reader
+/// (`read_batch(reader, geoboxes, ...)`) or a sequence of `(reader, geobox)` pairs
+/// (`read_batch(pairs, ...)`) in a single GIL-free call.
+#[pyfunction]
+#[pyo3(signature = (
+    reader,
+    geoboxes=None,
+    max_concurrency=32,
+    bands=None,
+    expression=None,
+    resample="bilinear",
+    unscale=false,
+    nodata=None,
+    ortho_dem=None
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn read_batch(
+    py: Python<'_>,
+    reader: &Bound<'_, PyAny>,
+    geoboxes: Option<Vec<PyGeoBox>>,
+    max_concurrency: usize,
+    bands: Option<Vec<u16>>,
+    expression: Option<&str>,
+    resample: &str,
+    unscale: bool,
+    nodata: Option<f64>,
+    ortho_dem: Option<String>,
+) -> PyResult<Vec<PyRasterArray>> {
+    let opts = build_read_opts(bands, expression, resample, unscale, nodata, ortho_dem)?;
+
+    if let Some(geoboxes) = geoboxes {
+        let ds = reader
+            .extract::<PyRef<'_, PyDatasetReader>>()
+            .map_err(|_| {
+                PyValueError::new_err(
+                    "reader must be a CogReader, ZarrReader, StacReader, or MosaicReader",
+                )
+            })?;
+        let gboxes: Vec<GeoBox> = geoboxes.into_iter().map(|g| g.inner).collect();
+        ds.ctx.run_gil_free(
+            py,
+            read_batch_async(Arc::new(ds.reader.clone()), gboxes, opts, max_concurrency),
+            tiler_err,
+        )
+    } else {
+        let iter = reader.try_iter().map_err(|_| {
+            PyValueError::new_err(
+                "when geoboxes is omitted, first argument must be an iterable of (reader, geobox) pairs",
+            )
+        })?;
+        let mut pairs: Vec<(AnyReader, GeoBox)> = Vec::new();
+        let mut ctx_opt: Option<ContextInner> = None;
+        for item in iter {
+            let item = item?;
+            let (ds, gbox): (PyRef<'_, PyDatasetReader>, PyGeoBox) =
+                item.extract().map_err(|_| {
+                    PyValueError::new_err(
+                        "each item must be a (reader, GeoBox) pair where reader is a DatasetReader",
+                    )
+                })?;
+            if ctx_opt.is_none() {
+                ctx_opt = Some(ds.ctx.clone());
+            }
+            pairs.push((ds.reader.clone(), gbox.inner));
+        }
+        let Some(ctx) = ctx_opt else {
+            return Ok(Vec::new());
+        };
+        ctx.run_gil_free(
+            py,
+            read_pairs_async(pairs, opts, max_concurrency),
+            tiler_err,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+
+    use super::*;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_py_readers_{label}_{}_{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
+    fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
+        let pixel_data = vec![fill; (width * height) as usize];
+        let ifd_offset: u32 = 8;
+        let scale_offset: u32 = 176;
+        let tie_offset: u32 = 200;
+        let geokey_offset: u32 = 248;
+        let strip_offset: u32 = 272;
+
+        let entries: [(u16, u16, u32, u32); 13] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, strip_offset),
+            (277, 3, 1, 1),
+            (278, 4, 1, height),
+            (279, 4, 1, pixel_data.len() as u32),
+            (339, 3, 1, 1),
+            (33550, 12, 3, scale_offset),
+            (33922, 12, 6, tie_offset),
+            (34735, 3, 8, geokey_offset),
+        ];
+
+        let mut buf = Vec::with_capacity(strip_offset as usize + pixel_data.len());
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&ifd_offset.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.resize(scale_offset as usize, 0);
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, 0.0, height as f64, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.resize(strip_offset as usize, 0);
+        buf.extend_from_slice(&pixel_data);
+        buf
+    }
+
+    /// Write a 3D `(time=4, y=4, x=4)` Zarr v2 consolidated store on disk where slice `t` has
+    /// constant value `10.0 + 10.0 * t`.
+    fn write_temporal_zarr_v2(root: &Path) {
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "time/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                "temp/.zarray": {
+                    "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
+            }
+        });
+        std::fs::write(root.join(".zmetadata"), zmeta.to_string()).unwrap();
+        for sub in ["time", "x", "y", "temp"] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        let f64_bytes = |vals: &[f64]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        std::fs::write(root.join("time/0"), f64_bytes(&[0.0, 1.0, 2.0, 3.0])).unwrap();
+        std::fs::write(root.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
+        std::fs::write(root.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
+        let c0: Vec<f32> = (0..2).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
+        let c1: Vec<f32> = (2..4).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
+        std::fs::write(root.join("temp/0.0.0"), f32_bytes(&c0)).unwrap();
+        std::fs::write(root.join("temp/1.0.0"), f32_bytes(&c1)).unwrap();
+    }
+
+    #[test]
+    fn uniform_reader_api_point_statistics_render_and_zarr_sel() {
+        Python::initialize();
+        let tmp = unique_temp_dir("uniform_api");
+        let tif_path = tmp.join("sample.tif");
+        let raw_tif = make_minimal_geotiff(16, 16, 77);
+        std::fs::write(&tif_path, &raw_tif).unwrap();
+
+        let zarr_dir = tmp.join("temporal.zarr");
+        std::fs::create_dir_all(&zarr_dir).unwrap();
+        write_temporal_zarr_v2(&zarr_dir);
+
+        let catalog_path = tmp.join("catalog.json");
+        let catalog_json = serde_json::json!([
+            {
+                "id": "scene-1",
+                "href": tif_path.to_string_lossy(),
+                "bbox": [0.0, 0.0, 16.0, 16.0],
+                "assets": {
+                    "data": { "href": tif_path.to_string_lossy() }
+                }
+            }
+        ]);
+        std::fs::write(&catalog_path, catalog_json.to_string()).unwrap();
+
+        Python::attach(|py| {
+            // 1. Buffer open_cog honours custom ctx cache_mb.
+            let custom_ctx = PyContext {
+                inner: ContextInner::new(16, None, 0, false).unwrap(),
+            };
+            let buf_bytes = PyBytes::new(py, &raw_tif);
+            let cog_buf = open_cog(py, buf_bytes.as_any(), Some(&custom_ctx)).unwrap();
+            assert_eq!(cog_buf.bind(py).borrow().as_super().ctx.cache_bytes, 16 * 1024 * 1024);
+            assert!(cog_buf.bind(py).is_instance_of::<PyDatasetReader>());
+            assert!(cog_buf.bind(py).is_instance_of::<PyCogReader>());
+
+            // 2. ZarrReader with `sel=["time=2"]` -> slice 2 has constant value 30.0.
+            let zarr = open_zarr(
+                py,
+                zarr_dir.to_string_lossy().into_owned(),
+                Some("temp".to_string()),
+                None,
+                Some(vec!["time=2".to_string()]),
+                None,
+            )
+            .unwrap();
+            assert!(zarr.bind(py).is_instance_of::<PyDatasetReader>());
+            assert!(zarr.bind(py).is_instance_of::<PyZarrReader>());
+
+            let zarr_pt = zarr
+                .bind(py)
+                .call_method1("point", (2.0f64, 2.0f64))
+                .unwrap();
+            let zarr_vals: Vec<Option<f64>> = zarr_pt.get_item("values").unwrap().extract().unwrap();
+            assert_eq!(zarr_vals.len(), 1);
+            assert!((zarr_vals[0].unwrap() - 30.0).abs() < 1e-4);
+
+            let zarr_stats = zarr.bind(py).call_method0("statistics").unwrap();
+            let zarr_b1 = zarr_stats.get_item("b1").unwrap();
+            let zarr_mean: f64 = zarr_b1.get_item("mean").unwrap().extract().unwrap();
+            assert!((zarr_mean - 30.0).abs() < 1e-4);
+
+            let zarr_gbox = Py::new(
+                py,
+                PyGeoBox {
+                    inner: GeoBox::from_bbox(
+                        [0.0, 0.0, 4.0, 4.0],
+                        crate::geobox::parse_crs("EPSG:4326").unwrap(),
+                        4,
+                        4,
+                    )
+                    .unwrap(),
+                    crs_label: Some("EPSG:4326".to_string()),
+                },
+            )
+            .unwrap();
+            let zarr_png: Vec<u8> = zarr
+                .bind(py)
+                .call_method1("render", (zarr_gbox.bind(py),))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert!(zarr_png.starts_with(b"\x89PNG"));
+
+            // 3. StacReader from Python dict pointing to the local GeoTIFF.
+            let stac_item = PyDict::new(py);
+            stac_item.set_item("type", "Feature").unwrap();
+            stac_item.set_item("id", "item-1").unwrap();
+            stac_item.set_item("bbox", vec![0.0, 0.0, 16.0, 16.0]).unwrap();
+            let assets_dict = PyDict::new(py);
+            let data_asset = PyDict::new(py);
+            data_asset
+                .set_item("href", tif_path.to_string_lossy().as_ref())
+                .unwrap();
+            assets_dict.set_item("data", data_asset).unwrap();
+            stac_item.set_item("assets", assets_dict).unwrap();
+
+            let stac = open_stac(
+                py,
+                stac_item.as_any(),
+                Some(vec!["data".to_string()]),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(stac.bind(py).is_instance_of::<PyDatasetReader>());
+            assert!(stac.bind(py).is_instance_of::<PyStacReader>());
+
+            // 4. MosaicReader from Catalog.
+            let catalog = open_catalog(py, catalog_path.to_string_lossy().into_owned(), None).unwrap();
+            let mosaic_init =
+                PyMosaicReader::new(&catalog, Some(vec!["data".to_string()]), "first", None, None, None, 16, None)
+                    .unwrap();
+            let mosaic = Py::new(py, mosaic_init).unwrap();
+            assert!(mosaic.bind(py).is_instance_of::<PyDatasetReader>());
+            assert!(mosaic.bind(py).is_instance_of::<PyMosaicReader>());
+
+            // Verify point, statistics, and geobox render uniformly on CogReader, StacReader, MosaicReader.
+            let gbox = Py::new(
+                py,
+                PyGeoBox {
+                    inner: GeoBox::from_bbox(
+                        [0.0, 0.0, 16.0, 16.0],
+                        crate::geobox::parse_crs("EPSG:4326").unwrap(),
+                        8,
+                        8,
+                    )
+                    .unwrap(),
+                    crs_label: Some("EPSG:4326".to_string()),
+                },
+            )
+            .unwrap();
+
+            let readers: [Bound<'_, PyAny>; 3] = [
+                cog_buf.bind(py).clone().into_any(),
+                stac.bind(py).clone().into_any(),
+                mosaic.bind(py).clone().into_any(),
+            ];
+            for r in &readers {
+                let pt = r.call_method1("point", (8.0f64, 8.0f64)).unwrap();
+                let vals: Vec<Option<f64>> = pt.get_item("values").unwrap().extract().unwrap();
+                assert!((vals[0].unwrap() - 77.0).abs() < 1e-4);
+
+                let stats = r.call_method0("statistics").unwrap();
+                let stats_dict = stats.cast::<PyDict>().unwrap();
+                assert!(!stats_dict.is_empty());
+                let first_band = stats_dict.values().get_item(0).unwrap();
+                let mean: f64 = first_band.get_item("mean").unwrap().extract().unwrap();
+                assert!((mean - 77.0).abs() < 1e-4);
+
+                let png: Vec<u8> = r
+                    .call_method1("render", (gbox.bind(py),))
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert!(png.starts_with(b"\x89PNG"));
+            }
+
+            // 5. Module-level read_batch supports both (reader, geoboxes) and [(reader, geobox), ...].
+            let pair1 = PyTuple::new(py, [cog_buf.bind(py).as_any(), gbox.bind(py).as_any()]).unwrap();
+            let pair2 = PyTuple::new(py, [stac.bind(py).as_any(), gbox.bind(py).as_any()]).unwrap();
+            let pairs = PyList::new(py, [pair1, pair2]).unwrap();
+            let batch_pairs = read_batch(
+                py,
+                pairs.as_any(),
+                None,
+                4,
+                None,
+                None,
+                "nearest",
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(batch_pairs.len(), 2);
+            assert_eq!(batch_pairs[0].buf.width(), 8);
+            assert_eq!(batch_pairs[1].buf.height(), 8);
+
+            // 6. open_stac(..., nodata=77.0) applies as default nodata on point() / read().
+            let stac_nd = open_stac(
+                py,
+                stac_item.as_any(),
+                Some(vec!["data".to_string()]),
+                None,
+                Some(77.0),
+                None,
+            )
+            .unwrap();
+            let nd_pt = stac_nd
+                .bind(py)
+                .call_method1("point", (8.0f64, 8.0f64))
+                .unwrap();
+            let nd_vals: Vec<Option<f64>> = nd_pt.get_item("values").unwrap().extract().unwrap();
+            assert_eq!(nd_vals, vec![None]);
+
+            // 7. Catalog.search(limit=...) truncates results even on JSON scene catalogs.
+            let multi_cat_path = tmp.join("multi_catalog.json");
+            let multi_cat_json = serde_json::json!([
+                { "id": "s1", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] },
+                { "id": "s2", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] },
+                { "id": "s3", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] }
+            ]);
+            std::fs::write(&multi_cat_path, multi_cat_json.to_string()).unwrap();
+            let multi_cat =
+                open_catalog(py, multi_cat_path.to_string_lossy().into_owned(), None).unwrap();
+            let full_tbl = multi_cat.search(py, None, None, None, None, None, None).unwrap();
+            assert_eq!(full_tbl.rows.len(), 3);
+            let lim_tbl = multi_cat
+                .search(py, None, None, None, None, None, Some(1))
+                .unwrap();
+            assert_eq!(lim_tbl.rows.len(), 1);
+
+            // 8. Context manager protocol on all 4 DatasetReader subclasses & OutOfBoundsError on point().
+            let all_readers: [Bound<'_, PyAny>; 4] = [
+                cog_buf.bind(py).clone().into_any(),
+                zarr.bind(py).clone().into_any(),
+                stac.bind(py).clone().into_any(),
+                mosaic.bind(py).clone().into_any(),
+            ];
+            for r in &all_readers {
+                let entered = r.call_method0("__enter__").unwrap();
+                assert!(entered.is(r));
+                let suppressed: bool = r
+                    .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert!(!suppressed);
+                r.call_method0("close").unwrap();
+            }
+
+            // Querying a point outside the [0, 0, 16, 16] dataset raises OutOfBoundsError (not FileNotFoundError).
+            let oob_err = cog_buf
+                .bind(py)
+                .call_method1("point", (120.0f64, 60.0f64))
+                .expect_err("out-of-bounds point must fail");
+            assert!(oob_err.is_instance_of::<crate::error::OutOfBoundsError>(py));
+            assert!(oob_err.is_instance_of::<crate::error::CogzillaError>(py));
+            assert!(!oob_err.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -141,23 +141,7 @@ impl ConnParts {
 }
 
 fn percent_decode(s: &str) -> Result<String, PgStacError> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
-            (b'%', Some(hi), Some(lo)) => {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-            }
-            (b, _, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| invalid_connection_string())
+    cogzilla_raster::text::percent_decode_utf8(s, false).map_err(|_| invalid_connection_string())
 }
 
 /// Split the TLS settings off a `postgresql://` URL. Only the query is looked at, and

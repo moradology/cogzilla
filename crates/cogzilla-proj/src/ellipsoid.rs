@@ -1,5 +1,21 @@
+//! Closed-form ellipsoidal and spherical map projection kernels and 7-parameter Helmert datum
+//! transforms.
+//!
+//! # Angle & Unit Conventions
+//!
+//! - **Constructors** (`new`, `new_1sp`, `new_2sp`, `utm`, `sjtsk`, etc.) accept angular
+//!   parameters (`lon0_deg`, `lat0_deg`, standard parallels, azimuths) in **degrees** and false
+//!   origins in the CRS's linear units (`unit` defaults to `1.0` metre).
+//! - **Projection kernels (`forward` / `inverse`)** operate on geodetic `(lon, lat)` in
+//!   **radians** and projected `(x, y)` in CRS linear units (with one exception: [`RotatedPole`]
+//!   projects to/from rotated `(rlon_deg, rlat_deg)` in **degrees**, while its geodetic inputs
+//!   and outputs are still in **radians**).
+//! - **Domain / error behavior**: low-level kernels return `(f64::NAN, f64::NAN)` (or non-finite
+//!   values) for non-finite or out-of-domain inputs. For a higher-level degree-based API that
+//!   returns `Option<(f64, f64)>`, use [`crate::CrsModel::transform_point`].
+
 /// Ellipsoid parameters for closed-form geodetic projections.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ellipsoid {
     pub a: f64,
     pub f: f64,
@@ -80,7 +96,7 @@ fn wrap_dlon(dlon: f64) -> f64 {
 }
 
 /// Krüger 4th-order Transverse Mercator (exact to < 5 nm across UTM zones, matching PROJ).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransverseMercator {
     pub lon0: f64,
     pub k0: f64,
@@ -190,6 +206,11 @@ impl TransverseMercator {
         (self.k0 * self.rect_a * eta, self.k0 * self.rect_a * xi)
     }
 
+    /// Forward Krüger 4th-order Transverse Mercator projection: geodetic `(lon, lat)` in
+    /// **radians** -> `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the valid domain (`|Δlon| > 1.32 rad` / ~75.6°
+    /// from the central meridian, `|lat| > 1.56 rad`, or non-finite inputs).
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let (x, y) = self.forward_raw(lon, lat);
@@ -199,7 +220,10 @@ impl TransverseMercator {
         )
     }
 
-    /// Exact Krüger 4th-order inverse `(E, N)` -> `(lon_rad, lat_rad)`.
+    /// Exact Krüger 4th-order inverse projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let xi = ((northing - self.false_northing) * self.unit + self.m0) / (self.k0 * self.rect_a);
         let eta = (easting - self.false_easting) * self.unit / (self.k0 * self.rect_a);
@@ -225,7 +249,7 @@ impl TransverseMercator {
 }
 
 /// Ellipsoidal Albers Equal-Area Conic projection (e.g. EPSG:5070 CONUS Albers).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbersEqualArea {
     pub a: f64,
     pub e: f64,
@@ -299,6 +323,11 @@ impl AlbersEqualArea {
         }
     }
 
+    /// Forward Albers Equal-Area Conic projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for non-finite inputs or points outside the cone's real
+    /// domain.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let q = Self::q_fn(self.e, self.e2, lat.sin());
@@ -311,6 +340,11 @@ impl AlbersEqualArea {
         )
     }
 
+    /// Inverse Albers Equal-Area Conic projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the projection's valid domain or for non-finite
+    /// inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let dx = (easting - self.false_easting) * self.unit;
         let dy = self.rho0 - (northing - self.false_northing) * self.unit;
@@ -345,7 +379,7 @@ impl AlbersEqualArea {
 }
 
 /// Ellipsoidal Lambert Conformal Conic (1SP and 2SP, e.g. EPSG:2154 Lambert-93).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LambertConformalConic {
     pub a: f64,
     pub e: f64,
@@ -437,6 +471,10 @@ impl LambertConformalConic {
         lcc
     }
 
+    /// Forward Lambert Conformal Conic projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the opposite pole singularity or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         // Reject the opposite pole where tan(pi/4 - lat/2) overflows to ~1e16 in f64 instead of inf.
@@ -463,6 +501,10 @@ impl LambertConformalConic {
         )
     }
 
+    /// Inverse Lambert Conformal Conic projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the cone's angular domain or for non-finite inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let dx = (easting - self.false_easting) * self.unit;
         let dy = self.rho0 - (northing - self.false_northing) * self.unit;
@@ -486,7 +528,7 @@ impl LambertConformalConic {
 }
 
 /// Ellipsoidal Polar Stereographic (e.g. EPSG:3413 Arctic, EPSG:3031 Antarctic).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolarStereographic {
     pub a: f64,
     pub e: f64,
@@ -552,6 +594,10 @@ impl PolarStereographic {
         }
     }
 
+    /// Forward Polar Stereographic projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the opposite pole singularity or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let sign = if self.south { -1.0 } else { 1.0 };
@@ -571,6 +617,10 @@ impl PolarStereographic {
         (x, y)
     }
 
+    /// Inverse Polar Stereographic projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let dx = (easting - self.false_easting) * self.unit;
         let dy = (northing - self.false_northing) * self.unit;
@@ -623,7 +673,7 @@ fn lat_from_authalic_q(e: f64, e2: f64, q: f64, qp: f64) -> f64 {
 /// Lambert Azimuthal Equal-Area, ellipsoidal or spherical, in its oblique,
 /// equatorial and polar aspects (EPSG method 9820; e.g. EPSG:3035 for Europe,
 /// EASE-Grid 2.0 at the poles).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LambertAzimuthalEqualArea {
     pub a: f64,
     pub e: f64,
@@ -687,6 +737,10 @@ impl LambertAzimuthalEqualArea {
         }
     }
 
+    /// Forward Lambert Azimuthal Equal-Area projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the antipodal point or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let dlon = wrap_dlon(lon - self.lon0);
@@ -722,6 +776,11 @@ impl LambertAzimuthalEqualArea {
         )
     }
 
+    /// Inverse Lambert Azimuthal Equal-Area projection: `(easting, northing)` in CRS linear units
+    /// -> geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the projected disk (`rho > 2 * rq`) or for
+    /// non-finite inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let x = (easting - self.false_easting) * self.unit / self.a;
         let y = (northing - self.false_northing) * self.unit / self.a;
@@ -757,7 +816,7 @@ impl LambertAzimuthalEqualArea {
 
 /// Sinusoidal (Sanson-Flamsteed), ellipsoidal or spherical. MODIS and VIIRS
 /// land products use the spherical form.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sinusoidal {
     pub a: f64,
     pub e2: f64,
@@ -800,6 +859,10 @@ impl Sinusoidal {
         }
     }
 
+    /// Forward Sinusoidal projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let dlon = wrap_dlon(lon - self.lon0);
@@ -816,6 +879,11 @@ impl Sinusoidal {
         )
     }
 
+    /// Inverse Sinusoidal projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the sinusoidal lobe (`|Δlon| > π`, `|lat| > π/2`)
+    /// or for non-finite inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let x = (easting - self.false_easting) * self.unit;
         let y = (northing - self.false_northing) * self.unit;
@@ -849,7 +917,7 @@ impl Sinusoidal {
 /// Used by NSIDC EASE-Grid 2.0 Global (`EPSG:6933`, WGS84, `lat_ts = 30°`) and legacy
 /// NSIDC EASE-Grid Global (`EPSG:3410`, sphere `R = 6,371,228 m`, `lat_ts = 30°`).
 /// Completely separable in `(lon, lat)`: `x = f(lon)`, `y = g(lat)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylindricalEqualArea {
     pub a: f64,
     pub e: f64,
@@ -890,23 +958,34 @@ impl CylindricalEqualArea {
         }
     }
 
+    /// Forward Cylindrical Equal-Area easting from longitude `lon` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_x(&self, lon: f64) -> f64 {
         let dlon = wrap_dlon(lon - self.lon0);
         self.false_easting + (self.a * self.k0 * dlon) / self.unit
     }
 
+    /// Forward Cylindrical Equal-Area northing from latitude `lat` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_y(&self, lat: f64) -> f64 {
         let q = authalic_q(self.e, self.e2, lat.sin());
         self.false_northing + (self.a * q / (2.0 * self.k0)) / self.unit
     }
 
+    /// Forward Cylindrical Equal-Area projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         (self.forward_x(lon), self.forward_y(lat))
     }
 
+    /// Inverse Cylindrical Equal-Area projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside `|Δlon| <= π` or `|sin β| <= 1`, or for non-finite
+    /// inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let x = (easting - self.false_easting) * self.unit;
         let y = (northing - self.false_northing) * self.unit;
@@ -926,7 +1005,7 @@ impl CylindricalEqualArea {
 /// Equal Earth pseudocylindrical equal-area projection (Šavrič et al., 2018; EPSG method 1078).
 ///
 /// Covers `EPSG:8857` (Greenwich), `EPSG:8858` (Americas), and `EPSG:8859` (Asia-Pacific).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqualEarth {
     pub a: f64,
     pub e: f64,
@@ -965,6 +1044,10 @@ impl EqualEarth {
         }
     }
 
+    /// Forward Equal Earth projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         let dlon = wrap_dlon(lon - self.lon0);
@@ -982,6 +1065,10 @@ impl EqualEarth {
         )
     }
 
+    /// Inverse Equal Earth projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside the Equal Earth lobe or for non-finite inputs.
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         let x = (easting - self.false_easting) * self.unit / self.rq;
         let y = (northing - self.false_northing) * self.unit / self.rq;
@@ -1061,7 +1148,7 @@ fn inverse_isometric_lat(psi: f64, e: f64) -> f64 {
 ///
 /// Covers `EPSG:32662` (Plate Carrée), `EPSG:32663`, `EPSG:4087` (World Equidistant Cylindrical),
 /// and user-defined Equirectangular CRSes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Equirectangular {
     pub a: f64,
     pub lon0: f64,
@@ -1092,21 +1179,31 @@ impl Equirectangular {
         }
     }
 
+    /// Forward Equirectangular easting from longitude `lon` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_x(&self, lon: f64) -> f64 {
         (self.a * wrap_dlon(lon - self.lon0) * self.cos_lat_ts) / self.unit + self.false_easting
     }
 
+    /// Forward Equirectangular northing from latitude `lat` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_y(&self, lat: f64) -> f64 {
         (self.a * (lat - self.lat0)) / self.unit + self.false_northing
     }
 
+    /// Forward Equirectangular (Plate Carrée) projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(x, y)` in CRS linear units.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         (self.forward_x(lon), self.forward_y(lat))
     }
 
+    /// Inverse Equirectangular projection: `(x, y)` in CRS linear units -> geodetic `(lon, lat)`
+    /// in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside `|lat| <= π/2` or for non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         let dlon = (x - self.false_easting) * self.unit / (self.a * self.cos_lat_ts);
@@ -1121,7 +1218,7 @@ impl Equirectangular {
 /// Ellipsoidal / Spherical Mercator 1SP & 2SP projection (PROJ `+proj=merc`, GeoTIFF `CT_Mercator = 7`).
 ///
 /// Covers `EPSG:3395`, `EPSG:3832` (PDC Mercator), `EPSG:3994` (Mercator 41), and user-defined Mercator CRSes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mercator {
     pub e: f64,
     pub lon0: f64,
@@ -1163,11 +1260,15 @@ impl Mercator {
         Self::new_1sp(ellip, lon0_deg, k, false_easting, false_northing)
     }
 
+    /// Forward Mercator easting from longitude `lon` in **radians** -> CRS linear units.
     #[inline(always)]
     pub fn forward_x(&self, lon: f64) -> f64 {
         (self.ak * wrap_dlon(lon - self.lon0)) / self.unit + self.false_easting
     }
 
+    /// Forward Mercator northing from latitude `lat` in **radians** -> CRS linear units.
+    ///
+    /// Returns `f64::NAN` at or beyond the poles (`|lat| >= π/2 - 1e-9`).
     #[inline(always)]
     pub fn forward_y(&self, lat: f64) -> f64 {
         if lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
@@ -1177,11 +1278,19 @@ impl Mercator {
         (self.ak * psi) / self.unit + self.false_northing
     }
 
+    /// Forward ellipsoidal Mercator projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(x, y)` in CRS linear units.
+    ///
+    /// Returns non-finite coordinates at the poles or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         (self.forward_x(lon), self.forward_y(lat))
     }
 
+    /// Inverse ellipsoidal Mercator projection: `(x, y)` in CRS linear units -> geodetic
+    /// `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside `|Δlon| <= π` or for non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         let dlon = (x - self.false_easting) * self.unit / self.ak;
@@ -1197,7 +1306,7 @@ impl Mercator {
 /// Oblique Stereographic double projection (EPSG method 9809, PROJ `+proj=sterea`, GeoTIFF `CT_ObliqueStereographic = 16`).
 ///
 /// Covers Dutch RD New (`EPSG:28992`), New Brunswick (`EPSG:2036`), Romania Stereo 70 (`EPSG:31700`), etc.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObliqueStereographic {
     pub e: f64,
     pub lon0: f64,
@@ -1258,6 +1367,10 @@ impl ObliqueStereographic {
         }
     }
 
+    /// Forward Oblique Stereographic double projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(x, y)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the poles, the antipode, or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
@@ -1282,6 +1395,10 @@ impl ObliqueStereographic {
         (easting, northing)
     }
 
+    /// Inverse Oblique Stereographic double projection: `(x, y)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Non-finite inputs produce non-finite outputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         let dx = (x - self.false_easting) * self.unit;
@@ -1309,7 +1426,7 @@ impl ObliqueStereographic {
 /// Swiss Oblique Cylindrical / Mercator projection (EPSG method 9815, PROJ `+proj=somerc`).
 ///
 /// Covers Swiss CH1903+ / LV95 (`EPSG:2056`) and CH1903 / LV03 (`EPSG:21781`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwissObliqueMercator {
     pub e: f64,
     pub lon0: f64,
@@ -1359,6 +1476,10 @@ impl SwissObliqueMercator {
         }
     }
 
+    /// Forward Swiss Oblique Mercator (`EPSG:2056` / `21781`) projection: geodetic `(lon, lat)`
+    /// in **radians** -> `(x, y)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the poles or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
@@ -1383,6 +1504,10 @@ impl SwissObliqueMercator {
         (easting, northing)
     }
 
+    /// Inverse Swiss Oblique Mercator projection: `(x, y)` in CRS linear units -> geodetic
+    /// `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` outside `|l_rot| <= π` or for non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         let l_rot = (x - self.false_easting) * self.unit / self.r;
@@ -1414,7 +1539,7 @@ pub enum SweepAxis {
 }
 
 /// Geostationary Satellite View (`+proj=geos`, CF `geostationary`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geostationary {
     pub a: f64,
     pub b: f64,
@@ -1474,6 +1599,11 @@ impl Geostationary {
         (self.b / self.big_h).min(1.0).asin()
     }
 
+    /// Forward Geostationary satellite projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(x, y)` in CRS linear units (scanning angle × orbital height `h`).
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for points on the far side of Earth (beyond the satellite
+    /// horizon) or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if !lon.is_finite() || !lat.is_finite() || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-12 {
@@ -1504,6 +1634,11 @@ impl Geostationary {
         )
     }
 
+    /// Inverse Geostationary satellite projection: `(x, y)` in CRS linear units -> geodetic
+    /// `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for rays missing the Earth's ellipsoid (deep space) or for
+    /// non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         if !x.is_finite() || !y.is_finite() {
@@ -1536,7 +1671,7 @@ impl Geostationary {
 }
 
 /// Hotine Oblique Mercator (`+proj=omerc`, EPSG Variant A `no_uoff = true` & Variant B `no_uoff = false`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HotineObliqueMercator {
     pub e: f64,
     pub big_a: f64,
@@ -1627,6 +1762,10 @@ impl HotineObliqueMercator {
         }
     }
 
+    /// Forward Hotine Oblique Mercator projection: geodetic `(lon, lat)` in **radians** ->
+    /// `(easting, northing)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the poles, singularities, or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if !lon.is_finite() || !lat.is_finite() || lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
@@ -1657,6 +1796,10 @@ impl HotineObliqueMercator {
         )
     }
 
+    /// Inverse Hotine Oblique Mercator projection: `(easting, northing)` in CRS linear units ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for non-finite inputs or out-of-domain coordinates.
     #[inline(always)]
     pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
         if !easting.is_finite() || !northing.is_finite() {
@@ -1691,7 +1834,7 @@ impl HotineObliqueMercator {
 /// CF Rotated Latitude/Longitude (`+proj=ob_tran +o_proj=longlat`, `rotated_latitude_longitude`).
 ///
 /// Projected coordinates `(x, y)` are `(rlon_deg, rlat_deg)` in degrees.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RotatedPole {
     pub grid_north_pole_lat: f64,
     pub grid_north_pole_lon: f64,
@@ -1721,6 +1864,10 @@ impl RotatedPole {
         }
     }
 
+    /// Forward CF Rotated Pole transform: geodetic `(lon, lat)` in **radians** -> rotated
+    /// `(rlon_deg, rlat_deg)` in **degrees**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if !lon.is_finite() || !lat.is_finite() {
@@ -1739,6 +1886,10 @@ impl RotatedPole {
         (lam_r.to_degrees(), phi_r.to_degrees())
     }
 
+    /// Inverse CF Rotated Pole transform: rotated `(rlon_deg, rlat_deg)` in **degrees** ->
+    /// geodetic `(lon, lat)` in **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for non-finite inputs.
     #[inline(always)]
     pub fn inverse(&self, rlon_deg: f64, rlat_deg: f64) -> (f64, f64) {
         if !rlon_deg.is_finite() || !rlat_deg.is_finite() {
@@ -1762,7 +1913,7 @@ impl RotatedPole {
 }
 
 /// Krovak pseudo-oblique conformal conic (`EPSG:5514` East-North & `EPSG:5513` / `2065` / `5221`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Krovak {
     pub e: f64,
     pub lon0: f64,
@@ -1839,6 +1990,10 @@ impl Krovak {
         )
     }
 
+    /// Forward Krovak pseudo-oblique conformal conic projection: geodetic `(lon, lat)` in
+    /// **radians** -> `(x, y)` in CRS linear units.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` at the poles or for non-finite inputs.
     #[inline(always)]
     pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
         if !lon.is_finite() || !lat.is_finite() || lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
@@ -1880,6 +2035,10 @@ impl Krovak {
         }
     }
 
+    /// Inverse Krovak projection: `(x, y)` in CRS linear units -> geodetic `(lon, lat)` in
+    /// **radians**.
+    ///
+    /// Returns `(f64::NAN, f64::NAN)` for non-finite inputs or out-of-domain coordinates.
     #[inline(always)]
     pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
         if !x.is_finite() || !y.is_finite() {
@@ -1919,7 +2078,7 @@ impl Krovak {
 
 /// 7-parameter Position Vector Helmert datum shift between a local ellipsoid datum and WGS84
 /// (EPSG method 9606).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HelmertTransform {
     pub local_ellip: Ellipsoid,
     pub dx: f64,

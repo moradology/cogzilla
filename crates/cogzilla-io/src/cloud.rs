@@ -1,11 +1,17 @@
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
+use cogzilla_raster::text::{
+    percent_encode_component as encode_query_value, percent_encode_path as encode_path,
+};
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use sha2::Sha256;
 
-use crate::backend::{IoError, IoMetrics};
+use crate::error::{IoError, IoMetrics};
+pub use crate::retry::read_response_capped;
 use crate::limiter::AimdLimiter;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -260,14 +266,6 @@ pub fn parse_gcs_service_account_json(json: &str) -> Option<GcsServiceAccount> {
     })
 }
 
-fn base64url_encode_nopad(input: &[u8]) -> String {
-    base64_encode(input)
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_string()
-}
-
 fn decode_pem_pkcs8_der(pem: &str) -> Option<Vec<u8>> {
     let b64: String = pem
         .lines()
@@ -277,7 +275,7 @@ fn decode_pem_pkcs8_der(pem: &str) -> Option<Vec<u8>> {
     if b64.is_empty() {
         return None;
     }
-    base64_decode(&b64)
+    STANDARD.decode(&b64).ok()
 }
 
 /// Sign an RS256 OAuth2 JWT assertion for a Google Cloud service account.
@@ -295,8 +293,8 @@ pub fn sign_gcs_jwt_rs256(sa: &GcsServiceAccount, now_secs: u64) -> Option<Strin
     );
     let signing_input = format!(
         "{}.{}",
-        base64url_encode_nopad(header_json.as_bytes()),
-        base64url_encode_nopad(claims_json.as_bytes())
+        URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
+        URL_SAFE_NO_PAD.encode(claims_json.as_bytes())
     );
     let rng = ring::rand::SystemRandom::new();
     let mut sig = vec![0u8; key_pair.public().modulus_len()];
@@ -308,7 +306,7 @@ pub fn sign_gcs_jwt_rs256(sa: &GcsServiceAccount, now_secs: u64) -> Option<Strin
             &mut sig,
         )
         .ok()?;
-    Some(format!("{signing_input}.{}", base64url_encode_nopad(&sig)))
+    Some(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&sig)))
 }
 
 /// Exchange a Google Cloud service-account JSON key for an OAuth2 bearer token + TTL seconds.
@@ -341,19 +339,80 @@ pub async fn exchange_gcs_service_account_token(
     Some((tok, ttl))
 }
 
-enum CachedGcsToken {
+/// Short per-store backoff after a failed cloud metadata/credential lookup so transient timeouts
+/// recover quickly without hammering metadata endpoints in a tight burst loop.
+const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
+
+enum CachedToken {
     Token(String, Instant),
-    /// Negative-cache failed metadata/SA probes so non-GCE hosts don't serialize
-    /// every public `gs://` range request behind a 2-second timeout.
+    /// Negative-cache failed metadata/SA probes so non-cloud hosts don't serialize
+    /// every public range request behind a metadata timeout.
     Unavailable(Instant),
+}
+
+#[derive(Default)]
+struct SingleflightTokenCache {
+    cached: Mutex<Option<CachedToken>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl SingleflightTokenCache {
+    fn check_cached(&self) -> Option<Option<String>> {
+        let lock = self.cached.lock();
+        match lock.as_ref() {
+            Some(CachedToken::Token(tok, exp))
+                if Instant::now() + Duration::from_secs(60) < *exp =>
+            {
+                Some(Some(tok.clone()))
+            }
+            Some(CachedToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    async fn get_or_refresh<F, Fut>(&self, provider_label: &str, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<(String, u64)>>,
+    {
+        if let Some(hit) = self.check_cached() {
+            return hit;
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.check_cached() {
+            return hit;
+        }
+        match fetch().await {
+            Some((tok, ttl)) => {
+                let exp = Instant::now() + Duration::from_secs(ttl);
+                *self.cached.lock() = Some(CachedToken::Token(tok.clone(), exp));
+                Some(tok)
+            }
+            None => {
+                eprintln!(
+                    "cogzilla-io: warning: {provider_label} token lookup failed; backing off for {}s",
+                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+                );
+                *self.cached.lock() = Some(CachedToken::Unavailable(
+                    Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                ));
+                None
+            }
+        }
+    }
 }
 
 /// Cached GCS OAuth2 bearer token (service-account JSON exchange or GCE/GKE/Cloud Run metadata)
 /// with singleflighted refresh.
 #[derive(Default)]
-pub struct GcsTokenCache {
-    cached: Mutex<Option<CachedGcsToken>>,
-    refresh_lock: tokio::sync::Mutex<()>,
+pub struct GcsTokenCache(SingleflightTokenCache);
+
+impl std::fmt::Debug for GcsTokenCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsTokenCache").finish_non_exhaustive()
+    }
 }
 
 impl GcsTokenCache {
@@ -366,97 +425,54 @@ impl GcsTokenCache {
                 return Some(t.to_string());
             }
         }
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedGcsToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+        self.0
+            .get_or_refresh("GCS bearer", || async {
+                // 1. GOOGLE_APPLICATION_CREDENTIALS service-account JSON key exchange
+                if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                    && !path.trim().is_empty()
+                    && let Ok(raw) = std::fs::read_to_string(path.trim())
+                    && let Some(sa) = parse_gcs_service_account_json(&raw)
+                    && let Some(res) = exchange_gcs_service_account_token(client, &sa).await
                 {
-                    return Some(tok.clone());
+                    return Some(res);
                 }
-                Some(CachedGcsToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedGcsToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+
+                // 2. GCE / GKE / Cloud Run metadata server
+                if !std::env::var("GCE_METADATA_DISABLED")
+                    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                    .unwrap_or(false)
                 {
-                    return Some(tok.clone());
+                    let resp = client
+                        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+                        .header("Metadata-Flavor", "Google")
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let text = resp.text().await.ok()?;
+                    let tok = extract_json_str(&text, "access_token")?;
+                    let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
+                    return Some((tok, ttl));
                 }
-                Some(CachedGcsToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-
-        // 1. GOOGLE_APPLICATION_CREDENTIALS service-account JSON key exchange
-        if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
-            && !path.trim().is_empty()
-            && let Ok(raw) = std::fs::read_to_string(path.trim())
-            && let Some(sa) = parse_gcs_service_account_json(&raw)
-            && let Some((tok, ttl)) = exchange_gcs_service_account_token(client, &sa).await
-        {
-            let exp = Instant::now() + Duration::from_secs(ttl);
-            *self.cached.lock() = Some(CachedGcsToken::Token(tok.clone(), exp));
-            return Some(tok);
-        }
-
-        // 2. GCE / GKE / Cloud Run metadata server
-        if !std::env::var("GCE_METADATA_DISABLED")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false)
-        {
-            let fetched = async {
-                let resp = client
-                    .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
-                    .header("Metadata-Flavor", "Google")
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let text = resp.text().await.ok()?;
-                let tok = extract_json_str(&text, "access_token")?;
-                let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
-                Some((tok, ttl))
-            }
-            .await;
-            if let Some((tok, ttl)) = fetched {
-                let exp = Instant::now() + Duration::from_secs(ttl);
-                *self.cached.lock() = Some(CachedGcsToken::Token(tok.clone(), exp));
-                return Some(tok);
-            }
-        }
-
-        *self.cached.lock() =
-            Some(CachedGcsToken::Unavailable(Instant::now() + Duration::from_secs(60)));
-        None
+                None
+            })
+            .await
     }
-}
-
-enum CachedAzureToken {
-    Token(String, Instant),
-    Unavailable(Instant),
 }
 
 /// Cached Azure Managed Identity (IMDS / MSI_ENDPOINT / IDENTITY_ENDPOINT) OAuth2 token
 /// for `https://storage.azure.com/` with singleflighted refresh.
 #[derive(Default)]
-pub struct AzureTokenCache {
-    cached: Mutex<Option<CachedAzureToken>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
+pub struct AzureTokenCache(SingleflightTokenCache);
 
-static GLOBAL_AZURE_TOKEN_CACHE: std::sync::OnceLock<AzureTokenCache> = std::sync::OnceLock::new();
+impl std::fmt::Debug for AzureTokenCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureTokenCache").finish_non_exhaustive()
+    }
+}
 
 pub async fn fetch_azure_imds_token_from(
     client: &reqwest::Client,
@@ -532,97 +548,53 @@ impl AzureTokenCache {
         {
             return None;
         }
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedAzureToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+        self.0
+            .get_or_refresh("Azure Managed Identity", || async {
+                let client_id = std::env::var("AZURE_CLIENT_ID").ok();
+                if let (Ok(ep), Ok(hdr)) = (
+                    std::env::var("IDENTITY_ENDPOINT"),
+                    std::env::var("IDENTITY_HEADER"),
+                ) && !ep.trim().is_empty()
+                    && !hdr.trim().is_empty()
                 {
-                    return Some(tok.clone());
-                }
-                Some(CachedAzureToken::Unavailable(retry_after))
-                    if Instant::now() < *retry_after =>
+                    fetch_azure_token_with_params(
+                        client,
+                        ep.trim(),
+                        "2019-08-01",
+                        "client_id",
+                        Some(("X-IDENTITY-HEADER", hdr.trim())),
+                        client_id.as_deref(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                } else if let (Ok(ep), Ok(sec)) = (
+                    std::env::var("MSI_ENDPOINT"),
+                    std::env::var("MSI_SECRET"),
+                ) && !ep.trim().is_empty()
+                    && !sec.trim().is_empty()
                 {
-                    return None;
+                    fetch_azure_token_with_params(
+                        client,
+                        ep.trim(),
+                        "2017-09-01",
+                        "clientid",
+                        Some(("Secret", sec.trim())),
+                        client_id.as_deref(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                } else {
+                    let imds_ep = std::env::var("AZURE_IMDS_ENDPOINT")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            "http://169.254.169.254/metadata/identity/oauth2/token".to_string()
+                        });
+                    fetch_azure_imds_token_from(client, &imds_ep, None, client_id.as_deref()).await
                 }
-                _ => {}
-            }
-        }
-        let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedAzureToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
-                {
-                    return Some(tok.clone());
-                }
-                Some(CachedAzureToken::Unavailable(retry_after))
-                    if Instant::now() < *retry_after =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-
-        let client_id = std::env::var("AZURE_CLIENT_ID").ok();
-        let fetched = if let (Ok(ep), Ok(hdr)) = (
-            std::env::var("IDENTITY_ENDPOINT"),
-            std::env::var("IDENTITY_HEADER"),
-        ) && !ep.trim().is_empty()
-            && !hdr.trim().is_empty()
-        {
-            fetch_azure_token_with_params(
-                client,
-                ep.trim(),
-                "2019-08-01",
-                "client_id",
-                Some(("X-IDENTITY-HEADER", hdr.trim())),
-                client_id.as_deref(),
-                Duration::from_secs(5),
-            )
+            })
             .await
-        } else if let (Ok(ep), Ok(sec)) = (
-            std::env::var("MSI_ENDPOINT"),
-            std::env::var("MSI_SECRET"),
-        ) && !ep.trim().is_empty()
-            && !sec.trim().is_empty()
-        {
-            fetch_azure_token_with_params(
-                client,
-                ep.trim(),
-                "2017-09-01",
-                "clientid",
-                Some(("Secret", sec.trim())),
-                client_id.as_deref(),
-                Duration::from_secs(5),
-            )
-            .await
-        } else {
-            let imds_ep = std::env::var("AZURE_IMDS_ENDPOINT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    "http://169.254.169.254/metadata/identity/oauth2/token".to_string()
-                });
-            fetch_azure_imds_token_from(client, &imds_ep, None, client_id.as_deref()).await
-        };
-
-        match fetched {
-            Some((tok, ttl)) => {
-                let exp = Instant::now() + Duration::from_secs(ttl);
-                *self.cached.lock() = Some(CachedAzureToken::Token(tok.clone(), exp));
-                Some(tok)
-            }
-            None => {
-                *self.cached.lock() = Some(CachedAzureToken::Unavailable(
-                    Instant::now() + Duration::from_secs(60),
-                ));
-                None
-            }
-        }
     }
 }
 
@@ -635,6 +607,33 @@ pub struct GcsConfig {
     pub hmac_secret_key: Option<String>,
     pub user_project: Option<String>,
     pub max_retries: u32,
+}
+
+impl Default for GcsConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "https://storage.googleapis.com".to_string(),
+            no_sign: false,
+            bearer_token: None,
+            hmac_access_key: None,
+            hmac_secret_key: None,
+            user_project: None,
+            max_retries: 3,
+        }
+    }
+}
+
+impl std::fmt::Debug for GcsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsConfig")
+            .field("endpoint", &self.endpoint)
+            .field("no_sign", &self.no_sign)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_hmac_creds", &(self.hmac_access_key.is_some() && self.hmac_secret_key.is_some()))
+            .field("user_project", &self.user_project)
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GcsConfig {
@@ -695,6 +694,32 @@ pub struct AzureConfig {
     pub max_retries: u32,
 }
 
+impl Default for AzureConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_override: None,
+            no_sign: false,
+            sas_token: None,
+            bearer_token: None,
+            access_key: None,
+            max_retries: 3,
+        }
+    }
+}
+
+impl std::fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AzureConfig")
+            .field("endpoint_override", &self.endpoint_override)
+            .field("no_sign", &self.no_sign)
+            .field("has_sas_token", &self.sas_token.is_some())
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .field("has_access_key", &self.access_key.is_some())
+            .field("max_retries", &self.max_retries)
+            .finish_non_exhaustive()
+    }
+}
+
 impl AzureConfig {
     pub fn from_env() -> Self {
         let conn = std::env::var("AZURE_STORAGE_CONNECTION_STRING")
@@ -735,34 +760,81 @@ impl AzureConfig {
     }
 }
 
-/// Stream a `reqwest::Response` body up to `max_bytes`, failing cleanly before OOM if exceeded.
-pub async fn read_response_capped(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Bytes, IoError> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
+/// Shared suffix-range fetch + tail-truncation helper used by both GCS and Azure.
+async fn fetch_suffix_with_size<F, Fut>(
+    suffix_bytes: u64,
+    fetch: F,
+) -> Result<(Bytes, Option<u64>), IoError>
+where
+    F: FnOnce(String, Option<usize>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::error::RangeResponse, IoError>>,
+{
+    let range_hdr = format!("bytes=-{suffix_bytes}");
+    let max_bytes = Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX));
+    let resp = fetch(range_hdr, max_bytes).await?;
+    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
+        resp.bytes
+            .slice((resp.bytes.len() - suffix_bytes as usize)..)
+    } else {
+        resp.bytes
+    };
+    Ok((bytes, resp.total_size))
+}
+
+fn map_size_probe(
+    res: Result<crate::error::RangeResponse, IoError>,
+) -> Result<Option<u64>, IoError> {
+    match res {
+        Ok(resp) => Ok(resp.total_size),
+        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+        Err(e) => Err(e),
+    }
+}
+
+fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, String) {
+    let (scheme, after_scheme) = endpoint
+        .split_once("://")
+        .unwrap_or(("https", endpoint));
+    let (raw_host, ep_path) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
+        None => (after_scheme, ""),
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let norm_host = if (scheme.eq_ignore_ascii_case("https") && host_lower.ends_with(":443"))
+        || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
     {
-        return Err(IoError::ResponseTooLarge {
-            limit: max_bytes,
-            actual: Some(cl),
-        });
-    }
-    let init = resp
-        .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
-        .unwrap_or(0);
-    let mut out = bytes::BytesMut::with_capacity(init);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| IoError::Http(e.without_url()))? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(IoError::ResponseTooLarge {
-                limit: max_bytes,
-                actual: None,
-            });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out.freeze())
+        host_lower
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(&host_lower)
+            .to_string()
+    } else {
+        host_lower
+    };
+    (norm_host, format!("{ep_path}{canonical_uri}"))
+}
+
+async fn resolve_gcs_auth<'a>(
+    client: &reqwest::Client,
+    cfg: &'a GcsConfig,
+    token_cache: &GcsTokenCache,
+) -> (Option<String>, Option<(&'a str, &'a str)>) {
+    let hmac_pair = (!cfg.no_sign)
+        .then(|| {
+            cfg.hmac_access_key
+                .as_deref()
+                .zip(cfg.hmac_secret_key.as_deref())
+        })
+        .flatten();
+    let bearer = if cfg.no_sign || hmac_pair.is_some() {
+        None
+    } else if let Some(t) = &cfg.bearer_token {
+        Some(t.clone())
+    } else {
+        token_cache.get_bearer(client).await
+    };
+    (bearer, hmac_pair)
 }
 
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
@@ -780,48 +852,22 @@ pub async fn list_gcs_prefix(
     let canonical_uri = format!("/{bucket}");
     let query = format!("max-keys={capped}&prefix={}", encode_query_value(prefix));
     let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
-    let hmac_pair = (!cfg.no_sign)
-        .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
-        .flatten();
-    let bearer = if cfg.no_sign {
-        None
-    } else if let Some(t) = &cfg.bearer_token {
-        Some(t.clone())
-    } else if hmac_pair.is_some() {
-        None
-    } else {
-        token_cache.get_bearer(client).await
-    };
-    let redacted = crate::backend::redact_http_url(&url);
+    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
+    let redacted = crate::error::redact_http_url(&url);
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
             let mut req = client.get(&url);
             if let Some(tok) = &bearer {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             } else if let Some((ak, sk)) = hmac_pair {
-                let (scheme, after_scheme) = cfg
-                    .endpoint
-                    .split_once("://")
-                    .unwrap_or(("https", cfg.endpoint.as_str()));
-                let (raw_host, ep_path) = match after_scheme.find('/') {
-                    Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
-                    None => (after_scheme, ""),
-                };
-                let host_lower = raw_host.to_ascii_lowercase();
-                let norm_host = if (scheme.eq_ignore_ascii_case("https") && host_lower.ends_with(":443"))
-                    || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
-                {
-                    host_lower.rsplit_once(':').map(|(h, _)| h).unwrap_or(&host_lower)
-                } else {
-                    host_lower.as_str()
-                };
-                let full_canonical = format!("{ep_path}{canonical_uri}");
+                let (norm_host, full_canonical) =
+                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
                 for (k, v) in crate::s3::sign_s3_get_with_query(
                     ak,
                     sk,
                     None,
                     "auto",
-                    norm_host,
+                    &norm_host,
                     &full_canonical,
                     &query,
                     None,
@@ -864,6 +910,21 @@ pub async fn list_azure_prefix(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
+    let token_cache = AzureTokenCache::default();
+    list_azure_prefix_with_cache(client, target, cfg, &token_cache, max_keys, metrics, limiter)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_azure_prefix_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    max_keys: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Vec<String>, IoError> {
     let capped = max_keys.clamp(1, 1000);
     let base = cfg
         .endpoint_override
@@ -885,10 +946,7 @@ pub async fn list_azure_prefix(
         && cfg.bearer_token.is_none()
         && cfg.access_key.is_none()
     {
-        GLOBAL_AZURE_TOKEN_CACHE
-            .get_or_init(AzureTokenCache::default)
-            .get_bearer(client)
-            .await
+        token_cache.get_bearer(client).await
     } else {
         None
     };
@@ -901,7 +959,7 @@ pub async fn list_azure_prefix(
                 } else if let Some(key) = &cfg.access_key {
                     let date_hdr = format_rfc1123_now();
                     req = req.header("x-ms-date", &date_hdr);
-                    let key_bytes = base64_decode(key).ok_or_else(|| {
+                    let key_bytes = STANDARD.decode(key.trim()).ok().ok_or_else(|| {
                         IoError::InvalidUri("invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string())
                     })?;
                     let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
@@ -914,7 +972,7 @@ pub async fn list_azure_prefix(
                         IoError::InvalidUri("invalid AZURE_STORAGE_ACCESS_KEY".to_string())
                     })?;
                     mac.update(sts.as_bytes());
-                    let sig = base64_encode(&mac.finalize().into_bytes());
+                    let sig = STANDARD.encode(mac.finalize().into_bytes());
                     req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
                 }
             }
@@ -975,27 +1033,22 @@ pub async fn fetch_gcs_suffix_with_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let range_hdr = format!("bytes=-{suffix_bytes}");
-    let resp = fetch_gcs_inner_with_header(
-        client,
-        bucket,
-        key,
-        cfg,
-        token_cache,
-        None,
-        Some(&range_hdr),
-        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
-        metrics,
-        limiter,
-    )
-    .await?;
-    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..)
-    } else {
-        resp.bytes
-    };
-    Ok((bytes, resp.total_size))
+    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_gcs_inner_with_header(
+            client,
+            bucket,
+            key,
+            cfg,
+            token_cache,
+            None,
+            Some(&range_hdr),
+            max_bytes,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
 }
 
 /// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
@@ -1008,25 +1061,21 @@ pub async fn fetch_gcs_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
-    match fetch_gcs_inner_with_header(
-        client,
-        bucket,
-        key,
-        cfg,
-        token_cache,
-        Some((0, 1)),
-        None,
-        Some(1),
-        metrics,
-        limiter,
+    map_size_probe(
+        fetch_gcs_inner_with_header(
+            client,
+            bucket,
+            key,
+            cfg,
+            token_cache,
+            Some((0, 1)),
+            None,
+            Some(1),
+            metrics,
+            limiter,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(resp) => Ok(resp.total_size),
-        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-        Err(e) => Err(e),
-    }
 }
 
 /// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
@@ -1085,26 +1134,15 @@ async fn fetch_gcs_inner_with_header(
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
-) -> Result<crate::backend::RangeResponse, IoError> {
+) -> Result<crate::error::RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", cfg.endpoint, canonical_uri);
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let hmac_pair = (!cfg.no_sign)
-        .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
-        .flatten();
-    let bearer = if cfg.no_sign {
-        None
-    } else if let Some(t) = &cfg.bearer_token {
-        Some(t.clone())
-    } else if hmac_pair.is_some() {
-        None
-    } else {
-        token_cache.get_bearer(client).await
-    };
+    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
 
-    let redacted_url = crate::backend::redact_http_url(&url);
+    let redacted_url = crate::error::redact_http_url(&url);
     crate::retry::execute_get_with_retry(
         || {
             let mut req = client.get(&url);
@@ -1114,33 +1152,14 @@ async fn fetch_gcs_inner_with_header(
             if let Some(tok) = &bearer {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             } else if let Some((ak, sk)) = hmac_pair {
-                let (scheme, after_scheme) = cfg
-                    .endpoint
-                    .split_once("://")
-                    .unwrap_or(("https", cfg.endpoint.as_str()));
-                let (raw_host, ep_path) = match after_scheme.find('/') {
-                    Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
-                    None => (after_scheme, ""),
-                };
-                let host_lower = raw_host.to_ascii_lowercase();
-                let norm_host = if (scheme.eq_ignore_ascii_case("https")
-                    && host_lower.ends_with(":443"))
-                    || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
-                {
-                    host_lower
-                        .rsplit_once(':')
-                        .map(|(h, _)| h)
-                        .unwrap_or(&host_lower)
-                } else {
-                    host_lower.as_str()
-                };
-                let full_canonical = format!("{ep_path}{canonical_uri}");
+                let (norm_host, full_canonical) =
+                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
                 let sig_headers = crate::s3::sign_s3_get(
                     ak,
                     sk,
                     None,
                     "auto",
-                    norm_host,
+                    &norm_host,
                     &full_canonical,
                     range_hdr.as_deref(),
                     false,
@@ -1178,7 +1197,7 @@ pub fn sign_azure_shared_key(
     x_ms_date: &str,
     access_key_b64: &str,
 ) -> Option<String> {
-    let key_bytes = base64_decode(access_key_b64)?;
+    let key_bytes = STANDARD.decode(access_key_b64.trim()).ok()?;
     // CanonicalizedHeaders (sorted lowercase) + CanonicalizedResource
     let canonical_headers = format!("x-ms-date:{x_ms_date}\nx-ms-version:{AZURE_API_VERSION}\n");
     let canonical_resource = format!("/{account}/{container}/{}", encode_path(blob));
@@ -1189,7 +1208,7 @@ pub fn sign_azure_shared_key(
     );
     let mut mac = HmacSha256::new_from_slice(&key_bytes).ok()?;
     mac.update(string_to_sign.as_bytes());
-    let sig = base64_encode(&mac.finalize().into_bytes());
+    let sig = STANDARD.encode(mac.finalize().into_bytes());
     Some(format!("SharedKey {account}:{sig}"))
 }
 
@@ -1203,7 +1222,42 @@ pub async fn fetch_azure_range(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(client, target, cfg, Some((start, end)), None, metrics, limiter).await
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_range_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        start,
+        end,
+        metrics,
+        limiter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_range_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    start: u64,
+    end: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Bytes, IoError> {
+    fetch_azure_inner(
+        client,
+        target,
+        cfg,
+        token_cache,
+        Some((start, end)),
+        None,
+        metrics,
+        limiter,
+    )
+    .await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1216,25 +1270,44 @@ pub async fn fetch_azure_suffix_with_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let range_hdr = format!("bytes=-{suffix_bytes}");
-    let resp = fetch_azure_inner_with_header(
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_suffix_with_size_with_cache(
         client,
         target,
         cfg,
-        None,
-        Some(&range_hdr),
-        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
+        &token_cache,
+        suffix_bytes,
         metrics,
         limiter,
     )
-    .await?;
-    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..)
-    } else {
-        resp.bytes
-    };
-    Ok((bytes, resp.total_size))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_suffix_with_size_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    suffix_bytes: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<(Bytes, Option<u64>), IoError> {
+    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_azure_inner_with_header(
+            client,
+            target,
+            cfg,
+            token_cache,
+            None,
+            Some(&range_hdr),
+            max_bytes,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
 }
 
 /// Fetch `[0, 1)` from Azure Blob Storage to obtain total blob size from `Content-Range`.
@@ -1245,23 +1318,32 @@ pub async fn fetch_azure_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
-    match fetch_azure_inner_with_header(
-        client,
-        target,
-        cfg,
-        Some((0, 1)),
-        None,
-        Some(1),
-        metrics,
-        limiter,
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_size_with_cache(client, target, cfg, &token_cache, metrics, limiter).await
+}
+
+pub async fn fetch_azure_size_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Option<u64>, IoError> {
+    map_size_probe(
+        fetch_azure_inner_with_header(
+            client,
+            target,
+            cfg,
+            token_cache,
+            Some((0, 1)),
+            None,
+            Some(1),
+            metrics,
+            limiter,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(resp) => Ok(resp.total_size),
-        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-        Err(e) => Err(e),
-    }
 }
 
 /// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.
@@ -1273,20 +1355,63 @@ pub async fn fetch_azure_object_capped(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(client, target, cfg, None, Some(max_bytes), metrics, limiter).await
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_object_capped_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        max_bytes,
+        metrics,
+        limiter,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_object_capped_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    max_bytes: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Bytes, IoError> {
+    fetch_azure_inner(
+        client,
+        target,
+        cfg,
+        token_cache,
+        None,
+        Some(max_bytes),
+        metrics,
+        limiter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_azure_inner(
     client: &reqwest::Client,
     target: &AzureTarget,
     cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
     Ok(fetch_azure_inner_with_header(
-        client, target, cfg, range, None, max_bytes, metrics, limiter,
+        client,
+        target,
+        cfg,
+        token_cache,
+        range,
+        None,
+        max_bytes,
+        metrics,
+        limiter,
     )
     .await?
     .bytes)
@@ -1297,12 +1422,13 @@ async fn fetch_azure_inner_with_header(
     client: &reqwest::Client,
     target: &AzureTarget,
     cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
-) -> Result<crate::backend::RangeResponse, IoError> {
+) -> Result<crate::error::RangeResponse, IoError> {
     let base = cfg
         .endpoint_override
         .clone()
@@ -1322,10 +1448,7 @@ async fn fetch_azure_inner_with_header(
         && cfg.bearer_token.is_none()
         && cfg.access_key.is_none()
     {
-        GLOBAL_AZURE_TOKEN_CACHE
-            .get_or_init(AzureTokenCache::default)
-            .get_bearer(client)
-            .await
+        token_cache.get_bearer(client).await
     } else {
         None
     };
@@ -1372,18 +1495,6 @@ async fn fetch_azure_inner_with_header(
     .await
 }
 
-fn encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for &b in path.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn format_rfc1123_now() -> String {
     let now = time::OffsetDateTime::now_utc();
     let fmt = time::format_description::well_known::Rfc2822;
@@ -1422,18 +1533,6 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn encode_query_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     let needle = format!("\"{key}\"");
     let pos = json.find(&needle)?;
@@ -1460,63 +1559,6 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
         return None;
     }
     after[..digits_len].parse().ok()
-}
-
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        if chunk.len() > 2 {
-            out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        }
-        if chunk.len() > 3 {
-            out.push((chunk[2] << 6) | chunk[3]);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -1554,7 +1596,7 @@ mod tests {
         assert_eq!(az2.blob, "tiles/TCI.tif");
 
         // Verify base64 round-trip and SharedKey signing
-        let key = base64_encode(b"0123456789abcdef0123456789abcdef");
+        let key = STANDARD.encode(b"0123456789abcdef0123456789abcdef");
         let auth = sign_azure_shared_key(
             "myacct",
             "cont",
@@ -1565,6 +1607,25 @@ mod tests {
         )
         .unwrap();
         assert!(auth.starts_with("SharedKey myacct:"));
+        // Non-canonical / malformed base64 keys must be rejected cleanly
+        assert!(sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "not*valid*base64!",
+        )
+        .is_none());
+        assert!(sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "AAAAA",
+        )
+        .is_none());
     }
 
     #[tokio::test]

@@ -298,6 +298,16 @@ pub fn encode_mvt_tile(layers: &[MvtLayer]) -> Vec<u8> {
     out
 }
 
+/// Error returned when decoding an unsigned LEB128 varint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VarintError {
+    /// Input ended before the terminating byte (MSB == 0).
+    UnexpectedEof,
+    /// Value exceeded the target integer bit width (e.g., > 64 bits or > 32 bits).
+    Overflow,
+}
+
 #[inline(always)]
 pub fn encode_varint_u64(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
@@ -310,6 +320,52 @@ pub fn encode_varint_u64(mut v: u64, out: &mut Vec<u8>) {
 #[inline(always)]
 pub fn encode_varint_u32(v: u32, out: &mut Vec<u8>) {
     encode_varint_u64(u64::from(v), out);
+}
+
+/// Decode an unsigned LEB128 `u64` varint from `buf` starting at `*pos`, advancing `*pos`.
+/// Rejects truncated streams and 10th-byte overflow (`b > 1`).
+#[inline]
+pub fn decode_varint_u64(buf: &[u8], pos: &mut usize) -> Result<u64, VarintError> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for step in 0..10 {
+        let Some(&b) = buf.get(*pos) else {
+            return Err(VarintError::UnexpectedEof);
+        };
+        *pos += 1;
+        if step == 9 && b > 1 {
+            return Err(VarintError::Overflow);
+        }
+        out |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+    Err(VarintError::Overflow)
+}
+
+/// Decode an unsigned LEB128 `u32` varint from `buf` starting at `*pos`, advancing `*pos`.
+/// Rejects truncated streams and 5th-byte overflow (`b > 0x0F`).
+#[inline]
+pub fn decode_varint_u32(buf: &[u8], pos: &mut usize) -> Result<u32, VarintError> {
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    for step in 0..5 {
+        let Some(&b) = buf.get(*pos) else {
+            return Err(VarintError::UnexpectedEof);
+        };
+        *pos += 1;
+        if step == 4 && b > 0x0F {
+            return Err(VarintError::Overflow);
+        }
+        out |= u32::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+    Err(VarintError::Overflow)
 }
 
 #[inline(always)]
@@ -546,7 +602,10 @@ pub fn sutherland_hodgman_clip_ring(
             return Vec::new();
         }
         let input = std::mem::take(&mut output);
-        let mut prev = *input.last().unwrap();
+        let Some(&last) = input.last() else {
+            return Vec::new();
+        };
+        let mut prev = last;
         let mut prev_in = edge.inside(prev);
         for &curr in &input {
             let curr_in = edge.inside(curr);

@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TiffError {
     #[error("truncated or need more bytes: required offset {required} exceeds available {available}")]
     NeedMoreBytes { required: u64, available: u64 },
@@ -22,6 +23,26 @@ pub enum TiffError {
     UnsupportedGcpGeoreferencing(usize),
     #[error("corrupt TIFF structure: {0}")]
     Corrupt(&'static str),
+    #[error(
+        "tile coordinates out of range: tx={tx} (across={tiles_across}), ty={ty} (down={tiles_down}), band={band} (bands={bands})"
+    )]
+    TileOutOfRange {
+        tx: u32,
+        ty: u32,
+        band: u16,
+        tiles_across: u32,
+        tiles_down: u32,
+        bands: u16,
+    },
+}
+
+/// Location of a tile within a TIFF/COG byte stream, returned by [`IfdMeta::tile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileLocation {
+    /// Tile has stored compressed bytes at `[offset .. offset + len)`.
+    Data { offset: u64, len: u32 },
+    /// Tile coordinates are valid, but the tile is sparse (`byte_count == 0`, all nodata).
+    Sparse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +241,38 @@ impl IfdMeta {
         }
     }
 
+    /// Locate the byte range of tile `(tx, ty, band)` in the TIFF stream.
+    ///
+    /// Distinguishes out-of-range coordinates (`Err(TiffError::TileOutOfRange { .. })`) from a
+    /// valid sparse tile (`Ok(TileLocation::Sparse)`) and a populated tile
+    /// (`Ok(TileLocation::Data { offset, len })`).
+    ///
+    /// For [`PlanarConfig::Chunky`], all bands live in the same tile, so any valid `band` in
+    /// `0..samples_per_pixel` resolves to that tile. For [`PlanarConfig::Planar`], `band` selects
+    /// the 0-based band plane.
+    #[inline]
+    pub fn tile(&self, tx: u32, ty: u32, band: u16) -> Result<TileLocation, TiffError> {
+        let out_of_range = || TiffError::TileOutOfRange {
+            tx,
+            ty,
+            band,
+            tiles_across: self.tiles_across,
+            tiles_down: self.tiles_down,
+            bands: self.samples_per_pixel,
+        };
+        if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
+            return Err(out_of_range());
+        }
+        let idx = self.tile_index(tx, ty, band);
+        let count = *self.tile_byte_counts.get(idx).ok_or_else(out_of_range)?;
+        let offset = *self.tile_offsets.get(idx).ok_or_else(out_of_range)?;
+        if count == 0 {
+            Ok(TileLocation::Sparse)
+        } else {
+            Ok(TileLocation::Data { offset, len: count })
+        }
+    }
+
     #[inline(always)]
     pub fn tile_byte_range(&self, tx: u32, ty: u32, band: u16) -> Option<(u64, u32)> {
         if tx >= self.tiles_across || ty >= self.tiles_down {
@@ -263,14 +316,12 @@ impl IfdMeta {
     }
 }
 
-/// Complete parsed metadata index for a single float32 COG.
+/// Complete parsed metadata index for a single Cloud Optimized GeoTIFF (COG).
 #[derive(Debug, Clone)]
 pub struct CogIndex {
     pub byte_order: ByteOrder,
     pub is_bigtiff: bool,
-    /// False for ungeoreferenced TIFFs (no GeoTransform, GCPs, or valid RPCs); pixel-space routes
-    /// (`/cog/info`, `/cog/preview`, `GET /cog/statistics`, `/cog/validate`) work while geographic
-    /// routes return 400.
+    /// False for ungeoreferenced TIFFs (no GeoTransform, GCPs, or valid RPCs).
     pub is_georeferenced: bool,
     /// True when the primary IFD has an explicit GeoTransform (`ModelPixelScale`/`ModelTiepoint` or
     /// `ModelTransformation`) or GCPs (`>= 3` tiepoints). False for RPC-only and ungeoreferenced TIFFs.
@@ -295,9 +346,9 @@ pub struct CogIndex {
     pub scales: Vec<f32>,
     /// Per-band additive offsets parsed from `GDAL_METADATA` (defaults to `0.0` per band).
     pub offsets: Vec<f32>,
-    /// Full f64 precision scale factors for JSON metadata responses (`/cog/info`, `/cog/validate`).
+    /// Full `f64` precision scale factors parsed from `GDAL_METADATA`.
     pub scales_f64: Vec<f64>,
-    /// Full f64 precision offsets for JSON metadata responses (`/cog/info`, `/cog/validate`).
+    /// Full `f64` precision additive offsets parsed from `GDAL_METADATA`.
     pub offsets_f64: Vec<f64>,
     /// Per-band GDAL metadata key/value tags parsed from `GDAL_METADATA` (`sample="k"`).
     pub band_metadata: Vec<Vec<(String, String)>>,
@@ -306,12 +357,32 @@ pub struct CogIndex {
     /// Optional embedded TIFF palette (Tag 320 `ColorMap`) as RGBA entries `[r, g, b, 255]`.
     pub color_map: Option<Vec<[u8; 4]>>,
     pub geo_keys: GeoKeys,
-    /// IFDs sorted from highest resolution (index 0) to lowest resolution overview. Shared, so a
-    /// clone of the index (a `?nodata=` view of the raster) does not copy the tile tables.
+    /// IFDs sorted from highest resolution (index 0) to lowest resolution overview. Shared via
+    /// `Arc` so cloning the index does not copy the tile tables.
     pub ifds: std::sync::Arc<[IfdMeta]>,
 }
 
 impl CogIndex {
+    /// Canonical EPSG code from [`Self::geo_keys`], or `None` when the CRS is user-defined
+    /// (`32767`), unspecified (`0` or absent), or a custom projection.
+    ///
+    /// When `projected_cs_type` is `Some(32767)` (user-defined projected CRS), returns `None`
+    /// rather than falling back to `geographic_type`, which in GeoTIFF names only the base
+    /// datum of the custom projection.
+    #[inline]
+    pub fn epsg(&self) -> Option<u16> {
+        const USER_DEFINED: u16 = 32767;
+        if let Some(pcs) = self.geo_keys.projected_cs_type {
+            return (pcs != 0 && pcs != USER_DEFINED).then_some(pcs);
+        }
+        if self.geo_keys.model_type == Some(1) {
+            return None;
+        }
+        self.geo_keys
+            .geographic_type
+            .filter(|&gcs| gcs != 0 && gcs != USER_DEFINED)
+    }
+
     #[inline(always)]
     pub fn full_res(&self) -> &IfdMeta {
         &self.ifds[0]
@@ -373,5 +444,179 @@ impl CogIndex {
             self.ifds = updated.into();
         }
         self.rpc = Some(Box::new(rpc));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ifd(
+        planar_config: PlanarConfig,
+        samples_per_pixel: u16,
+        tile_offsets: Vec<u64>,
+        tile_byte_counts: Vec<u32>,
+    ) -> IfdMeta {
+        let identity = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0,
+        };
+        IfdMeta {
+            width: 512,
+            height: 512,
+            tile_width: 256,
+            tile_height: 256,
+            tiles_across: 2,
+            tiles_down: 2,
+            sample_type: SampleType::Float32,
+            samples_per_pixel,
+            planar_config,
+            compression: Compression::Deflate,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs: identity,
+            crs_to_pixel: identity,
+            gcp_poly: None,
+            tile_offsets: tile_offsets.into_boxed_slice(),
+            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
+        }
+    }
+
+    fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
+        CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            nodata: None,
+            nodata_f64: None,
+            scales: vec![1.0],
+            offsets: vec![0.0],
+            scales_f64: vec![1.0],
+            offsets_f64: vec![0.0],
+            band_metadata: vec![Vec::new()],
+            band_descriptions: vec![String::new()],
+            color_map: None,
+            geo_keys,
+            ifds: std::sync::Arc::from(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn cog_index_epsg_standard_and_user_defined() {
+        let utm = index_with_geo_keys(GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(32610),
+            ..Default::default()
+        });
+        assert_eq!(utm.epsg(), Some(32610));
+
+        let wgs84 = index_with_geo_keys(GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(4326),
+            ..Default::default()
+        });
+        assert_eq!(wgs84.epsg(), Some(4326));
+
+        // User-defined projected CRS (32767) with base geographic datum (4326) must return None,
+        // NOT Some(32767) and NOT Some(4326).
+        let custom_proj = index_with_geo_keys(GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(32767),
+            geographic_type: Some(4326),
+            ..Default::default()
+        });
+        assert_eq!(custom_proj.epsg(), None);
+
+        // User-defined geographic CRS (32767) must return None.
+        let custom_geog = index_with_geo_keys(GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(32767),
+            ..Default::default()
+        });
+        assert_eq!(custom_geog.epsg(), None);
+
+        // Projected model with omitted projected_cs_type must not fall back to base geographic_type.
+        let omitted_pcs = index_with_geo_keys(GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: None,
+            geographic_type: Some(4326),
+            ..Default::default()
+        });
+        assert_eq!(omitted_pcs.epsg(), None);
+
+        // Zero / empty GeoKeys return None.
+        let zero_pcs = index_with_geo_keys(GeoKeys {
+            projected_cs_type: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(zero_pcs.epsg(), None);
+        assert_eq!(index_with_geo_keys(GeoKeys::default()).epsg(), None);
+    }
+
+    #[test]
+    fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
+        // 2x2 tile grid, Chunky 3-band: tile (1, 0) is sparse (byte_count == 0).
+        let chunky = sample_ifd(
+            PlanarConfig::Chunky,
+            3,
+            vec![100, 0, 300, 500],
+            vec![128, 0, 200, 256],
+        );
+        assert_eq!(
+            chunky.tile(0, 0, 0).unwrap(),
+            TileLocation::Data { offset: 100, len: 128 }
+        );
+        assert_eq!(
+            chunky.tile(0, 0, 2).unwrap(),
+            TileLocation::Data { offset: 100, len: 128 }
+        );
+        assert_eq!(chunky.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
+        assert!(matches!(
+            chunky.tile(2, 0, 0),
+            Err(TiffError::TileOutOfRange { tx: 2, ty: 0, band: 0, .. })
+        ));
+        assert!(matches!(
+            chunky.tile(0, 2, 0),
+            Err(TiffError::TileOutOfRange { tx: 0, ty: 2, band: 0, .. })
+        ));
+        assert!(matches!(
+            chunky.tile(0, 0, 3),
+            Err(TiffError::TileOutOfRange { tx: 0, ty: 0, band: 3, .. })
+        ));
+
+        // 2x2 tile grid, Planar 2-band: band 1 tile (0, 0) is sparse, band 1 tile (1, 1) has data.
+        let planar = sample_ifd(
+            PlanarConfig::Planar,
+            2,
+            vec![10, 20, 30, 40, 0, 60, 70, 80],
+            vec![11, 22, 33, 44, 0, 66, 77, 88],
+        );
+        assert_eq!(
+            planar.tile(1, 0, 0).unwrap(),
+            TileLocation::Data { offset: 20, len: 22 }
+        );
+        assert_eq!(planar.tile(0, 0, 1).unwrap(), TileLocation::Sparse);
+        assert_eq!(
+            planar.tile(1, 1, 1).unwrap(),
+            TileLocation::Data { offset: 80, len: 88 }
+        );
+        assert!(matches!(
+            planar.tile(0, 0, 2),
+            Err(TiffError::TileOutOfRange { band: 2, bands: 2, .. })
+        ));
     }
 }

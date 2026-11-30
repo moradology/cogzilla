@@ -155,10 +155,6 @@ impl DecodedColumn {
         Ok(out)
     }
 
-    pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
-        self.take_flat_bytes()
-    }
-
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
     pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
         let TypedValues::Boolean(vals) = self.values else {
@@ -569,10 +565,10 @@ fn read_v1_levels(
     bit_width: u8,
     num_values: usize,
 ) -> Result<(Vec<u16>, &[u8]), ParquetError> {
-    if src.len() < 4 {
+    let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
         return Err(ParquetError::Format("truncated RLE level length".into()));
-    }
-    let byte_len = u32::from_le_bytes(src[..4].try_into().unwrap()) as usize;
+    };
+    let byte_len = u32::from_le_bytes(len_bytes) as usize;
     let end = 4usize
         .checked_add(byte_len)
         .filter(|&e| e <= src.len())
@@ -657,20 +653,18 @@ pub fn decode_rle_hybrid(
 }
 
 fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
-    let mut out = 0u32;
-    let mut shift = 0u32;
-    for _ in 0..5 {
-        let &b = src
-            .first()
-            .ok_or_else(|| ParquetError::Format("unexpected EOF reading RLE varint".into()))?;
-        *src = &src[1..];
-        out |= ((b & 0x7f) as u32) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
+    let mut pos = 0usize;
+    let out = cogzilla_codec::decode_varint_u32(src, &mut pos).map_err(|e| match e {
+        cogzilla_codec::VarintError::UnexpectedEof => {
+            ParquetError::Format("unexpected EOF reading RLE varint".into())
         }
-        shift += 7;
-    }
-    Err(ParquetError::Format("RLE varint overflows u32".into()))
+        cogzilla_codec::VarintError::Overflow => {
+            ParquetError::Format("RLE varint overflows u32".into())
+        }
+        other => ParquetError::Format(format!("invalid RLE varint: {other:?}")),
+    })?;
+    *src = &src[pos..];
+    Ok(out)
 }
 
 fn decode_plain_values(
@@ -697,8 +691,10 @@ fn decode_plain_values(
                 return Err(ParquetError::Format("truncated PLAIN INT32".into()));
             }
             let out: Vec<i32> = src[..need]
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| i32::from_le_bytes(c))
                 .collect();
             Ok((TypedValues::Int32(out), &src[need..]))
         }
@@ -708,8 +704,10 @@ fn decode_plain_values(
                 return Err(ParquetError::Format("truncated PLAIN INT64".into()));
             }
             let out: Vec<i64> = src[..need]
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| i64::from_le_bytes(c))
                 .collect();
             Ok((TypedValues::Int64(out), &src[need..]))
         }
@@ -719,8 +717,10 @@ fn decode_plain_values(
                 return Err(ParquetError::Format("truncated PLAIN FLOAT".into()));
             }
             let out: Vec<f32> = src[..need]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect();
             Ok((TypedValues::Float(out), &src[need..]))
         }
@@ -730,18 +730,20 @@ fn decode_plain_values(
                 return Err(ParquetError::Format("truncated PLAIN DOUBLE".into()));
             }
             let out: Vec<f64> = src[..need]
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
                 .collect();
             Ok((TypedValues::Double(out), &src[need..]))
         }
         PhysicalType::ByteArray => {
             let mut out = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
-                if src.len() < 4 {
+                let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
                     return Err(ParquetError::Format("truncated PLAIN BYTE_ARRAY len".into()));
-                }
-                let len = u32::from_le_bytes(src[..4].try_into().unwrap()) as usize;
+                };
+                let len = u32::from_le_bytes(len_bytes) as usize;
                 src = &src[4..];
                 if src.len() < len {
                     return Err(ParquetError::Format("truncated PLAIN BYTE_ARRAY body".into()));

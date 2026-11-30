@@ -1,6 +1,36 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_pmtiles::{
+//!     Compression, PmTilesBuilder, PmTilesHeader, TileLookupStep, TileType,
+//!     lookup_tile_step, parse_directory, zxy_to_tile_id,
+//! };
+//!
+//! let mut builder = PmTilesBuilder::new(TileType::Png)
+//!     .with_internal_compression(Compression::None)
+//!     .with_tile_compression(Compression::None);
+//! builder.add_tile(0, 0, 0, b"tile-bytes".to_vec())?;
+//! let archive = builder.build()?;
+//!
+//! let hdr = PmTilesHeader::parse(&archive)?;
+//! let root = parse_directory(
+//!     &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
+//!     hdr.internal_compression,
+//! )?;
+//! let TileLookupStep::Tile { start, end } =
+//!     lookup_tile_step(&hdr, &root, zxy_to_tile_id(0, 0, 0)?)?
+//! else {
+//!     unreachable!("tile (0, 0, 0) is in the root directory");
+//! };
+//! assert_eq!(&archive[start as usize..end as usize], b"tile-bytes");
+//! # Ok::<(), cogzilla_pmtiles::PmTilesError>(())
+//! ```
 
 pub mod directory;
 pub mod header;
@@ -13,21 +43,21 @@ use thiserror::Error;
 pub use cogzilla_codec::TerrainEncoding;
 pub use directory::{
     DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
-    compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
-    encode_uncompressed_directory, lookup_entry, parse_directory, parse_uncompressed_directory,
+    TileLookupStep, compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
+    encode_uncompressed_directory, lookup_entry, lookup_entry_byte_range, lookup_tile_step,
+    parse_directory, parse_uncompressed_directory, resolve_dir_lookup, resolve_tile,
 };
 pub use header::{
     Compression, PMTILES_HEADER_LEN, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
     xyz_wgs84_bounds,
 };
 pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
-pub use metadata::{
-    MAX_METADATA_BYTES, PmTilesMetadata, parse_terrain_encoding_str, terrain_encoding_name,
-};
+pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::PmTilesBuilder;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PmTilesError {
     #[error("invalid PMTiles header: {0}")]
     InvalidHeader(String),
@@ -163,5 +193,198 @@ mod tests {
         let mut bad_dir = Vec::new();
         crate::directory::write_varint(&mut bad_dir, 10_000_000);
         assert!(parse_uncompressed_directory(&bad_dir).is_err());
+    }
+
+    #[test]
+    fn compression_other_one_normalizes_in_codec_helpers() {
+        let payload = b"hello pmtiles";
+        let encoded = compress_pmtiles_bytes(payload, Compression::Other(1)).unwrap();
+        assert_eq!(encoded, payload);
+        let decoded = decompress_pmtiles_bytes(&encoded, Compression::Other(1), 64).unwrap();
+        assert_eq!(decoded, payload);
+        assert!(matches!(
+            decompress_pmtiles_bytes(payload, Compression::Other(99), 64),
+            Err(PmTilesError::UnsupportedCompression(Compression::Other(99)))
+        ));
+    }
+
+    #[test]
+    fn lookup_entry_byte_range_and_tile_step_use_distinct_base_offsets() {
+        let mut b = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_tile_compression(Compression::None)
+            .with_max_root_bytes(16); // force leaf directories
+        for x in 0..8u32 {
+            for y in 0..8u32 {
+                b.add_tile(4, x, y, vec![x as u8, y as u8, 42]).unwrap();
+            }
+        }
+        let archive = b.build().unwrap();
+        let hdr = PmTilesHeader::parse(&archive).unwrap();
+        assert!(hdr.leaf_dirs_bytes > 0);
+        assert_ne!(hdr.leaf_dirs_offset, hdr.tile_data_offset);
+
+        let root = parse_directory(
+            &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
+            hdr.internal_compression,
+        )
+        .unwrap();
+
+        // Verify lookup_entry_byte_range directly on a leaf entry vs tile entry.
+        let leaf_entry = root.iter().find(|e| e.run_length == 0).expect("expected leaf entry");
+        assert_eq!(
+            lookup_entry_byte_range(&hdr, leaf_entry).unwrap(),
+            TileLookupStep::Leaf {
+                start: hdr.leaf_dirs_offset + leaf_entry.offset,
+                end: hdr.leaf_dirs_offset + leaf_entry.offset + leaf_entry.length,
+            }
+        );
+
+        // End-to-end lookup using lookup_tile_step never touches base offsets manually.
+        let tid = zxy_to_tile_id(4, 5, 3).unwrap();
+        let tile_range = match lookup_tile_step(&hdr, &root, tid).unwrap() {
+            TileLookupStep::Tile { start, end } => (start, end),
+            TileLookupStep::Leaf { start, end } => {
+                let leaf = parse_directory(
+                    &archive[start as usize..end as usize],
+                    hdr.internal_compression,
+                )
+                .unwrap();
+                match lookup_tile_step(&hdr, &leaf, tid).unwrap() {
+                    TileLookupStep::Tile { start, end } => (start, end),
+                    other => panic!("expected Tile in leaf, got {other:?}"),
+                }
+            }
+            TileLookupStep::Missing => panic!("expected tile (4, 5, 3)"),
+        };
+        assert_eq!(
+            &archive[tile_range.0 as usize..tile_range.1 as usize],
+            &[5u8, 3u8, 42u8]
+        );
+
+        // Out-of-bounds entry past tile_data_bytes is rejected safely.
+        let oob_entry = DirEntry {
+            tile_id: 0,
+            offset: hdr.tile_data_bytes,
+            length: 4,
+            run_length: 1,
+        };
+        assert!(matches!(
+            lookup_entry_byte_range(&hdr, &oob_entry),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Zero-length tile entry resolves to Missing.
+        let empty_tile = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 0,
+            run_length: 1,
+        };
+        assert_eq!(
+            lookup_entry_byte_range(&hdr, &empty_tile).unwrap(),
+            TileLookupStep::Missing
+        );
+    }
+
+    #[test]
+    fn resolve_tile_checks_overflow_bounds_and_leaf_entries() {
+        let mut hdr = PmTilesHeader {
+            root_dir_offset: 127,
+            root_dir_bytes: 16,
+            json_metadata_offset: 0,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: 1000,
+            tile_data_bytes: 500,
+            addressed_tiles_count: 1,
+            tile_entries_count: 1,
+            tile_contents_count: 1,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+
+        // Valid tile entry resolves to (tile_data_offset + offset, length).
+        let ok_entry = DirEntry {
+            tile_id: 0,
+            offset: 20,
+            length: 80,
+            run_length: 1,
+        };
+        assert_eq!(resolve_tile(&hdr, &ok_entry).unwrap(), (1020, 80));
+
+        // Leaf pointer (run_length == 0) is rejected.
+        let leaf_entry = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 16,
+            run_length: 0,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &leaf_entry),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Entry extending past header.tile_data_bytes is rejected.
+        let past_section = DirEntry {
+            tile_id: 0,
+            offset: 450,
+            length: 100,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &past_section),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Relative offset + length overflow is rejected.
+        let rel_overflow = DirEntry {
+            tile_id: 0,
+            offset: u64::MAX - 10,
+            length: 20,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &rel_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Absolute tile_data_offset + entry.offset overflow is rejected (even when tile_data_bytes == 0).
+        hdr.tile_data_offset = u64::MAX - 5;
+        hdr.tile_data_bytes = 0;
+        let abs_off_overflow = DirEntry {
+            tile_id: 0,
+            offset: 10,
+            length: 4,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &abs_off_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Absolute start + length overflow is rejected.
+        let abs_end_overflow = DirEntry {
+            tile_id: 0,
+            offset: 2,
+            length: 10,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &abs_end_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
     }
 }

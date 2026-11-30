@@ -24,6 +24,7 @@ struct BatchParams {
 }
 
 /// A single tile's separable 1D `(u_coords, v_coords)` inside a micro-batch.
+#[derive(Debug, Clone, Copy)]
 pub struct TileCoordSlice<'a> {
     pub u_coords: &'a [f32],
     pub v_coords: &'a [f32],
@@ -50,6 +51,16 @@ pub struct GpuTileBatcher {
     out_words_cap: usize,
     u_scratch: Vec<f32>,
     v_scratch: Vec<f32>,
+}
+
+impl std::fmt::Debug for GpuTileBatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuTileBatcher")
+            .field("u_cap", &self.u_cap)
+            .field("v_cap", &self.v_cap)
+            .field("out_words_cap", &self.out_words_cap)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GpuTileBatcher {
@@ -81,23 +92,20 @@ impl GpuTileBatcher {
             push_constant_ranges: &[],
         });
 
-        let rgba8_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-batch-rgba8"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("batch_colormap_rgba8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let indexed_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("cogzilla-batch-indexed-u8"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("batch_colormap_indexed_u8"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let rgba8_pipeline = crate::wgpu_util::create_compute_pipeline(
+            &device,
+            "cogzilla-batch-rgba8",
+            &pipeline_layout,
+            &shader,
+            "batch_colormap_rgba8",
+        );
+        let indexed_pipeline = crate::wgpu_util::create_compute_pipeline(
+            &device,
+            "cogzilla-batch-indexed-u8",
+            &pipeline_layout,
+            &shader,
+            "batch_colormap_indexed_u8",
+        );
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-batch-params"),
@@ -267,36 +275,19 @@ impl GpuTileBatcher {
                 .write_buffer(&self.lut_buf, 0, bytemuck::cast_slice(lut_rgba_u32));
         }
 
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("cogzilla-batch-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: slab.buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.v_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: self.lut_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.out_buf.as_entire_binding(),
-                },
+        let bind_group = crate::wgpu_util::create_bind_group_buffers(
+            &self.device,
+            "cogzilla-batch-bg",
+            &self.bind_group_layout,
+            [
+                &self.params_buf,
+                &slab.buffer,
+                &self.u_buf,
+                &self.v_buf,
+                &self.lut_buf,
+                &self.out_buf,
             ],
-        });
+        );
 
         let (pipeline, wg_x, wg_y) = match output {
             GpuPixelOutput::Rgba8 => (

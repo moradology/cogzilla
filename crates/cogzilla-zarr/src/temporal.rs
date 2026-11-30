@@ -6,11 +6,43 @@
 //! `deseasonalized_anomaly`), threshold climate indices (`count_above`, `count_below`,
 //! `degree_days`), and bounded non-parametric median pairwise slope (`theil_sen`, $T \le 256$).
 
-use cogzilla_codec::{BandData, DecodedBand};
+use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 
-use crate::reader::compute_stats_f64;
 use crate::sel::CfTimeUnits;
 use crate::{SampleType, ZarrError};
+
+pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
+    let mut all_nodata = true;
+    let mut no_nodata = true;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for r in 0..vh {
+        let row = &data[r * stride..r * stride + vw];
+        for &v in row {
+            if v.is_nan() {
+                no_nodata = false;
+            } else {
+                all_nodata = false;
+                if v < min {
+                    min = v;
+                }
+                if v > max {
+                    max = v;
+                }
+            }
+        }
+    }
+    if all_nodata {
+        BlockStats::ALL_NODATA
+    } else {
+        BlockStats {
+            all_nodata,
+            no_nodata,
+            min: min as f32,
+            max: max as f32,
+        }
+    }
+}
 
 pub use cogzilla_raster::TemporalOp;
 
@@ -177,11 +209,11 @@ pub fn normalize_temporal_slices(
         }
     }
 
-    let last_slice_idx = slices
-        .iter()
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("non-empty slices")
-        .0;
+    let Some(&(last_slice_idx, _)) = slices.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return Err(ZarrError::InvalidSelection {
+            detail: "temporal reduction matched zero coordinate slices".into(),
+        });
+    };
 
     let mut out = if unit == TrendUnit::Step {
         let mut sorted: Vec<(usize, f64)> = slices.to_vec();
@@ -717,7 +749,7 @@ pub(crate) fn decode_sample_f64(
         SampleType::Float16 => {
             let off = elem_idx * 2;
             let bits = u16::from_ne_bytes([bytes[off], bytes[off + 1]]);
-            let v = half_to_f32(bits);
+            let v = half::f16::from_bits(bits).to_f32();
             if nd_f16 == Some(v) { f64::NAN } else { f64::from(v) }
         }
         SampleType::Float32 => {
@@ -740,18 +772,15 @@ pub(crate) fn decode_sample_f64(
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Int64 => {
-            let off = elem_idx * 8;
-            let v = i64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as f64;
+            let v = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Uint64 => {
-            let off = elem_idx * 8;
-            let v = u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap()) as f64;
+            let v = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Float64 => {
-            let off = elem_idx * 8;
-            let v = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
+            let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::CInt16 => {
@@ -765,9 +794,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CInt32 => {
-            let off = elem_idx * 8;
-            let re = f64::from(i32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
-            let im = f64::from(i32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from(i32::from_ne_bytes(re_b));
+            let im = f64::from(i32::from_ne_bytes(im_b));
             if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
                 f64::NAN
             } else {
@@ -775,9 +804,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CFloat32 => {
-            let off = elem_idx * 8;
-            let re = f64::from(f32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
-            let im = f64::from(f32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from(f32::from_ne_bytes(re_b));
+            let im = f64::from(f32::from_ne_bytes(im_b));
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
@@ -788,9 +817,9 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::CFloat64 => {
-            let off = elem_idx * 16;
-            let re = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
-            let im = f64::from_ne_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            let [re_b, im_b] = bytes.as_chunks::<8>().0.as_chunks::<2>().0[elem_idx];
+            let re = f64::from_ne_bytes(re_b);
+            let im = f64::from_ne_bytes(im_b);
             if !re.is_finite()
                 || !im.is_finite()
                 || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
@@ -809,31 +838,6 @@ pub(crate) fn decode_sample_f64(
         Some((scale, offset)) => raw * scale + offset,
         None => raw,
     }
-}
-
-#[inline]
-fn half_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-    let out = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | (e << 23) | ((m & 0x03ff) << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(out)
 }
 
 #[cfg(test)]

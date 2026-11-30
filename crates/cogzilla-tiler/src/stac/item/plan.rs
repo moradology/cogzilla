@@ -1,0 +1,314 @@
+//! Multi-epoch STAC asset selection planning (`1..=4` epochs) before opening raster assets.
+
+use std::sync::Arc;
+
+use crate::error::TilerError;
+
+use super::expr::{
+    EpochFootprintMode, EpochToken, classify_footprint_mode_and_validate, parse_epoch_prefix,
+    scan_and_rewrite_multi_epoch_expr,
+};
+use super::{MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, StacItem};
+
+/// Per-slot Zarr selection modifiers.
+#[derive(Debug, Clone, Default)]
+pub struct StacZarrSlotOpts {
+    pub variable: Option<String>,
+    pub group: Option<String>,
+    pub sel: Vec<String>,
+    pub bidx_0based: Option<u64>,
+}
+
+/// Declarative per-asset selection entry (library counterpart to HTTP `AssetEntry`).
+#[derive(Debug, Clone, Default)]
+pub struct AssetSpec {
+    pub name: String,
+    pub bands: Option<Vec<u16>>,
+    pub expression: Option<String>,
+    pub variable: Option<String>,
+    pub group: Option<String>,
+    pub sel: Vec<String>,
+}
+
+impl AssetSpec {
+    pub fn named(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+}
+
+/// One resolved asset slot in a multi-epoch STAC request, ordered deterministically by epoch.
+#[derive(Debug, Clone)]
+pub struct EpochAssetSelection {
+    pub epoch_1based: usize,
+    pub asset_name: String,
+    pub explicit_bidx: Option<Vec<u16>>,
+    pub own_expr: Option<String>,
+    pub zarr_opts: StacZarrSlotOpts,
+}
+
+/// Pre-open plan for a multi-epoch STAC request (`2..=4` epochs).
+#[derive(Debug, Clone)]
+pub struct MultiEpochPlan {
+    pub selections: Vec<EpochAssetSelection>,
+    pub qualified_names: Vec<String>,
+    pub referenced_epochs: Vec<usize>,
+    pub footprint_mode: EpochFootprintMode,
+    pub rewritten_expr: Option<String>,
+}
+
+/// Plan a multi-epoch STAC request (`items.len() in 1..=4`) BEFORE opening any raster assets.
+pub fn plan_multi_epoch_stac(
+    items: &[Arc<StacItem>],
+    asset_entries: &[AssetSpec],
+    asset_bidx_by_name: &[(String, Vec<u16>)],
+    expr_raw: Option<&str>,
+    top_bidx: &[u16],
+) -> Result<MultiEpochPlan, TilerError> {
+    let n_epochs = items.len();
+    if n_epochs == 0 {
+        return Err(TilerError::BadRequest("missing STAC items".into()));
+    }
+    if n_epochs > MAX_STAC_EPOCHS {
+        return Err(TilerError::BadRequest(format!(
+            "too many STAC ?url= items ({n_epochs}; max {MAX_STAC_EPOCHS})"
+        )));
+    }
+
+    let mut expr_tokens: Vec<EpochToken> = Vec::new();
+    let mut footprint_mode = EpochFootprintMode::Intersection;
+    if let Some(expr) = expr_raw {
+        let (placeholder_rw, tokens) = scan_and_rewrite_multi_epoch_expr(expr, items, |_| Ok(1))?;
+        footprint_mode = classify_footprint_mode_and_validate(&placeholder_rw)?;
+        expr_tokens = tokens;
+    }
+
+    let mut referenced_epochs: Vec<usize> = Vec::new();
+    for tok in &expr_tokens {
+        let e = match tok {
+            EpochToken::Asset { epoch, .. } | EpochToken::Positional { epoch, .. } => *epoch,
+        };
+        if !referenced_epochs.contains(&e) {
+            referenced_epochs.push(e);
+        }
+    }
+    if referenced_epochs.is_empty() {
+        referenced_epochs = (1..=n_epochs).collect();
+    } else {
+        referenced_epochs.sort_unstable();
+    }
+
+    let mut selections: Vec<EpochAssetSelection> = Vec::new();
+    let push_selection = |out: &mut Vec<EpochAssetSelection>,
+                          epoch: usize,
+                          asset_name: &str,
+                          entry: Option<&AssetSpec>|
+     -> Result<(), TilerError> {
+        let item = &items[epoch - 1];
+        if !item.assets.contains_key(asset_name) {
+            return Err(TilerError::NotFound(format!(
+                "STAC asset '{asset_name}' not found in epoch t{epoch} (available: {:?})",
+                item.assets.keys().collect::<Vec<_>>()
+            )));
+        }
+        let explicit_bidx = entry
+            .and_then(|e| e.bands.clone())
+            .or_else(|| {
+                asset_bidx_by_name
+                    .iter()
+                    .find(|(n, _)| n == asset_name)
+                    .map(|(_, b)| b.clone())
+            })
+            .or_else(|| {
+                (!top_bidx.is_empty() && asset_entries.len() <= 1).then(|| top_bidx.to_vec())
+            });
+        let zarr_opts = entry
+            .map(|e| StacZarrSlotOpts {
+                variable: e.variable.clone(),
+                group: e.group.clone(),
+                sel: e.sel.clone(),
+                bidx_0based: explicit_bidx
+                    .as_ref()
+                    .and_then(|b| b.first())
+                    .map(|&v| u64::from(v.saturating_sub(1))),
+            })
+            .unwrap_or_default();
+        out.push(EpochAssetSelection {
+            epoch_1based: epoch,
+            asset_name: asset_name.to_string(),
+            explicit_bidx,
+            own_expr: entry.and_then(|e| e.expression.clone()),
+            zarr_opts,
+        });
+        Ok(())
+    };
+
+    if asset_entries.is_empty() {
+        if expr_tokens.is_empty() {
+            return Err(TilerError::BadRequest(
+                "missing ?assets= (or epoch-qualified tokens in ?expression=)".into(),
+            ));
+        }
+        for &epoch in &referenced_epochs {
+            let item = &items[epoch - 1];
+            let mut epoch_assets: Vec<String> = Vec::new();
+            for tok in &expr_tokens {
+                match tok {
+                    EpochToken::Asset {
+                        epoch: te, asset, ..
+                    } if *te == epoch && !epoch_assets.contains(asset) => {
+                        epoch_assets.push(asset.clone());
+                    }
+                    EpochToken::Positional { epoch: te, .. } if *te == epoch => {
+                        if item.assets.len() == 1
+                            && let Some(sole) = item.assets.keys().next().cloned()
+                        {
+                            if !epoch_assets.contains(&sole) {
+                                epoch_assets.push(sole);
+                            }
+                        } else {
+                            return Err(TilerError::BadRequest(format!(
+                                "missing ?assets= for positional band token 't{epoch}_b...' when epoch t{epoch} has {} assets",
+                                item.assets.len()
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for asset in epoch_assets {
+                push_selection(&mut selections, epoch, &asset, None)?;
+            }
+        }
+    } else {
+        let mut epoch_specific: Vec<(usize, String, &AssetSpec)> = Vec::new();
+        let mut shared: Vec<&AssetSpec> = Vec::new();
+        for entry in asset_entries {
+            if entry.name != ":all:"
+                && let Some((e, plen)) = parse_epoch_prefix(&entry.name)
+                && (1..=n_epochs).contains(&e)
+                && !items.iter().all(|it| it.assets.contains_key(&entry.name))
+                && items[e - 1].assets.contains_key(&entry.name[plen..])
+            {
+                epoch_specific.push((e, entry.name[plen..].to_string(), entry));
+            } else {
+                shared.push(entry);
+            }
+        }
+        for &epoch in &referenced_epochs {
+            for entry in &shared {
+                if entry.name == ":all:" {
+                    for key in items[epoch - 1].assets.keys() {
+                        push_selection(&mut selections, epoch, key, None)?;
+                    }
+                } else {
+                    push_selection(&mut selections, epoch, &entry.name, Some(entry))?;
+                }
+            }
+            for (te, sub, entry) in &epoch_specific {
+                if *te == epoch {
+                    push_selection(&mut selections, epoch, sub, Some(entry))?;
+                }
+            }
+        }
+        for tok in &expr_tokens {
+            if let EpochToken::Asset { epoch, asset, .. } = tok
+                && !selections
+                    .iter()
+                    .any(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+            {
+                return Err(TilerError::BadRequest(format!(
+                    "expression references 't{epoch}_{asset}' which is not included in ?assets="
+                )));
+            }
+        }
+    }
+
+    if selections.is_empty() {
+        return Err(TilerError::BadRequest(
+            "no STAC assets resolved across epochs".into(),
+        ));
+    }
+
+    let min_slots: usize = selections
+        .iter()
+        .map(|s| s.explicit_bidx.as_ref().map_or(1, |b| b.len().max(1)))
+        .sum();
+    if min_slots > MAX_STAC_EXPR_SLOTS {
+        return Err(TilerError::BadRequest(format!(
+            "too many STAC slots across epochs ({min_slots}; max {MAX_STAC_EXPR_SLOTS})"
+        )));
+    }
+
+    let qualified_names: Vec<String> = selections
+        .iter()
+        .map(|s| format!("t{}:{}", s.epoch_1based, s.asset_name))
+        .collect();
+
+    let rewritten_expr = if let Some(expr) = expr_raw {
+        let mut at = 0usize;
+        let sel_offsets: Vec<usize> = selections
+            .iter()
+            .map(|s| {
+                let off = at;
+                at += s.explicit_bidx.as_ref().map_or(1, Vec::len);
+                off
+            })
+            .collect();
+        let (rw, _) = scan_and_rewrite_multi_epoch_expr(expr, items, |tok| match tok {
+            EpochToken::Asset { epoch, asset, band } => {
+                let idx = selections
+                    .iter()
+                    .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+                    .ok_or_else(|| {
+                        TilerError::BadRequest(format!("asset 't{epoch}_{asset}' not in selections"))
+                    })?;
+                let k = band.unwrap_or(1);
+                if let Some(ref b) = selections[idx].explicit_bidx {
+                    let pos = b
+                        .iter()
+                        .position(|&v| usize::from(v) == k)
+                        .ok_or_else(|| {
+                            TilerError::BadRequest(format!(
+                                "band {k} of 't{epoch}:{asset}' is not selected in |bidx="
+                            ))
+                        })?;
+                    Ok(sel_offsets[idx] + pos + 1)
+                } else {
+                    Ok(sel_offsets[idx] + k)
+                }
+            }
+            EpochToken::Positional { epoch, band } => {
+                let epoch_sels: Vec<usize> = selections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.epoch_1based == *epoch)
+                    .map(|(i, _)| i)
+                    .collect();
+                if epoch_sels.len() == 1 {
+                    Ok(sel_offsets[epoch_sels[0]] + band)
+                } else if *band <= epoch_sels.len() {
+                    Ok(sel_offsets[epoch_sels[band - 1]] + 1)
+                } else {
+                    Err(TilerError::BadRequest(format!(
+                        "positional band t{epoch}_b{band} out of range (epoch t{epoch} has {} selections)",
+                        epoch_sels.len()
+                    )))
+                }
+            }
+        })?;
+        Some(rw)
+    } else {
+        None
+    };
+
+    Ok(MultiEpochPlan {
+        selections,
+        qualified_names,
+        referenced_epochs,
+        footprint_mode,
+        rewritten_expr,
+    })
+}

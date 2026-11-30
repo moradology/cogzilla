@@ -116,6 +116,32 @@ impl ContourGrid {
             self.origin_y + (row as f64) * self.step_y,
         ]
     }
+
+    /// Validate that `values` has at least `width * height` elements and that dimensions meet
+    /// `min_side` on both axes (guards manually-constructed struct literals against panicking).
+    pub(crate) fn validate_backing_slice(&self, min_side: usize) -> Result<(), String> {
+        if self.width < min_side || self.height < min_side {
+            return Err(format!(
+                "contour grid must be at least {min_side}x{min_side} (got {}x{})",
+                self.width, self.height
+            ));
+        }
+        let Some(expected) = self.width.checked_mul(self.height) else {
+            return Err(format!(
+                "contour grid dimensions {}x{} overflow usize",
+                self.width, self.height
+            ));
+        };
+        if self.values.len() < expected {
+            return Err(format!(
+                "contour grid value length {} < {} * {} ({expected})",
+                self.values.len(),
+                self.width,
+                self.height
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Extracted contour polylines/rings for a single elevation level `z`.
@@ -178,11 +204,14 @@ struct Segment {
 
 /// March all requested `levels` across `grid` and stitch segments into topological chains,
 /// enforcing `max_vertices` to keep noisy grids bounded.
+///
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
 pub fn march_contours(
     grid: &ContourGrid,
     levels: &[f64],
     max_vertices: usize,
 ) -> Result<Vec<ContourLevel>, String> {
+    grid.validate_backing_slice(2)?;
     let w = grid.width;
     let h = grid.height;
     let max_verts = if max_vertices == 0 {
@@ -585,5 +614,48 @@ mod tests {
             .expect("crossing on shared edge x=1.0 in right tile");
         assert!((left_seam[0] - right_seam[0]).abs() < 1e-12);
         assert!((left_seam[1] - right_seam[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn malformed_contour_grid_struct_literals_return_err_without_panicking() {
+        let short_values = ContourGrid {
+            width: 4,
+            height: 4,
+            origin_x: 0.0,
+            origin_y: 4.0,
+            step_x: 1.0,
+            step_y: -1.0,
+            values: vec![1.0, 2.0, 3.0],
+        };
+        assert!(march_contours(&short_values, &[1.5], 0).is_err());
+        assert!(crate::march_isobands(&short_values, &[0.0, 2.0], 0).is_err());
+        assert!(crate::polygonize_grid(&short_values, 0).is_err());
+
+        let tiny = ContourGrid {
+            width: 1,
+            height: 1,
+            origin_x: 0.0,
+            origin_y: 1.0,
+            step_x: 1.0,
+            step_y: -1.0,
+            values: vec![5.0],
+        };
+        assert!(march_contours(&tiny, &[5.0], 0).is_err());
+        assert!(crate::march_isobands(&tiny, &[0.0, 10.0], 0).is_err());
+        // 1x1 grid is valid for discrete pixel polygonization.
+        assert_eq!(crate::polygonize_grid(&tiny, 0).unwrap().len(), 1);
+
+        let zero = ContourGrid {
+            width: 0,
+            height: 0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            step_x: 1.0,
+            step_y: -1.0,
+            values: Vec::new(),
+        };
+        assert!(march_contours(&zero, &[0.0], 0).is_err());
+        assert!(crate::march_isobands(&zero, &[0.0, 1.0], 0).is_err());
+        assert!(crate::polygonize_grid(&zero, 0).unwrap().is_empty());
     }
 }

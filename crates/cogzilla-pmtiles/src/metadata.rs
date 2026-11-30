@@ -10,24 +10,6 @@ use crate::header::Compression;
 /// Hard cap on decompressed PMTiles JSON metadata blob (4 MiB).
 pub const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
-/// Parse a terrain encoding identifier (`"terrarium"`, `"terrainrgb"`, `"terrain-rgb"`, `"mapbox"`).
-pub fn parse_terrain_encoding_str(raw: &str) -> Option<TerrainEncoding> {
-    let norm = raw.trim().to_ascii_lowercase();
-    match norm.as_str() {
-        "terrarium" => Some(TerrainEncoding::Terrarium),
-        "mapbox" | "terrainrgb" | "terrain-rgb" => Some(TerrainEncoding::TerrainRgb),
-        _ => None,
-    }
-}
-
-/// Canonical string label for a [`TerrainEncoding`].
-pub const fn terrain_encoding_name(enc: TerrainEncoding) -> &'static str {
-    match enc {
-        TerrainEncoding::Terrarium => "terrarium",
-        TerrainEncoding::TerrainRgb => "terrainrgb",
-    }
-}
-
 /// Parsed PMTiles v3 JSON metadata payload.
 #[derive(Clone, Debug, Default)]
 pub struct PmTilesMetadata {
@@ -85,7 +67,7 @@ impl PmTilesMetadata {
                 .map(str::to_string)
         };
         let encoding = get_str("encoding").or_else(|| get_str("terrain_encoding"));
-        let terrain_encoding = encoding.as_deref().and_then(parse_terrain_encoding_str);
+        let terrain_encoding = encoding.as_deref().and_then(TerrainEncoding::parse);
 
         let bounds = obj.get("bounds").and_then(|v| {
             if let Some(arr) = v.as_array()

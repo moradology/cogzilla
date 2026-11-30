@@ -1,0 +1,296 @@
+//! Thin HTTP query adapter and [`ZarrReader`] openers for `/zarr/*`.
+
+use std::sync::Arc;
+
+use cogzilla_kernel::OutputFormat;
+use cogzilla_proj::CrsModel;
+use cogzilla_tiler::algorithms::DemParams;
+use cogzilla_tiler::zarr::{
+    ResolvedTemporalAxis, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec, ZarrRenderSpecParams,
+    build_zarr_render_spec,
+};
+use cogzilla_zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
+
+use crate::engine::TileEngine;
+
+use super::super::query::{RequestParams, RescaleSpec, ZarrParams};
+use super::{ServerZarrReader, ServerZarrStore, server_zarr_caches};
+
+#[derive(Clone)]
+pub(super) struct ZarrQuery {
+    pub(super) common: RequestParams,
+    pub(super) zp: ZarrParams,
+    pub(super) rescale: Option<RescaleSpec>,
+    pub(super) coord_crs: Option<u16>,
+    pub(super) dst_crs: Option<u16>,
+    pub(super) shape_mask: bool,
+    pub(super) area_weighted: bool,
+    pub(super) stats_opts: Result<crate::stats::StatsOptions, String>,
+}
+
+/// Split comma-separated `dim1=val1,dim2=val2` selector strings when every comma-separated
+/// component contains `=` while preserving single-dim selectors (matching STAC `push_sel_spec`).
+fn expand_sel_specs(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for spec in raw {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains(',') && trimmed.split(',').all(|part| part.contains('=')) {
+            out.extend(
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            );
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+impl ZarrQuery {
+    pub(super) fn from_parts(common: RequestParams, mut zp: ZarrParams) -> Self {
+        zp.sel = expand_sel_specs(zp.sel);
+        let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(|e| e.to_string());
+        let rescale = common.rescale.last().copied();
+        let coord_crs = zp.coord_crs_raw_epsg;
+        let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
+        let (shape_mask, area_weighted) = (common.shape_mask, common.area_weighted);
+        Self { common, zp, rescale, coord_crs, dst_crs, shape_mask, area_weighted, stats_opts }
+    }
+
+    pub(super) fn validate_resample(&self) -> Result<(), ZarrError> {
+        if let Some(err) = self.common.errors.iter().find(|e| {
+            e.starts_with("invalid resample=")
+                || e.starts_with("invalid resampling=")
+                || e.starts_with("invalid reproject=")
+        }) {
+            return Err(ZarrError::InvalidSelection {
+                detail: err.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn url(&self) -> Option<&str> {
+        self.common.urls.last().map(String::as_str)
+    }
+
+    pub(super) fn has_key(&self, names: &[&str]) -> bool {
+        self.common.keys.iter().any(|k| names.contains(&k.as_str()))
+    }
+
+    pub(super) fn resample_explicit(&self) -> bool {
+        self.has_key(&["resample", "resampling", "reproject"])
+    }
+
+    pub(super) fn buffer_explicit(&self) -> bool {
+        self.has_key(&["buffer"])
+    }
+
+    pub(super) fn max_size(&self) -> Option<u32> {
+        self.has_key(&["max_size"])
+            .then_some(if self.common.max_size_zero { 0 } else { self.common.max_size })
+    }
+
+    pub(super) fn to_render_opts(&self) -> ZarrRenderOpts {
+        let c = &self.common;
+        ZarrRenderOpts {
+            unscale: c.unscale,
+            nodata: c.nodata,
+            resample: self.zp.resample,
+            complex_mode: c.complex_mode,
+            rescale: self.rescale.and_then(|r| r.as_numeric()),
+            colormap: c.colormap,
+            colormap_explicit: c.colormap_explicit,
+            return_mask: c.return_mask,
+            tiff_options: c.geotiff_write_options(),
+            has_expression: c.expr_raw.is_some(),
+            has_algorithm: c.algorithm.is_some(),
+            has_colormap_override: c.custom_colormap_json.is_some(),
+            has_color_formula: c.color_formula.is_some(),
+        }
+    }
+    pub(super) fn to_open_opts(
+        &self,
+        require_pinned: bool,
+        default_multiscale: bool,
+    ) -> Result<ZarrOpenOpts, ZarrError> {
+        let icechunk_ref = IcechunkRef::from_parts(
+            self.zp.snapshot.as_deref(),
+            self.zp.branch.as_deref(),
+            self.zp.tag.as_deref(),
+        )?;
+        Ok(ZarrOpenOpts {
+            icechunk_ref,
+            sel: if require_pinned { self.zp.sel.clone() } else { Vec::new() },
+            bidx_0based: if require_pinned { self.zp.bidx } else { None },
+            decode_times: self.zp.decode_times,
+            temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
+            trend_unit: if require_pinned { self.zp.trend_unit.clone() } else { None },
+            threshold_explicit: if require_pinned { self.zp.threshold_explicit } else { None },
+            cube_vars_hint: None,
+            require_pinned,
+            default_multiscale,
+            caps: None,
+        })
+    }
+}
+
+pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
+    q.validate_resample()?;
+    let c = &q.common;
+    let tiff_error = c.errors.iter().find(|e| e.starts_with("invalid tiff_")).map(String::as_str);
+    build_zarr_render_spec(ZarrRenderSpecParams {
+        buffer: c.buffer,
+        algorithm: c.algorithm.as_deref(),
+        algorithm_error: c.algorithm_error.as_deref(),
+        algorithm_params_unread: c.algorithm_params_unread.as_deref(),
+        complex_mode: c.complex_mode,
+        complex_mode_error: c.complex_mode_error.as_deref(),
+        tiff_error,
+        expression: c.expr_raw.as_deref(),
+        custom_colormap_json: c.custom_colormap_json.as_deref(),
+        color_formula: c.color_formula.as_deref(),
+        has_rescale: q.rescale.is_some(),
+        is_percentile_rescale: q.rescale.is_some_and(|r| r.is_percentile()),
+        colormap_type_linear: c.colormap_type_linear,
+        dem: DemParams {
+            azimuth: c.azimuth, azimuth_param: c.azimuth_param, altitude: c.altitude,
+            z_factor: c.z_factor, blend_intensity: c.blend_intensity,
+            multidirectional: c.multidirectional, cast_shadows: c.cast_shadows,
+            ambient_svf: c.ambient_svf, shadow_radius: c.shadow_radius,
+            penumbra_deg: c.penumbra_deg, curvature_kind: c.curvature_kind,
+            dem_normalize: c.dem_normalize, radius: c.radius, tpi_radius_m: c.tpi_radius_m,
+            directions: c.directions, openness_kind: c.openness_kind, minz_opt: c.minz_opt,
+            maxz_opt: c.maxz_opt, contour_increment: c.contour_increment,
+            contour_thickness: c.contour_thickness, contour_minz: c.contour_minz,
+            contour_maxz: c.contour_maxz,
+        },
+        threshold: c.threshold,
+        speckle_window: c.speckle_window,
+        speckle_looks: c.speckle_looks,
+        speckle_to_db: c.speckle_to_db,
+    })
+}
+
+pub(super) fn zarr_contour_spec(
+    q: &ZarrQuery,
+) -> Result<cogzilla_tiler::vector::ContourExtractSpec, ZarrError> {
+    if let Some(msg) = q.common.algorithm_error.as_deref() {
+        return Err(ZarrError::InvalidSelection { detail: msg.to_string() });
+    }
+    cogzilla_tiler::vector::ContourExtractSpec::from_opts(
+        q.common.contour_increment_f64, q.common.contour_minz_f64, q.common.contour_maxz_f64,
+    )
+    .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })
+}
+
+pub(super) fn parse_output_format(
+    ext: Option<&str>,
+    q: &ZarrQuery,
+) -> Result<(OutputFormat, &'static str), ZarrError> {
+    if let Some(err) = q
+        .common
+        .errors
+        .iter()
+        .find(|e| e.starts_with("invalid quality="))
+    {
+        return Err(ZarrError::InvalidSelection {
+            detail: err.clone(),
+        });
+    }
+    let raw_ext = ext
+        .or(q.common.format_param.as_deref())
+        .unwrap_or("png")
+        .trim()
+        .to_ascii_lowercase();
+    match raw_ext.as_str() {
+        "tif" | "tiff" => Ok((OutputFormat::RawF32, "image/tiff; application=geotiff")),
+        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
+        other => crate::http::parsing::parse_ext_format(
+            other,
+            q.common.webp_quality,
+            q.common.jpeg_quality,
+        )
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }),
+    }
+}
+
+pub(super) async fn open_store_and_hierarchy(
+    io: &Arc<cogzilla_io::CogStore>,
+    q: &ZarrQuery,
+) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
+    let ice_ref = IcechunkRef::from_parts(
+        q.zp.snapshot.as_deref(), q.zp.branch.as_deref(), q.zp.tag.as_deref(),
+    )?;
+    cogzilla_tiler::zarr::open_store_and_hierarchy_with_ref(
+        io, server_zarr_caches(), q.url().unwrap_or(""), &ice_ref,
+    )
+    .await
+}
+
+pub(super) async fn open_zarr_reader(
+    io: &Arc<cogzilla_io::CogStore>,
+    engine: Option<&Arc<TileEngine>>,
+    q: &ZarrQuery,
+    require_pinned: bool,
+    default_multiscale: bool,
+) -> Result<Arc<ServerZarrReader>, ZarrError> {
+    let opts = q.to_open_opts(require_pinned, default_multiscale)?;
+    ServerZarrReader::open_zarr(
+        io,
+        server_zarr_caches(),
+        engine.and_then(|e| e.gpu.clone()),
+        engine.map(|e| Arc::clone(&e.stats)),
+        q.url().unwrap_or(""),
+        q.zp.variable.as_deref(),
+        q.zp.group.as_deref(),
+        &opts,
+    )
+    .await
+}
+
+pub(super) async fn open_zarr_reader_for_tile(
+    engine: &Arc<TileEngine>,
+    q: &ZarrQuery,
+    dst_crs: &CrsModel,
+    tile_bounds: [f64; 4],
+    out_dim: u32,
+) -> Result<Arc<ServerZarrReader>, ZarrError> {
+    let opts = q.to_open_opts(true, false)?;
+    ServerZarrReader::open_zarr_for_tile(
+        &engine.store,
+        server_zarr_caches(),
+        engine.gpu.clone(),
+        Some(Arc::clone(&engine.stats)),
+        q.url().unwrap_or(""),
+        q.zp.variable.as_deref(),
+        q.zp.group.as_deref(),
+        dst_crs,
+        tile_bounds,
+        out_dim,
+        &opts,
+    )
+    .await
+}
+
+pub(super) async fn resolve_temporal_axis_and_slices(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    sel_var: &SelectedVariable<'_>,
+    q: &ZarrQuery,
+    require_numeric_time: bool,
+) -> Result<ResolvedTemporalAxis, ZarrError> {
+    cogzilla_tiler::zarr::resolve_temporal_axis_and_slices(
+        store, hierarchy, group, sel_var, &q.zp.sel, q.zp.decode_times, require_numeric_time,
+    )
+    .await
+}

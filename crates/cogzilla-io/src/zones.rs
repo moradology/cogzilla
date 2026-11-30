@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust, zero-`unsafe`, ranged FlatGeobuf (`.fgb`) & GeoParquet (`.parquet`/`.geoparquet`)
-//! zone readers over [`CogSource`] (#731, #784).
+//! zone readers over `CogSource` (#731, #784).
 //!
 //! Fetches only the header/footer + intersecting spatial index nodes / RowGroups + projected
 //! columns using [`coalesce_ranges`], enforcing `COGZILLA_MAX_ZONES_BYTES` across every read.
@@ -9,7 +9,13 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::backend::CogSource;
+use crate::backend::{IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::byte_store::ByteStore;
+pub use crate::zone_types::{
+    DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue,
+};
 use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 
 const MAGIC_FGB_V3: &[u8; 7] = b"fgb\x03fgb";
@@ -93,82 +99,6 @@ impl GeometryType {
     }
 }
 
-/// Typed scalar property value decoded from a FlatGeobuf `Feature`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ZoneValue {
-    Null,
-    Bool(bool),
-    Int(i64),
-    UInt(u64),
-    Float(f64),
-    String(String),
-    Json(String),
-}
-
-/// Typed geometry decoded from a FlatGeobuf `Feature` (2-D XY coordinates).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ZoneGeometry {
-    Null,
-    Point([f64; 2]),
-    MultiPoint(Vec<[f64; 2]>),
-    LineString(Vec<[f64; 2]>),
-    MultiLineString(Vec<Vec<[f64; 2]>>),
-    Polygon(Vec<Vec<[f64; 2]>>),
-    MultiPolygon(Vec<Vec<Vec<[f64; 2]>>>),
-    GeometryCollection(Vec<ZoneGeometry>),
-}
-
-impl ZoneGeometry {
-    /// Compute `[min_x, min_y, max_x, max_y]` bounding box of finite XY coordinates, if non-empty.
-    pub fn bbox(&self) -> Option<[f64; 4]> {
-        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        let mut any = false;
-        self.visit_coords(&mut |x: f64, y: f64| {
-            if x.is_finite() && y.is_finite() {
-                any = true;
-                b[0] = b[0].min(x);
-                b[1] = b[1].min(y);
-                b[2] = b[2].max(x);
-                b[3] = b[3].max(y);
-            }
-        });
-        any.then_some(b)
-    }
-
-    fn visit_coords(&self, f: &mut impl FnMut(f64, f64)) {
-        match self {
-            Self::Null => {}
-            Self::Point([x, y]) => f(*x, *y),
-            Self::MultiPoint(pts) | Self::LineString(pts) => {
-                for &[x, y] in pts {
-                    f(x, y);
-                }
-            }
-            Self::MultiLineString(lines) | Self::Polygon(lines) => {
-                for ring in lines {
-                    for &[x, y] in ring {
-                        f(x, y);
-                    }
-                }
-            }
-            Self::MultiPolygon(polys) => {
-                for poly in polys {
-                    for ring in poly {
-                        for &[x, y] in ring {
-                            f(x, y);
-                        }
-                    }
-                }
-            }
-            Self::GeometryCollection(parts) => {
-                for p in parts {
-                    p.visit_coords(f);
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZoneColumn {
     pub name: String,
@@ -198,14 +128,6 @@ pub struct ZoneHeader {
     pub total_size: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-pub struct ZoneFeature {
-    pub id: Option<ZoneValue>,
-    pub properties: BTreeMap<String, ZoneValue>,
-    pub geometry: ZoneGeometry,
-    pub srid: Option<u32>,
-}
-
 /// Format-agnostic zone CRS metadata across FlatGeobuf and GeoParquet.
 #[derive(Debug, Clone)]
 pub enum ZoneCrsInfo {
@@ -213,25 +135,26 @@ pub enum ZoneCrsInfo {
     GeoParquet(cogzilla_parquet::GeoCrs),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZoneReadMetrics {
-    pub bytes_read: u64,
-    pub range_requests: usize,
-}
-
 fn is_fgb_uri(uri: &str) -> bool {
     let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
     base.to_ascii_lowercase().ends_with(".fgb")
 }
 
-#[inline]
-fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
-}
+use cogzilla_raster::bboxes_intersect;
 
 // ============================================================================
 // Pure-Rust, zero-`unsafe`, bounds-checked FlatBuffers reader helpers
 // ============================================================================
+
+#[inline]
+fn read_array_at<const N: usize>(buf: &[u8], offset: usize, err: &str) -> Result<[u8; N], IoError> {
+    let end = offset
+        .checked_add(N)
+        .ok_or_else(|| IoError::InvalidZone(err.into()))?;
+    buf.get(offset..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| IoError::InvalidZone(err.into()))
+}
 
 #[derive(Clone, Copy)]
 struct FbTable<'a> {
@@ -248,18 +171,26 @@ impl<'a> FbTable<'a> {
                 "FlatBuffers payload truncated before root offset".into(),
             ));
         }
-        let root_off = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let root_off = u32::from_le_bytes(read_array_at::<4>(
+            buf,
+            0,
+            "FlatBuffers payload truncated before root offset",
+        )?) as usize;
         Self::at(buf, root_off)
     }
 
     fn at(buf: &'a [u8], pos: usize) -> Result<Self, IoError> {
-        if pos.checked_add(4).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(format!(
-                "FlatBuffers table offset {pos} out of bounds ({})",
-                buf.len()
-            )));
-        }
-        let soff = i32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+        let soff_bytes = pos
+            .checked_add(4)
+            .and_then(|end| buf.get(pos..end))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .ok_or_else(|| {
+                IoError::InvalidZone(format!(
+                    "FlatBuffers table offset {pos} out of bounds ({})",
+                    buf.len()
+                ))
+            })?;
+        let soff = i32::from_le_bytes(soff_bytes);
         let vtable_isize = (pos as isize).checked_sub(soff as isize).ok_or_else(|| {
             IoError::InvalidZone("FlatBuffers vtable offset underflow".into())
         })?;
@@ -271,7 +202,11 @@ impl<'a> FbTable<'a> {
                 "FlatBuffers vtable header out of bounds".into(),
             ));
         }
-        let vtable_len = u16::from_le_bytes(buf[vtable..vtable + 2].try_into().unwrap()) as usize;
+        let vtable_len = u16::from_le_bytes(read_array_at::<2>(
+            buf,
+            vtable,
+            "FlatBuffers vtable header out of bounds",
+        )?) as usize;
         if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|end| end > buf.len()) {
             return Err(IoError::InvalidZone(
                 "FlatBuffers vtable length out of bounds".into(),
@@ -290,11 +225,11 @@ impl<'a> FbTable<'a> {
         if entry + 2 > self.vtable_len {
             return None;
         }
-        let voff = u16::from_le_bytes(
-            self.buf[self.vtable + entry..self.vtable + entry + 2]
-                .try_into()
-                .unwrap(),
-        ) as usize;
+        let voff = self
+            .buf
+            .get(self.vtable + entry..self.vtable + entry + 2)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)? as usize;
         if voff == 0 {
             return None;
         }
@@ -320,44 +255,44 @@ impl<'a> FbTable<'a> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 2)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u16 out of bounds".into()))?;
-        Ok(u16::from_le_bytes(s.try_into().unwrap()))
+        Ok(u16::from_le_bytes(read_array_at::<2>(
+            self.buf,
+            p,
+            "FlatBuffers u16 out of bounds",
+        )?))
     }
 
     fn get_i32(&self, slot: usize, default: i32) -> Result<i32, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers i32 out of bounds".into()))?;
-        Ok(i32::from_le_bytes(s.try_into().unwrap()))
+        Ok(i32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            p,
+            "FlatBuffers i32 out of bounds",
+        )?))
     }
 
     fn get_u64(&self, slot: usize, default: u64) -> Result<u64, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 8)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u64 out of bounds".into()))?;
-        Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        Ok(u64::from_le_bytes(read_array_at::<8>(
+            self.buf,
+            p,
+            "FlatBuffers u64 out of bounds",
+        )?))
     }
 
     fn follow_uoffset(&self, slot: usize) -> Result<Option<usize>, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(None);
         };
-        let s = self
-            .buf
-            .get(p..p + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset out of bounds".into()))?;
-        let off = u32::from_le_bytes(s.try_into().unwrap()) as usize;
+        let off = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            p,
+            "FlatBuffers uoffset out of bounds",
+        )?) as usize;
         let target = p
             .checked_add(off)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset overflow".into()))?;
@@ -373,11 +308,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(None);
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers string length out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers string length out of bounds",
+        )?) as usize;
         let bytes = self
             .buf
             .get(target + 4..target + 4 + len)
@@ -398,11 +333,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(None);
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers byte vector length out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers byte vector length out of bounds",
+        )?) as usize;
         let end = target + 4 + len;
         let slice = self
             .buf
@@ -415,11 +350,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers u32 vec len out of bounds",
+        )?) as usize;
         let byte_len = len
             .checked_mul(4)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec overflow".into()))?;
@@ -428,8 +363,11 @@ impl<'a> FbTable<'a> {
             .get(target + 4..target + 4 + byte_len)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec payload out of bounds".into()))?;
         Ok(slice
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect())
     }
 
@@ -437,11 +375,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers f64 vec len out of bounds",
+        )?) as usize;
         let byte_len = len
             .checked_mul(8)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec overflow".into()))?;
@@ -450,8 +388,11 @@ impl<'a> FbTable<'a> {
             .get(target + 4..target + 4 + byte_len)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec payload out of bounds".into()))?;
         Ok(slice
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
             .collect())
     }
 
@@ -459,24 +400,25 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers table vec len out of bounds",
+        )?) as usize;
         let elem_bytes = len
             .checked_mul(4)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec overflow".into()))?;
         let base = target + 4;
-        if base.checked_add(elem_bytes).is_none_or(|e| e > self.buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers table vector offsets out of bounds".into(),
-            ));
-        }
+        let elem_slice = base
+            .checked_add(elem_bytes)
+            .and_then(|end| self.buf.get(base..end))
+            .ok_or_else(|| {
+                IoError::InvalidZone("FlatBuffers table vector offsets out of bounds".into())
+            })?;
         let mut out = Vec::with_capacity(len);
-        for i in 0..len {
+        for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
             let elem_pos = base + i * 4;
-            let rel = u32::from_le_bytes(self.buf[elem_pos..elem_pos + 4].try_into().unwrap()) as usize;
+            let rel = u32::from_le_bytes(rel_bytes) as usize;
             let tbl_pos = elem_pos
                 .checked_add(rel)
                 .ok_or_else(|| IoError::InvalidZone("FlatBuffers element offset overflow".into()))?;
@@ -581,7 +523,8 @@ fn parse_properties(
     let mut map = BTreeMap::new();
     let mut pos = 0usize;
     while pos + 2 <= raw.len() {
-        let col_idx = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        let col_idx =
+            u16::from_le_bytes(read_array_at::<2>(raw, pos, "truncated property index")?) as usize;
         pos += 2;
         let col = columns.get(col_idx).ok_or_else(|| {
             IoError::InvalidZone(format!(
@@ -615,66 +558,49 @@ fn parse_properties(
                 ZoneValue::Bool(b != 0)
             }
             ColumnType::Short => {
-                let s = raw
-                    .get(pos..pos + 2)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Short property".into()))?;
+                let b = read_array_at::<2>(raw, pos, "truncated Short property")?;
                 pos += 2;
-                ZoneValue::Int(i64::from(i16::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Int(i64::from(i16::from_le_bytes(b)))
             }
             ColumnType::UShort => {
-                let s = raw
-                    .get(pos..pos + 2)
-                    .ok_or_else(|| IoError::InvalidZone("truncated UShort property".into()))?;
+                let b = read_array_at::<2>(raw, pos, "truncated UShort property")?;
                 pos += 2;
-                ZoneValue::UInt(u64::from(u16::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::UInt(u64::from(u16::from_le_bytes(b)))
             }
             ColumnType::Int => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Int property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated Int property")?;
                 pos += 4;
-                ZoneValue::Int(i64::from(i32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Int(i64::from(i32::from_le_bytes(b)))
             }
             ColumnType::UInt => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated UInt property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated UInt property")?;
                 pos += 4;
-                ZoneValue::UInt(u64::from(u32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::UInt(u64::from(u32::from_le_bytes(b)))
             }
             ColumnType::Long => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Long property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated Long property")?;
                 pos += 8;
-                ZoneValue::Int(i64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::Int(i64::from_le_bytes(b))
             }
             ColumnType::ULong => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated ULong property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated ULong property")?;
                 pos += 8;
-                ZoneValue::UInt(u64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::UInt(u64::from_le_bytes(b))
             }
             ColumnType::Float => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Float property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated Float property")?;
                 pos += 4;
-                ZoneValue::Float(f64::from(f32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Float(f64::from(f32::from_le_bytes(b)))
             }
             ColumnType::Double => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Double property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated Double property")?;
                 pos += 8;
-                ZoneValue::Float(f64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::Float(f64::from_le_bytes(b))
             }
             ColumnType::String | ColumnType::DateTime => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated String len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated String len")?)
+                        as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -685,10 +611,9 @@ fn parse_properties(
                 ZoneValue::String(s.to_string())
             }
             ColumnType::Json => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Json len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Json len")?)
+                        as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -699,10 +624,9 @@ fn parse_properties(
                 ZoneValue::Json(s.to_string())
             }
             ColumnType::Binary => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Binary len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Binary len")?)
+                        as usize;
                 pos += 4;
                 if pos.checked_add(len).is_none_or(|e| e > raw.len()) {
                     return Err(IoError::InvalidZone("truncated Binary property".into()));
@@ -850,25 +774,46 @@ fn parse_feature_bytes(
 /// Unified cloud-native zone source dispatching FlatGeobuf (`.fgb`) and GeoParquet
 /// (`.parquet` / `.geoparquet` / `.parq` / `PAR1` magic bytes).
 #[allow(clippy::large_enum_variant)]
-pub enum ZoneSource {
-    Fgb(FgbZoneSource),
-    Geoparquet(GeoparquetZoneSource),
+pub enum ZoneSource<S: ByteStore = DefaultZoneStore> {
+    Fgb(FgbZoneSource<S>),
+    Geoparquet(GeoparquetZoneSource<S>),
 }
 
-impl ZoneSource {
+impl<S: ByteStore> std::fmt::Debug for ZoneSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fgb(s) => f.debug_tuple("ZoneSource::Fgb").field(s).finish(),
+            Self::Geoparquet(s) => f.debug_tuple("ZoneSource::Geoparquet").field(s).finish(),
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl ZoneSource<CogSource> {
     /// Open a cloud-native zone source by URI extension or magic-byte sniffing.
     pub async fn open(
         source: CogSource,
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
+        Self::open_with_store(source, uri, max_zones_bytes).await
+    }
+}
+
+impl<S: ByteStore> ZoneSource<S> {
+    /// Open a cloud-native zone source from any [`ByteStore`] by URI extension or magic-byte sniffing.
+    pub async fn open_with_store(
+        store: S,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
         if cogzilla_parquet::is_geoparquet_path(uri) {
-            return GeoparquetZoneSource::open(source, uri, max_zones_bytes)
+            return GeoparquetZoneSource::open_with_store(store, uri, max_zones_bytes)
                 .await
                 .map(Self::Geoparquet);
         }
         if is_fgb_uri(uri) {
-            return FgbZoneSource::open(source, uri, max_zones_bytes)
+            return FgbZoneSource::open_with_store(store, uri, max_zones_bytes)
                 .await
                 .map(Self::Fgb);
         }
@@ -885,7 +830,7 @@ impl ZoneSource {
                 "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to sniff zone header"
             )));
         }
-        let rr = source.fetch_range_with_meta(0, initial_end, None).await?;
+        let rr = store.get_range(uri, 0, initial_end).await?;
         let bytes_read = rr.bytes.len() as u64;
         if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
@@ -900,7 +845,8 @@ impl ZoneSource {
         if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
             if rr.total_size.is_some_and(|tot| tot <= prefix.len() as u64) {
                 return GeoparquetZoneSource::open_from_full_prefix(
-                    source,
+                    store,
+                    uri.to_string(),
                     prefix,
                     validator,
                     max_zones_bytes,
@@ -911,7 +857,7 @@ impl ZoneSource {
                 .map(Self::Geoparquet);
             }
             return GeoparquetZoneSource::open_with_budget(
-                source,
+                store,
                 uri,
                 max_zones_bytes,
                 bytes_read,
@@ -923,7 +869,8 @@ impl ZoneSource {
         }
         if prefix.len() >= 12 && &prefix[0..7] == MAGIC_FGB_V3 {
             return FgbZoneSource::open_from_prefix(
-                source,
+                store,
+                uri.to_string(),
                 prefix,
                 validator,
                 rr.total_size,
@@ -965,7 +912,7 @@ impl ZoneSource {
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
-    ) -> Result<ZoneFeatureStream, IoError> {
+    ) -> Result<ZoneFeatureStream<S>, IoError> {
         match self {
             Self::Fgb(fgb) => fgb
                 .prepare_query_with_columns(query_bbox, id_field, columns, max_features)
@@ -981,12 +928,21 @@ impl ZoneSource {
 
 /// Format-agnostic async batch stream of zone features across FlatGeobuf and GeoParquet.
 #[allow(clippy::large_enum_variant)]
-pub enum ZoneFeatureStream {
-    Fgb(FgbFeatureStream),
-    Geoparquet(GeoparquetFeatureStream),
+pub enum ZoneFeatureStream<S: ByteStore = DefaultZoneStore> {
+    Fgb(FgbFeatureStream<S>),
+    Geoparquet(GeoparquetFeatureStream<S>),
 }
 
-impl ZoneFeatureStream {
+impl<S: ByteStore> std::fmt::Debug for ZoneFeatureStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fgb(s) => f.debug_tuple("ZoneFeatureStream::Fgb").field(s).finish(),
+            Self::Geoparquet(s) => f.debug_tuple("ZoneFeatureStream::Geoparquet").field(s).finish(),
+        }
+    }
+}
+
+impl<S: ByteStore> ZoneFeatureStream<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         match self {
             Self::Fgb(s) => s.metrics(),
@@ -1009,9 +965,10 @@ impl ZoneFeatureStream {
     }
 }
 
-/// Ranged FlatGeobuf `.fgb` reader backed by [`CogSource`].
-pub struct FgbZoneSource {
-    source: CogSource,
+/// Ranged FlatGeobuf `.fgb` reader backed by any [`ByteStore`].
+pub struct FgbZoneSource<S: ByteStore = DefaultZoneStore> {
+    store: S,
+    uri: String,
     header: ZoneHeader,
     prefix: Bytes,
     validator: Option<RemoteValidator>,
@@ -1019,10 +976,32 @@ pub struct FgbZoneSource {
     metrics: ZoneReadMetrics,
 }
 
-impl FgbZoneSource {
+impl<S: ByteStore> std::fmt::Debug for FgbZoneSource<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FgbZoneSource")
+            .field("uri", &self.uri)
+            .field("max_zones_bytes", &self.max_zones_bytes)
+            .field("metrics", &self.metrics)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl FgbZoneSource<CogSource> {
     /// Open and validate the FlatGeobuf header using a single 64 KiB prefix range read.
     pub async fn open(
         source: CogSource,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
+        Self::open_with_store(source, uri, max_zones_bytes).await
+    }
+}
+
+impl<S: ByteStore> FgbZoneSource<S> {
+    /// Open and validate the FlatGeobuf header from any [`ByteStore`] using a single 64 KiB prefix range read.
+    pub async fn open_with_store(
+        store: S,
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
@@ -1044,7 +1023,7 @@ impl FgbZoneSource {
                 "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to read FlatGeobuf header"
             )));
         }
-        let rr = source.fetch_range_with_meta(0, initial_end, None).await?;
+        let rr = store.get_range(uri, 0, initial_end).await?;
         bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
         if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
@@ -1058,7 +1037,8 @@ impl FgbZoneSource {
         });
 
         Self::open_from_prefix(
-            source,
+            store,
+            uri.to_string(),
             rr.bytes,
             validator,
             rr.total_size,
@@ -1069,7 +1049,8 @@ impl FgbZoneSource {
     }
 
     pub(crate) async fn open_from_prefix(
-        source: CogSource,
+        store: S,
+        uri: String,
         mut prefix: Bytes,
         validator: Option<RemoteValidator>,
         total_size: Option<u64>,
@@ -1087,7 +1068,11 @@ impl FgbZoneSource {
             ));
         }
 
-        let header_size = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as u64;
+        let header_size = u32::from_le_bytes(read_array_at::<4>(
+            &prefix,
+            8,
+            "zones_url does not start with FlatGeobuf v3 magic header",
+        )?) as u64;
         if !(4..=MAX_HEADER_BYTES).contains(&header_size) {
             return Err(IoError::InvalidZone(format!(
                 "invalid FlatGeobuf header size {header_size}"
@@ -1101,9 +1086,10 @@ impl FgbZoneSource {
         }
         let mut range_requests = 1usize;
         if (prefix.len() as u64) < index_offset {
-            let need_end = index_offset;
-            let extra = source
-                .fetch_range_with_meta(prefix.len() as u64, need_end, validator.as_ref())
+            let start = prefix.len() as u64;
+            let len = index_offset.saturating_sub(start);
+            let extra = store
+                .get_range_validated(&uri, start, len, validator.as_ref())
                 .await?;
             bytes_read = bytes_read.saturating_add(extra.bytes.len() as u64);
             range_requests += 1;
@@ -1123,7 +1109,8 @@ impl FgbZoneSource {
 
         let header = parse_header_bytes(&prefix[12..index_offset as usize], index_offset, total_size)?;
         Ok(Self {
-            source,
+            store,
+            uri,
             header,
             prefix,
             validator,
@@ -1144,7 +1131,7 @@ impl FgbZoneSource {
     }
 
     /// Read byte range `[start, end)` either from the already-fetched 64 KiB `prefix` or via
-    /// [`CogSource::fetch_range_with_meta`], enforcing `COGZILLA_MAX_ZONES_BYTES`.
+    /// [`ByteStore::get_range_validated`], enforcing `COGZILLA_MAX_ZONES_BYTES`.
     async fn read_range(&mut self, start: u64, end: u64) -> Result<Bytes, IoError> {
         if start >= end {
             return Ok(Bytes::new());
@@ -1163,8 +1150,8 @@ impl FgbZoneSource {
             )));
         }
         let rr = self
-            .source
-            .fetch_range_with_meta(start, end, self.validator.as_ref())
+            .store
+            .get_range_validated(&self.uri, start, need, self.validator.as_ref())
             .await?;
         self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
         self.metrics.range_requests += 1;
@@ -1184,7 +1171,7 @@ impl FgbZoneSource {
         query_bbox: Option<[f64; 4]>,
         id_field: Option<&str>,
         max_features: usize,
-    ) -> Result<FgbFeatureStream, IoError> {
+    ) -> Result<FgbFeatureStream<S>, IoError> {
         self.prepare_query_with_columns(query_bbox, id_field, None, max_features)
             .await
     }
@@ -1195,7 +1182,7 @@ impl FgbZoneSource {
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
-    ) -> Result<FgbFeatureStream, IoError> {
+    ) -> Result<FgbFeatureStream<S>, IoError> {
         if let Some(field) = id_field
             && !self.header.columns.iter().any(|c| c.name == field)
         {
@@ -1267,13 +1254,14 @@ impl FgbZoneSource {
                             IoError::InvalidZone("truncated FlatGeobuf R-tree node range".into())
                         })?;
                         let first_node = (item.offset - self.header.index_offset) / (NODE_BYTES as u64);
-                        for (k, chunk) in slice.chunks_exact(NODE_BYTES).enumerate() {
+                        for (k, chunk) in slice.as_chunks::<NODE_BYTES>().0.iter().enumerate() {
                             let idx = first_node + (k as u64);
-                            let minx = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                            let miny = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
-                            let maxx = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
-                            let maxy = f64::from_le_bytes(chunk[24..32].try_into().unwrap());
-                            let off = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
+                            let (words, _) = chunk.as_chunks::<8>();
+                            let minx = f64::from_le_bytes(words[0]);
+                            let miny = f64::from_le_bytes(words[1]);
+                            let maxx = f64::from_le_bytes(words[2]);
+                            let maxy = f64::from_le_bytes(words[3]);
+                            let off = u64::from_le_bytes(words[4]);
                             loaded_nodes.insert(idx, ([minx, miny, maxx, maxy], off));
                         }
                     }
@@ -1385,16 +1373,25 @@ enum StreamPlan {
 }
 
 /// Async batch stream of matched FlatGeobuf features.
-pub struct FgbFeatureStream {
-    reader: FgbZoneSource,
+pub struct FgbFeatureStream<S: ByteStore = DefaultZoneStore> {
+    reader: FgbZoneSource<S>,
     id_field: Option<String>,
     columns_filter: Option<Vec<String>>,
     plan: StreamPlan,
 }
 
-impl FgbFeatureStream {
+impl<S: ByteStore> std::fmt::Debug for FgbFeatureStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FgbFeatureStream")
+            .field("reader", &self.reader)
+            .field("id_field", &self.id_field)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: ByteStore> FgbFeatureStream<S> {
     fn empty(
-        reader: FgbZoneSource,
+        reader: FgbZoneSource<S>,
         id_field: Option<String>,
         columns_filter: Option<Vec<String>>,
     ) -> Self {
@@ -1407,7 +1404,7 @@ impl FgbFeatureStream {
     }
 
     fn indexed(
-        reader: FgbZoneSource,
+        reader: FgbZoneSource<S>,
         id_field: Option<String>,
         columns_filter: Option<Vec<String>>,
         spans: Vec<(u64, Option<u64>)>,
@@ -1426,7 +1423,7 @@ impl FgbFeatureStream {
     }
 
     fn sequential(
-        reader: FgbZoneSource,
+        reader: FgbZoneSource<S>,
         id_field: Option<String>,
         columns_filter: Option<Vec<String>>,
         query_bbox: Option<[f64; 4]>,
@@ -1532,7 +1529,11 @@ impl FgbFeatureStream {
                             "truncated trailing FlatGeobuf feature".into(),
                         ));
                     }
-                    let flen = u32::from_le_bytes(head[0..4].try_into().unwrap()) as u64;
+                    let flen = u32::from_le_bytes(read_array_at::<4>(
+                        &head,
+                        0,
+                        "truncated trailing FlatGeobuf feature",
+                    )?) as u64;
                     let need = 4 + flen;
                     if (head.len() as u64) >= need {
                         raw_feats[i] = Some(head.slice(..need as usize));
@@ -1556,7 +1557,11 @@ impl FgbFeatureStream {
                             "FlatGeobuf feature shorter than 4-byte length prefix".into(),
                         ));
                     }
-                    let flen = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                    let flen = u32::from_le_bytes(read_array_at::<4>(
+                        &raw,
+                        0,
+                        "FlatGeobuf feature shorter than 4-byte length prefix",
+                    )?) as usize;
                     if 4 + flen > raw.len() {
                         return Err(IoError::InvalidZone(
                             "FlatGeobuf feature payload truncated".into(),
@@ -1594,8 +1599,11 @@ impl FgbFeatureStream {
                     let mut pos = 0usize;
                     let mut advanced_any = false;
                     while pos + 4 <= buf.len() {
-                        let flen =
-                            u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                        let flen = u32::from_le_bytes(read_array_at::<4>(
+                            &buf,
+                            pos,
+                            "truncated FlatGeobuf sequential feature length",
+                        )?) as usize;
                         if flen < 4 {
                             return Err(IoError::InvalidZone(
                                 "invalid FlatGeobuf sequential feature length".into(),
@@ -1674,8 +1682,205 @@ impl FgbFeatureStream {
     }
 }
 
+// ============================================================================
+// Canonical GeoJSON / GeoJSONSeq -> ZoneFeature / ZoneGeometry / ZoneValue
+// ============================================================================
+
+const MAX_GEOJSON_GEOM_DEPTH: usize = 8;
+
+/// Convert a [`serde_json::Value`] into a typed [`ZoneValue`].
+///
+/// Non-finite or out-of-range numeric values map to [`ZoneValue::Null`].
+pub fn json_to_zone_value(val: &serde_json::Value) -> ZoneValue {
+    match val {
+        serde_json::Value::Null => ZoneValue::Null,
+        serde_json::Value::Bool(b) => ZoneValue::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ZoneValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                ZoneValue::UInt(u)
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                ZoneValue::Float(f)
+            } else {
+                ZoneValue::Null
+            }
+        }
+        serde_json::Value::String(s) => ZoneValue::String(s.clone()),
+        other => ZoneValue::String(other.to_string()),
+    }
+}
+
+fn parse_json_xy_pair(v: &serde_json::Value) -> Option<[f64; 2]> {
+    let arr = v.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
+fn parse_json_xy_ring(v: &serde_json::Value) -> Vec<[f64; 2]> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(parse_json_xy_pair).collect())
+        .unwrap_or_default()
+}
+
+fn parse_json_xy_rings(v: &serde_json::Value) -> Vec<Vec<[f64; 2]>> {
+    v.as_array()
+        .map(|a| a.iter().map(parse_json_xy_ring).collect())
+        .unwrap_or_default()
+}
+
+fn json_to_zone_geometry_depth(geom: &serde_json::Value, depth: usize) -> ZoneGeometry {
+    if depth > MAX_GEOJSON_GEOM_DEPTH {
+        return ZoneGeometry::Null;
+    }
+    let Some(obj) = geom.as_object() else {
+        return ZoneGeometry::Null;
+    };
+    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let coords = obj.get("coordinates");
+    match gtype {
+        "Point" => coords
+            .and_then(parse_json_xy_pair)
+            .map(ZoneGeometry::Point)
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiPoint" => coords
+            .map(|c| ZoneGeometry::MultiPoint(parse_json_xy_ring(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "LineString" => coords
+            .map(|c| ZoneGeometry::LineString(parse_json_xy_ring(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiLineString" => coords
+            .map(|c| ZoneGeometry::MultiLineString(parse_json_xy_rings(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "Polygon" => coords
+            .map(|c| ZoneGeometry::Polygon(parse_json_xy_rings(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiPolygon" => coords
+            .and_then(|c| c.as_array())
+            .map(|polys| {
+                ZoneGeometry::MultiPolygon(polys.iter().map(parse_json_xy_rings).collect())
+            })
+            .unwrap_or(ZoneGeometry::Null),
+        "GeometryCollection" => obj
+            .get("geometries")
+            .and_then(|g| g.as_array())
+            .map(|geoms| {
+                ZoneGeometry::GeometryCollection(
+                    geoms
+                        .iter()
+                        .map(|g| json_to_zone_geometry_depth(g, depth + 1))
+                        .collect(),
+                )
+            })
+            .unwrap_or(ZoneGeometry::Null),
+        _ => ZoneGeometry::Null,
+    }
+}
+
+/// Convert a GeoJSON geometry object (all 7 RFC 7946 geometry types) into a [`ZoneGeometry`].
+pub fn json_to_zone_geometry(geom: &serde_json::Value) -> ZoneGeometry {
+    json_to_zone_geometry_depth(geom, 0)
+}
+
+fn parse_geojson_feature(val: &serde_json::Value, fallback_id: Option<ZoneValue>) -> ZoneFeature {
+    let geometry = val
+        .get("geometry")
+        .map(json_to_zone_geometry)
+        .unwrap_or(ZoneGeometry::Null);
+    let mut properties = BTreeMap::new();
+    if let Some(map) = val.get("properties").and_then(|p| p.as_object()) {
+        for (k, v) in map {
+            properties.insert(k.clone(), json_to_zone_value(v));
+        }
+    }
+    let id = val.get("id").map(json_to_zone_value).or(fallback_id);
+    ZoneFeature {
+        id,
+        properties,
+        geometry,
+        srid: None,
+    }
+}
+
+/// Convert a parsed GeoJSON value (`FeatureCollection`, `Feature`, or bare `Geometry`) into
+/// [`ZoneFeature`]s.
+pub fn geojson_value_to_zone_features(
+    val: &serde_json::Value,
+) -> Result<Vec<ZoneFeature>, IoError> {
+    let mut out = Vec::new();
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("FeatureCollection") => {
+            let feats = val
+                .get("features")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    IoError::InvalidZone("FeatureCollection missing 'features' array".into())
+                })?;
+            out.reserve(feats.len());
+            for (idx, f) in feats.iter().enumerate() {
+                out.push(parse_geojson_feature(f, Some(ZoneValue::UInt(idx as u64))));
+            }
+        }
+        Some("Feature") => {
+            out.push(parse_geojson_feature(val, None));
+        }
+        Some(_) => {
+            out.push(ZoneFeature {
+                id: None,
+                properties: BTreeMap::new(),
+                geometry: json_to_zone_geometry(val),
+                srid: None,
+            });
+        }
+        None => {
+            return Err(IoError::InvalidZone(
+                "GeoJSON object missing 'type' field".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse GeoJSON (`FeatureCollection`, `Feature`, or bare `Geometry`) or GeoJSONSeq / NDJSON
+/// (RFC 8142, optional `\u{001e}` record separator) into [`ZoneFeature`]s, optionally filtering
+/// by `query_bbox`.
+pub fn geojson_str_to_zone_features(
+    text: &str,
+    query_bbox: Option<[f64; 4]>,
+) -> Result<Vec<ZoneFeature>, IoError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        geojson_value_to_zone_features(&val)?
+    } else {
+        let mut seq = Vec::new();
+        for line in trimmed.lines() {
+            let l = line.trim().trim_start_matches('\u{001e}');
+            if l.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(l)
+                .map_err(|e| IoError::InvalidZone(format!("invalid GeoJSONSeq line: {e}")))?;
+            seq.extend(geojson_value_to_zone_features(&val)?);
+        }
+        seq
+    };
+    if let Some(qb) = query_bbox {
+        out.retain(|f| f.geometry.bbox().is_some_and(|gb| bboxes_intersect(gb, qb)));
+    }
+    Ok(out)
+}
+
 /// Minimal in-memory FlatGeobuf v3 + packed Hilbert R-tree writer helper for tests (available to
-/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder`).
+/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder` when the `test-util`
+/// feature is enabled).
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_fgb_builder {
     use super::*;
 
@@ -2005,9 +2210,11 @@ pub mod test_fgb_builder {
         if index_node_size > 0 && !encoded_feats.is_empty() {
             let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size);
             let b = usize::from(index_node_size.max(2));
-            let total_nodes = levels.last().unwrap().1 as usize;
+            let Some(&(leaf_start, total_nodes_u64)) = levels.last() else {
+                unreachable!("packed_rtree_level_bounds is non-empty for non-empty features");
+            };
+            let total_nodes = total_nodes_u64 as usize;
             let mut nodes: Vec<([f64; 4], u64)> = vec![([0.0; 4], 0); total_nodes];
-            let (leaf_start, _) = levels[levels.len() - 1];
             let mut rel_off = 0u64;
             for (i, (bbox, bytes)) in encoded_feats.iter().enumerate() {
                 nodes[leaf_start as usize + i] = (*bbox, rel_off);
@@ -2044,7 +2251,7 @@ pub mod test_fgb_builder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
     use super::test_fgb_builder::build_polygon_fgb;
     use super::*;
@@ -2363,5 +2570,255 @@ mod tests {
         assert_eq!(b3[0].properties.get("flag"), Some(&ZoneValue::Bool(true)));
         assert_eq!(b3[1].properties.get("area"), Some(&ZoneValue::Float(1.25)));
         let _ = std::fs::remove_file(&extless_tmp);
+    }
+
+    #[tokio::test]
+    async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
+        use crate::byte_store::MemoryByteStore;
+        use crate::zones_parquet::test_parquet_builder::{
+            GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+        };
+        use cogzilla_parquet::CompressionCodec;
+
+        let store = MemoryByteStore::new();
+
+        // 1. FlatGeobuf via ZoneSource::<MemoryByteStore>::open_with_store
+        let mut feats = Vec::new();
+        for i in 0..8usize {
+            let x0 = (i as f64) * 1.0;
+            let ring = vec![
+                [x0, 0.0],
+                [x0 + 0.8, 0.0],
+                [x0 + 0.8, 0.8],
+                [x0, 0.8],
+                [x0, 0.0],
+            ];
+            let mut props = BTreeMap::new();
+            props.insert("zone_id".into(), ZoneValue::String(format!("Z-{i}")));
+            feats.push(([x0, 0.0, x0 + 0.8, 0.8], vec![ring], props));
+        }
+        let fgb_bytes = build_polygon_fgb(
+            &feats,
+            &[("zone_id", ColumnType::String)],
+            Some(4326),
+            None,
+            4,
+        );
+        store.insert("mem://zones/test.fgb", fgb_bytes);
+        let z_fgb = ZoneSource::<MemoryByteStore>::open_with_store(
+            store.clone(),
+            "mem://zones/test.fgb",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let mut s_fgb = z_fgb
+            .prepare_query(Some([0.0, 0.0, 2.5, 2.5]), Some("zone_id"), None, 100)
+            .await
+            .unwrap();
+        let mut fgb_ids = Vec::new();
+        while let Some(batch) = s_fgb.next_batch().await.unwrap() {
+            for f in batch {
+                fgb_ids.push(f.id);
+            }
+        }
+        assert_eq!(fgb_ids.len(), 3, "expected 3 FGB features intersecting [0..2.5]");
+        assert!(store.requests() >= 1);
+
+        // 2. GeoParquet via ZoneSource::<MemoryByteStore>::open_with_store (exercises 1-RTT get_suffix)
+        store.reset_counters();
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [0.0, 0.0],
+        ]]);
+        let (pq_bytes, _) = build_geoparquet(
+            &[vec![RowSpec {
+                wkb: encode_wkb(&poly, true, None),
+                bbox: Some([0.0, 0.0, 2.0, 2.0]),
+                props: BTreeMap::from([("id".into(), ZoneValue::Int(42))]),
+            }]],
+            &[("id", TestColKind::Int32 { signed: true })],
+            &GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: None,
+                include_bbox_cols: true,
+                codec: CompressionCodec::Uncompressed,
+                use_dict_v2_for_geom: false,
+                pad_between_row_groups: 0,
+            },
+        );
+        store.insert("mem://zones/test.parquet", pq_bytes);
+        let z_pq = ZoneSource::<MemoryByteStore>::open_with_store(
+            store.clone(),
+            "mem://zones/test.parquet",
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        // Single 1-RTT suffix read opens small GeoParquet footer!
+        assert_eq!(store.requests(), 1);
+        let mut s_pq = z_pq
+            .prepare_query(Some([0.5, 0.5, 1.5, 1.5]), Some("id"), None, 10)
+            .await
+            .unwrap();
+        let batch = s_pq.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+    }
+}
+
+#[cfg(test)]
+mod geojson_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_to_zone_geometry_parses_all_seven_types() {
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Point", "coordinates": [1.0, 2.0, 3.0]})),
+            ZoneGeometry::Point([1.0, 2.0])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiPoint",
+                "coordinates": [[1.0, 2.0], [3.0, 4.0]]
+            })),
+            ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "LineString",
+                "coordinates": [[0.0, 0.0], [5.0, 5.0]]
+            })),
+            ZoneGeometry::LineString(vec![[0.0, 0.0], [5.0, 5.0]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiLineString",
+                "coordinates": [[[0.0, 0.0], [1.0, 1.0]], [[2.0, 2.0], [3.0, 3.0]]]
+            })),
+            ZoneGeometry::MultiLineString(vec![
+                vec![[0.0, 0.0], [1.0, 1.0]],
+                vec![[2.0, 2.0], [3.0, 3.0]],
+            ])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 0.0]]]
+            })),
+            ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 0.0]]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+                    [[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]]
+                ]
+            })),
+            ZoneGeometry::MultiPolygon(vec![
+                vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+                vec![vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]],
+            ])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "GeometryCollection",
+                "geometries": [
+                    {"type": "Point", "coordinates": [1.0, 2.0]},
+                    {"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]}
+                ]
+            })),
+            ZoneGeometry::GeometryCollection(vec![
+                ZoneGeometry::Point([1.0, 2.0]),
+                ZoneGeometry::LineString(vec![[0.0, 0.0], [1.0, 1.0]]),
+            ])
+        );
+        assert_eq!(json_to_zone_geometry(&json!(null)), ZoneGeometry::Null);
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Unknown", "coordinates": [0.0, 0.0]})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Point", "coordinates": [1.0]})),
+            ZoneGeometry::Null
+        );
+    }
+
+    #[test]
+    fn json_to_zone_value_handles_all_scalars_and_non_finite() {
+        assert_eq!(json_to_zone_value(&json!(null)), ZoneValue::Null);
+        assert_eq!(json_to_zone_value(&json!(true)), ZoneValue::Bool(true));
+        assert_eq!(json_to_zone_value(&json!(-42)), ZoneValue::Int(-42));
+        assert_eq!(
+            json_to_zone_value(&json!(u64::MAX)),
+            ZoneValue::UInt(u64::MAX)
+        );
+        assert_eq!(json_to_zone_value(&json!(3.25)), ZoneValue::Float(3.25));
+        assert_eq!(
+            json_to_zone_value(&json!("forest")),
+            ZoneValue::String("forest".into())
+        );
+        assert_eq!(
+            json_to_zone_value(&json!([1, 2])),
+            ZoneValue::String("[1,2]".into())
+        );
+        // Non-finite floats cannot be constructed as valid JSON numbers in serde_json;
+        // verify our guard maps null/non-finite placeholders to Null rather than 0.0.
+        assert!(serde_json::Number::from_f64(f64::NAN).is_none());
+        assert!(serde_json::Number::from_f64(f64::INFINITY).is_none());
+        assert_eq!(
+            json_to_zone_value(&serde_json::Value::from(f64::NAN)),
+            ZoneValue::Null
+        );
+        assert_eq!(
+            json_to_zone_value(&serde_json::Value::from(f64::INFINITY)),
+            ZoneValue::Null
+        );
+    }
+
+    #[test]
+    fn geojson_value_and_seq_parsing_and_bbox_filter() {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "a",
+                    "properties": {"class": 1},
+                    "geometry": {"type": "Point", "coordinates": [0.5, 0.5]}
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"class": 2},
+                    "geometry": {"type": "Point", "coordinates": [10.0, 10.0]}
+                }
+            ]
+        });
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert_eq!(feats.len(), 2);
+        assert_eq!(feats[0].id, Some(ZoneValue::String("a".into())));
+        assert_eq!(feats[1].id, Some(ZoneValue::UInt(1)));
+
+        // GeoJSONSeq (RFC 8142 with RS \u{001e}) + query_bbox filter
+        let seq = "\u{001e}{\"type\":\"Feature\",\"id\":1,\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[0.5,0.5]}}\n\
+                   \u{001e}{\"type\":\"Feature\",\"id\":2,\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[20.0,20.0]}}\n";
+        let filtered = geojson_str_to_zone_features(seq, Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, Some(ZoneValue::Int(1)));
+
+        // Malformed GeoJSON returns InvalidZone
+        assert!(matches!(
+            geojson_value_to_zone_features(&json!({})),
+            Err(IoError::InvalidZone(_))
+        ));
+        assert!(matches!(
+            geojson_value_to_zone_features(&json!({"type": "FeatureCollection"})),
+            Err(IoError::InvalidZone(_))
+        ));
     }
 }

@@ -1,10 +1,29 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Shared raster vocabulary across all cogzilla crates (`SampleType`, `Affine2D`, and `DemAlgorithm`).
 //!
 //! Kept format-agnostic with zero dependencies so TIFF, Zarr, kernel, codec, projection,
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
+//!
+//! # Example
+//!
+//! ```
+//! use std::str::FromStr;
+//! use cogzilla_raster::{Affine2D, SampleType};
+//!
+//! let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
+//! let affine = Affine2D::from_gdal(gt);
+//! assert_eq!(affine.to_gdal(), gt);
+//! assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+//!
+//! let dtype = SampleType::from_str("uint16")?;
+//! assert_eq!(dtype, SampleType::Uint16);
+//! assert_eq!(dtype.bytes_per_sample(), 2);
+//! # Ok::<(), cogzilla_raster::ParseEnumError>(())
+//! ```
 
 pub mod contours;
 pub mod coverage;
@@ -15,6 +34,7 @@ pub mod pansharpen;
 pub mod polygonize;
 pub mod speckle;
 pub mod temporal;
+pub mod text;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
@@ -22,14 +42,32 @@ pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use isobands::{IsobandLevel, march_isobands};
 pub use mvt::{
-    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue,
-    encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt, orient_ring_y_up,
-    sutherland_hodgman_clip_ring,
+    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue, VarintError,
+    decode_varint_u32, decode_varint_u64, encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt,
+    encode_varint_u32, encode_varint_u64, orient_ring_y_up, sutherland_hodgman_clip_ring,
 };
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use polygonize::{PolygonizedClass, polygonize_grid};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
+
+/// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
+#[inline]
+pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+/// Error returned when parsing a named enum from a string fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseEnumError(pub String);
+
+impl std::fmt::Display for ParseEnumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ParseEnumError {}
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -271,6 +309,24 @@ impl SampleType {
     }
 }
 
+impl std::fmt::Display for SampleType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.numpy_name())
+    }
+}
+
+impl std::str::FromStr for SampleType {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_numpy_name(s).ok_or_else(|| {
+            ParseEnumError(format!(
+                "unknown sample type '{s}' (expected one of: bool, uint8, int8, uint16, int16, uint32, int32, uint64, int64, float16, float32, float64, cint16, cint32, complex64, complex128)"
+            ))
+        })
+    }
+}
+
 /// On-the-fly scalar/interferometric projection applied after Cartesian `(re, im)` resampling
 /// of complex SAR / InSAR datasets (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -346,6 +402,24 @@ impl ComplexMode {
     }
 }
 
+impl std::fmt::Display for ComplexMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ComplexMode {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            ParseEnumError(format!(
+                "unknown complex mode '{s}' (expected one of: amplitude, intensity, db, phase, real, imag, coherence)"
+            ))
+        })
+    }
+}
+
 /// 2D affine transform mapping `(col, row)` -> `(x, y)` in source CRS:
 /// `x = a * col + b * row + c`
 /// `y = d * col + e * row + f`
@@ -360,6 +434,33 @@ pub struct Affine2D {
 }
 
 impl Affine2D {
+    /// Construct an [`Affine2D`] from a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
+    ///
+    /// Uses GDAL's pixel-corner convention where `(col, row) = (0.0, 0.0)` is the upper-left
+    /// corner of pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center:
+    /// - `x = pixel_w * col + row_rot * row + origin_x`
+    /// - `y = col_rot * col + pixel_h * row + origin_y`
+    #[inline(always)]
+    pub const fn from_gdal(gt: [f64; 6]) -> Self {
+        Self {
+            a: gt[1],
+            b: gt[2],
+            c: gt[0],
+            d: gt[4],
+            e: gt[5],
+            f: gt[3],
+        }
+    }
+
+    /// Convert this [`Affine2D`] to a GDAL 6-element geotransform
+    /// `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` (`[c, a, b, f, d, e]`,
+    /// pixel-corner convention).
+    #[inline(always)]
+    pub const fn to_gdal(&self) -> [f64; 6] {
+        [self.c, self.a, self.b, self.f, self.d, self.e]
+    }
+
     #[inline(always)]
     pub fn forward(&self, col: f64, row: f64) -> (f64, f64) {
         (
@@ -680,6 +781,23 @@ mod tests {
     }
 
     #[test]
+    fn affine2d_gdal_roundtrip_and_pixel_corner_convention() {
+        let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
+        let aff = Affine2D::from_gdal(gt);
+        assert_eq!(aff.to_gdal(), gt);
+        assert!(aff.is_axis_aligned());
+        assert_eq!(aff.forward(0.0, 0.0), (500_000.0, 4_500_000.0));
+        assert_eq!(aff.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+
+        // Rotated geotransform preserves row/col rotation slots.
+        let rot_gt = [100.0, 3.0, 4.0, -200.0, -4.0, 3.0];
+        let rot = Affine2D::from_gdal(rot_gt);
+        assert_eq!(rot.to_gdal(), rot_gt);
+        assert!(!rot.is_axis_aligned());
+        assert_eq!(rot.forward(1.0, 2.0), (111.0, -198.0));
+    }
+
+    #[test]
     fn dem_algorithm_and_pixel_selection_wire_codes() {
         assert_eq!(
             DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 }.gpu_mode(),
@@ -842,5 +960,100 @@ mod tests {
         for (i, sel) in GpuPixelSelection::ALL.into_iter().enumerate() {
             assert_eq!(sel.as_u32(), i as u32);
         }
+    }
+
+    #[test]
+    fn named_enums_display_and_from_str_roundtrip() {
+        for st in [
+            SampleType::Bool,
+            SampleType::Uint8,
+            SampleType::Int8,
+            SampleType::Uint16,
+            SampleType::Int16,
+            SampleType::Uint32,
+            SampleType::Int32,
+            SampleType::Uint64,
+            SampleType::Int64,
+            SampleType::Float16,
+            SampleType::Float32,
+            SampleType::Float64,
+            SampleType::CInt16,
+            SampleType::CInt32,
+            SampleType::CFloat32,
+            SampleType::CFloat64,
+        ] {
+            let s = st.to_string();
+            assert_eq!(s.parse::<SampleType>().unwrap(), st);
+        }
+        let err = "bogus".parse::<SampleType>().unwrap_err();
+        assert!(err.to_string().contains("float32"));
+
+        for cm in [
+            ComplexMode::Amplitude,
+            ComplexMode::Intensity,
+            ComplexMode::Db,
+            ComplexMode::Phase,
+            ComplexMode::Real,
+            ComplexMode::Imag,
+            ComplexMode::Coherence,
+        ] {
+            assert_eq!(cm.to_string().parse::<ComplexMode>().unwrap(), cm);
+        }
+        assert!("bogus".parse::<ComplexMode>().unwrap_err().to_string().contains("amplitude"));
+
+        for ck in [
+            CurvatureKind::Mean,
+            CurvatureKind::Profile,
+            CurvatureKind::Planform,
+            CurvatureKind::Tangential,
+            CurvatureKind::Gaussian,
+        ] {
+            assert_eq!(ck.to_string().parse::<CurvatureKind>().unwrap(), ck);
+        }
+        assert!("bogus".parse::<CurvatureKind>().unwrap_err().to_string().contains("mean"));
+
+        for ok in [OpennessKind::Positive, OpennessKind::Negative] {
+            assert_eq!(ok.to_string().parse::<OpennessKind>().unwrap(), ok);
+        }
+        assert!("bogus".parse::<OpennessKind>().unwrap_err().to_string().contains("positive"));
+
+        for pm in [
+            PansharpenMethod::Brovey,
+            PansharpenMethod::Ihs,
+            PansharpenMethod::Weighted,
+            PansharpenMethod::Hpm,
+        ] {
+            assert_eq!(pm.to_string().parse::<PansharpenMethod>().unwrap(), pm);
+        }
+        assert!("bogus".parse::<PansharpenMethod>().unwrap_err().to_string().contains("brovey"));
+
+        for sa in [
+            SpeckleAlgorithm::Lee { window: 7, looks: 1.0, to_db: false },
+            SpeckleAlgorithm::GammaMap { window: 7, looks: 1.0, to_db: false },
+            SpeckleAlgorithm::RefinedLee { window: 7, looks: 1.0, to_db: false },
+        ] {
+            assert_eq!(sa.to_string().parse::<SpeckleAlgorithm>().unwrap(), sa);
+        }
+        assert!("bogus".parse::<SpeckleAlgorithm>().unwrap_err().to_string().contains("lee"));
+
+        for op in [
+            TemporalOp::Mean,
+            TemporalOp::Std,
+            TemporalOp::Min,
+            TemporalOp::Max,
+            TemporalOp::TrendSlope,
+            TemporalOp::Anomaly,
+            TemporalOp::Zscore,
+            TemporalOp::HarmonicAmp,
+            TemporalOp::HarmonicPhase,
+            TemporalOp::DeseasonalizedAnomaly,
+            TemporalOp::TheilSen,
+            TemporalOp::CountAbove,
+            TemporalOp::CountBelow,
+            TemporalOp::DegreeDays,
+        ] {
+            assert_eq!(op.to_string().parse::<TemporalOp>().unwrap(), op);
+        }
+        assert!("bogus".parse::<TemporalOp>().unwrap_err().to_string().contains("mean"));
     }
 }

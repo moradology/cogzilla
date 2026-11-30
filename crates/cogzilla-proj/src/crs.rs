@@ -8,13 +8,18 @@ use crate::ellipsoid::{
     LambertConformalConic, Mercator, ObliqueStereographic, PolarStereographic, RotatedPole,
     Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };
-pub use crate::plan::{CoordPlan, GRID_DIM};
+use crate::epsg_def::{EpsgDef, Method, unit_metres};
 use crate::mercator::{
     ORIGIN_SHIFT, TileCoord, lonlat_deg_to_mercator, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857,
 };
+pub use crate::zoom::{EdgeBoundsAcc, walk_edge_bounds};
+use crate::zoom::{
+    CELL0_CRS84, CELL0_MERC, MAX_Z_CRS84, MAX_Z_MERC, warped_diagonal_res, zoom_range_from_res,
+};
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProjError {
     #[error("unsupported CRS: {reason} (GeoKeys: projected={projected:?}, geographic={geographic:?}, coord_trans={coord_trans:?})")]
     UnsupportedCrs {
@@ -23,10 +28,85 @@ pub enum ProjError {
         geographic: Option<u16>,
         coord_trans: Option<u16>,
     },
+    #[error("unsupported CRS '{input}': {reason}")]
+    InvalidCrsString { input: String, reason: String },
+}
+
+/// Canonical longitude wrapping and global half-cell antimeridian clamp parameters for a
+/// geographic or rotated-pole raster extent.
+///
+/// Unifies `0..360` wrapping (`wrap_lo`), west-antimeridian negative `[-360..0]` wrapping
+/// (`wrap_hi`), and the `#862` half-cell antimeridian clamp (`global`) for pixel-centered
+/// global grids (e.g. 0.25° GFS `[-180.125, 179.875]`) so tile, bbox, preview, point, Zarr,
+/// and statistics pipelines share one source of truth.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LonDomain {
+    /// When `Some(lo)`, longitudes `< lo` are wrapped by `+360.0` (e.g. `0..360` grids).
+    pub wrap_lo: Option<f64>,
+    /// When `Some(hi)`, longitudes `> hi` are wrapped by `-360.0` (e.g. `[-190, -170]` grids).
+    pub wrap_hi: Option<f64>,
+    /// When `Some((lo, hi, px_w))`, the raster spans a full 360° globe (within half a pixel):
+    /// longitudes falling in the half-cell overhang `(hi, hi + px_w]` or `[lo - px_w, lo)`
+    /// are clamped inward to `hi - 1e-9` / `lo + 1e-9` instead of falling out of bounds or
+    /// wrapping across the entire raster width.
+    pub global: Option<(f64, f64, f64)>,
+}
+
+impl LonDomain {
+    /// No-op longitude domain for non-geographic CRS models or degenerate transforms.
+    pub const NONE: Self = Self {
+        wrap_lo: None,
+        wrap_hi: None,
+        global: None,
+    };
+
+    /// Derive longitude wrapping and global half-cell clamp parameters from a geographic or
+    /// rotated-pole raster's outer longitude bounds `[lo, hi]` and pixel `width`.
+    #[inline]
+    pub fn from_bounds(lo: f64, hi: f64, width: u32) -> Self {
+        let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        if !lo.is_finite() || !hi.is_finite() {
+            return Self::NONE;
+        }
+        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
+        let is_global = (hi - lo) >= 360.0 - 0.5 * px_w;
+        Self {
+            wrap_lo: (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo),
+            wrap_hi: (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi),
+            global: is_global.then_some((lo, hi, px_w)),
+        }
+    }
+
+    /// Wrap and (for global grids) half-cell-clamp `lon` into this raster's longitude domain.
+    ///
+    /// Non-finite inputs are returned unchanged.
+    #[inline(always)]
+    pub fn wrap_lon_into_domain(&self, mut lon: f64) -> f64 {
+        if !lon.is_finite() {
+            return lon;
+        }
+        if let Some(lo) = self.wrap_lo
+            && lon < lo
+        {
+            lon += 360.0;
+        } else if let Some(hi) = self.wrap_hi
+            && lon > hi
+        {
+            lon -= 360.0;
+        }
+        if let Some((lo, hi, px_w)) = self.global {
+            if lon > hi && lon <= hi + px_w {
+                lon = hi - 1e-9;
+            } else if lon < lo && lon >= lo - px_w {
+                lon = lo + 1e-9;
+            }
+        }
+        lon
+    }
 }
 
 /// Closed-form source CRS model built once per COG from its GeoTIFF GeoKeys.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CrsModel {
     Epsg3857,
     /// WGS84 Ellipsoidal World Mercator (`EPSG:3395`).
@@ -243,6 +323,44 @@ impl CrsModel {
         match self {
             Self::DatumShifted { inner, .. } => inner.unshifted(),
             other => other,
+        }
+    }
+
+    /// Return the canonical EPSG code for this CRS, if it corresponds to a known EPSG
+    /// definition.
+    ///
+    /// Fast-paths `EPSG:4326` (`Geographic`), `EPSG:3857` (`Epsg3857`), `EPSG:3395`
+    /// (`WorldMercator`), and all 120 WGS84 UTM zones (`32601..=32660` / `32701..=32760`),
+    /// then checks special datum-shifted / cylindrical EPSG codes and the built-in 3,285-entry
+    /// projected EPSG table (including `3035`, `3413`, `3031`, `2154`, `6933`, etc.).
+    /// Returns `None` for custom or user-defined projections with no matching EPSG entry.
+    pub fn epsg(&self) -> Option<u16> {
+        match self {
+            Self::Geographic => Some(4326),
+            Self::Epsg3857 => Some(3857),
+            Self::WorldMercator => Some(3395),
+            Self::TransverseMercator(tm) => {
+                if let Some(code) = utm_wgs84_epsg(tm) {
+                    return Some(code);
+                }
+                lookup_epsg_table(self)
+            }
+            Self::LambertConformalConic(_)
+            | Self::Albers(_)
+            | Self::PolarStereographic(_)
+            | Self::Laea(_)
+            | Self::Sinusoidal(_)
+            | Self::CylindricalEqualArea(_)
+            | Self::EqualEarth(_)
+            | Self::HotineObliqueMercator(_) => lookup_epsg_table(self),
+            Self::Equirectangular(_) | Self::Mercator(_) | Self::DatumShifted { .. } => {
+                lookup_special_epsg(self)
+            }
+            Self::ObliqueStereographic(_)
+            | Self::SwissObliqueMercator(_)
+            | Self::Geostationary(_)
+            | Self::RotatedPole(_)
+            | Self::Krovak(_) => None,
         }
     }
 
@@ -773,7 +891,11 @@ impl CrsModel {
         }
     }
 
-    /// Map a Web Mercator (`EPSG:3857`) point `(mx, my)` into this CRS's `(x, y)`.
+    /// Map a Web Mercator (`EPSG:3857`) point `(mx, my)` in metres into this CRS's `(x, y)`
+    /// (in CRS linear units, or degrees for geographic / rotated-pole CRSes).
+    ///
+    /// Out-of-domain or non-finite inputs produce `(f64::NAN, f64::NAN)` (or non-finite values);
+    /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     #[inline(always)]
     pub fn from_3857(&self, mx: f64, my: f64) -> (f64, f64) {
         match self {
@@ -887,7 +1009,11 @@ impl CrsModel {
         (rx, ry)
     }
 
-    /// Map a WGS84 `(lon_deg, lat_deg)` point directly into this CRS's `(x, y)`.
+    /// Map a WGS84 `(lon_deg, lat_deg)` point in **degrees** directly into this CRS's `(x, y)`
+    /// (in CRS linear units, or degrees for geographic / rotated-pole CRSes).
+    ///
+    /// Out-of-domain or non-finite inputs produce `(f64::NAN, f64::NAN)` (or non-finite values);
+    /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     #[inline(always)]
     pub fn from_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
         match self {
@@ -921,8 +1047,12 @@ impl CrsModel {
         }
     }
 
-    /// Inverse map a point `(x, y)` in this CRS back to WGS84 `(lon_deg, lat_deg)`,
-    /// normalizing longitude into `[-180, 180]`.
+    /// Inverse map a point `(x, y)` in this CRS (linear units, or degrees for geographic /
+    /// rotated-pole CRSes) back to WGS84 `(lon_deg, lat_deg)` in **degrees**, normalizing
+    /// longitude into `[-180, 180]`.
+    ///
+    /// Out-of-domain or non-finite inputs produce `(f64::NAN, f64::NAN)` (or non-finite values);
+    /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     pub fn to_lonlat_deg(&self, x: f64, y: f64) -> (f64, f64) {
         let (lon, lat) = match self {
             Self::Epsg3857 => mercator_to_lonlat_deg(x, y),
@@ -1005,39 +1135,210 @@ impl CrsModel {
         (norm_lon, lat)
     }
 
+    /// Transform a single point `(x, y)` from `self` into `dst` (in each CRS's native units:
+    /// degrees for geographic / rotated-pole CRSes, CRS linear units for projected CRSes).
+    ///
+    /// Fast-paths identical CRSes (`self == dst`). Returns `None` if the input or projected
+    /// output is non-finite or falls outside either projection's valid domain.
+    #[inline]
+    pub fn transform_point(&self, dst: &CrsModel, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if self == dst {
+            return Some((x, y));
+        }
+        let (lon, lat) = self.to_lonlat_deg(x, y);
+        if !lon.is_finite() || !lat.is_finite() {
+            return None;
+        }
+        let (ox, oy) = dst.from_lonlat_deg(lon, lat);
+        (ox.is_finite() && oy.is_finite()).then_some((ox, oy))
+    }
+
+    /// Transform an axis-aligned bounding box `[min_x, min_y, max_x, max_y]` from `self` into
+    /// `dst` by edge-walk sampling along all four edges plus a North/South Pole enclosure check.
+    ///
+    /// Fast-paths identical CRSes (`self == dst`). Falls back to a 3×3 interior sample grid when
+    /// all edge samples fall outside a lobe-bounded projection (such as Sinusoidal or
+    /// Geostationary). Returns `None` if any input coordinate is non-finite or no sampled point
+    /// transforms to finite coordinates.
+    pub fn transform_bbox(&self, dst: &CrsModel, bbox: [f64; 4]) -> Option<[f64; 4]> {
+        let [raw_x0, raw_y0, raw_x1, raw_y1] = bbox;
+        if !raw_x0.is_finite() || !raw_y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite()
+        {
+            return None;
+        }
+        let (x0, x1) = if raw_x0 <= raw_x1 {
+            (raw_x0, raw_x1)
+        } else {
+            (raw_x1, raw_x0)
+        };
+        let (y0, y1) = if raw_y0 <= raw_y1 {
+            (raw_y0, raw_y1)
+        } else {
+            (raw_y1, raw_y0)
+        };
+        if self == dst {
+            return Some([x0, y0, x1, y1]);
+        }
+
+        let steps = if matches!(self.unshifted(), Self::Geostationary(_)) {
+            32
+        } else {
+            16
+        };
+        let jump_threshold = if dst.is_geographic() {
+            180.0
+        } else if dst.is_web_mercator() {
+            ORIGIN_SHIFT
+        } else {
+            f64::INFINITY
+        };
+
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let mut acc = walk_edge_bounds(w, h, steps, jump_threshold, |dx, dy| {
+            self.transform_point(dst, x0 + dx, y0 + dy)
+        });
+
+        if acc.crosses_seam {
+            if dst.is_geographic() {
+                acc.min_x = -180.0;
+                acc.max_x = 180.0;
+            } else if dst.is_web_mercator() {
+                acc.min_x = -ORIGIN_SHIFT;
+                acc.max_x = ORIGIN_SHIFT;
+            }
+        }
+
+        // Check whether North or South Pole lies inside the source bbox.
+        let skip_poles = matches!(
+            self.unshifted(),
+            Self::Epsg3857 | Self::Geographic | Self::WorldMercator | Self::Mercator(_)
+        );
+        if !skip_poles {
+            let is_line_pole = matches!(
+                self.unshifted(),
+                Self::CylindricalEqualArea(_) | Self::EqualEarth(_) | Self::Equirectangular(_)
+            );
+            for pole_lat in [90.0_f64, -90.0_f64] {
+                let (px, py) = self.from_lonlat_deg(0.0, pole_lat);
+                if px.is_finite()
+                    && py.is_finite()
+                    && px >= x0
+                    && px <= x1
+                    && py >= y0
+                    && py <= y1
+                {
+                    if dst.is_geographic() {
+                        if !is_line_pole {
+                            acc.min_x = -180.0;
+                            acc.max_x = 180.0;
+                        }
+                        if pole_lat > 0.0 {
+                            acc.max_y = 90.0;
+                        } else {
+                            acc.min_y = -90.0;
+                        }
+                    } else if dst.is_web_mercator() {
+                        acc.min_x = -ORIGIN_SHIFT;
+                        acc.max_x = ORIGIN_SHIFT;
+                        if pole_lat > 0.0 {
+                            acc.max_y = ORIGIN_SHIFT;
+                        } else {
+                            acc.min_y = -ORIGIN_SHIFT;
+                        }
+                    } else {
+                        let (dx, dy) = dst.from_lonlat_deg(0.0, pole_lat);
+                        acc.push_point((dx.is_finite() && dy.is_finite()).then_some((dx, dy)));
+                    }
+                }
+            }
+        }
+
+        // Interior 3×3 fallback for lobe-bounded projections whose edges fall outside domain.
+        if !acc.is_valid() {
+            for iy in 1..=3 {
+                for ix in 1..=3 {
+                    let sx = x0 + w * (ix as f64 / 4.0);
+                    let sy = y0 + h * (iy as f64 / 4.0);
+                    acc.push_point(self.transform_point(dst, sx, sy));
+                }
+            }
+        }
+
+        acc.is_valid().then(|| acc.bounds())
+    }
+
+    /// Compute the WGS84 (`EPSG:4326`) bounding box `[min_lon, min_lat, max_lon, max_lat]` in
+    /// degrees for an extent `[min_x, min_y, max_x, max_y]` in this CRS.
+    ///
+    /// Convenience wrapper around [`Self::transform_bbox`] targeting [`CrsModel::Geographic`],
+    /// avoiding the need to construct a synthetic pixel grid and [`Affine2D`] when only an extent
+    /// is available.
+    #[inline]
+    pub fn wgs84_bounds_of_bbox(&self, bbox: [f64; 4]) -> Option<[f64; 4]> {
+        self.transform_bbox(&Self::Geographic, bbox)
+    }
+
+    /// Canonical longitude domain (`0..360` wrap, `[-360..0]` wrap, and `#862` global half-cell
+    /// antimeridian clamp) derived from a `pixel_to_crs` affine transform and raster `width`.
+    ///
+    /// Returns [`LonDomain::NONE`] for non-geographic, non-rotated-pole CRS models.
+    #[inline]
+    pub fn lon_domain(&self, pixel_to_crs: &Affine2D, width: u32) -> LonDomain {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
+            return LonDomain::NONE;
+        }
+        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
+        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
+        LonDomain::from_bounds(x0.min(x1), x0.max(x1), width)
+    }
+
+    /// Canonical longitude domain derived from a `crs_to_pixel` affine transform and raster `width`.
+    ///
+    /// Equivalent to [`Self::lon_domain`] on `crs_to_pixel.invert()`, with a direct zero-inversion
+    /// fast path for axis-aligned transforms.
+    #[inline]
+    pub fn lon_domain_from_crs_to_pixel(&self, crs_to_pixel: &Affine2D, width: u32) -> LonDomain {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
+            return LonDomain::NONE;
+        }
+        if crs_to_pixel.is_axis_aligned() {
+            if crs_to_pixel.a.abs() <= 1e-18 {
+                return LonDomain::NONE;
+            }
+            let x0 = -crs_to_pixel.c / crs_to_pixel.a;
+            let x1 = (width as f64 - crs_to_pixel.c) / crs_to_pixel.a;
+            LonDomain::from_bounds(x0.min(x1), x0.max(x1), width)
+        } else if let Some(pixel_to_crs) = crs_to_pixel.invert() {
+            self.lon_domain(&pixel_to_crs, width)
+        } else {
+            LonDomain::NONE
+        }
+    }
+
     /// Returns `Some(min_lon)` when this is a Geographic CRS whose raster extent uses `0..360`
     /// longitudes (including pixel-centered NOAA GFS / ECMWF ERA5 grids with `-dx/2` western
     /// overhang), so longitudes `< min_lon` should be wrapped by `+360.0` while longitudes in
     /// `[min_lon, 0.0)` remain directly in column 0.
+    #[inline]
     pub fn geographic_0_360_min_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
-            return None;
-        }
-        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
-        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
-        let lo = x0.min(x1);
-        let hi = x0.max(x1);
-        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
-        (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+        self.lon_domain(pixel_to_crs, width).wrap_lo
     }
 
     /// Returns `Some(max_lon)` when this is a Geographic CRS whose raster extent uses negative
     /// west-antimeridian longitudes (e.g. `[-190, -170]`), so longitudes `> max_lon` (e.g. `+175°E`)
     /// should be wrapped by `-360.0` into the raster's domain.
+    #[inline]
     pub fn geographic_neg_180_max_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
-            return None;
-        }
-        let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
-        let (x1, _) = pixel_to_crs.forward(width as f64, 0.0);
-        let lo = x0.min(x1);
-        let hi = x0.max(x1);
-        let px_w = ((hi - lo) / (width.max(1) as f64)).max(1e-6);
-        (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi)
+        self.lon_domain(pixel_to_crs, width).wrap_hi
     }
 
     /// Returns `true` when this is a Geographic CRS whose raster extent uses `0..360` longitudes
     /// (including pixel-centered NOAA GFS / ECMWF ERA5 grids with `-dx/2` western overhang).
+    #[inline]
     pub fn is_geographic_0_360(&self, pixel_to_crs: &Affine2D, width: u32) -> bool {
         self.geographic_0_360_min_lon(pixel_to_crs, width).is_some()
     }
@@ -1055,67 +1356,37 @@ impl CrsModel {
         let Some(poly) = gcp_poly else {
             return self.wgs84_bounds_affine(pixel_to_crs, width, height);
         };
-        let w = width as f64;
-        let h = height as f64;
-        let mut min_lon = f64::INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        let steps = 16;
-        for i in 0..=steps {
-            let t = (i as f64) / (steps as f64);
-            for (col, row) in [(t * w, 0.0), (t * w, h), (0.0, t * h), (w, t * h)] {
-                let (sx, sy) = poly.pixel_to_crs(col, row);
-                let (lon, lat) = self.to_lonlat_deg(sx, sy);
-                if lon.is_finite() && lat.is_finite() {
-                    min_lon = min_lon.min(lon);
-                    max_lon = max_lon.max(lon);
-                    min_lat = min_lat.min(lat);
-                    max_lat = max_lat.max(lat);
-                }
-            }
-        }
-        if !min_lon.is_finite() || !min_lat.is_finite() {
+        let acc = walk_edge_bounds(width as f64, height as f64, 16, f64::INFINITY, |col, row| {
+            let (sx, sy) = poly.pixel_to_crs(col, row);
+            Some(self.to_lonlat_deg(sx, sy))
+        });
+        if !acc.is_valid() {
             return self.wgs84_bounds_affine(pixel_to_crs, width, height);
         }
-        [min_lon, min_lat, max_lon, max_lat]
+        acc.bounds()
     }
 
-    /// Affine-only fast path for [`Self::wgs84_bounds`] (32 edge samples + pole check).
+    /// Affine-only fast path for [`Self::wgs84_bounds`] (edge samples + pole check).
     #[inline(always)]
     fn wgs84_bounds_affine(&self, pixel_to_crs: &Affine2D, width: u32, height: u32) -> [f64; 4] {
         let w = width as f64;
         let h = height as f64;
         if self.is_wgs84_degrees() {
-            let mut min_lon = f64::INFINITY;
-            let mut min_lat = f64::INFINITY;
-            let mut max_lon = f64::NEG_INFINITY;
-            let mut max_lat = f64::NEG_INFINITY;
-            for &(col, row) in &[(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-                let (lon, lat) = pixel_to_crs.forward(col, row);
-                if lon.is_finite() && lat.is_finite() {
-                    min_lon = min_lon.min(lon);
-                    max_lon = max_lon.max(lon);
-                    min_lat = min_lat.min(lat);
-                    max_lat = max_lat.max(lat);
-                }
+            let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
+            for (col, row) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                acc.push_point(Some(pixel_to_crs.forward(col, row)));
             }
-            if !min_lon.is_finite() || !min_lat.is_finite() {
+            if !acc.is_valid() {
                 return [-180.0, -85.05112878, 180.0, 85.05112878];
             }
             // Global 0..360° grids (e.g. NOAA GFS / ECMWF ERA5) normalize to [-180, 180],
             // while regional antimeridian-crossing files (e.g. 170..190 or -190..-170) keep
             // their native geographic bounds so map clients don't zoom out to the whole world.
-            if self.is_geographic_0_360(pixel_to_crs, width) && max_lon - min_lon >= 359.0 {
-                return [-180.0, min_lat, 180.0, max_lat];
+            if self.is_geographic_0_360(pixel_to_crs, width) && acc.max_x - acc.min_x >= 359.0 {
+                return [-180.0, acc.min_y, 180.0, acc.max_y];
             }
-            return [min_lon, min_lat, max_lon, max_lat];
+            return acc.bounds();
         }
-        let mut min_lon = f64::INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        let mut crosses_antimeridian = false;
         let steps = if matches!(self.unshifted(), Self::Geostationary(_)) {
             32
         } else {
@@ -1124,39 +1395,10 @@ impl CrsModel {
 
         let sample_pt = |col: f64, row: f64| -> Option<(f64, f64)> {
             let (sx, sy) = pixel_to_crs.forward(col, row);
-            let (lon, lat) = self.to_lonlat_deg(sx, sy);
-            if lon.is_finite() && lat.is_finite() {
-                Some((lon, lat))
-            } else {
-                None
-            }
+            Some(self.to_lonlat_deg(sx, sy))
         };
 
-        let mut visit_edge = |pts: &[(f64, f64)]| {
-            let mut prev_lon: Option<f64> = None;
-            for &(col, row) in pts {
-                if let Some((lon, lat)) = sample_pt(col, row) {
-                    if let Some(pl) = prev_lon
-                        && (lon - pl).abs() > 180.0 {
-                            crosses_antimeridian = true;
-                        }
-                    prev_lon = Some(lon);
-                    min_lon = min_lon.min(lon);
-                    max_lon = max_lon.max(lon);
-                    min_lat = min_lat.min(lat);
-                    max_lat = max_lat.max(lat);
-                }
-            }
-        };
-
-        let top: Vec<(f64, f64)> = (0..=steps).map(|i| (i as f64 / steps as f64 * w, 0.0)).collect();
-        let bot: Vec<(f64, f64)> = (0..=steps).map(|i| (i as f64 / steps as f64 * w, h)).collect();
-        let left: Vec<(f64, f64)> = (0..=steps).map(|i| (0.0, i as f64 / steps as f64 * h)).collect();
-        let right: Vec<(f64, f64)> = (0..=steps).map(|i| (w, i as f64 / steps as f64 * h)).collect();
-        visit_edge(&top);
-        visit_edge(&bot);
-        visit_edge(&left);
-        visit_edge(&right);
+        let mut acc = walk_edge_bounds(w, h, steps, 180.0, sample_pt);
 
         // Full-disk Geostationary rasters have all 4 corners in deep space and borders tangent
         // to the limb; sample along the inscribed horizon limb and sub-satellite crosshairs.
@@ -1165,119 +1407,136 @@ impl CrsModel {
         {
             let max_r = geos.max_limb_angle_rad() * 1.05;
             let scale = geos.h / geos.unit;
-            let mut limb_pts = Vec::with_capacity(73);
-            for i in 0..=72 {
-                let ang = (i as f64) * std::f64::consts::TAU / 72.0;
-                let (sin_a, cos_a) = ang.sin_cos();
-                let mut lo = 0.0_f64;
-                let mut hi = max_r;
-                for _ in 0..24 {
-                    let mid = 0.5 * (lo + hi);
-                    let sx = geos.false_easting + mid * cos_a * scale;
-                    let sy = geos.false_northing + mid * sin_a * scale;
-                    let (lon, _) = geos.inverse(sx, sy);
-                    if lon.is_finite() {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+            acc.walk_polyline(
+                (0..=72).filter_map(|i| {
+                    let ang = (i as f64) * std::f64::consts::TAU / 72.0;
+                    let (sin_a, cos_a) = ang.sin_cos();
+                    let mut lo = 0.0_f64;
+                    let mut hi = max_r;
+                    for _ in 0..24 {
+                        let mid = 0.5 * (lo + hi);
+                        let sx = geos.false_easting + mid * cos_a * scale;
+                        let sy = geos.false_northing + mid * sin_a * scale;
+                        let (lon, _) = geos.inverse(sx, sy);
+                        if lon.is_finite() {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
                     }
-                }
-                let r = lo * (1.0 - 1e-4);
-                let sx = geos.false_easting + r * cos_a * scale;
-                let sy = geos.false_northing + r * sin_a * scale;
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                if col >= 0.0 && col <= w && row >= 0.0 && row <= h {
-                    limb_pts.push((col, row));
-                }
-            }
-            visit_edge(&limb_pts);
+                    let r = lo * (1.0 - 1e-4);
+                    let sx = geos.false_easting + r * cos_a * scale;
+                    let sy = geos.false_northing + r * sin_a * scale;
+                    let (col, row) = crs_to_pixel.forward(sx, sy);
+                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
+                }),
+                sample_pt,
+            );
 
             let r_lim = geos.max_limb_angle_rad();
-            let mut cross_h = Vec::with_capacity(65);
-            let mut cross_v = Vec::with_capacity(65);
-            for i in 0..=64 {
-                let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
-                let (ch_c, ch_r) = crs_to_pixel.forward(
-                    geos.false_easting + t * scale,
-                    geos.false_northing,
-                );
-                if ch_c >= 0.0 && ch_c <= w && ch_r >= 0.0 && ch_r <= h {
-                    cross_h.push((ch_c, ch_r));
-                }
-                let (cv_c, cv_r) = crs_to_pixel.forward(
-                    geos.false_easting,
-                    geos.false_northing + t * scale,
-                );
-                if cv_c >= 0.0 && cv_c <= w && cv_r >= 0.0 && cv_r <= h {
-                    cross_v.push((cv_c, cv_r));
-                }
-            }
-            visit_edge(&cross_h);
-            visit_edge(&cross_v);
+            acc.walk_polyline(
+                (0..=64).filter_map(|i| {
+                    let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
+                    let (col, row) = crs_to_pixel
+                        .forward(geos.false_easting + t * scale, geos.false_northing);
+                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
+                }),
+                sample_pt,
+            );
+            acc.walk_polyline(
+                (0..=64).filter_map(|i| {
+                    let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
+                    let (col, row) = crs_to_pixel
+                        .forward(geos.false_easting, geos.false_northing + t * scale);
+                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
+                }),
+                sample_pt,
+            );
         }
 
-        if crosses_antimeridian {
-            min_lon = -180.0;
-            max_lon = 180.0;
+        if acc.crosses_seam {
+            acc.min_x = -180.0;
+            acc.max_x = 180.0;
         }
 
         // Check whether North or South Pole lies inside the raster footprint.
         // For polar/azimuthal projections, enclosing a pole means the raster spans all longitudes
         // [-180, 180]; for cylindrical/pseudocylindrical projections (CEA, EqualEarth), poles are
         // horizontal lines, so only extend min_lat / max_lat without expanding longitude.
-        if !matches!(self.unshifted(), Self::Epsg3857 | Self::Geographic | Self::WorldMercator | Self::Mercator(_)) {
+        let (north_pole, south_pole) = self.poles_inside_raster(pixel_to_crs, w, h, true);
+        if north_pole || south_pole {
             let is_line_pole = matches!(
                 self.unshifted(),
                 Self::CylindricalEqualArea(_) | Self::EqualEarth(_) | Self::Equirectangular(_)
             );
-            if let Some(crs_to_pixel) = pixel_to_crs.invert() {
-                for &pole_lat in &[90.0_f64, -90.0_f64] {
-                    let (px_crs, py_crs) = self.from_lonlat_deg(0.0, pole_lat);
-                    if px_crs.is_finite() && py_crs.is_finite() {
-                        let (col, row) = crs_to_pixel.forward(px_crs, py_crs);
-                        if col >= 0.0 && col <= w && row >= 0.0 && row <= h {
-                            if !is_line_pole {
-                                min_lon = -180.0;
-                                max_lon = 180.0;
-                            }
-                            if pole_lat > 0.0 {
-                                max_lat = 90.0;
-                            } else {
-                                min_lat = -90.0;
-                            }
-                        }
-                    }
-                }
+            if !is_line_pole {
+                acc.min_x = -180.0;
+                acc.max_x = 180.0;
+            }
+            if north_pole {
+                acc.max_y = 90.0;
+            }
+            if south_pole {
+                acc.min_y = -90.0;
             }
         }
 
         // Fallback if all border samples fell outside a lobe-bounded projection (e.g. Sinusoidal)
-        if !min_lon.is_finite() || !min_lat.is_finite() {
+        if !acc.is_valid() {
             for iy in 1..=3 {
                 for ix in 1..=3 {
-                    if let Some((lon, lat)) = sample_pt(w * ix as f64 / 4.0, h * iy as f64 / 4.0) {
-                        min_lon = min_lon.min(lon);
-                        max_lon = max_lon.max(lon);
-                        min_lat = min_lat.min(lat);
-                        max_lat = max_lat.max(lat);
-                    }
+                    acc.push_point(sample_pt(w * ix as f64 / 4.0, h * iy as f64 / 4.0));
                 }
             }
         }
-        if !min_lon.is_finite() || !min_lat.is_finite() {
+        if !acc.is_valid() {
             return [-180.0, -85.05112878, 180.0, 85.05112878];
         }
         if self.is_geographic() && self.is_geographic_0_360(pixel_to_crs, width) {
-            if max_lon - min_lon >= 359.0 {
-                return [-180.0, min_lat, 180.0, max_lat];
-            } else if min_lon >= 180.0 {
-                return [min_lon - 360.0, min_lat, max_lon - 360.0, max_lat];
-            } else if max_lon > 180.0 {
-                return [min_lon, min_lat, max_lon - 360.0, max_lat];
+            if acc.max_x - acc.min_x >= 359.0 {
+                return [-180.0, acc.min_y, 180.0, acc.max_y];
+            } else if acc.min_x >= 180.0 {
+                return [acc.min_x - 360.0, acc.min_y, acc.max_x - 360.0, acc.max_y];
+            } else if acc.max_x > 180.0 {
+                return [acc.min_x, acc.min_y, acc.max_x - 360.0, acc.max_y];
             }
         }
 
-        [min_lon, min_lat, max_lon, max_lat]
+        acc.bounds()
+    }
+
+    /// Check whether the North and/or South Pole lies inside the `[0..w] × [0..h]` raster.
+    fn poles_inside_raster(
+        &self,
+        pixel_to_crs: &Affine2D,
+        w: f64,
+        h: f64,
+        include_line_poles: bool,
+    ) -> (bool, bool) {
+        let skip = matches!(
+            self.unshifted(),
+            Self::Epsg3857 | Self::Geographic | Self::WorldMercator | Self::Mercator(_)
+        ) || (!include_line_poles
+            && matches!(
+                self.unshifted(),
+                Self::CylindricalEqualArea(_) | Self::EqualEarth(_) | Self::Equirectangular(_)
+            ));
+        if skip {
+            return (false, false);
+        }
+        let Some(crs_to_pixel) = pixel_to_crs.invert() else {
+            return (false, false);
+        };
+        let contains_pole = |pole_lat: f64| -> bool {
+            let (px_crs, py_crs) = self.from_lonlat_deg(0.0, pole_lat);
+            if px_crs.is_finite() && py_crs.is_finite() {
+                let (col, row) = crs_to_pixel.forward(px_crs, py_crs);
+                col >= 0.0 && col <= w && row >= 0.0 && row <= h
+            } else {
+                false
+            }
+        };
+        (contains_pole(90.0), contains_pole(-90.0))
     }
 
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for a raster,
@@ -1290,178 +1549,7 @@ impl CrsModel {
         height: u32,
         _overview_factor: f64,
     ) -> (u8, u8) {
-        const CELL0_MERC: f64 = 156_543.033_928_040_97;
-        const MAX_Z_MERC: u8 = 24;
-
-        let wf = (width.max(1)) as f64;
-        let hf = (height.max(1)) as f64;
-
-        let to_merc = |col: f64, row: f64| -> Option<(f64, f64)> {
-            let (sx, sy) = pixel_to_crs.forward(col, row);
-            let (mx, my) = match self {
-                Self::Epsg3857 => (sx, sy),
-                _ => {
-                    let (lon, lat) = self.to_lonlat_deg(sx, sy);
-                    if !lon.is_finite() || !lat.is_finite() {
-                        return None;
-                    }
-                    lonlat_deg_to_mercator(lon, lat)
-                }
-            };
-            if mx.is_finite() && my.is_finite() {
-                Some((mx, my))
-            } else {
-                None
-            }
-        };
-
-        let (res, warp_w, warp_h) = if matches!(self, Self::Epsg3857) {
-            let dx = pixel_to_crs.a.hypot(pixel_to_crs.d);
-            let dy = pixel_to_crs.b.hypot(pixel_to_crs.e);
-            (dx.max(dy).max(1e-6), wf, hf)
-        } else {
-            // Sample 21 points along each of the 4 edges (matching GDAL / rasterio transform_bounds)
-            // to compute warped Web Mercator extent and diagonal resolution.
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut all_ok = true;
-            let mut crosses_antimeridian = false;
-            let mut prev_x: Option<f64> = None;
-
-            for edge in 0..4 {
-                prev_x = None;
-                for i in 0..=20 {
-                    let t = i as f64 / 20.0;
-                    let (col, row) = match edge {
-                        0 => (t * wf, 0.0),
-                        1 => (t * wf, hf),
-                        2 => (0.0, t * hf),
-                        _ => (wf, t * hf),
-                    };
-                    if let Some((mx, my)) = to_merc(col, row) {
-                        if let Some(px) = prev_x
-                            && (mx - px).abs() > ORIGIN_SHIFT {
-                                crosses_antimeridian = true;
-                            }
-                        prev_x = Some(mx);
-                        min_x = min_x.min(mx);
-                        max_x = max_x.max(mx);
-                        min_y = min_y.min(my);
-                        max_y = max_y.max(my);
-                    } else {
-                        all_ok = false;
-                    }
-                }
-            }
-            let _ = prev_x;
-
-            let ul = to_merc(0.0, 0.0);
-            let lr = to_merc(wf, hf);
-
-            if all_ok
-                && !crosses_antimeridian
-                && let (Some((ux, uy)), Some((lx, ly))) = (ul, lr)
-                && (lx - ux).abs() < ORIGIN_SHIFT
-                && (lx - ux).hypot(ly - uy) > 1e-3
-            {
-                let res = (lx - ux).hypot(ly - uy) / wf.hypot(hf);
-                let ww = ((max_x - min_x) / res + 0.5).floor().max(1.0);
-                let wh = ((max_y - min_y) / res + 0.5).floor().max(1.0);
-                (res, ww, wh)
-            } else {
-                // Check if a pole lies inside the raster (e.g. Antarctic EPSG:3031 or Arctic UPS).
-                // At/near a pole, a local center Jacobian explodes because longitude swings 90°-180°
-                // across a few pixels; instead match GDAL's warped-extent diagonal resolution.
-                let mut pole_inside = false;
-                if !matches!(
-                    self.unshifted(),
-                    Self::Epsg3857
-                        | Self::Geographic
-                        | Self::WorldMercator
-                        | Self::CylindricalEqualArea(_)
-                        | Self::EqualEarth(_)
-                        | Self::Equirectangular(_)
-                        | Self::Mercator(_)
-                )
-                    && let Some(crs_to_pixel) = pixel_to_crs.invert() {
-                        for &pole_lat in &[90.0_f64, -90.0_f64] {
-                            let (px_crs, py_crs) = self.from_lonlat_deg(0.0, pole_lat);
-                            if px_crs.is_finite() && py_crs.is_finite() {
-                                let (col, row) = crs_to_pixel.forward(px_crs, py_crs);
-                                if col >= 0.0 && col <= wf && row >= 0.0 && row <= hf {
-                                    pole_inside = true;
-                                    min_x = -ORIGIN_SHIFT;
-                                    max_x = ORIGIN_SHIFT;
-                                    if pole_lat > 0.0 {
-                                        max_y = ORIGIN_SHIFT;
-                                    } else {
-                                        min_y = -ORIGIN_SHIFT;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                if pole_inside
-                    && min_x.is_finite()
-                    && max_x.is_finite()
-                    && min_y.is_finite()
-                    && max_y.is_finite()
-                {
-                    let span_x = (max_x - min_x).max(1.0);
-                    let span_y = (max_y - min_y).max(1.0);
-                    let res = span_x.hypot(span_y) / wf.hypot(hf);
-                    let ww = (span_x / res + 0.5).floor().max(1.0);
-                    let wh = (span_y / res + 0.5).floor().max(1.0);
-                    (res, ww, wh)
-                } else {
-                    // Safe fallback for antimeridian-crossing / partially out-of-domain rasters:
-                    // local 1-pixel Jacobian at the raster center.
-                    let cx = wf * 0.5;
-                    let cy = hf * 0.5;
-                    let step_px = (wf.min(hf) * 0.01).clamp(1.0, 64.0);
-                    let px_m = if let (Some((mx0, my0)), Some((mxx, myx)), Some((mxy, myy))) = (
-                        to_merc(cx, cy),
-                        to_merc(cx + step_px, cy),
-                        to_merc(cx, cy + step_px),
-                    ) {
-                        let wrap_dx = |dx: f64| -> f64 {
-                            if dx > ORIGIN_SHIFT {
-                                dx - 2.0 * ORIGIN_SHIFT
-                            } else if dx < -ORIGIN_SHIFT {
-                                dx + 2.0 * ORIGIN_SHIFT
-                            } else {
-                                dx
-                            }
-                        };
-                        let dx_m = wrap_dx(mxx - mx0).hypot(myx - my0) / step_px;
-                        let dy_m = wrap_dx(mxy - mx0).hypot(myy - my0) / step_px;
-                        let local = dx_m.max(dy_m);
-                        if local.is_finite() && local > 1e-3 {
-                            local
-                        } else {
-                            let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
-                            let (a0, b0) = lonlat_deg_to_mercator(w, s);
-                            let (a1, b1) = lonlat_deg_to_mercator(e, n);
-                            (a1 - a0).abs().max((b1 - b0).abs()).max(1.0) / wf.max(hf)
-                        }
-                    } else {
-                        let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
-                        let (a0, b0) = lonlat_deg_to_mercator(w, s);
-                        let (a1, b1) = lonlat_deg_to_mercator(e, n);
-                        (a1 - a0).abs().max((b1 - b0).abs()).max(1.0) / wf.max(hf)
-                    };
-                    (px_m, wf, hf)
-                }
-            }
-        };
-
-        let ov_level = max_overview_level(warp_w, warp_h, 256.0);
-        let maxzoom = zoom_for_res(res, CELL0_MERC, MAX_Z_MERC);
-        let minzoom = zoom_for_res(res * f64::from(1u32 << ov_level), CELL0_MERC, MAX_Z_MERC)
-            .min(maxzoom);
-        (minzoom, maxzoom)
+        self.tms_zoom_range(pixel_to_crs, width, height, ZoomTms::WebMercator)
     }
 
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` for OGC `WorldCRS84Quad`
@@ -1474,154 +1562,245 @@ impl CrsModel {
         height: u32,
         _overview_factor: f64,
     ) -> (u8, u8) {
-        const CELL0_CRS84: f64 = 180.0 / 256.0;
-        const MAX_Z_CRS84: u8 = 23;
+        self.tms_zoom_range(pixel_to_crs, width, height, ZoomTms::WorldCrs84)
+    }
 
+    fn tms_zoom_range(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        tms: ZoomTms,
+    ) -> (u8, u8) {
         let wf = (width.max(1)) as f64;
         let hf = (height.max(1)) as f64;
+        let (cell0, max_z, half_world, native_min_res, warped_min_res, is_native) = match tms {
+            ZoomTms::WebMercator => (
+                CELL0_MERC,
+                MAX_Z_MERC,
+                ORIGIN_SHIFT,
+                1e-6,
+                1e-3,
+                matches!(self, Self::Epsg3857),
+            ),
+            ZoomTms::WorldCrs84 => (
+                CELL0_CRS84,
+                MAX_Z_CRS84,
+                180.0,
+                1e-8,
+                1e-8,
+                self.is_wgs84_degrees(),
+            ),
+        };
 
-        let (res, warp_w, warp_h) = if self.is_wgs84_degrees() {
+        let (res, warp_w, warp_h) = if is_native {
             let dx = pixel_to_crs.a.hypot(pixel_to_crs.d);
             let dy = pixel_to_crs.b.hypot(pixel_to_crs.e);
-            (dx.max(dy).max(1e-8), wf, hf)
+            (dx.max(dy).max(native_min_res), wf, hf)
         } else {
-            let to_ll = |col: f64, row: f64| -> Option<(f64, f64)> {
+            let project = |col: f64, row: f64| -> Option<(f64, f64)> {
                 let (sx, sy) = pixel_to_crs.forward(col, row);
                 let (lon, lat) = self.to_lonlat_deg(sx, sy);
-                if lon.is_finite() && lat.is_finite() {
-                    Some((lon, lat))
-                } else {
-                    None
+                if !lon.is_finite() || !lat.is_finite() {
+                    return None;
                 }
+                let (tx, ty) = match tms {
+                    ZoomTms::WebMercator => lonlat_deg_to_mercator(lon, lat),
+                    ZoomTms::WorldCrs84 => (lon, lat),
+                };
+                (tx.is_finite() && ty.is_finite()).then_some((tx, ty))
             };
 
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut all_ok = true;
-            let mut crosses_antimeridian = false;
-            let mut max_abs_lat = 0.0_f64;
+            let mut acc = walk_edge_bounds(wf, hf, 20, half_world, project);
+            let ul = project(0.0, 0.0);
+            let lr = project(wf, hf);
 
-            for edge in 0..4 {
-                let mut prev_lon: Option<f64> = None;
-                for i in 0..=20 {
-                    let t = i as f64 / 20.0;
-                    let (col, row) = match edge {
-                        0 => (t * wf, 0.0),
-                        1 => (t * wf, hf),
-                        2 => (0.0, t * hf),
-                        _ => (wf, t * hf),
-                    };
-                    if let Some((lon, lat)) = to_ll(col, row) {
-                        if let Some(pl) = prev_lon
-                            && (lon - pl).abs() > 180.0 {
-                                crosses_antimeridian = true;
-                            }
-                        prev_lon = Some(lon);
-                        max_abs_lat = max_abs_lat.max(lat.abs());
-                        min_x = min_x.min(lon);
-                        max_x = max_x.max(lon);
-                        min_y = min_y.min(lat);
-                        max_y = max_y.max(lat);
-                    } else {
-                        all_ok = false;
+            // Near poles (>80°) in WorldCRS84, fall back to cos(lat)-scaled local Jacobian
+            // to avoid the 1/cos(lat) longitude blow-up.
+            let lat_ok = tms != ZoomTms::WorldCrs84
+                || (acc.is_valid() && acc.min_y.abs().max(acc.max_y.abs()) < 80.0);
+
+            if lat_ok
+                && let Some(diag) =
+                    warped_diagonal_res(&acc, ul, lr, wf, hf, half_world, warped_min_res)
+            {
+                diag
+            } else {
+                // For WebMercator, check if a pole lies inside the raster (e.g. Antarctic
+                // EPSG:3031 or Arctic UPS) and match GDAL's warped-extent diagonal resolution.
+                let mut pole_res = None;
+                if tms == ZoomTms::WebMercator {
+                    let (north, south) = self.poles_inside_raster(pixel_to_crs, wf, hf, false);
+                    if north || south {
+                        acc.min_x = -ORIGIN_SHIFT;
+                        acc.max_x = ORIGIN_SHIFT;
+                        if north {
+                            acc.max_y = ORIGIN_SHIFT;
+                        }
+                        if south {
+                            acc.min_y = -ORIGIN_SHIFT;
+                        }
+                        if acc.is_valid() {
+                            let span_x = (acc.max_x - acc.min_x).max(1.0);
+                            let span_y = (acc.max_y - acc.min_y).max(1.0);
+                            let res = span_x.hypot(span_y) / wf.hypot(hf);
+                            let ww = (span_x / res + 0.5).floor().max(1.0);
+                            let wh = (span_y / res + 0.5).floor().max(1.0);
+                            pole_res = Some((res, ww, wh));
+                        }
                     }
                 }
-            }
 
-            let ul = to_ll(0.0, 0.0);
-            let lr = to_ll(wf, hf);
-            // Use warped diagonal resolution for mid-latitude rasters; near poles (>80°)
-            // or across the antimeridian, fall back to the cos(lat)-scaled local Jacobian
-            // to avoid the 1/cos(lat) longitude blow-up.
-            if all_ok
-                && !crosses_antimeridian
-                && max_abs_lat < 80.0
-                && let (Some((ux, uy)), Some((lx, ly))) = (ul, lr)
-                && (lx - ux).abs() < 180.0
-                && (lx - ux).hypot(ly - uy) > 1e-8
-            {
-                let res = (lx - ux).hypot(ly - uy) / wf.hypot(hf);
-                let ww = ((max_x - min_x) / res + 0.5).floor().max(1.0);
-                let wh = ((max_y - min_y) / res + 0.5).floor().max(1.0);
-                (res, ww, wh)
-            } else {
-                let cx = wf * 0.5;
-                let cy = hf * 0.5;
-                let step_px = (wf.min(hf) * 0.01).clamp(1.0, 64.0);
-                let px_deg = if let (Some((lon0, lat0)), Some((lonx, latx)), Some((lony, laty))) = (
-                    to_ll(cx, cy),
-                    to_ll(cx + step_px, cy),
-                    to_ll(cx, cy + step_px),
-                ) {
-                    let wrap_dlon = |d: f64| -> f64 {
-                        if d > 180.0 {
-                            d - 360.0
-                        } else if d < -180.0 {
-                            d + 360.0
-                        } else {
-                            d
-                        }
-                    };
-                    let cos_lat = lat0.to_radians().cos().abs();
-                    let dx = (wrap_dlon(lonx - lon0) * cos_lat).hypot(latx - lat0) / step_px;
-                    let dy = (wrap_dlon(lony - lon0) * cos_lat).hypot(laty - lat0) / step_px;
-                    let local = dx.max(dy);
-                    if local.is_finite() && local > 1e-8 {
-                        local
-                    } else {
-                        let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
-                        (n - s).abs().max((e - w).abs() * cos_lat).max(1e-6) / wf.max(hf)
-                    }
+                if let Some(pr) = pole_res {
+                    pr
                 } else {
-                    let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
-                    (e - w).abs().max((n - s).abs()).max(1e-6) / wf.max(hf)
-                };
-                (px_deg, wf, hf)
+                    // Safe fallback for antimeridian-crossing / polar CRS84 / partially
+                    // out-of-domain rasters: local 1-pixel Jacobian at the raster center.
+                    let cx = wf * 0.5;
+                    let cy = hf * 0.5;
+                    let step_px = (wf.min(hf) * 0.01).clamp(1.0, 64.0);
+                    let px_res = if let (Some((x0, y0)), Some((xx, yx)), Some((xy, yy))) = (
+                        project(cx, cy),
+                        project(cx + step_px, cy),
+                        project(cx, cy + step_px),
+                    ) {
+                        let wrap_dx = |d: f64| -> f64 {
+                            if d > half_world {
+                                d - 2.0 * half_world
+                            } else if d < -half_world {
+                                d + 2.0 * half_world
+                            } else {
+                                d
+                            }
+                        };
+                        let x_scale = match tms {
+                            ZoomTms::WebMercator => 1.0,
+                            ZoomTms::WorldCrs84 => y0.to_radians().cos().abs(),
+                        };
+                        let dx = (wrap_dx(xx - x0) * x_scale).hypot(yx - y0) / step_px;
+                        let dy = (wrap_dx(xy - x0) * x_scale).hypot(yy - y0) / step_px;
+                        let local = dx.max(dy);
+                        if local.is_finite() && local > warped_min_res {
+                            local
+                        } else {
+                            self.bounds_fallback_res(
+                                pixel_to_crs,
+                                width,
+                                height,
+                                wf,
+                                hf,
+                                tms,
+                                x_scale,
+                            )
+                        }
+                    } else {
+                        self.bounds_fallback_res(pixel_to_crs, width, height, wf, hf, tms, 1.0)
+                    };
+                    (px_res, wf, hf)
+                }
             }
         };
 
-        let ov_level = max_overview_level(warp_w, warp_h, 256.0);
-        let maxzoom = zoom_for_res(res, CELL0_CRS84, MAX_Z_CRS84);
-        let minzoom = zoom_for_res(res * f64::from(1u32 << ov_level), CELL0_CRS84, MAX_Z_CRS84)
-            .min(maxzoom);
-        (minzoom, maxzoom)
+        zoom_range_from_res(res, warp_w, warp_h, cell0, max_z)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bounds_fallback_res(
+        &self,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        wf: f64,
+        hf: f64,
+        tms: ZoomTms,
+        x_scale: f64,
+    ) -> f64 {
+        let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
+        let (span_x, span_y, floor) = match tms {
+            ZoomTms::WebMercator => {
+                let (a0, b0) = lonlat_deg_to_mercator(w, s);
+                let (a1, b1) = lonlat_deg_to_mercator(e, n);
+                ((a1 - a0).abs(), (b1 - b0).abs(), 1.0)
+            }
+            ZoomTms::WorldCrs84 => ((e - w).abs() * x_scale, (n - s).abs(), 1e-6),
+        };
+        span_x.max(span_y).max(floor) / wf.max(hf)
     }
 }
 
-/// Maximum virtual overview level whose smallest dimension stays above `minsize` pixels,
-/// matching `rio_tiler.io.base.get_maximum_overview_level`.
-#[inline]
-pub(crate) fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
-    let mut level = 0u32;
-    while level < 30 && (width.min(height) / f64::from(1u32 << level)).floor() > minsize {
-        level += 1;
-    }
-    level
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZoomTms {
+    WebMercator,
+    WorldCrs84,
 }
 
-/// Closest TMS zoom level for a target pixel resolution `res` in TMS units, matching
-/// GDAL's COG driver and `morecantile.TileMatrixSet.zoom_for_res(..., zoom_level_strategy="auto")`.
-#[inline]
-pub(crate) fn zoom_for_res(res: f64, cell0: f64, max_z: u8) -> u8 {
-    if !res.is_finite() || res <= 0.0 {
-        return max_z;
-    }
-    let cell = |z: u8| cell0 / (1u64 << z) as f64;
-    let mut zoom = 0u8;
-    for z in 0..=max_z {
-        zoom = z;
-        let cz = cell(z);
-        if res > cz || (res - cz).abs() / cz <= 1e-8 {
-            break;
+impl EpsgDef {
+    pub fn to_model(&self) -> CrsModel {
+        let ellip = Ellipsoid::new(self.a, self.rf);
+        let unit = unit_metres(self.unit);
+        let p = &self.p;
+        match self.method {
+            Method::Tm => {
+                let mut m = TransverseMercator::new(ellip, p[1], p[0], p[2], p[3], p[4]);
+                m.unit = unit;
+                CrsModel::TransverseMercator(m)
+            }
+            Method::Lcc2sp => {
+                let mut m = LambertConformalConic::new_2sp(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
+                m.unit = unit;
+                CrsModel::LambertConformalConic(m)
+            }
+            Method::Lcc1sp => {
+                let mut m = LambertConformalConic::new_1sp(ellip, p[0], p[1], p[2], p[3], p[4]);
+                m.unit = unit;
+                CrsModel::LambertConformalConic(m)
+            }
+            Method::Albers => {
+                let mut m = AlbersEqualArea::new(ellip, p[0], p[1], p[2], p[3], p[4], p[5]);
+                m.unit = unit;
+                CrsModel::Albers(m)
+            }
+            Method::PolarTs => {
+                let mut m = PolarStereographic::new(ellip, p[0], p[1], p[2], p[3]);
+                m.unit = unit;
+                CrsModel::PolarStereographic(m)
+            }
+            Method::PolarK => {
+                let mut m =
+                    PolarStereographic::new_pole_scale(ellip, p[0] < 0.0, p[1], p[2], p[3], p[4]);
+                m.unit = unit;
+                CrsModel::PolarStereographic(m)
+            }
+            Method::Laea => {
+                let mut m = LambertAzimuthalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
+                m.unit = unit;
+                CrsModel::Laea(m)
+            }
+            Method::Sinusoidal => {
+                let mut m = Sinusoidal::new(ellip, p[0], p[1], p[2]);
+                m.unit = unit;
+                CrsModel::Sinusoidal(m)
+            }
+            Method::Cea => {
+                let mut m = CylindricalEqualArea::new(ellip, p[0], p[1], p[2], p[3]);
+                m.unit = unit;
+                CrsModel::CylindricalEqualArea(m)
+            }
+            Method::EqualEarth => {
+                let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
+                m.unit = unit;
+                CrsModel::EqualEarth(m)
+            }
+            Method::OmercA | Method::OmercB => {
+                let no_uoff = matches!(self.method, Method::OmercA);
+                let mut m = HotineObliqueMercator::new(
+                    ellip, p[0], p[1], p[2], p[3], p[4], p[5], p[6], no_uoff,
+                );
+                m.unit = unit;
+                CrsModel::HotineObliqueMercator(m)
+            }
         }
     }
-    let cz = cell(zoom);
-    if zoom > 0 && (res - cz).abs() / cz > 1e-8 && (cell(zoom - 1) / res) < (res / cz) {
-        zoom -= 1;
-    }
-    zoom
 }
 
 /// WGS84 ellipsoidal World Mercator (`EPSG:3395`) forward `(lon_deg, lat_deg) -> (x, y)`.
@@ -1658,6 +1837,100 @@ fn world_mercator_inverse(x: f64, y: f64) -> (f64, f64) {
         phi = next;
     }
     (lon_deg, phi.to_degrees())
+}
+
+/// Fast-path recognition of WGS84 UTM zones (`EPSG:32601..=32660` North, `32701..=32760` South).
+fn utm_wgs84_epsg(tm: &TransverseMercator) -> Option<u16> {
+    if (tm.unit - 1.0).abs() > 1e-12
+        || (tm.k0 - 0.9996).abs() > 1e-12
+        || tm.m0.abs() > 1e-9
+        || (tm.false_easting - 500_000.0).abs() > 1e-6
+    {
+        return None;
+    }
+    let is_south = if tm.false_northing.abs() < 1e-6 {
+        false
+    } else if (tm.false_northing - 10_000_000.0).abs() < 1e-6 {
+        true
+    } else {
+        return None;
+    };
+    let n = Ellipsoid::WGS84.f / (2.0 - Ellipsoid::WGS84.f);
+    let n2 = n * n;
+    let wgs84_rect_a = (Ellipsoid::WGS84.a / (1.0 + n)) * (1.0 + n2 / 4.0 + (n2 * n2) / 64.0);
+    if (tm.e - Ellipsoid::WGS84.e).abs() > 1e-12 || (tm.rect_a - wgs84_rect_a).abs() > 1e-4 {
+        return None;
+    }
+    let lon0_deg = tm.lon0.to_degrees();
+    let zone_f = (lon0_deg + 183.0) / 6.0;
+    let zone = zone_f.round();
+    if (zone_f - zone).abs() < 1e-9 && (1.0..=60.0).contains(&zone) {
+        let z = zone as u16;
+        Some(if is_south { 32700 + z } else { 32600 + z })
+    } else {
+        None
+    }
+}
+
+/// Reverse-lookup a projected `CrsModel` in the built-in 3,285-entry EPSG table.
+fn lookup_epsg_table(model: &CrsModel) -> Option<u16> {
+    use crate::epsg_table::EPSG_TABLE;
+    let model_unit = model.linear_unit_metres();
+    for def in EPSG_TABLE {
+        let method_matches = matches!(
+            (model, def.method),
+            (CrsModel::TransverseMercator(_), Method::Tm)
+                | (
+                    CrsModel::LambertConformalConic(_),
+                    Method::Lcc2sp | Method::Lcc1sp
+                )
+                | (CrsModel::Albers(_), Method::Albers)
+                | (
+                    CrsModel::PolarStereographic(_),
+                    Method::PolarTs | Method::PolarK
+                )
+                | (CrsModel::Laea(_), Method::Laea)
+                | (CrsModel::Sinusoidal(_), Method::Sinusoidal)
+                | (CrsModel::CylindricalEqualArea(_), Method::Cea)
+                | (CrsModel::EqualEarth(_), Method::EqualEarth)
+                | (
+                    CrsModel::HotineObliqueMercator(_),
+                    Method::OmercA | Method::OmercB
+                )
+        );
+        if !method_matches {
+            continue;
+        }
+        if (unit_metres(def.unit) - model_unit).abs() > 1e-12 {
+            continue;
+        }
+        if def.to_model() == *model {
+            return Some(def.code);
+        }
+    }
+    None
+}
+
+/// Reverse-lookup well-known special projected and datum-shifted EPSG codes.
+fn lookup_special_epsg(model: &CrsModel) -> Option<u16> {
+    const SPECIAL_PROJECTED: &[u16] = &[
+        4087, 3832, 3994, 27700, 28992, 2056, 21781, 5514, 5513, 3168, 29702,
+    ];
+    const SPECIAL_GEOGRAPHIC: &[u16] = &[4277, 4289, 4150, 4267];
+    for &code in SPECIAL_PROJECTED {
+        if well_known_special_projected_epsg(code).as_ref() == Some(model) {
+            return Some(code);
+        }
+    }
+    for code in 26701..=26723 {
+        if well_known_special_projected_epsg(code).as_ref() == Some(model) {
+            return Some(code);
+        }
+    }
+    SPECIAL_GEOGRAPHIC
+        .iter()
+        .copied()
+        .find(|&code| well_known_special_geographic_epsg(code).as_ref() == Some(model))
 }
 
 #[cfg(test)]

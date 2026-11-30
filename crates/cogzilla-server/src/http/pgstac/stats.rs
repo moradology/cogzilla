@@ -1,0 +1,140 @@
+use bytes::Bytes;
+use cogzilla_pgstac::{Lookup, PgStac};
+use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
+use cogzilla_pgstac::search_meta::bbox_polygon;
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use super::BandAlgorithmParseExt;
+use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, rings_on_grid};
+use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
+use crate::engine::EngineError;
+use crate::http::Resp;
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
+use crate::http::pgstac::search::collect_named_scenes;
+use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
+use crate::http::query::ParsedQuery;
+use crate::stats::PolygonMask;
+use hyper::StatusCode;
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use serde_json::Value;
+use cogzilla_pgstac::mosaic_meta::{build_statistics_feature, build_statistics_response};
+use cogzilla_pgstac::query_params::parse_raw_stats_params;
+
+pub(super) fn stats_options(pairs: &[(String, String)]) -> Result<(StatsOptions, usize), Resp> {
+    let raw = parse_raw_stats_params(pairs).map_err(param_error)?;
+    let mut opts = StatsOptions { categorical: raw.categorical, categories: raw.categories, ..StatsOptions::default() };
+    if !raw.percentiles.is_empty() { opts.percentiles = raw.percentiles; }
+    if let Some(v) = raw.histogram_bins_raw.as_deref() {
+        opts.bins = match crate::http::query::parse_histogram_bins_spec(v, 65_536, usize::MAX, false) {
+            Ok(crate::http::query::HistogramBinsSpec::Count(n)) => Bins::Count(n),
+            Ok(crate::http::query::HistogramBinsSpec::Edges(edges)) => Bins::Edges(edges),
+            Err(_) => return Err(invalid_param("query", "histogram_bins", r"String should match pattern '^\d+(,\d+)*$'")),
+        };
+    }
+    if let Some(v) = raw.histogram_range_raw.as_deref() {
+        opts.range = Some(crate::http::query::parse_histogram_range_strict(v, true)
+            .map_err(|_| invalid_param("query", "histogram_range", "Input should be two numbers, the lower one first"))?);
+    }
+    Ok((opts, raw.cover_scale))
+}
+
+struct StatsRequest<'a> {
+    pub(super) query: MosaicQuery,
+    pub(super) size: PartSize,
+    pub(super) opts: StatsOptions,
+    pub(super) cover_scale: usize,
+    pub(super) expression: Option<&'a str>,
+    pub(super) unscale: bool,
+    pub(super) nodata: Option<f32>,
+    pub(super) mercator: bool,
+    pub(super) single: bool,
+    pub(super) algorithm: Option<BandAlgorithm>,
+}
+
+async fn feature_statistics(
+    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, feature: &Value, req: &StatsRequest<'_>,
+) -> Result<Option<(Value, Vec<String>)>, Resp> {
+    let (mask, bbox) = PolygonMask::from_geojson(&polygons_of_collection(feature)).map_err(|e| engine_error(&e.into()))?;
+    let names: Vec<String> = req.query.assets.iter().map(|a| a.name.clone()).collect();
+    let lookup = if req.query.lookup == Lookup::Lean { Lookup::Lean } else { Lookup::Reference };
+    let sampled = if req.mercator { None } else { part_grid(req.size, bbox) };
+    let search_box = bbox_polygon(bbox);
+    let on_grid = |lon: f64, lat: f64| if req.mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) };
+    let ((w, s), (e, n)) = (on_grid(bbox[0], bbox[1]), on_grid(bbox[2], bbox[3]));
+    let bbox = [w, s, e, n];
+    if bbox.iter().any(|c| !c.is_finite()) {
+        return Err(detail(StatusCode::BAD_REQUEST, "the feature reaches past the edge of Web Mercator, 85.05 degrees north or south"));
+    }
+    let items = pixel_items(ctx, pg, &search_box, hash, req.query.limits, &names, sampled, lookup).await.map_err(|e| db_error(&e))?;
+    if items.is_empty() { return Ok(None); }
+    let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
+    let engine = ctx.engine;
+    let computed: Result<Option<(Value, Vec<String>)>, EngineError> = async {
+        let params = StatsPlanesParams {
+            assets: &req.query.assets, asset_as_band: req.query.asset_as_band, resampling: req.query.resampling,
+            reproject: req.query.reproject, selection: req.query.selection, quality_expr: req.query.quality_expr.as_deref(),
+            size: req.size, bbox, mercator: req.mercator, expression: req.expression, single: req.single,
+            algorithm: req.algorithm.as_ref(), unscale: req.unscale, nodata: req.nodata, cover_scale: req.cover_scale,
+        };
+        let Some(planes) = compute_feature_stats_planes(&engine.tiler, scenes, &mask, &params, burn_polygon_counts).await? else {
+            return Ok(None);
+        };
+        let (width, height) = (planes.width, planes.height);
+        let rings = rings_on_grid(&mask, planes.bounds, (width, height), req.mercator);
+        let (opts, cover_scale, single) = (req.opts.clone(), req.cover_scale, req.single);
+        let stats = engine.store.run_heavy_cpu(move || {
+            compute_band_statistics_from_planes(planes.canvas, &planes.descriptions, &rings, width, height, &opts, cover_scale, single)
+                .map_err(EngineError::BadRequest)
+        }).await??;
+        Ok(Some((stats, planes.used)))
+    }.await;
+    computed.map_err(|e| engine_error(&e))
+}
+
+pub(super) async fn mosaic_statistics(
+    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, body: Option<&Bytes>,
+    as_posted: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
+) -> Resp {
+    let res: Result<Resp, Resp> = async {
+        const OWN: [&str; 10] = ["width", "height", "categorical", "c", "p", "histogram_bins", "histogram_range", "cover_scale", "colormap", "colormap_name"];
+        pq.errors.retain(|e| !error_parameter(e).is_some_and(|name| OWN.contains(&name)));
+        let uncoloured: Vec<_> = pairs.iter().filter(|(k, _)| !matches!(k.as_str(), "colormap" | "colormap_name")).cloned().collect();
+        let query = check_mosaic_query(&pq, &uncoloured)?;
+        check_coord_crs(&pq, pairs)?;
+        let mercator = drawn_in_mercator(pairs, false)?;
+        let mut algorithm = None;
+        let index_math = match query_value(pairs, "algorithm").map(str::to_ascii_lowercase).as_deref() {
+            None => None,
+            Some("normalizedindex") if query_value(pairs, "expression").is_none() => Some("(b2 - b1) / (b2 + b1)"),
+            Some(name) => match BandAlgorithm::parse(name, query_value(pairs, "algorithm_params")) {
+                Ok(Some(a)) => { algorithm = Some(a); None }
+                Ok(None) => return Err(detail(StatusCode::BAD_REQUEST, format!("algorithm '{name}' is not supported on statistics routes (normalizedIndex is not with `expression`)"))),
+                Err(msg) => return Err(detail(StatusCode::BAD_REQUEST, msg)),
+            },
+        };
+        let size = part_size_from_query(pairs)?;
+        let (opts, cover_scale) = stats_options(pairs)?;
+        let (features, single) = parse_feature_or_fc_capped(
+            body.map(Bytes::as_ref),
+            crate::http::request_helpers::max_statistics_features(),
+        )
+        .map_err(param_error)?;
+        crate::http::request_helpers::check_feature_collection_len(features.len())
+            .map_err(|e| engine_error(&e))?;
+        let req = StatsRequest {
+            query, size, opts, cover_scale,
+            expression: index_math.or_else(|| query_value(pairs, "expression")),
+            single: index_math.is_some() || algorithm.as_ref().is_some_and(BandAlgorithm::float32),
+            algorithm, unscale: pq.unscale, nodata: pq.nodata.map(|v| v as f32), mercator,
+        };
+        let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
+        let mut out = Vec::with_capacity(features.len());
+        for (nth, feature) in features.iter().enumerate() {
+            let Some((stats, used)) = feature_statistics(ctx, pg, hash, feature, &req).await? else { return Ok(no_content()); };
+            out.push(build_statistics_feature(feature, posted.get(nth), stats, ctx.only.is_none().then_some(used), true));
+        }
+        let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));
+        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"));
+        Ok(resp)
+    }.await;
+    match res { Ok(r) | Err(r) => r }
+}

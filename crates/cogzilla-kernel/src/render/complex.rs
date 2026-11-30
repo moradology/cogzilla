@@ -143,10 +143,10 @@ fn eval_footprint_pair(
     let sy = f64::from(scale_y).abs().max(1e-6);
     let cx = f64::from(u) + 0.5;
     let cy = f64::from(v) + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w));
-    let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w));
-    let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h));
-    let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h));
+    let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
+    let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
+    let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
+    let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
         return (f32::NAN, f32::NAN);
     }
@@ -408,10 +408,10 @@ pub fn sample_complex_general_scaled(
         let sy = f64::from(scale_y).abs().max(1e-6);
         let cx = f64::from(u) + 0.5;
         let cy = f64::from(v) + 0.5;
-        let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w));
-        let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w));
-        let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h));
-        let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h));
+        let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
+        let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
+        let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
+        let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
         if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
             return f32::NAN;
         }
@@ -531,13 +531,18 @@ pub fn eval_coherence_plane(
     out_h: usize,
     halo: usize,
 ) -> Vec<f32> {
-    let pw = out_w + 2 * halo;
-    let ph = out_h + 2 * halo;
-    let npad = pw * ph;
-    let nout = out_w * out_h;
-    assert!(
-        re1.len() >= npad && im1.len() >= npad && re2.len() >= npad && im2.len() >= npad
-    );
+    let Some(nout) = out_w.checked_mul(out_h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    let Some((pw, _ph, npad)) = super::checked_halo_dims(out_w, out_h, halo) else {
+        return vec![f32::NAN; nout];
+    };
+    if re1.len() < npad || im1.len() < npad || re2.len() < npad || im2.len() < npad {
+        return vec![f32::NAN; nout];
+    }
     let mut c_re = vec![0.0f64; npad];
     let mut c_im = vec![0.0f64; npad];
     let mut p1 = vec![0.0f64; npad];
@@ -594,7 +599,7 @@ pub fn render_complex_tile<const N: usize>(
     style: &SingleBandStyle,
     complex_mode: ComplexMode,
 ) -> Bytes {
-    if src.all_nodata {
+    if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let (sx, sy) = coord_plan_scale(plan);
@@ -626,7 +631,7 @@ pub fn render_complex_coherence_tile<const N: usize>(
     window: u8,
     style: &SingleBandStyle,
 ) -> Bytes {
-    if src1.all_nodata || src2.all_nodata {
+    if src1.all_nodata() || src2.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let w = window.clamp(3, 15);

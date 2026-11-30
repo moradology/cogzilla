@@ -1,0 +1,2274 @@
+//! [`MosaicReader<S, C>`] and 2..=4-window [`MosaicDiffReader<S, C>`] implementing [`DatasetReader`].
+
+use std::sync::Arc;
+
+use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
+use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_tms::GeoBox;
+use futures_util::future::try_join_all;
+
+use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::block_store::CogBlockStore;
+use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
+use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
+use crate::cog_reader::{
+    CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
+};
+use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
+use crate::error::TilerError;
+use crate::mosaic::engine::{
+    MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, composite_rgba_first, is_skippable_scene_error,
+    on_one_grid,
+};
+use crate::mosaic::gpu::FoldGpuExt;
+use crate::plan::{
+    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+};
+use crate::reader::{DatasetReader, geobox_geotiff_epsg, render_via_read};
+use crate::stac::item::{
+    EpochFootprintMode, MAX_STAC_EPOCHS, inspect_temporal_window_expr, rewrite_temporal_window_expr,
+};
+use crate::stac::multi_asset::{eval_expr_on_planes, render_mixed_grid_bbox_with_ortho};
+
+/// Query & compositing configuration for [`MosaicReader`].
+#[derive(Debug, Clone)]
+pub struct MosaicQuery {
+    /// Optional CQL2 filter expression forwarded to the scene catalog (default: `None`).
+    pub cql2_filter: Option<String>,
+    /// Optional CQL2 filter encoding language, e.g. `"cql2-text"` or `"cql2-json"`
+    /// (default: `None`).
+    pub cql2_filter_lang: Option<String>,
+    /// Optional RFC 3339 timestamp or `"start/end"` interval filter (default: `None`).
+    pub datetime: Option<String>,
+    /// STAC collection IDs to restrict scene queries to; empty queries all collections
+    /// (default: empty).
+    pub collections: Vec<String>,
+    /// Ordered STAC asset keys to stack per scene; empty uses each scene's primary asset
+    /// (default: empty).
+    pub assets: Vec<String>,
+    /// Per-pixel compositing reducer across overlapping scenes (default: [`Selection::First`]).
+    pub pixel_selection: Selection,
+    /// Optional band-math quality scoring expression used by `Selection::QualityHigh` and
+    /// `Selection::QualityLow` (default: `None`).
+    pub quality_expr: Option<String>,
+    /// Optional upper bound on catalog items scanned per spatial query (default: `None`).
+    pub scan_limit: Option<usize>,
+    /// Optional override for catalog datetime ordering: `Some(true)` sorts newest-first,
+    /// `Some(false)` disables datetime sorting, and `None` uses the catalog default
+    /// (default: `None`).
+    pub sort_by_datetime: Option<bool>,
+    /// Maximum number of resolved scenes evaluated per tile or bounding-box request
+    /// (default: `64`).
+    pub max_scenes: usize,
+    /// When `true`, skip non-fatal per-asset I/O or decode errors and continue compositing
+    /// remaining scenes (default: `true`).
+    pub tolerate_asset_failure: bool,
+    /// Memory ceiling in bytes for pixel-selection fold buffers
+    /// (default: `256 * 1024 * 1024`, i.e. 256 MiB).
+    pub max_fold_bytes: usize,
+}
+
+impl Default for MosaicQuery {
+    fn default() -> Self {
+        Self {
+            cql2_filter: None,
+            cql2_filter_lang: None,
+            datetime: None,
+            collections: Vec::new(),
+            assets: Vec::new(),
+            pixel_selection: Selection::First,
+            quality_expr: None,
+            scan_limit: None,
+            sort_by_datetime: None,
+            max_scenes: 64,
+            tolerate_asset_failure: true,
+            max_fold_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// Result of a fast-path [`MosaicReader::try_render_fast_scenes`] call, including any failed
+/// asset URLs for HTTP `X-Failed-Assets` reporting.
+#[derive(Debug, Clone)]
+pub struct MosaicRenderReport {
+    /// Encoded tile payload, MIME content type, and execution path.
+    pub output: EncodedOutput,
+    /// Asset URLs that encountered non-fatal errors and were skipped during compositing.
+    pub failed_assets: Vec<String>,
+}
+
+/// Per-scene point sample returned by [`MosaicReader::point_assets`] (for TiTiler
+/// `/mosaicjson/point/{lon},{lat}` parity).
+#[derive(Debug, Clone)]
+pub struct MosaicAssetPoint {
+    /// Scene identifier (STAC item ID, or joined asset href when ID is absent).
+    pub name: String,
+    /// Sampled value per band in 1-based band order; `None` indicates nodata or masked pixels.
+    pub values: Vec<Option<f64>>,
+    /// Band names aligned 1-to-1 with `values` (e.g. `"b1"`, `"b2"`).
+    pub band_names: Vec<String>,
+    /// Band or asset descriptions aligned 1-to-1 with `values`.
+    pub band_descriptions: Vec<String>,
+}
+
+/// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a
+/// [`MosaicQuery`], supporting `MOSAIC_SCENES_AHEAD` short-circuiting, full `Fold` stack reducers
+/// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Percentile`, `Medoid`, `Iqr`,
+/// `Count`, `LastBand*`, `QualityHigh`/`QualityLow`), and GPU compositing via [`FoldGpuExt`].
+pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    /// Shared tiler context providing block store, caches, and optional GPU backend.
+    pub ctx: Arc<TilerContext<S>>,
+    /// Spatial scene catalog queried for intersecting assets.
+    pub catalog: Arc<C>,
+    /// Filtering, asset selection, and pixel-compositing parameters.
+    pub query: MosaicQuery,
+    /// Optional explicit WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds overriding
+    /// catalog-derived bounds.
+    pub bounds_wgs84: Option<[f64; 4]>,
+    /// Minimum WebMercator XYZ tile zoom level reported by [`DatasetReader::info`].
+    pub minzoom: u8,
+    /// Maximum WebMercator XYZ tile zoom level reported by [`DatasetReader::info`].
+    pub maxzoom: u8,
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicReader<S, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicReader")
+            .field("query", &self.query)
+            .field("bounds_wgs84", &self.bounds_wgs84)
+            .field("minzoom", &self.minzoom)
+            .field("maxzoom", &self.maxzoom)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
+    /// Create a [`MosaicReader`] deriving its initial zoom range from `catalog`.
+    pub fn new(ctx: Arc<TilerContext<S>>, catalog: Arc<C>, query: MosaicQuery) -> Self {
+        let minzoom = catalog.minzoom();
+        let maxzoom = catalog.maxzoom();
+        Self {
+            ctx,
+            catalog,
+            query,
+            bounds_wgs84: None,
+            minzoom,
+            maxzoom,
+        }
+    }
+
+    /// Override the WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds reported by
+    /// [`DatasetReader::info`].
+    pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
+        self.bounds_wgs84 = Some(bounds);
+        self
+    }
+
+    /// Override the `[minzoom, maxzoom]` WebMercator XYZ zoom range reported by
+    /// [`DatasetReader::info`].
+    pub fn with_zoom_range(mut self, minzoom: u8, maxzoom: u8) -> Self {
+        self.minzoom = minzoom;
+        self.maxzoom = maxzoom;
+        self
+    }
+
+    async fn read_scene_planes(
+        ctx: &Arc<TilerContext<S>>,
+        hrefs: &[String],
+        geobox: &GeoBox,
+        base_opts: &ReadOpts,
+    ) -> Result<(Vec<f32>, usize, SampleType), TilerError> {
+        let w = geobox.width as usize;
+        let h = geobox.height as usize;
+        let n = w * h;
+
+        if hrefs.len() == 1 {
+            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0]).await?;
+            let st = reader.info().sample_type;
+            let buf = reader.read(geobox, base_opts).await?;
+            let nb = buf.bands().max(1);
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut flat = Vec::with_capacity(nb * n);
+            for b in 0..nb {
+                let mut p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
+                for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                    if a == 0 {
+                        *v = f32::NAN;
+                    }
+                }
+                flat.extend_from_slice(&p);
+            }
+            return Ok((flat, nb, st));
+        }
+
+        // Multi-asset scene: open each asset concurrently and stack band 1 of each.
+        let single_opts = ReadOpts {
+            bands: BandSelection::Indices(vec![1]),
+            ..base_opts.clone()
+        };
+        let futs = hrefs.iter().map(|uri| {
+            let ctx = Arc::clone(ctx);
+            let opts = single_opts.clone();
+            async move {
+                let reader = CogReader::open(ctx, uri).await?;
+                let st = reader.info().sample_type;
+                let buf = reader.read(geobox, &opts).await?;
+                Ok::<_, TilerError>((buf, st))
+            }
+        });
+        let bufs = try_join_all(futs).await?;
+        let nb = bufs.len();
+        let st = bufs
+            .first()
+            .map(|(_, s)| *s)
+            .unwrap_or(SampleType::Float32);
+        let mut flat = Vec::with_capacity(nb * n);
+        for (buf, _) in bufs {
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
+            for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                if a == 0 {
+                    *v = f32::NAN;
+                }
+            }
+            flat.extend_from_slice(&p);
+        }
+        Ok((flat, nb, st))
+    }
+
+    async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
+        let wgs = geobox.bounds_wgs84();
+        let bbox_3857 = wgs84_bbox_to_3857(wgs);
+        let grid = if self.query.pixel_selection == Selection::First {
+            cogzilla_raster::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
+        } else {
+            None
+        };
+        let cq = CatalogQuery {
+            bbox_3857,
+            grid,
+            assets: self.query.assets.clone(),
+            datetime: self.query.datetime.clone(),
+            collections: self.query.collections.clone(),
+            filter: self.query.cql2_filter.clone(),
+            filter_lang: self.query.cql2_filter_lang.clone(),
+            scan_limit: self.query.scan_limit,
+            sort_by_datetime: self.query.sort_by_datetime,
+        };
+        let scenes = self
+            .catalog
+            .query_scenes_3857_async(&cq)
+            .await
+            .map_err(catalog_err_to_tiler)?;
+
+        Ok(scenes
+            .iter()
+            .filter_map(|s| s.resolve_hrefs(&self.query.assets, true))
+            .take(self.query.max_scenes.max(1))
+            .collect())
+    }
+
+    async fn composite_geobox(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(RasterBuffer, usize, bool), TilerError> {
+        let w = geobox.width as usize;
+        let h = geobox.height as usize;
+        let n_px = w * h;
+        let scene_hrefs = self.catalog_scene_hrefs(geobox).await?;
+
+        // Separate expression post-processing from per-scene band reading.
+        let (scene_read_opts, post_exprs): (ReadOpts, Option<Vec<ExprProgram>>) = match &opts.bands
+        {
+            BandSelection::Expr(prog) => (
+                ReadOpts {
+                    bands: BandSelection::All,
+                    ..opts.clone()
+                },
+                Some(vec![prog.clone()]),
+            ),
+            BandSelection::ExprMulti(progs) => (
+                ReadOpts {
+                    bands: BandSelection::All,
+                    ..opts.clone()
+                },
+                Some(progs.clone()),
+            ),
+            _ => (opts.clone(), None),
+        };
+
+        let mut fold: Option<Fold<f32>> = None;
+        let mut taken = 0usize;
+        let mut scenes_evaluated = 0usize;
+        let mut sample_type = SampleType::Float32;
+        let method = self.query.pixel_selection;
+        let max_bytes = self.query.max_fold_bytes;
+
+        // Stream scenes in batches of `MOSAIC_SCENES_AHEAD` (starting with 1 for `First` so a
+        // single covering scene opens zero extra scenes!).
+        let mut idx = 0usize;
+        let mut batch_size = if method == Selection::First {
+            1usize
+        } else {
+            MOSAIC_SCENES_AHEAD
+        };
+        while idx < scene_hrefs.len() {
+            let end = (idx + batch_size).min(scene_hrefs.len());
+            let slice = &scene_hrefs[idx..end];
+            idx = end;
+            batch_size = (batch_size * 2).min(MOSAIC_SCENES_AHEAD);
+
+            let futs = slice.iter().map(|hrefs| {
+                let ctx = Arc::clone(&self.ctx);
+                let opts = scene_read_opts.clone();
+                async move {
+                    let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
+                    match res {
+                        Ok(v) => Ok(Some(v)),
+                        Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+            });
+            let batch_results = try_join_all(futs).await?;
+
+            let mut done = false;
+            for item in batch_results.into_iter().flatten() {
+                let (flat, nb, st) = item;
+                scenes_evaluated += 1;
+                let f = match fold.as_mut() {
+                    Some(f) => f,
+                    None => {
+                        sample_type = st;
+                        let integer = !opts.unscale
+                            && matches!(
+                                st,
+                                SampleType::Uint1
+                                    | SampleType::Uint4
+                                    | SampleType::Uint8
+                                    | SampleType::Uint12
+                                    | SampleType::Uint16
+                                    | SampleType::Uint32
+                                    | SampleType::Uint64
+                                    | SampleType::Int8
+                                    | SampleType::Int16
+                                    | SampleType::Int32
+                                    | SampleType::Int64
+                            );
+                        Fold::<f32>::check_working_limit(
+                            method,
+                            nb,
+                            n_px,
+                            max_bytes,
+                            "mosaic width/height or band count",
+                        )
+                        .map_err(catalog_err_to_tiler)?;
+                        let f = Fold::<f32>::new(method, nb, n_px, integer)
+                            .with_quality_expr(self.query.quality_expr.as_deref())
+                            .map_err(catalog_err_to_tiler)?;
+                        fold.insert(f)
+                    }
+                };
+                if flat.len() != f.bands() * n_px {
+                    continue;
+                }
+                taken += 1;
+                Fold::<f32>::check_held_limit(
+                    method,
+                    taken,
+                    f.bands(),
+                    n_px,
+                    max_bytes,
+                    "mosaic max_scenes or tile size",
+                )
+                .map_err(catalog_err_to_tiler)?;
+                f.add(flat.into_iter());
+                if f.is_done() {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+
+        let (selected, gpu_used): (Option<Selected<f32>>, bool) = match fold {
+            Some(f) => {
+                if let Some(gpu_sel) = f.try_gpu_composite(&self.ctx, geobox.width, geobox.height) {
+                    (Some(gpu_sel), true)
+                } else {
+                    (
+                        block_in_place_if_multithread(n_px >= 65_536, move || f.finish()),
+                        false,
+                    )
+                }
+            }
+            None => (None, false),
+        };
+
+        let (mut planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
+            Some(Selected { bands, values }) => {
+                let mut ps = Vec::with_capacity(bands);
+                let mut ms = Vec::with_capacity(bands);
+                for b in 0..bands {
+                    ps.push(values[b * n_px..(b + 1) * n_px].to_vec());
+                    ms.push(BandMeta {
+                        name: if method == Selection::Count {
+                            "count".to_string()
+                        } else {
+                            format!("b{}", b + 1)
+                        },
+                        source_sample_type: sample_type,
+                        ..Default::default()
+                    });
+                }
+                (ps, ms)
+            }
+            None => (
+                vec![vec![f32::NAN; n_px]],
+                vec![BandMeta {
+                    name: "b1".to_string(),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                }],
+            ),
+        };
+
+        if let Some(progs) = post_exprs {
+            let mut expr_planes = Vec::with_capacity(progs.len());
+            let mut expr_metas = Vec::with_capacity(progs.len());
+            for (ei, prog) in progs.iter().enumerate() {
+                let p = eval_expr_on_planes(prog, &planes, n_px)?;
+                expr_planes.push(p);
+                expr_metas.push(BandMeta {
+                    name: format!("expr{}", ei + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                });
+            }
+            planes = expr_planes;
+            metas = expr_metas;
+        }
+
+        let mut alpha = vec![255u8; n_px];
+        let mut all_valid = true;
+        for (i, a) in alpha.iter_mut().enumerate() {
+            if planes.iter().any(|p| !p[i].is_finite()) {
+                *a = 0;
+                all_valid = false;
+            }
+        }
+        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        let data = RasterPlanes::from_f32_planes(&refs);
+        Ok((
+            RasterBuffer {
+                geobox: geobox.clone(),
+                storage: RasterStorage::ContiguousChw {
+                    bands: planes.len(),
+                    data,
+                },
+                mask: if all_valid {
+                    RasterMask::AllValid
+                } else {
+                    RasterMask::AlphaU8(alpha)
+                },
+                band_meta: metas,
+            },
+            scenes_evaluated,
+            gpu_used,
+        ))
+    }
+
+    /// Read a [`RasterBuffer`] aligned to `geobox` and also return how many scenes were evaluated
+    /// (useful for verifying `Selection::First` short-circuiting).
+    pub async fn read_with_scene_count(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(RasterBuffer, usize), TilerError> {
+        let (buf, count, _) = self.composite_geobox(geobox, opts).await?;
+        Ok((buf, count))
+    }
+
+    /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`, preserving
+    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`,
+    /// `!return_mask`, and `X-Failed-Assets` reporting. Returns `Ok(None)` when the request
+    /// requires the general pixel-selection / bbox fold renderer.
+    pub async fn try_render_fast_scenes(
+        &self,
+        scenes: &[Vec<String>],
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        use cogzilla_kernel::OutputFormat;
+
+        if self.query.pixel_selection != Selection::First
+            || self.query.quality_expr.is_some()
+            || plan.ortho.is_explicitly_requested()
+        {
+            return Ok(None);
+        }
+        let fmt = match plan.format {
+            TilerOutputFormat::Raster(f) => f,
+            TilerOutputFormat::Auto => OutputFormat::Png,
+            _ => return Ok(None),
+        };
+        let fast_check = crate::plan::XyzFastPathCheck {
+            style: &plan.style,
+            format: fmt,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            tile_size: geobox.width,
+            has_buffer: plan.buffer_px != 0,
+            has_nodata_override: plan.nodata_override.is_some(),
+            has_custom_colormap: plan.custom_colormap.is_some(),
+            has_color_formula: plan.color_formula.is_some(),
+            return_mask: plan.return_mask,
+            mosaic_mode: true,
+        };
+        if !fast_check.can_use_fast_path() {
+            return Ok(None);
+        }
+        let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(geobox) else {
+            return Ok(None);
+        };
+
+        if scenes.is_empty() {
+            return Ok(Some(MosaicRenderReport {
+                output: EncodedOutput {
+                    bytes: cogzilla_kernel::empty_tile_bytes(
+                        geobox.width,
+                        fmt,
+                        plan.style.output_bands(),
+                    ),
+                    content_type: crate::encode::raster_content_type(fmt),
+                    path: RenderPath::FusedCpu,
+                },
+                failed_assets: Vec::new(),
+            }));
+        }
+
+        let needs_rgba_post = (plan.color_formula.is_some() || !plan.return_mask)
+            && !matches!(
+                fmt,
+                OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64
+            );
+        let dispatch = TileDispatch {
+            tile,
+            tile_size: geobox.width,
+            style: &plan.style,
+            resample: plan.resample,
+            format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
+            unscale: plan.unscale,
+        };
+        let (raw, failed_assets) = self
+            .ctx
+            .render_mosaic_scenes_style_with_report(scenes, dispatch)
+            .await?;
+        let bytes = if needs_rgba_post {
+            let dim = geobox.width as usize;
+            if let Some(cf) = plan.color_formula.as_ref() {
+                let mut buf = raw.to_vec();
+                cf.apply_buffer_in_place(&mut buf, 4);
+                crate::encode::encode_rgba_output(dim, dim, &buf, fmt, plan.return_mask)
+            } else {
+                crate::encode::encode_rgba_output(dim, dim, &raw, fmt, plan.return_mask)
+            }
+        } else {
+            raw
+        };
+        Ok(Some(MosaicRenderReport {
+            output: EncodedOutput {
+                bytes,
+                content_type: crate::encode::raster_content_type(fmt),
+                path: RenderPath::FusedCpu,
+            },
+            failed_assets,
+        }))
+    }
+
+    /// Sample each intersecting scene at `(lon, lat)` (with pre-computed WebMercator `(mx, my)`),
+    /// returning per-scene point values via [`CogReader::point`] (for TiTiler `/mosaicjson/point`
+    /// parity).
+    pub async fn point_assets(
+        &self,
+        lon: f64,
+        lat: f64,
+        mx: f64,
+        my: f64,
+        opts: &PointOpts,
+    ) -> Result<Vec<MosaicAssetPoint>, TilerError> {
+        let cq = CatalogQuery {
+            bbox_3857: [mx, my, mx, my],
+            grid: None,
+            assets: self.query.assets.clone(),
+            datetime: self.query.datetime.clone(),
+            collections: self.query.collections.clone(),
+            filter: self.query.cql2_filter.clone(),
+            filter_lang: self.query.cql2_filter_lang.clone(),
+            scan_limit: self.query.scan_limit,
+            sort_by_datetime: self.query.sort_by_datetime,
+        };
+        let scenes = self
+            .catalog
+            .query_scenes_3857_async(&cq)
+            .await
+            .map_err(catalog_err_to_tiler)?;
+
+        let mut out = Vec::new();
+        let mut opened_any = false;
+        let mut last_open_err: Option<TilerError> = None;
+
+        for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
+            let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
+                continue;
+            };
+            if hrefs.is_empty() {
+                continue;
+            }
+            if hrefs.len() == 1 {
+                let reader = match CogReader::open(Arc::clone(&self.ctx), &hrefs[0]).await {
+                    Ok(r) => {
+                        opened_any = true;
+                        r
+                    }
+                    Err(e) if e.is_fatal() => return Err(e),
+                    Err(TilerError::Io(io)) => {
+                        last_open_err = Some(crate::error::asset_fetch_error(&hrefs[0], io));
+                        continue;
+                    }
+                    Err(e) => {
+                        last_open_err = Some(e);
+                        continue;
+                    }
+                };
+                match reader.point(lon, lat, opts).await {
+                    Ok(pt) => {
+                        let band_descriptions = pt.band_names.clone();
+                        out.push(MosaicAssetPoint {
+                            name: scene_meta.id.unwrap_or_else(|| hrefs[0].clone()),
+                            values: pt.values,
+                            band_names: pt.band_names,
+                            band_descriptions,
+                        });
+                    }
+                    Err(TilerError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut combined_vals = Vec::with_capacity(hrefs.len());
+                let mut combined_names = Vec::with_capacity(hrefs.len());
+                let mut combined_descs = Vec::with_capacity(hrefs.len());
+                let mut skip_scene = false;
+                for (bi, href) in hrefs.iter().enumerate() {
+                    let reader = match CogReader::open(Arc::clone(&self.ctx), href).await {
+                        Ok(r) => {
+                            opened_any = true;
+                            r
+                        }
+                        Err(e) if e.is_fatal() => return Err(e),
+                        Err(TilerError::Io(io)) => {
+                            last_open_err = Some(crate::error::asset_fetch_error(href, io));
+                            skip_scene = true;
+                            break;
+                        }
+                        Err(e) => {
+                            last_open_err = Some(e);
+                            skip_scene = true;
+                            break;
+                        }
+                    };
+                    match reader.point(lon, lat, opts).await {
+                        Ok(pt) => {
+                            combined_vals.push(pt.values.first().copied().flatten());
+                            combined_names.push(format!("b{}", bi + 1));
+                            let desc = self
+                                .query
+                                .assets
+                                .get(bi)
+                                .cloned()
+                                .unwrap_or_else(|| format!("b{}", bi + 1));
+                            combined_descs.push(desc);
+                        }
+                        Err(TilerError::NotFound(_)) => {
+                            skip_scene = true;
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if skip_scene {
+                    continue;
+                }
+                out.push(MosaicAssetPoint {
+                    name: scene_meta.id.unwrap_or_else(|| hrefs.join(",")),
+                    values: combined_vals,
+                    band_names: combined_names,
+                    band_descriptions: combined_descs,
+                });
+            }
+        }
+        if out.is_empty() {
+            if !opened_any
+                && let Some(err) = last_open_err
+            {
+                return Err(err);
+            }
+            return Err(TilerError::NoContent);
+        }
+        Ok(out)
+    }
+
+    async fn render_first_selection_bbox(
+        &self,
+        target_geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<EncodedOutput, TilerError> {
+        if matches!(
+            plan.format,
+            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt
+        ) {
+            return Err(TilerError::BadRequest(
+                "vector output format requires RenderStyle::Vector".into(),
+            ));
+        }
+        let w = target_geobox.width as usize;
+        let h = target_geobox.height as usize;
+        let n_px = w.saturating_mul(h);
+        let is_f32_out = matches!(
+            plan.format,
+            TilerOutputFormat::GeoTiff(_)
+                | TilerOutputFormat::Raster(OutputFormat::RawF32 | OutputFormat::Npy)
+        );
+        let scene_fmt = if is_f32_out {
+            OutputFormat::RawF32
+        } else {
+            OutputFormat::RawRgba
+        };
+        let scene_hrefs = self.catalog_scene_hrefs(target_geobox).await?;
+
+        let mut acc_rgba = if is_f32_out {
+            Vec::new()
+        } else {
+            vec![0u8; n_px.saturating_mul(4)]
+        };
+        let mut acc_f32: Option<(usize, Vec<f32>)> = None;
+        let mut filled_mask = if is_f32_out {
+            vec![false; n_px]
+        } else {
+            Vec::new()
+        };
+        let mut filled = 0usize;
+        let mut opaque = 0usize;
+        let mut first_nodata: Option<f64> = None;
+
+        for hrefs in &scene_hrefs {
+            let open_res =
+                try_join_all(hrefs.iter().map(|uri| self.ctx.open_cog(uri))).await;
+            let cogs = match open_res {
+                Ok(c) if !c.is_empty() => c,
+                Ok(_) => continue,
+                Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if first_nodata.is_none() {
+                first_nodata = cogs[0].index.nodata.map(f64::from);
+            }
+            let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
+                render_crs_bbox_style_with_ortho(
+                    &self.ctx,
+                    &cogs,
+                    target_geobox.bounds(),
+                    &target_geobox.crs,
+                    target_geobox.width,
+                    target_geobox.height,
+                    None,
+                    &plan.style,
+                    plan.resample,
+                    scene_fmt,
+                    plan.nodata_override,
+                    if is_f32_out {
+                        None
+                    } else {
+                        plan.custom_colormap.as_ref()
+                    },
+                    if is_f32_out {
+                        None
+                    } else {
+                        plan.color_formula.as_ref()
+                    },
+                    true,
+                    plan.unscale,
+                    &plan.ortho,
+                )
+                .await
+            } else {
+                render_mixed_grid_bbox_with_ortho(
+                    &self.ctx,
+                    &cogs,
+                    target_geobox.bounds(),
+                    &target_geobox.crs,
+                    false,
+                    w,
+                    h,
+                    None,
+                    &plan.style,
+                    plan.resample,
+                    scene_fmt,
+                    plan.nodata_override,
+                    if is_f32_out {
+                        None
+                    } else {
+                        plan.custom_colormap.as_ref()
+                    },
+                    if is_f32_out {
+                        None
+                    } else {
+                        plan.color_formula.as_ref()
+                    },
+                    true,
+                    plan.unscale,
+                    None,
+                    &plan.ortho,
+                )
+                .await
+            };
+            let scene_bytes = match render_res {
+                Ok(b) => b,
+                Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+
+            if is_f32_out {
+                let total_floats = scene_bytes.len() / 4;
+                if n_px == 0 || total_floats == 0 || total_floats % n_px != 0 {
+                    continue;
+                }
+                let nb = total_floats / n_px;
+                let (acc_nb, acc_buf) =
+                    acc_f32.get_or_insert_with(|| (nb, vec![f32::NAN; nb * n_px]));
+                if *acc_nb != nb {
+                    continue;
+                }
+                for i in 0..n_px {
+                    if filled_mask[i] {
+                        continue;
+                    }
+                    let mut any_finite = false;
+                    for b in 0..nb {
+                        let off = (b * n_px + i) * 4;
+                        let v = f32::from_le_bytes([
+                            scene_bytes[off],
+                            scene_bytes[off + 1],
+                            scene_bytes[off + 2],
+                            scene_bytes[off + 3],
+                        ]);
+                        if v.is_finite() {
+                            any_finite = true;
+                            break;
+                        }
+                    }
+                    if any_finite {
+                        for b in 0..nb {
+                            let off = (b * n_px + i) * 4;
+                            acc_buf[b * n_px + i] = f32::from_le_bytes([
+                                scene_bytes[off],
+                                scene_bytes[off + 1],
+                                scene_bytes[off + 2],
+                                scene_bytes[off + 3],
+                            ]);
+                        }
+                        filled_mask[i] = true;
+                        filled += 1;
+                    }
+                }
+                if filled >= n_px {
+                    break;
+                }
+            } else {
+                composite_rgba_first(&mut acc_rgba, &scene_bytes, &mut filled, &mut opaque);
+                if filled >= n_px {
+                    break;
+                }
+            }
+        }
+
+        if is_f32_out {
+            let (nb, vals) = acc_f32.unwrap_or_else(|| {
+                let nb = plan.style.output_bands().max(1);
+                (nb, vec![f32::NAN; nb * n_px])
+            });
+            return match &plan.format {
+                TilerOutputFormat::GeoTiff(gt_opts) => {
+                    let epsg = geobox_geotiff_epsg(target_geobox)?;
+                    let mut raw = Vec::with_capacity(vals.len() * 4);
+                    for &v in &vals {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let tif_bytes = write_geotiff_typed_f32_chw_with_options(
+                        &raw,
+                        target_geobox.width,
+                        target_geobox.height,
+                        SampleType::Float32,
+                        None,
+                        target_geobox.bounds(),
+                        epsg,
+                        plan.return_mask,
+                        first_nodata,
+                        |v| v,
+                        *gt_opts,
+                    );
+                    Ok(EncodedOutput {
+                        bytes: tif_bytes,
+                        content_type: "image/tiff; application=geotiff",
+                        path: RenderPath::FusedCpu,
+                    })
+                }
+                TilerOutputFormat::Raster(OutputFormat::Npy) => {
+                    let planes: Vec<&[f32]> = (0..nb)
+                        .map(|b| &vals[b * n_px..(b + 1) * n_px])
+                        .collect();
+                    Ok(EncodedOutput {
+                        bytes: encode_npy_f32_planes(&planes, w, h),
+                        content_type: raster_content_type(OutputFormat::Npy),
+                        path: RenderPath::FusedCpu,
+                    })
+                }
+                _ => {
+                    let mut raw = Vec::with_capacity(vals.len() * 4);
+                    for &v in &vals {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    Ok(EncodedOutput {
+                        bytes: bytes::Bytes::from(raw),
+                        content_type: raster_content_type(OutputFormat::RawF32),
+                        path: RenderPath::FusedCpu,
+                    })
+                }
+            };
+        }
+
+        let out_fmt = match plan.format {
+            TilerOutputFormat::Raster(f) => f,
+            TilerOutputFormat::Auto => {
+                if plan.return_mask && opaque < n_px {
+                    OutputFormat::Png
+                } else {
+                    OutputFormat::Jpeg { quality: 85 }
+                }
+            }
+            _ => OutputFormat::Png,
+        };
+        Ok(EncodedOutput {
+            bytes: encode_rgba_output(w, h, &acc_rgba, out_fmt, plan.return_mask),
+            content_type: raster_content_type(out_fmt),
+            path: RenderPath::FusedCpu,
+        })
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
+    fn info(&self) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: self
+                .bounds_wgs84
+                .or_else(|| self.catalog.bounds_wgs84())
+                .unwrap_or([
+                    -180.0,
+                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    180.0,
+                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                ]),
+            minzoom: self.minzoom,
+            maxzoom: self.maxzoom,
+            width: 0,
+            height: 0,
+            band_count: 1,
+            sample_type: SampleType::Float32,
+            nodata: None,
+            band_descriptions: Vec::new(),
+            crs: None,
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        async move { Ok(self.composite_geobox(&geobox, &opts).await?.0) }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move {
+            let target_geobox = if plan.buffer_px > 0 {
+                geobox
+                    .pad_pixels(plan.buffer_px)
+                    .unwrap_or_else(|_| geobox.clone())
+            } else {
+                geobox.clone()
+            };
+            if let RenderStyle::Vector {
+                band_1based,
+                ref math,
+                mode,
+                spec,
+                mvt_buffer,
+                corner_lattice,
+                ..
+            } = plan.style
+            {
+                let bands = match math {
+                    Some(prog) => BandSelection::Expr(prog.clone()),
+                    None => BandSelection::Indices(vec![band_1based]),
+                };
+                let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
+                let read_opts = ReadOpts {
+                    bands,
+                    resample: plan.resample,
+                    unscale: plan.unscale,
+                    nodata_override: plan.nodata_override.map(f64::from),
+                    return_mask: true,
+                    ortho: plan.ortho.clone(),
+                };
+                let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
+                let plane = buf
+                    .band_to_f32(0)
+                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+                return encode_vector_grid(
+                    grid_vals,
+                    &target_geobox,
+                    geobox.bounds(),
+                    sample_geobox.width,
+                    sample_geobox.height,
+                    mode,
+                    &spec,
+                    mvt_buffer,
+                    corner_lattice,
+                    &plan.format,
+                );
+            }
+
+            // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
+            // composites scenes directly in styled RGBA/f32/f64 and preserves 1-scene zero-decode
+            // JPEG/WebP passthrough and GPU/SIMD per-scene tile rendering.
+            let raster_fmt = match plan.format {
+                TilerOutputFormat::Raster(f) => Some(f),
+                TilerOutputFormat::Auto => Some(OutputFormat::Png),
+                _ => None,
+            };
+            if self.query.pixel_selection == Selection::First
+                && self.query.quality_expr.is_none()
+                && plan.buffer_px == 0
+                && plan.nodata_override.is_none()
+                && plan.custom_colormap.is_none()
+                && plan.color_formula.is_none()
+                && plan.return_mask
+                && !plan.ortho.is_explicitly_requested()
+                && let Some(fmt) = raster_fmt
+                && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&target_geobox)
+                && !matches!(
+                    plan.style,
+                    RenderStyle::ExprRgb { .. }
+                        | RenderStyle::ExprMulti { .. }
+                        | RenderStyle::Pansharpen { .. }
+                        | RenderStyle::MultiBand { .. }
+                        | RenderStyle::Vector { .. }
+                )
+            {
+                let scene_hrefs = self.catalog_scene_hrefs(&target_geobox).await?;
+                if scene_hrefs.is_empty() {
+                    return Ok(EncodedOutput {
+                        bytes: cogzilla_kernel::empty_tile_bytes(
+                            target_geobox.width,
+                            fmt,
+                            plan.style.output_bands(),
+                        ),
+                        content_type: raster_content_type(fmt),
+                        path: RenderPath::FusedCpu,
+                    });
+                }
+                let dispatch = TileDispatch {
+                    tile,
+                    tile_size: target_geobox.width,
+                    style: &plan.style,
+                    resample: plan.resample,
+                    format: fmt,
+                    unscale: plan.unscale,
+                };
+                let (bytes, path) = self
+                    .ctx
+                    .render_mosaic_scenes_style_with_path(
+                        &scene_hrefs,
+                        dispatch,
+                        self.query.tolerate_asset_failure,
+                    )
+                    .await?;
+                return Ok(EncodedOutput {
+                    bytes,
+                    content_type: raster_content_type(fmt),
+                    path,
+                });
+            }
+
+            // Full `Selection::First` bbox renderer supporting every `RenderStyle`,
+            // `custom_colormap`, `color_formula`, JPEG quality, `GeoTiff`, `ortho`, and arbitrary CRS.
+            if self.query.pixel_selection == Selection::First
+                && self.query.quality_expr.is_none()
+            {
+                return self.render_first_selection_bbox(&target_geobox, &plan).await;
+            }
+
+            // General pixel-selection / arbitrary-CRS mosaic fallback (uses GPU fold when active).
+            let bands = match &plan.style {
+                RenderStyle::SingleBand { band_1based, .. } => {
+                    BandSelection::Indices(vec![*band_1based])
+                }
+                RenderStyle::Rgb { bands_1based, .. }
+                | RenderStyle::LuptonRgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::SarRgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::Spectral {
+                    expr, bands_1based, ..
+                } => BandSelection::Indices(bands_1based[..expr.required_bands()].to_vec()),
+                RenderStyle::Terrain {
+                    band_1based, math, ..
+                } => match math {
+                    Some(prog) => BandSelection::Expr(prog.clone()),
+                    None => BandSelection::Indices(vec![*band_1based]),
+                },
+                RenderStyle::MultiBand { bands_1based } => {
+                    BandSelection::Indices(bands_1based.clone())
+                }
+                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
+                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
+                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
+                other => {
+                    return Err(TilerError::NotImplemented(format!(
+                        "MosaicReader with pixel_selection {:?} does not support style {}",
+                        self.query.pixel_selection,
+                        other.variant_name()
+                    )));
+                }
+            };
+            let read_opts = ReadOpts {
+                bands,
+                resample: plan.resample,
+                unscale: plan.unscale,
+                nodata_override: plan.nodata_override.map(f64::from),
+                return_mask: plan.return_mask,
+                ortho: plan.ortho.clone(),
+            };
+            let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
+            let mut out = encode_mosaic_composited_buffer(&buf, &plan)?;
+            if gpu_used {
+                out.path = RenderPath::Gpu;
+            }
+            Ok(out)
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let opts = opts.clone();
+        async move {
+            let eps = 1e-4;
+            let geobox = GeoBox::from_bbox(
+                [lon - eps, lat - eps, lon + eps, lat + eps],
+                CrsModel::Geographic,
+                1,
+                1,
+            )?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                return_mask: true,
+                ortho: opts.ortho.clone(),
+            };
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            let alpha = buf.mask.to_alpha_vec(1);
+            let mut values = Vec::with_capacity(buf.bands());
+            let mut band_names = Vec::with_capacity(buf.bands());
+            for b in 0..buf.bands() {
+                let v = if alpha[0] != 0 {
+                    buf.band_to_f32(b)
+                        .and_then(|p| p.first().copied())
+                        .filter(|x| x.is_finite())
+                        .map(f64::from)
+                } else {
+                    None
+                };
+                values.push(v);
+                band_names.push(
+                    buf.band_meta
+                        .get(b)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| format!("b{}", b + 1)),
+                );
+            }
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names,
+            })
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let bounds = self.info().bounds_wgs84;
+        let opts = opts.clone();
+        async move {
+            let dim = opts.max_size.clamp(16, 1024);
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                ortho: opts.ortho.clone(),
+                ..Default::default()
+            };
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            Ok(raster_buffer_to_statistics(&buf, &opts.stats))
+        }
+    }
+}
+
+/// One temporal window specification (`datetime_a..d`) for [`MosaicDiffReader`].
+#[derive(Debug, Clone)]
+pub struct MosaicWindowSpec {
+    /// RFC 3339 timestamp or `"start/end"` interval for this temporal window.
+    pub datetime: String,
+    /// Per-pixel compositing reducer applied to scenes within this temporal window.
+    pub pixel_selection: Selection,
+    /// Optional band-math quality scoring expression for quality-based pixel selection.
+    pub quality_expr: Option<String>,
+}
+
+impl MosaicWindowSpec {
+    /// Construct a [`MosaicWindowSpec`] for `datetime` and `pixel_selection` with no quality expression.
+    pub fn new(datetime: impl Into<String>, pixel_selection: Selection) -> Self {
+        Self {
+            datetime: datetime.into(),
+            pixel_selection,
+            quality_expr: None,
+        }
+    }
+}
+
+/// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader
+/// supporting `t1_`..`t4_` `ExprVM` change expressions (`dNBR`, `dNDVI`, `where(...)` `Union` mode)
+/// over any [`SceneCatalog`] (including `cogzilla_catalog::GeoparquetCatalog`).
+pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    /// Shared tiler context providing block store, caches, and optional GPU backend.
+    pub ctx: Arc<TilerContext<S>>,
+    /// Spatial scene catalog queried for each temporal window.
+    pub catalog: Arc<C>,
+    /// Shared base query template cloned per window (each window overrides `datetime`,
+    /// `pixel_selection`, and `quality_expr`).
+    pub base_query: MosaicQuery,
+    /// Ordered list of `2..=4` temporal window specifications (`t1` through `t4`).
+    pub windows: Vec<MosaicWindowSpec>,
+    /// Semicolon-separated multi-epoch `ExprVM` expression(s) referencing `t1_*`..`t4_*` bands.
+    pub expression: String,
+    /// Footprint combination mode (`Intersection` or `Union`) inferred from `expression`.
+    pub footprint_mode: EpochFootprintMode,
+    /// 0-based indices into `windows` for every temporal epoch referenced by `expression`.
+    pub referenced_epochs: Vec<usize>,
+    /// Optional explicit WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds overriding
+    /// catalog-derived bounds.
+    pub bounds_wgs84: Option<[f64; 4]>,
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> std::fmt::Debug for MosaicDiffReader<S, C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicDiffReader")
+            .field("base_query", &self.base_query)
+            .field("windows", &self.windows)
+            .field("expression", &self.expression)
+            .field("footprint_mode", &self.footprint_mode)
+            .field("referenced_epochs", &self.referenced_epochs)
+            .field("bounds_wgs84", &self.bounds_wgs84)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
+    /// Validate `2..=4` temporal windows and `expression` (`t1_b1`, `t2_b1`, ...), classifying
+    /// `EpochFootprintMode::Intersection` vs `Union` (`Op::Where`).
+    pub fn new(
+        ctx: Arc<TilerContext<S>>,
+        catalog: Arc<C>,
+        base_query: MosaicQuery,
+        windows: Vec<MosaicWindowSpec>,
+        expression: impl Into<String>,
+    ) -> Result<Self, TilerError> {
+        if windows.len() < 2 || windows.len() > MAX_STAC_EPOCHS {
+            return Err(TilerError::BadRequest(format!(
+                "MosaicDiffReader requires 2..={MAX_STAC_EPOCHS} temporal windows (got {})",
+                windows.len()
+            )));
+        }
+        let expr = expression.into();
+        let (footprint_mode, referenced_epochs) = inspect_temporal_window_expr(&expr, windows.len())?;
+        Ok(Self {
+            ctx,
+            catalog,
+            base_query,
+            windows,
+            expression: expr,
+            footprint_mode,
+            referenced_epochs,
+            bounds_wgs84: None,
+        })
+    }
+
+    /// Override the WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds reported by
+    /// [`DatasetReader::info`].
+    pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
+        self.bounds_wgs84 = Some(bounds);
+        self
+    }
+
+    /// Return the [`EpochFootprintMode`] inferred from the change-detection expression.
+    pub fn footprint_mode(&self) -> EpochFootprintMode {
+        self.footprint_mode
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffReader<S, C> {
+    fn info(&self) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: self
+                .bounds_wgs84
+                .or_else(|| self.catalog.bounds_wgs84())
+                .unwrap_or([
+                    -180.0,
+                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    180.0,
+                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                ]),
+            minzoom: self.catalog.minzoom(),
+            maxzoom: self.catalog.maxzoom(),
+            width: 0,
+            height: 0,
+            band_count: self
+                .expression
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .count()
+                .max(1) as u16,
+            sample_type: SampleType::Float32,
+            nodata: None,
+            band_descriptions: Vec::new(),
+            crs: None,
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        async move {
+            let n_px = (geobox.width as usize) * (geobox.height as usize);
+            let window_read_opts = ReadOpts {
+                bands: BandSelection::All,
+                ..opts.clone()
+            };
+
+            // Evaluate all windows concurrently over `geobox`.
+            let futs = self.windows.iter().map(|win| {
+                let mut q = self.base_query.clone();
+                q.datetime = Some(win.datetime.clone());
+                q.pixel_selection = win.pixel_selection;
+                q.quality_expr = win.quality_expr.clone();
+                let reader =
+                    MosaicReader::new(Arc::clone(&self.ctx), Arc::clone(&self.catalog), q);
+                let gb = geobox.clone();
+                let ro = window_read_opts.clone();
+                async move { reader.read(&gb, &ro).await }
+            });
+            let window_bufs = try_join_all(futs).await?;
+
+            let mut window_bands: Vec<usize> = Vec::with_capacity(window_bufs.len());
+            let mut all_planes: Vec<Vec<f32>> = Vec::new();
+            for buf in &window_bufs {
+                let nb = buf.bands().max(1);
+                window_bands.push(nb);
+                let alpha = buf.mask.to_alpha_vec(n_px);
+                for b in 0..nb {
+                    let mut p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n_px]);
+                    for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                        if a == 0 {
+                            *v = f32::NAN;
+                        }
+                    }
+                    all_planes.push(p);
+                }
+            }
+
+            let asset_names =
+                (!self.base_query.assets.is_empty()).then_some(self.base_query.assets.as_slice());
+            let (rewritten, _mode, _refs) =
+                rewrite_temporal_window_expr(&self.expression, &window_bands, asset_names)?;
+
+            let mut out_planes = Vec::new();
+            let mut metas = Vec::new();
+            for (ei, part) in rewritten
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
+                let p = eval_expr_on_planes(&prog, &all_planes, n_px)?;
+                out_planes.push(p);
+                metas.push(BandMeta {
+                    name: format!("diff{}", ei + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                });
+            }
+
+            let mut alpha = vec![255u8; n_px];
+            let mut all_valid = true;
+            for (i, a) in alpha.iter_mut().enumerate() {
+                if out_planes.iter().any(|p| !p[i].is_finite()) {
+                    *a = 0;
+                    all_valid = false;
+                }
+            }
+            let refs: Vec<&[f32]> = out_planes.iter().map(Vec::as_slice).collect();
+            Ok(RasterBuffer {
+                geobox,
+                storage: RasterStorage::ContiguousChw {
+                    bands: out_planes.len(),
+                    data: RasterPlanes::from_f32_planes(&refs),
+                },
+                mask: if all_valid {
+                    RasterMask::AllValid
+                } else {
+                    RasterMask::AlphaU8(alpha)
+                },
+                band_meta: metas,
+            })
+        }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        // Multi-window (`2..=4` temporal windows) mosaic change detection evaluates `t1_`..`t4_`
+        // ExprVM expressions over per-window composited `f32` planes before encoding, so
+        // rendering delegates through `read` -> `encode_raster_buffer` (`RenderPath::Generic`).
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move { render_via_read(self, &geobox, &plan).await }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let opts = opts.clone();
+        async move {
+            let eps = 1e-4;
+            let geobox = GeoBox::from_bbox(
+                [lon - eps, lat - eps, lon + eps, lat + eps],
+                CrsModel::Geographic,
+                1,
+                1,
+            )?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                return_mask: true,
+                ortho: opts.ortho.clone(),
+            };
+            let buf = self.read(&geobox, &read_opts).await?;
+            let alpha = buf.mask.to_alpha_vec(1);
+            let mut values = Vec::with_capacity(buf.bands());
+            let mut band_names = Vec::with_capacity(buf.bands());
+            for b in 0..buf.bands() {
+                let v = if alpha[0] != 0 {
+                    buf.band_to_f32(b)
+                        .and_then(|p| p.first().copied())
+                        .filter(|x| x.is_finite())
+                        .map(f64::from)
+                } else {
+                    None
+                };
+                values.push(v);
+                band_names.push(format!("b{}", b + 1));
+            }
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names,
+            })
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let bounds = self.info().bounds_wgs84;
+        let opts = opts.clone();
+        async move {
+            let dim = opts.max_size.clamp(16, 1024);
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                ortho: opts.ortho.clone(),
+                ..Default::default()
+            };
+            let buf = self.read(&geobox, &read_opts).await?;
+            Ok(raster_buffer_to_statistics(&buf, &opts.stats))
+        }
+    }
+}
+
+/// Encode a composited [`RasterBuffer`] (from non-`First` pixel-selection folds) honoring
+/// `SingleBand`, `ExprVm`, `Rgb`, `ExprRgb`, `Spectral`, `SarRgb`, `LuptonRgb`, `Terrain`,
+/// `MultiBand`/`ExprMulti` (raw/npy/GeoTIFF only), `custom_colormap`, `color_formula`, and
+/// JPEG quality.
+fn encode_mosaic_composited_buffer(
+    buf: &RasterBuffer,
+    plan: &RenderPlan,
+) -> Result<EncodedOutput, TilerError> {
+    let w = buf.width();
+    let h = buf.height();
+    let n = buf.pixels();
+    let c = buf.bands().max(1);
+    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
+    for b in 0..c {
+        let p = buf
+            .band_to_f32(b)
+            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+        planes.push(p);
+    }
+    let alpha = buf.mask.to_alpha_vec(n);
+
+    // Derive styled f32 output planes for `Spectral`, `SarRgb`, `LuptonRgb`, `Terrain` when
+    // writing raw/npy/GeoTIFF outputs.
+    let raw_planes: Vec<Vec<f32>> = match &plan.style {
+        RenderStyle::Spectral { expr, .. } => {
+            let nb = expr.required_bands().min(planes.len());
+            let mut out = vec![f32::NAN; n];
+            let mut vals = [0.0f32; 4];
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                let mut ok = true;
+                for j in 0..nb {
+                    let v = planes[j][i];
+                    if !v.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    vals[j] = v;
+                }
+                if ok {
+                    out[i] = expr.eval_slice(&vals[..nb]);
+                }
+            }
+            vec![out]
+        }
+        RenderStyle::SarRgb { .. } if planes.len() >= 2 => {
+            let mut r = vec![f32::NAN; n];
+            let mut g = vec![f32::NAN; n];
+            let mut b = vec![f32::NAN; n];
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                let vv = cogzilla_kernel::fast_db_from_power(planes[0][i]);
+                let vh = cogzilla_kernel::fast_db_from_power(planes[1][i]);
+                if vv.is_finite() && vh.is_finite() {
+                    r[i] = vv;
+                    g[i] = vh;
+                    b[i] = vv - vh;
+                }
+            }
+            vec![r, g, b]
+        }
+        RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
+            let mut r = vec![f32::NAN; n];
+            let mut g = vec![f32::NAN; n];
+            let mut b = vec![f32::NAN; n];
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                let (rv, gv, bv) = (planes[0][i], planes[1][i], planes[2][i]);
+                if rv.is_finite() || gv.is_finite() || bv.is_finite() {
+                    let [ro, go, bo] = cogzilla_kernel::lupton_rgb_f32(
+                        if rv.is_finite() { rv } else { 0.0 },
+                        if gv.is_finite() { gv } else { 0.0 },
+                        if bv.is_finite() { bv } else { 0.0 },
+                        params,
+                    );
+                    r[i] = ro;
+                    g[i] = go;
+                    b[i] = bo;
+                }
+            }
+            vec![r, g, b]
+        }
+        RenderStyle::Terrain { algorithm, .. } => {
+            let mut r = vec![f32::NAN; n];
+            let mut g = vec![f32::NAN; n];
+            let mut b = vec![f32::NAN; n];
+            for i in 0..n {
+                let v = planes[0][i];
+                if alpha[i] != 0 && v.is_finite() {
+                    let [ru, gu, bu] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
+                    r[i] = f32::from(ru);
+                    g[i] = f32::from(gu);
+                    b[i] = f32::from(bu);
+                }
+            }
+            vec![r, g, b]
+        }
+        _ => planes.clone(),
+    };
+
+    match &plan.format {
+        TilerOutputFormat::GeoTiff(gt_opts) => {
+            let epsg = geobox_geotiff_epsg(&buf.geobox)?;
+            let nodata = buf.band_meta.first().and_then(|m| m.nodata);
+            let mut raw_f32 = Vec::with_capacity(raw_planes.len() * n * 4);
+            for p in &raw_planes {
+                for &v in p {
+                    raw_f32.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let alpha_f32: Vec<f32> = alpha
+                .iter()
+                .map(|&a| if a != 0 { 255.0 } else { 0.0 })
+                .collect();
+            let bytes = write_geotiff_typed_f32_chw_with_options(
+                &raw_f32,
+                w as u32,
+                h as u32,
+                SampleType::Float32,
+                plan.return_mask.then_some(alpha_f32.as_slice()),
+                buf.geobox.bounds(),
+                epsg,
+                plan.return_mask,
+                nodata,
+                |v| v,
+                *gt_opts,
+            );
+            return Ok(EncodedOutput {
+                bytes,
+                content_type: "image/tiff; application=geotiff",
+                path: RenderPath::Generic,
+            });
+        }
+        TilerOutputFormat::Raster(OutputFormat::Npy) => {
+            let refs: Vec<&[f32]> = raw_planes.iter().map(Vec::as_slice).collect();
+            return Ok(EncodedOutput {
+                bytes: encode_npy_f32_planes(&refs, w, h),
+                content_type: raster_content_type(OutputFormat::Npy),
+                path: RenderPath::Generic,
+            });
+        }
+        TilerOutputFormat::Raster(OutputFormat::RawF32) => {
+            let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
+            for p in &raw_planes {
+                for &v in p {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            return Ok(EncodedOutput {
+                bytes: bytes::Bytes::from(out),
+                content_type: raster_content_type(OutputFormat::RawF32),
+                path: RenderPath::Generic,
+            });
+        }
+        TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
+            return Err(TilerError::BadRequest(
+                "vector output format requires RenderStyle::Vector".into(),
+            ));
+        }
+        TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {}
+    }
+
+    let custom_lut = plan.custom_colormap.as_ref();
+    let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
+        && matches!(
+            plan.style,
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+        ) {
+        plan.color_formula.as_ref().map(|cf| {
+            let mut t = [0u8; 256];
+            for i in 0..256 {
+                let mut px = [i as u8, i as u8, i as u8, 255];
+                cf.apply_buffer_in_place(&mut px, 4);
+                t[i] = px[0];
+            }
+            t
+        })
+    } else {
+        None
+    };
+
+    let map_color = |v: f32, rmin: f32, inv: f32, default_cmap: ColormapName| -> [u8; 4] {
+        if let Some(cmap) = custom_lut {
+            cmap.lookup(v, rmin, inv)
+        } else {
+            let mut idx = ((v - rmin) * inv).clamp(0.0, 255.0) as usize;
+            if let Some(ref cf_lut) = cf_single_lut {
+                idx = cf_lut[idx] as usize;
+            }
+            let [r, g, b] = default_cmap.lut().rgb[idx];
+            [r, g, b, 255]
+        }
+    };
+
+    let mut rgba = vec![0u8; n * 4];
+    let mut apply_rgba_color_formula = false;
+    match &plan.style {
+        RenderStyle::SingleBand {
+            rescale: (rmin, rmax),
+            colormap,
+            ..
+        }
+        | RenderStyle::ExprVm {
+            rescale: (rmin, rmax),
+            colormap,
+            ..
+        } => {
+            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
+            for i in 0..n {
+                let v = planes[0][i];
+                if alpha[i] != 0 && v.is_finite() {
+                    let mut px = map_color(v, *rmin, inv, *colormap);
+                    px[3] = ((u16::from(px[3]) * u16::from(alpha[i])) / 255) as u8;
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        RenderStyle::Spectral {
+            rescale: (rmin, rmax),
+            colormap,
+            ..
+        } => {
+            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rmin, *rmax);
+            for i in 0..n {
+                let v = raw_planes[0][i];
+                if alpha[i] != 0 && v.is_finite() {
+                    let mut px = map_color(v, *rmin, inv, *colormap);
+                    px[3] = ((u16::from(px[3]) * u16::from(alpha[i])) / 255) as u8;
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        }
+        | RenderStyle::ExprRgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } if planes.len() >= 3 => {
+            apply_rgba_color_formula = true;
+            let inv = [
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+            ];
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                for k in 0..3 {
+                    let v = planes[k][i];
+                    let u = if v.is_finite() {
+                        ((v - rescale_min[k]) * inv[k]).clamp(0.0, 255.0) as u8
+                    } else {
+                        0
+                    };
+                    rgba[i * 4 + k] = u;
+                }
+                rgba[i * 4 + 3] = alpha[i];
+            }
+        }
+        RenderStyle::SarRgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } if raw_planes.len() >= 3 => {
+            apply_rgba_color_formula = true;
+            let inv = [
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+            ];
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                let (vv, vh, diff) = (raw_planes[0][i], raw_planes[1][i], raw_planes[2][i]);
+                if vv.is_finite() && vh.is_finite() {
+                    rgba[i * 4] = ((vv - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 1] = ((vh - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 2] = ((diff - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 3] = alpha[i];
+                }
+            }
+        }
+        RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
+            apply_rgba_color_formula = true;
+            for i in 0..n {
+                if alpha[i] == 0 {
+                    continue;
+                }
+                let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
+                if r.is_finite() || g.is_finite() || b.is_finite() {
+                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                        if r.is_finite() { r } else { 0.0 },
+                        if g.is_finite() { g } else { 0.0 },
+                        if b.is_finite() { b } else { 0.0 },
+                        params,
+                    );
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, alpha[i]]);
+                }
+            }
+        }
+        RenderStyle::Terrain { algorithm, .. } => {
+            apply_rgba_color_formula = true;
+            for i in 0..n {
+                let v = planes[0][i];
+                if alpha[i] != 0 && v.is_finite() {
+                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, alpha[i]]);
+                }
+            }
+        }
+        RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
+            return Err(TilerError::BadRequest(
+                "multi-band output is only supported for GeoTIFF, Npy, or RawF32 formats".into(),
+            ));
+        }
+        other => {
+            return Err(TilerError::NotImplemented(format!(
+                "MosaicReader composited render does not support style {}",
+                other.variant_name()
+            )));
+        }
+    }
+
+    if apply_rgba_color_formula && let Some(cf) = plan.color_formula.as_ref() {
+        cf.apply_buffer_in_place(&mut rgba, 4);
+    }
+
+    let fmt = match &plan.format {
+        TilerOutputFormat::Auto => {
+            if plan.return_mask && alpha.iter().any(|&a| a < 255) {
+                OutputFormat::Png
+            } else {
+                OutputFormat::Jpeg { quality: 85 }
+            }
+        }
+        TilerOutputFormat::Raster(f) => *f,
+        _ => OutputFormat::Png,
+    };
+    Ok(EncodedOutput {
+        bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
+        content_type: raster_content_type(fmt),
+        path: RenderPath::Generic,
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneEntry};
+    use cogzilla_io::MemoryByteStore;
+
+    #[test]
+    fn mosaic_reader_info_derives_bounds_and_zoom_from_catalog() {
+        let store = MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store, 8 * 1024 * 1024));
+
+        // 1. InMemoryCatalog exposes union WGS84 bounds — MosaicReader::info() must use them.
+        let cat = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://a.tif".into(),
+            bbox_3857: wgs84_bbox_to_3857([-122.5, 37.5, -122.0, 38.0]),
+            priority: 1,
+        }]));
+        let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&cat), MosaicQuery::default());
+        let info = reader.info();
+        assert!((info.bounds_wgs84[0] - (-122.5)).abs() < 1e-5);
+        assert!((info.bounds_wgs84[1] - 37.5).abs() < 1e-5);
+        assert!((info.bounds_wgs84[2] - (-122.0)).abs() < 1e-5);
+        assert!((info.bounds_wgs84[3] - 38.0).abs() < 1e-5);
+
+        // 2. Explicit with_bounds_wgs84 still overrides catalog bounds.
+        let overridden = reader.with_bounds_wgs84([-10.0, 10.0, 10.0, 20.0]);
+        assert_eq!(overridden.info().bounds_wgs84, [-10.0, 10.0, 10.0, 20.0]);
+
+        // 3. MosaicJsonCatalog propagates bounds and zoom range.
+        let mj = Arc::new(
+            MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":14,"bounds":[-123.0,37.0,-122.0,38.0],"tiles":{"02301020":["mem://a.tif"]}}"#,
+            )
+            .unwrap(),
+        );
+        let mj_reader = MosaicReader::new(Arc::clone(&ctx), mj, MosaicQuery::default());
+        let mj_info = mj_reader.info();
+        assert_eq!(mj_info.bounds_wgs84, [-123.0, 37.0, -122.0, 38.0]);
+        assert_eq!(mj_info.minzoom, 8);
+        assert_eq!(mj_info.maxzoom, 14);
+
+        // 4. Empty catalog with no bounds falls back to WebMercator world bounds.
+        let empty = Arc::new(InMemoryCatalog::new(vec![]));
+        let empty_reader = MosaicReader::new(ctx, empty, MosaicQuery::default());
+        let empty_info = empty_reader.info();
+        assert_eq!(empty_info.bounds_wgs84[0], -180.0);
+        assert_eq!(empty_info.bounds_wgs84[2], 180.0);
+    }
+
+    fn make_nodata_wgs84_cog_bytes(
+        w: u32,
+        h: u32,
+        bands: u16,
+        bounds: [f64; 4],
+        nodata: f32,
+    ) -> Vec<u8> {
+        use cogzilla_kernel::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        let nodata_str = format!("{nodata}");
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: Some(&nodata_str),
+            bbox: bounds,
+            epsg: 4326,
+        };
+        write_geotiff(&spec, |buf| {
+            for y in 0..h {
+                for x in 0..w {
+                    for b in 0..bands {
+                        // Top-left quadrant is nodata (25% of pixels).
+                        let v = if x < w / 2 && y < h / 2 {
+                            nodata
+                        } else {
+                            (x as f32) * 2.0 + (y as f32) * 3.0 + (b as f32) * 10.0 + 20.0
+                        };
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        })
+        .to_vec()
+    }
+
+    #[tokio::test]
+    async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
+        use cogzilla_kernel::{CustomColormap, DemAlgorithm, ResampleMode};
+        use cogzilla_zonal::StatCount;
+
+        use crate::plan::{ContourExtractSpec, VectorExtractMode};
+        use crate::stac::StacReader;
+
+        let bounds = [-10.0, 40.0, -9.0, 41.0];
+        let bbox_3857 = wgs84_bbox_to_3857(bounds);
+        let store = MemoryByteStore::new();
+        let cog_1b = make_nodata_wgs84_cog_bytes(32, 32, 1, bounds, -9999.0);
+        let cog_3b = make_nodata_wgs84_cog_bytes(16, 16, 3, bounds, -9999.0);
+        store.insert("mem://parity/b1.tif", cog_1b);
+        store.insert("mem://parity/rgb.tif", cog_3b);
+        store.insert(
+            "mem://parity/item.json",
+            serde_json::json!({
+                "type": "Feature",
+                "id": "parity-item",
+                "bbox": bounds,
+                "assets": {
+                    "data": { "href": "./b1.tif", "type": "image/tiff; application=geotiff" },
+                    "visual": { "href": "./rgb.tif", "type": "image/tiff; application=geotiff" }
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        );
+
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cog_reader = CogReader::open(Arc::clone(&ctx), "mem://parity/b1.tif")
+            .await
+            .unwrap();
+        let stac_reader = StacReader::open(
+            Arc::clone(&ctx),
+            "mem://parity/item.json",
+            &["data".into()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let catalog = Arc::new(InMemoryCatalog::new(vec![SceneEntry {
+            uri: "mem://parity/b1.tif".into(),
+            bbox_3857,
+            priority: 1,
+        }]));
+        let mosaic_first = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery::default(),
+        );
+        let mosaic_median = MosaicReader::new(
+            Arc::clone(&ctx),
+            Arc::clone(&catalog),
+            MosaicQuery {
+                pixel_selection: Selection::Median,
+                ..Default::default()
+            },
+        );
+
+        // 1. Statistics parity: valid_percent < 100.0, masked_pixels > 0, non-empty percentiles.
+        let stats_opts = DatasetStatsOpts::default();
+        let cog_stats = cog_reader.statistics(&stats_opts).await.unwrap();
+        let stac_stats = stac_reader.statistics(&stats_opts).await.unwrap();
+        let mosaic_stats = mosaic_first.statistics(&stats_opts).await.unwrap();
+
+        let cb = cog_stats.bands.get("b1").unwrap();
+        let sb = stac_stats.bands.get("data").unwrap();
+        let mb = mosaic_stats.bands.get("b1").unwrap();
+
+        for (label, b) in [("CogReader", cb), ("StacReader", sb), ("MosaicReader", mb)] {
+            assert!(
+                b.valid_percent > 60.0 && b.valid_percent < 85.0,
+                "{label}: expected ~75% valid_percent, got {}",
+                b.valid_percent
+            );
+            let StatCount::Int(masked) = b.masked_pixels else {
+                panic!("{label}: expected integer masked_pixels");
+            };
+            assert!(masked > 0, "{label}: expected masked_pixels > 0, got 0");
+            assert!(
+                !b.percentiles.is_empty(),
+                "{label}: expected non-empty percentiles"
+            );
+        }
+        assert!(
+            (cb.valid_percent - sb.valid_percent).abs() < 1e-6,
+            "StacReader valid_percent should match CogReader"
+        );
+        assert!(
+            (cb.valid_percent - mb.valid_percent).abs() < 2.0,
+            "MosaicReader valid_percent ({}) should closely match CogReader ({})",
+            mb.valid_percent,
+            cb.valid_percent
+        );
+
+        // 2. StacReader::statistics must not drop bands > 1 of multi-band assets.
+        let stac_3b = StacReader::open(
+            Arc::clone(&ctx),
+            "mem://parity/item.json",
+            &["visual".into()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let stac_3b_stats = stac_3b.statistics(&stats_opts).await.unwrap();
+        assert_eq!(
+            stac_3b_stats.bands.len(),
+            3,
+            "StacReader::statistics must preserve all 3 bands of multi-band asset"
+        );
+        assert!(stac_3b_stats.bands.contains_key("visual_b1"));
+        assert!(stac_3b_stats.bands.contains_key("visual_b2"));
+        assert!(stac_3b_stats.bands.contains_key("visual_b3"));
+
+        // 3. StacReader::open(..., Some(nodata)) must apply the nodata override.
+        // Value at (x=16, y=0) is 16*2 + 0*3 + 20 = 52.0; overriding nodata to 52.0
+        // makes the original -9999.0 pixels valid data and masks pixels equal to 52.0.
+        let stac_nd = StacReader::open(
+            Arc::clone(&ctx),
+            "mem://parity/item.json",
+            &["data".into()],
+            None,
+            Some(52.0),
+        )
+        .await
+        .unwrap();
+        let stac_nd_stats = stac_nd.statistics(&stats_opts).await.unwrap();
+        let nd_b = stac_nd_stats.bands.get("data").unwrap();
+        assert!(
+            nd_b.valid_percent > 90.0 && nd_b.valid_percent < 100.0,
+            "nodata override 52.0 should unmask -9999 and mask 52.0 pixels, got valid_percent={}",
+            nd_b.valid_percent
+        );
+
+        // 4. Render parity with custom_colormap (must NOT fall back to greyscale!).
+        let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, 16, 16).unwrap();
+        let mut lut = [[0u8; 4]; 256];
+        for (i, px) in lut.iter_mut().enumerate() {
+            *px = [240, 10, (255 - i) as u8, 255];
+        }
+        let custom_cmap = CustomColormap::from_rgba_palette(&lut);
+        let mut cmap_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 200.0),
+                colormap: ColormapName::Grayscale,
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawRgba),
+        );
+        cmap_plan.resample = ResampleMode::Nearest;
+        cmap_plan.custom_colormap = Some(custom_cmap);
+
+        let cog_rgba = cog_reader.render(&geobox, &cmap_plan).await.unwrap();
+        let stac_rgba = stac_reader.render(&geobox, &cmap_plan).await.unwrap();
+        let mos_first_rgba = mosaic_first.render(&geobox, &cmap_plan).await.unwrap();
+        let mos_med_rgba = mosaic_median.render(&geobox, &cmap_plan).await.unwrap();
+
+        for (label, out) in [
+            ("CogReader", &cog_rgba),
+            ("StacReader", &stac_rgba),
+            ("MosaicReader(First)", &mos_first_rgba),
+            ("MosaicReader(Median)", &mos_med_rgba),
+        ] {
+            // Bottom-right pixel (15, 15) is valid data -> must have R=240, G=10 (not greyscale!).
+            let off = (15 * 16 + 15) * 4;
+            assert_eq!(out.bytes[off], 240, "{label}: custom_colormap R channel ignored");
+            assert_eq!(out.bytes[off + 1], 10, "{label}: custom_colormap G channel ignored");
+            assert_eq!(out.bytes[off + 3], 255, "{label}: valid pixel alpha should be 255");
+            // Top-left pixel (0, 0) is nodata -> alpha must be 0.
+            assert_eq!(out.bytes[3], 0, "{label}: nodata pixel alpha should be 0");
+        }
+        assert_eq!(cog_rgba.bytes, stac_rgba.bytes);
+        assert_eq!(cog_rgba.bytes, mos_first_rgba.bytes);
+
+        // 5. Non-greyscale styles (Dem, Terrain) work on MosaicReader(First), and unsupported
+        //    styles on MosaicReader(Median) return NotImplemented instead of silent greyscale.
+        let dem_plan = RenderPlan::new(
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: DemAlgorithm::Hillshade {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                },
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+                math: None,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+        let mos_dem = mosaic_first.render(&geobox, &dem_plan).await.unwrap();
+        assert_eq!(&mos_dem.bytes[..4], b"\x89PNG");
+        let med_dem_err = mosaic_median.render(&geobox, &dem_plan).await;
+        assert!(
+            matches!(med_dem_err, Err(TilerError::NotImplemented(_))),
+            "MosaicReader(Median) must return NotImplemented for Dem, got {med_dem_err:?}"
+        );
+
+        let terrain_plan = RenderPlan::new(
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: DemAlgorithm::Terrarium,
+                math: None,
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawRgba),
+        );
+        let cog_terr = cog_reader.render(&geobox, &terrain_plan).await.unwrap();
+        let mos_terr = mosaic_first.render(&geobox, &terrain_plan).await.unwrap();
+        assert_eq!(cog_terr.bytes, mos_terr.bytes);
+
+        // 6. Vector extraction with corner_lattice=true succeeds across all 3 readers.
+        let vec_plan = RenderPlan::new(
+            RenderStyle::Vector {
+                band_1based: 1,
+                math: None,
+                mode: VectorExtractMode::Contours,
+                spec: ContourExtractSpec {
+                    increment: 20.0,
+                    minz: Some(20.0),
+                    maxz: Some(140.0),
+                    max_levels: 16,
+                },
+                mvt_extent: 4096,
+                mvt_buffer: 64,
+                corner_lattice: true,
+            },
+            TilerOutputFormat::GeoJson,
+        );
+        let cog_vec = cog_reader.render(&geobox, &vec_plan).await.unwrap();
+        let stac_vec = stac_reader.render(&geobox, &vec_plan).await.unwrap();
+        let mos_vec = mosaic_first.render(&geobox, &vec_plan).await.unwrap();
+        assert!(!cog_vec.bytes.is_empty());
+        assert_eq!(cog_vec.bytes, stac_vec.bytes);
+        assert_eq!(cog_vec.bytes, mos_vec.bytes);
+    }
+}

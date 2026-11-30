@@ -2,7 +2,11 @@
 name = "cogmark"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "End-to-end tile rendering and HTTP serving benchmark harness for cogzilla"
 
 [dependencies]
 cogzilla-tiff = { path = "../../crates/cogzilla-tiff" }
@@ -10,7 +14,10 @@ cogzilla-codec = { path = "../../crates/cogzilla-codec" }
 cogzilla-proj = { path = "../../crates/cogzilla-proj" }
 cogzilla-kernel = { path = "../../crates/cogzilla-kernel" }
 cogzilla-io = { path = "../../crates/cogzilla-io" }
+cogzilla-raster = { path = "../../crates/cogzilla-raster" }
 cogzilla-server = { path = "../../crates/cogzilla-server" }
+cogzilla-tiler = { path = "../../crates/cogzilla-tiler", features = ["gpu"] }
+cogzilla-tms = { path = "../../crates/cogzilla-tms" }
 bytes.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

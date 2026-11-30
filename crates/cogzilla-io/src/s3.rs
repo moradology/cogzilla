@@ -8,7 +8,10 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
-use crate::backend::IoError;
+use crate::error::IoError;
+pub use crate::retry::{
+    is_retryable_status, is_retryable_transport_error, retry_backoff_duration,
+};
 
 /// Resolved AWS credentials (static or temporary STS/IAM role).
 #[derive(Debug, Clone)]
@@ -264,6 +267,12 @@ pub struct DynamicCredsCache {
     refresh_lock: tokio::sync::Mutex<()>,
 }
 
+impl std::fmt::Debug for DynamicCredsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicCredsCache").finish_non_exhaustive()
+    }
+}
+
 impl Default for DynamicCredsCache {
     fn default() -> Self {
         Self {
@@ -336,8 +345,13 @@ impl DynamicCredsCache {
                 return Some(creds);
             }
 
+        const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
+        eprintln!(
+            "cogzilla-io: warning: AWS dynamic credential lookup failed (ECS/web-identity/IMDSv2); backing off for {}s",
+            CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+        );
         *self.cached.write() = Some(CachedDynamicCreds::Unavailable(
-            Instant::now() + Duration::from_secs(60),
+            Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
         ));
         None
     }
@@ -393,20 +407,7 @@ fn sts_endpoint_url(
     "https://sts.amazonaws.com".to_string()
 }
 
-fn form_percent_encode(s: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
-}
+use cogzilla_raster::text::{percent_encode_component, percent_encode_path};
 
 /// Exchange an OIDC web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`) + IAM role ARN
 /// (`AWS_ROLE_ARN`) for temporary AWS credentials via STS `AssumeRoleWithWebIdentity` (EKS IRSA).
@@ -457,9 +458,9 @@ pub async fn fetch_web_identity_credentials_from(
     }
     let body = format!(
         "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
-        form_percent_encode(role_arn),
-        form_percent_encode(session_name),
-        form_percent_encode(token),
+        percent_encode_component(role_arn),
+        percent_encode_component(session_name),
+        percent_encode_component(token),
     );
     let resp = client
         .post(sts_endpoint)
@@ -650,33 +651,30 @@ pub(crate) fn parse_iso8601_utc_epoch(s: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
-/// Global lock-free cache mapping `bucket -> discovered AWS region` (populated automatically
-/// whenever S3 returns `301` or `400` with `x-amz-bucket-region`).
+/// Global lock-free cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
+/// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
 pub fn bucket_region_cache() -> &'static DashMap<String, String, ahash::RandomState> {
     static CACHE: std::sync::OnceLock<DashMap<String, String, ahash::RandomState>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
 }
 
+fn bucket_region_cache_key(cfg: &S3Config, bucket: &str) -> String {
+    match cfg.endpoint_url.as_deref() {
+        Some(ep) => format!("{ep}\0{bucket}"),
+        None => bucket.to_string(),
+    }
+}
+
 /// RFC 3986 URI-encode an S3 path for SigV4 `canonical_uri` (preserving `/`, encoding spaces,
 /// `+`, `:`, `=`, `(`, `)`, `%`, etc. as uppercase `%XX`).
 pub fn encode_s3_canonical_uri(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 16);
-    if !path.starts_with('/') {
-        out.push('/');
+    let encoded = percent_encode_path(path);
+    if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("/{encoded}")
     }
-    for &b in path.as_bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
-        if unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
 }
 
 /// Validate an S3 bucket name to prevent SSRF host/query injection (`?`, `#`, `@`, `:`, `%`, `..`).
@@ -783,7 +781,9 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC key");
+    #[allow(clippy::expect_used)]
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).expect("invariant: HMAC accepts keys of any length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }
@@ -898,74 +898,10 @@ pub fn sign_s3_get_with_query(
     out
 }
 
-/// Check if an HTTP status code is transient and safe to retry (`429`, `500`, `502`, `503`, `504`).
-#[inline]
-pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-/// Transport-level failures worth retrying for an idempotent (ranged) `GET`: connect/read timeouts,
-/// connections dropped before or during the response, and truncated or undecodable bodies.
-pub fn is_retryable_transport_error(e: &reqwest::Error) -> bool {
-    e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
-}
-
-/// Compute exponential backoff delay with deterministic jitter (100ms -> 250ms -> 600ms...).
-pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Duration {
-    if let Some(secs) = retry_after_secs {
-        return Duration::from_secs(secs.min(10));
-    }
-    let base_ms = 100u64.saturating_mul(1u64 << attempt.min(5));
-    // Lightweight jitter from current subsec nanos
-    let jitter = (time::OffsetDateTime::now_utc().nanosecond() as u64) % 50;
-    Duration::from_millis((base_ms + jitter).min(4000))
-}
-
-/// Execute a robust GET request against an S3 object (optional `Range` header), handling:
-/// - Automatic bucket region discovery & caching on `301` / `400` with `x-amz-bucket-region`
-/// - Full SigV4 signing (including `x-amz-security-token` and `x-amz-request-payer`)
-/// - Unsigned public access (`AWS_NO_SIGN_REQUEST=YES` or no creds)
-/// - Transient `429`/`500`/`502`/`503`/`504` and transport-error retries with exponential backoff
-pub async fn fetch_s3_object(
-    client: &reqwest::Client,
-    bucket: &str,
-    key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
-    range_header: Option<&str>,
-) -> Result<bytes::Bytes, IoError> {
-    fetch_s3_object_limited(client, bucket, key, cfg, dynamic_creds, range_header, None).await
-}
-
-/// Same as [`fetch_s3_object`], gated per-attempt by an optional [`crate::limiter::AimdLimiter`]
-/// so retries release their concurrency permit before sleeping on backoff.
-pub async fn fetch_s3_object_limited(
-    client: &reqwest::Client,
-    bucket: &str,
-    key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
-    range_header: Option<&str>,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-) -> Result<bytes::Bytes, IoError> {
-    Ok(fetch_s3_inner(
-        client,
-        bucket,
-        key,
-        cfg,
-        dynamic_creds,
-        range_header,
-        None,
-        limiter,
-        None,
-    )
-    .await?
-    .0)
-}
-
-/// Same as [`fetch_s3_object_limited`], with a hard streaming byte cap (`max_bytes`) to prevent OOM
-/// and unified [`crate::backend::IoMetrics`] accounting (counting each upstream attempt uniformly
-/// with HTTP, GCS, and Azure).
+/// Execute a robust GET request against an S3 object (optional `Range` header), gated per-attempt
+/// by an optional [`crate::limiter::AimdLimiter`], with a hard streaming byte cap (`max_bytes`)
+/// to prevent OOM and unified [`crate::error::IoMetrics`] accounting (counting each upstream
+/// attempt uniformly with HTTP, GCS, and Azure).
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_s3_object_capped(
     client: &reqwest::Client,
@@ -976,7 +912,7 @@ pub async fn fetch_s3_object_capped(
     range_header: Option<&str>,
     max_bytes: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<bytes::Bytes, IoError> {
     Ok(fetch_s3_inner(
         client,
@@ -1005,7 +941,7 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     range_header: &str,
     max_bytes: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
     fetch_s3_inner(
         client,
@@ -1019,21 +955,6 @@ pub(crate) async fn fetch_s3_suffix_with_size(
         metrics,
     )
     .await
-}
-
-fn encode_query_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0F) as usize] as char);
-        }
-    }
-    out
 }
 
 pub(crate) fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
@@ -1068,16 +989,17 @@ pub async fn list_s3_prefix(
     dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     max_keys: usize,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<Vec<String>, IoError> {
+    let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
-        .get(bucket)
+        .get(&region_key)
         .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
     let capped = max_keys.clamp(1, 1000);
     let canonical_query = format!(
         "list-type=2&max-keys={capped}&prefix={}",
-        encode_query_component(prefix)
+        percent_encode_component(prefix)
     );
 
     let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
@@ -1145,7 +1067,7 @@ pub async fn list_s3_prefix(
             }
             Err(e) => {
                 drop(permit);
-                return Err(crate::backend::io_error_from_reqwest(e));
+                return Err(crate::error::io_error_from_reqwest(e));
             }
         };
         let status = resp.status().as_u16();
@@ -1157,7 +1079,7 @@ pub async fn list_s3_prefix(
                 .and_then(|v| v.to_str().ok())
                 .filter(|r| is_valid_aws_region(r) && *r != region)
         {
-            bucket_region_cache().insert(bucket.to_string(), new_region.to_string());
+            bucket_region_cache().insert(region_key.clone(), new_region.to_string());
             region = new_region.to_string();
             continue;
         }
@@ -1173,7 +1095,7 @@ pub async fn list_s3_prefix(
             }
             return Err(IoError::HttpStatus {
                 status,
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         let body = crate::read_response_capped(resp, 4 * 1024 * 1024).await?;
@@ -1200,10 +1122,11 @@ async fn fetch_s3_inner(
     range_header: Option<&str>,
     max_bytes: Option<usize>,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::backend::IoMetrics>,
+    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+    let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
-        .get(bucket)
+        .get(&region_key)
         .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
 
@@ -1302,27 +1225,27 @@ async fn fetch_s3_inner(
                 }))
         {
             return Err(IoError::RangeNotSupported {
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         if status == 206
             && let Some(rng) = range_header
-            && let Some(req_start) = crate::backend::parse_range_header_start(rng)
-            && !crate::backend::validate_content_range_start(&resp, req_start)
+            && let Some(req_start) = crate::error::parse_range_header_start(rng)
+            && !crate::error::validate_content_range_start(&resp, req_start)
         {
             return Err(IoError::RangeNotSupported {
-                url: crate::backend::redact_http_url(&url),
+                url: crate::error::redact_http_url(&url),
             });
         }
         if status == 200 || status == 206 {
             let content_range_total = if status == 206 {
-                crate::backend::parse_content_range_total(&resp)
+                crate::error::parse_content_range_total(&resp)
             } else {
                 None
             };
             // The body can still fail after a good status line (connection reset mid-transfer).
             let body_res = if let Some(cap) = max_bytes {
-                crate::cloud::read_response_capped(resp, cap).await
+                crate::retry::read_response_capped(resp, cap).await
             } else {
                 resp.bytes().await.map_err(IoError::Http)
             };
@@ -1344,7 +1267,7 @@ async fn fetch_s3_inner(
                 }
                 Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
                     return Err(IoError::RangeNotSupported {
-                        url: crate::backend::redact_http_url(&url),
+                        url: crate::error::redact_http_url(&url),
                     });
                 }
                 Err(IoError::Http(e))
@@ -1380,7 +1303,7 @@ async fn fetch_s3_inner(
             {
                 let cache = bucket_region_cache();
                 if cache.len() < 4096 {
-                    cache.insert(bucket.to_string(), discovered.clone());
+                    cache.insert(region_key.clone(), discovered.clone());
                 }
                 region = discovered;
                 region_redirected = true;
@@ -1409,7 +1332,7 @@ async fn fetch_s3_inner(
             }
         return Err(IoError::HttpStatus {
             status,
-            url: crate::backend::redact_http_url(&url),
+            url: crate::error::redact_http_url(&url),
         });
     }
 }

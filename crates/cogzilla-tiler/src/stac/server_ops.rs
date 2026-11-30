@@ -1,0 +1,610 @@
+//! Native async STAC operations (`JoinSet` fanout for point queries and per-asset stats,
+//! expression & DEM/spatial algorithm statistics, and polygon zonal stats) over
+//! [`TilerContext<CogStore>`] and [`NativeStacAsset`].
+
+use std::sync::Arc;
+
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_kernel::expr_vm::ExprProgram;
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
+use cogzilla_zonal::{
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
+};
+use serde_json::{Map, Value, json};
+
+use crate::band_stats::compute_f32_band_stats_with_context;
+use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
+use crate::error::TilerError;
+use crate::geo::tile_box_intersects_cog;
+use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
+use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
+use crate::stac::item::EpochFootprintMode;
+use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
+use crate::stac::native_assets::NativeStacAsset;
+use crate::stac::server_helpers::{
+    aspect_preserving_dims, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
+    reproject_wgs84_bounds, resolve_query_dims,
+};
+use crate::statistics::{
+    compute_statistics_with_options, compute_statistics_with_options_and_ortho,
+};
+use crate::zarr::{
+    compute_zarr_asset_stats_json, compute_zarr_polygon_stats, query_zarr_point_value,
+    zarr_asset_covers_bbox,
+};
+use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
+
+pub(crate) fn is_single_band_fast_stats(bands: &RenderStyle) -> bool {
+    bands.output_bands() == 1
+        && matches!(
+            bands,
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Dem { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_expr_f32_plane(
+    ctx: &TilerContext<CogStore>,
+    tiler_assets: &[crate::stac::StacRasterAsset<Arc<CogStore>>],
+    bbox: [f64; 4],
+    eval_crs: &CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    bands: &RenderStyle,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    slot_bands: Option<&[u16]>,
+    ortho: &OrthoOptions,
+) -> Result<Vec<f32>, TilerError> {
+    let raw = render_mixed_raster_bbox_with_ortho(
+        ctx, tiler_assets, bbox, eval_crs, native_preview, out_w as usize, out_h as usize, None,
+        bands, resample, OutputFormat::RawF32, nodata, None, None, true, unscale, slot_bands,
+        ortho,
+    )
+    .await?;
+    Ok(le_bytes_to_f32_vec(&raw, (out_w as usize) * (out_h as usize)))
+}
+
+/// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
+pub async fn query_cog_point_json(
+    ctx: &TilerContext<CogStore>,
+    cog: &OpenedCog,
+    lon: f64,
+    lat: f64,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    ortho: &OrthoOptions,
+) -> Result<Value, TilerError> {
+    let Some(norm_lon) = normalize_geographic_lon(lon) else {
+        return Err(TilerError::NotFound(format!(
+            "point ({lon}, {lat}) is outside dataset bounds"
+        )));
+    };
+    let sampled = sample_cog_points_at_ifd_with_ortho(
+        ctx, cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata_override, 0,
+        ortho,
+    )
+    .await?;
+    if sampled.blocks_fetched == 0 {
+        return Err(TilerError::NotFound(format!(
+            "point ({lon}, {lat}) is outside dataset bounds"
+        )));
+    }
+    let values = sampled.values_as_json_rows().into_iter().next().unwrap_or_default();
+    Ok(json!({
+        "coordinates": [lon, lat],
+        "values": values,
+        "band_names": sampled.band_names,
+        "band_descriptions": sampled.band_descriptions,
+    }))
+}
+
+/// Concurrent point query fanout across format-polymorphic STAC assets.
+#[allow(clippy::too_many_arguments)]
+pub async fn fanout_stac_point_queries(
+    ctx: &Arc<TilerContext<CogStore>>,
+    assets: Vec<NativeStacAsset>,
+    (x, y): (f64, f64),
+    (lon, lat): (f64, f64),
+    unscale: bool,
+    nodata: Option<f32>,
+    ortho: &OrthoOptions,
+    tolerate_not_found: Option<EpochFootprintMode>,
+) -> Result<Vec<Option<Value>>, TilerError> {
+    let n = assets.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, asset) in assets.into_iter().enumerate() {
+        let ctx_c = Arc::clone(ctx);
+        let ortho_i = ortho.clone();
+        set.spawn(async move {
+            let res = match asset {
+                NativeStacAsset::Cog(cog) => {
+                    query_cog_point_json(&ctx_c, &cog, lon, lat, unscale, nodata, &ortho_i).await
+                }
+                NativeStacAsset::Zarr(zarr) => {
+                    query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata)
+                        .await
+                        .map(|pt| json!({ "coordinates": pt.coordinates, "values": pt.values, "band_names": pt.band_names }))
+                }
+            };
+            (idx, res)
+        });
+    }
+    let mut ordered: Vec<Option<Value>> = vec![None; n];
+    let mut any_hit = false;
+    while let Some(res) = set.join_next().await {
+        let (idx, pt_res) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))?;
+        match pt_res {
+            Ok(pt) => {
+                ordered[idx] = Some(pt);
+                any_hit = true;
+            }
+            Err(e @ TilerError::NotFound(_)) => match tolerate_not_found {
+                Some(EpochFootprintMode::Union) => {}
+                Some(EpochFootprintMode::Intersection) | None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    if tolerate_not_found.is_some() && !any_hit {
+        return Err(TilerError::NotFound("Point is outside all STAC epoch bounds".into()));
+    }
+    Ok(ordered)
+}
+
+/// Concurrent per-asset statistics fanout across COG and Zarr STAC assets.
+#[allow(clippy::too_many_arguments)]
+pub async fn fanout_per_asset_stats_native(
+    ctx: &Arc<TilerContext<CogStore>>,
+    assets: Vec<NativeStacAsset>,
+    entry_opts: &[(Option<String>, Option<Vec<u16>>)],
+    stats_opts: &StatsOptions,
+    max_size: u32,
+    mask: Option<Arc<PolygonMask>>,
+    area_weighted: bool,
+    unscale: bool,
+    nodata: Option<f64>,
+    ortho: Option<&OrthoOptions>,
+    reject_spatial_own_expr: bool,
+) -> Result<Vec<Option<(usize, Value)>>, TilerError> {
+    let n = assets.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, asset) in assets.into_iter().enumerate() {
+        let ctx_c = Arc::clone(ctx);
+        let mask_c = mask.clone();
+        let ortho_i = ortho.cloned();
+        let mut opts_c = stats_opts.clone();
+        if let Some(expr_str) = entry_opts[idx].0.as_deref() {
+            let prog = ExprProgram::compile(expr_str).map_err(TilerError::BadRequest)?;
+            if reject_spatial_own_expr && prog.halo_pixels() > 0 {
+                return Err(TilerError::BadRequest(format!(
+                    "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                )));
+            }
+            opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
+        } else if let Some(sel) = entry_opts[idx].1.as_deref() {
+            opts_c.bidx = Some(sel.to_vec());
+        }
+        set.spawn(async move {
+            let (nb, st) = match asset {
+                NativeStacAsset::Cog(cog) => {
+                    let nb = cog.index.full_res().samples_per_pixel as usize;
+                    let st = if let Some(ref o) = ortho_i {
+                        compute_statistics_with_options_and_ortho(
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c, o,
+                        )
+                        .await?
+                    } else {
+                        compute_statistics_with_options(
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, None, &opts_c,
+                        )
+                        .await?
+                    };
+                    (nb, st)
+                }
+                NativeStacAsset::Zarr(zarr) => {
+                    let st = if let Some(ref m) = mask_c {
+                        compute_zarr_polygon_stats(
+                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, m, area_weighted,
+                            unscale, nodata, &opts_c,
+                        )
+                        .await?
+                    } else {
+                        compute_zarr_asset_stats_json(
+                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, max_size, unscale,
+                            nodata, &opts_c,
+                        )
+                        .await?
+                    };
+                    (1usize, st)
+                }
+            };
+            Ok::<_, TilerError>((idx, nb, st))
+        });
+    }
+    let mut ordered: Vec<Option<(usize, Value)>> = vec![None; n];
+    while let Some(res) = set.join_next().await {
+        let (idx, nb, st) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))??;
+        ordered[idx] = Some((nb, st));
+    }
+    Ok(ordered)
+}
+
+/// Check whether a single STAC asset (COG or Zarr) intersects a tile.
+#[allow(clippy::too_many_arguments)]
+pub fn asset_intersects_tile_native(
+    ctx: &TilerContext<CogStore>,
+    asset: &NativeStacAsset,
+    _tms: &str,
+    _coord: TileCoord,
+    _buffer: f32,
+    _tile_size: u32,
+    dst_crs: &CrsModel,
+    tile_bbox: [f64; 4],
+    ortho: &OrthoOptions,
+) -> Result<bool, TilerError> {
+    match asset {
+        NativeStacAsset::Cog(cog) => {
+            let full = cog.index.full_res();
+            if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
+                return Ok(tile_box_intersects_rpc(
+                    &resolved.model, full.width, full.height, resolved.base_height, dst_crs, tile_bbox,
+                ));
+            }
+            let crs = ctx.get_or_build_crs(cog)?;
+            Ok(tile_box_intersects_cog(&crs, full, dst_crs, tile_bbox))
+        }
+        NativeStacAsset::Zarr(z) => Ok(zarr_asset_covers_bbox(z, dst_crs, tile_bbox)),
+    }
+}
+
+/// Check whether multi-epoch STAC assets intersect a tile under the requested footprint mode.
+#[allow(clippy::too_many_arguments)]
+pub fn check_epochs_intersect_tile_native(
+    ctx: &TilerContext<CogStore>,
+    assets: &[NativeStacAsset],
+    slot_epochs: &[usize],
+    referenced_epochs: &[usize],
+    footprint_mode: EpochFootprintMode,
+    tms: &str,
+    coord: TileCoord,
+    buffer: f32,
+    tile_size: u32,
+    dst_crs: &CrsModel,
+    tile_bbox: [f64; 4],
+    ortho: &OrthoOptions,
+) -> Result<bool, TilerError> {
+    let mut epoch_hit = vec![false; referenced_epochs.len()];
+    let mut any_intersects = false;
+    for (idx, asset) in assets.iter().enumerate() {
+        if asset_intersects_tile_native(
+            ctx, asset, tms, coord, buffer, tile_size, dst_crs, tile_bbox, ortho,
+        )? {
+            any_intersects = true;
+            let ep = slot_epochs.get(idx).copied().unwrap_or(1);
+            if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
+                epoch_hit[pos] = true;
+            }
+            if footprint_mode == EpochFootprintMode::Union {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(match footprint_mode {
+        EpochFootprintMode::Intersection => !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h),
+        EpochFootprintMode::Union => any_intersects,
+    })
+}
+
+/// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
+#[allow(clippy::too_many_arguments)]
+pub async fn eval_compiled_expr_stats_native(
+    ctx: &TilerContext<CogStore>,
+    assets: &[NativeStacAsset],
+    slot_bands: Option<&[u16]>,
+    compiled: Vec<(String, ExprProgram)>,
+    bbox: [f64; 4],
+    eval_crs: &CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    stats_opts: &StatsOptions,
+    apply_unscale: impl Fn(&mut RenderStyle),
+) -> Result<Value, TilerError> {
+    let all_cog = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_)));
+    let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
+        .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
+    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
+    let mut map = Map::new();
+    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+        let mut bands = RenderStyle::ExprVm {
+            prog,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
+        if unscale {
+            apply_unscale(&mut bands);
+        }
+        let stat = if let Some(ref cogs) = cogs_fast {
+            render_native_preview_stats_style(
+                ctx, cogs, bbox, out_w, out_h, &bands, resample, nodata, unscale, &desc, stats_opts,
+            )
+            .await?
+        } else {
+            let pixels = render_expr_f32_plane(
+                ctx, &tiler_assets, bbox, eval_crs, native_preview, out_w, out_h, &bands,
+                resample, nodata, unscale, slot_bands, &OrthoOptions::default(),
+            )
+            .await?;
+            compute_f32_band_stats_with_context(ctx, &pixels, &desc, stats_opts)
+        };
+        map.insert(format!("b{}", idx + 1), stat);
+    }
+    Ok(Value::Object(map))
+}
+
+/// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
+#[allow(clippy::too_many_arguments)]
+pub async fn eval_post_dem_polygon_stats_native(
+    ctx: &TilerContext<CogStore>,
+    assets: &[NativeStacAsset],
+    cogs_opt: Option<&[Arc<OpenedCog>]>,
+    dem_slots: Option<&[u16]>,
+    bands: &RenderStyle,
+    alg_name: &str,
+    mask: &PolygonMask,
+    poly_bbox: [f64; 4],
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    stats_opts: &StatsOptions,
+    ortho: &OrthoOptions,
+) -> Result<Value, TilerError> {
+    if mask.is_empty() {
+        return Ok(empty_alg_stats_map(alg_name, stats_opts));
+    }
+    let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
+    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
+    if let Some(cogs) = cogs_opt
+        && dem_slots.is_none()
+        && is_single_band_fast_stats(bands)
+    {
+        let stat = render_wgs84_bbox_stats_style_with_ortho(
+            ctx, cogs, poly_bbox, out_w, out_h, Some(mask), bands, resample, nodata, unscale,
+            alg_name, stats_opts, ortho,
+        )
+        .await?;
+        return Ok(json!({ "b1": stat }));
+    }
+    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
+    let raw = render_mixed_raster_bbox_with_ortho(
+        ctx, &tiler_assets, poly_bbox, &CrsModel::Geographic, false, out_w as usize,
+        out_h as usize, Some(mask), bands, resample, OutputFormat::RawF32, nodata, None, None,
+        true, unscale, dem_slots, ortho,
+    )
+    .await?;
+    Ok(raw_f32_planes_to_stats_map(
+        ctx, &raw, (out_w as usize) * (out_h as usize), alg_name, stats_opts,
+    ))
+}
+
+/// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
+#[allow(clippy::too_many_arguments)]
+pub async fn eval_post_expr_polygon_stats_native(
+    ctx: &TilerContext<CogStore>,
+    assets: &[NativeStacAsset],
+    cogs_opt: Option<&[Arc<OpenedCog>]>,
+    slots: Option<&[u16]>,
+    compiled: Vec<(String, ExprProgram)>,
+    mask: &PolygonMask,
+    poly_bbox: [f64; 4],
+    dst_crs: Option<&CrsModel>,
+    coord_crs: Option<&CrsModel>,
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    stats_opts: &StatsOptions,
+    ortho: &OrthoOptions,
+    apply_unscale: impl Fn(&mut RenderStyle),
+) -> Result<Value, TilerError> {
+    if mask.is_empty() {
+        return Ok(empty_expr_stats_map(&compiled, stats_opts));
+    }
+    if width.is_none()
+        && height.is_none()
+        && !ortho.is_explicitly_requested()
+        && let Some(cogs) = cogs_opt
+        && cogs.iter().all(|c| c.index.has_geo_transform)
+        && let Some(exact) = compute_native_exact_multi_cog_expr_stats(
+            ctx, cogs, slots, mask, max_size, unscale, nodata, &compiled, stats_opts,
+        )
+        .await?
+    {
+        return Ok(exact);
+    }
+    let eval_crs = if let Some(dst) = dst_crs {
+        dst.clone()
+    } else if let Some(cc) = coord_crs
+        && !matches!(cc, CrsModel::Geographic)
+    {
+        cc.clone()
+    } else if let Some(first) = assets.first()
+        && let Ok((c, _, _, _, _, epsg_opt, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+        && epsg_opt.is_some()
+        && !matches!(c, CrsModel::Geographic)
+    {
+        c
+    } else {
+        CrsModel::Geographic
+    };
+    let mut eval_bbox = if matches!(eval_crs, CrsModel::Geographic) {
+        poly_bbox
+    } else {
+        reproject_wgs84_bounds(poly_bbox, &eval_crs)?
+    };
+    if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
+        let (px_dx, px_dy) = if matches!(eval_crs, CrsModel::Geographic) {
+            if let Some(first) = assets.first()
+                && let Ok((_, fw, fh, b, _, _, _)) = first.crs_and_bounds_with_ortho(ctx, ortho)
+            {
+                (
+                    ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),
+                    ((b[3] - b[1]).abs() / fh.max(1) as f64).max(1e-6),
+                )
+            } else {
+                (1e-5, 1e-5)
+            }
+        } else {
+            (10.0, 10.0)
+        };
+        if eval_bbox[2] <= eval_bbox[0] {
+            eval_bbox[0] -= 0.5 * px_dx;
+            eval_bbox[2] += 0.5 * px_dx;
+        }
+        if eval_bbox[3] <= eval_bbox[1] {
+            eval_bbox[1] -= 0.5 * px_dy;
+            eval_bbox[3] += 0.5 * px_dy;
+        }
+    }
+    let (def_w, def_h) = aspect_preserving_dims(eval_bbox, max_size);
+    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
+    let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
+    let mut rendered = Vec::with_capacity(compiled.len());
+    for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+        let mut bands = RenderStyle::ExprVm {
+            prog,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        };
+        if unscale {
+            apply_unscale(&mut bands);
+        }
+        let pixels = render_expr_f32_plane(
+            ctx, &tiler_assets, eval_bbox, &eval_crs, false, out_w, out_h, &bands, resample,
+            nodata, unscale, slots, ortho,
+        )
+        .await?;
+        rendered.push((format!("b{}", idx + 1), desc, pixels));
+    }
+    let plane_refs: Vec<(&str, &str, &[f32])> = rendered
+        .iter()
+        .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
+        .collect();
+    Ok(compute_exact_grid_polygon_stats_in_crs(
+        &plane_refs, eval_bbox, &eval_crs, out_w as usize, out_h as usize, mask, stats_opts,
+    ))
+}
+
+/// Compute union WGS84 bounds across a slice of [`NativeStacAsset`]s.
+pub fn union_native_assets_bounds(
+    ctx: &TilerContext<CogStore>,
+    assets: &[NativeStacAsset],
+    ortho: &OrthoOptions,
+) -> Result<[f64; 4], TilerError> {
+    let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for asset in assets {
+        let b = asset.wgs84_bounds_with_ortho(ctx, ortho)?;
+        acc = [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])];
+    }
+    acc.iter()
+        .all(|v| v.is_finite())
+        .then_some(acc)
+        .ok_or_else(|| TilerError::BadRequest("STAC item has no valid bounds".into()))
+}
+
+/// Compute single- or multi-epoch WGS84 bounds for STAC items, resolving fallback assets lazily
+/// when items omit top-level `bbox`.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_epochs_wgs84_bounds_native<F, Fut>(
+    ctx: &TilerContext<CogStore>,
+    items: &[Arc<crate::stac::StacItem>],
+    pre_resolved: Option<(&[NativeStacAsset], &[usize], &[usize], EpochFootprintMode)>,
+    requested_assets: &[String],
+    asset_specs: &[crate::stac::AssetSpec],
+    asset_bidx_by_name: &[(String, Vec<u16>)],
+    expr_raw: Option<&str>,
+    top_bidx: &[u16],
+    ortho: &OrthoOptions,
+    resolve_item_assets: F,
+) -> Result<[f64; 4], TilerError>
+where
+    F: Fn(Arc<crate::stac::StacItem>, Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<NativeStacAsset>, TilerError>>,
+{
+    if items.len() <= 1 {
+        let item = items
+            .first()
+            .ok_or_else(|| TilerError::BadRequest("missing STAC item".into()))?;
+        if let Some(b) = item.bbox.filter(|_| !ortho.is_explicitly_requested()) {
+            return Ok(b);
+        }
+        if let Some((a, _, _, _)) = pre_resolved {
+            return union_native_assets_bounds(ctx, a, ortho);
+        }
+        let names: Vec<String> = if requested_assets.is_empty() && expr_raw.is_none() {
+            item.assets.keys().take(16).cloned().collect()
+        } else {
+            crate::stac::select_stac_asset_names(item, requested_assets, expr_raw)?
+        };
+        let resolved = resolve_item_assets(Arc::clone(item), names).await?;
+        return union_native_assets_bounds(ctx, &resolved, ortho);
+    }
+
+    let (mode, referenced_epochs) = if let Some((_, _, refs, mode)) = pre_resolved {
+        (mode, refs.to_vec())
+    } else if !requested_assets.is_empty() || expr_raw.is_some() {
+        let plan = crate::stac::plan_multi_epoch_stac(
+            items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx,
+        )?;
+        (plan.footprint_mode, plan.referenced_epochs)
+    } else {
+        (EpochFootprintMode::Intersection, (1..=items.len()).collect())
+    };
+
+    let mut per_epoch = Vec::with_capacity(referenced_epochs.len());
+    for epoch in referenced_epochs {
+        let item = &items[epoch - 1];
+        if let Some(b) = item.bbox {
+            per_epoch.push(b);
+            continue;
+        }
+        let mut ep_assets: Vec<NativeStacAsset> = pre_resolved
+            .map(|(assets, epochs, _, _)| {
+                assets
+                    .iter()
+                    .zip(epochs)
+                    .filter(|(_, ep)| **ep == epoch)
+                    .map(|(a, _)| a.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ep_assets.is_empty() {
+            let names: Vec<String> = item.assets.keys().take(16).cloned().collect();
+            ep_assets = resolve_item_assets(Arc::clone(item), names).await?;
+        }
+        per_epoch.push(
+            union_native_assets_bounds(ctx, &ep_assets, ortho)
+                .map_err(|_| TilerError::BadRequest(format!("STAC epoch t{epoch} has no valid bounds")))?,
+        );
+    }
+    crate::stac::server_helpers::combine_epoch_bboxes(&per_epoch, mode)
+}

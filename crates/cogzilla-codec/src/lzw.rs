@@ -18,6 +18,12 @@ pub struct LzwDecoder {
     entries: [u64; MAX_TABLE],
 }
 
+impl std::fmt::Debug for LzwDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LzwDecoder").finish_non_exhaustive()
+    }
+}
+
 impl LzwDecoder {
     pub fn new() -> Self {
         let mut entries = [0u64; MAX_TABLE];
@@ -53,6 +59,10 @@ impl LzwDecoder {
 
         let entries = &mut self.entries;
 
+        /// Read a `code_bits`-wide big-endian LZW code from the tail of `src_ptr[..src_len]`.
+        ///
+        /// # Safety
+        /// `src_ptr` must be valid for reads of `src_len` bytes, and `code_bits` must be in `9..=12`.
         #[inline(always)]
         unsafe fn read_code_slow(
             src_ptr: *const u8,
@@ -69,6 +79,7 @@ impl LzwDecoder {
             let mut chunk: u64 = 0;
             let avail = (src_len - byte_pos).min(8);
             for k in 0..avail {
+                // SAFETY: `k < avail <= src_len - byte_pos`, so `byte_pos + k < src_len`.
                 chunk |= (unsafe { *src_ptr.add(byte_pos + k) } as u64) << (56 - k * 8);
             }
             *bit_pos = bp + (code_bits as usize);
@@ -79,17 +90,20 @@ impl LzwDecoder {
         // `prev_code != CLEAR_CODE` is already guaranteed.
         macro_rules! emit_normal_12 {
             ($code:expr, $insert_table:expr) => {{
+                // SAFETY: Caller verified `$code < next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked($code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
                 if len <= 6 {
                     if out_pos + 8 <= out_len {
+                        // SAFETY: `out_pos + 8 <= out_len` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
                         unsafe {
                             (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry);
                         }
                     } else {
                         let avail = (out_len - out_pos).min(len);
                         let bytes = entry.to_le_bytes();
+                        // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack so ranges do not overlap.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 bytes.as_ptr(),
@@ -103,6 +117,7 @@ impl LzwDecoder {
                     }
                 } else if out_pos + len <= out_len {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    // SAFETY: Dictionary entry `off..off+len` was previously written before `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
@@ -113,6 +128,7 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    // SAFETY: Dictionary entry `off..off+avail` was previously written before `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
@@ -131,6 +147,7 @@ impl LzwDecoder {
                             | ((prev_out_pos as u64) << 16)
                             | (prev_entry & 0xFF)
                     };
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                 }
@@ -153,6 +170,7 @@ impl LzwDecoder {
                 while (bit_pos >> 3) + 8 <= src_len && out_pos + 40 <= out_len {
                     let byte_pos = bit_pos >> 3;
                     let bit_off = (bit_pos & 7) as u32;
+                    // SAFETY: `byte_pos + 8 <= src_len` guarantees 8 readable bytes at `src_ptr.add(byte_pos)`.
                     let aligned = u64::from_be_bytes(unsafe {
                         (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
                     }) << bit_off;
@@ -195,6 +213,7 @@ impl LzwDecoder {
 
             let byte_pos = bit_pos >> 3;
             let bit_off = (bit_pos & 7) as u32;
+            // SAFETY: Loop guard ensures `byte_pos + 8 <= src_len`, so 8 readable bytes exist at `src_ptr.add(byte_pos)`.
             let chunk = u64::from_be_bytes(unsafe {
                 (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
             });
@@ -202,18 +221,21 @@ impl LzwDecoder {
             bit_pos += code_bits as usize;
 
             if code < next_code && (code & !1) != CLEAR_CODE {
+                // SAFETY: `code < next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked(code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
 
                 if len <= 6 {
                     if out_pos + 8 <= out_len {
+                        // SAFETY: `out_pos + 8 <= out_len` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
                         unsafe {
                             (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry);
                         }
                     } else {
                         let avail = (out_len - out_pos).min(len);
                         let bytes = entry.to_le_bytes();
+                        // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack.
                         unsafe {
                             std::ptr::copy_nonoverlapping(
                                 bytes.as_ptr(),
@@ -227,6 +249,7 @@ impl LzwDecoder {
                     }
                 } else if out_pos + len <= out_len {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    // SAFETY: Dictionary entry `off..off+len` precedes `out_pos` (non-overlapping) and `out_pos + len <= out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
@@ -237,6 +260,7 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    // SAFETY: Dictionary entry `off..off+avail` precedes `out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(off),
@@ -256,6 +280,7 @@ impl LzwDecoder {
                             | ((prev_out_pos as u64) << 16)
                             | (prev_entry & 0xFF)
                     };
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                     if next_code == max_code && code_bits < 12 {
@@ -297,10 +322,12 @@ impl LzwDecoder {
                 };
 
                 if new_len <= 6 {
+                    // SAFETY: Main loop guard guarantees `out_pos + 16 <= out_len`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
                     unsafe {
                         (out_ptr.add(out_pos) as *mut u64).write_unaligned(new_entry);
                     }
                 } else if out_pos + new_len <= out_len {
+                    // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(prev_out_pos),
@@ -312,6 +339,7 @@ impl LzwDecoder {
                 } else {
                     let avail = out_len - out_pos;
                     let copy_prev = avail.min(prev_len as usize);
+                    // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail == out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             out_ptr.add(prev_out_pos),
@@ -326,6 +354,7 @@ impl LzwDecoder {
                 }
 
                 if (next_code as usize) < MAX_TABLE {
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                     if next_code == max_code && code_bits < 12 {
@@ -345,6 +374,7 @@ impl LzwDecoder {
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
         while bit_pos + (code_bits as usize) <= src_bits && out_pos < out_len {
+            // SAFETY: `src_ptr` is valid for `src_len` bytes and `code_bits` is in `9..=12`.
             let Some(code) = (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, code_bits) })
             else {
                 break;
@@ -363,6 +393,7 @@ impl LzwDecoder {
                 if code >= 256 {
                     return Err(CodecError::Lzw("first code after CLEAR must be literal"));
                 }
+                // SAFETY: Tail loop guard guarantees `out_pos < out_len`.
                 unsafe { *out_ptr.add(out_pos) = code as u8 };
                 prev_out_pos = out_pos;
                 prev_entry = (1u64 << 48) | (code as u64);
@@ -371,6 +402,7 @@ impl LzwDecoder {
                 continue;
             }
             if code < 256 {
+                // SAFETY: Tail loop guard guarantees `out_pos < out_len`.
                 unsafe { *out_ptr.add(out_pos) = code as u8 };
                 if (next_code as usize) < MAX_TABLE {
                     let prev_len = prev_entry >> 48;
@@ -381,6 +413,7 @@ impl LzwDecoder {
                             | ((prev_out_pos as u64) << 16)
                             | (prev_entry & 0xFF)
                     };
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                     if next_code == max_code && code_bits < 12 {
@@ -393,17 +426,20 @@ impl LzwDecoder {
                 prev_code = code;
                 out_pos += 1;
             } else if code < next_code {
+                // SAFETY: `code < next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked(code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
                 let avail = (out_len - out_pos).min(len);
                 if len <= 6 {
                     let bytes = entry.to_le_bytes();
+                    // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack.
                     unsafe {
                         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr.add(out_pos), avail);
                     }
                 } else {
                     let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
+                    // SAFETY: Dictionary entry `off..off+avail` precedes `out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
                     unsafe {
                         std::ptr::copy_nonoverlapping(out_ptr.add(off), out_ptr.add(out_pos), avail);
                     }
@@ -421,6 +457,7 @@ impl LzwDecoder {
                             | ((prev_out_pos as u64) << 16)
                             | (prev_entry & 0xFF)
                     };
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                     if next_code == max_code && code_bits < 12 {
@@ -438,6 +475,7 @@ impl LzwDecoder {
                 let new_len = (prev_len as usize) + 1;
                 let avail = (out_len - out_pos).min(new_len);
                 let copy_prev = avail.min(prev_len as usize);
+                // SAFETY: `prev_out_pos + copy_prev <= out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         out_ptr.add(prev_out_pos),
@@ -458,6 +496,7 @@ impl LzwDecoder {
                     ((prev_len + 1) << 48) | ((out_pos as u64) << 16) | (first as u64)
                 };
                 if (next_code as usize) < MAX_TABLE {
+                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
                     unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
                     next_code += 1;
                     if next_code == max_code && code_bits < 12 {

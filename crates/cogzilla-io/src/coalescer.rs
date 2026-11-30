@@ -63,6 +63,17 @@ pub struct RemoteRangeCoalescer {
     pending: Arc<DashMap<u64, Arc<Mutex<Option<PendingBatch>>>, ahash::RandomState>>,
 }
 
+impl std::fmt::Debug for RemoteRangeCoalescer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteRangeCoalescer")
+            .field("window", &self.window)
+            .field("gap_threshold", &self.gap_threshold)
+            .field("max_span_bytes", &self.max_span_bytes)
+            .field("pending_datasets", &self.pending.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl RemoteRangeCoalescer {
     pub fn from_env(gap_threshold: u64, max_span_bytes: u64) -> Self {
         let ms = std::env::var("COGZILLA_RANGE_COALESCE_MS")
@@ -271,12 +282,13 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
     };
 
     if spans.len() == 1 {
-        let span = spans.into_iter().next().unwrap();
-        let res = source
-            .fetch_range_with_meta(span.start, span.end, validator.as_ref())
-            .await
-            .map(|r| r.bytes);
-        deliver_span(span, res, &mut senders, gap_stash.as_ref());
+        if let Some(span) = spans.into_iter().next() {
+            let res = source
+                .fetch_range_with_meta(span.start, span.end, validator.as_ref())
+                .await
+                .map(|r| r.bytes);
+            deliver_span(span, res, &mut senders, gap_stash.as_ref());
+        }
         return;
     }
 

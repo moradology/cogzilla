@@ -1,14 +1,69 @@
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
+//! Raster resampling, band-math expression VM, colormaps, DEM shading, and tile encoders.
+//!
+//! # Public Entry Points
+//!
+//! Most callers interact with `cogzilla-kernel` through five groups of top-level exports:
+//!
+//! - **Band input**: [`BandSource`] wraps decoded tile/strip blocks, nodata handling, and
+//!   scale/offset metadata for zero-copy sampling.
+//! - **Tile renderers (`render_*`)**:
+//!   - Single-band: [`render_single_band`]
+//!   - Multi-band RGB / SAR / astronomical: [`render_rgb_bands`], [`render_sar_rgb`],
+//!     [`render_lupton_rgb`]
+//!   - Spectral indices & arbitrary expressions: [`render_bandmath`], [`render_bandmath1`],
+//!     [`render_bandmath2`], [`render_bandmath3`], [`render_bandmath4`], [`render_expr_vm`]
+//!   - Terrain & DEM derivatives: [`render_terrain_tile`], [`render_dem_algorithm`]
+//!   - SAR speckle & complex data: [`render_speckle_tile`], [`render_complex_tile`],
+//!     [`render_complex_coherence_tile`]
+//! - **Expression VM & band math**: [`ExprProgram`] compiles TiTiler-compatible band-math
+//!   expressions (including [`ExprStage`] / [`SpatialOp`] focal stages) for scanline-vectorized
+//!   and point evaluation; [`SpectralExpr`] provides built-in spectral indices.
+//! - **Styling, colormaps & output formats**: [`SingleBandStyle`], [`RgbStyle`],
+//!   [`ResampleMode`], [`OutputFormat`], [`ColormapName`], [`ColormapLut`], [`CustomColormap`],
+//!   and [`ColorFormula`].
+//! - **Direct encoders**: [`encode_rgba_tile`], [`encode_grey_rgba_tile`], [`empty_tile_bytes`],
+//!   [`encode_npy_typed`], [`encode_npy_typed_f64`], plus the low-level codec modules
+//!   [`png_fast`], [`jpeg_fast`], [`webp_fast`], and [`geotiff`].
+//!
+//! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
+//! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
+//!
+//! # Example
+//!
+//! ```
+//! use std::str::FromStr;
+//! use cogzilla_kernel::{ColormapName, ExprProgram};
+//!
+//! let ndvi = ExprProgram::compile("(b1 - b2) / (b1 + b2)")?;
+//! let val = ndvi.eval(&[0.6, 0.2]);
+//! assert!((val - 0.5).abs() < 1e-6);
+//!
+//! let cmap = ColormapName::from_str("viridis")?;
+//! let rgb = cmap.lut().rgb[128];
+//! assert_ne!(rgb, [0, 0, 0]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
 pub mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
+pub mod expr_ast;
 pub mod expr_focal;
 pub mod expr_vm;
+pub mod geotiff;
 pub mod jpeg_fast;
+pub mod pixel_selection;
 pub mod png_fast;
+pub mod point_expr;
 pub mod render;
 pub mod source;
 pub mod webp_fast;
+
+pub use bytes::Bytes;
 
 pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
@@ -44,3 +99,114 @@ pub use source::{
     band_math_nan_to_num, band_math_nan_to_num_f64, copy_band_data_rect_to_f32,
     has_intermediate_alpha,
 };
+
+#[cfg(test)]
+mod standard_traits_tests {
+    use super::*;
+    use crate::expr_ast::ParseOptions;
+    use crate::pixel_selection::Selection;
+
+    #[test]
+    fn named_enums_display_and_from_str_roundtrip() {
+        for expr in [
+            SpectralExpr::Db,
+            SpectralExpr::SarRgb,
+            SpectralExpr::NormalizedDiff,
+            SpectralExpr::Savi,
+            SpectralExpr::Ratio,
+            SpectralExpr::Diff,
+            SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
+        ] {
+            assert_eq!(expr.to_string().parse::<SpectralExpr>().unwrap(), expr);
+        }
+        assert!("bogus".parse::<SpectralExpr>().unwrap_err().to_string().contains("ndvi"));
+
+        for cm in [
+            ColormapName::Viridis,
+            ColormapName::Magma,
+            ColormapName::Plasma,
+            ColormapName::Inferno,
+            ColormapName::Turbo,
+            ColormapName::Terrain,
+            ColormapName::Coolwarm,
+            ColormapName::Ndvi,
+        ] {
+            assert_eq!(cm.to_string().parse::<ColormapName>().unwrap(), cm);
+        }
+        assert_eq!(ColormapName::Grayscale.to_string(), "grayscale");
+        assert!("not_a_colormap".parse::<ColormapName>().unwrap_err().to_string().contains("viridis"));
+
+        for sel in [
+            Selection::First,
+            Selection::Highest,
+            Selection::Lowest,
+            Selection::Mean,
+            Selection::Median,
+            Selection::Stdev,
+            Selection::Count,
+            Selection::LastBandLow,
+            Selection::LastBandHigh,
+            Selection::Percentile(90),
+            Selection::Iqr,
+            Selection::Medoid,
+            Selection::QualityHigh,
+            Selection::QualityLow,
+        ] {
+            assert_eq!(sel.to_string().parse::<Selection>().unwrap(), sel);
+        }
+        assert!("bogus".parse::<Selection>().unwrap_err().to_string().contains("median"));
+
+        for rm in [
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            ResampleMode::Cubic,
+            ResampleMode::CubicSpline,
+            ResampleMode::Lanczos,
+            ResampleMode::Average,
+            ResampleMode::Mode,
+            ResampleMode::Gauss,
+            ResampleMode::Rms,
+            ResampleMode::Min,
+            ResampleMode::Max,
+            ResampleMode::Med,
+            ResampleMode::Q1,
+            ResampleMode::Q3,
+            ResampleMode::Sum,
+        ] {
+            assert_eq!(rm.to_string().parse::<ResampleMode>().unwrap(), rm);
+        }
+        assert!("bogus".parse::<ResampleMode>().unwrap_err().to_string().contains("bilinear"));
+
+        for fmt in [
+            OutputFormat::Png,
+            OutputFormat::Webp { quality: Some(82.0) },
+            OutputFormat::Jpeg { quality: 85 },
+            OutputFormat::RawF32,
+            OutputFormat::RawF64,
+            OutputFormat::Npy,
+            OutputFormat::NpyF64,
+            OutputFormat::RawRgba,
+        ] {
+            assert_eq!(fmt.to_string().parse::<OutputFormat>().unwrap(), fmt);
+        }
+        assert!("bogus".parse::<OutputFormat>().unwrap_err().to_string().contains("png"));
+    }
+
+    #[test]
+    fn debug_and_default_on_kernel_handles() {
+        let lut_dbg = format!("{:?}", ColormapName::Viridis.lut());
+        assert!(lut_dbg.contains("ColormapLut"));
+
+        let blocks = [None];
+        let src = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
+        let src_dbg = format!("{src:?}");
+        assert!(src_dbg.contains("BandSource"));
+        assert!(src_dbg.contains("ifd_w: 256"));
+
+        assert_eq!(ParseOptions::default(), ParseOptions::expr_vm());
+    }
+}

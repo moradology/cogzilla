@@ -78,6 +78,14 @@ pub struct GpuStatsReducer {
     staging_buf: wgpu::Buffer,
 }
 
+impl std::fmt::Debug for GpuStatsReducer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuStatsReducer")
+            .field("src_cap_elems", &self.src_cap_elems)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuStatsReducer {
     pub fn new(ctx: &GpuContext) -> Self {
         let device = Arc::clone(&ctx.device);

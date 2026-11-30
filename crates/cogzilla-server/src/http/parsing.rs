@@ -1,0 +1,48 @@
+//! Thin HTTP adapter over [`cogzilla_tiler::server_core::parsing`].
+
+use crate::http::query::ParsedQuery;
+use cogzilla_tiler::server_core::parsing as core_parsing;
+
+pub(crate) use core_parsing::query_key;
+#[cfg(any(feature = "pgstac", test))]
+pub(super) use core_parsing::reads_whole_numbers;
+pub(super) use core_parsing::{
+    apply_info_bounds_crs, filter_tile_template_query, normalize_mosaic_segs, parse_bbox4,
+    parse_ext_format, parse_pixel_selection, parse_point_coord, parse_u8_like, parse_u16_like,
+    parse_u32_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, percent_decode_opts,
+    resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range,
+    route_applies_algorithm, route_supports_pixel_selection,
+};
+
+
+pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
+    let view = core_parsing::ValidateQueryInput {
+        errors: &pq.errors,
+        algorithm: pq.algorithm.as_deref(),
+        keys: &pq.keys,
+        minzoom: pq.minzoom,
+        maxzoom: pq.maxzoom,
+    };
+    core_parsing::validate_query(segs, &view)
+}
+
+pub(super) fn apply_tilejson_overrides(
+    tj: &mut serde_json::Value,
+    pq: &ParsedQuery,
+    host: &str,
+    route_prefix: &str,
+    tms: &str,
+    raw_query: &str,
+) {
+    core_parsing::apply_tilejson_overrides(
+        tj,
+        pq.tile_scale,
+        pq.tile_format.as_deref(),
+        pq.minzoom,
+        pq.maxzoom,
+        host,
+        route_prefix,
+        tms,
+        raw_query,
+    );
+}

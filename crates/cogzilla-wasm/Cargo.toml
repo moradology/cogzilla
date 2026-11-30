@@ -2,20 +2,27 @@
 name = "cogzilla-wasm"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "Serverless browser/WASM Cloud Optimized GeoTIFF tile renderer powered by cogzilla"
+repository.workspace = true
+homepage.workspace = true
+description = "Serverless browser/WASM Cloud Optimized GeoTIFF and Zarr tile renderer powered by cogzilla-tiler"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false }
+cogzilla-io = { path = "../cogzilla-io", default-features = false }
+cogzilla-tms = { path = "../cogzilla-tms" }
+cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
+cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
-cogzilla-codec = { path = "../cogzilla-codec" }
-cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-kernel = { path = "../cogzilla-kernel" }
-cogzilla-zarr = { path = "../cogzilla-zarr" }
 bytes.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -24,6 +31,9 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true

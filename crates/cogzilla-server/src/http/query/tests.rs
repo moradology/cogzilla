@@ -1,0 +1,264 @@
+    use cogzilla_kernel::pixel_selection::Selection;
+
+    use super::types::{parse_histogram_range_spec, parse_nodata_value};
+    use super::*;
+
+    fn zarr_params(qs: &str) -> ZarrParams {
+        let FamilyParams::Zarr(zp) = parse_zarr_request(qs).family else {
+            panic!("expected FamilyParams::Zarr for {qs}");
+        };
+        *zp
+    }
+
+    #[test]
+    fn shared_25_parameters_parse_consistently() {
+        // Exercises every one of the 25 shared query parameters listed in #417.
+        let qs = concat!(
+            "algorithm=hillshade&algorithm_params=%7B%22azimuth%22%3A180%2C%22z_exaggeration%22%3A2.0%7D",
+            "&asset_as_band=true&assets=red&assets=nir&bbox=-122.5,46.5,-121.5,47.5&c=1&c=2&categorical=true",
+            "&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D&colormap_name=viridis&coord_crs=epsg:3857",
+            "&cover_scale=10&dst_crs=epsg:4326&expression=(b2-b1)/(b2%2Bb1)&f=png&format=webp",
+            "&histogram_bins=16&histogram_range=0,100&max_size=512&maxzoom=14&minzoom=4&p=5&p=95",
+            "&pixel_selection=median&tile_format=png&tilesize=512&use_epsg=true",
+        );
+        let pq = parse_query(Some(qs));
+        assert!(pq.errors.is_empty(), "unexpected errors: {:?}", pq.errors);
+        assert_eq!(pq.algorithm.as_deref(), Some("hillshade"));
+        assert!(pq.algorithm_params.is_some() && pq.algorithm_error.is_none());
+        assert!(pq.asset_as_band && pq.categorical && pq.use_epsg);
+        assert_eq!(pq.assets, vec!["red", "nir"]);
+        assert_eq!(pq.bbox_param, Some([-122.5, 46.5, -121.5, 47.5]));
+        assert_eq!(pq.categories, vec![1.0, 2.0]);
+        assert_eq!(pq.colormap, ColormapName::from_str_opt("viridis").unwrap());
+        assert!(pq.custom_colormap_json.is_none()); // colormap_name wins over inline colormap JSON
+        assert_eq!(pq.coord_crs_epsg, Some(3857));
+        assert_eq!(pq.dst_crs.as_ref().map(|(_, e)| *e), Some(4326));
+        assert_eq!(pq.expr_raw.as_deref(), Some("(b2-b1)/(b2+b1)"));
+        assert_eq!(pq.format_param.as_deref(), Some("webp"));
+        assert_eq!((pq.histogram_bins, pq.histogram_range), (Some(16), Some((0.0, 100.0))));
+        assert_eq!((pq.max_size, pq.minzoom, pq.maxzoom, pq.tile_size), (512, Some(4), Some(14), 512));
+        assert_eq!(pq.percentiles, vec![5.0, 95.0]);
+        assert_eq!(pq.pixel_selection, Selection::Median);
+        assert_eq!(pq.tile_format.as_deref(), Some("png"));
+    }
+
+    #[test]
+    fn shared_primitives_match_expected_semantics() {
+        for t in ["true", "TRUE", "1", "yes", "on", "t", "y"] {
+            assert_eq!(parse_bool(t), Some(true), "{t}");
+        }
+        for f in ["false", "FALSE", "0", "no", "off", "f", "n"] {
+            assert_eq!(parse_bool(f), Some(false), "{f}");
+        }
+        for bad in [" true ", " 0 ", "maybe"] {
+            assert_eq!(parse_bool(bad), None, "{bad}");
+        }
+        assert_eq!((parse_bool_encoded("%20true%20"), parse_bool_encoded("%200%20")), (Some(true), Some(false)));
+
+        assert!(parse_nodata_value("nan").unwrap().is_nan());
+        for (raw, want) in [
+            ("inf", Some(f64::INFINITY)),
+            ("-inf", Some(f64::NEG_INFINITY)),
+            ("-9999", Some(-9999.0)),
+            ("4294967295", Some(4294967295.0)),
+            ("16777217", Some(16777217.0)),
+            ("bad", None),
+        ] {
+            assert_eq!(parse_nodata_value(raw), want, "{raw}");
+        }
+
+        assert_eq!(parse_histogram_bins_spec("10", 1000, 1001, true), Ok(HistogramBinsSpec::Count(10)));
+        assert_eq!(parse_histogram_bins_spec("0,50,100", 1000, 1001, true), Ok(HistogramBinsSpec::Edges(vec![0.0, 50.0, 100.0])));
+        assert!(parse_histogram_bins_spec("0,50,50", 1000, 1001, true).is_err());
+        assert!(parse_histogram_bins_spec("0,50,50", 1000, 1001, false).is_ok());
+
+        assert_eq!(parse_histogram_range_spec("0,100", false), Ok((0.0, 100.0)));
+        assert!(parse_histogram_range_spec("5,5", false).is_err());
+        assert_eq!(parse_histogram_range_spec("5,5", true), Ok((5.0, 5.0)));
+        assert_eq!(parse_histogram_range_strict("0,100", true), Ok((0.0, 100.0)));
+        assert!(parse_histogram_range_strict("[0,100]", true).is_err());
+        assert!(parse_histogram_range_strict(" 0 , 100 ", true).is_err());
+
+        for (s, ok) in [
+            ("2024-06-15", true),
+            ("2024-06-15T12:30:45Z", true),
+            ("2024-06-15T12:30:45.123+02:00", true),
+            ("not-a-date", false),
+        ] {
+            assert_eq!(looks_like_rfc3339_datetime(s), ok, "{s}");
+        }
+    }
+
+    #[test]
+    fn zarr_request_shares_common_parser_for_all_12_fields_and_parses_5_zarr_fields() {
+        let qs = concat!(
+            "url=https://example.com/era5.zarr&variable=temperature&group=surface",
+            "&sel=time=2024-01-01&sel=level=500&bidx=2&decode_times=false&show_times=true",
+            "&rescale=250,310&colormap_name=viridis&resampling=bilinear&nodata=-9999",
+            "&unscale=true&return_mask=false&max_size=512&tilesize=512&format=webp&coord_crs=EPSG:3857",
+        );
+        let base = parse_query(Some(qs));
+        let zarr = parse_zarr_request(qs);
+        let c = &zarr.common;
+        assert_eq!(c.urls, base.urls);
+        assert_eq!(c.bidx, vec![2]);
+        assert_eq!(c.rescale, vec![RescaleSpec::Numeric(250.0, 310.0)]);
+        assert_eq!((c.colormap, c.resample, c.nodata), (base.colormap, ResampleMode::Bilinear, Some(-9999.0)));
+        assert!(c.unscale && !c.return_mask);
+        assert_eq!((c.max_size, c.tile_size, c.coord_crs_epsg), (512, 512, Some(3857)));
+        assert_eq!(c.format_param.as_deref(), Some("webp"));
+        let FamilyParams::Zarr(zp) = zarr.family else { panic!("expected FamilyParams::Zarr") };
+        assert_eq!((zp.variable.as_deref(), zp.group.as_deref()), (Some("temperature"), Some("surface")));
+        assert_eq!(zp.sel, vec!["time=2024-01-01", "level=500"]);
+        assert!(!zp.decode_times && zp.show_times);
+    }
+
+    #[test]
+    fn zarr_request_preserves_error_inputs_precedence_and_u64_bidx() {
+        for (qs, want) in [("tilesize=0", Some(0)), ("tilesize=9999", Some(9999)), ("tilesize=abc", None)] {
+            assert_eq!(zarr_params(qs).tilesize, want, "{qs}");
+        }
+        assert_eq!(zarr_params("coord_crs=EPSG:9999").coord_crs_raw_epsg, Some(9999));
+        assert_eq!(zarr_params("resampling=bilinear&reproject=cubic").resample, ResampleMode::Cubic);
+        assert_eq!(zarr_params("reproject=bilinear&resampling=nearest").resample, ResampleMode::Nearest);
+
+        // bidx supports > u16::MAX (e.g. hourly ERA5) and is last-wins; rescale is last-wins.
+        let req = parse_zarr_request("bidx=1&bidx=70001&rescale=0,100&rescale=250,310");
+        let FamilyParams::Zarr(zb) = req.family else { unreachable!() };
+        assert_eq!(zb.bidx, Some(70_000));
+        assert_eq!(req.common.rescale.last().copied(), Some(RescaleSpec::Numeric(250.0, 310.0)));
+
+        // Auto / percentile rescale tokens parse cleanly into RescaleSpec::Percentile and validate bounds.
+        let p_auto = parse_query(Some("rescale=auto"));
+        assert!(p_auto.errors.is_empty() && p_auto.rescale == vec![RescaleSpec::Percentile(2.0, 98.0)]);
+        let p_frac = parse_query(Some("rescale=p0.5,p99.5;p98,p2"));
+        assert!(p_frac.errors.is_empty());
+        assert_eq!(p_frac.rescale, vec![RescaleSpec::Percentile(0.5, 99.5), RescaleSpec::Percentile(98.0, 2.0)]);
+        for bad_qs in ["rescale=p-1,p98", "rescale=p2,p101", "rescale=p2,100", "rescale=pNaN,p98"] {
+            assert!(!parse_query(Some(bad_qs)).errors.is_empty(), "expected error for {bad_qs}");
+        }
+    }
+
+    #[test]
+    fn all_five_families_share_identical_common_parameters() {
+        let qs = concat!(
+            "url=https://example.com/a.tif&bidx=2&rescale=10,250&colormap_name=viridis",
+            "&resampling=bilinear&reproject=cubic&nodata=-9999&unscale=true&return_mask=false",
+            "&max_size=512&tilesize=512&format=webp&coord_crs=EPSG:3857&algorithm=hillshade&pixel_selection=median",
+        );
+        let families = [
+            ("cog", parse_cog_request(qs)),
+            ("stac", parse_stac_request(qs)),
+            ("mosaicjson", parse_mosaic_request(qs)),
+            ("searches", parse_searches_request(qs)),
+            ("zarr", parse_zarr_request(qs)),
+        ];
+        assert!(matches!(families[0].1.family, FamilyParams::Cog));
+        assert!(matches!(families[1].1.family, FamilyParams::Stac));
+        assert!(matches!(families[2].1.family, FamilyParams::MosaicJson));
+        assert!(matches!(families[3].1.family, FamilyParams::Searches));
+        assert!(matches!(families[4].1.family, FamilyParams::Zarr(_)));
+
+        let b = &families[0].1.common;
+        for (name, req) in &families[1..] {
+            let c = &req.common;
+            assert_eq!((&c.urls, &c.bidx, &c.rescale, c.colormap), (&b.urls, &b.bidx, &b.rescale, b.colormap), "{name}");
+            assert_eq!((c.resample, c.reproject, c.nodata, c.unscale, c.return_mask), (b.resample, b.reproject, b.nodata, b.unscale, b.return_mask), "{name}");
+            assert_eq!((c.max_size, c.tile_size, &c.format_param, c.coord_crs_epsg), (b.max_size, b.tile_size, &b.format_param, b.coord_crs_epsg), "{name}");
+            assert_eq!((&c.algorithm, c.pixel_selection, &c.keys, &c.errors), (&b.algorithm, b.pixel_selection, &b.keys, &b.errors), "{name}");
+        }
+    }
+
+    #[test]
+    fn cast_algorithm_params_accepts_output_dtype_and_dtype_alias() {
+        for (qs, want) in [
+            ("algorithm=cast&algorithm_params=%7B%22output_dtype%22%3A%22int16%22%7D", "int16"),
+            ("algorithm=cast&algorithm_params=%7B%22dtype%22%3A%22UINT16%22%7D", "uint16"),
+            ("algorithm=cast&algorithm_params=%7B%22output_dtype%22%3A%22int16%22%2C%22dtype%22%3A%22uint8%22%7D", "int16"),
+        ] {
+            let pq = parse_query(Some(qs));
+            assert!(pq.errors.is_empty(), "{qs}: {:?}", pq.errors);
+            assert_eq!(pq.cast_dtype.as_deref(), Some(want), "{qs}");
+        }
+    }
+
+    #[test]
+    fn terrain_stencil_algorithms_share_consistent_buffer_crop() {
+        for alg in ["hillshade", "slope", "aspect"] {
+            assert_eq!(parse_query(Some(&format!("algorithm={alg}&buffer=3"))).buffer, 0.0, "{alg} buf=3");
+            assert_eq!(parse_query(Some(&format!("algorithm={alg}&buffer=6"))).buffer, 3.0, "{alg} buf=6");
+            assert_eq!(
+                parse_query(Some(&format!("algorithm={alg}&buffer=3&algorithm_params=%7B%22buffer%22%3A0%7D"))).buffer,
+                3.0,
+                "{alg} algorithm_params.buffer=0"
+            );
+        }
+    }
+
+    #[test]
+    fn dual_and_multi_window_datetime_parsing_and_caps() {
+        let pq = parse_query(Some(
+            "datetime_a=2025-07-01/2025-08-01&datetime_b=2026-07-01/2026-08-01&pixel_selection=medoid&pixel_selection_a=first",
+        ));
+        assert!(pq.errors.is_empty() && pq.has_temporal_windows());
+        let wins = pq.temporal_windows().unwrap();
+        assert_eq!(wins.len(), 2);
+        assert_eq!((wins[0].datetime.as_str(), wins[0].pixel_selection), ("2025-07-01/2025-08-01", Some(Selection::First)));
+        assert_eq!((wins[1].datetime.as_str(), wins[1].pixel_selection), ("2026-07-01/2026-08-01", None));
+
+        // Single datetime= does NOT trigger multi-window mode.
+        let single_dt = parse_query(Some("datetime=2025-07-01/2025-08-01"));
+        assert!(!single_dt.has_temporal_windows() && single_dt.temporal_windows().unwrap().is_empty());
+
+        // Repeatable datetime= up to 4 windows works; 5th window fails with 400.
+        let d4 = "datetime=2022-01-01/2022-02-01&datetime=2023-01-01/2023-02-01&datetime=2024-01-01/2024-02-01&datetime=2025-01-01/2025-02-01";
+        assert_eq!(parse_query(Some(d4)).temporal_windows().unwrap().len(), 4);
+        assert!(parse_query(Some(&format!("{d4}&datetime=2026-01-01/2026-02-01"))).temporal_windows().is_err());
+
+        // > 4 named windows, invalid datetime, or missing datetime_b fail cleanly.
+        assert!(!parse_query(Some("datetime_e=2025-01-01/2025-02-01")).errors.is_empty());
+        assert!(!parse_query(Some("datetime_a=not-a-date")).errors.is_empty());
+        assert!(parse_query(Some("datetime_a=2025-07-01/2025-08-01")).temporal_windows().is_err());
+        assert!(parse_query(Some("datetime_a=2025-07-01/2025-08-01&datetime_c=2026-07-01/2026-08-01")).temporal_windows().is_err());
+    }
+
+    #[test]
+    fn tiff_options_parsing_and_validation() {
+        use cogzilla_kernel::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
+
+        let def = parse_query(Some("url=a.tif"));
+        assert!(def.errors.is_empty() && def.geotiff_write_options() == GeoTiffWriteOptions::default() && def.geotiff_write_options().is_uncompressed_strip());
+
+        let zstd = parse_query(Some("tiff_compression=ZSTD&tiff_predictor=floating_point&tiff_tiled=true&tiff_tile_size=512&tiff_overviews=true"));
+        assert!(zstd.errors.is_empty(), "{:?}", zstd.errors);
+        let o = zstd.geotiff_write_options();
+        assert_eq!((o.compression, o.predictor, o.tile_size, o.overviews), (GeoTiffCompression::Zstd, GeoTiffPredictor::FloatingPoint, Some(512), true));
+
+        let tiled = parse_query(Some("tiff_compression=deflate&tiff_tiled=true"));
+        assert!(tiled.errors.is_empty());
+        assert_eq!((tiled.geotiff_write_options().compression, tiled.geotiff_write_options().tile_size), (GeoTiffCompression::Deflate, Some(256)));
+
+        let zlib = parse_query(Some("tiff_compression=zlib&tiff_predictor=2"));
+        assert!(zlib.errors.is_empty());
+        assert_eq!((zlib.geotiff_write_options().compression, zlib.geotiff_write_options().predictor), (GeoTiffCompression::Deflate, GeoTiffPredictor::Horizontal));
+
+        for bad_qs in [
+            "tiff_compression=lzw", "tiff_predictor=9", "tiff_tiled=maybe",
+            "tiff_tile_size=100", "tiff_tile_size=8", "tiff_tile_size=8192", "tiff_overviews=nope",
+        ] {
+            let bad = parse_query(Some(bad_qs));
+            assert!(bad.errors.iter().any(|e| e.starts_with("invalid tiff_")), "expected invalid tiff_* error for {bad_qs}, got {:?}", bad.errors);
+        }
+    }
+
+    #[test]
+    fn scale_param_respects_max_tilesize() {
+        use super::parse_ext::checked_scale_tilesize;
+
+        assert_eq!(checked_scale_tilesize(1, 512).unwrap(), 256);
+        assert_eq!(checked_scale_tilesize(2, 512).unwrap(), 512);
+        assert!(checked_scale_tilesize(3, 512).unwrap_err().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(4, 512).unwrap_err().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(0, 2048).is_err());
+        assert!(checked_scale_tilesize(5, 2048).is_err());
+    }

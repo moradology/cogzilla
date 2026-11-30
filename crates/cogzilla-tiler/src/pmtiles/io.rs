@@ -1,0 +1,631 @@
+//! PMTiles archive opening, directory lookup, tile fetching, decoding, and point sampling.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use bytes::Bytes;
+use cogzilla_codec::{
+    DecodedBand, DecodedTile, TerrainEncoding, decode_raster_tile, decode_terrain_tile,
+};
+use cogzilla_io::{CogSource, IoError, RemoteValidator};
+use cogzilla_pmtiles::{
+    Compression, DirEntry, MAX_DECOMPRESSED_DIR_BYTES, MAX_LEAF_DEPTH, PmTilesHeader,
+    PmTilesMetadata, SPECULATIVE_OPEN_BYTES, TileLookupStep, TileType, lookup_tile_step,
+    parse_directory, zxy_to_tile_id,
+};
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+
+use super::cache::{
+    CachedDecodedTile, OpenedPmTiles, PmTilesFreshness, archive_cache_key, file_inode,
+    is_cached_archive_fresh, pmtiles_archive_cache, pmtiles_decoded_tile_cache,
+    pmtiles_leaf_dir_cache,
+};
+use super::{
+    MAX_PMTILES_TILE_BYTES, PMTILES_METRICS, ensure_supported_archive_header, is_source_changed,
+    map_codec_err, map_pmtiles_err, tile_type_image_hint,
+};
+use crate::error::TilerError;
+
+pub async fn open_pmtiles(
+    io: &cogzilla_io::CogStore,
+    raw_url: &str,
+) -> Result<Arc<OpenedPmTiles>, TilerError> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return Err(TilerError::BadRequest(
+            "missing required query parameter 'url'".into(),
+        ));
+    }
+    let store_id = io.store_id();
+    let cache = pmtiles_archive_cache();
+    if let Some(existing) = cache.get_entry(store_id, url)
+        && is_cached_archive_fresh(io, &existing).await?
+    {
+        cache.touch(&existing);
+        ensure_supported_archive_header(&existing.header)?;
+        return Ok(existing);
+    }
+
+    let lock = cache.acquire_lock(store_id, url);
+    let _guard = lock.lock().await;
+    if let Some(existing) = cache.get_entry(store_id, url)
+        && is_cached_archive_fresh(io, &existing).await?
+    {
+        cache.touch(&existing);
+        drop(_guard);
+        cache.release_lock(store_id, url, &lock);
+        ensure_supported_archive_header(&existing.header)?;
+        return Ok(existing);
+    }
+
+    let opened_res: Result<Arc<OpenedPmTiles>, TilerError> = async {
+        let source = io.open_source(url)?;
+        match &source {
+            CogSource::LocalMmap { mmap } => {
+                let local_path = cogzilla_io::resolve_local_or_reject_scheme(url)?;
+                let meta = std::fs::metadata(local_path).map_err(IoError::Fs)?;
+                let header = PmTilesHeader::parse(mmap).map_err(map_pmtiles_err)?;
+                ensure_supported_archive_header(&header)?;
+                let root_end = header
+                    .root_dir_offset
+                    .checked_add(header.root_dir_bytes)
+                    .and_then(|e| usize::try_from(e).ok())
+                    .filter(|&e| e <= mmap.len())
+                    .ok_or_else(|| {
+                        TilerError::BadRequest(
+                            "PMTiles root directory extends past end of local file".into(),
+                        )
+                    })?;
+                let root_dir = parse_directory(
+                    &mmap[header.root_dir_offset as usize..root_end],
+                    header.internal_compression,
+                )
+                .map_err(map_pmtiles_err)?;
+                let cell = tokio::sync::OnceCell::new();
+                if header.json_metadata_bytes == 0 {
+                    let _ = cell.set(Arc::new(PmTilesMetadata::default()));
+                } else if let Some(meta_end) = header
+                    .json_metadata_offset
+                    .checked_add(header.json_metadata_bytes)
+                    .and_then(|e| usize::try_from(e).ok())
+                    .filter(|&e| e <= mmap.len())
+                {
+                    let md = PmTilesMetadata::from_compressed(
+                        &mmap[header.json_metadata_offset as usize..meta_end],
+                        header.internal_compression,
+                    )
+                    .map_err(map_pmtiles_err)?;
+                    let _ = cell.set(Arc::new(md));
+                }
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let validator = format!("fs:{}:{mtime_ns}:{}", meta.len(), file_inode(&meta));
+                let freshness = PmTilesFreshness::Local {
+                    path: PathBuf::from(local_path),
+                    len: meta.len(),
+                    mtime: meta.modified().ok(),
+                    inode: file_inode(&meta),
+                };
+                Ok(Arc::new(OpenedPmTiles {
+                    store_id,
+                    url: url.to_string(),
+                    source,
+                    header,
+                    root_dir,
+                    metadata: cell,
+                    validator,
+                    remote_validator: None,
+                    freshness,
+                    last_used: AtomicU64::new(cache.budget.touch()),
+                }))
+            }
+            CogSource::RemoteHttp { .. }
+            | CogSource::RemoteS3 { .. }
+            | CogSource::RemoteGcs { .. }
+            | CogSource::RemoteAzure { .. } => {
+                // Speculative 16 KiB single-GET archive open.
+                let first = source
+                    .fetch_range_with_meta(0, SPECULATIVE_OPEN_BYTES, None)
+                    .await?;
+                let rv = RemoteValidator {
+                    etag: first.etag.clone(),
+                    last_modified: first.last_modified.clone(),
+                };
+                let header = PmTilesHeader::parse(&first.bytes).map_err(map_pmtiles_err)?;
+                ensure_supported_archive_header(&header)?;
+                let root_end = header
+                    .root_dir_offset
+                    .checked_add(header.root_dir_bytes)
+                    .ok_or_else(|| {
+                        TilerError::BadRequest("PMTiles root directory span overflow".into())
+                    })?;
+                let root_bytes = if root_end <= first.bytes.len() as u64 {
+                    first
+                        .bytes
+                        .slice(header.root_dir_offset as usize..root_end as usize)
+                } else {
+                    if header.root_dir_bytes > MAX_DECOMPRESSED_DIR_BYTES as u64 {
+                        return Err(TilerError::BadRequest(
+                            "PMTiles root directory exceeds maximum size limit".into(),
+                        ));
+                    }
+                    let fetched = source
+                        .fetch_range_with_meta(header.root_dir_offset, root_end, Some(&rv))
+                        .await?
+                        .bytes;
+                    if (fetched.len() as u64) < header.root_dir_bytes {
+                        return Err(TilerError::BadGateway(
+                            "PMTiles root directory read truncated".into(),
+                        ));
+                    }
+                    fetched
+                };
+                let root_dir = parse_directory(&root_bytes, header.internal_compression)
+                    .map_err(map_pmtiles_err)?;
+
+                let cell = tokio::sync::OnceCell::new();
+                if header.json_metadata_bytes == 0 {
+                    let _ = cell.set(Arc::new(PmTilesMetadata::default()));
+                } else if let Some(meta_end) = header
+                    .json_metadata_offset
+                    .checked_add(header.json_metadata_bytes)
+                    .filter(|&e| e <= first.bytes.len() as u64)
+                {
+                    let md = PmTilesMetadata::from_compressed(
+                        &first.bytes[header.json_metadata_offset as usize..meta_end as usize],
+                        header.internal_compression,
+                    )
+                    .map_err(map_pmtiles_err)?;
+                    let _ = cell.set(Arc::new(md));
+                }
+
+                let open_gen = PMTILES_METRICS.archives_opened.load(Ordering::Relaxed) + 1;
+                let validator = if rv.etag.is_some() || rv.last_modified.is_some() {
+                    format!(
+                        "http:{}:{}:{}",
+                        rv.etag.as_deref().unwrap_or(""),
+                        rv.last_modified.as_deref().unwrap_or(""),
+                        first.total_size.unwrap_or(0)
+                    )
+                } else {
+                    format!("remote:gen:{open_gen}")
+                };
+                let is_http = matches!(source, CogSource::RemoteHttp { .. });
+                let remote_validator =
+                    (rv.etag.is_some() || rv.last_modified.is_some()).then_some(rv.clone());
+                let freshness = if is_http {
+                    PmTilesFreshness::Remote {
+                        validator: rv,
+                        opened_at: Instant::now(),
+                        last_checked_ms: AtomicU64::new(0),
+                        revalidate_lock: tokio::sync::Mutex::new(()),
+                    }
+                } else {
+                    PmTilesFreshness::Cloud
+                };
+                Ok(Arc::new(OpenedPmTiles {
+                    store_id,
+                    url: url.to_string(),
+                    source,
+                    header,
+                    root_dir,
+                    metadata: cell,
+                    validator,
+                    remote_validator,
+                    freshness,
+                    last_used: AtomicU64::new(cache.budget.touch()),
+                }))
+            }
+        }
+    }
+    .await;
+
+    match opened_res {
+        Ok(arc) => {
+            PMTILES_METRICS
+                .archives_opened
+                .fetch_add(1, Ordering::Relaxed);
+            cache.insert_and_evict(
+                archive_cache_key(store_id, url),
+                Arc::clone(&arc),
+                io.max_open_uris(),
+            );
+            drop(_guard);
+            cache.release_lock(store_id, url, &lock);
+            Ok(arc)
+        }
+        Err(e) => {
+            drop(_guard);
+            cache.release_lock(store_id, url, &lock);
+            Err(e)
+        }
+    }
+}
+
+pub async fn lookup_tile_byte_range(
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<(u64, u64)>, TilerError> {
+    let tid = zxy_to_tile_id(z, x, y).map_err(map_pmtiles_err)?;
+    let mut cur_dir: Option<Arc<Vec<DirEntry>>> = None;
+    for _depth in 0..MAX_LEAF_DEPTH {
+        let entries: &[DirEntry] = match cur_dir {
+            Some(ref arc) => arc.as_slice(),
+            None => &archive.root_dir,
+        };
+        match lookup_tile_step(&archive.header, entries, tid).map_err(map_pmtiles_err)? {
+            TileLookupStep::Tile { start, end } => {
+                let length = end - start;
+                if length > MAX_PMTILES_TILE_BYTES as u64 {
+                    return Err(TilerError::BadRequest(format!(
+                        "PMTiles tile length {length} exceeds {MAX_PMTILES_TILE_BYTES} byte limit"
+                    )));
+                }
+                return Ok(Some((start, length)));
+            }
+            TileLookupStep::Missing => return Ok(None),
+            TileLookupStep::Leaf { start, end } => {
+                let length = end - start;
+                if length > MAX_DECOMPRESSED_DIR_BYTES as u64 {
+                    return Err(TilerError::BadRequest(format!(
+                        "PMTiles leaf directory length {length} exceeds limit"
+                    )));
+                }
+                let cache_key = format!(
+                    "s{}:{}#{}@{start}:{length}",
+                    archive.store_id, archive.url, archive.validator
+                );
+                let leaf = pmtiles_leaf_dir_cache()
+                    .get_or_fetch(&cache_key, || async {
+                        let raw = archive.fetch_range(start, end).await?;
+                        if (raw.len() as u64) < length {
+                            return Err(TilerError::BadGateway(format!(
+                                "PMTiles leaf directory truncated: expected {length} bytes, got {}",
+                                raw.len()
+                            )));
+                        }
+                        PMTILES_METRICS
+                            .leaf_dir_fetches
+                            .fetch_add(1, Ordering::Relaxed);
+                        let parsed = parse_directory(
+                            &raw[..length as usize],
+                            archive.header.internal_compression,
+                        )
+                        .map_err(map_pmtiles_err)?;
+                        Ok(Arc::new(parsed))
+                    })
+                    .await?;
+                cur_dir = Some(leaf);
+            }
+        }
+    }
+    Err(TilerError::BadRequest(
+        "PMTiles leaf directory depth exceeded maximum allowed nesting".into(),
+    ))
+}
+
+pub async fn fetch_raw_tile_payload(
+    archive: &OpenedPmTiles,
+    abs_offset: u64,
+    length: u64,
+) -> Result<Bytes, TilerError> {
+    let end = abs_offset
+        .checked_add(length)
+        .ok_or_else(|| TilerError::BadRequest("PMTiles tile byte range overflow".into()))?;
+    let raw = archive.fetch_range(abs_offset, end).await?;
+    if (raw.len() as u64) < length {
+        return Err(TilerError::BadGateway(format!(
+            "PMTiles tile payload truncated: expected {length} bytes, got {}",
+            raw.len()
+        )));
+    }
+    PMTILES_METRICS
+        .tiles_fetched
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(raw.slice(..length as usize))
+}
+
+pub async fn fetch_uncompressed_tile_payload(
+    archive: &OpenedPmTiles,
+    abs_offset: u64,
+    length: u64,
+) -> Result<Bytes, TilerError> {
+    let raw = fetch_raw_tile_payload(archive, abs_offset, length).await?;
+    if archive.header.tile_compression == Compression::None {
+        return Ok(raw);
+    }
+    let dec = cogzilla_pmtiles::decompress_pmtiles_bytes(
+        &raw,
+        archive.header.tile_compression,
+        MAX_PMTILES_TILE_BYTES,
+    )
+    .map_err(map_pmtiles_err)?;
+    Ok(Bytes::from(dec))
+}
+
+/// Fetch a zero-decode pass-through tile payload, retrying once if the remote archive changed.
+pub async fn fetch_passthrough_tile_with_retry(
+    io: &cogzilla_io::CogStore,
+    url: &str,
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Bytes, TilerError> {
+    let range = match lookup_tile_byte_range(archive, z, x, y).await {
+        Ok(r) => r,
+        Err(e) if is_source_changed(&e) => {
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, url).await?;
+            lookup_tile_byte_range(&fresh, z, x, y).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let Some((off, len)) = range else {
+        PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+        return Err(TilerError::NoContent);
+    };
+    let bytes = match fetch_uncompressed_tile_payload(archive, off, len).await {
+        Ok(b) => b,
+        Err(e) if is_source_changed(&e) => {
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, url).await?;
+            let Some((f_off, f_len)) = lookup_tile_byte_range(&fresh, z, x, y).await? else {
+                PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+                return Err(TilerError::NoContent);
+            };
+            fetch_uncompressed_tile_payload(&fresh, f_off, f_len).await?
+        }
+        Err(e) => return Err(e),
+    };
+    PMTILES_METRICS
+        .passthrough_hits
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(bytes)
+}
+
+pub async fn fetch_and_decode_elevation(
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+    encoding: TerrainEncoding,
+) -> Result<Option<Arc<DecodedBand>>, TilerError> {
+    if !archive.header.tile_within_bounds(z, x, y) {
+        return Ok(None);
+    }
+    let hint = tile_type_image_hint(archive.header.tile_type)?;
+    let enc_lbl = encoding.as_str();
+    let cache_key = format!(
+        "s{}:elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
+        archive.store_id, archive.url, archive.validator
+    );
+    let cached = pmtiles_decoded_tile_cache()
+        .get_or_decode(&cache_key, || async {
+            let Some((off, len)) = lookup_tile_byte_range(archive, z, x, y).await? else {
+                return Ok(None);
+            };
+            let bytes = fetch_uncompressed_tile_payload(archive, off, len).await?;
+            let (_, _, band) =
+                decode_terrain_tile(&bytes, hint, encoding).map_err(map_codec_err)?;
+            PMTILES_METRICS
+                .bytes_decoded
+                .fetch_add(band.data.byte_len() as u64, Ordering::Relaxed);
+            Ok(Some(CachedDecodedTile::Elevation(Arc::new(band))))
+        })
+        .await?;
+    Ok(cached.and_then(|c| match c {
+        CachedDecodedTile::Elevation(b) => Some(b),
+        CachedDecodedTile::Raster(_) => None,
+    }))
+}
+
+pub async fn fetch_and_decode_raster(
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+    apply_alpha_mask: bool,
+) -> Result<Option<Arc<DecodedTile>>, TilerError> {
+    if !archive.header.tile_within_bounds(z, x, y) {
+        return Ok(None);
+    }
+    let hint = tile_type_image_hint(archive.header.tile_type)?;
+    let mask_tag = u8::from(apply_alpha_mask);
+    let cache_key = format!(
+        "s{}:rast:{mask_tag}:{}#{}:{z}/{x}/{y}",
+        archive.store_id, archive.url, archive.validator
+    );
+    let cached = pmtiles_decoded_tile_cache()
+        .get_or_decode(&cache_key, || async {
+            let Some((off, len)) = lookup_tile_byte_range(archive, z, x, y).await? else {
+                return Ok(None);
+            };
+            let bytes = fetch_uncompressed_tile_payload(archive, off, len).await?;
+            let tile =
+                decode_raster_tile(&bytes, hint, apply_alpha_mask).map_err(map_codec_err)?;
+            let byte_len: usize = tile.bands.iter().map(|b| b.data.byte_len()).sum();
+            PMTILES_METRICS
+                .bytes_decoded
+                .fetch_add(byte_len as u64, Ordering::Relaxed);
+            Ok(Some(CachedDecodedTile::Raster(Arc::new(tile))))
+        })
+        .await?;
+    Ok(cached.and_then(|c| match c {
+        CachedDecodedTile::Raster(t) => Some(t),
+        CachedDecodedTile::Elevation(_) => None,
+    }))
+}
+
+/// Result of sampling a single elevation point from a terrain PMTiles archive.
+#[derive(Debug, Clone, Copy)]
+pub struct PmTilesPointSample {
+    pub elevation: f32,
+    pub zoom: u8,
+}
+
+/// Sample a single elevation value at `(norm_lon, lat)` from a terrain PMTiles archive.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_pmtiles_point_elevation(
+    io: &cogzilla_io::CogStore,
+    url: &str,
+    orig_px: f64,
+    orig_py: f64,
+    norm_lon: f64,
+    lat: f64,
+    z_override: Option<u8>,
+    encoding_override: Option<TerrainEncoding>,
+    nodata: Option<f32>,
+) -> Result<PmTilesPointSample, TilerError> {
+    let archive = open_pmtiles(io, url).await?;
+    if archive.header.tile_type == TileType::Mvt {
+        return Err(TilerError::BadRequest(
+            "PMTiles archive contains MVT vector tiles; /pmtiles/point is only supported on raster and terrain archives".into(),
+        ));
+    }
+    let meta = archive.metadata().await?;
+    let encoding = encoding_override.or(meta.terrain_encoding).ok_or_else(|| {
+        TilerError::BadRequest(
+            "PMTiles archive has no terrain encoding (metadata 'encoding' or ?terrain_encoding=terrarium|terrainrgb required for /pmtiles/point)".into(),
+        )
+    })?;
+    if !archive.header.point_within_bounds(norm_lon, lat) {
+        return Err(TilerError::NotFound(format!(
+            "point ({orig_px}, {orig_py}) is outside PMTiles archive bounds"
+        )));
+    }
+
+    let z = match z_override {
+        Some(zv) => {
+            if zv < archive.header.min_zoom || zv > archive.header.max_zoom {
+                return Err(TilerError::NotFound(format!(
+                    "zoom z={zv} outside PMTiles zoom range {}..={}",
+                    archive.header.min_zoom, archive.header.max_zoom
+                )));
+            }
+            zv
+        }
+        None => archive.header.max_zoom,
+    };
+    let n = (1u64 << (z as u32)) as f64;
+    let (mx, my) = lonlat_deg_to_mercator(norm_lon, lat);
+    let fx = ((mx + cogzilla_proj::ORIGIN_SHIFT) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n;
+    let fy = ((cogzilla_proj::ORIGIN_SHIFT - my) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n;
+    let tx = (fx.floor() as i64).clamp(0, (n as i64) - 1) as u32;
+    let ty = (fy.floor() as i64).clamp(0, (n as i64) - 1) as u32;
+
+    let band = match fetch_and_decode_elevation(&archive, z, tx, ty, encoding).await {
+        Ok(b) => b,
+        Err(e) if is_source_changed(&e) => {
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, url).await?;
+            fetch_and_decode_elevation(&fresh, z, tx, ty, encoding).await?
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(band) = band else {
+        return Err(TilerError::NoContent);
+    };
+
+    let tw = band.width.max(1) as usize;
+    let th = band.height.max(1) as usize;
+    let lx = (((fx - tx as f64) * (tw as f64)).floor() as usize).min(tw - 1);
+    let ly = (((fy - ty as f64) * (th as f64)).floor() as usize).min(th - 1);
+    let idx = ly * tw + lx;
+    let mut elev = band.data.get_f32(idx);
+    if let Some(nd) = nodata
+        && !nd.is_nan()
+        && elev == nd
+    {
+        elev = f32::NAN;
+    }
+
+    Ok(PmTilesPointSample {
+        elevation: elev,
+        zoom: z,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_pmtiles::PMTILES_HEADER_LEN;
+
+    #[tokio::test]
+    async fn pmtiles_open_isolates_distinct_cog_stores() {
+        let header = PmTilesHeader {
+            root_dir_offset: PMTILES_HEADER_LEN as u64,
+            root_dir_bytes: 1,
+            json_metadata_offset: 0,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: (PMTILES_HEADER_LEN + 1) as u64,
+            tile_data_bytes: 0,
+            addressed_tiles_count: 0,
+            tile_entries_count: 0,
+            tile_contents_count: 0,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+        let mut bytes = header.encode().to_vec();
+        bytes.push(0); // empty root directory (num_entries = 0)
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cogzilla_pmtiles_iso_{}_{}.pmtiles",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &bytes).expect("write temp pmtiles");
+        let path_str = tmp.to_string_lossy().into_owned();
+
+        let store_a = cogzilla_io::CogStore::new(1024 * 1024);
+        let store_b = cogzilla_io::CogStore::new(1024 * 1024);
+        assert_ne!(store_a.store_id(), store_b.store_id());
+
+        let arch_a1 = open_pmtiles(&store_a, &path_str)
+            .await
+            .expect("open archive with store_a");
+        let arch_a2 = open_pmtiles(&store_a, &path_str)
+            .await
+            .expect("re-open archive with store_a");
+        let arch_b = open_pmtiles(&store_b, &path_str)
+            .await
+            .expect("open archive with store_b");
+
+        assert_eq!(arch_a1.store_id, store_a.store_id());
+        assert_eq!(arch_b.store_id, store_b.store_id());
+        assert!(
+            Arc::ptr_eq(&arch_a1, &arch_a2),
+            "same CogStore should reuse its cached OpenedPmTiles"
+        );
+        assert!(
+            !Arc::ptr_eq(&arch_a1, &arch_b),
+            "distinct CogStore instances must not share cached OpenedPmTiles"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

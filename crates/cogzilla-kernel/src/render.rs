@@ -4,7 +4,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, GRID_DIM};
 
 use crate::colormap::{ColormapLut, ColormapName};
-use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgba};
+use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
     empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
     filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
@@ -13,6 +13,17 @@ use crate::png_fast::{
 #[inline]
 fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
+}
+
+/// Checked `(pw, ph, pw * ph)` for a `(w + 2*halo) x (h + 2*halo)` padded plane.
+/// Returns `None` on arithmetic overflow.
+#[inline]
+pub(super) fn checked_halo_dims(w: usize, h: usize, halo: usize) -> Option<(usize, usize, usize)> {
+    let h2 = halo.checked_mul(2)?;
+    let pw = w.checked_add(h2)?;
+    let ph = h.checked_add(h2)?;
+    let npad = pw.checked_mul(ph)?;
+    Some((pw, ph, npad))
 }
 
 mod complex;
@@ -24,6 +35,8 @@ mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
+#[forbid(unsafe_code)]
+pub mod tensor;
 mod widened;
 
 pub use self::complex::{
@@ -81,7 +94,7 @@ fn build_plte_nodata(lut: &ColormapLut) -> (&[u8; 768], u8) {
 }
 
 use crate::source::BandSource;
-use crate::webp_fast::{empty_transparent_webp, encode_webp_rgba};
+use crate::webp_fast::{empty_transparent_webp, encode_webp_rgb, encode_webp_rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResampleMode {
@@ -102,6 +115,61 @@ pub enum ResampleMode {
     Sum,
 }
 
+impl ResampleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearest => "nearest",
+            Self::Bilinear => "bilinear",
+            Self::Cubic => "cubic",
+            Self::CubicSpline => "cubic_spline",
+            Self::Lanczos => "lanczos",
+            Self::Average => "average",
+            Self::Mode => "mode",
+            Self::Gauss => "gauss",
+            Self::Rms => "rms",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Med => "med",
+            Self::Q1 => "q1",
+            Self::Q3 => "q3",
+            Self::Sum => "sum",
+        }
+    }
+}
+
+impl std::fmt::Display for ResampleMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ResampleMode {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nearest" => Ok(Self::Nearest),
+            "bilinear" => Ok(Self::Bilinear),
+            "cubic" => Ok(Self::Cubic),
+            "cubic_spline" | "cubicspline" => Ok(Self::CubicSpline),
+            "lanczos" => Ok(Self::Lanczos),
+            "average" => Ok(Self::Average),
+            "mode" => Ok(Self::Mode),
+            "gauss" => Ok(Self::Gauss),
+            "rms" => Ok(Self::Rms),
+            "min" => Ok(Self::Min),
+            "max" => Ok(Self::Max),
+            "med" => Ok(Self::Med),
+            "q1" => Ok(Self::Q1),
+            "q3" => Ok(Self::Q3),
+            "sum" => Ok(Self::Sum),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown resample mode '{s}' (expected one of: nearest, bilinear, cubic, cubic_spline, lanczos, average, mode, gauss, rms, min, max, med, q1, q3, sum)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OutputFormat {
     Png,
@@ -118,6 +186,47 @@ pub enum OutputFormat {
     NpyF64,
     /// Uncompressed RGBA8 (`N * N * 4` bytes), used internally for multi-scene mosaic compositing.
     RawRgba,
+}
+
+impl OutputFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Webp { .. } => "webp",
+            Self::Jpeg { .. } => "jpeg",
+            Self::RawF32 => "raw_f32",
+            Self::RawF64 => "raw_f64",
+            Self::Npy => "npy",
+            Self::NpyF64 => "npy_f64",
+            Self::RawRgba => "raw_rgba",
+        }
+    }
+}
+
+impl std::fmt::Display for OutputFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for OutputFormat {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "png" => Ok(Self::Png),
+            "webp" => Ok(Self::Webp { quality: Some(82.0) }),
+            "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
+            "raw_f32" => Ok(Self::RawF32),
+            "raw_f64" => Ok(Self::RawF64),
+            "npy" => Ok(Self::Npy),
+            "npy_f64" => Ok(Self::NpyF64),
+            "raw_rgba" => Ok(Self::RawRgba),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown output format '{s}' (expected one of: png, webp, jpeg, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -378,6 +487,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let max_x = (row_len as i32) - 2;
     #[cfg(target_arch = "aarch64")]
     {
@@ -615,6 +725,7 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
     if row_len < 2 || out_row.len() < N {
         return;
     }
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let max_x = (row_len as i32) - 2;
     #[cfg(target_arch = "aarch64")]
     {
@@ -826,10 +937,10 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
     } else {
         let (v00, v10, v01, v11) = if x0 >= 0
             && y0 >= 0
-            && x0 + 1 < src.ifd_w
-            && y0 + 1 < src.ifd_h
-            && src.nodata_override.is_none()
-            && src.scale_offset.is_none()
+            && x0 + 1 < src.ifd_w()
+            && y0 + 1 < src.ifd_h()
+            && src.nodata_override().is_none()
+            && src.scale_offset().is_none()
         {
             src.sample_quad_inbounds(x0 as u32, y0 as u32)
         } else {
@@ -846,8 +957,8 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
         let w01 = (1.0 - fx) * fy;
         let w11 = fx * fy;
 
-        let w_lim = src.ifd_w;
-        let h_lim = src.ifd_h;
+        let w_lim = src.ifd_w();
+        let h_lim = src.ifd_h();
         let in0x = x0 >= 0 && x0 < w_lim;
         let in1x = x0 + 1 >= 0 && x0 + 1 < w_lim;
         let in0y = y0 >= 0 && y0 < h_lim;
@@ -1142,7 +1253,7 @@ pub fn sample_general_unwidened(
                 lanczos3_weight(2.0 - fy),
                 lanczos3_weight(3.0 - fy),
             ];
-            if src.no_nodata
+            if src.no_nodata()
                 && let Some((band, base, stride)) = src.rect_in_block(x0 - 2, y0 - 2, 6, 6)
                 && let Some(sl) = band.data.as_f32_slice()
             {
@@ -1239,10 +1350,10 @@ fn sample_footprint_exact(
     let sy = (scale_y as f64).abs().max(1e-6);
     let cx = u as f64 + 0.5;
     let cy = v as f64 + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w as f64);
-    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w as f64);
-    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h as f64);
-    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h as f64);
+    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
+    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
         return f32::NAN;
     }
@@ -1738,6 +1849,32 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
         out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
     }
     Bytes::from(out)
+}
+
+/// Encode a packed RGB8 (`is_rgb == true`) or RGBA8 (`is_rgb == false`) tile buffer for the
+/// `Jpeg`, `Webp`, or `RawRgba` output tail shared across renderers.
+#[inline]
+pub(super) fn encode_rgba_or_rgb_tail(
+    size: u32,
+    buf: &[u8],
+    is_rgb: bool,
+    format: OutputFormat,
+) -> Bytes {
+    if is_rgb {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgb(size, size, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgb(size, size, buf, quality),
+            OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
+            _ => unreachable!(),
+        }
+    } else {
+        match format {
+            OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, buf, quality),
+            OutputFormat::Webp { quality } => encode_webp_rgba(size, size, buf, quality),
+            OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
+            _ => unreachable!(),
+        }
+    }
 }
 
 /// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.

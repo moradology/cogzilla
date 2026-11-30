@@ -2,7 +2,15 @@
 name = "cogzilla-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Raster tile decompression and image encoding codecs (Deflate, LZW, Zstd, JPEG, WebP, JXL, LERC, PNG, predictors)"
+
+[features]
+default = ["c-codecs"]
+c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -15,16 +23,14 @@ lerc-core.workspace = true
 lerc-reader.workspace = true
 jxl-oxide.workspace = true
 jxl-render.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libdeflater.workspace = true
-zstd-sys.workspace = true
-libwebp-sys.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
 flate2.workspace = true
 ruzstd.workspace = true
 image-webp.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libdeflater = { workspace = true, optional = true }
+zstd-sys = { workspace = true, optional = true }
+libwebp-sys = { workspace = true, optional = true }
 
 [lints]
 workspace = true

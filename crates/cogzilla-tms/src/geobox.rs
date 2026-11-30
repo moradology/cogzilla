@@ -1,0 +1,827 @@
+use cogzilla_proj::{CrsModel, Ellipsoid, TransverseMercator, normalize_geographic_lon};
+use cogzilla_raster::Affine2D;
+
+use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
+
+/// Default maximum pixel dimension per axis allowed by [`GeoBox::from_bbox_resolution`].
+///
+/// Prevents accidentally constructing multi-billion-pixel `GeoBox`es from mismatched CRS units
+/// or typo'd resolutions (call [`GeoBox::from_bbox_resolution_capped`] to override).
+pub const DEFAULT_MAX_GEOBOX_DIM: u32 = 65_536;
+
+/// Canonical TMS-independent target raster grid geometry: `(crs, affine, width, height)`.
+///
+/// `affine` maps pixel coordinates `(col, row)` — where `(0, 0)` is the upper-left corner of
+/// pixel `(0, 0)` and `(col + 0.5, row + 0.5)` is its center — to target CRS coordinates `(x, y)`.
+///
+/// Supports north-up (`e < 0`), south-up (`e > 0`), and rotated/sheared (`b != 0 || d != 0`)
+/// affine transforms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoBox {
+    pub crs: CrsModel,
+    pub affine: Affine2D,
+    pub width: u32,
+    pub height: u32,
+    /// Optional EPSG code identifying [`Self::crs`] for lossless GeoTIFF GeoKey tagging.
+    pub epsg: Option<u16>,
+}
+
+/// Infer an unambiguous EPSG code directly from a [`CrsModel`] when its parameters uniquely
+/// identify one (`EPSG:3857`, `EPSG:4326`, `EPSG:3395`, or WGS84 UTM `EPSG:32601..=32660` /
+/// `EPSG:32701..=32760`).
+fn infer_epsg_from_crs(crs: &CrsModel) -> Option<u16> {
+    match crs {
+        CrsModel::Epsg3857 => Some(3857),
+        CrsModel::Geographic => Some(4326),
+        CrsModel::WorldMercator => Some(3395),
+        CrsModel::TransverseMercator(tm) => {
+            if (tm.unit - 1.0).abs() > 1e-12
+                || (tm.k0 - 0.9996).abs() > 1e-12
+                || tm.m0.abs() > 1e-9
+                || (tm.false_easting - 500_000.0).abs() > 1e-6
+            {
+                return None;
+            }
+            let south = if tm.false_northing.abs() <= 1e-6 {
+                false
+            } else if (tm.false_northing - 10_000_000.0).abs() <= 1e-6 {
+                true
+            } else {
+                return None;
+            };
+            let lon0_deg = tm.lon0.to_degrees();
+            let zone_f = ((lon0_deg + 183.0) / 6.0).round();
+            if !(1.0..=60.0).contains(&zone_f) || (zone_f * 6.0 - 183.0 - lon0_deg).abs() > 1e-9 {
+                return None;
+            }
+            let zone = zone_f as u8;
+            let expected = TransverseMercator::utm(Ellipsoid::WGS84, zone, south);
+            if (tm.e - expected.e).abs() < 1e-11 && (tm.rect_a - expected.rect_a).abs() < 1e-6 {
+                Some(if south {
+                    32700 + u16::from(zone)
+                } else {
+                    32600 + u16::from(zone)
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_bbox(mut bbox: [f64; 4], crs: &CrsModel) -> Result<[f64; 4], TmsError> {
+    if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
+        return Err(TmsError::InvalidGeoBox(format!(
+            "invalid bbox: [{}, {}, {}, {}]",
+            bbox[0], bbox[1], bbox[2], bbox[3]
+        )));
+    }
+    if crs.is_geographic() && bbox[0] > bbox[2] {
+        bbox[2] += 360.0;
+    }
+    if bbox[0] >= bbox[2] {
+        return Err(TmsError::InvalidGeoBox(format!(
+            "invalid bbox: [{}, {}, {}, {}]",
+            bbox[0], bbox[1], bbox[2], bbox[3]
+        )));
+    }
+    Ok(bbox)
+}
+
+impl GeoBox {
+    /// Construct a validated `GeoBox`.
+    ///
+    /// Rejects zero dimensions, non-finite affine coefficients, or singular/degenerate affines.
+    /// Preserves north-up (`e < 0`), south-up (`e > 0`), and rotated/sheared affines.
+    pub fn new(crs: CrsModel, affine: Affine2D, width: u32, height: u32) -> Result<Self, TmsError> {
+        if width == 0 || height == 0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+        let coeffs = [affine.a, affine.b, affine.c, affine.d, affine.e, affine.f];
+        if !coeffs.iter().all(|v| v.is_finite()) {
+            return Err(TmsError::InvalidGeoBox(
+                "affine contains non-finite coefficient".into(),
+            ));
+        }
+        if affine.invert().is_none() {
+            return Err(TmsError::InvalidGeoBox(
+                "affine transform is singular (non-invertible)".into(),
+            ));
+        }
+        let epsg = infer_epsg_from_crs(&crs);
+        Ok(Self {
+            crs,
+            affine,
+            width,
+            height,
+            epsg,
+        })
+    }
+
+    /// Attach an explicit EPSG code to this `GeoBox` for lossless GeoTIFF GeoKey tagging.
+    #[must_use]
+    pub fn with_epsg(mut self, epsg: u16) -> Self {
+        self.epsg = Some(epsg);
+        self
+    }
+
+    /// Return the EPSG code of this `GeoBox` if explicitly set or unambiguously inferable from
+    /// [`Self::crs`].
+    #[inline]
+    pub fn epsg(&self) -> Option<u16> {
+        self.epsg.or_else(|| infer_epsg_from_crs(&self.crs))
+    }
+
+    /// Construct a north-up `GeoBox` spanning `bbox = [min_x, min_y, max_x, max_y]` in the CRS
+    /// identified by `epsg` with fixed pixel dimensions `(width, height)`, preserving `epsg` for
+    /// downstream GeoTIFF GeoKey tagging.
+    pub fn from_bbox_epsg(
+        bbox: [f64; 4],
+        epsg: u16,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, TmsError> {
+        let crs = CrsModel::from_epsg(epsg)?;
+        Self::from_bbox(bbox, crs, width, height).map(|gb| gb.with_epsg(epsg))
+    }
+
+    /// Construct a `GeoBox` for tile `(z, x, y)` in the given [`TmsDef`].
+    ///
+    /// When `tile_size` is `None`, uses the matrix's native `tile_width` / `tile_height`
+    /// (e.g. `256`, or `1`/`2`/`512` in `CDB1GlobalGrid`). When `Some(sz)`, scales pixel
+    /// resolution to match `sz × sz` (e.g. `Some(512)` for `@2x`) while keeping the exact
+    /// same spatial footprint.
+    pub fn from_tms_tile(
+        tms: &TmsDef,
+        z: u8,
+        x: u32,
+        y: u32,
+        tile_size: Option<u32>,
+    ) -> Result<Self, TmsError> {
+        let m = tms.matrix(z).ok_or_else(|| TmsError::InvalidTileCoord {
+            tms: tms.id.to_string(),
+            z,
+            x,
+            y,
+        })?;
+        let (min_x, max_y, span_x, span_y) =
+            tile_origin_span(m, x, y).ok_or_else(|| TmsError::InvalidTileCoord {
+                tms: tms.id.to_string(),
+                z,
+                x,
+                y,
+            })?;
+        let out_w = tile_size.unwrap_or(m.tile_width);
+        let out_h = tile_size.unwrap_or(m.tile_height);
+        if out_w == 0 || out_h == 0 {
+            return Err(TmsError::InvalidGeoBox(
+                "tile_size must be greater than zero".into(),
+            ));
+        }
+        let crs = tms.crs_model()?;
+        let affine = Affine2D {
+            a: span_x / (out_w as f64),
+            b: 0.0,
+            c: min_x,
+            d: 0.0,
+            e: -span_y / (out_h as f64),
+            f: max_y,
+        };
+        Self::new(crs, affine, out_w, out_h).map(|gb| gb.with_epsg(tms.epsg))
+    }
+
+    /// Construct a north-up `GeoBox` spanning `bbox = [min_x, min_y, max_x, max_y]` in `crs`
+    /// with fixed pixel dimensions `(width, height)`.
+    ///
+    /// Geographic antimeridian bboxes (`bbox[0] > bbox[2]`) are unwrapped (`bbox[2] += 360.0`).
+    pub fn from_bbox(
+        bbox: [f64; 4],
+        crs: CrsModel,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, TmsError> {
+        if width == 0 || height == 0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+        let [min_x, min_y, max_x, max_y] = normalize_bbox(bbox, &crs)?;
+        let affine = Affine2D {
+            a: (max_x - min_x) / (width as f64),
+            b: 0.0,
+            c: min_x,
+            d: 0.0,
+            e: -(max_y - min_y) / (height as f64),
+            f: max_y,
+        };
+        Self::new(crs, affine, width, height)
+    }
+
+    /// Construct a north-up `GeoBox` covering `bbox = [min_x, min_y, max_x, max_y]` in `crs`
+    /// at pixel resolution `(res_x, res_y)`, rejecting dimensions exceeding
+    /// [`DEFAULT_MAX_GEOBOX_DIM`] (`65_536`) per axis.
+    ///
+    /// When `snap_origin` is `true`, aligns the upper-left corner to integer multiples of
+    /// `(res_x, res_y)` so adjacent `GeoBox`es share an exact pixel grid.
+    pub fn from_bbox_resolution(
+        bbox: [f64; 4],
+        crs: CrsModel,
+        res_x: f64,
+        res_y: f64,
+        snap_origin: bool,
+    ) -> Result<Self, TmsError> {
+        Self::from_bbox_resolution_capped(
+            bbox,
+            crs,
+            res_x,
+            res_y,
+            snap_origin,
+            DEFAULT_MAX_GEOBOX_DIM,
+        )
+    }
+
+    /// Construct a north-up `GeoBox` covering `bbox = [min_x, min_y, max_x, max_y]` in `crs`
+    /// at pixel resolution `(res_x, res_y)` with an explicit per-axis `max_dim` cap.
+    ///
+    /// Rejects non-finite or non-positive resolution, `max_dim == 0`, and computed dimensions
+    /// exceeding `max_dim` on either axis.
+    pub fn from_bbox_resolution_capped(
+        bbox: [f64; 4],
+        crs: CrsModel,
+        res_x: f64,
+        res_y: f64,
+        snap_origin: bool,
+        max_dim: u32,
+    ) -> Result<Self, TmsError> {
+        if max_dim == 0 {
+            return Err(TmsError::InvalidGeoBox(
+                "max_dim must be greater than zero".into(),
+            ));
+        }
+        if !res_x.is_finite() || res_x <= 0.0 || !res_y.is_finite() || res_y <= 0.0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "resolution must be finite and positive (got {res_x}, {res_y})"
+            )));
+        }
+        let [min_x, min_y, max_x, max_y] = normalize_bbox(bbox, &crs)?;
+        let (origin_x, origin_y) = if snap_origin {
+            (
+                (min_x / res_x).floor() * res_x,
+                (max_y / res_y).ceil() * res_y,
+            )
+        } else {
+            (min_x, max_y)
+        };
+        if !origin_x.is_finite() || !origin_y.is_finite() {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "snapped origin is non-finite ({origin_x}, {origin_y})"
+            )));
+        }
+        let w_f = ((max_x - origin_x) / res_x).ceil().max(1.0);
+        let h_f = ((origin_y - min_y) / res_y).ceil().max(1.0);
+        if !w_f.is_finite()
+            || !h_f.is_finite()
+            || w_f > (max_dim as f64)
+            || h_f > (max_dim as f64)
+        {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "computed dimensions exceed max_dim {max_dim} ({w_f}x{h_f})"
+            )));
+        }
+        let width = w_f as u32;
+        let height = h_f as u32;
+        let affine = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: origin_x,
+            d: 0.0,
+            e: -res_y,
+            f: origin_y,
+        };
+        Self::new(crs, affine, width, height)
+    }
+
+    /// Construct a north-up metric `GeoBox` of `width × height` pixels at `resolution_m` metres
+    /// per pixel, centered around WGS84 `(lon, lat)` in its local UTM/UPS CRS and snapped to the
+    /// `resolution_m` grid.
+    pub fn centered_utm(
+        lon: f64,
+        lat: f64,
+        width: u32,
+        height: u32,
+        resolution_m: f64,
+    ) -> Result<Self, TmsError> {
+        if width == 0 || height == 0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+        if !resolution_m.is_finite() || resolution_m <= 0.0 {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "resolution_m must be finite and positive (got {resolution_m})"
+            )));
+        }
+        let epsg = auto_utm_epsg(lon, lat)?;
+        let crs = CrsModel::from_epsg(epsg)?;
+        let lon_norm =
+            normalize_geographic_lon(lon).ok_or(TmsError::InvalidCoord { lon, lat })?;
+        let (cx, cy) = crs.from_lonlat_deg(lon_norm, lat);
+        if !cx.is_finite() || !cy.is_finite() {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "failed to project ({lon}, {lat}) into EPSG:{epsg}"
+            )));
+        }
+        let half_w = (width as f64) * 0.5 * resolution_m;
+        let half_h = (height as f64) * 0.5 * resolution_m;
+        let origin_x = ((cx - half_w) / resolution_m).round() * resolution_m;
+        let origin_y = ((cy + half_h) / resolution_m).round() * resolution_m;
+        let affine = Affine2D {
+            a: resolution_m,
+            b: 0.0,
+            c: origin_x,
+            d: 0.0,
+            e: -resolution_m,
+            f: origin_y,
+        };
+        Self::new(crs, affine, width, height).map(|gb| gb.with_epsg(epsg))
+    }
+
+    /// Expand this `GeoBox` by `halo` pixels on all four sides.
+    ///
+    /// Shifts the origin via `self.affine.forward(-(halo as f64), -(halo as f64))` so north-up,
+    /// south-up, and rotated/sheared affines shift accurately along both axes.
+    pub fn pad_pixels(&self, halo: u32) -> Result<Self, TmsError> {
+        let two_h = halo
+            .checked_mul(2)
+            .ok_or_else(|| TmsError::InvalidGeoBox("halo overflow".into()))?;
+        let width = self
+            .width
+            .checked_add(two_h)
+            .ok_or_else(|| TmsError::InvalidGeoBox("padded width overflow".into()))?;
+        let height = self
+            .height
+            .checked_add(two_h)
+            .ok_or_else(|| TmsError::InvalidGeoBox("padded height overflow".into()))?;
+        let h = halo as f64;
+        let (c, f) = self.affine.forward(-h, -h);
+        let affine = Affine2D {
+            c,
+            f,
+            ..self.affine
+        };
+        Self::new(self.crs.clone(), affine, width, height).map(|mut gb| {
+            gb.epsg = self.epsg;
+            gb
+        })
+    }
+
+    /// Shrink this `GeoBox` by `halo` pixels on all four sides (inverse of [`Self::pad_pixels`]).
+    ///
+    /// Rejects `2 * halo >= width` or `2 * halo >= height`.
+    pub fn crop_halo(&self, halo: u32) -> Result<Self, TmsError> {
+        let two_h = halo
+            .checked_mul(2)
+            .ok_or_else(|| TmsError::InvalidGeoBox("halo overflow".into()))?;
+        if two_h >= self.width || two_h >= self.height {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "halo {halo} is too large for {}x{} GeoBox",
+                self.width, self.height
+            )));
+        }
+        let width = self.width - two_h;
+        let height = self.height - two_h;
+        let h = halo as f64;
+        let (c, f) = self.affine.forward(h, h);
+        let affine = Affine2D {
+            c,
+            f,
+            ..self.affine
+        };
+        Self::new(self.crs.clone(), affine, width, height).map(|mut gb| {
+            gb.epsg = self.epsg;
+            gb
+        })
+    }
+
+    /// Return the axis-aligned bounding box `[min_x, min_y, max_x, max_y]` in `self.crs`,
+    /// evaluated across all four outer pixel corners `(0, 0)`, `(w, 0)`, `(0, h)`, `(w, h)`.
+    pub fn bounds(&self) -> [f64; 4] {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        let corners = [
+            self.affine.forward(0.0, 0.0),
+            self.affine.forward(w, 0.0),
+            self.affine.forward(0.0, h),
+            self.affine.forward(w, h),
+        ];
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for (x, y) in corners {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        [min_x, min_y, max_x, max_y]
+    }
+
+    /// Return the WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]`,
+    /// delegating to [`CrsModel::wgs84_bounds`].
+    pub fn bounds_wgs84(&self) -> [f64; 4] {
+        self.crs
+            .wgs84_bounds(&self.affine, None, self.width, self.height)
+    }
+
+    /// Return target CRS coordinates `(x, y)` of the center of pixel `(col, row)`.
+    #[inline]
+    pub fn pixel_center(&self, col: u32, row: u32) -> (f64, f64) {
+        self.affine.forward(col as f64 + 0.5, row as f64 + 0.5)
+    }
+
+    /// Return target CRS coordinates `(x, y)` of the upper-left corner of pixel `(col, row)`.
+    #[inline]
+    pub fn pixel_ul(&self, col: u32, row: u32) -> (f64, f64) {
+        self.affine.forward(col as f64, row as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lookup_tms;
+
+    fn assert_bounds_close(a: [f64; 4], b: [f64; 4], tol: f64) {
+        for i in 0..4 {
+            assert!(
+                (a[i] - b[i]).abs() < tol,
+                "bounds[{i}] mismatch: {} vs {} (diff {})",
+                a[i],
+                b[i],
+                (a[i] - b[i]).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn from_tms_tile_matches_tile_bounds_across_grids() {
+        // WebMercatorQuad native 256 and @2x 512
+        let wm = lookup_tms("WebMercatorQuad").unwrap();
+        let gb_wm = GeoBox::from_tms_tile(wm, 4, 3, 5, None).unwrap();
+        assert_eq!((gb_wm.width, gb_wm.height), (256, 256));
+        assert_bounds_close(gb_wm.bounds(), wm.tile_bounds(4, 3, 5, 0.0, 256).unwrap(), 1e-9);
+
+        let gb_wm_2x = GeoBox::from_tms_tile(wm, 4, 3, 5, Some(512)).unwrap();
+        assert_eq!((gb_wm_2x.width, gb_wm_2x.height), (512, 512));
+        assert_bounds_close(
+            gb_wm_2x.bounds(),
+            wm.tile_bounds(4, 3, 5, 0.0, 512).unwrap(),
+            1e-9,
+        );
+
+        // WorldCRS84Quad
+        let crs84 = lookup_tms("WorldCRS84Quad").unwrap();
+        let gb_84 = GeoBox::from_tms_tile(crs84, 2, 3, 1, None).unwrap();
+        assert_bounds_close(
+            gb_84.bounds(),
+            crs84.tile_bounds(2, 3, 1, 0.0, 256).unwrap(),
+            1e-9,
+        );
+
+        // CDB1GlobalGrid: z=0 has native tile_width = 1024; matrix id "-10" has tile_width = 1
+        // Verify z=0 native tile_width=1024 and tile_size=Some(512)
+        let cdb = lookup_tms("CDB1GlobalGrid").unwrap();
+        let gb_cdb = GeoBox::from_tms_tile(cdb, 0, 10, 20, None).unwrap();
+        assert_eq!((gb_cdb.width, gb_cdb.height), (1024, 1024));
+        assert_bounds_close(
+            gb_cdb.bounds(),
+            cdb.tile_bounds(0, 10, 20, 0.0, 1024).unwrap(),
+            1e-9,
+        );
+        // Synthetic single-pixel tile_size=Some(1)
+        let gb_cdb_1 = GeoBox::from_tms_tile(cdb, 0, 10, 20, Some(1)).unwrap();
+        assert_eq!((gb_cdb_1.width, gb_cdb_1.height), (1, 1));
+        assert_bounds_close(
+            gb_cdb_1.bounds(),
+            cdb.tile_bounds(0, 10, 20, 0.0, 1).unwrap(),
+            1e-9,
+        );
+
+        // Out-of-bounds tile coord & zero tile_size rejected
+        assert!(matches!(
+            GeoBox::from_tms_tile(wm, 0, 1, 0, None),
+            Err(TmsError::InvalidTileCoord { .. })
+        ));
+        assert!(matches!(
+            GeoBox::from_tms_tile(wm, 0, 0, 0, Some(0)),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+    }
+
+    #[test]
+    fn pad_and_crop_roundtrip_north_up_south_up_and_rotated() {
+        let affines = [
+            // North-up
+            Affine2D {
+                a: 10.0,
+                b: 0.0,
+                c: 500_000.0,
+                d: 0.0,
+                e: -10.0,
+                f: 4_500_000.0,
+            },
+            // South-up (e > 0)
+            Affine2D {
+                a: 10.0,
+                b: 0.0,
+                c: 500_000.0,
+                d: 0.0,
+                e: 10.0,
+                f: 4_500_000.0,
+            },
+            // Rotated / sheared (b != 0, d != 0)
+            Affine2D {
+                a: 8.0,
+                b: 6.0,
+                c: 500_000.0,
+                d: 6.0,
+                e: -8.0,
+                f: 4_500_000.0,
+            },
+        ];
+
+        let crs = CrsModel::from_epsg(32631).unwrap();
+        for affine in affines {
+            let orig = GeoBox::new(crs.clone(), affine, 64, 48).unwrap();
+            let padded = orig.pad_pixels(4).unwrap();
+            assert_eq!((padded.width, padded.height), (72, 56));
+            // Pixel (4, 4) of padded must map to the exact same CRS point as pixel (0, 0) of orig
+            assert_eq!(padded.pixel_ul(4, 4), orig.pixel_ul(0, 0));
+            assert_eq!(padded.pixel_center(4, 4), orig.pixel_center(0, 0));
+
+            let cropped = padded.crop_halo(4).unwrap();
+            assert_eq!(cropped, orig);
+        }
+
+        // crop_halo rejects 2 * h >= width or height
+        let orig = GeoBox::new(crs, affines[0], 16, 10).unwrap();
+        assert!(matches!(orig.crop_halo(5), Err(TmsError::InvalidGeoBox(_))));
+        assert!(matches!(orig.crop_halo(8), Err(TmsError::InvalidGeoBox(_))));
+        assert!(orig.crop_halo(4).is_ok());
+    }
+
+    #[test]
+    fn bounds_handles_south_up_and_rotated_affines() {
+        let crs = CrsModel::from_epsg(32631).unwrap();
+        // South-up: x in [100, 200], y in [300, 350]
+        let south_up = GeoBox::new(
+            crs.clone(),
+            Affine2D {
+                a: 10.0,
+                b: 0.0,
+                c: 100.0,
+                d: 0.0,
+                e: 5.0,
+                f: 300.0,
+            },
+            10,
+            10,
+        )
+        .unwrap();
+        assert_eq!(south_up.bounds(), [100.0, 300.0, 200.0, 350.0]);
+
+        // 90-degree rotated: col -> +y, row -> -x
+        let rotated = GeoBox::new(
+            crs,
+            Affine2D {
+                a: 0.0,
+                b: -10.0,
+                c: 100.0,
+                d: 10.0,
+                e: 0.0,
+                f: 200.0,
+            },
+            4,
+            6,
+        )
+        .unwrap();
+        // Corners: (0,0)->(100,200), (4,0)->(100,240), (0,6)->(40,200), (4,6)->(40,240)
+        assert_eq!(rotated.bounds(), [40.0, 200.0, 100.0, 240.0]);
+    }
+
+    #[test]
+    fn bounds_wgs84_handles_antimeridian_and_polar() {
+        // Geographic antimeridian-crossing bbox
+        let gb_am =
+            GeoBox::from_bbox([170.0, -10.0, -170.0, 10.0], CrsModel::Geographic, 64, 64).unwrap();
+        let wgs = gb_am.bounds_wgs84();
+        assert!(wgs.iter().all(|v| v.is_finite()));
+        assert!((wgs[1] - (-10.0)).abs() < 1e-6);
+        assert!((wgs[3] - 10.0).abs() < 1e-6);
+
+        // Arctic polar stereographic (UPS North, EPSG:32661) covering the North Pole
+        let gb_pole = GeoBox::centered_utm(0.0, 89.0, 64, 64, 10_000.0).unwrap();
+        let wgs_pole = gb_pole.bounds_wgs84();
+        assert!(wgs_pole.iter().all(|v| v.is_finite()));
+        assert!(wgs_pole[3] > 88.0);
+    }
+
+    #[test]
+    fn from_bbox_resolution_snap_origin_aligns_adjacent_grids() {
+        let crs = CrsModel::from_epsg(32631).unwrap();
+        let g1 =
+            GeoBox::from_bbox_resolution([103.2, 201.7, 248.9, 349.1], crs.clone(), 10.0, 10.0, true)
+                .unwrap();
+        let g2 =
+            GeoBox::from_bbox_resolution([248.9, 201.7, 391.4, 349.1], crs, 10.0, 10.0, true)
+                .unwrap();
+
+        // Both origins snap to exact multiples of 10.0
+        assert_eq!(g1.affine.c, 100.0);
+        assert_eq!(g1.affine.f, 350.0);
+        assert_eq!(g2.affine.c, 240.0);
+        assert_eq!(g2.affine.f, 350.0);
+
+        // The pixel grid offset between g1 and g2 is an exact integer number of pixels
+        let col_offset = (g2.affine.c - g1.affine.c) / g1.affine.a;
+        let row_offset = (g2.affine.f - g1.affine.f) / g1.affine.e;
+        assert_eq!(col_offset, col_offset.round());
+        assert_eq!(row_offset, row_offset.round());
+
+        // Overflow / absurd dimension cap checks
+        let huge = GeoBox::from_bbox_resolution(
+            [0.0, 0.0, 1e12, 1e12],
+            CrsModel::Epsg3857,
+            1.0,
+            1.0,
+            false,
+        );
+        assert!(matches!(huge, Err(TmsError::InvalidGeoBox(_))));
+
+        // Exceeding DEFAULT_MAX_GEOBOX_DIM (65_536) is rejected by default...
+        let over_cap = GeoBox::from_bbox_resolution(
+            [0.0, 0.0, 70_000.0, 100.0],
+            crate::CrsModel::Epsg3857,
+            1.0,
+            1.0,
+            false,
+        );
+        assert!(matches!(over_cap, Err(TmsError::InvalidGeoBox(_))));
+
+        // ...while from_bbox_resolution_capped allows overriding the cap explicitly.
+        let allowed = GeoBox::from_bbox_resolution_capped(
+            [0.0, 0.0, 70_000.0, 100.0],
+            crate::CrsModel::Epsg3857,
+            1.0,
+            1.0,
+            false,
+            100_000,
+        )
+        .unwrap();
+        assert_eq!((allowed.width, allowed.height), (70_000, 100));
+        assert_eq!(allowed.affine, crate::Affine2D::from_gdal([0.0, 1.0, 0.0, 100.0, 0.0, -1.0]));
+
+        // Zero max_dim and non-positive / non-finite resolutions are rejected.
+        assert!(matches!(
+            GeoBox::from_bbox_resolution_capped([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, 1.0, 1.0, false, 0),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+        assert!(matches!(
+            GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, 0.0, 1.0, false),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+        assert!(matches!(
+            GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, f64::NAN, 1.0, false),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+    }
+
+    #[test]
+    fn centered_utm_constructs_snapped_metric_grid() {
+        let gb = GeoBox::centered_utm(-122.4194, 37.7749, 256, 256, 10.0).unwrap();
+        assert_eq!(gb.crs, CrsModel::from_epsg(32610).unwrap());
+        assert_eq!((gb.width, gb.height), (256, 256));
+        assert_eq!(gb.affine.a, 10.0);
+        assert_eq!(gb.affine.e, -10.0);
+        assert_eq!(gb.affine.c % 10.0, 0.0);
+        assert_eq!(gb.affine.f % 10.0, 0.0);
+
+        // Center of GeoBox projects back close to San Francisco
+        let (cx, cy) = gb.pixel_ul(128, 128);
+        let (lon, lat) = gb.crs.to_lonlat_deg(cx, cy);
+        assert!((lon - (-122.4194)).abs() < 1e-3);
+        assert!((lat - 37.7749).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_invalid_geobox_inputs() {
+        let crs = CrsModel::Epsg3857;
+        let id = Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 0.0,
+        };
+        // Zero dims
+        assert!(GeoBox::new(crs.clone(), id, 0, 10).is_err());
+        assert!(GeoBox::new(crs.clone(), id, 10, 0).is_err());
+        // Singular affine (det = 0)
+        let singular = Affine2D {
+            a: 1.0,
+            b: 2.0,
+            c: 0.0,
+            d: 2.0,
+            e: 4.0,
+            f: 0.0,
+        };
+        assert!(GeoBox::new(crs.clone(), singular, 10, 10).is_err());
+        // NaN coefficient
+        let nan_aff = Affine2D {
+            a: f64::NAN,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 0.0,
+        };
+        assert!(GeoBox::new(crs.clone(), nan_aff, 10, 10).is_err());
+        // Non-geographic inverted X bbox rejected
+        assert!(GeoBox::from_bbox([10.0, 0.0, 5.0, 10.0], crs, 10, 10).is_err());
+    }
+
+    #[test]
+    fn epsg_identity_is_tracked_and_inferred() {
+        // Explicit TMS EPSG (projected non-Mercator LAEA)
+        let laea = lookup_tms("EuropeanETRS89_LAEAQuad").unwrap();
+        let gb_laea = GeoBox::from_tms_tile(laea, 0, 0, 0, None).unwrap();
+        assert_eq!(gb_laea.epsg(), Some(3035));
+        assert_eq!(gb_laea.pad_pixels(2).unwrap().epsg(), Some(3035));
+        assert_eq!(gb_laea.crop_halo(2).unwrap().epsg(), Some(3035));
+
+        // centered_utm populates UTM and UPS codes
+        let gb_sf = GeoBox::centered_utm(-122.4194, 37.7749, 64, 64, 10.0).unwrap();
+        assert_eq!(gb_sf.epsg(), Some(32610));
+        let gb_pole = GeoBox::centered_utm(0.0, 89.0, 64, 64, 10_000.0).unwrap();
+        assert_eq!(gb_pole.epsg(), Some(32661));
+
+        // from_bbox_epsg preserves arbitrary EPSG codes
+        let gb_5070 =
+            GeoBox::from_bbox_epsg([0.0, 0.0, 1000.0, 1000.0], 5070, 32, 32).unwrap();
+        assert_eq!(gb_5070.epsg(), Some(5070));
+
+        // from_bbox infers 3857, 4326, 3395, and WGS84 UTM North/South
+        assert_eq!(
+            GeoBox::from_bbox([0.0, 0.0, 100.0, 100.0], CrsModel::Epsg3857, 8, 8)
+                .unwrap()
+                .epsg(),
+            Some(3857)
+        );
+        assert_eq!(
+            GeoBox::from_bbox([0.0, 0.0, 1.0, 1.0], CrsModel::Geographic, 8, 8)
+                .unwrap()
+                .epsg(),
+            Some(4326)
+        );
+        assert_eq!(
+            GeoBox::from_bbox([0.0, 0.0, 100.0, 100.0], CrsModel::WorldMercator, 8, 8)
+                .unwrap()
+                .epsg(),
+            Some(3395)
+        );
+        assert_eq!(
+            GeoBox::from_bbox(
+                [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0],
+                CrsModel::from_epsg(32610).unwrap(),
+                8,
+                8
+            )
+            .unwrap()
+            .epsg(),
+            Some(32610)
+        );
+        assert_eq!(
+            GeoBox::from_bbox(
+                [500_000.0, 6_000_000.0, 501_000.0, 6_001_000.0],
+                CrsModel::from_epsg(32755).unwrap(),
+                8,
+                8
+            )
+            .unwrap()
+            .epsg(),
+            Some(32755)
+        );
+
+        // Unmarked non-UTM projected CRS (e.g. raw Albers) returns None rather than 4326
+        let custom_albers = CrsModel::from_epsg(5070).unwrap();
+        let gb_untagged =
+            GeoBox::from_bbox([0.0, 0.0, 1000.0, 1000.0], custom_albers, 8, 8).unwrap();
+        assert_eq!(gb_untagged.epsg(), None);
+        assert_eq!(gb_untagged.with_epsg(5070).epsg(), Some(5070));
+    }
+}

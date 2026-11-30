@@ -2,24 +2,34 @@
 name = "cogzilla-kernel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "SIMD raster resampling, band math expression VM, colormaps, terrain algorithms, and fast tile encoders"
+
+[features]
+default = ["c-codecs", "mozjpeg"]
+c-codecs = ["cogzilla-codec/c-codecs", "dep:libdeflater", "dep:libwebp-sys"]
+mozjpeg = ["dep:mozjpeg"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 thiserror.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
+image-webp.workspace = true
+jpeg-encoder.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libdeflater.workspace = true
-libwebp-sys.workspace = true
-mozjpeg.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-flate2.workspace = true
+libdeflater = { workspace = true, optional = true }
+libwebp-sys = { workspace = true, optional = true }
+mozjpeg = { workspace = true, optional = true }
 
 [dev-dependencies]
 sha2.workspace = true

@@ -1,7 +1,30 @@
 use std::cell::RefCell;
 
-use crate::bandmath::fast_db_from_power;
+use crate::expr_ast::{BinaryOp, CmpOp, Expr, ParseOptions, UnaryOp, parse_expr};
 use crate::expr_focal::{SpatialOp, eval_spatial_op};
+
+/// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
+/// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
+/// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
+#[inline(always)]
+pub fn fast_db_from_power(power: f32) -> f32 {
+    if power <= 0.0 || power.is_nan() {
+        return f32::NAN;
+    }
+    if !power.is_finite() {
+        return f32::INFINITY;
+    }
+    let bits = power.to_bits();
+    let exp = ((bits >> 23) as i32 - 127) as f32;
+    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // m in [1.0, 2.0)
+    // Degree-4 minimax polynomial for log2(m) on [1, 2) via t = m - 1 in [0, 1)
+    let t = m - 1.0;
+    // 1.442_695 is a fitted polynomial coefficient, not LOG2_E.
+    #[allow(clippy::approx_constant)]
+    let log2_m = (((-0.081_615_807 * t + 0.345_287_06) * t - 0.706_980_2) * t + 1.442_695) * t;
+    // 10 * log10(2) = 3.010299956639812
+    3.010_3 * (exp + log2_m)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
@@ -328,7 +351,6 @@ pub struct ExprProgram {
     pub halo_px: u8,
 }
 
-const MAX_PARSE_DEPTH: usize = 64;
 const MAX_VM_STACK: usize = 32;
 const MAX_EXPR_BANDS: usize = 16;
 const MAX_STAGES: usize = 64;
@@ -464,19 +486,13 @@ impl ExprProgram {
                 input.len()
             ));
         }
-        let tokens = tokenize(input)?;
-        let mut p = Parser {
-            tokens: &tokens,
-            pos: 0,
-            depth: 0,
-            ops: Vec::with_capacity(tokens.len()),
+        let ast = parse_expr(input, ParseOptions::expr_vm())?;
+        let mut p = VmCompiler {
+            ops: Vec::new(),
             used_bands: Vec::new(),
             stages: Vec::new(),
         };
-        p.parse_expr()?;
-        if p.pos < p.tokens.len() {
-            return Err(format!("unexpected trailing token at position {}", p.pos));
-        }
+        p.lower(&ast)?;
         let total_ops: usize =
             p.ops.len() + p.stages.iter().map(|s| s.input_ops.len()).sum::<usize>();
         if total_ops > max_ops {
@@ -807,6 +823,10 @@ fn eval_ops_scalar(
                     sp -= 1;
                     stack[sp - 1] *= stack[sp];
                 }
+                // Tile-rendering division-by-zero policy: near-zero denominators (`|d| < 1e-12`)
+                // yield `NaN` (transparent/nodata pixel) matching `common_expr_vm.wgsl`.
+                // Note: `point_expr::Program` intentionally uses IEEE-754 `f64` division +
+                // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
                 Op::Div => {
                     sp -= 1;
                     let d = stack[sp];
@@ -1075,8 +1095,10 @@ fn eval_ops_scalar(
                 Op::Floor => {
                     stack[sp - 1] = stack[sp - 1].floor();
                 }
+                // Round-half-to-even (banker's rounding), matching NumPy `np.round()`,
+                // WGSL `round()` (spec §17.4.37), and `point_expr` (`f64::round_ties_even`).
                 Op::Round => {
-                    stack[sp - 1] = stack[sp - 1].round();
+                    stack[sp - 1] = stack[sp - 1].round_ties_even();
                 }
                 Op::Trunc => {
                     stack[sp - 1] = stack[sp - 1].trunc();
@@ -1697,7 +1719,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                 Op::Round => {
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
-                        s[i] = s[i].round();
+                        s[i] = s[i].round_ties_even();
                     }
                 }
                 Op::Trunc => {
@@ -1794,176 +1816,6 @@ fn eval_ops_row_with_slice<const N: usize>(
         }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Tok {
-    Num { val: f32, int_val: Option<u32> },
-    Ident(String),
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Percent,
-    Amp,
-    Pipe,
-    Tilde,
-    Caret,
-    LParen,
-    RParen,
-    Comma,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    EqEq,
-    BangEq,
-    Shl,
-    Shr,
-}
-
-fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        match c {
-            '+' => {
-                out.push(Tok::Plus);
-                i += 1;
-            }
-            '-' => {
-                out.push(Tok::Minus);
-                i += 1;
-            }
-            '*' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    out.push(Tok::Caret);
-                    i += 2;
-                } else {
-                    out.push(Tok::Star);
-                    i += 1;
-                }
-            }
-            '/' => {
-                out.push(Tok::Slash);
-                i += 1;
-            }
-            '%' => {
-                out.push(Tok::Percent);
-                i += 1;
-            }
-            '&' => {
-                out.push(Tok::Amp);
-                i += 1;
-            }
-            '|' => {
-                out.push(Tok::Pipe);
-                i += 1;
-            }
-            '~' => {
-                out.push(Tok::Tilde);
-                i += 1;
-            }
-            '^' => {
-                out.push(Tok::Caret);
-                i += 1;
-            }
-            '(' => {
-                out.push(Tok::LParen);
-                i += 1;
-            }
-            ')' => {
-                out.push(Tok::RParen);
-                i += 1;
-            }
-            ',' => {
-                out.push(Tok::Comma);
-                i += 1;
-            }
-            '<' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Tok::Le);
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
-                    out.push(Tok::Shl);
-                    i += 2;
-                } else {
-                    out.push(Tok::Lt);
-                    i += 1;
-                }
-            }
-            '>' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Tok::Ge);
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                    out.push(Tok::Shr);
-                    i += 2;
-                } else {
-                    out.push(Tok::Gt);
-                    i += 1;
-                }
-            }
-            '=' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Tok::EqEq);
-                    i += 2;
-                } else {
-                    return Err("expected '==' in expression".to_string());
-                }
-            }
-            '!' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
-                    out.push(Tok::BangEq);
-                    i += 2;
-                } else {
-                    return Err("expected '!=' in expression".to_string());
-                }
-            }
-            '0'..='9' | '.' => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_digit() || bytes[i] == b'.' || bytes[i] == b'e' || bytes[i] == b'E')
-                {
-                    if (bytes[i] == b'e' || bytes[i] == b'E')
-                        && i + 1 < bytes.len()
-                        && (bytes[i + 1] == b'+' || bytes[i + 1] == b'-')
-                    {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                let tok_str = &s[start..i];
-                let val = tok_str
-                    .parse::<f32>()
-                    .map_err(|_| format!("invalid number '{tok_str}'"))?;
-                let int_val = if !tok_str.is_empty() && tok_str.bytes().all(|b| b.is_ascii_digit()) {
-                    tok_str.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                out.push(Tok::Num { val, int_val });
-            }
-            'a'..='z' | 'A'..='Z' | '_' => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
-                out.push(Tok::Ident(s[start..i].to_ascii_lowercase()));
-            }
-            other => return Err(format!("unexpected character '{other}' in expression")),
-        }
-    }
-    Ok(out)
-}
-
 struct PendingStage {
     op: SpatialOp,
     input_ops: Vec<Op>,
@@ -1971,30 +1823,13 @@ struct PendingStage {
     radius: u8,
 }
 
-struct Parser<'a> {
-    tokens: &'a [Tok],
-    pos: usize,
-    depth: usize,
+struct VmCompiler {
     ops: Vec<Op>,
     used_bands: Vec<u16>,
     stages: Vec<PendingStage>,
 }
 
-impl<'a> Parser<'a> {
-    fn peek(&self) -> Option<&Tok> {
-        self.tokens.get(self.pos)
-    }
-
-    fn enter(&mut self) -> Result<(), String> {
-        self.depth += 1;
-        if self.depth > MAX_PARSE_DEPTH {
-            return Err(format!(
-                "expression nesting exceeds maximum depth ({MAX_PARSE_DEPTH})"
-            ));
-        }
-        Ok(())
-    }
-
+impl VmCompiler {
     fn band_slot(&mut self, band_1based: u16) -> u8 {
         if let Some(idx) = self.used_bands.iter().position(|&b| b == band_1based) {
             idx as u8
@@ -2005,344 +1840,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<bool, String> {
-        self.enter()?;
-        let res = (|| {
-            let mut is_bool = self.parse_bitor()?;
-            while let Some(tok) = self.peek().cloned() {
-                let op = match tok {
-                    Tok::Lt => Op::Lt,
-                    Tok::Le => Op::Le,
-                    Tok::Gt => Op::Gt,
-                    Tok::Ge => Op::Ge,
-                    Tok::EqEq => Op::Eq,
-                    Tok::BangEq => Op::Ne,
-                    _ => break,
-                };
-                self.pos += 1;
-                self.parse_bitor()?;
-                self.ops.push(op);
-                is_bool = true;
-            }
-            Ok(is_bool)
-        })();
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_bitor(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_bitand()?;
-        while matches!(self.peek(), Some(Tok::Pipe)) {
-            self.pos += 1;
-            let rhs_bool = self.parse_bitand()?;
-            self.ops.push(Op::BitOr);
-            is_bool = is_bool && rhs_bool;
-        }
-        Ok(is_bool)
-    }
-
-    fn parse_bitand(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_shift()?;
-        while matches!(self.peek(), Some(Tok::Amp)) {
-            self.pos += 1;
-            let rhs_bool = self.parse_shift()?;
-            self.ops.push(Op::BitAnd);
-            is_bool = is_bool && rhs_bool;
-        }
-        Ok(is_bool)
-    }
-
-    fn parse_shift(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_add_sub()?;
-        while let Some(tok) = self.peek().cloned() {
-            let op = match tok {
-                Tok::Shl => Op::Shl,
-                Tok::Shr => Op::Shr,
-                _ => break,
-            };
-            self.pos += 1;
-            self.parse_add_sub()?;
-            self.ops.push(op);
-            is_bool = false;
-        }
-        Ok(is_bool)
-    }
-
-    fn parse_add_sub(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_term()?;
-        while let Some(tok) = self.peek().cloned() {
-            match tok {
-                Tok::Plus => {
-                    self.pos += 1;
-                    self.parse_term()?;
-                    self.ops.push(Op::Add);
-                    is_bool = false;
-                }
-                Tok::Minus => {
-                    self.pos += 1;
-                    self.parse_term()?;
-                    self.ops.push(Op::Sub);
-                    is_bool = false;
-                }
-                _ => break,
-            }
-        }
-        Ok(is_bool)
-    }
-
-    fn parse_term(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_unary()?;
-        while let Some(tok) = self.peek().cloned() {
-            match tok {
-                Tok::Star => {
-                    self.pos += 1;
-                    self.parse_unary()?;
-                    self.ops.push(Op::Mul);
-                    is_bool = false;
-                }
-                Tok::Slash => {
-                    self.pos += 1;
-                    self.parse_unary()?;
-                    self.ops.push(Op::Div);
-                    is_bool = false;
-                }
-                Tok::Percent => {
-                    self.pos += 1;
-                    self.parse_unary()?;
-                    match self.ops.last() {
-                        Some(&Op::PushConst(c)) if c > 0.0 && c.is_normal() && c.to_bits() & 0x007f_ffff == 0 => {
-                            self.ops.pop();
-                            self.ops.push(Op::ModPow2(c));
-                        }
-                        _ => self.ops.push(Op::Mod),
-                    }
-                    is_bool = false;
-                }
-                _ => break,
-            }
-        }
-        Ok(is_bool)
-    }
-
-    // Standard math/Python precedence: `-x^2 == -(x^2)` and `2^-3 == 2^(-3)`.
-    fn parse_unary(&mut self) -> Result<bool, String> {
-        self.enter()?;
-        let res = match self.peek() {
-            Some(Tok::Minus) => {
-                self.pos += 1;
-                self.parse_unary()?;
-                self.ops.push(Op::Neg);
+    fn lower(&mut self, expr: &Expr<'_>) -> Result<bool, String> {
+        match expr {
+            Expr::Num { value, .. } => {
+                self.ops.push(Op::PushConst(*value as f32));
                 Ok(false)
             }
-            Some(Tok::Plus) => {
-                self.pos += 1;
-                self.parse_unary()
-            }
-            Some(Tok::Tilde) => {
-                self.pos += 1;
-                let inner_bool = self.parse_unary()?;
-                self.ops.push(if inner_bool { Op::BitNot } else { Op::BitNotInt });
-                Ok(inner_bool)
-            }
-            _ => self.parse_power(),
-        };
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_power(&mut self) -> Result<bool, String> {
-        let mut is_bool = self.parse_primary()?;
-        if matches!(self.peek(), Some(Tok::Caret)) {
-            self.pos += 1;
-            self.parse_unary()?;
-            self.ops.push(Op::Pow);
-            is_bool = false;
-        }
-        Ok(is_bool)
-    }
-
-    fn parse_spatial_call(&mut self, name: &str, op: SpatialOp, has_radius: bool) -> Result<bool, String> {
-        self.enter()?;
-        let res = (|| {
-            // Consume '('
-            self.pos += 1;
-            if matches!(self.peek(), Some(Tok::RParen)) {
-                return Err(if has_radius {
-                    format!("'{name}' requires 2 arguments (expr, radius)")
-                } else {
-                    format!("'{name}' requires 1 argument (expr)")
-                });
-            }
-            let saved_ops = std::mem::take(&mut self.ops);
-            if let Err(e) = self.parse_expr() {
-                self.ops = saved_ops;
-                return Err(e);
-            }
-            let input_ops = std::mem::replace(&mut self.ops, saved_ops);
-
-            let radius: u8 = if has_radius {
-                if !matches!(self.peek(), Some(Tok::Comma)) {
-                    return Err(format!("'{name}' requires 2 arguments (expr, radius)"));
-                }
-                self.pos += 1;
-                let r = match self.peek() {
-                    Some(&Tok::Num { int_val: Some(r), .. })
-                        if (1..=ExprProgram::MAX_HALO_PX as u32).contains(&r) =>
-                    {
-                        self.pos += 1;
-                        r as u8
-                    }
-                    _ => {
-                        return Err(format!(
-                            "'{name}' radius must be a constant integer literal in 1..={}",
-                            ExprProgram::MAX_HALO_PX
-                        ));
-                    }
-                };
-                if !matches!(self.peek(), Some(Tok::RParen)) {
-                    return Err(format!(
-                        "'{name}' radius must be a constant integer literal in 1..={}",
-                        ExprProgram::MAX_HALO_PX
-                    ));
-                }
-                self.pos += 1;
-                r
-            } else {
-                if matches!(self.peek(), Some(Tok::Comma)) {
-                    return Err(format!("'{name}' takes 1 argument (expr)"));
-                }
-                if !matches!(self.peek(), Some(Tok::RParen)) {
-                    return Err(format!("expected ')' after {name}(...)"));
-                }
-                self.pos += 1;
-                1
-            };
-
-            let input_max_depth = compute_max_depth(&input_ops)?;
-            if self.stages.len() >= MAX_STAGES {
-                return Err(format!(
-                    "expression has too many spatial stages (max {MAX_STAGES})"
-                ));
-            }
-            let stage_idx = self.stages.len() as u8;
-            self.stages.push(PendingStage {
-                op,
-                input_ops,
-                input_max_depth,
-                radius,
-            });
-            self.ops.push(Op::LoadStage(stage_idx));
-            Ok(false)
-        })();
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_primary(&mut self) -> Result<bool, String> {
-        let tok = self
-            .peek()
-            .cloned()
-            .ok_or_else(|| "unexpected end of expression".to_string())?;
-        match tok {
-            Tok::Num { val, .. } => {
-                self.pos += 1;
-                self.ops.push(Op::PushConst(val));
-                Ok(false)
-            }
-            Tok::LParen => {
-                self.pos += 1;
-                let inner = self.parse_expr()?;
-                if !matches!(self.peek(), Some(Tok::RParen)) {
-                    return Err("expected ')'".to_string());
-                }
-                self.pos += 1;
-                Ok(inner)
-            }
-            Tok::Ident(name) => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(Tok::LParen)) {
-                    if let Some((spatial_op, has_radius)) = match name.as_str() {
-                        "focal_max" => Some((SpatialOp::FocalMax, true)),
-                        "focal_min" => Some((SpatialOp::FocalMin, true)),
-                        "focal_mean" => Some((SpatialOp::FocalMean, true)),
-                        "focal_std" => Some((SpatialOp::FocalStd, true)),
-                        "dx" => Some((SpatialOp::Dx, false)),
-                        "dy" => Some((SpatialOp::Dy, false)),
-                        "grad" => Some((SpatialOp::Grad, false)),
-                        _ => None,
-                    } {
-                        return self.parse_spatial_call(&name, spatial_op, has_radius);
-                    }
-                    // Function call
-                    self.pos += 1;
-                    let mut argc = 0usize;
-                    let mut arg_bools = [false; 3];
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        loop {
-                            let arg_bool = self.parse_expr()?;
-                            if argc < arg_bools.len() {
-                                arg_bools[argc] = arg_bool;
-                            }
-                            argc += 1;
-                            if matches!(self.peek(), Some(Tok::Comma)) {
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    if !matches!(self.peek(), Some(Tok::RParen)) {
-                        return Err(format!("expected ')' after {name}(...)"));
-                    }
-                    self.pos += 1;
-                    let (op, returns_bool) = match (name.as_str(), argc) {
-                        ("log10", 1) => (Op::Log10, false),
-                        ("ln" | "log", 1) => (Op::Ln, false),
-                        ("log2", 1) => (Op::Log2, false),
-                        ("log1p", 1) => (Op::Log1p, false),
-                        ("db", 1) => (Op::Db, false),
-                        ("exp", 1) => (Op::Exp, false),
-                        ("expm1", 1) => (Op::Expm1, false),
-                        ("sqrt", 1) => (Op::Sqrt, false),
-                        ("abs", 1) => (Op::Abs, false),
-                        ("sign", 1) => (Op::Sign, false),
-                        ("sin", 1) => (Op::Sin, false),
-                        ("cos", 1) => (Op::Cos, false),
-                        ("tan", 1) => (Op::Tan, false),
-                        ("arcsin" | "asin", 1) => (Op::Arcsin, false),
-                        ("arccos" | "acos", 1) => (Op::Arccos, false),
-                        ("arctan" | "atan", 1) => (Op::Arctan, false),
-                        ("arctan2" | "atan2", 2) => (Op::Arctan2, false),
-                        ("sinh", 1) => (Op::Sinh, false),
-                        ("cosh", 1) => (Op::Cosh, false),
-                        ("tanh", 1) => (Op::Tanh, false),
-                        ("ceil", 1) => (Op::Ceil, false),
-                        ("floor", 1) => (Op::Floor, false),
-                        ("round", 1) => (Op::Round, false),
-                        ("trunc", 1) => (Op::Trunc, false),
-                        ("isfinite", 1) => (Op::IsFinite, true),
-                        ("isnan", 1) => (Op::IsNan, true),
-                        ("isinf", 1) => (Op::IsInf, true),
-                        ("min" | "minimum", 2) => (Op::Min, false),
-                        ("max" | "maximum", 2) => (Op::Max, false),
-                        ("clip", 3) => (Op::Clip, false),
-                        ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
-                        ("bitand", 2) => (Op::BitAnd, false),
-                        ("bitor", 2) => (Op::BitOr, false),
-                        ("xor" | "bitxor", 2) => (Op::BitXor, false),
-                        ("bitnot", 1) => (Op::BitNotInt, false),
-                        ("shl", 2) => (Op::Shl, false),
-                        ("shr", 2) => (Op::Shr, false),
-                        ("bit", 2) => (Op::Bit, true),
-                        ("in", n) if (2..=17).contains(&n) => (Op::In((n - 1) as u8), true),
-                        ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Median(n as u8), false),
-                        ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Std(n as u8), false),
-                        ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Var(n as u8), false),
-                        _ => return Err(format!("unknown function '{name}' with {argc} args")),
-                    };
-                    self.ops.push(op);
-                    Ok(returns_bool)
-                } else if name == "nan" {
+            Expr::Ident(raw) => {
+                let name = raw.to_ascii_lowercase();
+                if name == "nan" {
                     self.ops.push(Op::PushConst(f32::NAN));
                     Ok(false)
                 } else if let Some(rest) = name.strip_prefix('b') {
@@ -2359,8 +1865,222 @@ impl<'a> Parser<'a> {
                     Err(format!("unknown identifier '{name}'"))
                 }
             }
-            other => Err(format!("unexpected token {other:?}")),
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Neg => {
+                    self.lower(expr)?;
+                    self.ops.push(Op::Neg);
+                    Ok(false)
+                }
+                UnaryOp::Not => {
+                    let inner_bool = self.lower(expr)?;
+                    self.ops
+                        .push(if inner_bool { Op::BitNot } else { Op::BitNotInt });
+                    Ok(inner_bool)
+                }
+            },
+            Expr::Binary { op, lhs, rhs } => {
+                let lhs_bool = self.lower(lhs)?;
+                let rhs_bool = self.lower(rhs)?;
+                match op {
+                    BinaryOp::Add => {
+                        self.ops.push(Op::Add);
+                        Ok(false)
+                    }
+                    BinaryOp::Sub => {
+                        self.ops.push(Op::Sub);
+                        Ok(false)
+                    }
+                    BinaryOp::Mul => {
+                        self.ops.push(Op::Mul);
+                        Ok(false)
+                    }
+                    BinaryOp::Div => {
+                        self.ops.push(Op::Div);
+                        Ok(false)
+                    }
+                    BinaryOp::FloorDiv => {
+                        self.ops.push(Op::Div);
+                        self.ops.push(Op::Floor);
+                        Ok(false)
+                    }
+                    BinaryOp::Mod => {
+                        match self.ops.last() {
+                            Some(&Op::PushConst(c))
+                                if c > 0.0
+                                    && c.is_normal()
+                                    && c.to_bits() & 0x007f_ffff == 0 =>
+                            {
+                                self.ops.pop();
+                                self.ops.push(Op::ModPow2(c));
+                            }
+                            _ => self.ops.push(Op::Mod),
+                        }
+                        Ok(false)
+                    }
+                    BinaryOp::Pow => {
+                        self.ops.push(Op::Pow);
+                        Ok(false)
+                    }
+                    BinaryOp::BitAnd => {
+                        self.ops.push(Op::BitAnd);
+                        Ok(lhs_bool && rhs_bool)
+                    }
+                    BinaryOp::BitOr => {
+                        self.ops.push(Op::BitOr);
+                        Ok(lhs_bool && rhs_bool)
+                    }
+                    BinaryOp::Shl => {
+                        self.ops.push(Op::Shl);
+                        Ok(false)
+                    }
+                    BinaryOp::Shr => {
+                        self.ops.push(Op::Shr);
+                        Ok(false)
+                    }
+                }
+            }
+            Expr::Cmp { op, lhs, rhs } => {
+                self.lower(lhs)?;
+                self.lower(rhs)?;
+                self.ops.push(match op {
+                    CmpOp::Lt => Op::Lt,
+                    CmpOp::Le => Op::Le,
+                    CmpOp::Gt => Op::Gt,
+                    CmpOp::Ge => Op::Ge,
+                    CmpOp::Eq => Op::Eq,
+                    CmpOp::Ne => Op::Ne,
+                });
+                Ok(true)
+            }
+            Expr::Call { name, args } => {
+                let lower_name = name.to_ascii_lowercase();
+                if let Some((spatial_op, has_radius)) = match lower_name.as_str() {
+                    "focal_max" => Some((SpatialOp::FocalMax, true)),
+                    "focal_min" => Some((SpatialOp::FocalMin, true)),
+                    "focal_mean" => Some((SpatialOp::FocalMean, true)),
+                    "focal_std" => Some((SpatialOp::FocalStd, true)),
+                    "dx" => Some((SpatialOp::Dx, false)),
+                    "dy" => Some((SpatialOp::Dy, false)),
+                    "grad" => Some((SpatialOp::Grad, false)),
+                    _ => None,
+                } {
+                    return self.lower_spatial_call(&lower_name, spatial_op, has_radius, args);
+                }
+
+                let mut arg_bools = [false; 3];
+                for (i, arg) in args.iter().enumerate() {
+                    let b = self.lower(arg)?;
+                    if i < arg_bools.len() {
+                        arg_bools[i] = b;
+                    }
+                }
+                let argc = args.len();
+                let (op, returns_bool) = match (lower_name.as_str(), argc) {
+                    ("log10", 1) => (Op::Log10, false),
+                    ("ln" | "log", 1) => (Op::Ln, false),
+                    ("log2", 1) => (Op::Log2, false),
+                    ("log1p", 1) => (Op::Log1p, false),
+                    ("db", 1) => (Op::Db, false),
+                    ("exp", 1) => (Op::Exp, false),
+                    ("expm1", 1) => (Op::Expm1, false),
+                    ("sqrt", 1) => (Op::Sqrt, false),
+                    ("abs", 1) => (Op::Abs, false),
+                    ("sign", 1) => (Op::Sign, false),
+                    ("sin", 1) => (Op::Sin, false),
+                    ("cos", 1) => (Op::Cos, false),
+                    ("tan", 1) => (Op::Tan, false),
+                    ("arcsin" | "asin", 1) => (Op::Arcsin, false),
+                    ("arccos" | "acos", 1) => (Op::Arccos, false),
+                    ("arctan" | "atan", 1) => (Op::Arctan, false),
+                    ("arctan2" | "atan2", 2) => (Op::Arctan2, false),
+                    ("sinh", 1) => (Op::Sinh, false),
+                    ("cosh", 1) => (Op::Cosh, false),
+                    ("tanh", 1) => (Op::Tanh, false),
+                    ("ceil", 1) => (Op::Ceil, false),
+                    ("floor", 1) => (Op::Floor, false),
+                    ("round", 1) => (Op::Round, false),
+                    ("trunc", 1) => (Op::Trunc, false),
+                    ("isfinite", 1) => (Op::IsFinite, true),
+                    ("isnan", 1) => (Op::IsNan, true),
+                    ("isinf", 1) => (Op::IsInf, true),
+                    ("min" | "minimum", 2) => (Op::Min, false),
+                    ("max" | "maximum", 2) => (Op::Max, false),
+                    ("clip", 3) => (Op::Clip, false),
+                    ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
+                    ("bitand", 2) => (Op::BitAnd, false),
+                    ("bitor", 2) => (Op::BitOr, false),
+                    ("xor" | "bitxor", 2) => (Op::BitXor, false),
+                    ("bitnot", 1) => (Op::BitNotInt, false),
+                    ("shl", 2) => (Op::Shl, false),
+                    ("shr", 2) => (Op::Shr, false),
+                    ("bit", 2) => (Op::Bit, true),
+                    ("in", n) if (2..=17).contains(&n) => (Op::In((n - 1) as u8), true),
+                    ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => {
+                        (Op::Median(n as u8), false)
+                    }
+                    ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Std(n as u8), false),
+                    ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Var(n as u8), false),
+                    _ => return Err(format!("unknown function '{lower_name}' with {argc} args")),
+                };
+                self.ops.push(op);
+                Ok(returns_bool)
+            }
         }
+    }
+
+    fn lower_spatial_call(
+        &mut self,
+        name: &str,
+        op: SpatialOp,
+        has_radius: bool,
+        args: &[Expr<'_>],
+    ) -> Result<bool, String> {
+        if has_radius {
+            if args.len() != 2 {
+                return Err(format!("'{name}' requires 2 arguments (expr, radius)"));
+            }
+        } else if args.len() != 1 {
+            return Err(format!("'{name}' takes 1 argument (expr)"));
+        }
+
+        let radius: u8 = if has_radius {
+            match args[1] {
+                Expr::Num {
+                    int_val: Some(r), ..
+                } if (1..=ExprProgram::MAX_HALO_PX as u32).contains(&r) => r as u8,
+                _ => {
+                    return Err(format!(
+                        "'{name}' radius must be a constant integer literal in 1..={}",
+                        ExprProgram::MAX_HALO_PX
+                    ));
+                }
+            }
+        } else {
+            1
+        };
+
+        let saved_ops = std::mem::take(&mut self.ops);
+        if let Err(e) = self.lower(&args[0]) {
+            self.ops = saved_ops;
+            return Err(e);
+        }
+        let input_ops = std::mem::replace(&mut self.ops, saved_ops);
+
+        let input_max_depth = compute_max_depth(&input_ops)?;
+        if self.stages.len() >= MAX_STAGES {
+            return Err(format!(
+                "expression has too many spatial stages (max {MAX_STAGES})"
+            ));
+        }
+        let stage_idx = self.stages.len() as u8;
+        self.stages.push(PendingStage {
+            op,
+            input_ops,
+            input_max_depth,
+            radius,
+        });
+        self.ops.push(Op::LoadStage(stage_idx));
+        Ok(false)
     }
 }
 
@@ -2991,5 +2711,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn round_uses_ties_to_even_scalar_and_row() {
+        let prog = ExprProgram::compile("round(b1)").unwrap();
+        let cases: [(f32, f32); 5] = [
+            (-2.5, -2.0),
+            (-1.5, -2.0),
+            (0.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                prog.eval(&[input]),
+                expected,
+                "scalar round({input}) expected {expected}"
+            );
+        }
+
+        let row_in = [-2.5f32, -1.5, 0.5, 1.5, 2.5];
+        let mut row_out = [0.0f32; 5];
+        prog.eval_row(&[row_in], &mut row_out);
+        assert_eq!(row_out, [-2.0, -2.0, 0.0, 2.0, 2.0]);
     }
 }

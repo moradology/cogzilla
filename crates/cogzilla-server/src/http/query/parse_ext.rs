@@ -1,0 +1,346 @@
+use cogzilla_kernel::{ColormapName, ResampleMode};
+use crate::http::parse_coord_crs_with_epsg;
+use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
+use crate::http::query::{decode_non_empty, push_sel_spec};
+use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
+use super::parse::{set_bool, set_opt_bool};
+
+const EXPR_PLUS_MARKERS: &[&str] = &[
+    "%2b", "+-", "-+", "+*", "*+", "+/", "/+", "+^", "^+", "++", "+(", ")+", ",+",
+    "+%2f", "%2f+", "+%2a", "%2a+", "+%5e", "%5e+", "+%28", "%28+", "+%29", "%29+", "%2c+",
+    "+%3c", "%3c+", "+%3e", "%3e+", "+%3d", "%3d+", "+%21", "%21+", "+%3b", "%3b+",
+    "+<", "<+", "+>", ">+", "+=", "=+", "+!", "+;", ";+", "+&", "&+", "+|", "|+", "+~",
+    "+%26", "%26+", "+%7c", "%7c+", "+%7e",
+];
+
+pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, String> {
+    if !(1..=4).contains(&sc) {
+        return Err("expected scale in 1..=4".into());
+    }
+    let sz = sc.saturating_mul(256);
+    if sz > max_ts {
+        return Err(format!("scale={sc} produces tile size {sz} exceeding maximum {max_ts}"));
+    }
+    Ok(sz)
+}
+
+fn set_crs(dst: &mut Option<(cogzilla_proj::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
+    match parse_coord_crs_with_epsg(&percent_decode(v)) {
+        Ok(pair) => *dst = Some(pair),
+        Err(msg) => bad(&msg),
+    }
+}
+
+pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_errors: &mut Vec<String>) {
+    let mut bad = |what: &str| pq_errors.push(format!("invalid {k}={}: {what}", percent_decode(v)));
+    match k {
+        "rescale" => {
+            for group in percent_decode(v).split(';') {
+                let cleaned = group.trim().trim_matches(|c| c == '[' || c == ']').trim();
+                if cleaned.eq_ignore_ascii_case("auto") {
+                    pq.rescale.push(RescaleSpec::Percentile(2.0, 98.0));
+                    continue;
+                }
+                let Some((a, b)) = cleaned.split_once(',') else {
+                    bad("expected finite min,max, 'auto', or p<lo>,p<hi>");
+                    continue;
+                };
+                let (a, b) = (a.trim(), b.trim());
+                if let (Some(pa), Some(pb)) = (
+                    a.strip_prefix(['p', 'P']),
+                    b.strip_prefix(['p', 'P']),
+                ) {
+                    match (pa.parse::<f32>(), pb.parse::<f32>()) {
+                        (Ok(lo), Ok(hi))
+                            if lo.is_finite() && hi.is_finite()
+                                && (0.0..=100.0).contains(&lo) && (0.0..=100.0).contains(&hi) =>
+                        {
+                            pq.rescale.push(RescaleSpec::Percentile(lo, hi));
+                        }
+                        _ => bad("percentile rescale p<lo>,p<hi> values must be in 0..=100"),
+                    }
+                } else if a.starts_with(['p', 'P']) || b.starts_with(['p', 'P']) {
+                    bad("percentile rescale requires both bounds as p<lo>,p<hi>");
+                } else {
+                    match (a.parse::<f32>(), b.parse::<f32>()) {
+                        (Ok(mn), Ok(mx)) if mn.is_finite() && mx.is_finite() => {
+                            pq.rescale.push(RescaleSpec::Numeric(mn, mx));
+                        }
+                        _ => bad("expected finite min,max"),
+                    }
+                }
+            }
+        }
+        "colormap" => {
+            let dec = percent_decode(v);
+            let trimmed = dec.trim_start();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                pq.custom_colormap_json = Some(dec);
+            } else if let Some(cm) = ColormapName::from_str_opt(&dec) {
+                pq.colormap = cm;
+                pq.colormap_explicit = true;
+            } else {
+                bad("expected a JSON colormap or a colormap name");
+            }
+        }
+        "colormap_name" => match ColormapName::from_str_opt(&percent_decode(v)) {
+            Some(cm) => { pq.colormap = cm; pq.colormap_explicit = true; pq.colormap_name_set = true; }
+            None => bad("unknown colormap (see /colorMaps)"),
+        },
+        "color_formula" => pq.color_formula = Some(percent_decode(v)),
+        "nodata" => match parse_nodata_value(&percent_decode(v)) {
+            Some(nd) => pq.nodata = Some(nd),
+            None => bad("expected a number, nan, inf, or -inf"),
+        },
+        "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
+        "strict" => set_bool(&mut pq.strict, v, &mut bad),
+        "return_mask" => set_bool(&mut pq.return_mask, v, &mut bad),
+        "return_geometry" => set_bool(&mut pq.return_geometry, v, &mut bad),
+        "shape_mask" => set_bool(&mut pq.shape_mask, v, &mut bad),
+        "area_weighted" => set_bool(&mut pq.area_weighted, v, &mut bad),
+        "use_epsg" => set_bool(&mut pq.use_epsg, v, &mut bad),
+        "categorical" => set_bool(&mut pq.categorical, v, &mut bad),
+        "tiff_tiled" => set_bool(&mut pq.tiff_tiled, v, &mut bad),
+        "tiff_overviews" => set_bool(&mut pq.tiff_overviews, v, &mut bad),
+        "rpc" => set_opt_bool(&mut pq.rpc_override, v, &mut bad),
+        "sort_by_datetime" => set_opt_bool(&mut pq.sort_by_datetime, v, &mut bad),
+        "zones_url" => match decode_non_empty(v) {
+            Some(s) => pq.zones_url = Some(s),
+            None => bad("zones_url must not be empty"),
+        },
+        "dem_url" => match decode_non_empty(v) {
+            Some(s) => pq.dem_url = Some(s),
+            None => bad("expected non-empty DEM URI"),
+        },
+        "id_field" => if let Some(s) = decode_non_empty(v) { pq.id_field = Some(s); },
+        "variable" => if let Some(s) = decode_non_empty(v) { pq.zarr_variable = Some(s); },
+        "filter" => if let Some(s) = decode_non_empty(v) { pq.filter = Some(s); },
+        "columns" => {
+            let cols = pq.columns.get_or_insert_with(Vec::new);
+            for item in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !cols.iter().any(|c| c == item) {
+                    cols.push(item.to_string());
+                }
+            }
+        }
+        "cover_scale" | "all_touched" => {}
+        "buffer" => match v.parse::<f32>() {
+            Ok(buf) if buf.is_finite() => pq.buffer = buf.clamp(0.0, 256.0),
+            _ => bad("expected a finite number"),
+        },
+        "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
+            Ok((crs, epsg)) => {
+                pq.coord_crs_3857 = matches!(crs, cogzilla_proj::CrsModel::Epsg3857);
+                pq.coord_crs = Some(crs);
+                pq.coord_crs_epsg = Some(epsg);
+            }
+            Err(msg) => bad(&msg),
+        },
+        "dst_crs" => set_crs(&mut pq.dst_crs, v, &mut bad),
+        "crs" => set_crs(&mut pq.bounds_crs, v, &mut bad),
+        "bbox-crs" | "bbox_crs" => set_crs(&mut pq.bbox_crs, v, &mut bad),
+        "resample" | "resampling" | "reproject" => {
+            let is_reproject = k == "reproject";
+            let dst = if is_reproject { &mut pq.reproject } else { &mut pq.resample };
+            match parse_resample_mode(&percent_decode(v).to_ascii_lowercase()) {
+                Some(m) => *dst = m,
+                None => {
+                    bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
+                    *dst = ResampleMode::Nearest;
+                }
+            }
+        }
+        "tile_size" | "tilesize" | "size" => {
+            let max_ts = crate::config::Config::global().max_tilesize;
+            match parse_u32_like(v) {
+                Some(sz) if (1..=max_ts).contains(&sz) => pq.tile_size = sz,
+                _ => bad(&format!("expected a tile size from 1 to {max_ts}")),
+            }
+        }
+        "scale" => {
+            let max_ts = crate::config::Config::global().max_tilesize;
+            match parse_u32_like(v) {
+                Some(sc) => match checked_scale_tilesize(sc, max_ts) {
+                    Ok(sz) => pq.tile_size = sz,
+                    Err(msg) => bad(&msg),
+                },
+                None => bad("expected scale in 1..=4"),
+            }
+        }
+        "tile_scale" => match parse_u32_like(v) {
+            Some(sc) if (1..=4).contains(&sc) => pq.tile_scale = Some(sc),
+            _ => bad("expected tile_scale in 1..=4"),
+        },
+        "max_size" => match parse_u32_like(v) {
+            Some(ms) => {
+                pq.max_size_zero = ms == 0;
+                pq.max_size = if ms == 0 { 4096 } else { ms.clamp(1, 4096) };
+            }
+            None => bad("expected a number"),
+        },
+        "quality" if v != "lossless" => match v.parse::<f32>() {
+            Ok(qual) if qual.is_finite() => {
+                pq.webp_quality = Some(qual.clamp(1.0, 100.0));
+                pq.jpeg_quality = qual.round().clamp(1.0, 100.0) as u8;
+            }
+            _ => bad("expected a finite quality in 1..=100 or 'lossless'"),
+        },
+        "expr" | "expression" | "index" => {
+            let lower = v.to_ascii_lowercase();
+            let plus_is_space = EXPR_PLUS_MARKERS.iter().any(|m| lower.contains(m));
+            let decoded = percent_decode_opts(v, plus_is_space);
+            if !decoded.trim().is_empty() {
+                pq.expr_raw = Some(decoded);
+            }
+        }
+        "padding" => match parse_u32_like(v) {
+            Some(p) if p <= 64 => {}
+            _ => bad("expected padding in 0..=64"),
+        },
+        "minzoom" | "maxzoom" => match parse_u8_like(v) {
+            Some(z) if z <= 30 => if k == "minzoom" { pq.minzoom = Some(z); } else { pq.maxzoom = Some(z); },
+            _ => bad(&format!("expected {k} in 0..=30")),
+        },
+        "width" | "height" => match parse_u32_like(v) {
+            Some(n) if (1..=4096).contains(&n) => if k == "width" { pq.width = Some(n); } else { pq.height = Some(n); },
+            _ => bad(&format!("expected {k} in 1..=4096")),
+        },
+        "tile_format" => {
+            let fmt = percent_decode(v).to_ascii_lowercase();
+            if parse_ext_format(&fmt, None, 85).is_ok() || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson") {
+                pq.tile_format = Some(fmt);
+            } else {
+                bad("unsupported tile_format (use png, webp, jpg, f32, npy, mvt, pbf, or geojson)");
+            }
+        }
+        "orientation" => match v.to_ascii_lowercase().as_str() {
+            "horizontal" => pq.orientation_vertical = false,
+            "vertical" => pq.orientation_vertical = true,
+            _ => bad("expected horizontal or vertical"),
+        },
+        "p" => {
+            for tok in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match tok.parse::<f64>() {
+                    Ok(p) if p.is_finite() && (0.0..=100.0).contains(&p) => pq.percentiles.push(p),
+                    _ => bad("expected percentile p in 0..=100"),
+                }
+            }
+        }
+        "histogram_bins" => match parse_histogram_bins_spec(&percent_decode(v), 1000, 1001, true) {
+            Ok(HistogramBinsSpec::Count(n)) => pq.histogram_bins = Some(n),
+            Ok(HistogramBinsSpec::Edges(edges)) => pq.histogram_edges = Some(edges),
+            Err(msg) => bad(msg),
+        },
+        "histogram_range" => match parse_histogram_range_spec(&percent_decode(v), false) {
+            Ok(range) => pq.histogram_range = Some(range),
+            Err(msg) => bad(msg),
+        },
+        "c" => {
+            for tok in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match tok.parse::<f64>() {
+                    Ok(c) if c.is_finite() => pq.categories.push(c),
+                    _ => bad("expected numeric category value"),
+                }
+            }
+        }
+        "pixel_selection" => match parse_pixel_selection(v) {
+            Some(ps) => pq.pixel_selection = ps,
+            None => pq_errors.push(format!(
+                "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
+            )),
+        },
+        "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d" => {
+            match parse_pixel_selection(v) {
+                Some(ps) => match k {
+                    "pixel_selection_a" => pq.pixel_selection_a = Some(ps),
+                    "pixel_selection_b" => pq.pixel_selection_b = Some(ps),
+                    "pixel_selection_c" => pq.pixel_selection_c = Some(ps),
+                    _ => pq.pixel_selection_d = Some(ps),
+                },
+                None => bad(&format!("unsupported {k}")),
+            }
+        }
+        _ if k.starts_with("pixel_selection_") => {
+            bad("at most 4 temporal windows (pixel_selection_a..pixel_selection_d) are supported");
+        }
+        "datetime" => if let Some(s) = decode_non_empty(v) {
+            pq.datetime = Some(s.clone());
+            pq.datetimes.push(s);
+        },
+        "datetime_a" | "datetime_b" | "datetime_c" | "datetime_d" => {
+            match decode_non_empty(v) {
+                Some(s) if validate_stac_datetime_range(&s) => match k {
+                    "datetime_a" => pq.datetime_a = Some(s),
+                    "datetime_b" => pq.datetime_b = Some(s),
+                    "datetime_c" => pq.datetime_c = Some(s),
+                    _ => pq.datetime_d = Some(s),
+                },
+                _ => bad("expected valid RFC3339 datetime or interval (e.g. 2025-07-01/2025-08-01)"),
+            }
+        }
+        _ if k.starts_with("datetime_") => {
+            bad("at most 4 temporal windows (datetime_a..datetime_d) are supported");
+        }
+        "quality_expr" => {
+            let dec = percent_decode_opts(v, false);
+            let trimmed = dec.trim();
+            if !trimmed.is_empty() {
+                pq.quality_expr = Some(trimmed.to_string());
+            }
+        }
+        "colormap_type" => match percent_decode(v).to_ascii_lowercase().as_str() {
+            "linear" => pq.colormap_type_linear = true,
+            "explicit" | "discrete" | "" => pq.colormap_type_linear = false,
+            _ => bad("expected colormap_type=explicit or linear"),
+        },
+        "group" => pq.zarr_group = Some(percent_decode(v)),
+        "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
+        "decode_times" => if let Some(b) = parse_bool_encoded(v) { pq.zarr_decode_times = b; },
+        "rpc_height" => match percent_decode(v).trim().parse::<f64>() {
+            Ok(h) if h.is_finite() => pq.rpc_height = Some(h),
+            _ => bad("expected finite elevation in metres"),
+        },
+        "rpc_height_offset" => match percent_decode(v).trim().parse::<f64>() {
+            Ok(off) if off.is_finite() => pq.rpc_height_offset = off,
+            _ => bad("expected finite height offset in metres"),
+        },
+        "collections" => {
+            pq.collections.extend(
+                percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            );
+        }
+        "filter-lang" | "filter_lang" => {
+            let dec = percent_decode(v).trim().to_ascii_lowercase();
+            if matches!(dec.as_str(), "cql2-text" | "cql2-json") {
+                pq.filter_lang = Some(dec);
+            } else if !dec.is_empty() {
+                bad("expected 'cql2-text' or 'cql2-json'");
+            }
+        }
+        "scan_limit" => match v.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => pq.scan_limit = Some(n),
+            _ => bad("expected positive integer scan_limit"),
+        },
+        "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
+            "none" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::None,
+            "deflate" | "zlib" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Deflate,
+            "zstd" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Zstd,
+            _ => bad("expected none, deflate, or zstd"),
+        },
+        "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
+            "auto" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Auto,
+            "1" | "none" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::None,
+            "2" | "horizontal" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Horizontal,
+            "3" | "floating_point" | "fp" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::FloatingPoint,
+            _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
+        },
+        "tiff_tile_size" => match parse_u32_like(v) {
+            Some(sz) if (16..=4096).contains(&sz) && sz % 16 == 0 => {
+                pq.tiff_tile_size = Some(sz);
+                pq.tiff_tiled = true;
+            }
+            _ => bad("expected multiple of 16 in 16..=4096"),
+        },
+        _ => {}
+    }
+}

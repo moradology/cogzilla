@@ -1,0 +1,1600 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use cogzilla_proj::{ORIGIN_SHIFT, WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_R};
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type FastHasher = ahash::RandomState;
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+type FastHasher = std::collections::hash_map::RandomState;
+
+const FINE_DIM: usize = 256;
+const COARSE_DIM: usize = 32;
+const WORLD_SPAN: f64 = ORIGIN_SHIFT * 2.0;
+
+/// A single scene footprint in a spatial mosaic catalog.
+#[derive(Debug, Clone)]
+pub struct SceneEntry {
+    pub uri: String,
+    /// `[min_x, min_y, max_x, max_y]` in EPSG:3857 meters.
+    pub bbox_3857: [f64; 4],
+    /// Higher priority is composited first (front-to-back).
+    pub priority: i64,
+}
+
+/// Multi-asset STAC scene returned by [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogScene {
+    pub id: Option<String>,
+    pub collection: Option<String>,
+    pub bbox_wgs84: Option<[f64; 4]>,
+    pub assets: BTreeMap<String, String>,
+}
+
+/// Canonical raster-first default asset key priority shared across JSON and GeoParquet catalogs.
+pub const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
+    "visual",
+    "data",
+    "image",
+    "cog",
+    "B04",
+    "red",
+    "tif",
+];
+
+#[inline]
+fn is_raster_tiff_asset(href: &str, mime_type: Option<&str>) -> bool {
+    if let Some(mt) = mime_type {
+        let lower = mt.to_ascii_lowercase();
+        if lower.contains("geotiff") || lower.contains("image/tiff") {
+            return true;
+        }
+    }
+    let path_part = href.split(['?', '#']).next().unwrap_or(href);
+    let lower = path_part.to_ascii_lowercase();
+    lower.ends_with(".tif") || lower.ends_with(".tiff")
+}
+
+/// Select the canonical primary asset href from `(key, href, optional_mime_type)` entries:
+/// 1. First matching key in [`DEFAULT_SCENE_ASSET_PRIORITY`] (raster-first order).
+/// 2. First GeoTIFF / `.tif` / `.tiff` asset (preferring rasters over PNG previews such as
+///    `rendered_preview`).
+/// 3. `"rendered_preview"` fallback if no raster asset exists.
+/// 4. First remaining non-empty asset href.
+pub(crate) fn select_primary_asset_href<'a>(
+    assets: &[(&'a str, &'a str, Option<&'a str>)],
+) -> Option<&'a str> {
+    for &preferred in DEFAULT_SCENE_ASSET_PRIORITY {
+        if let Some(&(_, href, _)) = assets
+            .iter()
+            .find(|&&(k, h, _)| k == preferred && !h.is_empty())
+        {
+            return Some(href);
+        }
+    }
+    if let Some(&(_, href, _)) = assets
+        .iter()
+        .find(|&&(_, h, mt)| !h.is_empty() && is_raster_tiff_asset(h, mt))
+    {
+        return Some(href);
+    }
+    if let Some(&(_, href, _)) = assets
+        .iter()
+        .find(|&&(k, h, _)| k == "rendered_preview" && !h.is_empty())
+    {
+        return Some(href);
+    }
+    assets
+        .iter()
+        .find(|&&(_, h, _)| !h.is_empty())
+        .map(|&(_, h, _)| h)
+}
+
+impl CatalogScene {
+    /// Wrap a single asset URI into a `CatalogScene` under the default `"data"` key.
+    pub fn from_single_uri(uri: String) -> Self {
+        let mut assets = BTreeMap::new();
+        assets.insert("data".to_string(), uri);
+        Self {
+            id: None,
+            collection: None,
+            bbox_wgs84: None,
+            assets,
+        }
+    }
+
+    /// Resolve ordered asset hrefs for `requested` asset names.
+    ///
+    /// When `requested` is empty, returns the highest-priority single asset href.
+    /// When `requested` is non-empty, preserves `requested` order and returns `None` if any
+    /// requested asset is missing (unless `allow_flat_fallback` is true for flat single-URI
+    /// catalogs such as `InMemoryCatalog` / `MosaicJsonCatalog`).
+    pub fn resolve_hrefs(
+        &self,
+        requested: &[String],
+        allow_flat_fallback: bool,
+    ) -> Option<Vec<String>> {
+        if requested.is_empty() {
+            return self.primary_href().map(|h| vec![h.to_string()]);
+        }
+        if allow_flat_fallback && self.assets.len() == 1 && self.assets.contains_key("data") {
+            return self.assets.get("data").map(|h| vec![h.clone()]);
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        for name in requested {
+            out.push(self.assets.get(name)?.clone());
+        }
+        Some(out)
+    }
+
+    pub fn primary_href(&self) -> Option<&str> {
+        let entries: Vec<(&str, &str, Option<&str>)> = self
+            .assets
+            .iter()
+            .map(|(k, h)| (k.as_str(), h.as_str(), None))
+            .collect();
+        select_primary_asset_href(&entries)
+    }
+}
+
+/// Dynamic query options passed to [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, Default)]
+pub struct CatalogQuery {
+    pub bbox_3857: [f64; 4],
+    pub grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    pub assets: Vec<String>,
+    pub datetime: Option<String>,
+    pub collections: Vec<String>,
+    pub filter: Option<String>,
+    pub filter_lang: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub sort_by_datetime: Option<bool>,
+}
+
+pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};
+
+/// Pluggable spatial index in front of `/mosaic/{name}/tiles`.
+///
+/// Implementations can back this with an in-memory spatial grid (`InMemoryCatalog`),
+/// an R-tree, a memory-mapped file, or an external STAC / GeoParquet index.
+pub trait SceneCatalog: Send + Sync {
+    /// Return scene URIs whose bounding box intersects `[min_x, min_y, max_x, max_y]`
+    /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String>;
+
+    /// Async query variant supporting lazy remote catalogs (e.g. STAC-GeoParquet `#716`) with
+    /// optional pixel-coverage early exit via `SampleGrid`.
+    fn query_bbox_3857_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let out = self.query_bbox_3857(min_x, min_y, max_x, max_y);
+        Box::pin(async move { Ok(out) })
+    }
+
+    /// Multi-asset, filter-aware async query returning [`CatalogScene`] entries.
+    ///
+    /// Default blanket implementation wraps [`Self::query_bbox_3857_async`] so existing
+    /// `InMemoryCatalog` and `MosaicJsonCatalog` keep their sub-microsecond hot path.
+    fn query_scenes_3857_async<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::CatalogError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if q.filter.is_some() || !q.collections.is_empty() {
+                return Err(crate::CatalogError::BadRequest(
+                    "catalog backend does not support CQL2 / collection filtering".into(),
+                ));
+            }
+            let uris = if let Some(ref dt) = q.datetime {
+                let range = DatetimeRange::parse(dt).map_err(crate::CatalogError::BadRequest)?;
+                self.query_bbox_3857_in_datetime_async(
+                    q.bbox_3857[0],
+                    q.bbox_3857[1],
+                    q.bbox_3857[2],
+                    q.bbox_3857[3],
+                    &range,
+                    q.grid,
+                )
+                .await?
+            } else {
+                self.query_bbox_3857_async(
+                    q.bbox_3857[0],
+                    q.bbox_3857[1],
+                    q.bbox_3857[2],
+                    q.bbox_3857[3],
+                    q.grid,
+                )
+                .await?
+            };
+            Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
+        })
+    }
+
+    /// Query scenes whose bounding box intersects `[min_x, min_y, max_x, max_y]` AND whose
+    /// acquisition timestamp intersects `range`. Catalogs without per-scene timestamps (e.g.
+    /// MosaicJSON) return `Err(EngineError::BadRequest)` so dual-window differencing fails loud.
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        _min_x: f64,
+        _min_y: f64,
+        _max_x: f64,
+        _max_y: f64,
+        _range: &'a DatetimeRange,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Err(crate::CatalogError::BadRequest(
+                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+                    .into(),
+            ))
+        })
+    }
+
+    /// Optional WGS84 `[west, south, east, north]` catalog bounds.
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        None
+    }
+
+    fn minzoom(&self) -> u8 {
+        0
+    }
+
+    fn maxzoom(&self) -> u8 {
+        24
+    }
+
+    fn doc_version(&self) -> &str {
+        "1.0.0"
+    }
+
+    fn asset_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn supports_named_assets(&self) -> bool {
+        false
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bounds": self.bounds_wgs84(),
+            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "minzoom": self.minzoom(),
+            "maxzoom": self.maxzoom(),
+            "mosaic_tilematrixset": "WebMercatorQuad",
+            "mosaic_minzoom": self.minzoom(),
+            "mosaic_maxzoom": self.maxzoom(),
+            "scenes": self.len(),
+        })
+    }
+
+    /// Total number of indexed scenes.
+    fn len(&self) -> usize;
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Convert WGS84 `[min_lon, min_lat, max_lon, max_lat]` (degrees) to EPSG:3857 meters.
+pub fn wgs84_bbox_to_3857(bbox: [f64; 4]) -> [f64; 4] {
+    let lon_to_x = |lon: f64| -> f64 {
+        (lon.clamp(-180.0, 180.0).to_radians() * WEB_MERCATOR_R)
+            .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
+    };
+    let lat_to_y = |lat: f64| -> f64 {
+        let clamped = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT).to_radians();
+        ((std::f64::consts::FRAC_PI_4 + clamped * 0.5).tan().ln() * WEB_MERCATOR_R)
+            .clamp(-ORIGIN_SHIFT, ORIGIN_SHIFT)
+    };
+    let (mut w, mut e) = (bbox[0], bbox[2]);
+    if w <= e && (e - w) < 360.0 - 1e-9 {
+        if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+            w -= 360.0;
+            e -= 360.0;
+        } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+            w += 360.0;
+            e += 360.0;
+        }
+    }
+    let (min_x, max_x) = if w > e || w < -180.0 || e > 180.0 {
+        // Antimeridian-crossing bbox: cover full WebMercator X span conservatively.
+        (-ORIGIN_SHIFT, ORIGIN_SHIFT)
+    } else {
+        (lon_to_x(w), lon_to_x(e))
+    };
+    let min_y = lat_to_y(bbox[1]);
+    let max_y = lat_to_y(bbox[3]);
+    [min_x.min(max_x), min_y.min(max_y), min_x.max(max_x), min_y.max(max_y)]
+}
+
+#[inline]
+fn cell_range(min_v: f64, max_v: f64, dim: usize) -> (usize, usize) {
+    let scale = dim as f64 / WORLD_SPAN;
+    let c0 = ((min_v + ORIGIN_SHIFT) * scale).floor() as isize;
+    let c1 = ((max_v + ORIGIN_SHIFT) * scale).floor() as isize;
+    let max_idx = (dim - 1) as isize;
+    (c0.clamp(0, max_idx) as usize, c1.clamp(0, max_idx) as usize)
+}
+
+#[inline]
+fn bboxes_intersect(a: &[f64; 4], min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+    cogzilla_raster::bboxes_intersect(*a, [min_x, min_y, max_x, max_y])
+}
+
+struct FlatGrid {
+    dim: usize,
+    offsets: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+impl FlatGrid {
+    fn build(dim: usize, items: &[(u32, [f64; 4])]) -> Self {
+        let n_cells = dim * dim;
+        let mut counts = vec![0u32; n_cells];
+        for &(_, bb) in items {
+            let (x0, x1) = cell_range(bb[0], bb[2], dim);
+            let (y0, y1) = cell_range(bb[1], bb[3], dim);
+            for cy in y0..=y1 {
+                let row = cy * dim;
+                for cx in x0..=x1 {
+                    counts[row + cx] += 1;
+                }
+            }
+        }
+        let mut offsets = Vec::with_capacity(n_cells + 1);
+        let mut acc = 0u32;
+        for &c in &counts {
+            offsets.push(acc);
+            acc += c;
+        }
+        offsets.push(acc);
+
+        let mut entries = vec![0u32; acc as usize];
+        let mut cursor = offsets[..n_cells].to_vec();
+        for &(idx, bb) in items {
+            let (x0, x1) = cell_range(bb[0], bb[2], dim);
+            let (y0, y1) = cell_range(bb[1], bb[3], dim);
+            for cy in y0..=y1 {
+                let row = cy * dim;
+                for cx in x0..=x1 {
+                    let cell = row + cx;
+                    let pos = cursor[cell] as usize;
+                    entries[pos] = idx;
+                    cursor[cell] = (pos + 1) as u32;
+                }
+            }
+        }
+        Self {
+            dim,
+            offsets,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn cell_slice(&self, cx: usize, cy: usize) -> &[u32] {
+        let cell = cy * self.dim + cx;
+        let start = self.offsets[cell] as usize;
+        let end = self.offsets[cell + 1] as usize;
+        &self.entries[start..end]
+    }
+}
+
+/// High-speed two-tier CSR spatial grid index in EPSG:3857.
+///
+/// Scenes are sorted once at construction time by descending `priority`, so scene index
+/// `0..len` directly encodes priority order. Small/medium scenes go into a `256×256` fine
+/// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
+/// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
+pub struct InMemoryCatalog {
+    uris: Vec<String>,
+    bboxes: Vec<[f64; 4]>,
+    datetimes_ns: Vec<Option<(i128, i128)>>,
+    fine: FlatGrid,
+    coarse: FlatGrid,
+    overflow: Vec<u32>,
+}
+
+impl std::fmt::Debug for InMemoryCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryCatalog")
+            .field("scene_count", &self.uris.len())
+            .field("overflow_count", &self.overflow.len())
+            .finish_non_exhaustive()
+    }
+}
+
+use crate::datetime::extract_json_datetime_interval;
+
+/// Map a UTC nanosecond timestamp to an `i64` priority key that preserves full
+/// nanosecond ordering for all years `1677..=2262` and strictly outranks `i64::MIN`
+/// (used for undated scenes, matching `Option<i128>` ordering in `GeoparquetCatalog`).
+#[inline]
+fn utc_ns_to_priority(ns: i128) -> i64 {
+    ns.clamp((i64::MIN as i128) + 1, i64::MAX as i128) as i64
+}
+
+impl InMemoryCatalog {
+    pub fn new(entries: Vec<SceneEntry>) -> Self {
+        let with_dt = entries.into_iter().map(|e| (e, None)).collect();
+        Self::new_with_datetimes(with_dt)
+    }
+
+    pub fn new_with_datetimes(mut entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
+        // Stable sort by descending priority so ties preserve input order.
+        entries.sort_by_key(|(e, _)| std::cmp::Reverse(e.priority));
+
+        let mut uris = Vec::with_capacity(entries.len());
+        let mut bboxes = Vec::with_capacity(entries.len());
+        let mut datetimes_ns = Vec::with_capacity(entries.len());
+        let mut fine_items = Vec::new();
+        let mut coarse_items = Vec::new();
+        let mut overflow = Vec::new();
+
+        for (i, (e, dt)) in entries.into_iter().enumerate() {
+            let idx = i as u32;
+            let bb = [
+                e.bbox_3857[0].min(e.bbox_3857[2]),
+                e.bbox_3857[1].min(e.bbox_3857[3]),
+                e.bbox_3857[0].max(e.bbox_3857[2]),
+                e.bbox_3857[1].max(e.bbox_3857[3]),
+            ];
+            uris.push(e.uri);
+            bboxes.push(bb);
+            datetimes_ns.push(dt);
+
+            let (fx0, fx1) = cell_range(bb[0], bb[2], FINE_DIM);
+            let (fy0, fy1) = cell_range(bb[1], bb[3], FINE_DIM);
+            if (fx1 - fx0 + 1) * (fy1 - fy0 + 1) <= 16 {
+                fine_items.push((idx, bb));
+            } else {
+                let (cx0, cx1) = cell_range(bb[0], bb[2], COARSE_DIM);
+                let (cy0, cy1) = cell_range(bb[1], bb[3], COARSE_DIM);
+                if (cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= 16 {
+                    coarse_items.push((idx, bb));
+                } else {
+                    overflow.push(idx);
+                }
+            }
+        }
+
+        let fine = FlatGrid::build(FINE_DIM, &fine_items);
+        let coarse = FlatGrid::build(COARSE_DIM, &coarse_items);
+
+        Self {
+            uris,
+            bboxes,
+            datetimes_ns,
+            fine,
+            coarse,
+            overflow,
+        }
+    }
+
+    fn query_hits_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<u32> {
+        let mut hits: Vec<u32> = Vec::new();
+
+        let (fx0, fx1) = cell_range(min_x, max_x, FINE_DIM);
+        let (fy0, fy1) = cell_range(min_y, max_y, FINE_DIM);
+        for cy in fy0..=fy1 {
+            for cx in fx0..=fx1 {
+                for &idx in self.fine.cell_slice(cx, cy) {
+                    if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
+                        hits.push(idx);
+                    }
+                }
+            }
+        }
+
+        let (cx0, cx1) = cell_range(min_x, max_x, COARSE_DIM);
+        let (cy0, cy1) = cell_range(min_y, max_y, COARSE_DIM);
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                for &idx in self.coarse.cell_slice(cx, cy) {
+                    if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
+                        hits.push(idx);
+                    }
+                }
+            }
+        }
+
+        for &idx in &self.overflow {
+            if bboxes_intersect(&self.bboxes[idx as usize], min_x, min_y, max_x, max_y) {
+                hits.push(idx);
+            }
+        }
+
+        if hits.len() > 1 {
+            hits.sort_unstable();
+            hits.dedup();
+        }
+        hits
+    }
+
+    /// Load a catalog from either:
+    /// - A STAC `FeatureCollection` JSON (`{"type": "FeatureCollection", "features": [...]}`), or
+    /// - A JSON array of objects (`[{"url": "...", "bbox": [minlon, minlat, maxlon, maxlat], "priority": 10}]`).
+    ///
+    /// For STAC items, `bbox` is WGS84 degrees; if an entry specifies `"bbox_3857"`, it is used directly.
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
+        let mut entries = Vec::new();
+
+        if let Some(arr) = val.as_array() {
+            for (i, item) in arr.iter().enumerate() {
+                let uri = item
+                    .get("url")
+                    .or_else(|| item.get("uri"))
+                    .or_else(|| item.get("href"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("catalog entry {i} missing url/uri/href"))?
+                    .to_string();
+                let bbox_3857 = parse_entry_bbox(item)
+                    .ok_or_else(|| format!("catalog entry {i} missing valid bbox or bbox_3857"))?;
+                let dt = extract_json_datetime_interval(item);
+                let priority = item
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                    .unwrap_or(i64::MIN);
+                entries.push((
+                    SceneEntry {
+                        uri,
+                        bbox_3857,
+                        priority,
+                    },
+                    dt,
+                ));
+            }
+            return Ok(Self::new_with_datetimes(entries));
+        }
+
+        if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
+            for feat in features {
+                let Some(bbox_3857) = parse_entry_bbox(feat) else {
+                    continue;
+                };
+                let Some(uri) = extract_stac_feature_uri(feat) else {
+                    continue;
+                };
+                let dt = extract_json_datetime_interval(feat);
+                let priority = feat
+                    .get("properties")
+                    .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
+                    .or_else(|| dt.map(|(lo, _)| utc_ns_to_priority(lo)))
+                    .unwrap_or(i64::MIN);
+                entries.push((
+                    SceneEntry {
+                        uri,
+                        bbox_3857,
+                        priority,
+                    },
+                    dt,
+                ));
+            }
+            return Ok(Self::new_with_datetimes(entries));
+        }
+
+        Err("expected JSON array or STAC FeatureCollection with 'features'".into())
+    }
+
+    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Validate that every scene URI in this catalog is allowed when loaded from `parent_uri`.
+    /// When `parent_uri` is remote, any scene URI resolving to a local path or `file://` URI is
+    /// rejected with [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
+    pub fn validate_for_parent_uri(&self, parent_uri: &str) -> Result<(), crate::CatalogError> {
+        for u in &self.uris {
+            cogzilla_io::check_child_uri_allowed(parent_uri, u, "catalog")?;
+        }
+        Ok(())
+    }
+}
+
+impl SceneCatalog for InMemoryCatalog {
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+        self.query_hits_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .map(|idx| self.uris[idx as usize].clone())
+            .collect()
+    }
+
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a DatetimeRange,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let out: Vec<String> = self
+            .query_hits_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .filter(|&idx| {
+                self.datetimes_ns
+                    .get(idx as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|iv| range.intersects(iv))
+            })
+            .map(|idx| self.uris[idx as usize].clone())
+            .collect();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        let mut iter = self.bboxes.iter();
+        let first = *iter.next()?;
+        let mut min_x = first[0];
+        let mut min_y = first[1];
+        let mut max_x = first[2];
+        let mut max_y = first[3];
+        for b in iter {
+            min_x = min_x.min(b[0]);
+            min_y = min_y.min(b[1]);
+            max_x = max_x.max(b[2]);
+            max_y = max_y.max(b[3]);
+        }
+        let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(min_x, min_y);
+        let (e, n) = cogzilla_proj::mercator_to_lonlat_deg(max_x, max_y);
+        if [w, s, e, n].iter().all(|v| v.is_finite()) {
+            Some([w, s, e, n])
+        } else {
+            None
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.uris.len()
+    }
+}
+
+pub(crate) fn parse_bbox4(v: &serde_json::Value) -> Option<[f64; 4]> {
+    cogzilla_parquet::geoparquet::parse_bbox_json(v)
+}
+
+fn parse_entry_bbox(obj: &serde_json::Value) -> Option<[f64; 4]> {
+    if let Some(bb) = obj.get("bbox_3857").and_then(parse_bbox4) {
+        return Some(bb);
+    }
+    if let Some(bb) = obj.get("bbox").and_then(parse_bbox4) {
+        return Some(wgs84_bbox_to_3857(bb));
+    }
+    None
+}
+
+fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
+    if let Some(u) = feat
+        .get("url")
+        .or_else(|| feat.get("href"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(u.to_string());
+    }
+    let assets = feat.get("assets")?.as_object()?;
+    let mut entries: Vec<(&str, &str, Option<&str>)> = assets
+        .iter()
+        .filter_map(|(k, v)| {
+            let href = v.get("href").and_then(|h| h.as_str())?;
+            let mime = v.get("type").and_then(|t| t.as_str());
+            Some((k.as_str(), href, mime))
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(k, _, _)| k);
+    select_primary_asset_href(&entries).map(str::to_string)
+}
+
+/// Encode an XYZ WebMercator tile `(z, x, y)` into a Bing/Mercantile quadkey string.
+pub fn tile_to_quadkey(z: u8, x: u32, y: u32) -> String {
+    let mut qk = String::with_capacity(z as usize);
+    for i in (1..=z).rev() {
+        let mask = 1u32 << (i - 1);
+        let mut digit = b'0';
+        if (x & mask) != 0 {
+            digit += 1;
+        }
+        if (y & mask) != 0 {
+            digit += 2;
+        }
+        qk.push(digit as char);
+    }
+    qk
+}
+
+/// MosaicJSON 0.0.2 / 0.0.3 quadkey-indexed spatial catalog.
+///
+/// Implements `SceneCatalog` so MosaicJSON documents plug straight into both
+/// `/mosaic/{name}/tiles` (via `--mosaic`) and `/mosaicjson/tiles?...&url=...`.
+pub struct MosaicJsonCatalog {
+    pub version: String,
+    pub doc_version: String,
+    pub name: Option<String>,
+    pub minzoom: u8,
+    pub maxzoom: u8,
+    pub quadkey_zoom: u8,
+    pub bounds: [f64; 4],
+    pub raw_json: serde_json::Value,
+    tiles: HashMap<String, Vec<String>, FastHasher>,
+}
+
+impl std::fmt::Debug for MosaicJsonCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicJsonCatalog")
+            .field("version", &self.version)
+            .field("doc_version", &self.doc_version)
+            .field("name", &self.name)
+            .field("minzoom", &self.minzoom)
+            .field("maxzoom", &self.maxzoom)
+            .field("quadkey_zoom", &self.quadkey_zoom)
+            .field("bounds", &self.bounds)
+            .field("tile_count", &self.tiles.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn apply_asset_prefix(prefix: &str, asset: &str) -> String {
+    if prefix.is_empty() || asset.starts_with('/') || asset.contains("://") {
+        return asset.to_string();
+    }
+    if prefix.ends_with('/') {
+        format!("{prefix}{asset}")
+    } else {
+        format!("{prefix}/{asset}")
+    }
+}
+
+impl MosaicJsonCatalog {
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid MosaicJSON: {e}"))?;
+        let version = val
+            .get("mosaicjson")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing 'mosaicjson' version field".to_string())?
+            .to_string();
+        let doc_version = val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("1.0.0")
+            .to_string();
+        let name = val.get("name").and_then(|v| v.as_str()).map(String::from);
+        let asset_prefix = val
+            .get("asset_prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let minzoom_u64 = match val.get("minzoom") {
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| "MosaicJSON 'minzoom' must be a non-negative integer".to_string())?,
+            None => return Err("missing required 'minzoom' field in MosaicJSON".to_string()),
+        };
+        let maxzoom_u64 = match val.get("maxzoom") {
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| "MosaicJSON 'maxzoom' must be a non-negative integer".to_string())?,
+            None => return Err("missing required 'maxzoom' field in MosaicJSON".to_string()),
+        };
+        if minzoom_u64 > 30 {
+            return Err(format!("MosaicJSON minzoom {minzoom_u64} exceeds maximum supported zoom 30"));
+        }
+        if maxzoom_u64 > 30 {
+            return Err(format!("MosaicJSON maxzoom {maxzoom_u64} exceeds maximum supported zoom 30"));
+        }
+        if minzoom_u64 > maxzoom_u64 {
+            return Err(format!(
+                "MosaicJSON minzoom ({minzoom_u64}) must be <= maxzoom ({maxzoom_u64})"
+            ));
+        }
+        let minzoom = minzoom_u64 as u8;
+        let maxzoom = maxzoom_u64 as u8;
+        let bounds = match val.get("bounds") {
+            None | Some(serde_json::Value::Null) => {
+                [-180.0, -WEB_MERCATOR_MAX_LAT, 180.0, WEB_MERCATOR_MAX_LAT]
+            }
+            Some(v) => {
+                let b = parse_bbox4(v).ok_or_else(|| {
+                    "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
+                        .to_string()
+                })?;
+                if b[0] > b[2] || b[1] > b[3] {
+                    return Err("MosaicJSON 'bounds' has min > max".to_string());
+                }
+                b
+            }
+        };
+        let tiles_obj = val
+            .get("tiles")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "missing 'tiles' object in MosaicJSON".to_string())?;
+
+        let mut inferred_qk_zoom: Option<usize> = None;
+        let mut tiles: HashMap<String, Vec<String>, FastHasher> =
+            HashMap::with_capacity_and_hasher(tiles_obj.len(), FastHasher::new());
+        for (qk, arr) in tiles_obj {
+            if !qk.bytes().all(|b| matches!(b, b'0'..=b'3')) {
+                return Err(format!(
+                    "MosaicJSON 'tiles' key '{qk}' is not a valid quadkey (expected digits 0-3)"
+                ));
+            }
+            if inferred_qk_zoom.is_none() {
+                inferred_qk_zoom = Some(qk.len());
+            }
+            let urls = arr.as_array().ok_or_else(|| {
+                format!("MosaicJSON 'tiles[{qk}]' must be an array of asset URI strings")
+            })?;
+            let mut list: Vec<String> = Vec::with_capacity(urls.len());
+            for u in urls {
+                let s = u.as_str().ok_or_else(|| {
+                    format!("MosaicJSON 'tiles[{qk}]' entries must be strings")
+                })?;
+                list.push(apply_asset_prefix(asset_prefix, s));
+            }
+            if !list.is_empty() {
+                tiles.insert(qk.clone(), list);
+            }
+        }
+        let raw_qk_zoom = match val.get("quadkey_zoom") {
+            None | Some(serde_json::Value::Null) => {
+                inferred_qk_zoom.map(|z| z as u64).unwrap_or(minzoom as u64)
+            }
+            Some(v) => v.as_u64().ok_or_else(|| {
+                "MosaicJSON 'quadkey_zoom' must be a non-negative integer".to_string()
+            })?,
+        };
+        if raw_qk_zoom > 30 {
+            return Err(format!(
+                "MosaicJSON quadkey_zoom {raw_qk_zoom} exceeds maximum supported zoom 30"
+            ));
+        }
+        let quadkey_zoom = raw_qk_zoom as u8;
+
+        Ok(Self {
+            version,
+            doc_version,
+            name,
+            minzoom,
+            maxzoom,
+            quadkey_zoom,
+            bounds,
+            raw_json: val,
+            tiles,
+        })
+    }
+
+    pub fn first_asset(&self) -> Option<&str> {
+        self.tiles
+            .values()
+            .flat_map(|v| v.iter())
+            .next()
+            .map(String::as_str)
+    }
+
+    /// Validate that `asset_prefix` (if non-empty) and every scene URL in this MosaicJSON are
+    /// allowed when loaded from `parent_uri`. When `parent_uri` is remote, any local path or
+    /// `file://` URI is rejected with [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io).
+    pub fn validate_for_parent_uri(&self, parent_uri: &str) -> Result<(), crate::CatalogError> {
+        if let Some(prefix) = self.raw_json.get("asset_prefix").and_then(|v| v.as_str())
+            && !prefix.is_empty()
+        {
+            cogzilla_io::check_child_uri_allowed(parent_uri, prefix, "MosaicJSON")?;
+        }
+        for urls in self.tiles.values() {
+            for u in urls {
+                cogzilla_io::check_child_uri_allowed(parent_uri, u, "MosaicJSON")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn info_json(&self) -> serde_json::Value {
+        let mut quadkeys: Vec<&String> = self.tiles.keys().collect();
+        quadkeys.sort();
+        serde_json::json!({
+            "bounds": self.bounds,
+            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "name": self.name.as_deref().unwrap_or("mosaic"),
+            "quadkeys": quadkeys,
+            "mosaic_tilematrixset": "WebMercatorQuad",
+            "mosaic_minzoom": self.minzoom,
+            "mosaic_maxzoom": self.maxzoom,
+            "mosaicjson": self.version,
+            "minzoom": self.minzoom,
+            "maxzoom": self.maxzoom,
+            "quadkey_zoom": self.quadkey_zoom,
+            "tiles_count": self.tiles.len(),
+        })
+    }
+}
+
+impl SceneCatalog for MosaicJsonCatalog {
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+        if !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || min_x > max_x
+            || min_y > max_y
+        {
+            return Vec::new();
+        }
+        let qz = self.quadkey_zoom;
+        let n = (1u64 << qz) as f64;
+        let tile_span = WORLD_SPAN / n;
+        // Shrink slightly inward so adjacent-tile shared edges don't pull neighboring quadkeys,
+        // while still allowing degenerate point queries (`min_x == max_x && min_y == max_y`).
+        let min_span = (max_x - min_x).min(max_y - min_y);
+        let eps = if min_span > 0.0 {
+            (min_span * 1e-6).max(1e-6).min(min_span * 0.25)
+        } else {
+            0.0
+        };
+        let max_idx = (1i64 << qz) - 1;
+        let x0 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
+            max_idx
+        } else {
+            (((min_x + eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
+        };
+        let x1 = if min_x == max_x && (ORIGIN_SHIFT - 1e-6..=ORIGIN_SHIFT + 1e-6).contains(&min_x) {
+            max_idx
+        } else {
+            (((max_x - eps) + ORIGIN_SHIFT) / tile_span).floor() as i64
+        };
+        // WebMercator Y increases northwards while XYZ tile y increases southwards.
+        let y0 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y) {
+            max_idx
+        } else {
+            ((ORIGIN_SHIFT - (max_y - eps)) / tile_span).floor() as i64
+        };
+        let y1 = if min_y == max_y && (-ORIGIN_SHIFT - 1e-6..=-ORIGIN_SHIFT + 1e-6).contains(&min_y) {
+            max_idx
+        } else {
+            ((ORIGIN_SHIFT - (min_y + eps)) / tile_span).floor() as i64
+        };
+        if x1 < 0 || x0 > max_idx || y1 < 0 || y0 > max_idx || x0 > x1 || y0 > y1 {
+            return Vec::new();
+        }
+        let cx0 = x0.clamp(0, max_idx) as u32;
+        let cx1 = x1.clamp(0, max_idx) as u32;
+        let cy0 = y0.clamp(0, max_idx) as u32;
+        let cy1 = y1.clamp(0, max_idx) as u32;
+        if cx0 > cx1 || cy0 > cy1 {
+            return Vec::new();
+        }
+
+        // Fast path: single quadkey hit (all requests at z >= quadkey_zoom)
+        if cx0 == cx1 && cy0 == cy1 {
+            let qk = tile_to_quadkey(qz, cx0, cy0);
+            return self.tiles.get(&qk).cloned().unwrap_or_default();
+        }
+
+        // Low-zoom overview request: cap scan to avoid pathological zoom-0 fan-out
+        let span_tiles = (cx1 - cx0 + 1) as u64 * (cy1 - cy0 + 1) as u64;
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str, FastHasher> = HashSet::with_hasher(FastHasher::new());
+        if span_tiles <= 4096 {
+            for ty in cy0..=cy1 {
+                for tx in cx0..=cx1 {
+                    let qk = tile_to_quadkey(qz, tx, ty);
+                    if let Some(urls) = self.tiles.get(&qk) {
+                        for u in urls {
+                            if seen.insert(u.as_str()) {
+                                out.push(u.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Very zoomed-out request: iterate indexed quadkeys directly, filtering each key's
+            // decoded (tx, ty) against (cx0..=cx1, cy0..=cy1) so out-of-bbox scenes are excluded.
+            let mut matched: Vec<(&str, &Vec<String>)> = self
+                .tiles
+                .iter()
+                .filter_map(|(qk, urls)| {
+                    if qk.len() != qz as usize {
+                        return None;
+                    }
+                    let (tx, ty) = quadkey_to_tile(qk)?;
+                    if tx >= cx0 && tx <= cx1 && ty >= cy0 && ty <= cy1 {
+                        Some((qk.as_str(), urls))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            matched.sort_unstable_by_key(|(qk, _)| *qk);
+            for (_, urls) in matched {
+                for u in urls {
+                    if seen.insert(u.as_str()) {
+                        out.push(u.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        if self.bounds.iter().all(|v| v.is_finite()) && self.bounds[0] < self.bounds[2] && self.bounds[1] < self.bounds[3] {
+            Some(self.bounds)
+        } else {
+            None
+        }
+    }
+
+    fn minzoom(&self) -> u8 {
+        self.minzoom
+    }
+
+    fn maxzoom(&self) -> u8 {
+        self.maxzoom
+    }
+
+    fn doc_version(&self) -> &str {
+        &self.doc_version
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        MosaicJsonCatalog::info_json(self)
+    }
+
+    fn len(&self) -> usize {
+        self.tiles.len()
+    }
+}
+
+/// Decode a Bing/MosaicJSON quadkey string into `(tx, ty)`.
+fn quadkey_to_tile(qk: &str) -> Option<(u32, u32)> {
+    if qk.len() > 30 {
+        return None;
+    }
+    let mut tx = 0u32;
+    let mut ty = 0u32;
+    for b in qk.bytes() {
+        tx <<= 1;
+        ty <<= 1;
+        match b {
+            b'0' => {}
+            b'1' => tx |= 1,
+            b'2' => ty |= 1,
+            b'3' => {
+                tx |= 1;
+                ty |= 1;
+            }
+            _ => return None,
+        }
+    }
+    Some((tx, ty))
+}
+
+/// Auto-detect and parse any supported catalog JSON format:
+/// 1. MosaicJSON (`{"mosaicjson": ..., "tiles": {...}}`)
+/// 2. STAC `FeatureCollection` (`{"features": [...]}`)
+/// 3. Simple JSON array (`[{"url": ..., "bbox": [...]}]`)
+pub fn load_catalog_json_str(json: &str) -> Result<Arc<dyn SceneCatalog>, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
+    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
+        return Ok(Arc::new(MosaicJsonCatalog::from_json_str(json)?));
+    }
+    Ok(Arc::new(InMemoryCatalog::from_json_str(json)?))
+}
+
+/// Like [`load_catalog_json_str`], additionally enforcing that a remote `parent_uri` never
+/// references local filesystem paths or `file://` URIs (returning
+/// [`CatalogError::Io(IoError::Forbidden)`](crate::CatalogError::Io)) and honoring
+/// `COGZILLA_ALLOWED_URL_PREFIXES`.
+pub fn load_catalog_json_str_for_uri(
+    json: &str,
+    parent_uri: &str,
+) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| crate::CatalogError::BadRequest(format!("invalid catalog JSON: {e}")))?;
+    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
+        let cat =
+            MosaicJsonCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+        cat.validate_for_parent_uri(parent_uri)?;
+        return Ok(Arc::new(cat));
+    }
+    let cat = InMemoryCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+    cat.validate_for_parent_uri(parent_uri)?;
+    Ok(Arc::new(cat))
+}
+
+pub fn load_catalog_json_file(path: impl AsRef<Path>) -> Result<Arc<dyn SceneCatalog>, String> {
+    let raw_bytes = std::fs::read(path.as_ref())
+        .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
+    let json_bytes = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
+        cogzilla_codec::decompress_gzip_limited(&raw_bytes, 64 * 1024 * 1024)?
+    } else {
+        raw_bytes
+    };
+    let raw = String::from_utf8(json_bytes)
+        .map_err(|e| format!("catalog {} is not valid UTF-8: {e}", path.as_ref().display()))?;
+    load_catalog_json_str(&raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_proj::{TileCoord, tile_bounds_3857};
+    use std::time::Instant;
+
+    #[test]
+    fn spatial_index_prunes_100k_scenes_in_microseconds_and_preserves_priority() {
+        // Generate 100,000 scenes scattered uniformly across the globe (~20km x 20km footprints)
+        // plus 3 overlapping target scenes at SF Bay with distinct priorities.
+        let mut entries = Vec::with_capacity(100_003);
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        let next_f64 = |s: &mut u64| -> f64 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*s >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        for i in 0..100_000usize {
+            let x = (next_f64(&mut seed) * 2.0 - 1.0) * (ORIGIN_SHIFT * 0.95);
+            let y = (next_f64(&mut seed) * 2.0 - 1.0) * (ORIGIN_SHIFT * 0.95);
+            entries.push(SceneEntry {
+                uri: format!("s3://bucket/scene_{i}.tif"),
+                bbox_3857: [x, y, x + 20_000.0, y + 20_000.0],
+                priority: i as i64,
+            });
+        }
+        // SF Bay tile z=12, x=655, y=1583
+        let target_tile = TileCoord { z: 12, x: 655, y: 1583 };
+        let (tx0, ty0, tx1, ty1) = tile_bounds_3857(target_tile);
+        entries.push(SceneEntry {
+            uri: "s3://bucket/sf_low.tif".into(),
+            bbox_3857: [tx0 - 1000.0, ty0 - 1000.0, tx1 + 1000.0, ty1 + 1000.0],
+            priority: 1_000_000,
+        });
+        entries.push(SceneEntry {
+            uri: "s3://bucket/sf_high.tif".into(),
+            bbox_3857: [tx0 - 500.0, ty0 - 500.0, tx1 + 500.0, ty1 + 500.0],
+            priority: 3_000_000,
+        });
+        entries.push(SceneEntry {
+            uri: "s3://bucket/sf_mid.tif".into(),
+            bbox_3857: [tx0 - 2000.0, ty0 - 2000.0, tx1 + 2000.0, ty1 + 2000.0],
+            priority: 2_000_000,
+        });
+
+        let cat = InMemoryCatalog::new(entries);
+        assert_eq!(cat.len(), 100_003);
+
+        let hits = cat.query_bbox_3857(tx0, ty0, tx1, ty1);
+        assert!(hits.len() >= 3);
+        assert_eq!(hits[0], "s3://bucket/sf_high.tif");
+        assert_eq!(hits[1], "s3://bucket/sf_mid.tif");
+        assert_eq!(hits[2], "s3://bucket/sf_low.tif");
+
+        // Measure 1,000 queries to verify sub-microsecond / single-digit-microsecond latency.
+        let t0 = Instant::now();
+        let mut total_hits = 0usize;
+        for _ in 0..1_000 {
+            total_hits += cat.query_bbox_3857(tx0, ty0, tx1, ty1).len();
+        }
+        let elapsed = t0.elapsed();
+        assert!(total_hits >= 3_000);
+        let avg_us = elapsed.as_secs_f64() * 1e6 / 1_000.0;
+        eprintln!("InMemoryCatalog 100k-scene query avg: {avg_us:.3} µs");
+        assert!(avg_us < 50.0, "expected fast spatial query, got {avg_us:.2} µs");
+    }
+
+    #[test]
+    fn loads_stac_feature_collection_and_orders_by_datetime() {
+        let json = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [-122.6, 37.6, -122.2, 37.9],
+                    "properties": { "datetime": "2024-01-15T10:00:00Z" },
+                    "assets": { "visual": { "href": "/old.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [-122.6, 37.6, -122.2, 37.9],
+                    "properties": { "datetime": "2025-06-20T18:30:00Z" },
+                    "assets": { "visual": { "href": "/new.tif" } }
+                }
+            ]
+        }"#;
+        let cat = InMemoryCatalog::from_json_str(json).unwrap();
+        assert_eq!(cat.len(), 2);
+        let bb = wgs84_bbox_to_3857([-122.45, 37.75, -122.40, 37.78]);
+        let hits = cat.query_bbox_3857(bb[0], bb[1], bb[2], bb[3]);
+        assert_eq!(hits, vec!["/new.tif".to_string(), "/old.tif".to_string()]);
+    }
+
+    #[test]
+    fn mosaicjson_quadkey_lookup_and_autodetect() {
+        let tile = TileCoord { z: 12, x: 655, y: 1583 };
+        let qk = tile_to_quadkey(12, 655, 1583);
+        assert_eq!(qk.len(), 12);
+        let json = serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 10,
+            "maxzoom": 16,
+            "quadkey_zoom": 12,
+            "bounds": [-123.0, 37.0, -122.0, 38.0],
+            "tiles": {
+                qk: ["/front.tif", "/back.tif"]
+            }
+        })
+        .to_string();
+
+        let cat = load_catalog_json_str(&json).unwrap();
+        assert_eq!(cat.len(), 1);
+        // Exact z=12 match
+        let (x0, y0, x1, y1) = tile_bounds_3857(tile);
+        assert_eq!(
+            cat.query_bbox_3857(x0, y0, x1, y1),
+            vec!["/front.tif".to_string(), "/back.tif".to_string()]
+        );
+        // Child z=13 tile inside z=12 quadkey also hits!
+        let (cx0, cy0, cx1, cy1) = tile_bounds_3857(TileCoord {
+            z: 13,
+            x: 655 * 2,
+            y: 1583 * 2,
+        });
+        assert_eq!(
+            cat.query_bbox_3857(cx0, cy0, cx1, cy1),
+            vec!["/front.tif".to_string(), "/back.tif".to_string()]
+        );
+        // Unrelated tile returns empty
+        let (ox0, oy0, ox1, oy1) = tile_bounds_3857(TileCoord { z: 12, x: 10, y: 10 });
+        assert!(cat.query_bbox_3857(ox0, oy0, ox1, oy1).is_empty());
+
+        // Global z=0 MosaicJSON must still match degenerate point queries on +180° / -85.0511° edges
+        let global_json = serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-180.0, -85.05112878, 180.0, 85.05112878],
+            "tiles": { "": ["/world.tif"] }
+        })
+        .to_string();
+        let gcat = MosaicJsonCatalog::from_json_str(&global_json).unwrap();
+        assert_eq!(
+            gcat.query_bbox_3857(ORIGIN_SHIFT, 0.0, ORIGIN_SHIFT, 0.0),
+            vec!["/world.tif".to_string()]
+        );
+        assert_eq!(
+            gcat.query_bbox_3857(0.0, -ORIGIN_SHIFT, 0.0, -ORIGIN_SHIFT),
+            vec!["/world.tif".to_string()]
+        );
+
+        // Audit #70 #3: wholly-shifted 0..360 regional bbox (CONUS [235, 25, 295, 50]) must
+        // normalize to [-125, 25, -65, 50] instead of expanding to full-world [-ORIGIN_SHIFT, +ORIGIN_SHIFT].
+        let conus = wgs84_bbox_to_3857([235.0, 25.0, 295.0, 50.0]);
+        let conus_norm = wgs84_bbox_to_3857([-125.0, 25.0, -65.0, 50.0]);
+        for i in 0..4 {
+            assert!((conus[i] - conus_norm[i]).abs() < 1e-6);
+        }
+
+        // Audit #70 #8: signed GeoTIFF URL with query string beats non-raster .xml/.png assets
+        let feat = serde_json::json!({
+            "type": "Feature",
+            "assets": {
+                "a_metadata": { "href": "https://example.com/meta.xml", "type": "application/xml" },
+                "z_band": {
+                    "href": "https://pc.example.com/B08.tif?se=2026-01-01&sig=abc",
+                    "type": "image/tiff; application=geotiff; profile=cloud-optimized"
+                }
+            }
+        });
+        assert_eq!(
+            extract_stac_feature_uri(&feat).as_deref(),
+            Some("https://pc.example.com/B08.tif?se=2026-01-01&sig=abc")
+        );
+
+        // Audit #102: strict MosaicJSON schema validation rejects invalid zooms, bounds, and tiles
+        for bad in [
+            r#"{"mosaicjson":"0.0.3","maxzoom":5,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":256,"maxzoom":5,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":4,"tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"bounds":"bad","tiles":{}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"tiles":{"xyz":["/a.tif"]}}"#,
+            r#"{"mosaicjson":"0.0.3","minzoom":0,"maxzoom":5,"tiles":{"0123":123}}"#,
+        ] {
+            assert!(
+                MosaicJsonCatalog::from_json_str(bad).is_err(),
+                "expected invalid MosaicJSON to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_bounds_wgs84_returns_union_for_in_memory_and_mosaicjson() {
+        let empty = InMemoryCatalog::new(vec![]);
+        assert_eq!(empty.bounds_wgs84(), None);
+
+        let cat = InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: "a.tif".into(),
+                bbox_3857: wgs84_bbox_to_3857([-122.5, 37.5, -122.1, 38.0]),
+                priority: 1,
+            },
+            SceneEntry {
+                uri: "b.tif".into(),
+                bbox_3857: wgs84_bbox_to_3857([-122.4, 37.4, -122.0, 37.9]),
+                priority: 2,
+            },
+        ]);
+        let b = cat.bounds_wgs84().expect("non-empty catalog must return bounds");
+        assert!((b[0] - (-122.5)).abs() < 1e-5);
+        assert!((b[1] - 37.4).abs() < 1e-5);
+        assert!((b[2] - (-122.0)).abs() < 1e-5);
+        assert!((b[3] - 38.0).abs() < 1e-5);
+
+        let mj = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(mj.bounds_wgs84(), Some([-122.5, 37.5, -122.0, 38.0]));
+    }
+
+    #[tokio::test]
+    async fn datetime_range_and_in_memory_catalog_temporal_filtering() {
+        // Closed/open intervals, timezone offsets, and leap-day boundaries
+        let r_june = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
+        let r_utc_equiv = DatetimeRange::parse("2024-06-01T00:00:00Z/2024-06-30T23:59:59.999999999Z").unwrap();
+        assert_eq!(r_june.normalized_key(), r_utc_equiv.normalized_key());
+
+        let t_tz = parse_iso_datetime_bounds_ns("2024-06-01T02:00:00+02:00").unwrap();
+        let t_z = parse_iso_datetime_bounds_ns("2024-06-01T00:00:00Z").unwrap();
+        assert_eq!(t_tz, t_z);
+
+        let r_open_end = DatetimeRange::parse("2024-08-01/..").unwrap();
+        assert!(r_open_end.start_ns.is_some() && r_open_end.end_ns.is_none());
+        assert!(DatetimeRange::parse("../..").is_err());
+
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-06-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/june.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-09-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/sept.tif" } }
+                }
+            ]
+        }"#;
+        let cat = InMemoryCatalog::from_json_str(fc).unwrap();
+        let bb = wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+        let hits_june = cat
+            .query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_june, None)
+            .await
+            .unwrap();
+        assert_eq!(hits_june, vec!["/june.tif".to_string()]);
+        let hits_open = cat
+            .query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_open_end, None)
+            .await
+            .unwrap();
+        assert_eq!(hits_open, vec!["/sept.tif".to_string()]);
+
+        // MosaicJSON lacks per-scene timestamps and must fail loud
+        let mj = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            mj.query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_june, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn query_scenes_rejects_unsupported_filters_and_applies_datetime() {
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-06-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/june.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-09-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/sept.tif" } }
+                }
+            ]
+        }"#;
+        let mem_cat = InMemoryCatalog::from_json_str(fc).unwrap();
+        let mj_cat = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        let bb = wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+
+        // CQL2 filter must fail loudly instead of silently returning all scenes
+        let q_cql2 = CatalogQuery {
+            bbox_3857: bb,
+            filter: Some("eo:cloud_cover < 10".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            mem_cat.query_scenes_3857_async(&q_cql2).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_cql2).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+
+        // Collection filter must fail loudly instead of silently returning all scenes
+        let q_col = CatalogQuery {
+            bbox_3857: bb,
+            collections: vec!["sentinel-2-l2a".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            mem_cat.query_scenes_3857_async(&q_col).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_col).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+
+        // Datetime filter on InMemoryCatalog filters by scene timestamp instead of being ignored
+        let q_dt = CatalogQuery {
+            bbox_3857: bb,
+            datetime: Some("2024-06-01/2024-06-30".into()),
+            ..Default::default()
+        };
+        let june_scenes = mem_cat.query_scenes_3857_async(&q_dt).await.unwrap();
+        assert_eq!(june_scenes.len(), 1);
+        assert_eq!(june_scenes[0].primary_href(), Some("/june.tif"));
+
+        // Datetime filter on MosaicJsonCatalog fails loudly
+        assert!(matches!(
+            mj_cat.query_scenes_3857_async(&q_dt).await,
+            Err(crate::CatalogError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn catalogs_implement_debug() {
+        let mem_cat = InMemoryCatalog::new(vec![SceneEntry {
+            uri: "/scene.tif".into(),
+            bbox_3857: [-100.0, -100.0, 100.0, 100.0],
+            priority: 1,
+        }]);
+        let mem_dbg = format!("{mem_cat:?}");
+        assert!(mem_dbg.contains("InMemoryCatalog"));
+        assert!(mem_dbg.contains("scene_count: 1"));
+
+        let mj_json = r#"{
+            "mosaicjson": "0.0.3",
+            "version": "1.0.0",
+            "name": "test-mosaic",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "bounds": [-180.0, -85.0, 180.0, 85.0],
+            "tiles": { "0000": ["/scene.tif"] }
+        }"#;
+        let mj_cat = MosaicJsonCatalog::from_json_str(mj_json).unwrap();
+        let mj_dbg = format!("{mj_cat:?}");
+        assert!(mj_dbg.contains("MosaicJsonCatalog"));
+        assert!(mj_dbg.contains("test-mosaic"));
+        assert!(mj_dbg.contains("tile_count: 1"));
+    }
+
+    #[test]
+    fn remote_mosaicjson_and_catalog_reject_local_file_targets() {
+        let mj_local_scene = r#"{
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "tiles": { "0000": ["file:///data/private.tif"] }
+        }"#;
+        let err = load_catalog_json_str_for_uri(mj_local_scene, "https://evil.example/mosaic.json")
+            .err()
+            .expect("remote MosaicJSON pointing at file:// must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+        // Same MosaicJSON loaded from a local file is allowed.
+        load_catalog_json_str_for_uri(mj_local_scene, "/data/mosaic.json").unwrap();
+
+        // Remote MosaicJSON using local asset_prefix is rejected.
+        let mj_local_prefix = r#"{
+            "mosaicjson": "0.0.3",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "asset_prefix": "/data/private",
+            "tiles": { "0000": ["secret.tif"] }
+        }"#;
+        let err = load_catalog_json_str_for_uri(mj_local_prefix, "s3://bucket/mosaic.json")
+            .err()
+            .expect("remote MosaicJSON with local asset_prefix must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+
+        // Remote STAC FeatureCollection catalog pointing at file:// is rejected.
+        let fc_local = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "bbox": [-10.0, -10.0, 10.0, 10.0],
+                "assets": { "visual": { "href": "file:///data/private.tif" } }
+            }]
+        }"#;
+        let err = load_catalog_json_str_for_uri(fc_local, "https://stac.example/search")
+            .err()
+            .expect("remote STAC FeatureCollection pointing at file:// must fail");
+        assert!(
+            matches!(err, crate::CatalogError::Io(cogzilla_io::IoError::Forbidden(_))),
+            "{err:?}"
+        );
+        // Local catalog pointing at local file is allowed.
+        load_catalog_json_str_for_uri(fc_local, "/data/catalog.json").unwrap();
+
+        // Remote catalog pointing at remote assets succeeds.
+        let fc_remote = r#"{
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "bbox": [-10.0, -10.0, 10.0, 10.0],
+                "assets": { "visual": { "href": "https://cdn.example/scene.tif" } }
+            }]
+        }"#;
+        load_catalog_json_str_for_uri(fc_remote, "https://stac.example/search").unwrap();
+    }
+}

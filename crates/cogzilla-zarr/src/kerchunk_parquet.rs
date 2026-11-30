@@ -12,7 +12,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use cogzilla_parquet::{
-    FooterParse, ParquetError, SPECULATIVE_FOOTER_BYTES, decode_column_chunk, parse_footer_from_tail,
+    ParquetError, SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, parse_footer_with_fetch,
+    plan_row_group_leaves,
 };
 use serde_json::Value;
 
@@ -85,6 +86,16 @@ pub struct ParquetRefStore<S> {
     vars: Vec<(String, VarGrid)>,
     footers: Mutex<BoundedCache<String, Option<Arc<CachedFooter>>>>,
     row_groups: Mutex<BoundedCache<(String, usize), Arc<Vec<Option<ChunkLocation>>>>>,
+}
+
+impl<S> std::fmt::Debug for ParquetRefStore<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParquetRefStore")
+            .field("manifest_uri", &self.manifest_uri)
+            .field("record_size", &self.record_size)
+            .field("vars", &self.vars.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: ZarrStore> ParquetRefStore<S> {
@@ -184,7 +195,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
     async fn load_footer(&self, candidates: &[String]) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
         let mut misses = Vec::with_capacity(candidates.len());
         {
-            let guard = self.footers.lock().unwrap();
+            let guard = self.footers.lock().unwrap_or_else(|e| e.into_inner());
             for cand in candidates {
                 match guard.get(cand) {
                     Some(Some(cached)) => return Ok(Some(cached)),
@@ -200,25 +211,31 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 .get_suffix_with_size(&cand, SPECULATIVE_FOOTER_BYTES)
                 .await?
             else {
-                self.footers.lock().unwrap().insert(cand, None);
+                self.footers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(cand, None);
                 continue;
             };
-            let meta = match parse_footer_from_tail(&tail, file_size).map_err(|e| parquet_err(&cand, e))?
-            {
-                FooterParse::Complete(m) => m,
-                FooterParse::NeedBytes { offset, length } => {
-                    let meta_bytes = self
-                        .inner
-                        .get_range(&cand, offset, offset + length)
-                        .await?
-                        .ok_or_else(|| ZarrError::Io {
-                            key: cand.clone(),
-                            message: "Parquet file disappeared while reading extended footer".into(),
-                        })?;
-                    cogzilla_parquet::parse_file_metadata(&meta_bytes)
-                        .map_err(|e| parquet_err(&cand, e))?
-                }
-            };
+            let meta = parse_footer_with_fetch(
+                &tail,
+                file_size,
+                |offset, length| {
+                    let cand_ref = &cand;
+                    async move {
+                        self.inner
+                            .get_range(cand_ref, offset, offset + length)
+                            .await?
+                            .ok_or_else(|| ZarrError::Io {
+                                key: cand_ref.clone(),
+                                message: "Parquet file disappeared while reading extended footer"
+                                    .into(),
+                            })
+                    }
+                },
+                |e| parquet_err(&cand, e),
+            )
+            .await?;
 
             let mut rg_row_starts = Vec::with_capacity(meta.row_groups.len());
             let mut acc = 0u64;
@@ -235,7 +252,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             });
             self.footers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(cand, Some(Arc::clone(&entry)));
             return Ok(Some(entry));
         }
@@ -249,7 +266,12 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         rg_idx: usize,
     ) -> Result<Arc<Vec<Option<ChunkLocation>>>, ZarrError> {
         let cache_key = (footer.parq_key.clone(), rg_idx);
-        if let Some(hit) = self.row_groups.lock().unwrap().get(&cache_key) {
+        if let Some(hit) = self
+            .row_groups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
             return Ok(hit);
         }
 
@@ -269,30 +291,19 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let path_leaf = footer
             .meta
             .leaf_by_path(&["path"])
-            .or_else(|| footer.meta.leaf_by_path(&["url"]));
-        let offset_leaf = footer.meta.leaf_by_path(&["offset"]);
-        let size_leaf = footer.meta.leaf_by_path(&["size"]);
-        let raw_leaf = footer.meta.leaf_by_path(&["raw"]);
+            .or_else(|| footer.meta.leaf_by_path(&["url"]))
+            .map(|l| l.leaf_index);
+        let offset_leaf = footer.meta.leaf_by_path(&["offset"]).map(|l| l.leaf_index);
+        let size_leaf = footer.meta.leaf_by_path(&["size"]).map(|l| l.leaf_index);
+        let raw_leaf = footer.meta.leaf_by_path(&["raw"]).map(|l| l.leaf_index);
 
-        let mut want_cols: Vec<(&cogzilla_parquet::LeafColumn, usize)> = Vec::with_capacity(4);
-        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(4);
-        for leaf in [path_leaf, offset_leaf, size_leaf, raw_leaf]
+        let leaf_indices: Vec<usize> = [path_leaf, offset_leaf, size_leaf, raw_leaf]
             .into_iter()
             .flatten()
-        {
-            if let Some(cm) = rg
-                .columns
-                .get(leaf.leaf_index)
-                .and_then(|cc| cc.meta_data.as_ref())
-            {
-                let (s, e) = cm
-                    .byte_range(footer.file_size)
-                    .map_err(|er| parquet_err(&footer.parq_key, er))?;
-                want_cols.push((leaf, ranges.len()));
-                ranges.push((s, e.saturating_sub(s)));
-            }
-        }
-
+            .collect();
+        let planned = plan_row_group_leaves(&footer.meta, rg_idx, footer.file_size, &leaf_indices)
+            .map_err(|er| parquet_err(&footer.parq_key, er))?;
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
@@ -300,55 +311,40 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 .get_ranges_for_key(&footer.parq_key, &ranges)
                 .await?
         };
-
-        let decode_col = |leaf_opt: Option<&cogzilla_parquet::LeafColumn>| -> Result<Option<cogzilla_parquet::DecodedColumn>, ZarrError> {
-            let Some(leaf) = leaf_opt else {
-                return Ok(None);
-            };
-            let Some(&(_, slot)) = want_cols.iter().find(|(l, _)| l.leaf_index == leaf.leaf_index)
-            else {
-                return Ok(None);
-            };
-            let bytes = fetched
-                .get(slot)
-                .and_then(|o| o.as_deref())
-                .ok_or_else(|| ZarrError::Io {
+        let raw_chunks: Vec<&[u8]> = planned
+            .iter()
+            .zip(fetched.iter())
+            .map(|(p, opt)| {
+                opt.as_deref().ok_or_else(|| ZarrError::Io {
                     key: footer.parq_key.clone(),
-                    message: format!("missing column chunk {:?}", leaf.path),
-                })?;
-            let cm = rg.columns[leaf.leaf_index]
-                .meta_data
-                .as_ref()
-                .ok_or_else(|| ZarrError::Io {
-                    key: footer.parq_key.clone(),
-                    message: "missing Parquet ColumnMetaData".into(),
-                })?;
-            decode_column_chunk(leaf, cm, bytes)
-                .map(Some)
-                .map_err(|er| parquet_err(&footer.parq_key, er))
-        };
+                    message: format!("missing column chunk {:?}", footer.meta.leaves[p.leaf_index].path),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut decoded = decode_row_group_leaves(&footer.meta, rg_idx, &planned, &raw_chunks)
+            .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
-        let paths = match decode_col(path_leaf)? {
+        let paths = match path_leaf.and_then(|li| decoded.remove(&li)) {
             Some(dc) => dc
                 .into_flat_strings()
                 .map_err(|e| parquet_err(&footer.parq_key, e))?,
             None => vec![None; n_rows],
         };
-        let offsets = match decode_col(offset_leaf)? {
+        let offsets = match offset_leaf.and_then(|li| decoded.remove(&li)) {
             Some(dc) => dc
                 .into_flat_i64()
                 .map_err(|e| parquet_err(&footer.parq_key, e))?,
             None => vec![None; n_rows],
         };
-        let sizes = match decode_col(size_leaf)? {
+        let sizes = match size_leaf.and_then(|li| decoded.remove(&li)) {
             Some(dc) => dc
                 .into_flat_i64()
                 .map_err(|e| parquet_err(&footer.parq_key, e))?,
             None => vec![None; n_rows],
         };
-        let raws = match decode_col(raw_leaf)? {
+        let raws = match raw_leaf.and_then(|li| decoded.remove(&li)) {
             Some(dc) => dc
-                .into_flat_bytes()
+                .take_flat_bytes()
                 .map_err(|e| parquet_err(&footer.parq_key, e))?,
             None => vec![None; n_rows],
         };
@@ -395,7 +391,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         let arc = Arc::new(locations);
         self.row_groups
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(cache_key, Arc::clone(&arc));
         Ok(arc)
     }
@@ -628,8 +624,10 @@ mod tests {
     use crate::codecs::hdf5_fletcher32;
     use crate::hierarchy::MemoryStore;
     use crate::reader::read_chunk_window;
-    use cogzilla_parquet::compact::{CompactType, CompactWriter};
-    use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+    use cogzilla_parquet::CompressionCodec;
+    use cogzilla_parquet::writer::{
+        ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
+    };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn run_async<F: std::future::Future>(fut: F) -> F::Output {
@@ -642,147 +640,34 @@ mod tests {
     fn build_two_rg_parquet(rows: &[(&str, i64, i64, Option<&[u8]>)]) -> Vec<u8> {
         // 2 rows per row group, 2 row groups -> 4 rows total (demonstrates RowGroup skipping!)
         assert_eq!(rows.len(), 4);
-        let mut file = Vec::from(*PARQUET_MAGIC);
-        let mut rgs_meta = Vec::new();
-
-        for rg_slice in rows.chunks(2) {
-            let mut cols_meta = Vec::new();
-
-            // col 0: path (OPTIONAL BYTE_ARRAY, ZSTD, PLAIN)
-            let p_off = file.len() as i64;
-            let p_page = encode_opt_bytes_page(
-                &rg_slice
-                    .iter()
-                    .map(|r| if r.0.is_empty() { None } else { Some(r.0.as_bytes()) })
-                    .collect::<Vec<_>>(),
-            );
-            file.extend_from_slice(&p_page.0);
-            cols_meta.push((PhysicalType::ByteArray, "path", p_off, p_page.1, p_page.2));
-
-            // col 1: offset (REQUIRED INT64, ZSTD, PLAIN)
-            let o_off = file.len() as i64;
-            let o_page = encode_req_i64_page(&[rg_slice[0].1, rg_slice[1].1]);
-            file.extend_from_slice(&o_page.0);
-            cols_meta.push((PhysicalType::Int64, "offset", o_off, o_page.1, o_page.2));
-
-            // col 2: size (REQUIRED INT64, ZSTD, PLAIN)
-            let s_off = file.len() as i64;
-            let s_page = encode_req_i64_page(&[rg_slice[0].2, rg_slice[1].2]);
-            file.extend_from_slice(&s_page.0);
-            cols_meta.push((PhysicalType::Int64, "size", s_off, s_page.1, s_page.2));
-
-            // col 3: raw (OPTIONAL BYTE_ARRAY, ZSTD, PLAIN)
-            let r_off = file.len() as i64;
-            let r_page = encode_opt_bytes_page(&[rg_slice[0].3, rg_slice[1].3]);
-            file.extend_from_slice(&r_page.0);
-            cols_meta.push((PhysicalType::ByteArray, "raw", r_off, r_page.1, r_page.2));
-
-            rgs_meta.push(cols_meta);
-        }
-
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0;
-        fmd.write_i32_field(&mut fl, 1, 2);
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 5);
-        let mut sl = 0;
-        fmd.write_str_field(&mut sl, 4, "schema");
-        fmd.write_i32_field(&mut sl, 5, 4);
-        fmd.write_stop();
-        for (name, pt, rep) in [
-            ("path", PhysicalType::ByteArray, Repetition::Optional),
-            ("offset", PhysicalType::Int64, Repetition::Required),
-            ("size", PhysicalType::Int64, Repetition::Required),
-            ("raw", PhysicalType::ByteArray, Repetition::Optional),
-        ] {
-            let mut sl = 0;
-            fmd.write_i32_field(&mut sl, 1, pt as i32);
-            fmd.write_i32_field(&mut sl, 3, rep as i32);
-            fmd.write_str_field(&mut sl, 4, name);
-            fmd.write_stop();
-        }
-        fmd.write_i64_field(&mut fl, 3, 4);
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, rgs_meta.len());
-        for rg_cols in &rgs_meta {
-            let mut rl = 0;
-            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
-            fmd.write_list_header(CompactType::Struct, rg_cols.len());
-            for &(pt, name, off, uncomp, comp) in rg_cols {
-                let mut cc = 0;
-                fmd.write_i64_field(&mut cc, 2, off);
-                fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
-                let mut cm = 0;
-                fmd.write_i32_field(&mut cm, 1, pt as i32);
-                fmd.write_field_hdr(&mut cm, 2, CompactType::List);
-                fmd.write_list_header(CompactType::I32, 1);
-                fmd.write_i32(Encoding::Plain as i32);
-                fmd.write_field_hdr(&mut cm, 3, CompactType::List);
-                fmd.write_list_header(CompactType::Binary, 1);
-                fmd.write_binary(name.as_bytes());
-                fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
-                fmd.write_i64_field(&mut cm, 5, 2);
-                fmd.write_i64_field(&mut cm, 6, uncomp as i64);
-                fmd.write_i64_field(&mut cm, 7, comp as i64);
-                fmd.write_i64_field(&mut cm, 9, off);
-                fmd.write_stop();
-                fmd.write_stop();
-            }
-            fmd.write_i64_field(&mut rl, 2, 128);
-            fmd.write_i64_field(&mut rl, 3, 2);
-            fmd.write_stop();
-        }
-        fmd.write_stop();
-
-        file.extend_from_slice(&fmd.buf);
-        file.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
-        file.extend_from_slice(PARQUET_MAGIC);
-        file
-    }
-
-    fn encode_req_i64_page(vals: &[i64]) -> (Vec<u8>, usize, usize) {
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-        wrap_v1_page(vals.len(), &raw, &comp)
-    }
-
-    fn encode_opt_bytes_page(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {
-        let mut raw = Vec::new();
-        let mut bits = 0u8;
-        for (i, v) in vals.iter().enumerate() {
-            if v.is_some() {
-                bits |= 1 << i;
-            }
-        }
-        let def_rle = [0x03u8, bits]; // bit-packed 1 group = 8 values
-        raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&def_rle);
-        for v in vals.iter().flatten() {
-            raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
-            raw.extend_from_slice(v);
-        }
-        let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-        wrap_v1_page(vals.len(), &raw, &comp)
-    }
-
-    fn wrap_v1_page(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-        let mut hdr = CompactWriter::new();
-        let mut last = 0;
-        hdr.write_i32_field(&mut last, 1, 0);
-        hdr.write_i32_field(&mut last, 2, raw.len() as i32);
-        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
-        let mut dh = 0;
-        hdr.write_i32_field(&mut dh, 1, num_values as i32);
-        hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
-        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-        hdr.write_stop();
-        hdr.write_stop();
-        let mut page = hdr.buf;
-        page.extend_from_slice(comp);
-        let clen = page.len();
-        (page, raw.len(), clen)
+        let cols = vec![
+            WriteColumn::optional(
+                "path",
+                WriteColumnData::Utf8(
+                    rows.iter()
+                        .map(|r| (!r.0.is_empty()).then(|| r.0.to_string()))
+                        .collect(),
+                ),
+            ),
+            WriteColumn::required(
+                "offset",
+                WriteColumnData::Int64(rows.iter().map(|r| Some(r.1)).collect()),
+            ),
+            WriteColumn::required(
+                "size",
+                WriteColumnData::Int64(rows.iter().map(|r| Some(r.2)).collect()),
+            ),
+            WriteColumn::optional(
+                "raw",
+                WriteColumnData::Binary(rows.iter().map(|r| r.3.map(|b| b.to_vec())).collect()),
+            ),
+        ];
+        let opts = ParquetWriterOptions {
+            compression: CompressionCodec::Zstd,
+            row_group_size: 2,
+            ..Default::default()
+        };
+        write_parquet(&cols, &opts).unwrap()
     }
 
     struct CountingStore {

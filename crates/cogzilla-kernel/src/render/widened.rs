@@ -159,9 +159,10 @@ fn widened_accumulate_fixed<const K: usize>(sl: &[f32], base: usize, stride: usi
     let mut col = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
         let off = base + j * stride;
-        let row: &[f32; K] = sl[off..off + K].try_into().unwrap();
-        for k in 0..K {
-            col[k] += row[k] * wyj;
+        if let Some(row) = sl[off..].first_chunk::<K>() {
+            for k in 0..K {
+                col[k] += row[k] * wyj;
+            }
         }
     }
     let mut acc = 0.0f32;
@@ -184,11 +185,12 @@ fn widened_accumulate_fixed_nan<const K: usize>(
     let mut colw = [0.0f32; K];
     for (j, &wyj) in wy.iter().enumerate() {
         let off = base + j * stride;
-        let row: &[f32; K] = sl[off..off + K].try_into().unwrap();
-        for k in 0..K {
-            let ok = !row[k].is_nan();
-            col[k] += if ok { row[k] * wyj } else { 0.0 };
-            colw[k] += if ok { wyj } else { 0.0 };
+        if let Some(row) = sl[off..].first_chunk::<K>() {
+            for k in 0..K {
+                let ok = !row[k].is_nan();
+                col[k] += if ok { row[k] * wyj } else { 0.0 };
+                colw[k] += if ok { wyj } else { 0.0 };
+            }
         }
     }
     let mut sum = 0.0f32;
@@ -217,7 +219,7 @@ fn widened_accumulate(
     let wtot = wxs * wys;
     // Clean f32 block, kernel up to 4 or 8 columns wide: pad the columns with zero weights to a
     // fixed width so each source row is one vector multiply-add.
-    if src.no_nodata && nx <= 8 {
+    if src.no_nodata() && nx <= 8 {
         let k = if nx <= 4 { 4 } else { 8 };
         if let Some((band, base, stride)) = src.rect_in_block(x0, y0, k as u32, ny as u32)
             && let Some(sl) = band.data.as_f32_slice()
@@ -232,9 +234,9 @@ fn widened_accumulate(
     }
     let block = src.rect_in_block(x0, y0, nx as u32, ny as u32);
     if let Some((band, base, stride)) = block
-        && !src.no_nodata
-        && src.nodata_override.is_none()
-        && src.scale_offset.is_none()
+        && !src.no_nodata()
+        && src.nodata_override().is_none()
+        && src.scale_offset().is_none()
     {
         // One block that may hold nodata (`NaN` once read as f32): skip those taps.
         let mut sum = 0.0f32;
@@ -256,7 +258,7 @@ fn widened_accumulate(
         return (sum, wsum, wtot, wtot);
     }
     if let Some((band, base, stride)) = block
-        && src.no_nodata
+        && src.no_nodata()
     {
         let mut acc = 0.0f32;
         if let Some(sl) = band.data.as_f32_slice() {
@@ -280,8 +282,8 @@ fn widened_accumulate(
         }
         return (acc, wtot, wtot, wtot);
     }
-    let w_lim = src.ifd_w;
-    let h_lim = src.ifd_h;
+    let w_lim = src.ifd_w();
+    let h_lim = src.ifd_h();
     let mut in_wx = 0.0f32;
     for (i, &wxi) in wx.iter().enumerate() {
         let rx = x0 + i as i32;
@@ -436,6 +438,17 @@ pub struct WidenedSampler {
     grid: Option<std::cell::UnsafeCell<GridPlanes>>,
 }
 
+impl std::fmt::Debug for WidenedSampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WidenedSampler")
+            .field("mode", &self.mode)
+            .field("scale_x", &self.scale_x)
+            .field("scale_y", &self.scale_y)
+            .field("width", &self.width)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Most output pixels for which [`WidenedSampler::with_grid`] keeps whole planes (16 MiB each).
 const WIDE_GRID_MAX_PIXELS: usize = 4 << 20;
 /// Most source bands whose planes one [`WidenedSampler`] keeps.
@@ -459,19 +472,19 @@ struct GridPlane {
 
 #[inline(always)]
 fn plane_key(src: &BandSource<'_>) -> Option<PlaneKey> {
-    let first: &cogzilla_codec::DecodedBand = match src.blocks.first() {
+    let first: &cogzilla_codec::DecodedBand = match src.blocks().first() {
         Some(Some(b)) => b,
-        _ => src.blocks.iter().flatten().next()?,
+        _ => src.blocks().iter().flatten().next()?,
     };
-    let nodata = src.nodata_override.map_or(u64::MAX, |nd| nd.to_bits() as u64);
+    let nodata = src.nodata_override().map_or(u64::MAX, |nd| nd.to_bits() as u64);
     let so = src
-        .scale_offset
+        .scale_offset()
         .map_or(u64::MAX, |(sc, off)| ((sc.to_bits() as u64) << 32) | off.to_bits() as u64);
     Some((
         first as *const cogzilla_codec::DecodedBand as usize,
-        src.blocks.len(),
-        src.tx0,
-        src.ty0,
+        src.blocks().len(),
+        src.tx0(),
+        src.ty0(),
         nodata,
         so,
     ))
@@ -481,7 +494,8 @@ fn plane_key(src: &BandSource<'_>) -> Option<PlaneKey> {
 /// row-major maps are separable (every row of `u_map` equal, `v_map` constant along each row)
 /// and finite; `None` otherwise.
 pub fn separable_axes(u_map: &[f32], v_map: &[f32], w: usize, h: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-    if w == 0 || h == 0 || u_map.len() < w * h || v_map.len() < w * h {
+    let n = w.checked_mul(h)?;
+    if n == 0 || u_map.len() < n || v_map.len() < n {
         return None;
     }
     let us = &u_map[..w];
@@ -598,7 +612,7 @@ impl WidenedSampler {
         };
         let (x0, y0, ny) = (col.first, row.first, row.count as usize);
         let wy = &row.w[..ny];
-        let block = if src.nodata_override.is_none() && src.scale_offset.is_none() {
+        let block = if src.nodata_override().is_none() && src.scale_offset().is_none() {
             src.rect_in_block(x0, y0, self.width as u32, ny as u32)
                 .and_then(|(band, base, stride)| Some((band.data.as_f32_slice()?, base, stride)))
         } else {
@@ -606,7 +620,7 @@ impl WidenedSampler {
         };
         let (sum, wsum, wtot, in_wtot) = match block {
             // Weights are normalised and zero-padded: on clean data the sum is the value.
-            Some((sl, base, stride)) if src.no_nodata => {
+            Some((sl, base, stride)) if src.no_nodata() => {
                 return match self.width {
                     4 => widened_accumulate_fixed::<4>(sl, base, stride, &col.w[..4], wy),
                     8 => widened_accumulate_fixed::<8>(sl, base, stride, &col.w[..8], wy),
@@ -655,8 +669,8 @@ pub fn sample_f64_kernel_widened(
     let (x0, wx) = axis(u, scale_x);
     let (y0, wy) = axis(v, scale_y);
     let wtot = wx.iter().sum::<f64>() * wy.iter().sum::<f64>();
-    let w_lim = src.ifd_w;
-    let h_lim = src.ifd_h;
+    let w_lim = src.ifd_w();
+    let h_lim = src.ifd_h();
     let in_wx: f64 = wx
         .iter()
         .enumerate()
@@ -1038,16 +1052,19 @@ fn h_pass_fixed_nan<const K: usize>(
     for (px, (out, wout)) in hs_row.iter_mut().zip(hw_row.iter_mut()).enumerate() {
         if col_ok[px] {
             let off = (cols.start[px] - gc0) as usize;
-            let a: &[f32; K] = seg[off..off + K].try_into().unwrap();
-            let b: &[f32; K] = cols.taps_padded(px).try_into().unwrap();
-            let (mut acc, mut wacc) = (0.0f32, 0.0f32);
-            for k in 0..K {
-                let ok = !a[k].is_nan();
-                acc += if ok { a[k] * b[k] } else { 0.0 };
-                wacc += if ok { b[k] } else { 0.0 };
+            if let (Some(a), Some(b)) = (
+                seg[off..].first_chunk::<K>(),
+                cols.taps_padded(px).first_chunk::<K>(),
+            ) {
+                let (mut acc, mut wacc) = (0.0f32, 0.0f32);
+                for k in 0..K {
+                    let ok = !a[k].is_nan();
+                    acc += if ok { a[k] * b[k] } else { 0.0 };
+                    wacc += if ok { b[k] } else { 0.0 };
+                }
+                *out = acc;
+                *wout = wacc;
             }
-            *out = acc;
-            *wout = wacc;
         }
     }
 }
@@ -1138,8 +1155,8 @@ pub fn widened_plane_separable(
     scale_x: f32,
     scale_y: f32,
 ) -> Vec<f32> {
-    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w);
-    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h);
+    let cols = AxisTapTable::build(mode, us, scale_x, src.ifd_w());
+    let rows = AxisTapTable::build(mode, vs, scale_y, src.ifd_h());
     widened_plane_separable_with_tables(us, vs, src, mode, scale_x, scale_y, &cols, &rows)
 }
 
@@ -1178,11 +1195,11 @@ pub(super) fn widened_plane_separable_into_with_tables(
         out.fill(f32::NAN);
         return;
     };
-    let clean = src.no_nodata;
-    let (gc0, gc1) = if clean { (c_lo.max(0), c_hi.min(src.ifd_w - 1)) } else { (c_lo, c_hi) };
+    let clean = src.no_nodata();
+    let (gc0, gc1) = if clean { (c_lo.max(0), c_hi.min(src.ifd_w() - 1)) } else { (c_lo, c_hi) };
     let known_complete = clean
         && gc0 <= gc1
-        && src.is_clean_inbounds(gc0, gc1, r_lo.max(0), r_hi.min(src.ifd_h - 1));
+        && src.is_clean_inbounds(gc0, gc1, r_lo.max(0), r_hi.min(src.ifd_h() - 1));
     let positive = matches!(mode, ResampleMode::Bilinear | ResampleMode::CubicSpline);
     let ring = rows.stride + 1;
     let mut fallback: Vec<usize> = Vec::new();
@@ -1197,8 +1214,8 @@ pub(super) fn widened_plane_separable_into_with_tables(
         let mut all_cols_ok = true;
         for k in 0..w {
             let (st, t) = cols.taps(k);
-            let ok = BandSource::axis_contains_sample(us[k], src.ifd_w)
-                && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_w));
+            let ok = BandSource::axis_contains_sample(us[k], src.ifd_w())
+                && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_w()));
             all_cols_ok &= ok;
             sc.col_ok.push(ok);
         }
@@ -1206,8 +1223,8 @@ pub(super) fn widened_plane_separable_into_with_tables(
         for k in 0..h {
             let (st, t) = rows.taps(k);
             sc.row_ok.push(
-                BandSource::axis_contains_sample(vs[k], src.ifd_h)
-                    && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_h)),
+                BandSource::axis_contains_sample(vs[k], src.ifd_h())
+                    && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_h())),
             );
         }
         let seg_w = if gc0 <= gc1 { (gc1 - gc0 + 1) as usize } else { 0 };
@@ -1414,9 +1431,9 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
         }
         return;
     };
-    let (gc0, gc1) = (c_lo.max(0), c_hi.min(srcs[0].ifd_w - 1));
+    let (gc0, gc1) = (c_lo.max(0), c_hi.min(srcs[0].ifd_w() - 1));
     let seg_w = if gc0 <= gc1 { (gc1 - gc0 + 1) as usize } else { 0 };
-    let (r0, r1) = (r_lo.max(0), r_hi.min(srcs[0].ifd_h - 1));
+    let (r0, r1) = (r_lo.max(0), r_hi.min(srcs[0].ifd_h() - 1));
     let known_complete = seg_w > 0
         && srcs[0].is_clean_inbounds(gc0, gc1, r0, r1)
         && srcs[1].is_clean_inbounds(gc0, gc1, r0, r1)
@@ -1430,9 +1447,9 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
         let mut all_cols_ok = true;
         for k in 0..N {
             let (st, t) = cols.taps(k);
-            let ok = BandSource::axis_contains_sample(u[k], srcs[0].ifd_w)
+            let ok = BandSource::axis_contains_sample(u[k], srcs[0].ifd_w())
                 && st >= 0
-                && st + t.len() as i32 <= srcs[0].ifd_w;
+                && st + t.len() as i32 <= srcs[0].ifd_w();
             all_cols_ok &= ok;
             sc.col_ok.push(ok);
         }
@@ -1440,9 +1457,9 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
         for k in 0..N {
             let (st, t) = rows.taps(k);
             sc.row_ok.push(
-                BandSource::axis_contains_sample(v[k], srcs[0].ifd_h)
+                BandSource::axis_contains_sample(v[k], srcs[0].ifd_h())
                     && st >= 0
-                    && st + t.len() as i32 <= srcs[0].ifd_h,
+                    && st + t.len() as i32 <= srcs[0].ifd_h(),
             );
         }
         let pad = cols.stride;
@@ -1577,12 +1594,12 @@ mod widened_kernel_tests {
     fn reference(src: &BandSource<'_>, u: f32, v: f32, s: f32, mode: ResampleMode) -> f64 {
         let r = conv_kernel_radius(mode) as f64 * s as f64;
         let (mut sum, mut wsum) = (0.0f64, 0.0f64);
-        for y in 0..src.ifd_h {
+        for y in 0..src.ifd_h() {
             let dy = y as f64 - v as f64;
             if dy.abs() >= r {
                 continue;
             }
-            for x in 0..src.ifd_w {
+            for x in 0..src.ifd_w() {
                 let dx = x as f64 - u as f64;
                 if dx.abs() >= r {
                     continue;
@@ -1782,10 +1799,10 @@ mod widened_kernel_tests {
     fn widened_plane_separable_ignores_far_out_of_range_coords_with_nodata() {
         // Out-of-range coordinates (e.g. low-zoom tile over a small COG) must not inflate the
         // separable tap span or overflow i32 when no_nodata is false.
-        let b = f32_band(16, 16, |x, _| if x == 0 { f32::NAN } else { 7.0 });
+        let mut b = f32_band(16, 16, |x, _| if x == 0 { f32::NAN } else { 7.0 });
+        b.stats.no_nodata = false;
         let blks = [Some(&b)];
-        let mut src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &blks);
-        src.no_nodata = false;
+        let src = BandSource::new(16, 16, 16, 16, 0, 0, 1, 1, &blks);
         let us = [-1e9f32, -500_000.0, 4.5, 1e9];
         let vs = [-1e9f32, 4.5, 1e9];
         for mode in [ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::CubicSpline, ResampleMode::Lanczos] {

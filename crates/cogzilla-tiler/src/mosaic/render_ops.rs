@@ -1,0 +1,1185 @@
+//! Mosaic tile rendering, scene opening, and pixel-selection compositing helpers.
+
+use std::sync::Arc;
+
+use bytes::{Bytes, BytesMut};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_zonal::PolygonMask;
+
+use crate::array_type::wider_type;
+use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
+use crate::plan::RenderStyle;
+use crate::encode::encode_rgba_output;
+use crate::error::{TilerError, asset_fetch_error};
+use crate::geo::web_mercator_buffered_3857_bbox;
+use crate::mosaic::engine::{
+    catalog_err_to_tiler, composite_float_first, composite_rgba_first, is_skippable_scene_error,
+    on_one_grid,
+};
+use crate::mosaic::gpu::FoldGpuExt;
+use crate::ortho::OrthoOptions;
+use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
+
+/// Hard memory budget (64 MiB) for `pixel_selection=median`, which must buffer
+/// per-scene planes in order to compute exact per-pixel medians.
+pub const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn default_raw_band_count(bands: &RenderStyle, pixel_selection: Selection) -> usize {
+    if pixel_selection == Selection::Count {
+        return 1;
+    }
+    let raw_nb = bands.output_bands();
+    if pixel_selection.by_last_band() {
+        raw_nb.saturating_sub(1).max(1)
+    } else {
+        raw_nb
+    }
+}
+
+pub fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, sample_type: SampleType) -> bool {
+    !unscale
+        && matches!(
+            bands,
+            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
+        )
+        && !matches!(
+            sample_type,
+            SampleType::Float16
+                | SampleType::Float32
+                | SampleType::Float64
+                | SampleType::CInt16
+                | SampleType::CInt32
+                | SampleType::CFloat32
+                | SampleType::CFloat64
+        )
+}
+
+pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
+    if cogs.len() == 1 {
+        let full = cogs[0].index.full_res();
+        let db = if cogzilla_codec::alpha_channel_index(
+            full.samples_per_pixel as usize,
+            &full.extra_samples,
+        )
+        .is_some()
+        {
+            full.samples_per_pixel.saturating_sub(1).max(1)
+        } else {
+            full.samples_per_pixel
+        };
+        (db, full.sample_type)
+    } else {
+        let st = cogs
+            .iter()
+            .map(|c| c.index.full_res().sample_type)
+            .reduce(wider_type)
+            .unwrap_or(SampleType::Float32);
+        (cogs.len().min(u16::MAX as usize) as u16, st)
+    }
+}
+
+pub async fn open_scene_cogs(
+    store: &CogStore,
+    scene: &[String],
+    nodata: Option<f64>,
+) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    if scene.is_empty() {
+        return Err(TilerError::BadRequest(
+            "missing ?url=... query parameter".to_string(),
+        ));
+    }
+    if scene.len() > 16 {
+        return Err(TilerError::BadRequest(format!(
+            "too many ?url= parameters ({}, maximum 16)",
+            scene.len()
+        )));
+    }
+    let map_io = |e: cogzilla_io::IoError| {
+        if e.is_fatal() {
+            TilerError::Io(e)
+        } else {
+            asset_fetch_error(scene.first().map(String::as_str).unwrap_or(""), e)
+        }
+    };
+    if scene.len() == 1 {
+        let cog = store.open_uri(&scene[0]).await.map_err(map_io)?;
+        return Ok(vec![store.with_nodata(&cog, nodata)]);
+    }
+    let mut js = tokio::task::JoinSet::new();
+    for (idx, u) in scene.iter().enumerate() {
+        let s = store.clone();
+        let url = u.clone();
+        js.spawn(async move { Ok::<_, cogzilla_io::IoError>((idx, s.open_uri(&url).await?)) });
+    }
+    let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
+    while let Some(res) = js.join_next().await {
+        let (idx, cog) = res
+            .map_err(|e| TilerError::BadGateway(format!("scene open task failed: {e}")))?
+            .map_err(map_io)?;
+        slots[idx] = Some(store.with_nodata(&cog, nodata));
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+pub async fn open_first_mosaic_scene_cogs(
+    store: &CogStore,
+    scenes: &[Vec<String>],
+) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    let mut last_err: Option<TilerError> = None;
+    for scene in scenes.iter().take(16) {
+        match open_scene_cogs(store, scene, None).await {
+            Ok(cogs) => return Ok(cogs),
+            Err(e) if is_skippable_scene_error(&e) => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| TilerError::BadGateway("mosaic contains no readable scenes".into())))
+}
+
+/// Open one scene's COGs using the unified mosaic error policy: skippable per-scene errors
+/// record the scene URLs (if `failed_out` is provided) and return `Ok(None)`, while fatal
+/// or request-level errors (`BadRequest`, `PayloadTooLarge`, etc.) propagate immediately.
+pub(crate) async fn try_open_scene_cogs(
+    store: &CogStore,
+    scene: &[String],
+    nodata: Option<f64>,
+    failed_out: Option<&mut Vec<String>>,
+    last_err: &mut Option<TilerError>,
+) -> Result<Option<Vec<Arc<OpenedCog>>>, TilerError> {
+    match open_scene_cogs(store, scene, nodata).await {
+        Ok(cogs) => Ok(Some(cogs)),
+        Err(e) if is_skippable_scene_error(&e) => {
+            if let Some(failed) = failed_out {
+                failed.extend(scene.iter().cloned());
+            }
+            *last_err = Some(e);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Outcome of rendering one scene inside a mosaic loop.
+pub(crate) enum SceneRenderStep {
+    Rendered(Bytes),
+    OutOfBounds,
+    Skipped,
+}
+
+/// Classify a per-scene render result using the unified mosaic error policy.
+pub(crate) fn classify_scene_render_result(
+    res: Result<Bytes, TilerError>,
+    scene: &[String],
+    failed_out: Option<&mut Vec<String>>,
+    last_err: &mut Option<TilerError>,
+) -> Result<SceneRenderStep, TilerError> {
+    match res {
+        Ok(bytes) => Ok(SceneRenderStep::Rendered(bytes)),
+        Err(TilerError::NotFound(_)) => Ok(SceneRenderStep::OutOfBounds),
+        Err(e) if is_skippable_scene_error(&e) => {
+            if let Some(failed) = failed_out {
+                failed.extend(scene.iter().cloned());
+            }
+            *last_err = Some(e);
+            Ok(SceneRenderStep::Skipped)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
+/// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
+/// did not match.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_raw_f32_scene_to_fold(
+    fold: &mut Option<Fold>,
+    taken: &mut usize,
+    raw: &[u8],
+    n_px: usize,
+    method: Selection,
+    integer: bool,
+    absent: f32,
+    quality_expr: Option<&str>,
+    limit_hint: &str,
+) -> Result<bool, TilerError> {
+    if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+        return Ok(false);
+    }
+    let nb = raw.len() / (n_px * 4);
+    if nb == 0 {
+        return Ok(false);
+    }
+    let f = match fold {
+        Some(f) => f,
+        None => {
+            if method.by_last_band() && nb < 2 {
+                return Err(TilerError::BadRequest(
+                    "pixel_selection by the last band needs at least two bands".into(),
+                ));
+            }
+            Fold::<f32>::check_working_limit(
+                method,
+                nb,
+                n_px,
+                MAX_MEDIAN_BUFFER_BYTES,
+                limit_hint,
+            )
+            .map_err(catalog_err_to_tiler)?;
+            fold.insert(
+                Fold::new(method, nb, n_px, integer)
+                    .absent_as(absent)
+                    .with_quality_expr(quality_expr)
+                    .map_err(catalog_err_to_tiler)?,
+            )
+        }
+    };
+    if f.bands() != nb {
+        return Ok(false);
+    }
+    *taken += 1;
+    Fold::<f32>::check_held_limit(
+        method,
+        *taken,
+        nb,
+        n_px,
+        MAX_MEDIAN_BUFFER_BYTES,
+        limit_hint,
+    )
+    .map_err(catalog_err_to_tiler)?;
+    f.add_le_bytes(raw);
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_scene_crs_bbox(
+    tiler: &TilerContext<CogStore>,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &RenderStyle,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Bytes, TilerError> {
+    if cogs.len() > 1 && !on_one_grid(cogs) {
+        let slot_bands = vec![1u16; cogs.len()];
+        return render_multi_asset_bbox_with_ortho(
+            tiler,
+            cogs,
+            &slot_bands,
+            bbox,
+            dst_crs,
+            false,
+            out_w,
+            out_h,
+            poly_mask,
+            bands,
+            resample,
+            fmt,
+            nodata,
+            custom_lut,
+            cf,
+            return_mask,
+            unscale,
+            &OrthoOptions::default(),
+        )
+        .await;
+    }
+    render_crs_bbox_style_with_ortho(
+        tiler,
+        cogs,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        &OrthoOptions::default(),
+    )
+    .await
+}
+
+/// Request parameters needed by mosaic tile rendering and pixel selection.
+#[derive(Debug, Clone)]
+pub struct MosaicTileRenderOpts<'a> {
+    pub pixel_selection: Selection,
+    pub nodata: Option<f64>,
+    pub buffer: f32,
+    pub unscale: bool,
+    pub return_mask: bool,
+    pub bidx_empty: bool,
+    pub has_expr: bool,
+    pub has_algorithm: bool,
+    pub has_custom_colormap: bool,
+    pub colormap_explicit: bool,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub quality_expr: Option<&'a str>,
+}
+
+/// Tile target & styling parameters for [`render_mosaic_scenes_styled`].
+#[derive(Debug, Clone)]
+pub struct MosaicTileSpec {
+    pub tile: cogzilla_proj::TileCoord,
+    pub tile_size: u32,
+    pub style: RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub unscale: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mosaic_scenes_pixel_selection(
+    tiler: &TilerContext<CogStore>,
+    scenes: &[Vec<String>],
+    treq: MosaicTileSpec,
+    opts: &MosaicTileRenderOpts<'_>,
+    failed_out: &mut Vec<String>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+) -> Result<Bytes, TilerError> {
+    let scenes = &scenes[..scenes.len().min(64)];
+    let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
+    let bbox_3857 = web_mercator_buffered_3857_bbox(
+        treq.tile.z,
+        treq.tile.x,
+        treq.tile.y,
+        opts.buffer,
+        treq.tile_size,
+    );
+    let n_px = (out_dim as usize) * (out_dim as usize);
+    let mut first_lut: Option<CustomColormap> = None;
+
+    let method = opts.pixel_selection;
+    let mut fold: Option<Fold> = None;
+    let mut taken = 0usize;
+    let mut any_ok = false;
+    let mut last_err: Option<TilerError> = None;
+
+    for (scene_i, scene) in scenes.iter().enumerate() {
+        if scene_i > 0 {
+            tokio::task::consume_budget().await;
+        }
+        let Some(cogs) =
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, Some(failed_out), &mut last_err)
+                .await?
+        else {
+            continue;
+        };
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        let mut scene_bands = treq.style.clone();
+        if method.by_last_band()
+            && opts.bidx_empty
+            && !opts.has_expr
+            && !opts.has_algorithm
+            && data_bands >= 2
+            && matches!(scene_bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+        {
+            scene_bands = RenderStyle::MultiBand {
+                bands_1based: (1..=data_bands).collect(),
+            };
+        }
+        if opts.unscale {
+            apply_unscale(&mut scene_bands, &cogs);
+        }
+        if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
+            first_lut = resolve_lut(&cogs[0], &scene_bands)?;
+        }
+        let resample = resolve_resample(&cogs[0]);
+        let raw = match classify_scene_render_result(
+            render_scene_crs_bbox(
+                tiler, &cogs, bbox_3857, &CrsModel::Epsg3857, out_dim, out_dim, None, &scene_bands,
+                resample, OutputFormat::RawF32, None, None, None, opts.return_mask, opts.unscale,
+            ).await,
+            scene,
+            Some(failed_out),
+            &mut last_err,
+        )? {
+            SceneRenderStep::Rendered(b) => b,
+            SceneRenderStep::OutOfBounds => {
+                any_ok = true;
+                continue;
+            }
+            SceneRenderStep::Skipped => continue,
+        };
+        any_ok = true;
+        let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type);
+        let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
+        push_raw_f32_scene_to_fold(
+            &mut fold,
+            &mut taken,
+            &raw,
+            n_px,
+            method,
+            integer,
+            absent,
+            opts.quality_expr,
+            "tile_size, buffer, or band count",
+        )?;
+    }
+
+    if !any_ok
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    let gpu_selected: Option<Selected<f32>> = fold
+        .as_ref()
+        .and_then(|f| f.try_gpu_composite(tiler, out_dim, out_dim));
+
+    let offload_cpu = gpu_selected.is_none()
+        && fold.is_some()
+        && n_px >= 256 * 256
+        && (method.holds_scenes() || n_px >= 512 * 512);
+    block_in_place_if_multithread(offload_cpu, || {
+        let selected = gpu_selected
+            .or_else(|| fold.and_then(Fold::finish))
+            .unwrap_or_else(|| {
+                let bands = default_raw_band_count(&treq.style, method);
+                Selected {
+                    bands,
+                    values: vec![f32::NAN; bands * n_px],
+                }
+            });
+
+        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+            let mut out = BytesMut::with_capacity(selected.values.len() * 4);
+            for v in &selected.values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            let raw = out.freeze();
+            if matches!(treq.format, OutputFormat::Npy) {
+                return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                    raw,
+                    selected.bands,
+                    out_dim,
+                    out_dim,
+                    opts.return_mask,
+                ));
+            }
+            return Ok(raw);
+        }
+
+        let rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = tiler.accelerated() {
+            return Ok(gpu.encode_rgba_output(
+                out_dim as usize,
+                out_dim as usize,
+                &rgba,
+                treq.format,
+                opts.return_mask,
+            ));
+        }
+        Ok(encode_rgba_output(
+            out_dim as usize,
+            out_dim as usize,
+            &rgba,
+            treq.format,
+            opts.return_mask,
+        ))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mosaic_scenes_styled(
+    tiler: &TilerContext<CogStore>,
+    scenes: &[Vec<String>],
+    mut treq: MosaicTileSpec,
+    opts: &MosaicTileRenderOpts<'_>,
+    first_has_colormap: bool,
+    first_on_one_grid: bool,
+    failed_out: &mut Vec<String>,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
+    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+) -> Result<Bytes, TilerError> {
+    if opts.pixel_selection != Selection::First {
+        return render_mosaic_scenes_pixel_selection(
+            tiler,
+            scenes,
+            treq,
+            opts,
+            failed_out,
+            apply_unscale,
+            resolve_lut,
+            resolve_resample,
+            paint_fn,
+        )
+        .await;
+    }
+    let fast_check = crate::plan::XyzFastPathCheck {
+        style: &treq.style,
+        format: treq.format,
+        resample: treq.resample,
+        unscale: treq.unscale,
+        tile_size: treq.tile_size,
+        has_buffer: opts.buffer > 0.0,
+        has_nodata_override: opts.nodata.is_some(),
+        has_custom_colormap: opts.has_custom_colormap,
+        has_color_formula: opts.color_formula.is_some(),
+        return_mask: opts.return_mask,
+        mosaic_mode: true,
+    };
+    let mut needs_bbox_mosaic = !first_on_one_grid || !fast_check.can_use_fast_path();
+    if !needs_bbox_mosaic
+        && !opts.colormap_explicit
+        && !opts.has_custom_colormap
+        && first_has_colormap
+    {
+        needs_bbox_mosaic = true;
+    }
+
+    if needs_bbox_mosaic {
+        let scenes = &scenes[..scenes.len().min(64)];
+        let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
+        let bbox_3857 = web_mercator_buffered_3857_bbox(
+            treq.tile.z,
+            treq.tile.x,
+            treq.tile.y,
+            opts.buffer,
+            treq.tile_size,
+        );
+        let n_px = (out_dim as usize) * (out_dim as usize);
+        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+            let mut acc_f32: Option<(usize, Vec<f32>)> = None;
+            let mut filled_mask = vec![false; n_px];
+            let mut filled = 0usize;
+            let mut any_ok = false;
+            let mut last_err: Option<TilerError> = None;
+            for (scene_i, scene) in scenes.iter().enumerate() {
+                if scene_i > 0 {
+                    tokio::task::consume_budget().await;
+                }
+                let Some(cogs) = try_open_scene_cogs(
+                    &tiler.store,
+                    scene,
+                    opts.nodata,
+                    Some(failed_out),
+                    &mut last_err,
+                )
+                .await?
+                else {
+                    continue;
+                };
+                let mut scene_bands = treq.style.clone();
+                if opts.unscale {
+                    apply_unscale(&mut scene_bands, &cogs);
+                }
+                let resample = resolve_resample(&cogs[0]);
+                let raw = match classify_scene_render_result(
+                    render_scene_crs_bbox(
+                        tiler,
+                        &cogs,
+                        bbox_3857,
+                        &CrsModel::Epsg3857,
+                        out_dim,
+                        out_dim,
+                        None,
+                        &scene_bands,
+                        resample,
+                        OutputFormat::RawF32,
+                        None,
+                        None,
+                        None,
+                        opts.return_mask,
+                        opts.unscale,
+                    )
+                    .await,
+                    scene,
+                    Some(failed_out),
+                    &mut last_err,
+                )? {
+                    SceneRenderStep::Rendered(b) => b,
+                    SceneRenderStep::OutOfBounds => {
+                        any_ok = true;
+                        continue;
+                    }
+                    SceneRenderStep::Skipped => continue,
+                };
+                any_ok = true;
+                if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
+                    continue;
+                }
+                let nb = raw.len() / (n_px * 4);
+                if nb == 0 {
+                    continue;
+                }
+                let (acc_nb, acc) =
+                    acc_f32.get_or_insert_with(|| (nb, vec![f32::NAN; nb * n_px]));
+                if *acc_nb != nb {
+                    continue;
+                }
+                composite_float_first::<f32, f32>(
+                    acc,
+                    &mut filled_mask,
+                    &raw,
+                    nb,
+                    n_px,
+                    &mut filled,
+                );
+                if filled >= n_px {
+                    break;
+                }
+            }
+            if !any_ok
+                && let Some(err) = last_err
+            {
+                return Err(err);
+            }
+            let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
+            let (nb, acc) =
+                acc_f32.unwrap_or_else(|| (default_nb, vec![f32::NAN; default_nb * n_px]));
+            let mut out = BytesMut::with_capacity(acc.len() * 4);
+            for v in acc {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            let raw = out.freeze();
+            if matches!(treq.format, OutputFormat::Npy) {
+                return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                    raw,
+                    nb,
+                    out_dim,
+                    out_dim,
+                    opts.return_mask,
+                ));
+            }
+            return Ok(raw);
+        }
+        let mut comp = vec![0u8; n_px * 4];
+        let mut filled = 0usize;
+        let mut opaque = 0usize;
+        let mut any_ok = false;
+        let mut last_err: Option<TilerError> = None;
+
+        for (scene_i, scene) in scenes.iter().enumerate() {
+            if scene_i > 0 {
+                tokio::task::consume_budget().await;
+            }
+            let Some(cogs) = try_open_scene_cogs(
+                &tiler.store,
+                scene,
+                opts.nodata,
+                Some(failed_out),
+                &mut last_err,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let mut scene_bands = treq.style.clone();
+            if opts.unscale {
+                apply_unscale(&mut scene_bands, &cogs);
+            }
+            let scene_lut = resolve_lut(&cogs[0], &scene_bands)?;
+            let resample = resolve_resample(&cogs[0]);
+            let scene_rgba = match classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler,
+                    &cogs,
+                    bbox_3857,
+                    &CrsModel::Epsg3857,
+                    out_dim,
+                    out_dim,
+                    None,
+                    &scene_bands,
+                    resample,
+                    OutputFormat::RawRgba,
+                    None,
+                    scene_lut.as_ref(),
+                    opts.color_formula,
+                    opts.return_mask,
+                    opts.unscale,
+                )
+                .await,
+                scene,
+                Some(failed_out),
+                &mut last_err,
+            )? {
+                SceneRenderStep::Rendered(b) => b,
+                SceneRenderStep::OutOfBounds => {
+                    any_ok = true;
+                    continue;
+                }
+                SceneRenderStep::Skipped => continue,
+            };
+            any_ok = true;
+            composite_rgba_first(&mut comp, &scene_rgba, &mut filled, &mut opaque);
+            if filled >= n_px {
+                break;
+            }
+        }
+        if !any_ok
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+        return Ok(encode_rgba_output(
+            out_dim as usize,
+            out_dim as usize,
+            &comp,
+            treq.format,
+            opts.return_mask,
+        ));
+    }
+
+    if (opts.color_formula.is_some() || !opts.return_mask)
+        && !matches!(
+            treq.format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        )
+    {
+        let orig_format = treq.format;
+        treq.format = OutputFormat::RawRgba;
+        let dispatch = TileDispatch {
+            tile: treq.tile,
+            tile_size: treq.tile_size,
+            style: &treq.style,
+            resample: treq.resample,
+            format: treq.format,
+            unscale: treq.unscale,
+        };
+        let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
+        failed_out.extend(failed);
+        let dim = treq.tile_size as usize;
+        let data = if let Some(cf) = opts.color_formula {
+            let mut buf = raw.to_vec();
+            cf.apply_buffer_in_place(&mut buf, 4);
+            encode_rgba_output(dim, dim, &buf, orig_format, opts.return_mask)
+        } else {
+            encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)
+        };
+        Ok(data)
+    } else {
+        let dispatch = TileDispatch {
+            tile: treq.tile,
+            tile_size: treq.tile_size,
+            style: &treq.style,
+            resample: treq.resample,
+            format: treq.format,
+            unscale: treq.unscale,
+        };
+        let (raw, failed) = tiler.render_mosaic_scenes_style_with_report(scenes, dispatch).await?;
+        failed_out.extend(failed);
+        Ok(raw)
+    }
+}
+
+/// Freshen cached CogStore validators for scenes intersecting a mosaic tile.
+#[allow(clippy::too_many_arguments)]
+pub async fn freshen_mosaic_tile_urls(
+    store: &CogStore,
+    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    buffer: f32,
+    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
+) -> bool {
+    let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
+        return false;
+    };
+    let Some(b) = tms_def.tile_bounds(z, x, y, buffer, 256) else {
+        return false;
+    };
+    let query_bbox = if tms_def.id == "WebMercatorQuad" {
+        b
+    } else {
+        [
+            -cogzilla_proj::ORIGIN_SHIFT,
+            -cogzilla_proj::ORIGIN_SHIFT,
+            cogzilla_proj::ORIGIN_SHIFT,
+            cogzilla_proj::ORIGIN_SHIFT,
+        ]
+    };
+    let urls = crate::mosaic::catalog_ops::query_scenes_3857(mosaic, query_bbox, params, None)
+        .await
+        .map(|(_, g)| crate::mosaic::catalog_ops::flatten_grouped_hrefs(&g))
+        .unwrap_or_default();
+    if urls.is_empty() {
+        return false;
+    }
+    let _ = store.ensure_uris_fresh(&urls).await;
+    true
+}
+
+/// Compute statistics for an empty polygon mask against a mosaic catalog by probing its first
+/// readable scene, falling back to an empty `b1` stats payload.
+pub async fn compute_mosaic_empty_mask_stats(
+    tiler: &TilerContext<CogStore>,
+    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
+    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
+    mask: &PolygonMask,
+    max_size: u32,
+    unscale: bool,
+    nodata: Option<f64>,
+    opts: &cogzilla_zonal::StatsOptions,
+) -> Result<(serde_json::Value, Vec<String>), TilerError> {
+    let (_, grouped) = crate::mosaic::catalog_ops::query_scenes_wgs84(
+        mosaic,
+        mosaic.effective_bounds_wgs84(),
+        params,
+        None,
+    )
+    .await?;
+    if let Some(first_url) = grouped.first().and_then(|g| g.first()) {
+        match tiler
+            .store
+            .open_uri(first_url)
+            .await
+            .map(|c| tiler.store.with_nodata(&c, nodata))
+        {
+            Ok(cog) => {
+                let stats = crate::statistics::compute_statistics_with_options(
+                    tiler,
+                    &cog,
+                    max_size,
+                    Some(mask),
+                    unscale,
+                    None,
+                    opts,
+                )
+                .await?;
+                return Ok((stats, Vec::new()));
+            }
+            Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
+            Err(_) => {}
+        }
+    }
+    Ok(crate::mosaic::catalog_ops::empty_mosaic_b1_stats(opts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cog::{BandRequest, TileRequest};
+    use crate::mosaic::composite_ops::{
+        MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite,
+    };
+    use cogzilla_kernel::ColormapName;
+    use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_proj::{TileCoord, tile_bounds_3857};
+
+    fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
+        let dim = 8u32;
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let n_px = (dim * dim) as usize;
+        let mut raw = Vec::with_capacity(bands * n_px * 4);
+        for _ in 0..(bands * n_px) {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+        let bytes = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            dim,
+            dim,
+            SampleType::Float32,
+            None,
+            [min_x, min_y, max_x, max_y],
+            3857,
+            false,
+            None,
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-mosaic-err-policy-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("scene.tif");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
+        let tile = TileCoord { z: 0, x: 0, y: 0 };
+        let one_band_path = write_temp_cog("one-band", tile, 1, 42.0);
+        let three_band_path = write_temp_cog("three-band", tile, 3, 99.0);
+        let missing_path = one_band_path.with_file_name("does-not-exist.tif");
+
+        let one_band_uri = one_band_path.to_string_lossy().into_owned();
+        let three_band_uri = three_band_path.to_string_lossy().into_owned();
+        let missing_uri = missing_path.to_string_lossy().into_owned();
+
+        let store = CogStore::new(16 * 1024 * 1024);
+        let tiler = TilerContext::new(store, 16 * 1024 * 1024);
+
+        // --- Case A: BadRequest (band 3 requested on a 1-band scene followed by a 3-band scene) ---
+        // Every mosaic path must surface BadRequest (400) rather than silently skipping it.
+        let bad_req_scenes = vec![vec![one_band_uri.clone()], vec![three_band_uri.clone()]];
+        let band3_style = RenderStyle::SingleBand {
+            band_1based: 3,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let band3_req = TileRequest {
+            tile,
+            tile_size: 256,
+            bands: BandRequest::Single {
+                band_1based: 3,
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+            },
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale: false,
+        };
+
+        // 1) engine.rs fast path
+        let err_engine = tiler
+            .render_mosaic_scenes_with_report(&bad_req_scenes, &band3_req)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_engine, TilerError::BadRequest(_)),
+            "engine.rs expected BadRequest, got {err_engine:?}"
+        );
+
+        // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
+        let mut failed = Vec::new();
+        let opts_buf = MosaicTileRenderOpts {
+            pixel_selection: Selection::First,
+            nodata: None,
+            buffer: 1.0,
+            unscale: false,
+            return_mask: true,
+            bidx_empty: false,
+            has_expr: false,
+            has_algorithm: false,
+            has_custom_colormap: false,
+            colormap_explicit: true,
+            color_formula: None,
+            quality_expr: None,
+        };
+        let err_styled_rgba = render_mosaic_scenes_styled(
+            &tiler,
+            &bad_req_scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size: 8,
+                style: band3_style.clone(),
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Png,
+                unscale: false,
+            },
+            &opts_buf,
+            false,
+            true,
+            &mut failed,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_styled_rgba, TilerError::BadRequest(_)),
+            "render_ops.rs RGBA path expected BadRequest, got {err_styled_rgba:?}"
+        );
+
+        // 3) render_ops.rs needs_bbox_mosaic Npy path
+        let err_styled_npy = render_mosaic_scenes_styled(
+            &tiler,
+            &bad_req_scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size: 8,
+                style: band3_style.clone(),
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Npy,
+                unscale: false,
+            },
+            &opts_buf,
+            false,
+            true,
+            &mut failed,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_styled_npy, TilerError::BadRequest(_)),
+            "render_ops.rs Npy path expected BadRequest, got {err_styled_npy:?}"
+        );
+
+        // 4) render_ops.rs pixel_selection=Mean path
+        let mut opts_mean = opts_buf.clone();
+        opts_mean.pixel_selection = Selection::Mean;
+        let err_mean = render_mosaic_scenes_styled(
+            &tiler,
+            &bad_req_scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size: 8,
+                style: band3_style.clone(),
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Png,
+                unscale: false,
+            },
+            &opts_mean,
+            false,
+            true,
+            &mut failed,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_mean, TilerError::BadRequest(_)),
+            "render_ops.rs pixel_selection=Mean expected BadRequest, got {err_mean:?}"
+        );
+
+        // 5) composite_ops.rs bbox composite path
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let bbox_opts = MosaicBboxCompositeOpts {
+            pixel_selection: Selection::First,
+            nodata: None,
+            unscale: false,
+            return_mask: true,
+            bidx_empty: false,
+            has_expr: false,
+            has_algorithm: false,
+            has_custom_colormap: false,
+            colormap: ColormapName::Grayscale,
+            color_formula: None,
+            quality_expr: None,
+        };
+        let err_bbox = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &bad_req_scenes,
+            [min_x, min_y, max_x, max_y],
+            &CrsModel::Epsg3857,
+            8,
+            8,
+            None,
+            &bbox_opts,
+            OutputFormat::Png,
+            "image/png",
+            |_, _| Ok(band3_style.clone()),
+            |_, _, _| OutputFormat::Png,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+            |b, _, _| b,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_bbox, TilerError::BadRequest(_)),
+            "composite_ops.rs expected BadRequest, got {err_bbox:?}"
+        );
+
+        // --- Case B: Skippable missing scene followed by a valid scene ---
+        // Every mosaic path must skip the unreadable scene and succeed with the valid scene.
+        let skippable_scenes = vec![vec![missing_uri.clone()], vec![three_band_uri.clone()]];
+        let band1_style = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        };
+        let band1_req = TileRequest {
+            tile,
+            tile_size: 256,
+            bands: BandRequest::Single {
+                band_1based: 1,
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+            },
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Png,
+            unscale: false,
+        };
+
+        let (ok_engine, failed_engine) = tiler
+            .render_mosaic_scenes_with_report(&skippable_scenes, &band1_req)
+            .await
+            .unwrap();
+        assert!(!ok_engine.is_empty());
+        assert_eq!(failed_engine.len(), 1);
+
+        let mut failed_styled = Vec::new();
+        let ok_styled = render_mosaic_scenes_styled(
+            &tiler,
+            &skippable_scenes,
+            MosaicTileSpec {
+                tile,
+                tile_size: 8,
+                style: band1_style.clone(),
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Png,
+                unscale: false,
+            },
+            &opts_buf,
+            false,
+            true,
+            &mut failed_styled,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+        )
+        .await
+        .unwrap();
+        assert!(!ok_styled.is_empty());
+        assert_eq!(failed_styled.len(), 1);
+
+        let (ok_bbox, used_bbox) = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &skippable_scenes,
+            [min_x, min_y, max_x, max_y],
+            &CrsModel::Epsg3857,
+            8,
+            8,
+            None,
+            &bbox_opts,
+            OutputFormat::Png,
+            "image/png",
+            |_, _| Ok(band1_style.clone()),
+            |_, _, _| OutputFormat::Png,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
+            |b, _, _| b,
+        )
+        .await
+        .unwrap();
+        assert!(!ok_bbox.is_empty());
+        assert_eq!(used_bbox, vec![three_band_uri]);
+
+        let _ = std::fs::remove_dir_all(one_band_path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(three_band_path.parent().unwrap());
+    }
+}

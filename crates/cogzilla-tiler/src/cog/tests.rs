@@ -1,0 +1,598 @@
+use std::sync::atomic::Ordering;
+
+use cogzilla_io::IoError;
+use cogzilla_proj::tile_bounds_3857;
+use cogzilla_raster::{Affine2D, SampleType};
+use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
+
+use crate::error::TilerError;
+
+use super::passthrough::{aligned_passthrough_tile_coord, splice_jpeg_tables};
+use super::*;
+
+fn make_aligned_ifd(
+    tile: TileCoord,
+    compression: Compression,
+    tile_size: u32,
+    tiles_across: u32,
+    tiles_down: u32,
+) -> IfdMeta {
+    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+    let res_x = (max_x - min_x) / tile_size as f64;
+    let res_y = (max_y - min_y) / tile_size as f64;
+    // Anchor COG origin 1 tile west and 1 tile north so `tile` sits at internal `(tx=1, ty=1)`.
+    let origin_x = min_x - (max_x - min_x);
+    let origin_y = max_y + (max_y - min_y);
+    let pixel_to_crs = Affine2D {
+        a: res_x,
+        b: 0.0,
+        c: origin_x,
+        d: 0.0,
+        e: -res_y,
+        f: origin_y,
+    };
+    let crs_to_pixel = pixel_to_crs.invert().unwrap();
+    let n_tiles = (tiles_across * tiles_down) as usize;
+    IfdMeta {
+        width: tile_size * tiles_across,
+        height: tile_size * tiles_down,
+        tile_width: tile_size,
+        tile_height: tile_size,
+        tiles_across,
+        tiles_down,
+        sample_type: SampleType::Uint8,
+        samples_per_pixel: 3,
+        planar_config: PlanarConfig::Chunky,
+        compression,
+        predictor: cogzilla_tiff::Predictor::None,
+        photometric: 6,
+        extra_samples: Vec::new(),
+        jpeg_tables: None,
+        mask_ifd: None,
+        is_stripped: false,
+        pixel_to_crs,
+        crs_to_pixel,
+        gcp_poly: None,
+        tile_offsets: vec![0u64; n_tiles].into_boxed_slice(),
+        tile_byte_counts: vec![128u32; n_tiles].into_boxed_slice(),
+    }
+}
+
+#[test]
+fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms() {
+    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let ifd_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 256, 4, 4);
+    let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 256, 4, 4);
+
+    let rgb_id = crate::plan::RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+    };
+
+    let req_jpeg = TileDispatch {
+        tile,
+        tile_size: 256,
+        style: &rgb_id,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::Jpeg { quality: 85 },
+        unscale: false,
+    };
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_jpeg),
+        Some((1, 1))
+    );
+
+    let req_webp = TileDispatch {
+        tile,
+        tile_size: 256,
+        style: &rgb_id,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::Webp { quality: Some(85.0) },
+        unscale: false,
+    };
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_webp, None, req_webp),
+        Some((1, 1))
+    );
+
+    // Reject mismatched format (PNG requested on JPEG COG)
+    let req_png = TileDispatch {
+        format: OutputFormat::Png,
+        ..req_jpeg
+    };
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_png),
+        None
+    );
+
+    // Reject rescaled request
+    let rescaled_style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [10.0, 10.0, 10.0],
+        rescale_max: [200.0, 200.0, 200.0],
+    };
+    let req_rescaled = TileDispatch {
+        style: &rescaled_style,
+        ..req_jpeg
+    };
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_rescaled),
+        None
+    );
+
+    // Reject band-swapped request
+    let swap_style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [3, 2, 1],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+    };
+    let req_swap = TileDispatch {
+        style: &swap_style,
+        ..req_jpeg
+    };
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_swap),
+        None
+    );
+
+    // Reject non-aligned (half-tile shifted) IFD
+    let mut ifd_shifted = ifd_jpeg.clone();
+    ifd_shifted.pixel_to_crs.c += ifd_shifted.pixel_to_crs.a * 128.0;
+    ifd_shifted.crs_to_pixel = ifd_shifted.pixel_to_crs.invert().unwrap();
+    assert_eq!(
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_shifted, None, req_jpeg),
+        None
+    );
+
+    // Verify JPEGTables splicing strips trailing EOI (FF D9) from tables and leading SOI (FF D8) from tile
+    let spliced = splice_jpeg_tables(
+        &[0xFF, 0xD8, 0xFF, 0xDB, 0x01, 0x02, 0xFF, 0xD9],
+        &[0xFF, 0xD8, 0xFF, 0xC0, 0xAA, 0xBB, 0xFF, 0xD9],
+    );
+    assert_eq!(
+        spliced.as_ref(),
+        &[0xFF, 0xD8, 0xFF, 0xDB, 0x01, 0x02, 0xFF, 0xC0, 0xAA, 0xBB, 0xFF, 0xD9]
+    );
+}
+
+#[tokio::test]
+async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
+    let tile = TileCoord { z: 12, x: 655, y: 1583 };
+    let mut ifd = make_aligned_ifd(tile, Compression::Jpeg, 256, 2, 2);
+    // Write a real payload to a temp file and point tile (1, 1) (index 3) to it.
+    let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_ZERO_DECODE_TEST_PAYLOAD\xFF\xD9";
+    let tmp_path = std::env::temp_dir().join(format!(
+        "cogzilla_passthrough_test_{}.bin",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, payload).unwrap();
+    ifd.tile_offsets = vec![0, 0, 0, 0].into_boxed_slice();
+    ifd.tile_byte_counts = vec![0, 0, 0, payload.len() as u32].into_boxed_slice();
+
+    let geo_keys = cogzilla_tiff::GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(3857),
+        ..cogzilla_tiff::GeoKeys::default()
+    };
+    let index = cogzilla_tiff::CogIndex {
+        byte_order: cogzilla_tiff::ByteOrder::Little,
+        is_bigtiff: false,
+        is_georeferenced: true,
+        has_geo_transform: true,
+        has_rpc: false,
+        rpc: None,
+        main_ifd_offset: 8,
+        ifd_offsets: vec![8],
+        gcp_residual_px: None,
+        geo_keys,
+        nodata: None,
+        nodata_f64: None,
+        scales: vec![1.0; 3],
+        offsets: vec![0.0; 3],
+        scales_f64: vec![1.0; 3],
+        offsets_f64: vec![0.0; 3],
+        band_metadata: vec![Vec::new(); 3],
+        band_descriptions: vec![String::new(); 3],
+        color_map: None,
+        ifds: vec![ifd].into(),
+    };
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://passthrough.tif", payload.to_vec());
+    let cog = OpenedCog::from_index(999_999, "mem://passthrough.tif", index);
+
+    let engine = TilerContext::new(store, 16 * 1024 * 1024);
+    let style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+    };
+    let req = TileDispatch {
+        tile,
+        tile_size: 256,
+        style: &style,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::Jpeg { quality: 85 },
+        unscale: false,
+    };
+    let (out, path) = engine
+        .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(path, crate::plan::RenderPath::Passthrough);
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_eq!(out.as_ref(), payload);
+    assert_eq!(engine.stats.passthrough_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.block_cache.hits.load(Ordering::Relaxed), 0);
+    assert_eq!(engine.block_cache.misses.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn tile_fetch_range_for_plan_pads_large_footprint() {
+    // Construct a Separable1D plan spanning u in [260..=4340] across 256 samples (sx = 16.0).
+    // Tile width = 256: u=260 is 4 px inside tile 1, so half-footprint = 8 px reaches into tile 0!
+    let mut u = [0.0f32; 256];
+    let mut v = [0.0f32; 256];
+    for i in 0..256 {
+        u[i] = 260.0 + (i as f32) * 16.0;
+        v[i] = 260.0 + (i as f32) * 16.0;
+    }
+    let plan = CoordPlan::Separable1D {
+        u: Box::new(u),
+        v: Box::new(v),
+        src_min_col: 260,
+        src_max_col: 4341,
+        src_min_row: 260,
+        src_max_row: 4341,
+        all_in_bounds: true,
+    };
+    let ifd = make_aligned_ifd(TileCoord { z: 8, x: 0, y: 0 }, Compression::None, 256, 32, 32);
+    let (tx0, _tx1, ty0, _ty1) =
+        tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd);
+    assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
+    assert_eq!(ty0, 0, "footprint sy=16 at v=260 must fetch top neighbor tile 0");
+
+    // TPI radius=16 at scale=2.0 reaches ceil(16*2.0)+1 = 33 source pixels across tile edge u=265 -> tile 0.
+    let mut u2 = [0.0f32; 256];
+    let mut v2 = [0.0f32; 256];
+    for i in 0..256 {
+        u2[i] = 265.0 + (i as f32) * 2.0;
+        v2[i] = 265.0 + (i as f32) * 2.0;
+    }
+    let plan2 = CoordPlan::Separable1D {
+        u: Box::new(u2),
+        v: Box::new(v2),
+        src_min_col: 265,
+        src_max_col: 777,
+        src_min_row: 265,
+        src_max_row: 777,
+        all_in_bounds: true,
+    };
+    let (tpi_tx0, _, tpi_ty0, _) =
+        tile_fetch_range_for_plan(&plan2, ResampleMode::Bilinear, 16, &ifd);
+    assert_eq!(tpi_tx0, 0, "TPI r=16 scale=2.0 at u=265 must fetch left neighbor tile 0");
+    assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
+}
+
+#[test]
+fn value_bands_covers_custom_expr_and_terrain() {
+    let p = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    assert_eq!(
+        crate::plan::RenderStyle::ExprRgb {
+            progs: [p.clone(), p.clone(), p.clone()],
+            rescale_min: [0.0; 3],
+            rescale_max: [1.0; 3],
+        }
+        .output_bands(),
+        3
+    );
+    assert_eq!(
+        crate::plan::RenderStyle::ExprMulti {
+            progs: vec![p.clone(), p.clone(), p.clone(), p.clone()],
+        }
+        .output_bands(),
+        4
+    );
+    assert_eq!(
+        crate::plan::RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium,
+            math: None,
+        }
+        .output_bands(),
+        3
+    );
+    assert_eq!(
+        crate::plan::RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        }
+        .output_bands(),
+        2
+    );
+    assert_eq!(
+        crate::plan::RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        }
+        .output_bands(),
+        1
+    );
+}
+
+#[test]
+fn format_float_tile_handles_raw_f64_and_npy_f64() {
+    let raw_f32: Vec<u8> = [1.5f32, -2.0, 0.25, f32::NAN]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let raw64 = format_float_tile(Bytes::from(raw_f32.clone()), 1, 2, OutputFormat::RawF64);
+    assert_eq!(raw64.len(), 4 * 8);
+    let vals: Vec<f64> = raw64
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(vals[0], 1.5);
+    assert_eq!(vals[1], -2.0);
+    assert_eq!(vals[2], 0.25);
+    assert!(vals[3].is_nan());
+
+    let npy64 = format_float_tile(Bytes::from(raw_f32), 1, 2, OutputFormat::NpyF64);
+    assert_eq!(&npy64[..6], b"\x93NUMPY");
+    let hdr_len = u16::from_le_bytes([npy64[8], npy64[9]]) as usize;
+    let hdr = std::str::from_utf8(&npy64[10..10 + hdr_len]).unwrap();
+    assert!(hdr.contains("<f8"), "expected float64 dtype, got {hdr}");
+    assert!(hdr.contains("(2, 2, 2)"), "expected (band+mask, 2, 2), got {hdr}");
+}
+
+#[test]
+fn tolerate_asset_failure_surfaces_fatal_and_absorbs_non_fatal() {
+    use crate::tolerate_asset_failure;
+    let forbidden = TilerError::Io(IoError::Forbidden("https://blocked.example/a.tif".into()));
+    assert!(forbidden.is_fatal());
+    assert!(tolerate_asset_failure::<u32>(Err(forbidden)).is_err());
+
+    let shared_forbidden = TilerError::Io(IoError::Shared(Arc::new(IoError::Forbidden(
+        "https://blocked.example/b.tif".into(),
+    ))));
+    assert!(shared_forbidden.is_fatal());
+    assert!(tolerate_asset_failure::<u32>(Err(shared_forbidden)).is_err());
+
+    let transient = TilerError::Io(IoError::HttpStatus {
+        status: 503,
+        url: "https://ok.example/a.tif".into(),
+    });
+    assert!(!transient.is_fatal());
+    assert_eq!(tolerate_asset_failure::<u32>(Err(transient)).unwrap(), None);
+    assert_eq!(tolerate_asset_failure(Ok(42u32)).unwrap(), Some(42));
+}
+
+#[test]
+fn resolve_dem_algorithm_and_pixel_size_uses_ground_meters_at_high_latitude() {
+    // z=8, x=137, y=73 is ~60.5°N where cos(lat) ≈ 0.49, so ground metres ≈ 0.5× Web Mercator metres.
+    let tile = TileCoord { z: 8, x: 137, y: 73 };
+    let (bx0, _, bx1, _) = tile_bounds_3857(tile);
+    let merc_px = (bx1 - bx0) / 256.0;
+    let ground_px = cogzilla_proj::tile_ground_dxy_3857(tile, 256).0 as f32;
+    assert!(
+        ground_px < (merc_px as f32) * 0.55,
+        "expected ~2x Mercator distortion at ~60°N: ground={ground_px}, merc={merc_px}"
+    );
+
+    // Algorithms with uses_ground_meters() == true must resolve to ground metres.
+    for alg in [
+        cogzilla_kernel::DemAlgorithm::Curvature {
+            kind: cogzilla_kernel::CurvatureKind::Mean,
+            z_factor: 1.0,
+        },
+        cogzilla_kernel::DemAlgorithm::Svf {
+            directions: 8,
+            radius: 16,
+            z_factor: 1.0,
+        },
+        cogzilla_kernel::DemAlgorithm::Shadows {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            radius: 16,
+            z_factor: 1.0,
+            penumbra_deg: 0.0,
+        },
+    ] {
+        let (resolved, px) =
+            super::render::resolve_dem_algorithm_and_pixel_size(alg, tile, 256, merc_px);
+        assert!(resolved.uses_ground_meters());
+        assert_eq!(px, ground_px);
+    }
+
+    // Web Mercator-native algorithms retain the Web Mercator pixel size.
+    for alg in [
+        cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+        cogzilla_kernel::DemAlgorithm::Hillshade {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+        },
+    ] {
+        let (resolved, px) =
+            super::render::resolve_dem_algorithm_and_pixel_size(alg, tile, 256, merc_px);
+        assert!(!resolved.uses_ground_meters());
+        assert_eq!(px, merc_px as f32);
+    }
+}
+
+/// Build an in-memory 3×3-tile Float32 EPSG:3857 DEM COG centered on `tile` (which sits at
+/// internal tile `(1, 1)` with full neighbor tiles on all four sides for DEM stencils).
+fn make_synthetic_dem_cog(
+    tile: TileCoord,
+) -> (cogzilla_io::MemoryByteStore, OpenedCog) {
+    let mut ifd = make_aligned_ifd(tile, Compression::None, 256, 3, 3);
+    ifd.sample_type = SampleType::Float32;
+    ifd.samples_per_pixel = 1;
+    ifd.photometric = 1;
+
+    let tile_pixels = 256usize * 256usize;
+    let tile_bytes = tile_pixels * 4;
+    let mut raw = Vec::with_capacity(9 * tile_bytes);
+    let mut offsets = Vec::with_capacity(9);
+    let mut byte_counts = Vec::with_capacity(9);
+
+    let cx = 384.0f32;
+    let cy = 384.0f32;
+    for ty in 0..3u32 {
+        for tx in 0..3u32 {
+            offsets.push(raw.len() as u64);
+            byte_counts.push(tile_bytes as u32);
+            for py in 0..256u32 {
+                let gy = (ty * 256 + py) as f32;
+                for px in 0..256u32 {
+                    let gx = (tx * 256 + px) as f32;
+                    // Smooth quadratic bowl + linear ramp: non-zero first & second derivatives.
+                    let dx = gx - cx;
+                    let dy = gy - cy;
+                    let elev = 500.0 + 0.12 * (dx * dx + dy * dy) + 12.0 * dx - 8.0 * dy;
+                    raw.extend_from_slice(&elev.to_le_bytes());
+                }
+            }
+        }
+    }
+    ifd.tile_offsets = offsets.into_boxed_slice();
+    ifd.tile_byte_counts = byte_counts.into_boxed_slice();
+
+    let geo_keys = cogzilla_tiff::GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(3857),
+        ..cogzilla_tiff::GeoKeys::default()
+    };
+    let index = cogzilla_tiff::CogIndex {
+        byte_order: cogzilla_tiff::ByteOrder::Little,
+        is_bigtiff: false,
+        is_georeferenced: true,
+        has_geo_transform: true,
+        has_rpc: false,
+        rpc: None,
+        main_ifd_offset: 8,
+        ifd_offsets: vec![8],
+        gcp_residual_px: None,
+        geo_keys,
+        nodata: None,
+        nodata_f64: None,
+        scales: vec![1.0],
+        offsets: vec![0.0],
+        scales_f64: vec![1.0],
+        offsets_f64: vec![0.0],
+        band_metadata: vec![Vec::new()],
+        band_descriptions: vec![String::new()],
+        color_map: None,
+        ifds: vec![ifd].into(),
+    };
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://high_lat_dem.tif", raw);
+    let cog = OpenedCog::from_index(917_001, "mem://high_lat_dem.tif", index);
+    (store, cog)
+}
+
+#[tokio::test]
+async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
+    // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
+    let tile = TileCoord { z: 8, x: 137, y: 73 };
+    let (store, cog) = make_synthetic_dem_cog(tile);
+
+    #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+    let mut gpu_ctx = TilerContext::new(store.clone(), 16 * 1024 * 1024);
+    #[cfg(feature = "gpu")]
+    if let Some(gpu_arc) = gpu_ctx.gpu.take()
+        && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+    {
+        backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+        gpu_ctx.gpu = Some(Arc::new(backend));
+    }
+    let mut cpu_ctx = TilerContext::new(store, 16 * 1024 * 1024);
+    cpu_ctx.gpu = None;
+
+    let prog = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
+    let cases = [
+        (
+            "curvature_mean",
+            cogzilla_kernel::DemAlgorithm::Curvature {
+                kind: cogzilla_kernel::CurvatureKind::Mean,
+                z_factor: 1.0,
+            },
+            (-1.0e-5f32, 1.0e-5f32),
+        ),
+        (
+            "slope",
+            cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+            (0.0f32, 90.0f32),
+        ),
+        (
+            "hillshade",
+            cogzilla_kernel::DemAlgorithm::Hillshade {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+            },
+            (0.0f32, 255.0f32),
+        ),
+    ];
+
+    for (label, algorithm, rescale) in cases {
+        let style = crate::plan::RenderStyle::Dem {
+            band_1based: 1,
+            algorithm,
+            rescale,
+            colormap: ColormapName::Grayscale,
+            math: Some(prog.clone()),
+        };
+        let req = TileDispatch {
+            tile,
+            tile_size: 256,
+            style: &style,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+            unscale: false,
+        };
+
+        let (cpu_bytes, cpu_path) = cpu_ctx
+            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cpu_path, crate::plan::RenderPath::FusedCpu);
+        assert_eq!(cpu_bytes.len(), 256 * 256 * 4);
+
+        // Verify the test signal is non-degenerate (not saturated to a single value).
+        let r_min = cpu_bytes.chunks_exact(4).map(|p| p[0]).min().unwrap();
+        let r_max = cpu_bytes.chunks_exact(4).map(|p| p[0]).max().unwrap();
+        assert!(
+            r_max > r_min || (r_min > 10 && r_max < 245),
+            "{label}: expected informative mid-range signal, got [{r_min}, {r_max}]"
+        );
+
+        // Gracefully skip GPU parity check when built without `--features gpu` or no adapter exists.
+        if gpu_ctx.gpu.is_none() {
+            continue;
+        }
+
+        let (gpu_bytes, gpu_path) = gpu_ctx
+            .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            gpu_path,
+            crate::plan::RenderPath::Gpu,
+            "{label}: expected GPU dispatch for Dem+expr"
+        );
+        assert_eq!(gpu_bytes.len(), cpu_bytes.len());
+
+        let max_diff = gpu_bytes
+            .iter()
+            .zip(cpu_bytes.iter())
+            .map(|(&g, &c)| g.abs_diff(c))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 2,
+            "{label}: GPU vs CPU max RGBA diff {max_diff} > 2 at ~60°N with expression=b1"
+        );
+    }
+}

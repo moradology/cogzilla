@@ -113,7 +113,9 @@ def build_shared_mosaicjson_cases(
     q_url = quote(mosaic_url, safe="")
     return [
         (f"GET {p}/WebMercatorQuad/tilejson.json", "GET", f"{p}/WebMercatorQuad/tilejson.json?url={q_url}", None, "json_tj"),
-        (f"GET {p}/WebMercatorQuad/WMTSCapabilities.xml", "GET", f"{p}/WebMercatorQuad/WMTSCapabilities.xml?url={q_url}", None, "wmts_xml"),
+        # TiTiler 2.4.1 MosaicTilerFactory does not mount /mosaicjson/{tms}/WMTSCapabilities.xml
+        # (matching adversarial_diff_oracle.py); verify cogzilla emits valid 200 WMTS XML.
+        (f"GET {p}/WebMercatorQuad/WMTSCapabilities.xml", "GET", f"{p}/WebMercatorQuad/WMTSCapabilities.xml?url={q_url}", None, "wmts_xml_cw_only"),
         (f"GET {p}/tiles/WebMercatorQuad/12/652/1583.png (RGB)", "GET", f"{p}/tiles/WebMercatorQuad/12/652/1583.png?url={q_url}&bidx=1&bidx=2&bidx=3&rescale=0,0.35&reproject=bilinear", None, "png"),
         (f"GET {p}/tiles/.../12/652/1583.png?tilesize=512", "GET", f"{p}/tiles/WebMercatorQuad/12/652/1583.png?url={q_url}&tilesize=512&bidx=1&bidx=2&bidx=3&rescale=0,0.35&reproject=bilinear", None, "png"),
         (f"GET {p}/tiles/.../12/652/1583.jpg (JPEG)", "GET", f"{p}/tiles/WebMercatorQuad/12/652/1583.jpg?url={q_url}&bidx=1&bidx=2&bidx=3&rescale=0,0.35&reproject=bilinear", None, "png"),
@@ -273,6 +275,7 @@ def main(argv: list[str] | None = None):
         ")",
     ]
     if "mosaicjson" in active_families:
+        app_lines.append("from cogeo_mosaic.backends import MosaicBackend")
         app_lines.append("from titiler.mosaic.errors import MOSAIC_STATUS_CODES")
         app_lines.append("from titiler.mosaic.factory import MosaicTilerFactory")
     if "zarr" in active_families:
@@ -298,7 +301,7 @@ def main(argv: list[str] | None = None):
     ]
     if "mosaicjson" in active_families:
         app_lines += [
-            "mosaic = MosaicTilerFactory(router_prefix='/mosaicjson', add_ogc_maps=True, add_statistics=True)",
+            "mosaic = MosaicTilerFactory(backend=MosaicBackend, router_prefix='/mosaicjson', add_ogc_maps=True, add_statistics=True)",
             "app.include_router(mosaic.router, prefix='/mosaicjson')",
         ]
     if "zarr" in active_families:
@@ -321,6 +324,8 @@ def main(argv: list[str] | None = None):
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "VSI_CACHE": "TRUE",
     })
+    tt_stderr_path = RESULTS / "_titiler_oracle_stderr.log"
+    tt_stderr_file = open(tt_stderr_path, "wb")
     tt_proc = subprocess.Popen(
         [
             sys.executable,
@@ -340,12 +345,22 @@ def main(argv: list[str] | None = None):
         ],
         env=tt_env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=tt_stderr_file,
     )
 
     try:
         wait_ready(f"http://127.0.0.1:{PORT_CW}/healthz")
-        wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+        try:
+            wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+        except Exception:
+            tt_stderr_file.flush()
+            if tt_stderr_path.exists():
+                sys.stderr.write(
+                    "\n--- TiTiler reference server stderr ---\n"
+                    + tt_stderr_path.read_text(errors="replace")
+                    + "\n--- end TiTiler stderr ---\n"
+                )
+            raise
 
         sat = str((FIXTURES / "satellite_utm10n_rgb_zstd_p3.tif").resolve())
         merc = str((FIXTURES / "mercator_4k_zstd_p3.tif").resolve())
@@ -705,11 +720,26 @@ def main(argv: list[str] | None = None):
                     else:
                         ok = 400 <= r_cw.status_code < 500 and 400 <= r_tt.status_code < 500
                     parity = f"status cw={r_cw.status_code} vs tt={r_tt.status_code}"
-                else:
+                elif kind == "wmts_xml_cw_only":
                     r_cw, ms_cw = time_request(client, method, cw_base + path, body, iters=5)
-                    r_tt, ms_tt = time_request(client, method, tt_base + path, body, iters=5)
+                    ms_tt, speedup = 0.0, 0.0
+                    body_txt = r_cw.text
+                    ok = r_cw.status_code == 200 and "<Capabilities" in body_txt and "<TileMatrixSet>" in body_txt
+                    parity = f"cogzilla-only WMTS status={r_cw.status_code} len={len(r_cw.content)}"
+                else:
+                    transport_err = None
+                    try:
+                        r_cw, ms_cw = time_request(client, method, cw_base + path, body, iters=5)
+                        r_tt, ms_tt = time_request(client, method, tt_base + path, body, iters=5)
+                    except Exception as exc:
+                        transport_err = f"transport error: {type(exc).__name__}: {exc}"
+                        r_cw = r_tt = None
+                        ms_cw, ms_tt = 0.0, 0.0
                     speedup = (ms_tt / ms_cw) if ms_cw > 0 else 0.0
-                    if r_cw.status_code != 200 or r_tt.status_code != 200:
+                    if transport_err is not None:
+                        ok = False
+                        parity = transport_err
+                    elif r_cw.status_code != 200 or r_tt.status_code != 200:
                         ok = False
                         parity = f"HTTP status cw={r_cw.status_code} ({r_cw.text[:80]!r}) vs tt={r_tt.status_code} ({r_tt.text[:80]!r})"
                     elif kind == "png":

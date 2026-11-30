@@ -26,6 +26,11 @@ struct WriteJob {
     epoch: u64,
 }
 
+enum WriterMsg {
+    Write(WriteJob),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
 /// Snapshot of tier-2 disk cache counters for `/stats` observability.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DiskCacheStats {
@@ -51,12 +56,25 @@ pub struct DiskBlockCache {
     budget: ByteBudget,
     tmp_seq: AtomicU64,
     clear_epoch: AtomicU64,
-    tx: std::sync::mpsc::SyncSender<WriteJob>,
+    tx: std::sync::mpsc::SyncSender<WriterMsg>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub evictions: AtomicU64,
     pub write_errors: AtomicU64,
     pub read_errors: AtomicU64,
+}
+
+impl std::fmt::Debug for DiskBlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskBlockCache")
+            .field("dir", &self.dir)
+            .field("entries", &self.entries.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl DiskBlockCache {
@@ -66,7 +84,7 @@ impl DiskBlockCache {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir)?;
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteJob>(WRITE_QUEUE_CAP);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(WRITE_QUEUE_CAP);
         let cache = Arc::new(Self {
             dir: dir.clone(),
             entries: DashMap::with_hasher(ahash::RandomState::new()),
@@ -89,14 +107,21 @@ impl DiskBlockCache {
         let _ = std::thread::Builder::new()
             .name("cogzilla-disk-cache".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let Some(c) = writer_cache.upgrade() else {
-                        break;
-                    };
-                    if job.epoch != c.clear_epoch.load(Ordering::Acquire) {
-                        continue;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        WriterMsg::Write(job) => {
+                            let Some(c) = writer_cache.upgrade() else {
+                                break;
+                            };
+                            if job.epoch != c.clear_epoch.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            c.write_sync(job.key, &job.data, Some(job.epoch));
+                        }
+                        WriterMsg::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
                     }
-                    c.write_sync(job.key, &job.data, Some(job.epoch));
                 }
             });
 
@@ -284,8 +309,19 @@ impl DiskBlockCache {
             return;
         }
         let epoch = self.clear_epoch.load(Ordering::Acquire);
-        if self.tx.try_send(WriteJob { key, data, epoch }).is_err() {
+        if self.tx.try_send(WriterMsg::Write(WriteJob { key, data, epoch })).is_err() {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Block until all previously queued [`Self::put_async`] writes have been flushed to disk.
+    ///
+    /// Embedders should call this during graceful shutdown so recently cached blocks are
+    /// persisted cleanly before process exit. Returns immediately if the writer thread has exited.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if self.tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
         }
     }
 
@@ -509,6 +545,39 @@ mod tests {
             b"fresh-v2"
         );
         assert_eq!(c.stats().bytes_used, (HEADER_LEN + 8) as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_drains_queued_async_writes_to_disk() {
+        let dir = temp_dir("flush");
+        let c = DiskBlockCache::open(&dir, 256 * 1024).unwrap();
+        for i in 0..16u32 {
+            let payload = Bytes::from(format!("block-payload-{i:02}").into_bytes());
+            c.put_async("s3://bucket/flushed.tif", 0, i, payload);
+        }
+        c.flush();
+
+        for i in 0..16u32 {
+            let key = DiskBlockCache::key_bytes("s3://bucket/flushed.tif", 0, i);
+            let path = c.entry_path(key);
+            assert!(path.exists(), "expected flushed file for tile {i} at {path:?}");
+            let expected = format!("block-payload-{i:02}");
+            assert_eq!(
+                c.get_sync("s3://bucket/flushed.tif", 0, i).unwrap().as_ref(),
+                expected.as_bytes()
+            );
+        }
+
+        // Reopen from disk to confirm every flushed block persists cleanly across restart.
+        let c2 = DiskBlockCache::open(&dir, 256 * 1024).unwrap();
+        for i in 0..16u32 {
+            let expected = format!("block-payload-{i:02}");
+            assert_eq!(
+                c2.get_sync("s3://bucket/flushed.tif", 0, i).unwrap().as_ref(),
+                expected.as_bytes()
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

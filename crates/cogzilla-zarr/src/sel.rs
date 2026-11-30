@@ -4,17 +4,71 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{ArrayMeta, CoordValues, ZarrError};
+use crate::{ArrayMeta, ZarrError};
+
+/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoordValues {
+    Numeric(Vec<f64>),
+    String(Vec<String>),
+}
+
+impl CoordValues {
+    pub fn len(&self) -> usize {
+        match self {
+            CoordValues::Numeric(v) => v.len(),
+            CoordValues::String(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Selection method matching `xarray.Dataset.sel(method=...)` and `titiler.xarray`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelMethod {
+    #[default]
     Exact,
     Nearest,
     /// `pad` / `ffill`: last valid coordinate <= target.
     Pad,
     /// `backfill` / `bfill`: first valid coordinate >= target.
     Backfill,
+}
+
+impl SelMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Nearest => "nearest",
+            Self::Pad => "pad",
+            Self::Backfill => "backfill",
+        }
+    }
+}
+
+impl std::fmt::Display for SelMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SelMethod {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "exact" => Ok(Self::Exact),
+            "nearest" => Ok(Self::Nearest),
+            "pad" | "ffill" => Ok(Self::Pad),
+            "backfill" | "bfill" => Ok(Self::Backfill),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown sel method '{s}' (expected one of: exact, nearest, pad, ffill, backfill, bfill)"
+            ))),
+        }
+    }
 }
 
 /// Parsed selector for one dimension (may hold multiple values if `?sel=dim=...` is repeated).
@@ -311,7 +365,12 @@ pub fn resolve_sel_indices(
                         .total_cmp(&(*b - target).abs())
                 })
                 .map(|(i, _)| i)
-                .unwrap(),
+                .ok_or_else(|| ZarrError::SelOutOfRange {
+                    dim: spec.dim.clone(),
+                    requested: raw_val.clone(),
+                    min: fmt_bound(c_min),
+                    max: fmt_bound(c_max),
+                })?,
             SelMethod::Pad => coords
                 .iter()
                 .enumerate()
@@ -799,5 +858,21 @@ mod tests {
         let miss_spec = parse_sel_params(&["member=ens99".into()]).unwrap();
         let err_miss = resolve_sel_indices_values(&miss_spec[0], &coords, None).unwrap_err();
         assert!(matches!(err_miss, ZarrError::SelOutOfRange { .. }), "{err_miss}");
+    }
+
+    #[test]
+    fn sel_method_display_from_str_and_default() {
+        assert_eq!(SelMethod::default(), SelMethod::Exact);
+        for m in [
+            SelMethod::Exact,
+            SelMethod::Nearest,
+            SelMethod::Pad,
+            SelMethod::Backfill,
+        ] {
+            assert_eq!(m.to_string().parse::<SelMethod>().unwrap(), m);
+        }
+        assert_eq!("ffill".parse::<SelMethod>().unwrap(), SelMethod::Pad);
+        assert_eq!("bfill".parse::<SelMethod>().unwrap(), SelMethod::Backfill);
+        assert!("bogus".parse::<SelMethod>().unwrap_err().to_string().contains("nearest"));
     }
 }

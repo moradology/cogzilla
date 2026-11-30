@@ -1,0 +1,1396 @@
+//! All 13 OGC TileMatrixSet 2.0 definitions matching TiTiler 2.4 / `morecantile`.
+//! Auto-generated from `morecantile` so every matrix's `scaleDenominator`, `cellSize`,
+//! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit.
+
+use cogzilla_proj::CrsModel;
+use cogzilla_proj::crs::walk_edge_bounds;
+use cogzilla_raster::Affine2D;
+
+use crate::TmsError;
+
+/// Definition of a single zoom level (tile matrix) within an OGC [`TmsDef`].
+///
+/// `origin_x` and `origin_y` are always stored in `(easting/lon, northing/lat)` order regardless
+/// of [`TmsDef::ordered_axes`] or [`TmsDef::invert_axis`]; axis inversion is only applied when
+/// serializing OGC JSON via [`TmsDef::to_ogc_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct TileMatrixDef {
+    /// Canonical OGC tile matrix identifier (usually `"0"`, `"1"`, ..., or negative in `CDB1GlobalGrid`).
+    pub id: &'static str,
+    /// OGC scale denominator (relative to 0.28 mm standard pixel size).
+    pub scale_denominator: f64,
+    /// Ground resolution per pixel in CRS units (metres for projected CRSes, degrees for geographic).
+    pub cell_size: f64,
+    /// Upper-left corner X coordinate (easting or longitude) in CRS units.
+    pub origin_x: f64,
+    /// Upper-left corner Y coordinate (northing or latitude) in CRS units.
+    pub origin_y: f64,
+    /// Native tile width in pixels.
+    pub tile_width: u32,
+    /// Native tile height in pixels.
+    pub tile_height: u32,
+    /// Number of tile columns across the matrix.
+    pub matrix_width: u64,
+    /// Number of tile rows across the matrix.
+    pub matrix_height: u64,
+}
+
+/// Maximum integer zoom level pre-indexed for O(1) lookup in [`TmsDef::matrix`].
+const MAX_INDEXED_ZOOM: usize = 32;
+
+/// Parse a canonical base-10 non-negative integer (`"0"`, `"1"`, ..., `"255"`) without leading
+/// zeros, matching `z.to_string()` exactly in `const` contexts and without heap allocation.
+const fn parse_ascii_u8(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut val: u16 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u16;
+        if val > u8::MAX as u16 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(val as u8)
+}
+
+const fn build_zoom_index(matrices: &[TileMatrixDef]) -> [Option<usize>; MAX_INDEXED_ZOOM + 1] {
+    let mut index = [None; MAX_INDEXED_ZOOM + 1];
+    let mut i = 0;
+    while i < matrices.len() {
+        if let Some(z) = parse_ascii_u8(matrices[i].id) {
+            let zi = z as usize;
+            if zi <= MAX_INDEXED_ZOOM && index[zi].is_none() {
+                index[zi] = Some(i);
+            }
+        }
+        i += 1;
+    }
+    index
+}
+
+/// OGC TileMatrixSet 2.0 definition with pre-indexed integer zoom levels.
+///
+/// Look up any of the 13 built-in TileMatrixSets with [`TmsDef::by_id`] (or [`lookup_tms`]).
+///
+/// # Axis order
+///
+/// All geometric methods on `TmsDef` — including [`TmsDef::tile_bounds`],
+/// [`TmsDef::tile_bounds_for_matrix`], [`TmsDef::tile_at`], and [`TmsDef::tiles_covering_wgs84`] —
+/// operate in `(x/lon, y/lat)` order regardless of [`Self::ordered_axes`] or [`Self::invert_axis`].
+/// `ordered_axes` and `invert_axis` only govern OGC JSON serialization in [`Self::to_ogc_json`].
+#[derive(Debug, Clone, Copy)]
+pub struct TmsDef {
+    /// Canonical TileMatrixSet identifier (e.g. `"WebMercatorQuad"`, `"WorldCRS84Quad"`).
+    pub id: &'static str,
+    /// Human-readable title.
+    pub title: &'static str,
+    /// OGC CRS URI or URN.
+    pub crs_uri: &'static str,
+    /// EPSG code identifying the TileMatrixSet CRS.
+    pub epsg: u16,
+    /// OGC axis labels in CRS definition order (used for OGC JSON serialization).
+    pub ordered_axes: [&'static str; 2],
+    /// Whether OGC JSON `pointOfOrigin` swaps `(origin_x, origin_y)` to `[origin_y, origin_x]`.
+    pub invert_axis: bool,
+    /// Ordered slice of tile matrices (zoom levels) belonging to this TileMatrixSet.
+    pub matrices: &'static [TileMatrixDef],
+    zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
+}
+
+/// Iterator over `(x, y)` tile coordinates covering a WGS84 bounding box at a fixed zoom level.
+///
+/// Returned by [`TmsDef::tiles_covering_wgs84`]. Handles antimeridian-crossing bounding boxes
+/// via up to two disjoint horizontal column spans so tiles in the middle of the globe are not
+/// yielded and no duplicate coordinates are emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileRangeIter {
+    col_span_a: Option<(u32, u32)>,
+    col_span_b: Option<(u32, u32)>,
+    row_end: u32,
+    cur_row: u32,
+    cur_col: u32,
+    in_second_span: bool,
+    done: bool,
+}
+
+impl TileRangeIter {
+    const fn empty() -> Self {
+        Self {
+            col_span_a: None,
+            col_span_b: None,
+            row_end: 0,
+            cur_row: 0,
+            cur_col: 0,
+            in_second_span: false,
+            done: true,
+        }
+    }
+
+    const fn from_spans(
+        col_span_a: (u32, u32),
+        col_span_b: Option<(u32, u32)>,
+        row_start: u32,
+        row_end: u32,
+    ) -> Self {
+        if col_span_a.0 > col_span_a.1 || row_start > row_end {
+            return Self::empty();
+        }
+        Self {
+            col_span_a: Some(col_span_a),
+            col_span_b,
+            row_end,
+            cur_row: row_start,
+            cur_col: col_span_a.0,
+            in_second_span: false,
+            done: false,
+        }
+    }
+
+    fn remaining_u64(&self) -> u64 {
+        if self.done {
+            return 0;
+        }
+        let Some((a0, a1)) = self.col_span_a else {
+            return 0;
+        };
+        let a_width = u64::from(a1) - u64::from(a0) + 1;
+        let b_width = match self.col_span_b {
+            Some((b0, b1)) if b0 <= b1 => u64::from(b1) - u64::from(b0) + 1,
+            _ => 0,
+        };
+        let cols_per_row = a_width + b_width;
+        let remaining_full_rows = u64::from(self.row_end) - u64::from(self.cur_row);
+        let remaining_in_cur_row = if self.in_second_span {
+            match self.col_span_b {
+                Some((_, b1)) => u64::from(b1) - u64::from(self.cur_col) + 1,
+                None => 0,
+            }
+        } else {
+            (u64::from(a1) - u64::from(self.cur_col) + 1) + b_width
+        };
+        remaining_full_rows
+            .saturating_mul(cols_per_row)
+            .saturating_add(remaining_in_cur_row)
+    }
+}
+
+impl Iterator for TileRangeIter {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let (x, y) = (self.cur_col, self.cur_row);
+        let active_end = if self.in_second_span {
+            self.col_span_b.map_or(self.cur_col, |(_, e)| e)
+        } else {
+            self.col_span_a.map_or(self.cur_col, |(_, e)| e)
+        };
+        if self.cur_col < active_end {
+            self.cur_col += 1;
+        } else if !self.in_second_span {
+            if let Some((b_start, _)) = self.col_span_b {
+                self.in_second_span = true;
+                self.cur_col = b_start;
+            } else if self.cur_row < self.row_end {
+                self.cur_row += 1;
+                self.cur_col = self.col_span_a.map_or(0, |(s, _)| s);
+            } else {
+                self.done = true;
+            }
+        } else if self.cur_row < self.row_end {
+            self.cur_row += 1;
+            self.in_second_span = false;
+            self.cur_col = self.col_span_a.map_or(0, |(s, _)| s);
+        } else {
+            self.done = true;
+        }
+        Some((x, y))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.remaining_u64();
+        match usize::try_from(rem) {
+            Ok(n) => (n, Some(n)),
+            Err(_) => (usize::MAX, None),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for TileRangeIter {}
+
+const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "-10", scale_denominator: 397569609.9759771_f64, cell_size: 1.0_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1, tile_height: 1, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-9", scale_denominator: 198784804.98798856_f64, cell_size: 0.5_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 2, tile_height: 2, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-8", scale_denominator: 99392402.49399428_f64, cell_size: 0.25_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 4, tile_height: 4, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-7", scale_denominator: 49696201.24699714_f64, cell_size: 0.125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 8, tile_height: 8, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-6", scale_denominator: 24848100.62349857_f64, cell_size: 0.0625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 16, tile_height: 16, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-5", scale_denominator: 12424050.311749285_f64, cell_size: 0.03125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 32, tile_height: 32, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-4", scale_denominator: 6212025.155874643_f64, cell_size: 0.015625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 64, tile_height: 64, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-3", scale_denominator: 3106012.5779373213_f64, cell_size: 0.0078125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 128, tile_height: 128, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-2", scale_denominator: 1553006.2889686606_f64, cell_size: 0.00390625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "-1", scale_denominator: 776503.1444843303_f64, cell_size: 0.001953125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 512, tile_height: 512, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "0", scale_denominator: 388251.57224216516_f64, cell_size: 0.0009765625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 360, matrix_height: 180 },
+    TileMatrixDef { id: "1", scale_denominator: 194125.78612108258_f64, cell_size: 0.00048828125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 720, matrix_height: 360 },
+    TileMatrixDef { id: "2", scale_denominator: 97062.89306054129_f64, cell_size: 0.000244140625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 1440, matrix_height: 720 },
+    TileMatrixDef { id: "3", scale_denominator: 48531.446530270645_f64, cell_size: 0.0001220703125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 2880, matrix_height: 1440 },
+    TileMatrixDef { id: "4", scale_denominator: 24265.723265135322_f64, cell_size: 6.10351562e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 5760, matrix_height: 2880 },
+    TileMatrixDef { id: "5", scale_denominator: 12132.861632567661_f64, cell_size: 3.05175781e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 11520, matrix_height: 5760 },
+    TileMatrixDef { id: "6", scale_denominator: 6066.430816283831_f64, cell_size: 1.52587891e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 23040, matrix_height: 11520 },
+    TileMatrixDef { id: "7", scale_denominator: 3033.2154081419153_f64, cell_size: 7.6293945e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 46080, matrix_height: 23040 },
+    TileMatrixDef { id: "8", scale_denominator: 1516.6077040709577_f64, cell_size: 3.8146973e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 92160, matrix_height: 46080 },
+    TileMatrixDef { id: "9", scale_denominator: 758.3038520354788_f64, cell_size: 1.9073486e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 184320, matrix_height: 92160 },
+    TileMatrixDef { id: "10", scale_denominator: 379.1519260177394_f64, cell_size: 9.536743e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 368640, matrix_height: 184320 },
+    TileMatrixDef { id: "11", scale_denominator: 189.5759630088697_f64, cell_size: 4.768372e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 737280, matrix_height: 368640 },
+    TileMatrixDef { id: "12", scale_denominator: 94.7879815044349_f64, cell_size: 2.384186e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 1474560, matrix_height: 737280 },
+    TileMatrixDef { id: "13", scale_denominator: 47.3939907522174_f64, cell_size: 1.192093e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 2949120, matrix_height: 1474560 },
+    TileMatrixDef { id: "14", scale_denominator: 23.6969953761087_f64, cell_size: 5.96046e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 5898240, matrix_height: 2949120 },
+    TileMatrixDef { id: "15", scale_denominator: 11.8484976880544_f64, cell_size: 2.98023e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 11796480, matrix_height: 5898240 },
+    TileMatrixDef { id: "16", scale_denominator: 5.9242488440272_f64, cell_size: 1.49012e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 23592960, matrix_height: 11796480 },
+    TileMatrixDef { id: "17", scale_denominator: 2.9621244220136_f64, cell_size: 7.4506e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 47185920, matrix_height: 23592960 },
+    TileMatrixDef { id: "18", scale_denominator: 1.4810622110068_f64, cell_size: 3.7253e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 94371840, matrix_height: 47185920 },
+    TileMatrixDef { id: "19", scale_denominator: 0.7405311055034_f64, cell_size: 1.8626e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 188743680, matrix_height: 94371840 },
+    TileMatrixDef { id: "20", scale_denominator: 0.3702655527517_f64, cell_size: 9.313e-10_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 377487360, matrix_height: 188743680 },
+    TileMatrixDef { id: "21", scale_denominator: 0.1851327763758_f64, cell_size: 4.657e-10_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1024, tile_height: 1024, matrix_width: 754974720, matrix_height: 377487360 },
+];
+
+const MATRICES_CANADIANNAD83_LCC: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 145000000.0_f64, cell_size: 38364.6600626534_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 5, matrix_height: 5 },
+    TileMatrixDef { id: "1", scale_denominator: 85000000.0_f64, cell_size: 22489.6283125899_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "2", scale_denominator: 50000000.0_f64, cell_size: 13229.1931250529_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 13, matrix_height: 14 },
+    TileMatrixDef { id: "3", scale_denominator: 30000000.0_f64, cell_size: 7937.51587503175_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 21, matrix_height: 22 },
+    TileMatrixDef { id: "4", scale_denominator: 17500000.0_f64, cell_size: 4630.21759376852_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 36, matrix_height: 38 },
+    TileMatrixDef { id: "5", scale_denominator: 10000000.0_f64, cell_size: 2645.83862501058_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 62, matrix_height: 66 },
+    TileMatrixDef { id: "6", scale_denominator: 6000000.0_f64, cell_size: 1587.50317500635_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 103, matrix_height: 110 },
+    TileMatrixDef { id: "7", scale_denominator: 3500000.0_f64, cell_size: 926.043518753704_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 177, matrix_height: 188 },
+    TileMatrixDef { id: "8", scale_denominator: 2000000.0_f64, cell_size: 529.167725002116_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 309, matrix_height: 329 },
+    TileMatrixDef { id: "9", scale_denominator: 1200000.0_f64, cell_size: 317.50063500127_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 515, matrix_height: 548 },
+    TileMatrixDef { id: "10", scale_denominator: 700000.0_f64, cell_size: 185.20870375074_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 882, matrix_height: 938 },
+    TileMatrixDef { id: "11", scale_denominator: 420000.0_f64, cell_size: 111.125222250444_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1470, matrix_height: 1563 },
+    TileMatrixDef { id: "12", scale_denominator: 250000.0_f64, cell_size: 66.1459656252646_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2469, matrix_height: 2626 },
+    TileMatrixDef { id: "13", scale_denominator: 145000.0_f64, cell_size: 38.3646600626534_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4257, matrix_height: 4528 },
+    TileMatrixDef { id: "14", scale_denominator: 85000.0_f64, cell_size: 22.4896283125899_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 7262, matrix_height: 7723 },
+    TileMatrixDef { id: "15", scale_denominator: 50000.0_f64, cell_size: 13.2291931250529_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 12344, matrix_height: 13130 },
+    TileMatrixDef { id: "16", scale_denominator: 30000.0_f64, cell_size: 7.93751587503175_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 20574, matrix_height: 21882 },
+    TileMatrixDef { id: "17", scale_denominator: 17500.0_f64, cell_size: 4.63021759376852_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 35269, matrix_height: 37512 },
+    TileMatrixDef { id: "18", scale_denominator: 10000.0_f64, cell_size: 2.64583862501058_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 61720, matrix_height: 65646 },
+    TileMatrixDef { id: "19", scale_denominator: 6000.0_f64, cell_size: 1.58750317500635_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 102866, matrix_height: 109409 },
+    TileMatrixDef { id: "20", scale_denominator: 3500.0_f64, cell_size: 0.926043518753704_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 176341, matrix_height: 187558 },
+    TileMatrixDef { id: "21", scale_denominator: 2000.0_f64, cell_size: 0.529167725002116_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 308596, matrix_height: 328227 },
+    TileMatrixDef { id: "22", scale_denominator: 1200.0_f64, cell_size: 0.31750063500127_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 514327, matrix_height: 547044 },
+    TileMatrixDef { id: "23", scale_denominator: 700.0_f64, cell_size: 0.18520870375074_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 881703, matrix_height: 937790 },
+    TileMatrixDef { id: "24", scale_denominator: 420.0_f64, cell_size: 0.111125222250444_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1469505, matrix_height: 1562983 },
+    TileMatrixDef { id: "25", scale_denominator: 250.0_f64, cell_size: 0.0661459656252645_f64, origin_x: -34655800.0_f64, origin_y: 39310000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2468768, matrix_height: 2625811 },
+];
+
+const MATRICES_EUROPEANETRS89_LAEAQUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 62779017.8571428_f64, cell_size: 17578.125_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 31389508.9285714_f64, cell_size: 8789.0625_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 15694754.4642857_f64, cell_size: 4394.53125_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 7847377.23214285_f64, cell_size: 2197.265625_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 3923688.61607142_f64, cell_size: 1098.6328125_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 1961844.30803571_f64, cell_size: 549.31640625_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 980922.154017857_f64, cell_size: 274.658203125_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 490461.077008928_f64, cell_size: 137.3291015625_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 245230.538504464_f64, cell_size: 68.6645507812_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 122615.269252232_f64, cell_size: 34.3322753906_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 61307.634626116_f64, cell_size: 17.1661376953_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 30653.817313058_f64, cell_size: 8.5830688477_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 15326.908656529_f64, cell_size: 4.2915344238_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 7663.45432826451_f64, cell_size: 2.1457672119_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 3831.72716413225_f64, cell_size: 1.072883606_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 1915.86358206612_f64, cell_size: 0.536441803_f64, origin_x: 2000000.0_f64, origin_y: 5500000.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+];
+
+const MATRICES_GNOSISGLOBALGRID: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 139770566.00717944_f64, cell_size: 0.3515625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 2 },
+    TileMatrixDef { id: "1", scale_denominator: 69885283.00358972_f64, cell_size: 0.17578125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 4 },
+    TileMatrixDef { id: "2", scale_denominator: 34942641.50179486_f64, cell_size: 0.087890625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 8 },
+    TileMatrixDef { id: "3", scale_denominator: 17471320.75089743_f64, cell_size: 0.0439453125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 16 },
+    TileMatrixDef { id: "4", scale_denominator: 8735660.375448715_f64, cell_size: 0.02197265625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 32 },
+    TileMatrixDef { id: "5", scale_denominator: 4367830.1877243575_f64, cell_size: 0.010986328125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 64 },
+    TileMatrixDef { id: "6", scale_denominator: 2183915.0938621787_f64, cell_size: 0.0054931640625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 128 },
+    TileMatrixDef { id: "7", scale_denominator: 1091957.5469310894_f64, cell_size: 0.0027465820312_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 256 },
+    TileMatrixDef { id: "8", scale_denominator: 545978.7734655447_f64, cell_size: 0.0013732910156_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 512 },
+    TileMatrixDef { id: "9", scale_denominator: 272989.38673277234_f64, cell_size: 0.0006866455078_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 1024 },
+    TileMatrixDef { id: "10", scale_denominator: 136494.69336638617_f64, cell_size: 0.0003433227539_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 2048 },
+    TileMatrixDef { id: "11", scale_denominator: 68247.34668319309_f64, cell_size: 0.000171661377_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 4096 },
+    TileMatrixDef { id: "12", scale_denominator: 34123.67334159654_f64, cell_size: 8.58306885e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 8192 },
+    TileMatrixDef { id: "13", scale_denominator: 17061.83667079827_f64, cell_size: 4.29153442e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 16384 },
+    TileMatrixDef { id: "14", scale_denominator: 8530.918335399136_f64, cell_size: 2.14576721e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 32768 },
+    TileMatrixDef { id: "15", scale_denominator: 4265.459167699568_f64, cell_size: 1.07288361e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 65536 },
+    TileMatrixDef { id: "16", scale_denominator: 2132.729583849784_f64, cell_size: 5.364418e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 131072 },
+    TileMatrixDef { id: "17", scale_denominator: 1066.364791924892_f64, cell_size: 2.682209e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 262144 },
+    TileMatrixDef { id: "18", scale_denominator: 533.182395962446_f64, cell_size: 1.3411045e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 524288 },
+    TileMatrixDef { id: "19", scale_denominator: 266.591197981223_f64, cell_size: 6.705523e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 1048576 },
+    TileMatrixDef { id: "20", scale_denominator: 133.2955989906115_f64, cell_size: 3.352761e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 2097152 },
+    TileMatrixDef { id: "21", scale_denominator: 66.6477994953057_f64, cell_size: 1.676381e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 4194304 },
+    TileMatrixDef { id: "22", scale_denominator: 33.3238997476529_f64, cell_size: 8.3819e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 8388608 },
+    TileMatrixDef { id: "23", scale_denominator: 16.6619498738264_f64, cell_size: 4.19095e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 33554432, matrix_height: 16777216 },
+    TileMatrixDef { id: "24", scale_denominator: 8.3309749369132_f64, cell_size: 2.09548e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 67108864, matrix_height: 33554432 },
+    TileMatrixDef { id: "25", scale_denominator: 4.1654874684566_f64, cell_size: 1.04774e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 134217728, matrix_height: 67108864 },
+    TileMatrixDef { id: "26", scale_denominator: 2.0827437342283_f64, cell_size: 5.2387e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 268435456, matrix_height: 134217728 },
+    TileMatrixDef { id: "27", scale_denominator: 1.0413718671142_f64, cell_size: 2.6193e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 536870912, matrix_height: 268435456 },
+    TileMatrixDef { id: "28", scale_denominator: 0.5206859335571_f64, cell_size: 1.3097e-09_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1073741824, matrix_height: 536870912 },
+];
+
+const MATRICES_LINZANTARTICAMAPTILEGRID: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 409600000.0_f64, cell_size: 114687.99999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 204800000.0_f64, cell_size: 57343.99999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "2", scale_denominator: 102400000.0_f64, cell_size: 28671.999999999996_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "3", scale_denominator: 51200000.0_f64, cell_size: 14335.999999999998_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "4", scale_denominator: 25600000.0_f64, cell_size: 7167.999999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 7, matrix_height: 7 },
+    TileMatrixDef { id: "5", scale_denominator: 12800000.0_f64, cell_size: 3583.9999999999995_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 13, matrix_height: 13 },
+    TileMatrixDef { id: "6", scale_denominator: 6400000.0_f64, cell_size: 1791.9999999999998_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 26, matrix_height: 26 },
+    TileMatrixDef { id: "7", scale_denominator: 3200000.0_f64, cell_size: 895.9999999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 52, matrix_height: 52 },
+    TileMatrixDef { id: "8", scale_denominator: 1600000.0_f64, cell_size: 447.99999999999994_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 104, matrix_height: 104 },
+    TileMatrixDef { id: "9", scale_denominator: 800000.0_f64, cell_size: 223.99999999999997_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 207, matrix_height: 207 },
+    TileMatrixDef { id: "10", scale_denominator: 400000.0_f64, cell_size: 111.99999999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 413, matrix_height: 413 },
+    TileMatrixDef { id: "11", scale_denominator: 200000.0_f64, cell_size: 55.99999999999999_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 826, matrix_height: 826 },
+    TileMatrixDef { id: "12", scale_denominator: 100000.0_f64, cell_size: 27.999999999999996_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 1652, matrix_height: 1652 },
+    TileMatrixDef { id: "13", scale_denominator: 50000.0_f64, cell_size: 13.999999999999998_f64, origin_x: -918457.73_f64, origin_y: 6918457.73_f64, tile_width: 256, tile_height: 256, matrix_width: 3303, matrix_height: 3303 },
+];
+
+const MATRICES_NZTM2000QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 139770566.007179_f64, cell_size: 39135.75848201011_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 69885283.0035895_f64, cell_size: 19567.879241005056_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 34942641.50179475_f64, cell_size: 9783.939620502528_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 17471320.750897374_f64, cell_size: 4891.969810251264_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 8735660.375448687_f64, cell_size: 2445.984905125632_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 4367830.1877243435_f64, cell_size: 1222.992452562816_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 2183915.0938621718_f64, cell_size: 611.496226281408_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 1091957.5469310859_f64, cell_size: 305.748113140704_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 545978.7734655429_f64, cell_size: 152.874056570352_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 272989.38673277147_f64, cell_size: 76.437028285176_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 136494.69336638573_f64, cell_size: 38.218514142588_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 68247.34668319287_f64, cell_size: 19.109257071294_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 34123.67334159643_f64, cell_size: 9.554628535647_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 17061.836670798217_f64, cell_size: 4.7773142678235_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 8530.918335399108_f64, cell_size: 2.38865713391175_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 4265.459167699554_f64, cell_size: 1.194328566955875_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 2132.729583849777_f64, cell_size: 0.5971642834779375_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 1066.3647919248886_f64, cell_size: 0.29858214173896874_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 533.1823959624443_f64, cell_size: 0.14929107086948437_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 266.59119798122214_f64, cell_size: 0.07464553543474219_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 133.29559899061107_f64, cell_size: 0.03732276771737109_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 66.64779949530553_f64, cell_size: 0.018661383858685546_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
+];
+
+const MATRICES_UPSANTARCTICWGS84QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 458726544.4_f64, cell_size: 128443.4324_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 229363272.2_f64, cell_size: 64221.71621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 114681636.1_f64, cell_size: 32110.85811_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 57340818.05_f64, cell_size: 16055.42905_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 28670409.02_f64, cell_size: 8027.714526_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 14335204.51_f64, cell_size: 4013.857263_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 7167602.256_f64, cell_size: 2006.928632_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 3583801.128_f64, cell_size: 1003.464316_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 1791900.564_f64, cell_size: 501.7321579_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 895950.282_f64, cell_size: 250.866079_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 447975.141_f64, cell_size: 125.4330395_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 223987.5705_f64, cell_size: 62.71651974_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 111993.7852_f64, cell_size: 31.35825987_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 55996.89262_f64, cell_size: 15.67912993_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 27998.44631_f64, cell_size: 7.839564967_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 13999.22316_f64, cell_size: 3.919782484_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 6999.611578_f64, cell_size: 1.959891242_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 3499.805789_f64, cell_size: 0.979945621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 1749.902894_f64, cell_size: 0.48997281_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 874.9514472_f64, cell_size: 0.244986405_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 437.4757236_f64, cell_size: 0.122493203_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 218.7378618_f64, cell_size: 0.061246601_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 109.3689309_f64, cell_size: 0.030623301_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 54.68446545_f64, cell_size: 0.01531165_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 8388608 },
+    TileMatrixDef { id: "24", scale_denominator: 27.34223273_f64, cell_size: 0.007655825_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
+];
+
+const MATRICES_UPSARCTICWGS84QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 458726544.4_f64, cell_size: 128443.4324_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 229363272.2_f64, cell_size: 64221.71621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 114681636.1_f64, cell_size: 32110.85811_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 57340818.05_f64, cell_size: 16055.42905_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 28670409.02_f64, cell_size: 8027.714526_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 14335204.51_f64, cell_size: 4013.857263_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 7167602.256_f64, cell_size: 2006.928632_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 3583801.128_f64, cell_size: 1003.464316_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 1791900.564_f64, cell_size: 501.7321579_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 895950.282_f64, cell_size: 250.866079_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 447975.141_f64, cell_size: 125.4330395_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 223987.5705_f64, cell_size: 62.71651974_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 111993.7852_f64, cell_size: 31.35825987_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 55996.89262_f64, cell_size: 15.67912993_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 27998.44631_f64, cell_size: 7.839564967_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 13999.22316_f64, cell_size: 3.919782484_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 6999.611578_f64, cell_size: 1.959891242_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 3499.805789_f64, cell_size: 0.979945621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 1749.902894_f64, cell_size: 0.48997281_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 874.9514472_f64, cell_size: 0.244986405_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 437.4757236_f64, cell_size: 0.122493203_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 218.7378618_f64, cell_size: 0.061246601_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 109.3689309_f64, cell_size: 0.030623301_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 54.68446545_f64, cell_size: 0.01531165_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 8388608 },
+    TileMatrixDef { id: "24", scale_denominator: 27.34223273_f64, cell_size: 0.007655825_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
+];
+
+const MATRICES_UTM31WGS84QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "1", scale_denominator: 279072704.500914_f64, cell_size: 78140.3572602559_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 139536352.250457_f64, cell_size: 39070.178630128_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 69768176.1252285_f64, cell_size: 19535.089315064_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 34884088.0626143_f64, cell_size: 9767.5446575319_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 17442044.0313071_f64, cell_size: 4883.772328766_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 8721022.01565356_f64, cell_size: 2441.886164383_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 4360511.00782678_f64, cell_size: 1220.9430821915_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 2180255.50391339_f64, cell_size: 610.471541095749_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 1090127.7519567_f64, cell_size: 305.235770547875_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 545063.875978348_f64, cell_size: 152.617885273937_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 272531.937989174_f64, cell_size: 76.3089426369687_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 136265.968994587_f64, cell_size: 38.1544713184843_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 68132.9844972935_f64, cell_size: 19.0772356592422_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 34066.4922486467_f64, cell_size: 9.53861782962109_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 17033.2461243234_f64, cell_size: 4.76930891481054_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 8516.62306216168_f64, cell_size: 2.38465445740527_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 4258.31153108084_f64, cell_size: 1.19232722870264_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 2129.15576554042_f64, cell_size: 0.596163614351318_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 1064.57788277021_f64, cell_size: 0.298081807175659_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 532.288941385105_f64, cell_size: 0.149040903587829_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 266.144470692553_f64, cell_size: 0.0745204517939147_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 133.072235346276_f64, cell_size: 0.0372602258969574_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 66.5361176731382_f64, cell_size: 0.0186301129484787_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 8388608 },
+    TileMatrixDef { id: "24", scale_denominator: 33.2680588365691_f64, cell_size: 0.00931505647423934_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 16777216 },
+];
+
+const MATRICES_WGS1984QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 279541132.014358_f64, cell_size: 0.703125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 139770566.007179_f64, cell_size: 0.3515625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 69885283.0035897_f64, cell_size: 0.17578125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 34942641.5017948_f64, cell_size: 0.087890625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 17471320.7508974_f64, cell_size: 0.0439453125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 8735660.37544871_f64, cell_size: 0.02197265625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 4367830.18772435_f64, cell_size: 0.010986328125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 2183915.09386217_f64, cell_size: 0.0054931640625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 1091957.54693108_f64, cell_size: 0.00274658203125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 545978.773465544_f64, cell_size: 0.001373291015625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 272989.386732772_f64, cell_size: 0.0006866455078125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 136494.693366386_f64, cell_size: 0.00034332275390625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 68247.346683193_f64, cell_size: 0.000171661376953125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 34123.6733415964_f64, cell_size: 8.58306884765625e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 17061.8366707982_f64, cell_size: 4.29153442382812e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 8530.91833539913_f64, cell_size: 2.14576721191406e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 4265.45916769956_f64, cell_size: 1.07288360595703e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 2132.72958384978_f64, cell_size: 5.36441802978515e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 1066.36479192489_f64, cell_size: 2.68220901489258e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 533.182395962445_f64, cell_size: 1.34110450744629e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 266.591197981222_f64, cell_size: 6.7055225372314e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 133.295598990611_f64, cell_size: 3.3527612686157e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 66.6477994953056_f64, cell_size: 1.6763806343079e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 33.3238997476528_f64, cell_size: 8.381903171539e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 8388608 },
+];
+
+const MATRICES_WEBMERCATORQUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 559082264.0287178_f64, cell_size: 156543.03392804097_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 279541132.0143589_f64, cell_size: 78271.51696402048_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 139770566.00717944_f64, cell_size: 39135.75848201024_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 69885283.00358972_f64, cell_size: 19567.87924100512_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 34942641.50179486_f64, cell_size: 9783.93962050256_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 17471320.75089743_f64, cell_size: 4891.96981025128_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 8735660.375448715_f64, cell_size: 2445.98490512564_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 4367830.1877243575_f64, cell_size: 1222.99245256282_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 2183915.0938621787_f64, cell_size: 611.49622628141_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 1091957.5469310894_f64, cell_size: 305.748113140705_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 545978.7734655447_f64, cell_size: 152.8740565703525_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 272989.38673277234_f64, cell_size: 76.43702828517625_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 136494.69336638617_f64, cell_size: 38.21851414258813_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 68247.34668319309_f64, cell_size: 19.109257071294063_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 34123.67334159654_f64, cell_size: 9.554628535647032_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 17061.83667079827_f64, cell_size: 4.777314267823516_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 8530.918335399136_f64, cell_size: 2.388657133911758_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 4265.459167699568_f64, cell_size: 1.194328566955879_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 2132.729583849784_f64, cell_size: 0.5971642834779395_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 1066.364791924892_f64, cell_size: 0.29858214173896974_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 533.182395962446_f64, cell_size: 0.14929107086948487_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 266.591197981223_f64, cell_size: 0.07464553543474244_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 133.2955989906115_f64, cell_size: 0.03732276771737122_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 66.64779949530575_f64, cell_size: 0.01866138385868561_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 8388608 },
+    TileMatrixDef { id: "24", scale_denominator: 33.323899747652874_f64, cell_size: 0.009330691929342804_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
+];
+
+const MATRICES_WORLDCRS84QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 279541132.014358_f64, cell_size: 0.703125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 139770566.007179_f64, cell_size: 0.3515625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 69885283.0035897_f64, cell_size: 0.17578125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 34942641.5017948_f64, cell_size: 0.087890625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 17471320.7508974_f64, cell_size: 0.0439453125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 8735660.37544871_f64, cell_size: 0.02197265625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 4367830.18772435_f64, cell_size: 0.010986328125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 2183915.09386217_f64, cell_size: 0.0054931640625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 1091957.54693108_f64, cell_size: 0.00274658203125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 545978.773465544_f64, cell_size: 0.001373291015625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 272989.386732772_f64, cell_size: 0.0006866455078125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 136494.693366386_f64, cell_size: 0.00034332275390625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 68247.346683193_f64, cell_size: 0.000171661376953125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 34123.6733415964_f64, cell_size: 8.58306884765625e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 17061.8366707982_f64, cell_size: 4.29153442382812e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 8530.91833539913_f64, cell_size: 2.14576721191406e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 4265.45916769956_f64, cell_size: 1.07288360595703e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 2132.72958384978_f64, cell_size: 5.36441802978515e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 1066.36479192489_f64, cell_size: 2.68220901489258e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 533.182395962445_f64, cell_size: 1.34110450744629e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 266.591197981222_f64, cell_size: 6.7055225372314e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 133.295598990611_f64, cell_size: 3.3527612686157e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 66.6477994953056_f64, cell_size: 1.6763806343079e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 33.3238997476528_f64, cell_size: 8.381903171539e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 8388608 },
+];
+
+const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = &[
+    TileMatrixDef { id: "0", scale_denominator: 559082264.028717_f64, cell_size: 156543.033928041_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
+    TileMatrixDef { id: "1", scale_denominator: 279541132.014358_f64, cell_size: 78271.5169640204_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
+    TileMatrixDef { id: "2", scale_denominator: 139770566.007179_f64, cell_size: 39135.7584820102_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
+    TileMatrixDef { id: "3", scale_denominator: 69885283.0035897_f64, cell_size: 19567.8792410051_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
+    TileMatrixDef { id: "4", scale_denominator: 34942641.5017948_f64, cell_size: 9783.93962050256_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
+    TileMatrixDef { id: "5", scale_denominator: 17471320.7508974_f64, cell_size: 4891.96981025128_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
+    TileMatrixDef { id: "6", scale_denominator: 8735660.37544871_f64, cell_size: 2445.98490512564_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
+    TileMatrixDef { id: "7", scale_denominator: 4367830.18772435_f64, cell_size: 1222.99245256282_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
+    TileMatrixDef { id: "8", scale_denominator: 2183915.09386217_f64, cell_size: 611.49622628141_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
+    TileMatrixDef { id: "9", scale_denominator: 1091957.54693108_f64, cell_size: 305.748113140704_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
+    TileMatrixDef { id: "10", scale_denominator: 545978.773465544_f64, cell_size: 152.874056570352_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
+    TileMatrixDef { id: "11", scale_denominator: 272989.386732772_f64, cell_size: 76.4370282851762_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
+    TileMatrixDef { id: "12", scale_denominator: 136494.693366386_f64, cell_size: 38.2185141425881_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
+    TileMatrixDef { id: "13", scale_denominator: 68247.346683193_f64, cell_size: 19.109257071294_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
+    TileMatrixDef { id: "14", scale_denominator: 34123.6733415964_f64, cell_size: 9.55462853564703_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
+    TileMatrixDef { id: "15", scale_denominator: 17061.8366707982_f64, cell_size: 4.77731426782351_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
+    TileMatrixDef { id: "16", scale_denominator: 8530.91833539913_f64, cell_size: 2.38865713391175_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
+    TileMatrixDef { id: "17", scale_denominator: 4265.45916769956_f64, cell_size: 1.19432856695587_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
+    TileMatrixDef { id: "18", scale_denominator: 2132.72958384978_f64, cell_size: 0.597164283477939_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
+    TileMatrixDef { id: "19", scale_denominator: 1066.36479192489_f64, cell_size: 0.29858214173897_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
+    TileMatrixDef { id: "20", scale_denominator: 533.182395962445_f64, cell_size: 0.149291070869485_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
+    TileMatrixDef { id: "21", scale_denominator: 266.591197981222_f64, cell_size: 0.0746455354347424_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
+    TileMatrixDef { id: "22", scale_denominator: 133.295598990611_f64, cell_size: 0.0373227677173712_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 4194304 },
+    TileMatrixDef { id: "23", scale_denominator: 66.6477994953056_f64, cell_size: 0.0186613838586856_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 8388608 },
+    TileMatrixDef { id: "24", scale_denominator: 33.3238997476528_f64, cell_size: 0.0093306919293428_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
+];
+
+pub const ALL_TMS: &[TmsDef] = &[
+    TmsDef::new("CDB1GlobalGrid", "CDB 1 Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_CDB1GLOBALGRID),
+    TmsDef::new("CanadianNAD83_LCC", "Lambert conformal conic NAD83 for Canada", "http://www.opengis.net/def/crs/EPSG/0/3978", 3978, ["E", "N"], false, MATRICES_CANADIANNAD83_LCC),
+    TmsDef::new("EuropeanETRS89_LAEAQuad", "Lambert Azimuthal Equal Area ETRS89 for Europe", "http://www.opengis.net/def/crs/EPSG/0/3035", 3035, ["Y", "X"], true, MATRICES_EUROPEANETRS89_LAEAQUAD),
+    TmsDef::new("GNOSISGlobalGrid", "GNOSIS Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GNOSISGLOBALGRID),
+    TmsDef::new("LINZAntarticaMapTilegrid", "LINZ Antarctic Map Tile Grid (Ross Sea Region)", "urn:ogc:def:crs:EPSG::5482", 5482, ["Y", "X"], true, MATRICES_LINZANTARTICAMAPTILEGRID),
+    TmsDef::new("NZTM2000Quad", "LINZ NZTM2000Quad Map Tile Grid", "urn:ogc:def:crs:EPSG::2193", 2193, ["Y", "X"], true, MATRICES_NZTM2000QUAD),
+    TmsDef::new("UPSAntarcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Antarctic", "http://www.opengis.net/def/crs/EPSG/0/5042", 5042, ["E", "N"], false, MATRICES_UPSANTARCTICWGS84QUAD),
+    TmsDef::new("UPSArcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Arctic", "http://www.opengis.net/def/crs/EPSG/0/5041", 5041, ["E", "N"], false, MATRICES_UPSARCTICWGS84QUAD),
+    TmsDef::new("UTM31WGS84Quad", "Universal Transverse Mercator Zone 31 WGS84 Quad", "http://www.opengis.net/def/crs/EPSG/0/32631", 32631, ["E", "N"], false, MATRICES_UTM31WGS84QUAD),
+    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_WGS1984QUAD),
+    TmsDef::new("WebMercatorQuad", "Google Maps Compatible for the World", "http://www.opengis.net/def/crs/EPSG/0/3857", 3857, ["X", "Y"], false, MATRICES_WEBMERCATORQUAD),
+    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_WORLDCRS84QUAD),
+    TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD),
+];
+
+pub fn lookup_tms(id: &str) -> Option<&'static TmsDef> {
+    ALL_TMS.iter().find(|t| t.id == id)
+}
+
+/// Look up an OGC TileMatrixSet by its canonical identifier, returning
+/// [`TmsError::UnknownTileMatrixSet`] when `id` is not registered.
+pub fn lookup_tms_or_err(id: &str) -> Result<&'static TmsDef, TmsError> {
+    lookup_tms(id).ok_or_else(|| TmsError::UnknownTileMatrixSet(id.to_string()))
+}
+
+/// Compute the upper-left corner and spatial span `(origin_x, origin_y, span_x, span_y)` of
+/// tile `(x, y)` in `m` in the TMS's native `(easting/lon, northing/lat)` CRS.
+///
+/// Returns `None` if `(x, y)` lies outside `0..m.matrix_width × 0..m.matrix_height`.
+#[inline]
+pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, f64, f64)> {
+    if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
+        return None;
+    }
+    let span_x = m.cell_size * (m.tile_width as f64);
+    let span_y = m.cell_size * (m.tile_height as f64);
+    let origin_x = m.origin_x + (x as f64) * span_x;
+    let origin_y = m.origin_y - (y as f64) * span_y;
+    Some((origin_x, origin_y, span_x, span_y))
+}
+
+impl TmsDef {
+    /// Look up one of the built-in OGC TileMatrixSets by its canonical identifier
+    /// (e.g. `"WebMercatorQuad"`, `"WorldCRS84Quad"`), returning
+    /// [`TmsError::UnknownTileMatrixSet`] if `id` is not registered.
+    #[inline]
+    pub fn by_id(id: &str) -> Result<&'static Self, TmsError> {
+        lookup_tms_or_err(id)
+    }
+
+    /// Construct a [`TmsDef`] and pre-index its integer zoom levels (`0..=32`) for O(1) lookup.
+    pub const fn new(
+        id: &'static str,
+        title: &'static str,
+        crs_uri: &'static str,
+        epsg: u16,
+        ordered_axes: [&'static str; 2],
+        invert_axis: bool,
+        matrices: &'static [TileMatrixDef],
+    ) -> Self {
+        Self {
+            id,
+            title,
+            crs_uri,
+            epsg,
+            ordered_axes,
+            invert_axis,
+            matrices,
+            zoom_index: build_zoom_index(matrices),
+        }
+    }
+
+    pub fn crs_model(&self) -> Result<CrsModel, TmsError> {
+        CrsModel::from_epsg(self.epsg).map_err(|source| TmsError::UnsupportedCrs {
+            epsg: self.epsg,
+            source,
+        })
+    }
+
+    /// Look up a tile matrix by integer zoom level in O(1) time without allocation for `z <= 32`,
+    /// falling back to a zero-allocation scan for higher zoom levels.
+    #[inline]
+    pub fn matrix(&self, z: u8) -> Option<&'static TileMatrixDef> {
+        if let Some(&slot) = self.zoom_index.get(z as usize) {
+            return slot.and_then(|idx| self.matrices.get(idx));
+        }
+        self.matrices.iter().find(|m| parse_ascii_u8(m.id) == Some(z))
+    }
+
+    #[inline]
+    pub fn matrix_by_id(&self, id: &str) -> Option<&'static TileMatrixDef> {
+        if let Some(z) = parse_ascii_u8(id) {
+            return self.matrix(z);
+        }
+        self.matrices.iter().find(|m| m.id == id)
+    }
+
+    /// Return `[minx, miny, maxx, maxy]` in the TMS's native CRS, expanded by `buffer` pixels on
+    /// all 4 sides.
+    ///
+    /// Coordinates are always returned in `(x/lon, y/lat)` order regardless of
+    /// [`Self::ordered_axes`] or [`Self::invert_axis`].
+    pub fn tile_bounds(&self, z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> Option<[f64; 4]> {
+        let m = self.matrix(z)?;
+        self.tile_bounds_for_matrix(m, x, y, buffer, tile_size)
+    }
+
+    /// Return `[minx, miny, maxx, maxy]` for tile `(x, y)` in matrix `m`, expanded by `buffer`
+    /// pixels on all 4 sides.
+    ///
+    /// Coordinates are always returned in `(x/lon, y/lat)` order regardless of
+    /// [`Self::ordered_axes`] or [`Self::invert_axis`].
+    pub fn tile_bounds_for_matrix(
+        &self,
+        m: &TileMatrixDef,
+        x: u32,
+        y: u32,
+        buffer: f32,
+        tile_size: u32,
+    ) -> Option<[f64; 4]> {
+        if tile_size == 0 || !buffer.is_finite() {
+            return None;
+        }
+        let (tile_min_x, tile_max_y, span_x, span_y) = tile_origin_span(m, x, y)?;
+        let pad_x = span_x * (buffer as f64 / tile_size as f64);
+        let pad_y = span_y * (buffer as f64 / tile_size as f64);
+        let min_x = tile_min_x - pad_x;
+        let max_x = min_x + span_x + 2.0 * pad_x;
+        let max_y = tile_max_y + pad_y;
+        let min_y = max_y - span_y - 2.0 * pad_y;
+        Some([min_x, min_y, max_x, max_y])
+    }
+
+    /// Map WGS84 `(lon, lat)` in degrees to the tile `(x, y)` containing it at zoom `z`.
+    ///
+    /// Returns `None` if `lon` or `lat` is non-finite or outside WGS84 / TMS domain bounds
+    /// (for example `|lat| > 85.0511287798°` in `WebMercatorQuad`, or points outside a regional
+    /// grid), or if zoom `z` is not defined in this TileMatrixSet.
+    pub fn tile_at(&self, lon: f64, lat: f64, z: u8) -> Option<(u32, u32)> {
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-180.0..=180.0).contains(&lon)
+            || !(-90.0..=90.0).contains(&lat)
+        {
+            return None;
+        }
+        let m = self.matrix(z)?;
+        if m.matrix_width == 0 || m.matrix_height == 0 {
+            return None;
+        }
+        let dst_crs = self.crs_model().ok()?;
+        if matches!(dst_crs, CrsModel::Epsg3857)
+            && lat.abs() > cogzilla_proj::WEB_MERCATOR_MAX_LAT
+        {
+            return None;
+        }
+        let (x, y) = dst_crs.from_lonlat_deg(lon, lat);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let span_x = m.cell_size * (m.tile_width as f64);
+        let span_y = m.cell_size * (m.tile_height as f64);
+        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
+            return None;
+        }
+        let col_f = (x - m.origin_x) / span_x;
+        let row_f = (m.origin_y - y) / span_y;
+        if !col_f.is_finite() || !row_f.is_finite() {
+            return None;
+        }
+        let mw = m.matrix_width as f64;
+        let mh = m.matrix_height as f64;
+        let eps = 1e-9;
+        if col_f < -eps || col_f > mw + eps || row_f < -eps || row_f > mh + eps {
+            return None;
+        }
+        let col = (col_f.floor() as i64).clamp(0, (m.matrix_width - 1) as i64) as u64;
+        let row = (row_f.floor() as i64).clamp(0, (m.matrix_height - 1) as i64) as u64;
+        Some((u32::try_from(col).ok()?, u32::try_from(row).ok()?))
+    }
+
+    /// Return an iterator over all `(x, y)` tiles at zoom `z` covering `wgs84_bounds`
+    /// (`[min_lon, min_lat, max_lon, max_lat]`).
+    ///
+    /// Returns `None` if zoom `z` is not defined, the TMS CRS cannot be constructed, or
+    /// `wgs84_bounds` contains non-finite values or invalid latitudes (`min_lat > max_lat` or
+    /// outside `[-90, 90]`). Returns an empty iterator when the bounding box does not intersect
+    /// the tile matrix extent.
+    ///
+    /// Antimeridian-crossing bounding boxes (RFC 7946 `min_lon > max_lon` such as
+    /// `[170.0, -10.0, -170.0, 10.0]`, or unwrapped intervals such as `[170.0, -10.0, 190.0, 10.0]`)
+    /// are split cleanly into eastern and western column spans on global cylindrical/geographic
+    /// grids without yielding tiles in the middle of the globe or duplicates.
+    pub fn tiles_covering_wgs84(
+        &self,
+        wgs84_bounds: [f64; 4],
+        z: u8,
+    ) -> Option<TileRangeIter> {
+        if !wgs84_bounds.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [mut w, s, mut e, n] = wgs84_bounds;
+        if s > n || s < -90.0 || n > 90.0 {
+            return None;
+        }
+        let m = self.matrix(z)?;
+        if m.matrix_width == 0 || m.matrix_height == 0 {
+            return Some(TileRangeIter::empty());
+        }
+        let dst_crs = self.crs_model().ok()?;
+
+        // Normalize wholly-shifted 0..360 or -360..0 regional intervals (e.g. [235, 295]).
+        if w <= e && (e - w) < 360.0 - 1e-9 {
+            if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+                w -= 360.0;
+                e -= 360.0;
+            } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+                w += 360.0;
+                e += 360.0;
+            }
+        }
+
+        let span_x = m.cell_size * (m.tile_width as f64);
+        let span_y = m.cell_size * (m.tile_height as f64);
+        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
+            return None;
+        }
+        let total_w = span_x * (m.matrix_width as f64);
+        let total_h = span_y * (m.matrix_height as f64);
+        let grid_min_x = m.origin_x;
+        let grid_max_x = m.origin_x + total_w;
+        let grid_max_y = m.origin_y;
+        let grid_min_y = m.origin_y - total_h;
+        let max_c = m.matrix_width - 1;
+        let max_r = m.matrix_height - 1;
+
+        let wrap_lon = |l: f64| {
+            if (-180.0..=180.0).contains(&l) {
+                l
+            } else {
+                ((l + 180.0).rem_euclid(360.0)) - 180.0
+            }
+        };
+
+        let project_piece = |pw: f64, pe: f64, ps: f64, pn: f64| -> Option<(u32, u32, u32, u32)> {
+            let (lat_s, lat_n) = if matches!(dst_crs, CrsModel::Epsg3857) {
+                if pn < -cogzilla_proj::WEB_MERCATOR_MAX_LAT
+                    || ps > cogzilla_proj::WEB_MERCATOR_MAX_LAT
+                {
+                    return None;
+                }
+                (
+                    ps.clamp(
+                        -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                        cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    ),
+                    pn.clamp(
+                        -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                        cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    ),
+                )
+            } else {
+                (ps.clamp(-90.0, 90.0), pn.clamp(-90.0, 90.0))
+            };
+            let acc = walk_edge_bounds(1.0, 1.0, 8, f64::INFINITY, |u, v| {
+                let lon = wrap_lon(pw + u * (pe - pw));
+                let lat = lat_s + v * (lat_n - lat_s);
+                Some(dst_crs.from_lonlat_deg(lon, lat))
+            });
+            if !acc.is_valid() {
+                return None;
+            }
+            let [min_x, min_y, max_x, max_y] = acc.bounds();
+            let eps = 1e-9;
+            if max_x < grid_min_x - eps
+                || min_x > grid_max_x + eps
+                || max_y < grid_min_y - eps
+                || min_y > grid_max_y + eps
+            {
+                return None;
+            }
+            let c0 = ((min_x - m.origin_x) / span_x)
+                .floor()
+                .clamp(0.0, max_c as f64) as u64;
+            let c1_raw = if (max_x - min_x).abs() <= 1e-12 {
+                ((max_x - m.origin_x) / span_x).floor()
+            } else {
+                (((max_x - m.origin_x) / span_x) - 1e-9).floor()
+            };
+            let c1 = c1_raw.clamp(c0 as f64, max_c as f64) as u64;
+            let r0 = ((m.origin_y - max_y) / span_y)
+                .floor()
+                .clamp(0.0, max_r as f64) as u64;
+            let r1_raw = if (max_y - min_y).abs() <= 1e-12 {
+                ((m.origin_y - min_y) / span_y).floor()
+            } else {
+                (((m.origin_y - min_y) / span_y) - 1e-9).floor()
+            };
+            let r1 = r1_raw.clamp(r0 as f64, max_r as f64) as u64;
+            Some((
+                u32::try_from(c0).ok()?,
+                u32::try_from(c1).ok()?,
+                u32::try_from(r0).ok()?,
+                u32::try_from(r1).ok()?,
+            ))
+        };
+
+        let is_global_cylindrical = dst_crs.is_geographic()
+            || dst_crs.is_web_mercator()
+            || matches!(dst_crs, CrsModel::WorldMercator);
+
+        if is_global_cylindrical {
+            if w <= e && (e - w) >= 360.0 - 1e-9 {
+                return Some(match project_piece(-180.0, 180.0, s, n) {
+                    Some((c0, c1, r0, r1)) => TileRangeIter::from_spans((c0, c1), None, r0, r1),
+                    None => TileRangeIter::empty(),
+                });
+            }
+            let crosses_am = w > e || e > 180.0 + 1e-9 || w < -180.0 - 1e-9;
+            if crosses_am {
+                let w_norm = wrap_lon(w);
+                let e_norm = wrap_lon(e);
+                let east = project_piece(w_norm, 180.0, s, n);
+                let west = project_piece(-180.0, e_norm, s, n);
+                return Some(match (west, east) {
+                    (Some((wc0, wc1, wr0, wr1)), Some((ec0, ec1, er0, er1))) => {
+                        let r0 = wr0.min(er0);
+                        let r1 = wr1.max(er1);
+                        if wc1.saturating_add(1) >= ec0 {
+                            TileRangeIter::from_spans((wc0.min(ec0), wc1.max(ec1)), None, r0, r1)
+                        } else {
+                            TileRangeIter::from_spans((wc0, wc1), Some((ec0, ec1)), r0, r1)
+                        }
+                    }
+                    (Some((c0, c1, r0, r1)), None) | (None, Some((c0, c1, r0, r1))) => {
+                        TileRangeIter::from_spans((c0, c1), None, r0, r1)
+                    }
+                    (None, None) => TileRangeIter::empty(),
+                });
+            }
+        }
+
+        let (w_eff, e_eff) = if w > e { (w, e + 360.0) } else { (w, e) };
+        Some(match project_piece(w_eff, e_eff, s, n) {
+            Some((c0, c1, r0, r1)) => TileRangeIter::from_spans((c0, c1), None, r0, r1),
+            None => TileRangeIter::empty(),
+        })
+    }
+
+    /// Compute `(min_col, max_col, min_row, max_row)` tile index limits for `wgs84_bounds`
+    /// `[min_lon, min_lat, max_lon, max_lat]` at a given tile matrix, clamped to the matrix grid.
+    pub fn tile_limits_for_wgs84_bounds(
+        &self,
+        m: &TileMatrixDef,
+        wgs84_bounds: [f64; 4],
+    ) -> (u64, u64, u64, u64) {
+        let max_c = m.matrix_width.saturating_sub(1);
+        let max_r = m.matrix_height.saturating_sub(1);
+        let Ok(dst_crs) = self.crs_model() else {
+            return (0, max_c, 0, max_r);
+        };
+        let [mut w, s, mut e, n] = wgs84_bounds;
+        // Normalize wholly-shifted 0..360 or -360..0 regional intervals (e.g. CONUS [235, 295])
+        // before checking for antimeridian crossing.
+        if w <= e && (e - w) < 360.0 - 1e-9 {
+            if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+                w -= 360.0;
+                e -= 360.0;
+            } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+                w += 360.0;
+                e += 360.0;
+            }
+        }
+        let (w_eff, e_eff, crosses_am) = if w > e {
+            (w, e + 360.0, true)
+        } else if e > 180.0 + 1e-9 || w < -180.0 - 1e-9 {
+            (w, e, true)
+        } else {
+            (w, e, false)
+        };
+        let wrap_lon = |l: f64| {
+            if (-180.0..=180.0).contains(&l) {
+                l
+            } else {
+                ((l + 180.0).rem_euclid(360.0)) - 180.0
+            }
+        };
+        let clamp_lat = |lat: f64| -> f64 {
+            if matches!(dst_crs, CrsModel::Epsg3857) {
+                lat.clamp(-cogzilla_proj::WEB_MERCATOR_MAX_LAT, cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+            } else {
+                lat.clamp(-90.0, 90.0)
+            }
+        };
+        let acc = walk_edge_bounds(1.0, 1.0, 8, f64::INFINITY, |u, v| {
+            let lon = wrap_lon(w_eff + u * (e_eff - w_eff));
+            let lat = clamp_lat(s + v * (n - s));
+            Some(dst_crs.from_lonlat_deg(lon, lat))
+        });
+        if !acc.is_valid() {
+            return (0, max_c, 0, max_r);
+        }
+        let [min_x, min_y, max_x, max_y] = acc.bounds();
+        let span_x = (m.cell_size * (m.tile_width as f64)).max(1e-12);
+        let span_y = (m.cell_size * (m.tile_height as f64)).max(1e-12);
+        let (c0, c1) = if crosses_am
+            && (dst_crs.is_geographic()
+                || dst_crs.is_web_mercator()
+                || matches!(dst_crs, CrsModel::WorldMercator))
+        {
+            (0, max_c)
+        } else {
+            let c0 = ((min_x - m.origin_x) / span_x)
+                .floor()
+                .clamp(0.0, max_c as f64) as u64;
+            let c1 = (((max_x - m.origin_x) / span_x) - 1e-9)
+                .floor()
+                .clamp(c0 as f64, max_c as f64) as u64;
+            (c0, c1)
+        };
+        let r0 = ((m.origin_y - max_y) / span_y)
+            .floor()
+            .clamp(0.0, max_r as f64) as u64;
+        let r1 = (((m.origin_y - min_y) / span_y) - 1e-9)
+            .floor()
+            .clamp(r0 as f64, max_r as f64) as u64;
+        (c0, c1, r0, r1)
+    }
+
+    /// Compute `(minzoom, maxzoom)` for a COG in this TileMatrixSet.
+    pub fn zoom_range_for_cog(
+        &self,
+        src_crs: &CrsModel,
+        pixel_to_crs: &Affine2D,
+        width: u32,
+        height: u32,
+        ov_factor: f64,
+    ) -> (u8, u8) {
+        if self.id == "WebMercatorQuad" {
+            return src_crs.web_mercator_zoom_range(pixel_to_crs, width, height, ov_factor);
+        }
+        if self.id == "WorldCRS84Quad" || self.id == "WGS1984Quad" {
+            return src_crs.world_crs84_zoom_range(pixel_to_crs, width, height, ov_factor);
+        }
+        let Ok(dst_crs) = self.crs_model() else {
+            return (0, 22);
+        };
+        let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
+        let (x1, y1) = pixel_to_crs.forward(width as f64, height as f64);
+        let (lo0, la0) = src_crs.to_lonlat_deg(x0, y0);
+        let (lo1, la1) = src_crs.to_lonlat_deg(x1, y1);
+        let (dx0, dy0) = dst_crs.from_lonlat_deg(lo0, la0);
+        let (dx1, dy1) = dst_crs.from_lonlat_deg(lo1, la1);
+        let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
+        let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
+        let (first_z, last_z) = self
+            .matrices
+            .iter()
+            .filter_map(|m| m.id.parse::<u8>().ok())
+            .fold((u8::MAX, 0u8), |(lo, hi), z| (lo.min(z), hi.max(z)));
+        let (first_z, last_z) = if first_z <= last_z {
+            (first_z, last_z)
+        } else {
+            (0, 0)
+        };
+        let res = if diag_dst.is_finite() && diag_dst > 0.0 {
+            diag_dst / diag_src
+        } else {
+            return (first_z, last_z.min(12).max(first_z));
+        };
+        let mut max_z = first_z;
+        for m in self.matrices {
+            if let Ok(z) = m.id.parse::<u8>() {
+                max_z = z;
+                if m.cell_size <= res * 1.1 {
+                    break;
+                }
+            }
+        }
+        let min_res = res * ov_factor.max(1.0);
+        let mut min_z = first_z;
+        for m in self.matrices {
+            if let Ok(z) = m.id.parse::<u8>()
+                && m.cell_size >= min_res {
+                    min_z = z;
+                }
+        }
+        (min_z.clamp(first_z, max_z), max_z)
+    }
+
+    pub fn to_ogc_json(&self) -> serde_json::Value {
+        let matrices: Vec<serde_json::Value> = self
+            .matrices
+            .iter()
+            .map(|m| {
+                let origin = if self.invert_axis {
+                    [m.origin_y, m.origin_x]
+                } else {
+                    [m.origin_x, m.origin_y]
+                };
+                serde_json::json!({
+                    "id": m.id,
+                    "scaleDenominator": m.scale_denominator,
+                    "cellSize": m.cell_size,
+                    "cornerOfOrigin": "topLeft",
+                    "pointOfOrigin": origin,
+                    "tileWidth": m.tile_width,
+                    "tileHeight": m.tile_height,
+                    "matrixWidth": m.matrix_width,
+                    "matrixHeight": m.matrix_height,
+                })
+            })
+            .collect();
+        let wkss = match self.id {
+            "WebMercatorQuad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
+            "WorldCRS84Quad" => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleCRS84Quad",
+            "WorldMercatorWGS84Quad" => "http://www.opengis.net/def/wkss/OGC/1.0/WorldMercatorWGS84",
+            _ => "http://www.opengis.net/def/wkss/OGC/1.0/GoogleMapsCompatible",
+        };
+        serde_json::json!({
+            "id": self.id,
+            "title": self.title,
+            "uri": format!("http://www.opengis.net/def/tilematrixset/OGC/1.0/{}", self.id),
+            "wellKnownScaleSet": wkss,
+            "crs": self.crs_uri,
+            "orderedAxes": self.ordered_axes,
+            "tileMatrices": matrices,
+        })
+    }
+}
+
+pub fn list_all_tms_json(host: &str) -> serde_json::Value {
+    let origin = if host.starts_with("http://") || host.starts_with("https://") {
+        host.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", host.trim_end_matches('/'))
+    };
+    let sets: Vec<serde_json::Value> = ALL_TMS
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "title": t.title,
+                "links": [{
+                    "href": format!("{origin}/tileMatrixSets/{}", t.id),
+                    "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
+                    "type": "application/json",
+                }]
+            })
+        })
+        .collect();
+    serde_json::json!({ "tileMatrixSets": sets })
+}
+
+pub fn get_tms_def_json(id: &str) -> Result<serde_json::Value, TmsError> {
+    lookup_tms(id)
+        .map(TmsDef::to_ogc_json)
+        .ok_or_else(|| TmsError::UnknownTileMatrixSet(id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_13_tms_are_registered_and_have_valid_crs() {
+        assert_eq!(ALL_TMS.len(), 13);
+        for tms in ALL_TMS {
+            assert!(lookup_tms(tms.id).is_some(), "missing {}", tms.id);
+            assert!(
+                tms.crs_model().is_ok(),
+                "failed to build CrsModel for {} (EPSG:{})",
+                tms.id,
+                tms.epsg
+            );
+            let json = get_tms_def_json(tms.id).unwrap();
+            assert_eq!(json["id"], tms.id);
+        }
+        assert!(matches!(
+            get_tms_def_json("NoSuchTms"),
+            Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "NoSuchTms"
+        ));
+    }
+
+    #[test]
+    fn list_all_tms_json_contains_13_entries() {
+        let val = list_all_tms_json("example.com");
+        let arr = val["tileMatrixSets"].as_array().unwrap();
+        assert_eq!(arr.len(), 13);
+    }
+
+    #[test]
+    fn tile_limits_handle_antimeridian_bounds() {
+        let tms = lookup_tms("WorldCRS84Quad").unwrap();
+        let m1 = tms.matrix(1).unwrap();
+        // RFC 7946 w > e crossing antimeridian
+        let (c0, c1, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -10.0, -170.0, 10.0]);
+        assert_eq!((c0, c1), (0, m1.matrix_width - 1));
+        // Unwrapped e > 180 crossing antimeridian
+        let (c0b, c1b, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -20.0, 190.0, 0.0]);
+        assert_eq!((c0b, c1b), (0, m1.matrix_width - 1));
+    }
+
+    #[test]
+    fn tile_bounds_rejects_zero_tile_size_and_non_finite_buffer() {
+        let tms = lookup_tms_or_err("WebMercatorQuad").unwrap();
+        assert_eq!(tms.tile_bounds(4, 3, 5, 64.0, 0), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, 0.0, 0), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, f32::NAN, 256), None);
+        assert_eq!(tms.tile_bounds(4, 3, 5, f32::INFINITY, 256), None);
+        assert!(tms.tile_bounds(4, 3, 5, 64.0, 256).is_some());
+    }
+
+    #[test]
+    fn lookup_tms_or_err_returns_typed_error_for_unknown_id() {
+        let wm = lookup_tms_or_err("WebMercatorQuad").unwrap();
+        assert_eq!(wm.epsg, 3857);
+        assert!(matches!(
+            lookup_tms_or_err("DoesNotExist"),
+            Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "DoesNotExist"
+        ));
+    }
+
+    #[test]
+    fn matrix_lookup_matches_string_scan_across_all_tms_and_out_of_range_zooms() {
+        for tms in ALL_TMS {
+            for z in 0u8..=30 {
+                let expected = tms.matrices.iter().find(|m| m.id == z.to_string());
+                let got = tms.matrix(z);
+                assert_eq!(
+                    got.map(|m| m.id),
+                    expected.map(|m| m.id),
+                    "TMS {} zoom {z} mismatch",
+                    tms.id
+                );
+                assert_eq!(
+                    tms.matrix_by_id(&z.to_string()).map(|m| m.id),
+                    expected.map(|m| m.id),
+                    "TMS {} matrix_by_id({z}) mismatch",
+                    tms.id
+                );
+            }
+            for z in [31u8, 32, 33, 64, 255] {
+                assert!(
+                    tms.matrix(z).is_none(),
+                    "TMS {} expected None for out-of-range zoom {z}",
+                    tms.id
+                );
+            }
+        }
+        // Negative IDs in CDB1GlobalGrid still resolve via matrix_by_id.
+        let cdb = lookup_tms("CDB1GlobalGrid").unwrap();
+        assert_eq!(cdb.matrix_by_id("-10").map(|m| m.id), Some("-10"));
+        assert_eq!(cdb.matrix_by_id("01").map(|m| m.id), None);
+        // UTM31WGS84Quad starts at zoom 1 (no zoom 0).
+        let utm31 = lookup_tms("UTM31WGS84Quad").unwrap();
+        assert!(utm31.matrix(0).is_none());
+        assert_eq!(utm31.matrix(1).map(|m| m.id), Some("1"));
+
+        // Custom TMS with zoom > 32 and non-numeric ID exercises fallback paths.
+        const CUSTOM_MATRICES: &[TileMatrixDef] = &[
+            TileMatrixDef {
+                id: "custom-a",
+                scale_denominator: 1.0,
+                cell_size: 1.0,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                tile_width: 256,
+                tile_height: 256,
+                matrix_width: 1,
+                matrix_height: 1,
+            },
+            TileMatrixDef {
+                id: "35",
+                scale_denominator: 0.5,
+                cell_size: 0.5,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                tile_width: 256,
+                tile_height: 256,
+                matrix_width: 2,
+                matrix_height: 2,
+            },
+        ];
+        const CUSTOM_TMS: TmsDef = TmsDef::new(
+            "Custom",
+            "Custom",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+            3857,
+            ["X", "Y"],
+            false,
+            CUSTOM_MATRICES,
+        );
+        assert_eq!(CUSTOM_TMS.matrix(35).map(|m| m.id), Some("35"));
+        assert!(CUSTOM_TMS.matrix(34).is_none());
+        assert_eq!(CUSTOM_TMS.matrix_by_id("custom-a").map(|m| m.id), Some("custom-a"));
+    }
+
+    #[test]
+    fn tile_origin_span_computes_unbuffered_bounds_and_rejects_oob() {
+        let wm = lookup_tms("WebMercatorQuad").unwrap();
+        let m4 = wm.matrix(4).unwrap();
+        let (ox, oy, sx, sy) = tile_origin_span(m4, 3, 5).unwrap();
+        let [min_x, min_y, max_x, max_y] = wm.tile_bounds_for_matrix(m4, 3, 5, 0.0, 256).unwrap();
+        assert!((ox - min_x).abs() < 1e-9);
+        assert!((oy - max_y).abs() < 1e-9);
+        assert!(((ox + sx) - max_x).abs() < 1e-9);
+        assert!(((oy - sy) - min_y).abs() < 1e-9);
+
+        // Out-of-bounds coordinates rejected
+        assert_eq!(tile_origin_span(m4, 16, 0), None);
+        assert_eq!(tile_origin_span(m4, 0, 16), None);
+    }
+
+    #[test]
+    fn tms_by_id_resolves_known_and_rejects_unknown() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+        assert_eq!(wm.id, "WebMercatorQuad");
+        assert_eq!(wm.epsg, 3857);
+        let crs84 = TmsDef::by_id("WorldCRS84Quad").unwrap();
+        assert_eq!(crs84.epsg, 4326);
+        assert!(matches!(
+            TmsDef::by_id("UnknownGrid"),
+            Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "UnknownGrid"
+        ));
+    }
+
+    #[test]
+    fn tile_at_maps_wgs84_and_rejects_out_of_domain_and_non_finite() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+        // z=0 single tile
+        assert_eq!(wm.tile_at(0.0, 0.0, 0), Some((0, 0)));
+        assert_eq!(wm.tile_at(-180.0, 85.0, 0), Some((0, 0)));
+        assert_eq!(wm.tile_at(180.0, -85.0, 0), Some((0, 0)));
+        // z=1 quadrants
+        assert_eq!(wm.tile_at(-90.0, 45.0, 1), Some((0, 0)));
+        assert_eq!(wm.tile_at(90.0, 45.0, 1), Some((1, 0)));
+        assert_eq!(wm.tile_at(-90.0, -45.0, 1), Some((0, 1)));
+        assert_eq!(wm.tile_at(90.0, -45.0, 1), Some((1, 1)));
+        // San Francisco at z=4
+        assert_eq!(wm.tile_at(-122.4194, 37.7749, 4), Some((2, 6)));
+        // Beyond Web Mercator latitude limit
+        assert_eq!(wm.tile_at(0.0, 89.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, -89.0, 2), None);
+        // Invalid WGS84 coords, non-finite, unknown zoom
+        assert_eq!(wm.tile_at(181.0, 0.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, 91.0, 2), None);
+        assert_eq!(wm.tile_at(f64::NAN, 0.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, f64::INFINITY, 2), None);
+        assert_eq!(wm.tile_at(0.0, 0.0, 30), None);
+
+        // WorldCRS84Quad (2x1 at z=0)
+        let crs84 = TmsDef::by_id("WorldCRS84Quad").unwrap();
+        assert_eq!(crs84.tile_at(-90.0, 0.0, 0), Some((0, 0)));
+        assert_eq!(crs84.tile_at(90.0, 0.0, 0), Some((1, 0)));
+        assert_eq!(crs84.tile_at(180.0, -90.0, 0), Some((1, 0)));
+
+        // Regional TMS: UTM31WGS84Quad has no z=0 and rejects points far outside zone 31
+        let utm31 = TmsDef::by_id("UTM31WGS84Quad").unwrap();
+        assert_eq!(utm31.tile_at(3.0, 45.0, 0), None);
+        assert!(utm31.tile_at(3.0, 45.0, 1).is_some());
+        assert_eq!(utm31.tile_at(-120.0, 0.0, 1), None);
+    }
+
+    #[test]
+    fn tiles_covering_wgs84_handles_normal_antimeridian_and_edge_cases() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+
+        // Normal bbox around null island at z=2 (4x4): touches (1,1), (2,1), (1,2), (2,2)
+        let iter = wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 2).unwrap();
+        assert_eq!(iter.size_hint(), (4, Some(4)));
+        let tiles: Vec<(u32, u32)> = iter.collect();
+        assert_eq!(tiles, vec![(1, 1), (2, 1), (1, 2), (2, 2)]);
+
+        // Antimeridian crossing (RFC 7946 w > e) at z=4 (16x16):
+        // Should ONLY yield columns 0 and 15 across rows 7..=8 (4 tiles, not 32!)
+        let am_iter = wm.tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 4).unwrap();
+        assert_eq!(am_iter.size_hint(), (4, Some(4)));
+        let am_tiles: Vec<(u32, u32)> = am_iter.collect();
+        assert_eq!(am_tiles, vec![(0, 7), (15, 7), (0, 8), (15, 8)]);
+
+        // Unwrapped antimeridian crossing [170, -10, 190, 10] produces identical tiles
+        let am_unwrapped: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, 190.0, 10.0], 4)
+            .unwrap()
+            .collect();
+        assert_eq!(am_unwrapped, am_tiles);
+
+        // Antimeridian crossing at z=0 and z=1 merges touching/overlapping spans without duplicates
+        let z0_tiles: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 0)
+            .unwrap()
+            .collect();
+        assert_eq!(z0_tiles, vec![(0, 0)]);
+
+        let z1_tiles: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 1)
+            .unwrap()
+            .collect();
+        assert_eq!(z1_tiles, vec![(0, 0), (1, 0), (0, 1), (1, 1)]);
+
+        // Entirely above Web Mercator max latitude yields empty iterator
+        let polar_empty: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([-10.0, 86.0, 10.0, 89.0], 2)
+            .unwrap()
+            .collect();
+        assert!(polar_empty.is_empty());
+
+        // Unknown zoom, inverted latitude, or NaN returns None
+        assert!(wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 30).is_none());
+        assert!(wm.tiles_covering_wgs84([-10.0, 20.0, 10.0, 10.0], 2).is_none());
+        assert!(wm.tiles_covering_wgs84([f64::NAN, -10.0, 10.0, 10.0], 2).is_none());
+    }
+}
+

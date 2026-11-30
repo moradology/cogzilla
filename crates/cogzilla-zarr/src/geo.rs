@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use cogzilla_proj::CrsModel;
-use cogzilla_proj::{geodesic_inverse, normalize_geographic_lon};
+use cogzilla_proj::{CrsModel, LonDomain, geodesic_inverse, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
@@ -267,56 +265,44 @@ impl ZarrGeo {
         }
     }
 
-    /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
-    pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
+    /// Canonical longitude domain (`0..360` wrap, `[-360..0]` wrap, and `#862` global half-cell
+    /// antimeridian clamp) for this Zarr grid.
+    #[inline]
+    pub fn lon_domain(&self) -> LonDomain {
         match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.geographic_0_360_min_lon(aff, self.width),
+            ZarrGrid::Regular(aff) => self.crs.model.lon_domain(aff, self.width),
             ZarrGrid::Rectilinear1D(rect) => {
-                if !self.crs.model.is_geographic() {
-                    return None;
+                if !self.crs.model.is_geographic()
+                    && !matches!(self.crs.model.unshifted(), CrsModel::RotatedPole(_))
+                {
+                    return LonDomain::NONE;
                 }
-                let lo = rect.x.min_val;
-                let hi = rect.x.max_val;
-                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
-                (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+                LonDomain::from_bounds(rect.x.min_val, rect.x.max_val, self.width)
             }
-            ZarrGrid::Curvilinear2D(_) => None,
+            ZarrGrid::Curvilinear2D(_) => LonDomain::NONE,
         }
+    }
+
+    /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
+    #[inline]
+    pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
+        self.lon_domain().wrap_lo
     }
 
     /// Returns `Some(max_lon)` when this is a Geographic 1-D grid in negative `[-360..0]` domain.
+    #[inline]
     pub fn geographic_neg_180_max_lon(&self) -> Option<f64> {
-        match &self.grid {
-            ZarrGrid::Regular(aff) => self.crs.model.geographic_neg_180_max_lon(aff, self.width),
-            ZarrGrid::Rectilinear1D(rect) => {
-                if !self.crs.model.is_geographic() {
-                    return None;
-                }
-                let lo = rect.x.min_val;
-                let hi = rect.x.max_val;
-                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
-                (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi)
-            }
-            ZarrGrid::Curvilinear2D(_) => None,
-        }
+        self.lon_domain().wrap_hi
     }
 
     /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)`, wrapping `0..360` or
-    /// `-180..0` geographic longitudes automatically when needed.
+    /// `-180..0` geographic longitudes (and applying the `#862` global half-cell clamp) when needed.
     #[inline]
-    pub fn crs_to_pixel(&self, mut sx: f64, sy: f64) -> Option<(f64, f64)> {
+    pub fn crs_to_pixel(&self, sx: f64, sy: f64) -> Option<(f64, f64)> {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        if let Some(min_lon) = self.geographic_0_360_min_lon()
-            && sx < min_lon
-        {
-            sx += 360.0;
-        } else if let Some(max_lon) = self.geographic_neg_180_max_lon()
-            && sx > max_lon
-        {
-            sx -= 360.0;
-        }
+        let sx = self.lon_domain().wrap_lon_into_domain(sx);
         self.crs_to_pixel_unwrapped(sx, sy)
     }
 
@@ -361,7 +347,7 @@ impl ZarrGeo {
         if let ZarrGrid::Curvilinear2D(curv) = &self.grid {
             return curv.covering_pixel_bounds_for_crs_bbox(min_x, min_y, max_x, max_y);
         }
-        if let Some(lo) = self.geographic_0_360_min_lon()
+        if let Some(lo) = self.lon_domain().wrap_lo
             && min_x < lo
             && max_x >= lo
         {
@@ -505,7 +491,12 @@ impl ZarrGeo {
         visit_edge((0..=steps).map(|i| (0.0, i as f64 / steps as f64 * h)).collect());
         visit_edge((0..=steps).map(|i| (w, i as f64 / steps as f64 * h)).collect());
         if !min_lon.is_finite() || !min_lat.is_finite() {
-            return [-180.0, -85.05112878, 180.0, 85.05112878];
+            return [
+                -180.0,
+                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                180.0,
+                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            ];
         }
         if crosses_am {
             min_lon = -180.0;
@@ -554,8 +545,10 @@ pub async fn resolve_geo_with_caps(
     })?;
 
     if y_meta.rank() == 1 && x_meta.rank() == 1 {
-        let y_vals = read_coord_1d(store, &group.child_prefix(&y_name), y_meta).await?;
-        let x_vals = read_coord_1d(store, &group.child_prefix(&x_name), x_meta).await?;
+        let y_vals =
+            read_coord_1d_with_caps(store, &group.child_prefix(&y_name), y_meta, caps).await?;
+        let x_vals =
+            read_coord_1d_with_caps(store, &group.child_prefix(&x_name), x_meta, caps).await?;
 
         if y_vals.len() != h {
             return Err(ZarrError::IrregularGrid {
@@ -875,48 +868,91 @@ fn check_regular_axis_with_dtype(
     Ok(step)
 }
 
-/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
-#[derive(Debug, Clone, PartialEq)]
-pub enum CoordValues {
-    Numeric(Vec<f64>),
-    String(Vec<String>),
-}
+pub use crate::sel::CoordValues;
 
-impl CoordValues {
-    pub fn len(&self) -> usize {
-        match self {
-            CoordValues::Numeric(v) => v.len(),
-            CoordValues::String(v) => v.len(),
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Read all chunks of a 1-D Zarr coordinate array (numeric or string).
+/// Read all chunks of a 1-D Zarr coordinate array (numeric or string) using default caps.
 pub async fn read_coord_1d_values(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
+) -> Result<CoordValues, ZarrError> {
+    read_coord_1d_values_with_caps(store, array_prefix, meta, &ZarrCaps::default()).await
+}
+
+/// Read all chunks of a 1-D Zarr coordinate array (numeric or string), enforcing `caps`
+/// (`max_chunks_per_request` and `max_curvilinear_coord_bytes`) before allocating or fetching.
+pub async fn read_coord_1d_values_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    caps: &ZarrCaps,
 ) -> Result<CoordValues, ZarrError> {
     if meta.rank() != 1 {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected 1D coordinate array, got rank {}", meta.rank()),
         });
     }
-    let len = meta.shape[0] as usize;
-    let c = meta.chunk_shape[0] as usize;
-    if c == 0 {
+    let len_u64 = meta.shape[0];
+    let chunk_u64 = meta.chunk_shape[0];
+    if chunk_u64 == 0 {
         return Err(ZarrError::InvalidSelection {
             detail: "1D coordinate array has chunk_shape 0".into(),
         });
     }
-    let n_chunks = len.div_ceil(c);
+    let n_chunks_u64 = len_u64.div_ceil(chunk_u64);
+    if n_chunks_u64 > caps.max_chunks_per_request as u64 {
+        return Err(ZarrError::CapExceeded {
+            kind: "1D coordinate chunks",
+            computed: usize::try_from(n_chunks_u64).unwrap_or(usize::MAX),
+            cap: caps.max_chunks_per_request,
+        });
+    }
+    let bytes_per_elem = if let Some(ref sd) = meta.string_dtype {
+        match sd {
+            crate::StringDtype::FixedBytes(n) => (*n).max(std::mem::size_of::<String>()),
+            crate::StringDtype::FixedUtf32 { len, .. } => {
+                len.saturating_mul(4).max(std::mem::size_of::<String>())
+            }
+            crate::StringDtype::VlenUtf8 => std::mem::size_of::<String>(),
+        }
+    } else {
+        meta.dtype
+            .bytes_per_sample()
+            .max(std::mem::size_of::<f64>())
+    };
+    let len = usize::try_from(len_u64).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate bytes",
+        computed: usize::MAX,
+        cap: caps.max_curvilinear_coord_bytes,
+    })?;
+    let est_bytes = len
+        .checked_mul(bytes_per_elem)
+        .ok_or(ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: usize::MAX,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
+    if est_bytes > caps.max_curvilinear_coord_bytes {
+        return Err(ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        });
+    }
+    let n_chunks = usize::try_from(n_chunks_u64).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate chunks",
+        computed: usize::MAX,
+        cap: caps.max_chunks_per_request,
+    })?;
+    let c = usize::try_from(chunk_u64).unwrap_or(usize::MAX);
     let prefix = array_prefix.trim_matches('/');
     if meta.is_string() {
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
         for ci in 0..n_chunks {
             let rel = meta.chunk_key(&[ci as u64]);
             let full_key = if prefix.is_empty() {
@@ -924,7 +960,7 @@ pub async fn read_coord_1d_values(
             } else {
                 format!("{prefix}/{rel}")
             };
-            let valid_elems = (len - ci * c).min(c);
+            let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
             let Some(raw) = store.get(&full_key).await? else {
                 return Err(ZarrError::MissingChunk {
                     chunk_key: full_key,
@@ -936,7 +972,13 @@ pub async fn read_coord_1d_values(
         return Ok(CoordValues::String(out));
     }
 
-    let mut keys = Vec::with_capacity(n_chunks);
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(n_chunks)
+        .map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate chunks",
+            computed: n_chunks,
+            cap: caps.max_chunks_per_request,
+        })?;
     for ci in 0..n_chunks {
         let rel = meta.chunk_key(&[ci as u64]);
         let full_key = if prefix.is_empty() {
@@ -954,9 +996,14 @@ pub async fn read_coord_1d_values(
     )
     .await?;
 
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate bytes",
+        computed: est_bytes,
+        cap: caps.max_curvilinear_coord_bytes,
+    })?;
     for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
-        let valid_elems = (len - ci * c).min(c);
+        let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
         let Some(raw) = raw_opt else {
             if let Some(fv) = meta.fill_value {
                 out.extend(std::iter::repeat_n(fv, valid_elems));
@@ -972,13 +1019,23 @@ pub async fn read_coord_1d_values(
     Ok(CoordValues::Numeric(out))
 }
 
-/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>`.
+/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>` using default caps.
 pub async fn read_coord_1d(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
 ) -> Result<Vec<f64>, ZarrError> {
-    match read_coord_1d_values(store, array_prefix, meta).await? {
+    read_coord_1d_with_caps(store, array_prefix, meta, &ZarrCaps::default()).await
+}
+
+/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>`, enforcing `caps`.
+pub async fn read_coord_1d_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    caps: &ZarrCaps,
+) -> Result<Vec<f64>, ZarrError> {
+    match read_coord_1d_values_with_caps(store, array_prefix, meta, caps).await? {
         CoordValues::Numeric(v) => Ok(v),
         CoordValues::String(_) => Err(ZarrError::UnsupportedSampleType(meta.dtype_label())),
     }
@@ -1114,43 +1171,43 @@ fn resolve_2d_coord_dims(
 fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut Vec<f64>) {
     match dtype {
         SampleType::Float64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(f64::from_ne_bytes(c.try_into().unwrap()));
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(f64::from_ne_bytes(c));
             }
         }
         SampleType::Float32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(f32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(f32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(i64::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(i64::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint64 => {
-            for c in bytes[..count * 8].chunks_exact(8) {
-                out.push(u64::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 8].as_chunks::<8>().0 {
+                out.push(u64::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(i32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(i32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint32 => {
-            for c in bytes[..count * 4].chunks_exact(4) {
-                out.push(u32::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 4].as_chunks::<4>().0 {
+                out.push(u32::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int16 => {
-            for c in bytes[..count * 2].chunks_exact(2) {
-                out.push(i16::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 2].as_chunks::<2>().0 {
+                out.push(i16::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Uint16 => {
-            for c in bytes[..count * 2].chunks_exact(2) {
-                out.push(u16::from_ne_bytes(c.try_into().unwrap()) as f64);
+            for &c in bytes[..count * 2].as_chunks::<2>().0 {
+                out.push(u16::from_ne_bytes(c) as f64);
             }
         }
         SampleType::Int8 => {
@@ -1731,5 +1788,70 @@ mod tests {
         let (ic, ir) = geo.crs_to_pixel(11.1, 40.8).unwrap();
         let (rlon, rlat) = geo.pixel_to_crs(ic, ir);
         assert!((rlon - 11.1).abs() < 1e-6 && (rlat - 40.8).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
+        let store = crate::MemoryStore::new();
+
+        // 1. Huge 1-D numeric shape in a single chunk -> hits byte cap before allocating.
+        let hostile_bytes_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1_000_000_000_000u64],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        });
+        let meta_bytes = ArrayMeta::from_v3_value(&hostile_bytes_json).unwrap();
+        let err = read_coord_1d_values(&store, "x", &meta_bytes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+            "expected CapExceeded for huge 1D coordinate shape, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
+
+        // 2. Small byte size but too many chunks -> hits max_chunks_per_request before allocating keys.
+        let hostile_chunks_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [10_000u64],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        });
+        let meta_chunks = ArrayMeta::from_v3_value(&hostile_chunks_json).unwrap();
+        let err = read_coord_1d_values(&store, "x", &meta_chunks)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate chunks", .. }),
+            "expected CapExceeded for huge 1D chunk count, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
+
+        // 3. Huge 1-D string shape -> hits byte cap before allocating Vec<String>.
+        let hostile_str_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1_000_000_000_000u64],
+            "data_type": "string",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "vlen-utf8"}]
+        });
+        let meta_str = ArrayMeta::from_v3_value(&hostile_str_json).unwrap();
+        let err = read_coord_1d_values(&store, "labels", &meta_str)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+            "expected CapExceeded for huge 1D string shape, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
     }
 }

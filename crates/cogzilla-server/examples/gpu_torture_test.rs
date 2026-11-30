@@ -19,10 +19,10 @@ use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
-use cogzilla_server::stats::{
-    PolygonMask, StatsOptions, render_wgs84_bbox, render_wgs84_bbox_stats,
-};
-use cogzilla_server::zonal::compute_native_exact_polygon_stats;
+use cogzilla_server::stats::{PolygonMask, StatsOptions};
+use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use cogzilla_tiler::ortho::OrthoOptions;
+use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
 fn build_cog_bytes(w: u32, h: u32, all_nan: bool, seed: f32) -> Vec<u8> {
     let tw: u32 = 512.min(w);
@@ -222,8 +222,7 @@ async fn main() {
         };
 
         for &(ew, eh) in &[(1u32, 1u32), (1, 4096), (4096, 1), (333, 777), (17, 19)] {
-            let b = render_wgs84_bbox(
-                &engine,
+            let b = render_wgs84_bbox_with_ortho(&engine.tiler,
                 &main_cogs,
                 sub_bbox,
                 ew,
@@ -241,13 +240,13 @@ async fn main() {
                 None,
                 false,
                 false,
+                &OrthoOptions::default(),
             )
             .await
             .expect("degenerate bbox JPEG ok");
             assert!(b.starts_with(&[0xff, 0xd8]), "valid JFIF for {ew}x{eh}");
 
-            let j = render_wgs84_bbox_stats(
-                &engine,
+            let j = render_wgs84_bbox_stats_with_ortho(&engine.tiler,
                 &nan_cogs,
                 sub_bbox,
                 ew,
@@ -263,6 +262,7 @@ async fn main() {
                 false,
                 "all_nan",
                 &opts,
+                &OrthoOptions::default(),
             )
             .await
             .expect("all-NaN bbox stats ok");
@@ -274,12 +274,12 @@ async fn main() {
         let big_plane = vec![100.0f32; 2048 * 2048];
         let refs: Vec<&[f32]> = (0..16).map(|_| big_plane.as_slice()).collect();
         let rgb_planes: [&[&[f32]]; 3] = [&refs, &refs, &refs];
-        let oversized = gpu.try_composite_mosaic(&cogzilla_server::gpu_backend::MosaicCompositeRequest {
+        let oversized = gpu.try_composite_mosaic(&cogzilla_tiler::gpu::MosaicCompositeRequest {
             width: 2048,
             height: 2048,
-            input: cogzilla_server::gpu_backend::MosaicCompositeInput::Rgb(&rgb_planes),
+            input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(&rgb_planes),
             method: GpuPixelSelection::Median,
-            output: cogzilla_server::gpu_backend::MosaicCompositeOutput::RgbStyled {
+            output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
                 format: OutputFormat::Jpeg { quality: 85 },
@@ -328,7 +328,8 @@ async fn main() {
                     if w % 2 == 0 {
                         match tokio::time::timeout(
                             Duration::from_millis(1 + (i as u64 % 3)),
-                            eng.render_tile(&cog, &req),
+                            eng.tiler
+                                .render_tile_with_ortho(&cog, &req, &OrthoOptions::default()),
                         )
                         .await
                         {
@@ -341,7 +342,10 @@ async fn main() {
                             }
                         }
                     } else {
-                        eng.render_tile(&cog, &req).await.expect("survivor tile ok");
+                        eng.tiler
+                            .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                            .await
+                            .expect("survivor tile ok");
                         ok_cnt.fetch_add(1, Ordering::Relaxed);
                     }
                     i += 1;
@@ -395,7 +399,10 @@ async fn main() {
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
                     };
-                    eng.render_tile(cog, &req).await.expect("thrash render ok");
+                    eng.tiler
+                        .render_tile_with_ortho(cog, &req, &OrthoOptions::default())
+                        .await
+                        .expect("thrash render ok");
                     total.fetch_add(1, Ordering::Relaxed);
                     i += 1;
                 }
@@ -477,7 +484,10 @@ async fn main() {
                         },
                     };
                     let t0 = Instant::now();
-                    eng.render_tile(&cog, &req).await.expect("flood tile ok");
+                    eng.tiler
+                        .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                        .await
+                        .expect("flood tile ok");
                     lats.push(t0.elapsed().as_secs_f64() * 1e3);
                     i += 1;
                 }
@@ -535,7 +545,10 @@ async fn main() {
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
                     };
-                    eng.render_tile(&cog, &req).await.expect("chaos tile ok");
+                    eng.tiler
+                        .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                        .await
+                        .expect("chaos tile ok");
                     tile_n.fetch_add(1, Ordering::Relaxed);
                     i += 1;
                 }
@@ -550,8 +563,7 @@ async fn main() {
             hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox(
-                        &eng,
+                    let b = render_wgs84_bbox_with_ortho(&eng.tiler,
                         &cogs,
                         sub_bbox,
                         4096,
@@ -569,6 +581,7 @@ async fn main() {
                         None,
                         false,
                         false,
+                        &OrthoOptions::default(),
                     )
                     .await
                     .expect("chaos 4096^2 bbox ok");
@@ -604,8 +617,7 @@ async fn main() {
                     ..StatsOptions::default()
                 };
                 while Instant::now() < deadline {
-                    let j = compute_native_exact_polygon_stats(
-                        &eng, &cog, &crs, &pm, 2048, false, None, &opts,
+                    let j = compute_native_exact_polygon_stats(&eng.tiler, &cog, &crs, &pm, 2048, false, None, &opts,
                     )
                     .await
                     .expect("chaos zonal ok")
@@ -639,14 +651,14 @@ async fn main() {
                             .as_ref()
                             .unwrap()
                             .try_composite_mosaic(
-                                &cogzilla_server::gpu_backend::MosaicCompositeRequest {
+                                &cogzilla_tiler::gpu::MosaicCompositeRequest {
                                     width: 1024,
                                     height: 1024,
-                                    input: cogzilla_server::gpu_backend::MosaicCompositeInput::Rgb(
+                                    input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(
                                         &rgb,
                                     ),
                                     method: GpuPixelSelection::Median,
-                                    output: cogzilla_server::gpu_backend::MosaicCompositeOutput::RgbStyled {
+                                    output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
                                         rescale_min: [0.0; 3],
                                         rescale_max: [255.0; 3],
                                         format: OutputFormat::Jpeg { quality: 85 },
@@ -654,7 +666,7 @@ async fn main() {
                                     },
                                 },
                             )
-                            .and_then(cogzilla_server::gpu_backend::MosaicCompositeResult::into_bytes)
+                            .and_then(cogzilla_tiler::gpu::MosaicCompositeResult::into_bytes)
                         {
                             assert!(jpg.starts_with(&[0xff, 0xd8]));
                             true
@@ -716,7 +728,10 @@ async fn main() {
                         unscale: false,
                     };
                     let t0 = Instant::now();
-                    eng.render_tile(&cog, &req).await.expect("1024-flood tile ok");
+                    eng.tiler
+                        .render_tile_with_ortho(&cog, &req, &OrthoOptions::default())
+                        .await
+                        .expect("1024-flood tile ok");
                     lats.push(t0.elapsed().as_secs_f64() * 1e3);
                     i += 1;
                 }
@@ -731,8 +746,7 @@ async fn main() {
             big_hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox(
-                        &eng,
+                    let b = render_wgs84_bbox_with_ortho(&eng.tiler,
                         &cogs,
                         sub_bbox,
                         4096,
@@ -750,6 +764,7 @@ async fn main() {
                         None,
                         false,
                         false,
+                        &OrthoOptions::default(),
                     )
                     .await
                     .expect("8x 4096^2 bbox ok");

@@ -45,6 +45,7 @@ impl CompactType {
 }
 
 /// Bounds-checked slice cursor for Thrift `TCompactProtocol`.
+#[derive(Debug)]
 pub struct CompactReader<'a> {
     buf: &'a [u8],
     pos: usize,
@@ -93,17 +94,15 @@ impl<'a> CompactReader<'a> {
     }
 
     pub fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
-        let mut out = 0u64;
-        let mut shift = 0u32;
-        for _ in 0..10 {
-            let b = self.read_u8()?;
-            out |= ((b & 0x7f) as u64) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(out);
+        cogzilla_codec::decode_varint_u64(self.buf, &mut self.pos).map_err(|e| match e {
+            cogzilla_codec::VarintError::UnexpectedEof => {
+                ParquetError::Thrift(format!("unexpected EOF reading varint at offset {}", self.pos))
             }
-            shift += 7;
-        }
-        Err(ParquetError::Thrift("varint overflows u64".into()))
+            cogzilla_codec::VarintError::Overflow => {
+                ParquetError::Thrift("varint overflows u64".into())
+            }
+            other => ParquetError::Thrift(format!("invalid varint at offset {}: {other:?}", self.pos)),
+        })
     }
 
     #[inline]
@@ -133,7 +132,10 @@ impl<'a> CompactReader<'a> {
     #[inline]
     pub fn read_f64(&mut self) -> Result<f64, ParquetError> {
         let raw = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes(raw.try_into().unwrap()))
+        let arr: [u8; 8] = raw
+            .try_into()
+            .map_err(|_| ParquetError::Thrift("unexpected EOF reading f64".into()))?;
+        Ok(f64::from_le_bytes(arr))
     }
 
     pub fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
@@ -258,6 +260,7 @@ impl<'a> CompactReader<'a> {
 /// Minimal `TCompactProtocol` writer used across workspace unit tests for building spec-compliant
 /// Parquet test fixtures without external `arrow`/`parquet` dependencies.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct CompactWriter {
     pub buf: Vec<u8>,
 }
@@ -273,18 +276,8 @@ impl CompactWriter {
         Self { buf: Vec::new() }
     }
 
-    pub fn write_varint_u64(&mut self, mut v: u64) {
-        loop {
-            let mut b = (v & 0x7f) as u8;
-            v >>= 7;
-            if v != 0 {
-                b |= 0x80;
-            }
-            self.buf.push(b);
-            if v == 0 {
-                break;
-            }
-        }
+    pub fn write_varint_u64(&mut self, v: u64) {
+        cogzilla_codec::encode_varint_u64(v, &mut self.buf);
     }
 
     pub fn write_field_hdr(&mut self, last_id: &mut i16, id: i16, wire: CompactType) {

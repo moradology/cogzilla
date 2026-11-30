@@ -2,23 +2,31 @@
 name = "cogzilla-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "High-performance HTTP/2 dynamic COG, Zarr, and STAC tile server powered by cogzilla-tiler"
 
 [features]
 default = ["gpu", "pgstac"]
-gpu = ["dep:cogzilla-gpu"]
+gpu = ["dep:cogzilla-gpu", "cogzilla-tiler/gpu"]
 pgstac = ["dep:cogzilla-pgstac"]
 
 [dependencies]
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-codec = { path = "../cogzilla-codec" }
 cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-catalog = { path = "../cogzilla-catalog" }
 cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
 cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
 thiserror.workspace = true
@@ -51,6 +59,8 @@ name = "pgstac_api"
 required-features = ["pgstac"]
 
 [dev-dependencies]
+cogzilla-catalog = { path = "../cogzilla-catalog", features = ["test-fixtures"] }
+cogzilla-io = { path = "../cogzilla-io", features = ["test-util"] }
 libdeflater.workspace = true
 tokio-postgres.workspace = true
 zune-jpeg.workspace = true

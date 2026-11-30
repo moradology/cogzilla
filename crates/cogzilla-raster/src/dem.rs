@@ -59,6 +59,24 @@ impl CurvatureKind {
     }
 }
 
+impl std::fmt::Display for CurvatureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CurvatureKind {
+    type Err = crate::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            crate::ParseEnumError(format!(
+                "unknown curvature kind '{s}' (expected one of: mean, profile, planform, tangential, gaussian)"
+            ))
+        })
+    }
+}
+
 /// Topographic Openness measure evaluated across horizon rays (Yokoyama et al. 2002).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OpennessKind {
@@ -96,6 +114,24 @@ impl OpennessKind {
             Self::Positive => 0,
             Self::Negative => 1,
         }
+    }
+}
+
+impl std::fmt::Display for OpennessKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for OpennessKind {
+    type Err = crate::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_opt(s).ok_or_else(|| {
+            crate::ParseEnumError(format!(
+                "unknown openness kind '{s}' (expected one of: positive, negative)"
+            ))
+        })
     }
 }
 
