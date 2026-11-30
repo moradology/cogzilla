@@ -828,10 +828,10 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
     } else {
         let (v00, v10, v01, v11) = if x0 >= 0
             && y0 >= 0
-            && x0 + 1 < src.ifd_w
-            && y0 + 1 < src.ifd_h
-            && src.nodata_override.is_none()
-            && src.scale_offset.is_none()
+            && x0 + 1 < src.ifd_w()
+            && y0 + 1 < src.ifd_h()
+            && src.nodata_override().is_none()
+            && src.scale_offset().is_none()
         {
             src.sample_quad_inbounds(x0 as u32, y0 as u32)
         } else {
@@ -848,8 +848,8 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
         let w01 = (1.0 - fx) * fy;
         let w11 = fx * fy;
 
-        let w_lim = src.ifd_w;
-        let h_lim = src.ifd_h;
+        let w_lim = src.ifd_w();
+        let h_lim = src.ifd_h();
         let in0x = x0 >= 0 && x0 < w_lim;
         let in1x = x0 + 1 >= 0 && x0 + 1 < w_lim;
         let in0y = y0 >= 0 && y0 < h_lim;
@@ -1144,7 +1144,7 @@ pub fn sample_general_unwidened(
                 lanczos3_weight(2.0 - fy),
                 lanczos3_weight(3.0 - fy),
             ];
-            if src.no_nodata
+            if src.no_nodata()
                 && let Some((band, base, stride)) = src.rect_in_block(x0 - 2, y0 - 2, 6, 6)
                 && let Some(sl) = band.data.as_f32_slice()
             {
@@ -1241,10 +1241,10 @@ fn sample_footprint_exact(
     let sy = (scale_y as f64).abs().max(1e-6);
     let cx = u as f64 + 0.5;
     let cy = v as f64 + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w as f64);
-    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w as f64);
-    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h as f64);
-    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h as f64);
+    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
+    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
+    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
         return f32::NAN;
     }

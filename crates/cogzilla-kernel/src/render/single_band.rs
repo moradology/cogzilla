@@ -479,7 +479,7 @@ pub fn render_single_band<const N: usize>(
     src: &BandSource<'_>,
     style: &SingleBandStyle,
 ) -> Bytes {
-    if src.all_nodata {
+    if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     if src.is_complex() {
@@ -499,8 +499,8 @@ pub fn render_single_band<const N: usize>(
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
             if let CoordPlan::Separable1D { u, v, .. } = plan {
-                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w);
-                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h);
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w());
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h());
                 SINGLE_PLANE_SCRATCH.with(|cell| {
                     let mut plane = cell.borrow_mut();
                     let len = N * N;

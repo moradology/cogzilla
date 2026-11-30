@@ -99,7 +99,7 @@ pub fn configure_band_source<'a>(
     let mut src = wb.as_band_source(refs);
     if !selection.is_temporal() {
         if !unscale {
-            src.scale_offset = None;
+            src = src.without_scale_offset();
         }
         if let Some(nd) = effective_zarr_nodata(dtype, nodata) {
             src = src.with_nodata_override(Some(nd));

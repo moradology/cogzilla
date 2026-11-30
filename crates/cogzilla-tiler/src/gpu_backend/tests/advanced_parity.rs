@@ -387,8 +387,8 @@ fn commit3_pansharpen_dual_coord_parity() {
         let v01 = src.sample_checked(x0, y0 + 1);
         let v11 = src.sample_checked(x0 + 1, y0 + 1);
         if v00.is_nan() || v10.is_nan() || v01.is_nan() || v11.is_nan() {
-            let w_lim = src.ifd_w;
-            let h_lim = src.ifd_h;
+            let w_lim = src.ifd_w();
+            let h_lim = src.ifd_h();
             let mut sum = 0.0f32;
             let mut wsum = 0.0f32;
             let mut wtot = 0.0f32;

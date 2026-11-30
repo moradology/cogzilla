@@ -340,13 +340,13 @@ fn canonical_f64_bits(v: f64) -> u64 {
 }
 
 fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
-    if let Some(nd) = src.nodata_override {
+    if let Some(nd) = src.nodata_override() {
         h.write_u8(1);
         h.write_u32(canonical_f32_bits(nd));
     } else {
         h.write_u8(0);
     }
-    if let Some((sc, off)) = src.scale_offset {
+    if let Some((sc, off)) = src.scale_offset() {
         h.write_u8(1);
         h.write_u32(canonical_f32_bits(sc));
         h.write_u32(canonical_f32_bits(off));
@@ -358,7 +358,7 @@ fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
 fn fold_cog_overrides(cog_id: u64, srcs: &[&BandSource<'_>]) -> u64 {
     if srcs
         .iter()
-        .all(|s| s.nodata_override.is_none() && s.scale_offset.is_none())
+        .all(|s| s.nodata_override().is_none() && s.scale_offset().is_none())
     {
         return cog_id;
     }
@@ -485,7 +485,7 @@ impl GpuBackend {
         band0: u16,
         src: &BandSource<'_>,
     ) -> Option<SlabKey> {
-        if src.grid_w == 0 || src.grid_h == 0 || ifd_idx > u16::MAX as usize {
+        if src.grid_w() == 0 || src.grid_h() == 0 || ifd_idx > u16::MAX as usize {
             return None;
         }
         Some(SlabKey {
@@ -493,10 +493,10 @@ impl GpuBackend {
             dataset_id: fold_cog_overrides(cog_id, &[src]),
             ifd_idx: ifd_idx as u16,
             band: band0,
-            tx: src.tx0,
-            ty: src.ty0,
-            grid_w: src.grid_w,
-            grid_h: src.grid_h,
+            tx: src.tx0(),
+            ty: src.ty0(),
+            grid_w: src.grid_w(),
+            grid_h: src.grid_h(),
         })
     }
 
@@ -508,7 +508,7 @@ impl GpuBackend {
         band0: u16,
         src: &BandSource<'_>,
     ) -> Option<SlabKey> {
-        if src.grid_w == 0 || src.grid_h == 0 {
+        if src.grid_w() == 0 || src.grid_h() == 0 {
             return None;
         }
         Some(SlabKey {
@@ -516,10 +516,10 @@ impl GpuBackend {
             dataset_id: zarr_dataset_id(zarr, &[src]),
             ifd_idx: 0,
             band: band0,
-            tx: src.tx0,
-            ty: src.ty0,
-            grid_w: src.grid_w,
-            grid_h: src.grid_h,
+            tx: src.tx0(),
+            ty: src.ty0(),
+            grid_w: src.grid_w(),
+            grid_h: src.grid_h(),
         })
     }
 
@@ -533,9 +533,9 @@ impl GpuBackend {
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
         if let Some((slice, base_col, base_row, stride)) = src.single_block_flat() {
-            let blk = src.blocks.first().and_then(|b| *b)?;
-            let max_w = (src.ifd_w.max(0) as u32).saturating_sub(base_col);
-            let max_h = (src.ifd_h.max(0) as u32).saturating_sub(base_row);
+            let blk = src.blocks().first().and_then(|b| *b)?;
+            let max_w = (src.ifd_w().max(0) as u32).saturating_sub(base_col);
+            let max_h = (src.ifd_h().max(0) as u32).saturating_sub(base_row);
             let width = blk.width.min(stride as u32).min(max_w);
             let height = blk.height.min((slice.len() / stride) as u32).min(max_h);
             if width == 0 || height == 0 {
@@ -583,8 +583,8 @@ impl GpuBackend {
         if let Some((slice, _, _, _)) = src.single_block_flat() {
             return std::mem::size_of_val(slice);
         }
-        let w = (src.grid_w * src.tile_w) as usize;
-        let h = (src.grid_h * src.tile_h) as usize;
+        let w = (src.grid_w() * src.tile_w()) as usize;
+        let h = (src.grid_h() * src.tile_h()) as usize;
         w.saturating_mul(h).saturating_mul(std::mem::size_of::<f32>())
     }
 
@@ -913,16 +913,16 @@ impl GpuBackend {
             return None;
         }
         let s0 = &srcs[0];
-        if s0.grid_w == 0 || s0.grid_h == 0 {
+        if s0.grid_w() == 0 || s0.grid_h() == 0 {
             return None;
         }
         for s in srcs {
-            if s.tx0 != s0.tx0
-                || s.ty0 != s0.ty0
-                || s.grid_w != s0.grid_w
-                || s.grid_h != s0.grid_h
-                || s.tile_w != s0.tile_w
-                || s.tile_h != s0.tile_h
+            if s.tx0() != s0.tx0()
+                || s.ty0() != s0.ty0()
+                || s.grid_w() != s0.grid_w()
+                || s.grid_h() != s0.grid_h()
+                || s.tile_w() != s0.tile_w()
+                || s.tile_h() != s0.tile_h()
             {
                 return None;
             }
@@ -938,10 +938,10 @@ impl GpuBackend {
             ifd_idx: ifd_idx as u16,
             num_bands: srcs.len() as u8,
             bands,
-            tx: s0.tx0,
-            ty: s0.ty0,
-            grid_w: s0.grid_w,
-            grid_h: s0.grid_h,
+            tx: s0.tx0(),
+            ty: s0.ty0(),
+            grid_w: s0.grid_w(),
+            grid_h: s0.grid_h(),
         })
     }
 
@@ -955,16 +955,16 @@ impl GpuBackend {
             return None;
         }
         let s0 = &srcs[0];
-        if s0.grid_w == 0 || s0.grid_h == 0 {
+        if s0.grid_w() == 0 || s0.grid_h() == 0 {
             return None;
         }
         for s in srcs {
-            if s.tx0 != s0.tx0
-                || s.ty0 != s0.ty0
-                || s.grid_w != s0.grid_w
-                || s.grid_h != s0.grid_h
-                || s.tile_w != s0.tile_w
-                || s.tile_h != s0.tile_h
+            if s.tx0() != s0.tx0()
+                || s.ty0() != s0.ty0()
+                || s.grid_w() != s0.grid_w()
+                || s.grid_h() != s0.grid_h()
+                || s.tile_w() != s0.tile_w()
+                || s.tile_h() != s0.tile_h()
             {
                 return None;
             }
@@ -980,10 +980,10 @@ impl GpuBackend {
             ifd_idx: 0,
             num_bands: srcs.len() as u8,
             bands,
-            tx: s0.tx0,
-            ty: s0.ty0,
-            grid_w: s0.grid_w,
-            grid_h: s0.grid_h,
+            tx: s0.tx0(),
+            ty: s0.ty0(),
+            grid_w: s0.grid_w(),
+            grid_h: s0.grid_h(),
         })
     }
 

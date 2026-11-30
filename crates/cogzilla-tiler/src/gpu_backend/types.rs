@@ -159,15 +159,15 @@ impl<'a> BboxCoordSource<'a> {
 /// Compute the stitched slab geometry `(base_col, base_row, width, height)` for a `BandSource`.
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u32)> {
-    let base_col = src.tx0.checked_mul(src.tile_w)?;
-    let base_row = src.ty0.checked_mul(src.tile_h)?;
+    let base_col = src.tx0().checked_mul(src.tile_w())?;
+    let base_row = src.ty0().checked_mul(src.tile_h())?;
     if ((base_col as f32) as u32) != base_col || ((base_row as f32) as u32) != base_row {
         return None;
     }
-    let max_w = (src.ifd_w.max(0) as u32).saturating_sub(base_col);
-    let max_h = (src.ifd_h.max(0) as u32).saturating_sub(base_row);
-    let w = src.grid_w.saturating_mul(src.tile_w).min(max_w);
-    let h = src.grid_h.saturating_mul(src.tile_h).min(max_h);
+    let max_w = (src.ifd_w().max(0) as u32).saturating_sub(base_col);
+    let max_h = (src.ifd_h().max(0) as u32).saturating_sub(base_row);
+    let w = src.grid_w().saturating_mul(src.tile_w()).min(max_w);
+    let h = src.grid_h().saturating_mul(src.tile_h()).min(max_h);
     if w == 0 || h == 0 || (w as u64) * (h as u64) > 64 * 1024 * 1024 {
         return None;
     }
@@ -181,13 +181,13 @@ pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u
 pub fn stitch_band_source_into(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
     let w_us = w as usize;
     let h_us = h as usize;
-    let th = src.tile_h as usize;
+    let th = src.tile_h() as usize;
     if w_us == 0 || h_us == 0 || th == 0 {
         return;
     }
     let strip_elems = th * w_us;
     for (gy, strip) in out[..w_us * h_us].chunks_mut(strip_elems).enumerate() {
-        if gy >= src.grid_h as usize {
+        if gy >= src.grid_h() as usize {
             strip.fill(f32::NAN);
             continue;
         }
@@ -202,12 +202,12 @@ pub fn stitch_band_source_into(src: &BandSource<'_>, w: u32, h: u32, out: &mut [
 pub fn stitch_band_source_into_parallel(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
     let w_us = w as usize;
     let h_us = h as usize;
-    let th = src.tile_h as usize;
-    if src.grid_h >= 2 && w_us * h_us >= 524_288 && th > 0 {
+    let th = src.tile_h() as usize;
+    if src.grid_h() >= 2 && w_us * h_us >= 524_288 && th > 0 {
         let strip_elems = th * w_us;
         std::thread::scope(|s| {
             for (gy, strip) in out[..w_us * h_us].chunks_mut(strip_elems).enumerate() {
-                if gy >= src.grid_h as usize {
+                if gy >= src.grid_h() as usize {
                     strip.fill(f32::NAN);
                     continue;
                 }
@@ -223,13 +223,13 @@ pub fn stitch_band_source_into_parallel(src: &BandSource<'_>, w: u32, h: u32, ou
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &mut [f32]) {
-    let tw = src.tile_w as usize;
-    let th = src.tile_h as usize;
+    let tw = src.tile_w() as usize;
+    let th = src.tile_h() as usize;
     let strip_rows = strip.len() / w_us;
     let max_rows = strip_rows.min(th);
 
-    let row_blocks = &src.blocks[gy * (src.grid_w as usize)..(gy + 1) * (src.grid_w as usize)];
-    let all_full = (src.grid_w as usize * tw == w_us)
+    let row_blocks = &src.blocks()[gy * (src.grid_w() as usize)..(gy + 1) * (src.grid_w() as usize)];
+    let all_full = (src.grid_w() as usize * tw == w_us)
         && (max_rows == th)
         && row_blocks.iter().all(|b| {
             b.is_some_and(|blk| {
@@ -265,8 +265,8 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
             w_us,
             dst_x0,
             0,
-            src.nodata_override,
-            src.scale_offset,
+            src.nodata_override(),
+            src.scale_offset(),
             false,
         );
     }

@@ -199,7 +199,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
     style: &SingleBandStyle,
     eval: impl Fn([f32; B]) -> f32,
 ) -> Bytes {
-    if srcs.iter().any(|s| s.all_nodata) {
+    if srcs.iter().any(|s| s.all_nodata()) {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
@@ -267,7 +267,7 @@ pub fn render_sar_rgb<const N: usize>(
     srcs: &[BandSource<'_>; 2],
     style: &RgbStyle,
 ) -> Bytes {
-    if srcs[0].all_nodata || srcs[1].all_nodata {
+    if srcs[0].all_nodata() || srcs[1].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
@@ -492,7 +492,7 @@ pub fn render_expr_vm<const N: usize>(
 ) -> Bytes {
     if !srcs.is_empty()
         && !prog.contains_where()
-        && srcs.iter().any(|s| s.all_nodata)
+        && srcs.iter().any(|s| s.all_nodata())
     {
         return empty_tile_bytes(N as u32, style.format, 1);
     }

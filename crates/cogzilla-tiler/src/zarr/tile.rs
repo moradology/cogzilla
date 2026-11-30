@@ -541,7 +541,7 @@ pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
                 } else {
                     HistDtype::for_sample_type(
                         sel_var.meta.dtype,
-                        unscale && src.scale_offset.is_some(),
+                        unscale && src.scale_offset().is_some(),
                     )
                 };
                 let total_pixels = (ifd_w as usize) * (ifd_h as usize);

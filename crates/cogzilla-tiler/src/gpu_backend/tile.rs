@@ -31,7 +31,7 @@ impl GpuBackend {
         single_style: &SingleBandStyle,
         rgb_style: Option<&RgbStyle>,
     ) -> Option<Bytes> {
-        if srcs.is_empty() || srcs.len() > 8 || srcs.iter().all(|s| s.all_nodata) {
+        if srcs.is_empty() || srcs.len() > 8 || srcs.iter().all(|s| s.all_nodata()) {
             return None;
         }
         let cache_key = if cog_id != 0 {

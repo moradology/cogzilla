@@ -3,23 +3,23 @@ use cogzilla_codec::DecodedBand;
 /// Lightweight view over the small rectangular grid of decoded COG blocks (`tx0..=tx1`, `ty0..=ty1`)
 /// needed to render a single output XYZ tile for one band.
 pub struct BandSource<'a> {
-    pub ifd_w: i32,
-    pub ifd_h: i32,
-    pub tile_w: u32,
-    pub tile_h: u32,
-    pub tx0: u32,
-    pub ty0: u32,
-    pub grid_w: u32,
-    pub grid_h: u32,
+    ifd_w: i32,
+    ifd_h: i32,
+    tile_w: u32,
+    tile_h: u32,
+    tx0: u32,
+    ty0: u32,
+    grid_w: u32,
+    grid_h: u32,
     /// `grid_w * grid_h` entries; `None` represents a sparse unwritten all-nodata block.
-    pub blocks: &'a [Option<&'a DecodedBand>],
-    pub all_nodata: bool,
-    pub no_nodata: bool,
-    pub is_complex: bool,
+    blocks: &'a [Option<&'a DecodedBand>],
+    all_nodata: bool,
+    no_nodata: bool,
+    is_complex: bool,
     /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
-    pub nodata_override: Option<f32>,
+    nodata_override: Option<f32>,
     /// Optional GDAL `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
-    pub scale_offset: Option<(f32, f32)>,
+    scale_offset: Option<(f32, f32)>,
     /// Fast path when tile_w/tile_h are powers of two (e.g. 256 or 512).
     shift_x: Option<u32>,
     mask_x: u32,
@@ -39,6 +39,18 @@ impl<'a> BandSource<'a> {
         grid_h: u32,
         blocks: &'a [Option<&'a DecodedBand>],
     ) -> Self {
+        let expected_blocks = grid_w
+            .checked_mul(grid_h)
+            .and_then(|n| usize::try_from(n).ok())
+            .expect("BandSource::new: grid_w * grid_h overflows");
+        assert!(
+            blocks.len() == expected_blocks,
+            "BandSource::new: blocks.len() ({}) != grid_w * grid_h ({} * {} = {})",
+            blocks.len(),
+            grid_w,
+            grid_h,
+            expected_blocks,
+        );
         let mut all_nodata = true;
         let mut no_nodata = true;
         let mut is_complex = false;
@@ -99,6 +111,77 @@ impl<'a> BandSource<'a> {
             self.no_nodata = false;
         }
         self
+    }
+
+    #[inline(always)]
+    pub fn without_scale_offset(mut self) -> Self {
+        self.scale_offset = None;
+        self
+    }
+
+    #[inline(always)]
+    pub fn ifd_w(&self) -> i32 {
+        self.ifd_w
+    }
+
+    #[inline(always)]
+    pub fn ifd_h(&self) -> i32 {
+        self.ifd_h
+    }
+
+    #[inline(always)]
+    pub fn tile_w(&self) -> u32 {
+        self.tile_w
+    }
+
+    #[inline(always)]
+    pub fn tile_h(&self) -> u32 {
+        self.tile_h
+    }
+
+    #[inline(always)]
+    pub fn tx0(&self) -> u32 {
+        self.tx0
+    }
+
+    #[inline(always)]
+    pub fn ty0(&self) -> u32 {
+        self.ty0
+    }
+
+    #[inline(always)]
+    pub fn grid_w(&self) -> u32 {
+        self.grid_w
+    }
+
+    #[inline(always)]
+    pub fn grid_h(&self) -> u32 {
+        self.grid_h
+    }
+
+    #[inline(always)]
+    pub fn blocks(&self) -> &'a [Option<&'a DecodedBand>] {
+        self.blocks
+    }
+
+    #[inline(always)]
+    pub fn all_nodata(&self) -> bool {
+        self.all_nodata
+    }
+
+    #[inline(always)]
+    pub fn no_nodata(&self) -> bool {
+        self.no_nodata
+    }
+
+    #[inline(always)]
+    pub fn nodata_override(&self) -> Option<f32> {
+        self.nodata_override
+    }
+
+    #[inline(always)]
+    pub fn scale_offset(&self) -> Option<(f32, f32)> {
+        self.scale_offset
     }
 
     /// The scaled scalar nodata value for this band, used to restore a single band's
@@ -1411,5 +1494,26 @@ mod tests {
         assert!(BandSource::dims_contain_sample(10, 20, 9.5, 19.5));
         assert!(!BandSource::dims_contain_sample(10, 20, 9.6, 19.5));
         assert!(!BandSource::axis_contains_sample(0.0, 0));
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: blocks.len()")]
+    fn band_source_new_rejects_short_blocks_slice() {
+        let blocks: [Option<&DecodedBand>; 1] = [None];
+        let _ = BandSource::new(512, 512, 256, 256, 0, 0, 2, 2, &blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: blocks.len()")]
+    fn band_source_new_rejects_long_blocks_slice() {
+        let blocks: [Option<&DecodedBand>; 3] = [None, None, None];
+        let _ = BandSource::new(512, 256, 256, 256, 0, 0, 2, 1, &blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "BandSource::new: grid_w * grid_h overflows")]
+    fn band_source_new_rejects_grid_overflow() {
+        let blocks: [Option<&DecodedBand>; 0] = [];
+        let _ = BandSource::new(512, 512, 256, 256, 0, 0, u32::MAX, 2, &blocks);
     }
 }

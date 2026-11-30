@@ -496,9 +496,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(x, y) {
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
-                        *s0.blocks.get_unchecked(bidx),
-                        *s1.blocks.get_unchecked(bidx),
-                        *s2.blocks.get_unchecked(bidx),
+                        *s0.blocks().get_unchecked(bidx),
+                        *s1.blocks().get_unchecked(bidx),
+                        *s2.blocks().get_unchecked(bidx),
                     ) && b1.width == b0.width
                         && b1.height == b0.height
                         && b2.width == b0.width
@@ -1077,9 +1077,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
             {
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
-                        *s0.blocks.get_unchecked(bidx),
-                        *s1.blocks.get_unchecked(bidx),
-                        *s2.blocks.get_unchecked(bidx),
+                        *s0.blocks().get_unchecked(bidx),
+                        *s1.blocks().get_unchecked(bidx),
+                        *s2.blocks().get_unchecked(bidx),
                     ) && b1.width == b0.width
                         && b1.height == b0.height
                         && b2.width == b0.width
@@ -1609,7 +1609,7 @@ pub fn render_rgb_bands<const N: usize>(
     srcs: &[BandSource<'_>; 3],
     style: &RgbStyle,
 ) -> Bytes {
-    if srcs[0].all_nodata && srcs[1].all_nodata && srcs[2].all_nodata {
+    if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
     }
     let fill = [
@@ -1628,13 +1628,13 @@ pub fn render_rgb_bands<const N: usize>(
         (ResampleMode::Nearest, false) => render_rgb_specialized::<N, false, false>(plan, srcs, style),
         (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
             let (sx, sy) = coord_plan_scale(plan);
-            let same_dims = srcs[1].ifd_w == srcs[0].ifd_w
-                && srcs[1].ifd_h == srcs[0].ifd_h
-                && srcs[2].ifd_w == srcs[0].ifd_w
-                && srcs[2].ifd_h == srcs[0].ifd_h;
+            let same_dims = srcs[1].ifd_w() == srcs[0].ifd_w()
+                && srcs[1].ifd_h() == srcs[0].ifd_h()
+                && srcs[2].ifd_w() == srcs[0].ifd_w()
+                && srcs[2].ifd_h() == srcs[0].ifd_h();
             if let (true, CoordPlan::Separable1D { u, v, .. }) = (same_dims, plan) {
-                let cols = AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w);
-                let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h);
+                let cols = AxisTapTable::build(mode, &u[..], sx, srcs[0].ifd_w());
+                let rows = AxisTapTable::build(mode, &v[..], sy, srcs[0].ifd_h());
                 // Clean RGB JPEG/WebP/PNG hot path: stream row-by-row from L1-resident ring
                 // buffers straight into `sc.img_buf`, avoiding 3 MiB of intermediate planes.
                 if clean
@@ -2080,7 +2080,7 @@ pub fn render_lupton_rgb<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
-    if srcs[0].all_nodata && srcs[1].all_nodata && srcs[2].all_nodata {
+    if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, format, 3);
     }
     let fill = [
