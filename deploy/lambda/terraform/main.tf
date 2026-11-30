@@ -159,7 +159,8 @@ resource "aws_cloudfront_distribution" "cogzilla" {
   default_cache_behavior {
     target_origin_id       = "cogzilla-lambda"
     viewer_protocol_policy = "redirect-to-https"
-    allowed_methods        = ["GET", "HEAD", "OPTIONS"]
+    # CloudFront requires the full 7-method preset to allow POST (used by /points and /statistics).
+    allowed_methods        = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
     cached_methods         = ["GET", "HEAD", "OPTIONS"]
     cache_policy_id        = aws_cloudfront_cache_policy.cogzilla[0].id
     compress               = false
