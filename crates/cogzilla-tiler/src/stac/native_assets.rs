@@ -1,5 +1,5 @@
 //! Native (`CogStore` + `DashMap`) STAC item caching, `NativeStacAsset` handle,
-//! `ZarrAssetHandle` adapter over [`OpenedZarrAsset`], and COG/Zarr asset opening helpers.
+//! and COG/Zarr asset opening helpers.
 
 use std::sync::Arc;
 
@@ -15,12 +15,7 @@ use crate::stac::item::{
     AssetFormat, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
     stac_item_from_json,
 };
-use crate::stac::multi_asset::f32_planes_to_raster_buffer;
-use crate::zarr::{
-    OpenedZarrAsset, ZarrByteStore, compute_zarr_asset_stats_typed, query_zarr_point_value,
-    sample_zarr_footprint, sample_zarr_plane, zarr_zoom_range,
-};
-use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle};
+use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 
 pub type NativeOpenedZarrAsset = OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
 
@@ -34,7 +29,10 @@ pub enum NativeStacAsset {
 impl NativeStacAsset {
     pub fn band_count(&self) -> u16 {
         match self {
-            Self::Cog(cog) => crate::stac::StacRasterAsset::Cog(Arc::clone(cog)).band_count(),
+            Self::Cog(cog) => {
+                crate::stac::StacRasterAsset::<Arc<cogzilla_io::CogStore>>::Cog(Arc::clone(cog))
+                    .band_count()
+            }
             Self::Zarr(_) => 1,
         }
     }
@@ -64,12 +62,10 @@ impl NativeStacAsset {
         }
     }
 
-    pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset {
+    pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset<Arc<cogzilla_io::CogStore>> {
         match self {
             Self::Cog(cog) => crate::stac::StacRasterAsset::Cog(Arc::clone(cog)),
-            Self::Zarr(z) => {
-                crate::stac::StacRasterAsset::Zarr(OpenedZarrHandle::into_arc(Arc::clone(z)))
-            }
+            Self::Zarr(z) => crate::stac::StacRasterAsset::Zarr(Arc::clone(z)),
         }
     }
 
@@ -166,121 +162,6 @@ impl NativeResolvedAssets {
             Self::AllCog(v) => v.into_iter().map(NativeStacAsset::Cog).collect(),
             Self::Mixed(v) => v,
         }
-    }
-}
-
-/// Thin [`ZarrAssetHandle`] adapter over [`OpenedZarrAsset`] forwarding directly to
-/// `cogzilla_tiler::zarr` primitives.
-pub struct OpenedZarrHandle<S: ZarrByteStore>(pub Arc<OpenedZarrAsset<S>>);
-
-impl<S: ZarrByteStore + 'static> OpenedZarrHandle<S> {
-    pub fn into_arc(z: Arc<OpenedZarrAsset<S>>) -> Arc<dyn ZarrAssetHandle> {
-        Arc::new(Self(z))
-    }
-
-    fn read_plane<'a>(
-        &'a self,
-        geobox: &'a cogzilla_tms::GeoBox,
-        opts: &'a crate::ReadOpts,
-        native_preview: bool,
-    ) -> BoxZarrFuture<'a, Result<crate::RasterBuffer, TilerError>> {
-        let z = Arc::clone(&self.0);
-        let geobox = geobox.clone();
-        let opts = opts.clone();
-        Box::pin(async move {
-            let plane = sample_zarr_plane(
-                &z, geobox.bounds(), &geobox.crs, geobox.width, geobox.height, None,
-                opts.resample, opts.nodata_override.map(|v| v as f32), opts.unscale, native_preview,
-            )
-            .await?;
-            let meta = vec![crate::BandMeta {
-                name: z.variable.clone(),
-                source_sample_type: z.dtype,
-                nodata: z.meta.fill_value,
-                ..Default::default()
-            }];
-            Ok(f32_planes_to_raster_buffer(geobox, vec![plane], meta))
-        })
-    }
-}
-
-impl<S: ZarrByteStore + 'static> ZarrAssetHandle for OpenedZarrHandle<S> {
-    fn info(&self) -> crate::DatasetInfo {
-        crate::DatasetInfo {
-            bounds_wgs84: self.0.wgs84_bounds,
-            minzoom: 0,
-            maxzoom: 18,
-            width: self.0.geo.width,
-            height: self.0.geo.height,
-            band_count: 1,
-            sample_type: self.0.dtype,
-            nodata: self.0.meta.fill_value,
-            band_descriptions: vec![self.0.variable.clone()],
-        }
-    }
-
-    fn read<'a>(
-        &'a self,
-        geobox: &'a cogzilla_tms::GeoBox,
-        opts: &'a crate::ReadOpts,
-    ) -> BoxZarrFuture<'a, Result<crate::RasterBuffer, TilerError>> {
-        self.read_plane(geobox, opts, false)
-    }
-
-    fn render<'a>(
-        &'a self,
-        geobox: &'a cogzilla_tms::GeoBox,
-        plan: &'a crate::RenderPlan,
-    ) -> BoxZarrFuture<'a, Result<crate::EncodedOutput, TilerError>> {
-        let geobox = geobox.clone();
-        let plan = plan.clone();
-        Box::pin(async move {
-            let buf = self.read_plane(&geobox, &crate::ReadOpts::default(), false).await?;
-            crate::encode_raster_buffer(&buf, &plan)
-        })
-    }
-
-    fn point<'a>(
-        &'a self,
-        lon: f64,
-        lat: f64,
-        opts: &'a crate::PointOpts,
-    ) -> BoxZarrFuture<'a, Result<crate::PointResult, TilerError>> {
-        let z = Arc::clone(&self.0);
-        let (unscale, nodata) = (opts.unscale, opts.nodata_override);
-        Box::pin(async move { query_zarr_point_value(&z, lon, lat, lon, lat, unscale, nodata).await })
-    }
-
-    fn statistics<'a>(
-        &'a self,
-        opts: &'a crate::DatasetStatsOpts,
-    ) -> BoxZarrFuture<'a, Result<crate::DatasetStatistics, TilerError>> {
-        let z = Arc::clone(&self.0);
-        let opts = opts.clone();
-        Box::pin(async move { compute_zarr_asset_stats_typed(None, None, &z, &opts).await })
-    }
-
-    fn native_grid(&self) -> Option<([f64; 4], cogzilla_proj::CrsModel)> {
-        Some((self.0.geo.bounds, self.0.geo.crs.model.clone()))
-    }
-
-    fn footprint(
-        &self,
-        bbox: [f64; 4],
-        crs: &cogzilla_proj::CrsModel,
-        w: u32,
-        h: u32,
-        poly_mask: Option<&cogzilla_zonal::PolygonMask>,
-    ) -> Option<Vec<bool>> {
-        Some(sample_zarr_footprint(&self.0, bbox, crs, w, h, poly_mask))
-    }
-
-    fn read_native_preview<'a>(
-        &'a self,
-        geobox: &'a cogzilla_tms::GeoBox,
-        opts: &'a crate::ReadOpts,
-    ) -> BoxZarrFuture<'a, Result<crate::RasterBuffer, TilerError>> {
-        self.read_plane(geobox, opts, true)
     }
 }
 

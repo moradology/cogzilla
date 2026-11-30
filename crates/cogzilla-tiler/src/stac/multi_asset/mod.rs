@@ -1,5 +1,5 @@
 //! Format-polymorphic multi-asset co-registration and rendering (mixed-resolution COG+COG,
-//! Zarr+Zarr, and mixed COG+Zarr via [`crate::zarr_seam::ZarrAssetHandle`]).
+//! Zarr+Zarr, and mixed COG+Zarr).
 
 mod dem;
 mod encode;
@@ -147,9 +147,9 @@ pub(super) fn wrap_raw_or_npy(
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_plane<S: CogBlockStore>(
+pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
     ctx: &TilerContext<S>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
     src_band: u16,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
@@ -171,9 +171,9 @@ pub async fn sample_slot_plane<S: CogBlockStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_plane_mode<S: CogBlockStore>(
+pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
     ctx: &TilerContext<S>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
     src_band: u16,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
@@ -213,43 +213,20 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
             Ok(le_bytes_to_f32_vec(&raw, w * h))
         }
         StacRasterAsset::Zarr(zarr) => {
-            let geobox = GeoBox::from_bbox(eff_bbox, eff_crs.clone(), w as u32, h as u32)?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::Indices(vec![src_band]),
-                resample,
-                unscale: sub_unscale,
-                nodata_override: nodata_override.map(f64::from),
-                return_mask: true,
-                ortho: ortho.clone(),
-            };
-            let buf = if native_preview {
-                zarr.read_native_preview(&geobox, &read_opts).await?
-            } else {
-                zarr.read(&geobox, &read_opts).await?
-            };
-            let n = w * h;
-            let mut vals = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
-            vals.resize(n, f32::NAN);
-            if let Some(alpha) = buf.mask.as_alpha_slice() {
-                for (v, &a) in vals.iter_mut().zip(alpha.iter()) {
-                    if a == 0 {
-                        *v = f32::NAN;
-                    }
-                }
-            }
-            if let Some(pm) = poly_mask {
-                apply_bool_mask_nan(&mut vals, &pm.rasterize_all_touched(w, h, eff_bbox, eff_crs));
-            }
-            Ok(vals)
+            crate::zarr::sample_zarr_plane(
+                zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask, resample,
+                nodata_override, sub_unscale, native_preview,
+            )
+            .await
         }
     }
 }
 
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_footprint<S: CogBlockStore>(
+pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
     ctx: &TilerContext<S>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
     w: usize,
@@ -269,9 +246,12 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn sample_slot_footprint_with_mask_band<S: CogBlockStore>(
+pub(crate) async fn sample_slot_footprint_with_mask_band<
+    S: CogBlockStore,
+    Z: crate::zarr::ZarrByteStore,
+>(
     ctx: &TilerContext<S>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
     w: usize,
@@ -295,42 +275,21 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<S: CogBlockStore>(
                 .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
                 .collect())
         }
-        StacRasterAsset::Zarr(zarr) => {
-            if let Some(mask) = zarr.footprint(eff_bbox, eff_crs, w as u32, h as u32, poly_mask) {
-                return Ok(mask);
-            }
-            let geobox = GeoBox::from_bbox(eff_bbox, eff_crs.clone(), w as u32, h as u32)?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::Indices(vec![1]),
-                resample: ResampleMode::Nearest,
-                return_mask: true,
-                ortho: ortho.clone(),
-                ..Default::default()
-            };
-            let buf = zarr.read(&geobox, &read_opts).await?;
-            let mut mask: Vec<bool> = buf
-                .mask
-                .to_alpha_vec(w * h)
-                .into_iter()
-                .map(|a| a != 0)
-                .collect();
-            if let Some(pm) = poly_mask {
-                let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
-                for (m, &ok) in mask.iter_mut().zip(keep.iter()) {
-                    *m &= ok;
-                }
-            }
-            Ok(mask)
-        }
+        StacRasterAsset::Zarr(zarr) => Ok(crate::zarr::sample_zarr_footprint(
+            zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask,
+        )),
     }
 }
 
 /// Combined slot footprint mask across all bands referenced by `prog`, using
 /// [`EpochFootprintMode::Union`] (OR) or [`EpochFootprintMode::Intersection`] (AND).
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_expr_footprint_mask_with_mode<S: CogBlockStore>(
+pub async fn resolve_expr_footprint_mask_with_mode<
+    S: CogBlockStore,
+    Z: crate::zarr::ZarrByteStore,
+>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
@@ -386,9 +345,9 @@ pub async fn resolve_expr_footprint_mask_with_mode<S: CogBlockStore>(
 
 /// Combined slot footprint OR-mask across all bands referenced by `prog`.
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_expr_footprint_mask<S: CogBlockStore>(
+pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
     eff_bbox: [f64; 4],
     eff_crs: &CrsModel,
@@ -470,9 +429,9 @@ fn push_checked_slots(
 
 /// Read co-registered `(C, H, W)` [`RasterBuffer`] from arbitrary mixed-resolution / mixed-format
 /// [`StacRasterAsset`]s aligned to `geobox`.
-pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
+pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     slot_bands: Option<&[u16]>,
     slot_names: &[String],
     geobox: &GeoBox,

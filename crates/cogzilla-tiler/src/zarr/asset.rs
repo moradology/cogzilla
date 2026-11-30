@@ -22,7 +22,7 @@ use crate::buffer::{BandMeta, RasterMask, RasterPlanes};
 use crate::cog::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
-use crate::plan::{DatasetStatistics, DatasetStatsOpts, PointResult};
+use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
 
 use super::cache::ZarrCaches;
 use super::grid::{
@@ -126,6 +126,20 @@ pub struct OpenedZarrAsset<S: ByteStore> {
 }
 
 impl<S: ByteStore> OpenedZarrAsset<S> {
+    pub fn dataset_info(&self) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: self.wgs84_bounds,
+            minzoom: 0,
+            maxzoom: 18,
+            width: self.geo.width,
+            height: self.geo.height,
+            band_count: 1,
+            sample_type: self.dtype,
+            nodata: self.meta.fill_value,
+            band_descriptions: vec![self.variable.clone()],
+        }
+    }
+
     pub fn selected_variable(&self) -> SelectedVariable<'_> {
         SelectedVariable {
             name: self.variable.clone(),

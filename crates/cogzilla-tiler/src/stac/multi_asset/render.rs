@@ -107,7 +107,8 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     asset_bands: Option<&[u16]>,
     ortho: &OrthoOptions,
 ) -> Result<Bytes, TilerError> {
-    let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
+    let assets: Vec<StacRasterAsset<cogzilla_io::MemoryByteStore>> =
+        cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
     render_mixed_raster_bbox_with_ortho(
         ctx, &assets, bbox, dst_crs, native_preview, w, h, poly_mask, bands, resample, format,
         nodata_override, custom_lut, color_formula, return_mask, unscale, asset_bands, ortho,
@@ -119,9 +120,12 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
 /// compositing, band math, DEM, Terrain, Speckle, Complex/Coherence, SarRgb, Lupton asinh RGB
 /// (CPU + GPU), and HPM pansharpening (CPU + GPU) (#715, #856).
 #[allow(clippy::too_many_arguments)]
-pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
+pub async fn render_mixed_raster_bbox_with_ortho<
+    S: CogBlockStore,
+    Z: crate::zarr::ZarrByteStore,
+>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     bbox: [f64; 4],
     dst_crs: &CrsModel,
     native_preview: bool,
@@ -175,13 +179,10 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
                 let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
                 ([min_x, min_y, max_x, max_y], &native_crs_owned)
             }
-            StacRasterAsset::Zarr(z0) => match z0.native_grid() {
-                Some((zb, zcrs)) => {
-                    native_crs_owned = zcrs;
-                    (zb, &native_crs_owned)
-                }
-                None => (bbox, dst_crs),
-            },
+            StacRasterAsset::Zarr(z0) => {
+                native_crs_owned = z0.geo.crs.model.clone();
+                (z0.geo.bounds, &native_crs_owned)
+            }
         }
     } else {
         (bbox, dst_crs)

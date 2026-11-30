@@ -358,7 +358,7 @@ pub async fn render_stac_raster_bbox_opt_with_ortho(
         )
         .await;
     }
-    let tiler_assets: Vec<crate::stac::StacRasterAsset> =
+    let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<CogStore>>> =
         assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     render_mixed_raster_bbox_with_ortho(
         tiler, &tiler_assets, bbox, dst_crs, native_preview, out_w as usize, out_h as usize,

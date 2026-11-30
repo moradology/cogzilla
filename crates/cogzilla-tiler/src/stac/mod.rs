@@ -1,5 +1,5 @@
 //! Single-item ([`StacReader`]) and 2..=4-epoch ([`StacMultiEpochReader`]) STAC dataset
-//! readers with format-polymorphic COG + Zarr (`zarr_seam`) asset composition (#856).
+//! readers with format-polymorphic COG + Zarr asset composition (#856).
 
 pub mod assets;
 pub mod colormaps;

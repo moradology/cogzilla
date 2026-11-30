@@ -22,9 +22,9 @@ use super::{apply_bool_mask_nan, slot_band_at};
 /// When all assets are COGs and `bands` is `BandRequest::Dem`, delegate directly to
 /// [`render_bbox_impl_with_ortho`] after validating and remapping band indices.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn try_render_all_cog_dem<S: CogBlockStore>(
+pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     bbox: [f64; 4],
     dst_crs: &CrsModel,
     native_preview: bool,

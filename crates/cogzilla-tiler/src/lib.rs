@@ -112,7 +112,6 @@ server_compat_mod!(
     statistics,
     vector,
     zarr,
-    zarr_seam,
     zonal_ext,
     zonal_grid,
 );
@@ -166,10 +165,9 @@ pub use crate::stac::{
 };
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrBandSelection, ZarrByteStore,
-    ZarrCacheStats, ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader, ZarrReaderOpener,
+    ZarrCacheStats, ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader,
     build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
-pub use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle, ZarrAssetOpener};
 pub use crate::zonal_ext::{
     ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,
     compute_dataset_zone_stats, compute_native_exact_mosaic_fold_stats,

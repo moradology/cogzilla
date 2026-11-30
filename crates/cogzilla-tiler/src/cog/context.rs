@@ -156,22 +156,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
             stats: Arc::new(EngineStats::default()),
             gpu,
-            zarr_opener: std::sync::OnceLock::new(),
             catalog_caches: Arc::new(CatalogCaches::new()),
         }
-    }
-
-    /// Register an optional [`crate::zarr_seam::ZarrAssetOpener`] for Zarr STAC assets (#855/#856).
-    pub fn set_zarr_opener(
-        &self,
-        opener: Arc<dyn crate::zarr_seam::ZarrAssetOpener<S>>,
-    ) -> bool {
-        self.zarr_opener.set(opener).is_ok()
-    }
-
-    /// Retrieve the registered [`crate::zarr_seam::ZarrAssetOpener`], if any.
-    pub fn zarr_opener(&self) -> Option<&Arc<dyn crate::zarr_seam::ZarrAssetOpener<S>>> {
-        self.zarr_opener.get()
     }
 
     /// Open a COG from `uri` via [`CogBlockStore`], hitting `CogStore::open_uri` directly
