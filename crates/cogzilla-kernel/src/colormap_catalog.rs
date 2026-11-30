@@ -348,9 +348,9 @@ pub const fn lookup_catalog_index_const(lower_name: &str) -> u16 {
     panic!("colormap name missing from COLORMAP_CATALOG_NAMES")
 }
 
-pub fn catalog_lut(idx: u16) -> &'static ColormapLut {
+fn all_catalog_luts() -> &'static [ColormapLut] {
     static ALL: OnceLock<Box<[ColormapLut]>> = OnceLock::new();
-    let luts = ALL.get_or_init(|| {
+    ALL.get_or_init(|| {
         let count = COLORMAP_CATALOG_NAMES.len();
         let mut v = Vec::with_capacity(count);
         for c in 0..count {
@@ -369,6 +369,37 @@ pub fn catalog_lut(idx: u16) -> &'static ColormapLut {
             v.push(ColormapLut::new(rgba_u32, rgb));
         }
         v.into_boxed_slice()
-    });
+    })
+}
+
+/// Fallible lookup into the built-in colormap catalog by index.
+///
+/// Returns `None` when `idx` is out of range (`idx as usize >= COLORMAP_CATALOG_NAMES.len()`)
+/// instead of silently clamping to the last colormap.
+pub fn try_catalog_lut(idx: u16) -> Option<&'static ColormapLut> {
+    all_catalog_luts().get(idx as usize)
+}
+
+/// Look up a built-in colormap catalog LUT by index, clamping out-of-range indices
+/// to the last catalog entry for backwards compatibility.
+///
+/// Prefer [`try_catalog_lut`] when validating untrusted or dynamically constructed
+/// [`crate::ColormapName::Catalog`] indices.
+pub fn catalog_lut(idx: u16) -> &'static ColormapLut {
+    let luts = all_catalog_luts();
     &luts[(idx as usize).min(luts.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_catalog_lut_bounds_check() {
+        assert!(try_catalog_lut(0).is_some());
+        let last = (COLORMAP_CATALOG_NAMES.len() - 1) as u16;
+        assert!(try_catalog_lut(last).is_some());
+        assert!(try_catalog_lut(COLORMAP_CATALOG_NAMES.len() as u16).is_none());
+        assert!(try_catalog_lut(9999).is_none());
+    }
 }

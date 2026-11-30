@@ -715,11 +715,46 @@ impl ExprProgram {
     }
 
     /// Zero-alloc in-register stack VM evaluation for a single pixel's sampled band values.
+    ///
+    /// **Slot order**: `bands` is indexed by compact first-appearance slot order
+    /// (`self.used_bands[slot]`), **not** by 1-based band number. For example, in
+    /// `"(b2 - b1) / (b2 + b1)"`, `self.used_bands` is `[2, 1]`, so `bands[0]` is `b2`
+    /// and `bands[1]` is `b1`.
+    ///
+    /// If you have a slice ordered by 1-based band number (`[b1, b2, b3, ...]`), call
+    /// [`Self::eval_by_band`] instead.
     #[inline(always)]
     pub fn eval(&self, bands: &[f32]) -> f32 {
         eval_ops_scalar(
             &self.ops,
             |slot| bands.get(slot as usize).copied().unwrap_or(f32::NAN),
+            |_| f32::NAN,
+        )
+    }
+
+    /// Zero-alloc in-register stack VM evaluation for a single pixel, indexing
+    /// `bands_1based` by **1-based band number** (`b1 -> bands_1based[0]`,
+    /// `b2 -> bands_1based[1]`, …) rather than [`Self::used_bands`] first-appearance
+    /// slot order.
+    ///
+    /// For example, `ExprProgram::compile("(b2-b1)/(b2+b1)")?.eval_by_band(&[10.0, 30.0])`
+    /// evaluates `(30.0 - 10.0) / (30.0 + 10.0) == 0.5`. Missing or out-of-range bands
+    /// evaluate to `NaN`.
+    ///
+    /// Compare with [`Self::eval`], which expects its slice in [`Self::used_bands`] slot
+    /// order for zero-indirection inner-loop rendering.
+    #[inline(always)]
+    pub fn eval_by_band(&self, bands_1based: &[f32]) -> f32 {
+        eval_ops_scalar(
+            &self.ops,
+            |slot| {
+                self.used_bands
+                    .get(slot as usize)
+                    .and_then(|&band| band.checked_sub(1))
+                    .and_then(|idx| bands_1based.get(idx as usize))
+                    .copied()
+                    .unwrap_or(f32::NAN)
+            },
             |_| f32::NAN,
         )
     }
@@ -2735,5 +2770,23 @@ mod tests {
         let mut row_out = [0.0f32; 5];
         prog.eval_row(&[row_in], &mut row_out);
         assert_eq!(row_out, [-2.0, -2.0, 0.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn eval_by_band_uses_1based_band_numbers_not_slot_order() {
+        let prog = ExprProgram::compile("(b2-b1)/(b2+b1)").unwrap();
+        assert_eq!(prog.used_bands, vec![2, 1]);
+        // `eval_by_band(&[b1, b2])` computes (30 - 10) / (30 + 10) == +0.5 (not -0.5!).
+        let val = prog.eval_by_band(&[10.0, 30.0]);
+        assert!((val - 0.5).abs() < 1e-6, "expected +0.5, got {val}");
+
+        // Contrast with slot-ordered `eval(&[b2, b1])`:
+        let slot_val = prog.eval(&[30.0, 10.0]);
+        assert!((slot_val - 0.5).abs() < 1e-6);
+
+        // Missing band evaluates to NaN without panicking.
+        let p4 = ExprProgram::compile("b4 - b1").unwrap();
+        assert!(p4.eval_by_band(&[1.0, 2.0]).is_nan());
+        assert!((p4.eval_by_band(&[1.0, 2.0, 3.0, 10.0]) - 9.0).abs() < 1e-6);
     }
 }
