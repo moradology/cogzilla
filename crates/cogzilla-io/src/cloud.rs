@@ -10,7 +10,8 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use sha2::Sha256;
 
-use crate::backend::{IoError, IoMetrics};
+use crate::error::{IoError, IoMetrics};
+pub use crate::retry::read_response_capped;
 use crate::limiter::AimdLimiter;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -808,36 +809,6 @@ impl AzureConfig {
     }
 }
 
-/// Stream a `reqwest::Response` body up to `max_bytes`, failing cleanly before OOM if exceeded.
-pub async fn read_response_capped(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Bytes, IoError> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
-    {
-        return Err(IoError::ResponseTooLarge {
-            limit: max_bytes,
-            actual: Some(cl),
-        });
-    }
-    let init = resp
-        .content_length()
-        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
-        .unwrap_or(0);
-    let mut out = bytes::BytesMut::with_capacity(init);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| IoError::Http(e.without_url()))? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(IoError::ResponseTooLarge {
-                limit: max_bytes,
-                actual: None,
-            });
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out.freeze())
-}
-
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
 pub async fn list_gcs_prefix(
     client: &reqwest::Client,
@@ -865,7 +836,7 @@ pub async fn list_gcs_prefix(
     } else {
         token_cache.get_bearer(client).await
     };
-    let redacted = crate::backend::redact_http_url(&url);
+    let redacted = crate::error::redact_http_url(&url);
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
             let mut req = client.get(&url);
@@ -1170,7 +1141,7 @@ async fn fetch_gcs_inner_with_header(
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
-) -> Result<crate::backend::RangeResponse, IoError> {
+) -> Result<crate::error::RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", cfg.endpoint, canonical_uri);
     let range_hdr = range_hdr_override
@@ -1189,7 +1160,7 @@ async fn fetch_gcs_inner_with_header(
         token_cache.get_bearer(client).await
     };
 
-    let redacted_url = crate::backend::redact_http_url(&url);
+    let redacted_url = crate::error::redact_http_url(&url);
     crate::retry::execute_get_with_retry(
         || {
             let mut req = client.get(&url);
@@ -1503,7 +1474,7 @@ async fn fetch_azure_inner_with_header(
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
-) -> Result<crate::backend::RangeResponse, IoError> {
+) -> Result<crate::error::RangeResponse, IoError> {
     let base = cfg
         .endpoint_override
         .clone()

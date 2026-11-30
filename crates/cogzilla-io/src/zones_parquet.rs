@@ -22,7 +22,7 @@ use cogzilla_parquet::{
 use crate::backend::CogSource;
 use crate::backend::{IoError, RemoteValidator, TileByteReq};
 use crate::byte_store::ByteStore;
-use crate::zones::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
+use crate::zone_types::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 const MAX_WKB_DEPTH: u8 = 8;
@@ -1297,7 +1297,7 @@ pub mod test_parquet_builder {
         CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition,
     };
 
-    use crate::zones::{ZoneGeometry, ZoneValue};
+    use crate::zone_types::{ZoneGeometry, ZoneValue};
 
     /// Column definition for [`build_geoparquet`].
     #[derive(Debug, Clone)]

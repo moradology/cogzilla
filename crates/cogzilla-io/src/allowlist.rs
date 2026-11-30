@@ -11,7 +11,7 @@
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 
-use crate::backend::IoError;
+use crate::error::IoError;
 
 pub const ALLOWED_URL_PREFIXES_ENV: &str = "COGZILLA_ALLOWED_URL_PREFIXES";
 pub const ALLOWLIST_RESOLVE_SYMLINKS_ENV: &str = "COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS";
@@ -326,7 +326,7 @@ pub fn matches_any_prefix_with_opts(
 pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
     match configured() {
         Some(prefixes) if !matches_any_prefix_with_opts(prefixes, uri, resolve_symlinks_enabled()) => {
-            Err(IoError::Forbidden(crate::backend::redact_http_url(uri)))
+            Err(IoError::Forbidden(crate::error::redact_http_url(uri)))
         }
         _ => Ok(()),
     }

@@ -9,6 +9,7 @@ pub mod cloud;
 pub mod coalescer;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod disk_cache;
+pub mod error;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -17,6 +18,7 @@ pub mod retry;
 pub mod s3;
 pub mod store;
 pub mod sync_map;
+pub mod zone_types;
 pub mod zones;
 pub mod zones_parquet;
 

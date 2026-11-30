@@ -1,25 +1,4 @@
-/// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
-/// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
-/// and ~5x faster than `libm::log10f`, fully inlineable and branch-minimal.
-#[inline(always)]
-pub fn fast_db_from_power(power: f32) -> f32 {
-    if power <= 0.0 || power.is_nan() {
-        return f32::NAN;
-    }
-    if !power.is_finite() {
-        return f32::INFINITY;
-    }
-    let bits = power.to_bits();
-    let exp = ((bits >> 23) as i32 - 127) as f32;
-    let m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000); // m in [1.0, 2.0)
-    // Degree-4 minimax polynomial for log2(m) on [1, 2) via t = m - 1 in [0, 1)
-    let t = m - 1.0;
-    // 1.442_695 is a fitted polynomial coefficient, not LOG2_E.
-    #[allow(clippy::approx_constant)]
-    let log2_m = (((-0.081_615_807 * t + 0.345_287_06) * t - 0.706_980_2) * t + 1.442_695) * t;
-    // 10 * log10(2) = 3.010299956639812
-    3.010_3 * (exp + log2_m)
-}
+pub use crate::expr_vm::fast_db_from_power;
 
 /// Fused satellite spectral & SAR band-math expressions evaluated directly in registers
 /// during tile resampling (zero intermediate `f32` tile buffer).
