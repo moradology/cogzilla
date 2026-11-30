@@ -286,11 +286,12 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
 pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<Bytes>> {
     match err {
         EngineError::Shared(inner) => error_to_full_http_response(inner),
-        EngineError::NoContent => Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .header("access-control-allow-origin", "*")
-            .body(Full::new(Bytes::new()))
-            .unwrap(),
+        EngineError::NoContent => {
+            let mut resp = Response::new(Full::new(Bytes::new()));
+            *resp.status_mut() = StatusCode::NO_CONTENT;
+            resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            resp
+        }
         EngineError::MethodNotAllowed(allow) => method_not_allowed_opt(Some(allow)).map(|b| match b {
             RespBody::Full(f) => f,
             RespBody::Stream(_) => Full::new(Bytes::new()),

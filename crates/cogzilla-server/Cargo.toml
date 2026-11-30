@@ -6,42 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "High-performance HTTP/2 dynamic COG, Zarr, and STAC tile server powered by cogzilla-tiler"
+description = "High-performance HTTP/2 dynamic COG, Zarr, and STAC tile server powered by cogzilla-api"
 
 [features]
 default = ["gpu", "pgstac"]
-gpu = ["dep:cogzilla-gpu", "cogzilla-tiler/gpu"]
-pgstac = ["dep:cogzilla-pgstac"]
+gpu = ["cogzilla-api/gpu"]
+pgstac = ["cogzilla-api/pgstac"]
 
 [dependencies]
-cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
-cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff" }
-cogzilla-codec = { path = "../cogzilla-codec" }
-cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-tms = { path = "../cogzilla-tms" }
-cogzilla-kernel = { path = "../cogzilla-kernel" }
-cogzilla-io = { path = "../cogzilla-io" }
-cogzilla-zarr = { path = "../cogzilla-zarr" }
-cogzilla-zonal = { path = "../cogzilla-zonal" }
-cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
-cogzilla-catalog = { path = "../cogzilla-catalog" }
-cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
-cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
-thiserror.workspace = true
-bytes.workspace = true
-dashmap.workspace = true
-ahash.workspace = true
-tokio.workspace = true
+cogzilla-api = { path = "../cogzilla-api", default-features = false }
+clap.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-http-body-util.workspace = true
-serde_json.workspace = true
-clap.workspace = true
-tracing.workspace = true
-futures-util.workspace = true
-tracing-subscriber.workspace = true
 mimalloc = { version = "0.1", default-features = false }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [[example]]
 name = "e2e_realistic_workload_bench"
@@ -56,11 +36,23 @@ name = "pgstac_api"
 required-features = ["pgstac"]
 
 [dev-dependencies]
+bytes.workspace = true
 cogzilla-catalog = { path = "../cogzilla-catalog", features = ["test-fixtures"] }
+cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-gpu = { path = "../cogzilla-gpu" }
 cogzilla-io = { path = "../cogzilla-io", features = ["test-util"] }
+cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-pgstac = { path = "../cogzilla-pgstac" }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
+http-body-util.workspace = true
 libdeflater.workspace = true
 reqwest.workspace = true
+serde_json.workspace = true
 tokio-postgres.workspace = true
 zune-jpeg.workspace = true
 

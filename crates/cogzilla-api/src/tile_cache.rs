@@ -38,7 +38,7 @@ pub fn compute_tile_etag(key: Option<&str>, bytes: &[u8]) -> HeaderValue {
         None => etag_hasher().hash_one(bytes),
     };
     let s = format!("W/\"cgz-{h:016x}-{}\"", bytes.len());
-    HeaderValue::from_str(&s).expect("valid ASCII ETag")
+    HeaderValue::from_str(&s).unwrap_or_else(|_| HeaderValue::from_static("W/\"cgz-0\""))
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +101,11 @@ impl<'a> InFlightGuard<'a> {
     fn complete(mut self, res: Result<CachedTile, Arc<EngineError>>) {
         self.completed = true;
         {
-            let mut lock = self.slot.result.lock().unwrap();
+            let mut lock = self
+                .slot
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *lock = Some(res);
         }
         self.inflight
@@ -136,6 +140,18 @@ pub struct TileCache {
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub coalesced: AtomicU64,
+}
+
+impl std::fmt::Debug for TileCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileCache")
+            .field("ready_entries", &self.ready.len())
+            .field("inflight_entries", &self.inflight.len())
+            .field("hits", &self.hits.load(Ordering::Relaxed))
+            .field("misses", &self.misses.load(Ordering::Relaxed))
+            .field("coalesced", &self.coalesced.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl TileCache {
@@ -351,7 +367,11 @@ impl TileCache {
                             completed: false,
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-                        let f = render_opt.take().expect("render_fn called once");
+                        let Some(f) = render_opt.take() else {
+                            return Err(EngineError::Io(cogzilla_io::IoError::Fs(
+                                std::io::Error::other("render_fn already consumed"),
+                            )));
+                        };
                         return match f().await {
                             Ok((bytes, content_type, etag_extra, extra_headers)) => {
                                 let etag = is_binary_content_type(content_type).then(|| match etag_extra {
@@ -389,7 +409,12 @@ impl TileCache {
                 notified.as_mut().enable();
 
                 // Re-check result after enabling notification to prevent lost wakeups.
-                if let Some(res) = slot.result.lock().unwrap().clone() {
+                if let Some(res) = slot
+                    .result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
                     return res.map_err(EngineError::Shared);
                 }
                 // Also check if slot was already removed (cancelled owner).
@@ -401,7 +426,12 @@ impl TileCache {
                 if still_present {
                     notified.await;
                 }
-                if let Some(res) = slot.result.lock().unwrap().clone() {
+                if let Some(res) = slot
+                    .result
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                {
                     return res.map_err(EngineError::Shared);
                 }
                 // Owner cancelled without a result: loop to retry and become the new owner.

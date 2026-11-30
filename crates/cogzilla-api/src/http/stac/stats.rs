@@ -98,7 +98,9 @@ async fn handle_get_statistics_multi_epoch(
     let (_, is_spatial_alg) = check_stats_algorithm(pq_stac.algorithm.as_deref(), true)?;
     if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
         let raw = resolve_stac_epochs_raw(engine, stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
-        let plan = raw.plan.expect("multi-epoch plan present");
+        let plan = raw.plan.ok_or_else(|| {
+            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+        })?;
         let entry_opts: Vec<_> = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
         let ordered = fanout_per_asset_stats_native(&engine.tiler, raw.resolved.as_polymorphic(), &entry_opts, &build_stats_options(&pq_stac, false)?, pq_stac.max_size, None, false, pq_stac.unscale, pq_stac.nodata, None, false).await?;
         let fallback_bidx: &[u16] = if pq_stac.asset_entries.len() > 1 { &pq_stac.bidx } else { &[] };

@@ -35,7 +35,6 @@ pub(crate) mod query;
 mod request_helpers;
 mod responses;
 mod router;
-mod server;
 mod stac;
 mod stac_helpers;
 mod statistics;
@@ -62,6 +61,15 @@ pub struct StreamBody {
     >,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     ignore_rtt: bool,
+}
+
+impl std::fmt::Debug for StreamBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamBody")
+            .field("has_permit", &self.permit.is_some())
+            .field("ignore_rtt", &self.ignore_rtt)
+            .finish_non_exhaustive()
+    }
 }
 
 impl StreamBody {
@@ -182,7 +190,6 @@ pub(super) struct RequestCtx<'a> {
     pub(super) if_none_match: Option<&'a str>,
 }
 
-pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub use self::router::{handle_bytes_request, handle_request};
 pub(crate) use self::band_request::to_auto_channel_query;
 pub(crate) use self::geo::parse_coord_crs_with_epsg;

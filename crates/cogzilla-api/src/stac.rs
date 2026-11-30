@@ -20,7 +20,7 @@ pub use cogzilla_tiler::stac::{
 
 use crate::engine::{EngineError, TileEngine};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum StacSource {
     Urls(Vec<String>),
     Item(Arc<StacItem>),
@@ -37,10 +37,10 @@ impl StacSource {
     pub async fn load(self, engine: &TileEngine) -> Result<Arc<StacItem>, EngineError> {
         match self {
             StacSource::Item(item) => Ok(item),
-            StacSource::Urls(mut urls) => match urls.len() {
-                0 => Err(EngineError::BadRequest("missing ?url=".into())),
-                1 => load_stac_item(&engine.stac_cache, &engine.store, &urls.pop().unwrap()).await,
-                n => Err(EngineError::BadRequest(format!("this endpoint requires a single STAC ?url= (got {n})"))),
+            StacSource::Urls(urls) => match urls.as_slice() {
+                [] => Err(EngineError::BadRequest("missing ?url=".into())),
+                [url] => load_stac_item(&engine.stac_cache, &engine.store, url).await,
+                _ => Err(EngineError::BadRequest(format!("this endpoint requires a single STAC ?url= (got {})", urls.len()))),
             },
         }
     }

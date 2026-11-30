@@ -8,8 +8,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use tokio::net::TcpListener;
 
-use super::handle_request;
-use crate::engine::TileEngine;
+use cogzilla_api::config::Config;
+use cogzilla_api::engine::TileEngine;
+use cogzilla_api::handle_request;
 
 /// Bind and serve HTTP/1.1 + HTTP/2 requests until shutdown.
 pub async fn serve(engine: Arc<TileEngine>, addr: SocketAddr) -> std::io::Result<()> {
@@ -91,7 +92,7 @@ where
     // Close the listening socket immediately so load balancers get ECONNREFUSED instead of
     // queueing new handshakes in the kernel backlog while in-flight connections drain.
     drop(listener);
-    let drain_secs = crate::config::Config::global().shutdown_timeout_secs;
+    let drain_secs = Config::global().shutdown_timeout_secs;
     match tokio::time::timeout(
         std::time::Duration::from_secs(drain_secs),
         graceful.shutdown(),
@@ -104,4 +105,36 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn serve_listener_with_shutdown_serves_readyz_and_drains() {
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            serve_listener_with_shutdown(engine, listener, async move {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+        });
+        let r = reqwest::Client::new()
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+        assert_eq!(r.text().await.unwrap(), "ok");
+        let _ = tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(5), srv)
+            .await
+            .expect("server should drain")
+            .unwrap();
+    }
 }

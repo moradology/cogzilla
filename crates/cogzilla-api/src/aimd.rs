@@ -26,6 +26,7 @@ pub struct AimdSnapshot {
 }
 
 /// Lock-free adaptive AIMD concurrency limiter.
+#[derive(Debug)]
 pub struct AimdLimiter {
     enabled: bool,
     in_flight: AtomicUsize,
@@ -43,6 +44,7 @@ pub struct AimdLimiter {
 
 /// RAII permit acquired from [`AimdLimiter::try_acquire`]. Releases the in-flight slot and
 /// updates the AIMD window on drop using the observed request RTT.
+#[derive(Debug)]
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
     started: Instant,

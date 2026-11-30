@@ -12,7 +12,7 @@ use cogzilla_tiler::zarr::{
 use cogzilla_zarr::ZarrStore;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Response, StatusCode};
+use hyper::Response;
 use serde_json::Value;
 
 use crate::engine::{EngineError, TileEngine};
@@ -36,22 +36,22 @@ fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), EngineError> {
 }
 
 fn timeseries_output_to_resp(out: TimeseriesOutput) -> super::super::Resp {
-    match out {
-        TimeseriesOutput::Json { body, content_type } => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(super::super::RespBody::Full(Full::new(Bytes::from(body.to_string()))))
-            .unwrap(),
-        TimeseriesOutput::Ndjson(byte_stream) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"))
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(super::super::RespBody::Stream(
+    let (body, ct) = match out {
+        TimeseriesOutput::Json { body, content_type } => (
+            super::super::RespBody::Full(Full::new(Bytes::from(body.to_string()))),
+            content_type,
+        ),
+        TimeseriesOutput::Ndjson(byte_stream) => (
+            super::super::RespBody::Stream(
                 super::super::StreamBody::new(byte_stream).with_ignore_rtt(),
-            ))
-            .unwrap(),
-    }
+            ),
+            "application/x-ndjson",
+        ),
+    };
+    let mut resp = Response::new(body);
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
 }
 
 /// `GET /zarr/timeseries/{lon},{lat}`

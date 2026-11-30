@@ -47,7 +47,9 @@ async fn prepare_post_stats(
         let mut pq_stac = pq;
         if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
             let raw = resolve_stac_epochs_raw(engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
-            let plan = raw.plan.expect("multi-epoch plan present");
+            let plan = raw.plan.ok_or_else(|| {
+                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+            })?;
             let entry_opts = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
             let assets = raw.resolved.as_polymorphic();
             let cogs_opt = cogs_if_all_cog(&assets);

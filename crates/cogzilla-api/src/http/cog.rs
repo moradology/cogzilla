@@ -578,7 +578,12 @@ async fn handle_cog_preview(
             let d = r.render_bbox(engine, pq, bbox, cogzilla_proj::CrsModel::Geographic, out_w, out_h, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
-            let d = r.render_bbox(engine, pq, nat_bbox, crs_opt.unwrap(), out_w, out_h, pq.resample).await?;
+            let crs = crs_opt.ok_or_else(|| {
+                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(
+                    "expected CRS for georeferenced GeoTIFF render",
+                )))
+            })?;
+            let d = r.render_bbox(engine, pq, nat_bbox, crs, out_w, out_h, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
             let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.render.style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;

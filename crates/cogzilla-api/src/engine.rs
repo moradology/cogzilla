@@ -56,6 +56,18 @@ pub struct TileEngine {
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
 }
 
+impl std::fmt::Debug for TileEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileEngine")
+            .field("scenes", &self.scenes.len())
+            .field("catalogs", &self.catalogs.len())
+            .field("tile_cache", &self.tile_cache)
+            .field("aimd", &self.aimd)
+            .field("gpu_enabled", &self.gpu.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TileEngine {
     pub fn new(cache_max_bytes: usize) -> Self {
         Self::with_store(Arc::new(CogStore::new(cache_max_bytes)))

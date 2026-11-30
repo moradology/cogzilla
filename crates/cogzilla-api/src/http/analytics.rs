@@ -145,7 +145,9 @@ async fn sample_multi_epoch_stac_matrix(
     let n_pts = lonlat_pts.len();
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
     for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
-        let mat = mat_opt.expect("selection matrix populated");
+        let mat = mat_opt.ok_or_else(|| {
+            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("selection matrix missing")))
+        })?;
         total_blocks += mat.blocks_fetched;
         for (pt_i, row) in mat.rows.iter().enumerate() {
             if row.iter().any(|v| v.is_finite()) && !per_point_valid_epochs[pt_i].contains(&sel.epoch_1based) {
@@ -193,7 +195,10 @@ pub(super) async fn handle_stac_points(
     let matrix = if items.len() > 1 {
         sample_multi_epoch_stac_matrix(engine, pq, &items, Arc::new(lonlat_pts), pq.resample, None).await?
     } else {
-        let item = items.into_iter().next().unwrap();
+        let item = items
+            .into_iter()
+            .next()
+            .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
         let (names, cogs, rw) = crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
         let opts = stac_sample_opts(stac_prefix, pq, &names);
         sample_stac_matrix(&engine.tiler, opts, names, cogs, rw, &lonlat_pts, pq.resample, None).await?
@@ -232,7 +237,10 @@ pub(super) async fn handle_stac_profile(
         return json_ok(build_profile_response_json(&prof, &matrix)?);
     }
 
-    let item = items.into_iter().next().unwrap();
+    let item = items
+        .into_iter()
+        .next()
+        .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
     let (names, cogs, rw) = crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
     let ref_cog = cogs.first().ok_or_else(|| EngineError::NotFound("no matching STAC assets resolved for profile".into()))?;
     let (prof, ds_m) = discretize_cog_profile(&engine.tiler, ref_cog, &norm_parts, is_multi, &params.sampling)?;

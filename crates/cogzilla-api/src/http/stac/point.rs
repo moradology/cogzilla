@@ -24,7 +24,9 @@ pub(super) async fn handle_point(
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
 
     if raw.items.len() > 1 {
-        let plan = raw.plan.expect("multi-epoch plan present");
+        let plan = raw.plan.ok_or_else(|| {
+            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+        })?;
         let assets = raw.resolved.as_polymorphic();
         let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
         let ordered = fanout_stac_point_queries(

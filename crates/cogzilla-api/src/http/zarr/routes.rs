@@ -32,22 +32,19 @@ fn binary_ok_with_etag_hdr(
     if let Some(inm) = if_none_match
         && crate::http::responses::etag_matches(inm, etag)
     {
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(ETAG, etag_hdr)
-            .header(CACHE_CONTROL, cc)
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().insert(ETAG, etag_hdr);
+        resp.headers_mut().insert(CACHE_CONTROL, cc);
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        return resp;
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(ETAG, etag_hdr)
-        .header(CACHE_CONTROL, cc)
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .body(Full::new(body))
-        .unwrap()
+    let mut resp = Response::new(Full::new(body));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ETAG, etag_hdr);
+    resp.headers_mut().insert(CACHE_CONTROL, cc);
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
 }
 
 pub(super) fn binary_ok_with_etag(
@@ -229,14 +226,15 @@ where
             Err(e) => Err(e),
         },
         _ => {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
-                .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-                .body(super::super::RespBody::Full(Full::new(Bytes::from(
-                    r#"{"detail":"Zarr route not found"}"#,
-                ))))
-                .unwrap();
+            let mut resp = Response::new(super::super::RespBody::Full(Full::new(Bytes::from(
+                r#"{"detail":"Zarr route not found"}"#,
+            ))));
+            *resp.status_mut() = StatusCode::NOT_FOUND;
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            return resp;
         }
     };
 
