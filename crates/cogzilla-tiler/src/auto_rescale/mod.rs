@@ -56,6 +56,14 @@ pub struct AutoRescaleCache {
     clock: AtomicU64,
 }
 
+impl std::fmt::Debug for AutoRescaleCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoRescaleCache")
+            .field("sketches_len", &self.sketches.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for AutoRescaleCache {
     fn default() -> Self {
         Self::new()

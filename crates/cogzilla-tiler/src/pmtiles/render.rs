@@ -29,6 +29,7 @@ use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 
 /// Request parameters for rendering a decoded PMTiles tile.
+#[derive(Debug)]
 pub struct PmTilesRenderParams<'a> {
     pub z: u8,
     pub x: u32,
@@ -50,6 +51,7 @@ pub struct PmTilesRenderParams<'a> {
 }
 
 /// Output of decoded PMTiles rendering before HTTP-level GeoTIFF/NPY wrapping.
+#[derive(Debug)]
 pub struct PmTilesRenderedTile {
     pub raw_bytes: Bytes,
     pub eff_fmt: OutputFormat,

@@ -36,6 +36,7 @@ pub struct TemporalWindow {
 }
 
 /// Result of compositing 2..=4 temporal windows and evaluating a cross-window expression.
+#[derive(Debug)]
 pub struct TemporalComposite {
     pub selected: Selected,
     pub used_assets: Vec<String>,
@@ -43,6 +44,7 @@ pub struct TemporalComposite {
 }
 
 /// Request options for temporal window raster compositing.
+#[derive(Debug, Clone)]
 pub struct TemporalRasterOpts<'a> {
     pub expr_raw: &'a str,
     pub bidx: &'a [u16],
@@ -524,6 +526,7 @@ pub fn encode_temporal_raw_f32_or_npy(
 }
 
 /// Resolved TMS geometry and per-window scene URLs for a temporal mosaic tile request.
+#[derive(Debug)]
 pub struct TemporalTilePlan {
     pub buf_bbox: [f64; 4],
     pub dst_crs: CrsModel,

@@ -365,6 +365,7 @@ pub fn keep_algorithm_bands(
 }
 
 /// Borrowed query view for [`build_tile_request_for_tms`].
+#[derive(Debug)]
 pub struct TileQueryView<'a> {
     pub band_query: BandQuery,
     pub format_param: Option<&'a str>,
@@ -561,6 +562,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
 }
 
 /// Borrowed view of query fields needed for [`compile_stats_parts`] and [`build_stats_options_with_bands`].
+#[derive(Debug)]
 pub struct StatsQueryView<'a> {
     pub resample: ResampleMode,
     pub percentiles: &'a [f64],

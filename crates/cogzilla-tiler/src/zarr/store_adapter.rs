@@ -311,6 +311,25 @@ pub enum ByteStoreZarrAdapter<S: ByteStore> {
     Virtual(Arc<dyn ZarrStore>),
 }
 
+impl<S: ByteStore> std::fmt::Debug for ByteStoreZarrAdapter<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { fs, single_file, .. } => f
+                .debug_struct("Local")
+                .field("root", &fs.root())
+                .field("single_file", single_file)
+                .finish_non_exhaustive(),
+            Self::ByteStore { base_uri, is_remote, .. } => f
+                .debug_struct("ByteStore")
+                .field("base_uri", base_uri)
+                .field("is_remote", is_remote)
+                .finish_non_exhaustive(),
+            Self::Virtual(_) => f.debug_tuple("Virtual").field(&"..").finish(),
+        }
+    }
+}
+
 impl<S: ByteStore> Clone for ByteStoreZarrAdapter<S> {
     fn clone(&self) -> Self {
         match self {

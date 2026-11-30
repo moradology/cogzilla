@@ -29,6 +29,7 @@ use crate::stac::server_render::preview_scaled_dims;
 const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 /// Resolved rendering target for `/stac/preview`.
+#[derive(Debug)]
 pub struct StacPreviewPlan {
     pub render_bbox: [f64; 4],
     pub out_bbox: [f64; 4],
@@ -269,6 +270,7 @@ pub fn describe_multi_epoch_expr_parts(
 }
 
 /// Resolved raw STAC items, assets, and optional multi-epoch plan before band/slot expansion.
+#[derive(Debug)]
 pub struct ResolvedStacRaw {
     pub items: Vec<Arc<crate::stac::StacItem>>,
     pub names: Vec<String>,
@@ -281,6 +283,7 @@ pub struct ResolvedStacRaw {
 }
 
 /// Resolved and band-expanded STAC assets ready for rendering or statistics.
+#[derive(Debug)]
 pub struct ResolvedStacExpanded {
     pub items: Vec<Arc<crate::stac::StacItem>>,
     pub names: Vec<String>,

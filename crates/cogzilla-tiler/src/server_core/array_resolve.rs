@@ -20,7 +20,7 @@ use crate::server_core::format::{
 use crate::server_core::paint::{self, Paint};
 
 /// What a `/cog`, `/stac`, or `/mosaicjson` array is decided by.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum ArrayAsked<Q> {
     /// The values in their type: the rule, the assets asked for (none on `/cog`), the band
     /// math, whether a mask was asked for, the assets' own band math and the request
@@ -83,6 +83,7 @@ where
 }
 
 /// Pure query parameters needed to paint a float32 `.npy` into `|u1` bytes.
+#[derive(Debug)]
 pub struct ShownPaintSpec<'a> {
     pub return_mask: bool,
     pub colormap: ColormapName,

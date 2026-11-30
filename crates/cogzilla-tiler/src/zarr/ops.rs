@@ -23,7 +23,7 @@ use crate::zarr::render::{
 
 /// Owned counterpart to [`SelectedVariable`] for moving across `'static` async closures
 /// (e.g., concurrent FeatureCollection / zones statistics tasks).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct OwnedSelectedVariable {
     pub name: String,
     pub store_prefix: String,
@@ -58,6 +58,7 @@ impl OwnedSelectedVariable {
 }
 
 /// Parameters required to validate and compile a [`ZarrRenderSpec`].
+#[derive(Debug)]
 pub struct ZarrRenderSpecParams<'a> {
     pub buffer: f32,
     pub algorithm: Option<&'a str>,
@@ -514,6 +515,7 @@ pub fn eval_scalar_plane_expr_f64(plane: Vec<f32>, spec: &ZarrRenderSpec) -> Vec
 }
 
 /// Resolved multiscale Zarr variable target for `POST /zarr/profile`.
+#[derive(Debug)]
 pub struct ResolvedProfileTarget<'a> {
     pub store_prefix: String,
     pub meta: &'a ArrayMeta,

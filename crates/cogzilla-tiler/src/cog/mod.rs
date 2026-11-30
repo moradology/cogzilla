@@ -266,7 +266,7 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct EngineStats {
     pub tiles_served: AtomicU64,
     pub empty_short_circuits: AtomicU64,
@@ -281,6 +281,17 @@ pub struct CatalogCaches {
     pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub geoparquet_cache: SyncMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
+}
+
+impl std::fmt::Debug for CatalogCaches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("CatalogCaches");
+        s.field("stac_len", &self.stac_cache.len())
+            .field("mosaicjson_len", &self.mosaicjson_cache.len());
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        s.field("geoparquet_len", &self.geoparquet_cache.len());
+        s.finish_non_exhaustive()
+    }
 }
 
 impl Default for CatalogCaches {
@@ -314,6 +325,17 @@ pub struct TilerContext<S: CogBlockStore> {
     pub stats: Arc<EngineStats>,
     pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
     pub catalog_caches: Arc<CatalogCaches>,
+}
+
+impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TilerContext")
+            .field("opened_cogs", &self.cog_cache.len())
+            .field("cached_crs", &self.crs_cache.len())
+            .field("has_gpu", &self.gpu.is_some())
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is

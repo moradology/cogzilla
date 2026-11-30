@@ -47,6 +47,7 @@ pub fn crs_models_exact_same(
         || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees())
 }
 
+#[derive(Debug)]
 pub enum ZarrRectCoords {
     Separable {
         u_cols: Vec<f32>,
@@ -167,6 +168,7 @@ impl ZarrRectCoords {
     }
 }
 
+#[derive(Debug)]
 pub struct BuiltZarrRectCoords {
     pub coords: ZarrRectCoords,
     pub grid_w: usize,

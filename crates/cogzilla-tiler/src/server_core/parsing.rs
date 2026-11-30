@@ -316,6 +316,7 @@ pub fn route_applies_algorithm(segs: &[&str]) -> bool {
 }
 
 /// Borrowed view of query fields needed by [`validate_query`].
+#[derive(Debug)]
 pub struct ValidateQueryInput<'a> {
     pub errors: &'a [String],
     pub algorithm: Option<&'a str>,

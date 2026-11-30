@@ -65,6 +65,7 @@ pub struct AssetSpec {
 }
 
 /// What an asset gives to the stacked bands of an item.
+#[derive(Debug)]
 pub enum AssetBands {
     /// These of its bands, counted from zero.
     Pick(Vec<usize>),

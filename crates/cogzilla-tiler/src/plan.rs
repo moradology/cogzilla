@@ -94,6 +94,37 @@ pub enum VectorExtractMode {
     Polygonize,
 }
 
+impl VectorExtractMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contours => "contours",
+            Self::Isobands => "isobands",
+            Self::Polygonize => "polygonize",
+        }
+    }
+}
+
+impl std::fmt::Display for VectorExtractMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for VectorExtractMode {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "contours" => Ok(Self::Contours),
+            "isobands" => Ok(Self::Isobands),
+            "polygonize" => Ok(Self::Polygonize),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown vector extract mode '{s}' (expected one of: contours, isobands, polygonize)"
+            ))),
+        }
+    }
+}
+
 /// Level specification for marching-squares contours / isobands (#813).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContourExtractSpec {
@@ -357,9 +388,10 @@ impl RenderStyle {
 }
 
 /// Output encoding requested by [`RenderPlan`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum TilerOutputFormat {
     /// JPEG when all pixels are opaque, PNG when any pixel is transparent/masked.
+    #[default]
     Auto,
     Raster(OutputFormat),
     GeoTiff(GeoTiffWriteOptions),
@@ -368,6 +400,16 @@ pub enum TilerOutputFormat {
 }
 
 impl TilerOutputFormat {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Raster(fmt) => fmt.as_str(),
+            Self::GeoTiff(_) => "geotiff",
+            Self::GeoJson => "geojson",
+            Self::Mvt => "mvt",
+        }
+    }
+
     pub fn content_type(&self) -> &'static str {
         match self {
             Self::Auto => "image/png",
@@ -379,8 +421,32 @@ impl TilerOutputFormat {
     }
 }
 
+impl std::fmt::Display for TilerOutputFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TilerOutputFormat {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "tif" | "tiff" | "geotiff" => Ok(Self::GeoTiff(GeoTiffWriteOptions::default())),
+            "geojson" => Ok(Self::GeoJson),
+            "mvt" | "pbf" => Ok(Self::Mvt),
+            other => other.parse::<OutputFormat>().map(Self::Raster).map_err(|_| {
+                cogzilla_raster::ParseEnumError(format!(
+                    "unknown tiler output format '{s}' (expected one of: auto, png, webp, jpeg, raw_f32, raw_f64, npy, npy_f64, raw_rgba, geotiff, geojson, mvt)"
+                ))
+            }),
+        }
+    }
+}
+
 /// Complete rendering plan for [`crate::reader::DatasetReader::render`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct RenderPlan {
     pub style: RenderStyle,
     pub format: TilerOutputFormat,
@@ -393,6 +459,16 @@ pub struct RenderPlan {
     pub custom_colormap: Option<CustomColormap>,
     pub color_formula: Option<ColorFormula>,
     pub ortho: OrthoOptions,
+}
+
+impl Default for RenderStyle {
+    fn default() -> Self {
+        Self::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        }
+    }
 }
 
 impl RenderPlan {
@@ -412,6 +488,12 @@ impl RenderPlan {
     }
 }
 
+impl Default for RenderPlan {
+    fn default() -> Self {
+        Self::new(RenderStyle::default(), TilerOutputFormat::default())
+    }
+}
+
 /// Execution path actually taken by [`crate::reader::DatasetReader::render`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RenderPath {
@@ -423,6 +505,39 @@ pub enum RenderPath {
     Gpu,
     /// Generic fallback (`DatasetReader::read` to f32 planes followed by `encode_raster_buffer`).
     Generic,
+}
+
+impl RenderPath {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::FusedCpu => "fused_cpu",
+            Self::Gpu => "gpu",
+            Self::Generic => "generic",
+        }
+    }
+}
+
+impl std::fmt::Display for RenderPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for RenderPath {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "passthrough" => Ok(Self::Passthrough),
+            "fused_cpu" | "fused-cpu" | "fusedcpu" => Ok(Self::FusedCpu),
+            "gpu" => Ok(Self::Gpu),
+            "generic" => Ok(Self::Generic),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown render path '{s}' (expected one of: passthrough, fused_cpu, gpu, generic)"
+            ))),
+        }
+    }
 }
 
 /// Encoded raster or vector tile payload with its canonical MIME content type and execution path.
@@ -513,4 +628,143 @@ pub struct DatasetInfo {
     pub sample_type: SampleType,
     pub nodata: Option<f64>,
     pub band_descriptions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algorithms::{ALGORITHMS, AlgorithmId};
+    use crate::auto_rescale::AutoRescaleCache;
+    use crate::cog::{CatalogCaches, EngineStats, TilerContext};
+    use crate::mosaic::MosaicQuery;
+    use crate::point_batch::PointResample;
+    use crate::profile::{DEFAULT_PROFILE_SAMPLES, ProfileParams, ProfileSampling};
+    use crate::stac::{AssetFormat, EpochFootprintMode};
+    use crate::vector::{VectorExtractMode as VecExtractMode, VectorTileFormat};
+    use crate::zarr::{ZarrCaches, ZarrOpenOpts};
+    use crate::zonal_grid::Bins;
+
+    #[test]
+    fn tiler_enums_display_and_from_str_roundtrip() {
+        for def in ALGORITHMS {
+            let id = def.id;
+            assert_eq!(id.to_string(), def.name);
+            assert_eq!(id.to_string().parse::<AlgorithmId>().unwrap(), id);
+            for alias in def.aliases {
+                assert_eq!(alias.parse::<AlgorithmId>().unwrap(), id);
+            }
+        }
+        let err = "bogus_alg".parse::<AlgorithmId>().unwrap_err();
+        assert!(err.to_string().contains("hillshade"));
+
+        for fmt in [
+            TilerOutputFormat::Auto,
+            TilerOutputFormat::Raster(OutputFormat::Png),
+            TilerOutputFormat::Raster(OutputFormat::Webp { quality: Some(85.0) }),
+            TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
+            TilerOutputFormat::Raster(OutputFormat::RawF32),
+            TilerOutputFormat::Raster(OutputFormat::RawF64),
+            TilerOutputFormat::Raster(OutputFormat::Npy),
+            TilerOutputFormat::Raster(OutputFormat::NpyF64),
+            TilerOutputFormat::Raster(OutputFormat::RawRgba),
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+            TilerOutputFormat::GeoJson,
+            TilerOutputFormat::Mvt,
+        ] {
+            let s = fmt.to_string();
+            let parsed: TilerOutputFormat = s.parse().unwrap();
+            assert_eq!(parsed.to_string(), s);
+        }
+        assert_eq!("tif".parse::<TilerOutputFormat>().unwrap().to_string(), "geotiff");
+        assert_eq!("pbf".parse::<TilerOutputFormat>().unwrap().to_string(), "mvt");
+        let err = "bogus_fmt".parse::<TilerOutputFormat>().unwrap_err();
+        assert!(err.to_string().contains("geotiff"));
+
+        for rp in [
+            RenderPath::Passthrough,
+            RenderPath::FusedCpu,
+            RenderPath::Gpu,
+            RenderPath::Generic,
+        ] {
+            assert_eq!(rp.to_string().parse::<RenderPath>().unwrap(), rp);
+        }
+        assert_eq!("fused-cpu".parse::<RenderPath>().unwrap(), RenderPath::FusedCpu);
+        assert!("bogus".parse::<RenderPath>().unwrap_err().to_string().contains("passthrough"));
+
+        for mode in [
+            VectorExtractMode::Contours,
+            VectorExtractMode::Isobands,
+            VectorExtractMode::Polygonize,
+        ] {
+            assert_eq!(mode.to_string().parse::<VectorExtractMode>().unwrap(), mode);
+        }
+        assert!("bogus".parse::<VectorExtractMode>().unwrap_err().to_string().contains("contours"));
+
+        for mode in [
+            VecExtractMode::Contours,
+            VecExtractMode::Isobands,
+            VecExtractMode::Polygonize,
+        ] {
+            assert_eq!(mode.to_string().parse::<VecExtractMode>().unwrap(), mode);
+        }
+        assert!("bogus".parse::<VecExtractMode>().unwrap_err().to_string().contains("contours"));
+
+        for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
+            assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);
+        }
+        assert_eq!("pbf".parse::<VectorTileFormat>().unwrap(), VectorTileFormat::Mvt);
+        assert!("bogus".parse::<VectorTileFormat>().unwrap_err().to_string().contains("geojson"));
+
+        for pr in [PointResample::Nearest, PointResample::Bilinear, PointResample::Cubic] {
+            assert_eq!(pr.to_string().parse::<PointResample>().unwrap(), pr);
+        }
+        assert!("bogus".parse::<PointResample>().unwrap_err().to_string().contains("nearest"));
+
+        for af in [AssetFormat::Cog, AssetFormat::Zarr] {
+            assert_eq!(af.to_string().parse::<AssetFormat>().unwrap(), af);
+        }
+        assert!("bogus".parse::<AssetFormat>().unwrap_err().to_string().contains("cog"));
+
+        for fm in [EpochFootprintMode::Intersection, EpochFootprintMode::Union] {
+            assert_eq!(fm.to_string().parse::<EpochFootprintMode>().unwrap(), fm);
+        }
+        assert!("bogus".parse::<EpochFootprintMode>().unwrap_err().to_string().contains("intersection"));
+    }
+
+    #[test]
+    fn tiler_option_defaults_and_debug() {
+        let plan = RenderPlan::default();
+        assert_eq!(plan.format.to_string(), "auto");
+        assert_eq!(plan.resample, ResampleMode::Bilinear);
+        assert!(plan.return_mask);
+        assert!(format!("{plan:?}").contains("RenderPlan"));
+
+        let read_opts = ReadOpts::default();
+        assert_eq!(read_opts.resample, ResampleMode::Bilinear);
+        let point_opts = PointOpts::default();
+        assert!(!point_opts.unscale);
+        let stats_opts = DatasetStatsOpts::default();
+        assert_eq!(stats_opts.max_size, 1024);
+        let zarr_opts = ZarrOpenOpts::default();
+        assert!(!zarr_opts.decode_times);
+        let mq = MosaicQuery::default();
+        assert_eq!(mq.max_scenes, 64);
+        let pp = ProfileParams::default();
+        assert_eq!(pp.sampling, ProfileSampling::FixedSamples(DEFAULT_PROFILE_SAMPLES));
+        assert_eq!(Bins::default(), Bins::Count(10));
+
+        let ctx = TilerContext::new(cogzilla_io::MemoryByteStore::new(), 1024 * 1024);
+        let ctx_dbg = format!("{ctx:?}");
+        assert!(ctx_dbg.contains("TilerContext"));
+        assert!(ctx_dbg.contains("opened_cogs: 0"));
+
+        let caches_dbg = format!("{:?}", CatalogCaches::new());
+        assert!(caches_dbg.contains("CatalogCaches"));
+        let zarr_dbg = format!("{:?}", ZarrCaches::new());
+        assert!(zarr_dbg.contains("ZarrCaches"));
+        let ar_dbg = format!("{:?}", AutoRescaleCache::new());
+        assert!(ar_dbg.contains("AutoRescaleCache"));
+        let es_dbg = format!("{:?}", EngineStats::default());
+        assert!(es_dbg.contains("EngineStats"));
+    }
 }

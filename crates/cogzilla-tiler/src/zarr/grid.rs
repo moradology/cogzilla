@@ -18,6 +18,7 @@ pub(super) fn unshifted_crs(mut crs: &CrsModel) -> &CrsModel {
 
 /// Precomputed `(u, v)` source-pixel coordinate plan for a rectangular output grid
 /// `(out_w × out_h)` plus `halo` border pixels, along with the covering source window `[wx0..wx1, wy0..wy1]`.
+#[derive(Debug)]
 pub enum ZarrRectPlan {
     Separable {
         u_cols: Vec<f32>,

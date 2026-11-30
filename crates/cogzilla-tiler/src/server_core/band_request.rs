@@ -13,7 +13,7 @@ use crate::stac::server_helpers::expression_parts;
 use super::{algorithm_math, algorithm_params};
 
 /// Query parameters consumed by [`build_band_request`] and [`compose_algorithm_over_expression`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct BandQuery {
     pub bidx: Vec<u16>,
     pub expr_raw: Option<String>,

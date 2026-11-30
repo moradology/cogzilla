@@ -118,7 +118,7 @@ pub fn normalize_batch_coords(
     Ok(out)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointResample {
     Nearest,
     Bilinear,
@@ -126,6 +126,14 @@ pub enum PointResample {
 }
 
 impl PointResample {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearest => "nearest",
+            Self::Bilinear => "bilinear",
+            Self::Cubic => "cubic",
+        }
+    }
+
     pub fn from_mode(mode: ResampleMode) -> Result<Self, TilerError> {
         match mode {
             ResampleMode::Nearest => Ok(Self::Nearest),
@@ -133,6 +141,27 @@ impl PointResample {
             ResampleMode::Cubic => Ok(Self::Cubic),
             other => Err(TilerError::BadRequest(format!(
                 "unsupported point resampling '{other:?}' (use nearest, bilinear, or cubic)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for PointResample {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PointResample {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nearest" => Ok(Self::Nearest),
+            "bilinear" => Ok(Self::Bilinear),
+            "cubic" => Ok(Self::Cubic),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown point resampling '{s}' (expected one of: nearest, bilinear, cubic)"
             ))),
         }
     }
@@ -615,7 +644,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
 
 /// Shared WGS84-to-Zarr-pixel projector and stencil collector used by `GET /zarr/point`,
 /// `POST /zarr/points`, and `GET|POST /zarr/timeseries` (#797).
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct ZarrPointProjection {
     geo: ZarrGeo,
     pub ifd_w: i64,

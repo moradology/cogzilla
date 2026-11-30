@@ -59,6 +59,14 @@ pub enum AlgorithmId {
 }
 
 impl AlgorithmId {
+    /// Canonical algorithm name as advertised by `GET /algorithms`.
+    pub fn as_str(self) -> &'static str {
+        ALGORITHMS
+            .iter()
+            .find(|def| def.id == self)
+            .map_or("", |def| def.name)
+    }
+
     /// Convert a speckle [`AlgorithmId`] (`Lee`, `GammaMap`, `RefinedLee`) into [`cogzilla_raster::SpeckleAlgorithm`].
     #[inline]
     pub const fn to_speckle_algorithm(
@@ -73,6 +81,25 @@ impl AlgorithmId {
             Self::RefinedLee => Some(cogzilla_raster::SpeckleAlgorithm::RefinedLee { window, looks, to_db }),
             _ => None,
         }
+    }
+}
+
+impl std::fmt::Display for AlgorithmId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AlgorithmId {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        lookup_algorithm(s.trim()).map(|def| def.id).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown algorithm '{s}' (expected one of: {})",
+                supported_algorithms_display()
+            ))
+        })
     }
 }
 

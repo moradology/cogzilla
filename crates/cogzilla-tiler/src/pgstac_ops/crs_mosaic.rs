@@ -25,6 +25,7 @@ use super::encoding::{
 use super::warp_math::{MAX_PART_SIDE, PartSize, fold_within_limits, part_dims, warped_resolution_crs};
 
 /// Parameters for [`render_crs_bbox_mosaic`].
+#[derive(Debug)]
 pub struct CrsMosaicParams<'a> {
     pub scenes: &'a [Vec<String>],
     pub bbox: [f64; 4],
@@ -67,6 +68,14 @@ pub struct CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt> {
     pub paint_selected: FPaint,
     /// Resolve the raw `.npy` / `.tif` output [`SampleType`] from the first scene's sample types.
     pub resolve_raw_st: FRawSt,
+}
+
+impl<FBands, FUnscale, FPaint, FRawSt> std::fmt::Debug
+    for CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrsMosaicCallbacks").finish_non_exhaustive()
+    }
 }
 
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.

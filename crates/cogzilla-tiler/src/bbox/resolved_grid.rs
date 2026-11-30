@@ -16,6 +16,7 @@ use super::core::select_ifd_for_bbox;
 use super::exact_f64::fetch_blocks_for_mask_mode;
 use super::geom::build_bbox_grid_geom;
 
+#[derive(Debug)]
 pub struct ResolvedCogGrid {
     pub primary_id: u64,
     pub gpu_ifd_idx: usize,

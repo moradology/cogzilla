@@ -6,6 +6,7 @@
 /// broadcasting to 2D (`2 × w × h` floats = 128 MB) avoids 128 MB CPU allocations, 16.7M-pixel
 /// broadcast loops, and 128 MB PCIe `Exact2D` uploads on `/cog/preview`, `/cog/bbox`, `/cog/crop`,
 /// `WorldCRS84Quad`, and `WebMercatorQuad` renders — on both GPU and CPU-only deployments.
+#[derive(Debug)]
 pub enum BboxCoordMap {
     Separable { u_cols: Vec<f32>, v_rows: Vec<f32> },
     Grid2D { grid_u: [f32; 289], grid_v: [f32; 289] },

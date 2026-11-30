@@ -16,6 +16,35 @@ pub enum EpochFootprintMode {
     Union,
 }
 
+impl EpochFootprintMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Intersection => "intersection",
+            Self::Union => "union",
+        }
+    }
+}
+
+impl std::fmt::Display for EpochFootprintMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for EpochFootprintMode {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "intersection" => Ok(Self::Intersection),
+            "union" => Ok(Self::Union),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown epoch footprint mode '{s}' (expected one of: intersection, union)"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EpochToken {
     Asset {

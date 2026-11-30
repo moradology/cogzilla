@@ -155,6 +155,22 @@ pub enum ZonesStatsOutput {
     },
 }
 
+impl std::fmt::Debug for ZonesStatsOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GeoJson { body, x_assets } => f
+                .debug_struct("GeoJson")
+                .field("body_len", &body.len())
+                .field("x_assets", x_assets)
+                .finish(),
+            Self::NdjsonStream { x_assets, .. } => f
+                .debug_struct("NdjsonStream")
+                .field("x_assets", x_assets)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
 struct NdjsonState<S: cogzilla_io::ByteStore, F> {
     first_chunk: Option<Bytes>,
     stream: ZoneFeatureStream<S>,

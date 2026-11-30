@@ -57,6 +57,15 @@ pub struct GpuBackend {
     in_flight: AtomicUsize,
 }
 
+impl std::fmt::Debug for GpuBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuBackend")
+            .field("policy", &self.policy)
+            .field("in_flight", &self.in_flight.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuBackend {
     /// Number of GPU tile/render operations currently executing.
     #[inline]

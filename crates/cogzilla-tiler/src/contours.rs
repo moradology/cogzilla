@@ -40,6 +40,7 @@ pub fn resolve_contours_route_format(
 /// For `.mvt`/`.pbf`, `unbuffered_tb` maps strictly to `[0, 4096] × [0, 4096]` while `sampled_tb`
 /// expands symmetrically by integer grid cells covering the requested clip buffer (`DEFAULT_MVT_BUFFER = 64`
 /// extent units when `?buffer=` is omitted) so adjacent tiles share identical boundary crossings.
+#[derive(Debug)]
 pub struct VectorTilePlan {
     pub mode: VectorExtractMode,
     pub spec: ContourExtractSpec,

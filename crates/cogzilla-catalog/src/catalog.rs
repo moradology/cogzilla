@@ -372,6 +372,15 @@ pub struct InMemoryCatalog {
     overflow: Vec<u32>,
 }
 
+impl std::fmt::Debug for InMemoryCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryCatalog")
+            .field("scene_count", &self.uris.len())
+            .field("overflow_count", &self.overflow.len())
+            .finish_non_exhaustive()
+    }
+}
+
 use crate::datetime::{NS_PER_SEC, extract_json_datetime_interval};
 
 impl InMemoryCatalog {
@@ -705,6 +714,21 @@ pub struct MosaicJsonCatalog {
     pub bounds: [f64; 4],
     pub raw_json: serde_json::Value,
     tiles: HashMap<String, Vec<String>, FastHasher>,
+}
+
+impl std::fmt::Debug for MosaicJsonCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicJsonCatalog")
+            .field("version", &self.version)
+            .field("doc_version", &self.doc_version)
+            .field("name", &self.name)
+            .field("minzoom", &self.minzoom)
+            .field("maxzoom", &self.maxzoom)
+            .field("quadkey_zoom", &self.quadkey_zoom)
+            .field("bounds", &self.bounds)
+            .field("tile_count", &self.tiles.len())
+            .finish_non_exhaustive()
+    }
 }
 
 fn apply_asset_prefix(prefix: &str, asset: &str) -> String {
@@ -1401,5 +1425,33 @@ mod tests {
             mj_cat.query_scenes_3857_async(&q_dt).await,
             Err(crate::CatalogError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn catalogs_implement_debug() {
+        let mem_cat = InMemoryCatalog::new(vec![SceneEntry {
+            uri: "/scene.tif".into(),
+            bbox_3857: [-100.0, -100.0, 100.0, 100.0],
+            priority: 1,
+        }]);
+        let mem_dbg = format!("{mem_cat:?}");
+        assert!(mem_dbg.contains("InMemoryCatalog"));
+        assert!(mem_dbg.contains("scene_count: 1"));
+
+        let mj_json = r#"{
+            "mosaicjson": "0.0.3",
+            "version": "1.0.0",
+            "name": "test-mosaic",
+            "minzoom": 0,
+            "maxzoom": 12,
+            "quadkey_zoom": 4,
+            "bounds": [-180.0, -85.0, 180.0, 85.0],
+            "tiles": { "0000": ["/scene.tif"] }
+        }"#;
+        let mj_cat = MosaicJsonCatalog::from_json_str(mj_json).unwrap();
+        let mj_dbg = format!("{mj_cat:?}");
+        assert!(mj_dbg.contains("MosaicJsonCatalog"));
+        assert!(mj_dbg.contains("test-mosaic"));
+        assert!(mj_dbg.contains("tile_count: 1"));
     }
 }

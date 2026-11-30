@@ -42,7 +42,7 @@ pub struct SlabKey;
 pub struct MultiBandSlabKey;
 
 /// Coordinate mapping passed from `stats::bbox` or `TileEngine` into `GpuBackend`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum BboxCoordSource<'a> {
     /// Separable 1D axes (used by `/cog/preview` native previews & WebMercator/EPSG:4326 tiles).
     Separable { u: &'a [f32], v: &'a [f32] },
@@ -283,6 +283,7 @@ pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u
 
 
 /// Input planes for [`GpuBackend::try_composite_mosaic`].
+#[derive(Debug)]
 pub enum MosaicCompositeInput<'a> {
     /// Single band across `2..=32` aligned scenes.
     Single(&'a [&'a [f32]]),
@@ -293,6 +294,7 @@ pub enum MosaicCompositeInput<'a> {
 }
 
 /// Desired output mode for [`GpuBackend::try_composite_mosaic`].
+#[derive(Debug)]
 pub enum MosaicCompositeOutput {
     /// Raw reduced `f32` plane(s).
     F32,
@@ -313,6 +315,7 @@ pub enum MosaicCompositeOutput {
 }
 
 /// Request descriptor for [`GpuBackend::try_composite_mosaic`].
+#[derive(Debug)]
 pub struct MosaicCompositeRequest<'a> {
     pub width: u32,
     pub height: u32,
@@ -322,6 +325,7 @@ pub struct MosaicCompositeRequest<'a> {
 }
 
 /// Output produced by [`GpuBackend::try_composite_mosaic`].
+#[derive(Debug)]
 pub enum MosaicCompositeResult {
     F32(Vec<f32>),
     F32Bands(Vec<Vec<f32>>),
@@ -365,6 +369,7 @@ pub struct ZarrGpuSourceKey<'a> {
 }
 
 /// Band shape + resolved source planes for [`GpuBackend::try_render_bbox`].
+#[derive(Debug)]
 pub enum GpuBboxBands<'a> {
     Single {
         cache_key: Option<SlabKey>,
@@ -441,6 +446,7 @@ pub enum GpuBboxBands<'a> {
 }
 
 /// Desired output mode for [`GpuBackend::try_render_bbox`].
+#[derive(Debug)]
 pub enum GpuBboxOutput<'a> {
     /// Styled single-band / DEM / Spectral / Expr output via a resolved 256-entry RGB LUT.
     StyledLut {
@@ -514,6 +520,7 @@ pub enum GpuBboxOutput<'a> {
 }
 
 /// Output produced by [`GpuBackend::try_render_bbox`].
+#[derive(Debug)]
 pub enum GpuBboxResult {
     Bytes(Bytes),
     Stats(GpuBandStats),

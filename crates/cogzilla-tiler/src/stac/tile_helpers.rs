@@ -49,6 +49,7 @@ pub fn occurrences(names: &[String]) -> Vec<usize> {
 pub use crate::algorithm_math::compose_over_results;
 
 /// Output of [`expand_stac_asset_bidx_plan`] describing how to update query state and expand slots.
+#[derive(Debug)]
 pub struct StacAssetExpansionPlan {
     pub expr_raw: Option<String>,
     pub clear_asset_exprs: bool,

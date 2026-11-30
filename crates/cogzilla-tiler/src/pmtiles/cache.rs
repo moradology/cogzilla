@@ -27,6 +27,7 @@ pub(crate) fn file_inode(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
+#[derive(Debug)]
 pub enum PmTilesFreshness {
     Local {
         path: PathBuf,
@@ -56,6 +57,18 @@ pub struct OpenedPmTiles {
     pub remote_validator: Option<RemoteValidator>,
     pub freshness: PmTilesFreshness,
     pub last_used: AtomicU64,
+}
+
+impl std::fmt::Debug for OpenedPmTiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedPmTiles")
+            .field("store_id", &self.store_id)
+            .field("url", &self.url)
+            .field("header", &self.header)
+            .field("root_dir_len", &self.root_dir.len())
+            .field("validator", &self.validator)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenedPmTiles {
@@ -114,6 +127,14 @@ pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
     inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
     pub(crate) budget: ByteBudget,
+}
+
+impl std::fmt::Debug for PmTilesArchiveCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PmTilesArchiveCache")
+            .field("len", &self.map.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PmTilesArchiveCache {
@@ -230,6 +251,14 @@ pub struct PmTilesLeafDirCache {
     inner: SingleflightLruCache<Arc<Vec<DirEntry>>>,
 }
 
+impl std::fmt::Debug for PmTilesLeafDirCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PmTilesLeafDirCache")
+            .field("current_bytes", &self.inner.current_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 impl PmTilesLeafDirCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -280,7 +309,7 @@ pub fn pmtiles_leaf_dir_cache() -> &'static PmTilesLeafDirCache {
     CACHE.get_or_init(|| PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES))
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum CachedDecodedTile {
     Elevation(Arc<DecodedBand>),
     Raster(Arc<DecodedTile>),
@@ -297,6 +326,14 @@ impl CachedDecodedTile {
 
 pub struct PmTilesDecodedTileCache {
     inner: SingleflightLruCache<Option<CachedDecodedTile>>,
+}
+
+impl std::fmt::Debug for PmTilesDecodedTileCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PmTilesDecodedTileCache")
+            .field("current_bytes", &self.inner.current_bytes())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PmTilesDecodedTileCache {

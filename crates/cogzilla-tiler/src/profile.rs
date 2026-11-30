@@ -34,11 +34,26 @@ pub enum ProfileSampling {
     NativeGrid,
 }
 
+impl Default for ProfileSampling {
+    fn default() -> Self {
+        Self::FixedSamples(DEFAULT_PROFILE_SAMPLES)
+    }
+}
+
 /// Validated query options controlling `POST /*/profile`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProfileParams {
     pub sampling: ProfileSampling,
     pub resample: ResampleMode,
+}
+
+impl Default for ProfileParams {
+    fn default() -> Self {
+        Self {
+            sampling: ProfileSampling::default(),
+            resample: ResampleMode::Bilinear,
+        }
+    }
 }
 
 /// Discretized WGS84 transect ready for batch raster sampling.

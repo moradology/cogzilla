@@ -37,6 +37,13 @@ pub enum VectorTileFormat {
 }
 
 impl VectorTileFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GeoJson => "geojson",
+            Self::Mvt => "mvt",
+        }
+    }
+
     pub fn from_ext(ext: &str) -> Option<Self> {
         match ext.trim().to_ascii_lowercase().as_str() {
             "geojson" => Some(Self::GeoJson),
@@ -50,6 +57,24 @@ impl VectorTileFormat {
             Self::GeoJson => "application/geo+json",
             Self::Mvt => "application/vnd.mapbox-vector-tile",
         }
+    }
+}
+
+impl std::fmt::Display for VectorTileFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for VectorTileFormat {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_ext(s).ok_or_else(|| {
+            cogzilla_raster::ParseEnumError(format!(
+                "unknown vector tile format '{s}' (expected one of: geojson, mvt, pbf)"
+            ))
+        })
     }
 }
 
@@ -90,6 +115,27 @@ impl VectorExtractMode {
             Self::Contours => "contours",
             Self::Isobands => "isobands",
             Self::Polygonize => "polygonize",
+        }
+    }
+}
+
+impl std::fmt::Display for VectorExtractMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.layer_name())
+    }
+}
+
+impl std::str::FromStr for VectorExtractMode {
+    type Err = cogzilla_raster::ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "contours" => Ok(Self::Contours),
+            "isobands" => Ok(Self::Isobands),
+            "polygonize" => Ok(Self::Polygonize),
+            _ => Err(cogzilla_raster::ParseEnumError(format!(
+                "unknown vector extract mode '{s}' (expected one of: contours, isobands, polygonize)"
+            ))),
         }
     }
 }

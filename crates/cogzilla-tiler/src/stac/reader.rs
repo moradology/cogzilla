@@ -194,6 +194,17 @@ pub struct StacReader<S: CogBlockStore, Z: ZarrByteStore = S> {
     pub rewritten_expr: Option<String>,
 }
 
+impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StacReader")
+            .field("item_id", &self.item.id)
+            .field("asset_names", &self.asset_names)
+            .field("slot_bands", &self.slot_bands)
+            .field("rewritten_expr", &self.rewritten_expr)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
     /// Construct a [`StacReader`] from already-opened raster assets (preserving server caches,
     /// Zarr selection options, and expanded per-slot band indices).
@@ -578,6 +589,18 @@ pub struct StacMultiEpochReader<S: CogBlockStore + ZarrByteStore> {
     pub slot_epochs: Vec<usize>,
     pub rewritten_expr: Option<String>,
     pub slot_descriptions: Vec<String>,
+}
+
+impl<S: CogBlockStore + ZarrByteStore> std::fmt::Debug for StacMultiEpochReader<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StacMultiEpochReader")
+            .field("item_count", &self.items.len())
+            .field("plan", &self.plan)
+            .field("asset_count", &self.assets.len())
+            .field("slot_bands", &self.slot_bands)
+            .field("rewritten_expr", &self.rewritten_expr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S: CogBlockStore + ZarrByteStore> StacMultiEpochReader<S> {

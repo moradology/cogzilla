@@ -123,6 +123,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
 }
 
 /// Options for [`sample_stac_matrix`].
+#[derive(Debug, Clone)]
 pub struct StacSampleOpts<'a> {
     pub stac_prefix: &'a str,
     pub entry_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
@@ -313,6 +314,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
 }
 
 /// Options for [`sample_mosaic_matrix`].
+#[derive(Debug, Clone)]
 pub struct MosaicSampleOpts<'a> {
     pub assets: &'a [String],
     pub bidx: &'a [u16],
