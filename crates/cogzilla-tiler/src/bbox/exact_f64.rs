@@ -5,7 +5,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::ElevationSampler;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::PolygonMask;
 
@@ -137,26 +136,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     } else {
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
-        let to_src = |x: f64, y: f64| -> (f64, f64) {
-            match dst_crs {
-                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
-                cogzilla_proj::CrsModel::Geographic => {
-                    let lon = if x > 180.0 { x - 360.0 } else { x };
-                    crs.from_lonlat_deg(lon, y)
-                }
-                other => {
-                    let (lon, lat) = other.to_lonlat_deg(x, y);
-                    if lon.is_finite() && lat.is_finite() {
-                        crs.from_lonlat_deg(lon, lat)
-                    } else {
-                        (f64::NAN, f64::NAN)
-                    }
-                }
-            }
-        };
-        let (s0x, s0y) = to_src(cx, cy);
-        let (s1x, s1y) = to_src(cx + dlx, cy);
-        let (s2x, s2y) = to_src(cx, cy + dly);
+        let (s0x, s0y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx, cy);
+        let (s1x, s1y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx + dlx, cy);
+        let (s2x, s2y) = super::geom::dst_to_src_crs(dst_crs, &crs, None, None, cx, cy + dly);
         let rx = (s1x - s0x).hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -220,110 +202,50 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
         }
         let touched_mask: Option<Vec<bool>> =
             poly_mask.map(|pm| pm.rasterize_all_touched(w, h, bbox, dst_crs));
-        if let Some(ref resolved) = rpc_ctx {
-            let full = cog.index.full_res();
-            let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
-            let scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
-            let dem = if let Some(ref dem_url) = ortho.dem_url {
-                let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
-                let tres = target_res.unwrap_or((1e-5, 1e-5));
-                Some(
-                    crate::ortho::prefetch_dem_for_wgs84_bounds(
-                        engine,
-                        dem_url,
-                        wgs_b,
-                        tres,
-                        ortho.rpc_height_offset,
-                    )
-                    .await?,
+        let full = cog.index.full_res();
+        let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+        let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+        let dem = if rpc_ctx.is_some()
+            && let Some(ref dem_url) = ortho.dem_url
+        {
+            let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+            let tres = target_res.unwrap_or((1e-5, 1e-5));
+            Some(
+                crate::ortho::prefetch_dem_for_wgs84_bounds(
+                    engine,
+                    dem_url,
+                    wgs_b,
+                    tres,
+                    ortho.rpc_height_offset,
                 )
-            } else {
-                None
-            };
-            for py in 0..h {
-                let y = bbox[3] - (py as f64 + 0.5) * dly;
-                for px in 0..w {
-                    if let Some(ref mask) = touched_mask
-                        && !mask[py * w + px]
-                    {
-                        continue;
-                    }
-                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                    let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(dst_crs, x, y);
-                    if !lon.is_finite() || !lat.is_finite() {
-                        continue;
-                    }
-                    let elev = match dem.as_ref() {
-                        Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
-                        None => resolved.base_height,
-                    };
-                    let (u, v) = resolved.model.forward_to_ifd_uv(lon, lat, elev, scale_x, scale_y);
-                    if u.is_finite() && v.is_finite() {
-                        us[py * w + px] = u;
-                        vs[py * w + px] = v;
-                        if u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64 {
-                            min_u = min_u.min(u);
-                            max_u = max_u.max(u);
-                            min_v = min_v.min(v);
-                            max_v = max_v.max(v);
-                        }
-                    }
-                }
-            }
+                .await?,
+            )
         } else {
+            None
+        };
         let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
         let wrap_hi = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
         for py in 0..h {
             let y = bbox[3] - (py as f64 + 0.5) * dly;
             for px in 0..w {
-                if let Some(ref mask) = touched_mask
-                    && !mask[py * w + px]
-                {
+                if touched_mask.as_ref().is_some_and(|mask| !mask[py * w + px]) {
                     continue;
                 }
                 let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (sx, sy) = match dst_crs {
-                    cogzilla_proj::CrsModel::Epsg3857 => {
-                        if wrap_lo.is_some() || wrap_hi.is_some() {
-                            let (mut lon, lat) = cogzilla_proj::mercator_to_lonlat_deg(x, y);
-                            if let Some(lo) = wrap_lo && lon < lo {
-                                lon += 360.0;
-                            } else if let Some(hi) = wrap_hi && lon > hi {
-                                lon -= 360.0;
-                            }
-                            crs.from_lonlat_deg(lon, lat)
-                        } else {
-                            crs.from_3857(x, y)
-                        }
-                    }
-                    cogzilla_proj::CrsModel::Geographic => {
-                        let mut lon = if x > 180.0 { x - 360.0 } else { x };
-                        if let Some(lo) = wrap_lo && lon < lo {
-                            lon += 360.0;
-                        } else if let Some(hi) = wrap_hi && lon > hi {
-                            lon -= 360.0;
-                        }
-                        crs.from_lonlat_deg(lon, y)
-                    }
-                    other => {
-                        let (mut lon, lat) = other.to_lonlat_deg(x, y);
-                        if !lon.is_finite() || !lat.is_finite() {
-                            continue;
-                        }
-                        if let Some(lo) = wrap_lo && lon < lo {
-                            lon += 360.0;
-                        } else if let Some(hi) = wrap_hi && lon > hi {
-                            lon -= 360.0;
-                        }
-                        crs.from_lonlat_deg(lon, lat)
-                    }
-                };
-                if !sx.is_finite() || !sy.is_finite() {
-                    continue;
-                }
-                let (col, row) = ifd.crs_to_pixel_pt(sx, sy);
-                let u = col - 0.5;
-                let v = row - 0.5;
+                let (u, v) = super::geom::project_dst_to_ifd_uv(
+                    dst_crs,
+                    &crs,
+                    wrap_lo,
+                    wrap_hi,
+                    &ifd.crs_to_pixel,
+                    ifd.gcp_poly.as_deref(),
+                    rpc_ctx.as_ref(),
+                    dem.as_ref(),
+                    rpc_scale_x,
+                    rpc_scale_y,
+                    x,
+                    y,
+                );
                 if u.is_finite() && v.is_finite() {
                     us[py * w + px] = u;
                     vs[py * w + px] = v;
@@ -335,7 +257,6 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     }
                 }
             }
-        }
         }
     }
 
