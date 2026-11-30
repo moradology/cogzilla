@@ -68,6 +68,8 @@ pub mod coalescer;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod disk_cache;
 #[forbid(unsafe_code)]
+pub mod env_parse;
+#[forbid(unsafe_code)]
 pub mod error;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

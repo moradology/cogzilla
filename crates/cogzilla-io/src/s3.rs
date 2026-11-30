@@ -8,6 +8,7 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
+use crate::env_parse::{env_falsy, env_truthy};
 use crate::error::IoError;
 pub use crate::retry::{
     is_retryable_status, is_retryable_transport_error, retry_backoff_duration,
@@ -117,16 +118,22 @@ impl Default for S3Config {
     }
 }
 
-fn env_truthy(key: &str) -> bool {
-    std::env::var(key)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false)
+/// Default AWS region used when neither `AWS_REGION` nor `AWS_DEFAULT_REGION` is set.
+pub const DEFAULT_AWS_REGION: &str = "us-east-1";
+
+fn resolve_aws_region_from(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    get("AWS_REGION")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get("AWS_DEFAULT_REGION")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
-fn env_falsy(key: &str) -> bool {
-    std::env::var(key)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-        .unwrap_or(false)
+fn resolve_aws_region() -> Option<String> {
+    resolve_aws_region_from(&|k| std::env::var(k).ok())
 }
 
 impl S3Config {
@@ -140,17 +147,7 @@ impl S3Config {
         let requester_pays = std::env::var("AWS_REQUEST_PAYER")
             .map(|v| v.trim().eq_ignore_ascii_case("requester"))
             .unwrap_or(false);
-        let region = std::env::var("AWS_REGION")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::env::var("AWS_DEFAULT_REGION")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| "us-east-1".to_string());
+        let region = resolve_aws_region().unwrap_or_else(|| DEFAULT_AWS_REGION.to_string());
 
         // Support both standard AWS_ENDPOINT_URL and GDAL's AWS_S3_ENDPOINT
         let endpoint_url = std::env::var("AWS_ENDPOINT_URL")
@@ -179,12 +176,7 @@ impl S3Config {
             env_falsy("AWS_VIRTUAL_HOSTING") || endpoint_url.is_some()
         };
 
-        let max_retries = std::env::var("GDAL_HTTP_MAX_RETRY")
-            .or_else(|_| std::env::var("AWS_MAX_ATTEMPTS"))
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(3)
-            .min(10);
+        let max_retries = crate::retry::RetryPolicy::from_env_s3().max_retries;
 
         let (access_key, secret_key, session_token) = if no_sign_request {
             (String::new(), String::new(), None)
@@ -577,14 +569,7 @@ pub async fn fetch_web_identity_credentials(
         .unwrap_or_else(|| "cogzilla-session".to_string());
     let endpoint_override = std::env::var("AWS_ENDPOINT_URL_STS").ok();
     let regional_endpoints = std::env::var("AWS_STS_REGIONAL_ENDPOINTS").ok();
-    let region = std::env::var("AWS_REGION")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("AWS_DEFAULT_REGION")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
+    let region = resolve_aws_region();
     let endpoint = sts_endpoint_url(
         endpoint_override.as_deref(),
         regional_endpoints.as_deref(),
@@ -1903,5 +1888,22 @@ mod uri_tests {
             other => panic!("expected HttpStatus 403, got {other:?}"),
         }
         s3_srv.await.unwrap();
+    }
+
+    #[test]
+    fn resolve_aws_region_trims_and_falls_back_consistently() {
+        assert_eq!(resolve_aws_region_from(&|_| None), None);
+        assert_eq!(
+            resolve_aws_region_from(&|k| (k == "AWS_REGION").then(|| "  us-west-2 \n".into())),
+            Some("us-west-2".to_string())
+        );
+        assert_eq!(
+            resolve_aws_region_from(&|k| match k {
+                "AWS_REGION" => Some("   ".into()),
+                "AWS_DEFAULT_REGION" => Some(" eu-central-1 ".into()),
+                _ => None,
+            }),
+            Some("eu-central-1".to_string())
+        );
     }
 }

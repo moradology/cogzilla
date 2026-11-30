@@ -73,26 +73,75 @@ pub async fn read_response_capped(
     Ok(out.freeze())
 }
 
-/// Retry policy parsed once from `GDAL_HTTP_MAX_RETRY` (clamped to `0..=10`).
+/// Environment variable configuring transient HTTP retry attempts.
+pub const GDAL_HTTP_MAX_RETRY_ENV: &str = "GDAL_HTTP_MAX_RETRY";
+/// Standard default retry count across HTTP, S3, GCS, and Azure backends.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Hard ceiling on retry attempts.
+pub const MAX_RETRIES_CAP: u32 = 10;
+
+/// Retry policy parsed from `GDAL_HTTP_MAX_RETRY` (clamped to `0..=10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub max_retries: u32,
 }
 
 impl RetryPolicy {
+    /// Parse `GDAL_HTTP_MAX_RETRY` (falling back to `fallback_var`, e.g. `AWS_MAX_ATTEMPTS`,
+    /// when unset or empty) from an arbitrary lookup function, clamping to [`MAX_RETRIES_CAP`].
+    /// Logs a warning on non-empty unparseable values and falls back to `default_retries`.
+    pub fn from_lookup_with_fallback(
+        get: &dyn Fn(&str) -> Option<String>,
+        fallback_var: Option<&'static str>,
+        default_retries: u32,
+    ) -> Self {
+        let primary = get(GDAL_HTTP_MAX_RETRY_ENV)
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| (GDAL_HTTP_MAX_RETRY_ENV, v));
+        let chosen = primary.or_else(|| {
+            fallback_var.and_then(|var| get(var).filter(|v| !v.trim().is_empty()).map(|v| (var, v)))
+        });
+        let max_retries = match chosen {
+            Some((var, raw)) => match raw.trim().parse::<u32>() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!(
+                        "cogzilla-io: warning: {var}={raw:?} ignored (expected non-negative integer; using default {default_retries})"
+                    );
+                    default_retries
+                }
+            },
+            None => default_retries,
+        };
+        Self {
+            max_retries: max_retries.min(MAX_RETRIES_CAP),
+        }
+    }
+
     /// Parse `GDAL_HTTP_MAX_RETRY` with the given fallback default (clamped to `10`).
     pub fn from_env_with_default(default_retries: u32) -> Self {
-        let max_retries = std::env::var("GDAL_HTTP_MAX_RETRY")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(default_retries)
-            .min(10);
-        Self { max_retries }
+        Self::from_lookup_with_fallback(&|k| std::env::var(k).ok(), None, default_retries)
     }
 
     /// Standard default (`3`, matching `GDAL_HTTP_MAX_RETRY`).
     pub fn from_env() -> Self {
-        Self::from_env_with_default(3)
+        Self::from_env_with_default(DEFAULT_MAX_RETRIES)
+    }
+
+    /// S3 retry policy reading `GDAL_HTTP_MAX_RETRY` with fallback to `AWS_MAX_ATTEMPTS`
+    /// (default `3`, clamped to `10`).
+    pub fn from_env_s3() -> Self {
+        Self::from_lookup_with_fallback(
+            &|k| std::env::var(k).ok(),
+            Some("AWS_MAX_ATTEMPTS"),
+            DEFAULT_MAX_RETRIES,
+        )
+    }
+
+    /// Process-wide default retry policy parsed once from `GDAL_HTTP_MAX_RETRY`.
+    pub fn global() -> Self {
+        static POLICY: std::sync::OnceLock<RetryPolicy> = std::sync::OnceLock::new();
+        *POLICY.get_or_init(Self::from_env)
     }
 }
 
@@ -440,5 +489,55 @@ mod tests {
         assert_eq!(&b[..], payload);
         assert_eq!(m_az.remote_range_requests.load(Ordering::Relaxed), 3);
         assert_eq!(m_az.remote_bytes_fetched.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn retry_policy_from_lookup_unifies_primary_fallback_cap_and_invalid() {
+        use super::{GDAL_HTTP_MAX_RETRY_ENV, MAX_RETRIES_CAP, RetryPolicy};
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(&|_| None, Some("AWS_MAX_ATTEMPTS"), 3)
+                .max_retries,
+            3
+        );
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(
+                &|k| (k == "AWS_MAX_ATTEMPTS").then(|| " 5 ".into()),
+                Some("AWS_MAX_ATTEMPTS"),
+                3
+            )
+            .max_retries,
+            5
+        );
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(
+                &|k| match k {
+                    GDAL_HTTP_MAX_RETRY_ENV => Some("2".into()),
+                    "AWS_MAX_ATTEMPTS" => Some("7".into()),
+                    _ => None,
+                },
+                Some("AWS_MAX_ATTEMPTS"),
+                3
+            )
+            .max_retries,
+            2
+        );
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(
+                &|k| (k == GDAL_HTTP_MAX_RETRY_ENV).then(|| "99".into()),
+                None,
+                3
+            )
+            .max_retries,
+            MAX_RETRIES_CAP
+        );
+        assert_eq!(
+            RetryPolicy::from_lookup_with_fallback(
+                &|k| (k == GDAL_HTTP_MAX_RETRY_ENV).then(|| "not-a-number".into()),
+                None,
+                3
+            )
+            .max_retries,
+            3
+        );
     }
 }

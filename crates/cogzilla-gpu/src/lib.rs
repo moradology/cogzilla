@@ -46,8 +46,8 @@ pub use mosaic::{
     MosaicUpload,
 };
 pub use policy::{
-    DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GpuOp, GpuProfile,
-    PolicyOverride,
+    DispatchDecision, DispatchPolicy, DispatchReason, DispatchRequest, GPU_POLICY_ENV, GpuOp,
+    GpuProfile, PolicyOverride,
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};

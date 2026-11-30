@@ -539,10 +539,7 @@ impl GcsTokenCache {
                 }
 
                 // 2. GCE / GKE / Cloud Run metadata server
-                if !std::env::var("GCE_METADATA_DISABLED")
-                    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                    .unwrap_or(false)
-                {
+                if !crate::env_parse::env_truthy("GCE_METADATA_DISABLED") {
                     match fetch_gcs_metadata_token(client).await {
                         Ok(res) => return Ok(Some(res)),
                         Err(err) => {
@@ -668,10 +665,7 @@ impl AzureTokenCache {
     }
 
     pub async fn get_bearer(&self, client: &reqwest::Client) -> Option<String> {
-        if std::env::var("AZURE_IMDS_DISABLED")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false)
-        {
+        if crate::env_parse::env_truthy("AZURE_IMDS_DISABLED") {
             return None;
         }
         self.0
@@ -783,9 +777,7 @@ impl GcsConfig {
                 }
             })
             .unwrap_or_else(|| "https://storage.googleapis.com".to_string());
-        let no_sign = std::env::var("GS_NO_SIGN_REQUEST")
-            .map(|v| v.eq_ignore_ascii_case("YES") || v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
+        let no_sign = crate::env_parse::env_truthy("GS_NO_SIGN_REQUEST");
         let bearer_token = std::env::var("GS_OAUTH2_ACCESS_TOKEN")
             .or_else(|_| std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN"))
             .ok()
@@ -863,9 +855,7 @@ impl AzureConfig {
             .map(|s| s.trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| conn.resolved_endpoint());
-        let no_sign = std::env::var("AZURE_NO_SIGN_REQUEST")
-            .map(|v| v.eq_ignore_ascii_case("YES") || v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false);
+        let no_sign = crate::env_parse::env_truthy("AZURE_NO_SIGN_REQUEST");
         let sas_token = std::env::var("AZURE_STORAGE_SAS_TOKEN")
             .ok()
             .map(|s| s.trim().trim_start_matches('?').to_string())

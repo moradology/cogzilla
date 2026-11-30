@@ -65,11 +65,18 @@ impl Args {
     }
 }
 
-fn format_print_config(cfg: &Config, warnings: &[ConfigWarning]) -> (String, Vec<String>) {
+fn format_print_config(
+    cfg: &Config,
+    warnings: &[ConfigWarning],
+    library_entries: &[(&'static str, String, cogzilla_server::config::ConfigSource)],
+) -> (String, Vec<String>) {
     use std::fmt::Write;
 
     let mut out = String::new();
     for (var, val, source) in cfg.effective_entries_with_sources() {
+        let _ = writeln!(out, "{var}={val} ({source})");
+    }
+    for (var, val, source) in library_entries {
         let _ = writeln!(out, "{var}={val} ({source})");
     }
     let mut stderr_warnings: Vec<String> = warnings
@@ -110,7 +117,9 @@ async fn async_main() {
     if args.print_config {
         let (env_cfg, warnings) = Config::from_env();
         let effective_cfg = env_cfg.with_cli_overrides(&overrides);
-        let (stdout, stderr_warnings) = format_print_config(&effective_cfg, &warnings);
+        let library_entries = cogzilla_server::config::library_entries_with_sources();
+        let (stdout, stderr_warnings) =
+            format_print_config(&effective_cfg, &warnings, &library_entries);
         print!("{stdout}");
         for w in &stderr_warnings {
             eprintln!("{w}");
@@ -266,11 +275,17 @@ mod tests {
 
     #[test]
     fn print_config_reflects_cli_overrides_and_sources() {
-        let (env_cfg, warnings) = Config::from_lookup(&|k| match k {
+        let lookup = |k: &str| match k {
             CACHE_MB_ENV => Some("128".into()),
             TILE_CACHE_MB_ENV => Some("32".into()),
+            "COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST" => Some("512".into()),
+            "COGZILLA_RANGE_GAP_KB" => Some("64".into()),
+            "COGZILLA_GPU_POLICY" => Some("never".into()),
             _ => None,
-        });
+        };
+        let (env_cfg, warnings) = Config::from_lookup(&lookup);
+        let library_entries =
+            cogzilla_server::config::library_entries_with_sources_from_lookup(&lookup);
         let args = Args::try_parse_from([
             "cogzilla-server",
             "--print-config",
@@ -282,13 +297,31 @@ mod tests {
         .unwrap();
         assert!(args.print_config);
         let effective = env_cfg.with_cli_overrides(&args.cli_overrides());
-        let (stdout, stderr_warnings) = format_print_config(&effective, &warnings);
+        let (stdout, stderr_warnings) =
+            format_print_config(&effective, &warnings, &library_entries);
 
         assert!(stdout.contains("COGZILLA_CACHE_MB=768 (flag)\n"), "{stdout}");
         assert!(stdout.contains("COGZILLA_TILE_CACHE_MB=32 (env)\n"), "{stdout}");
         assert!(stdout.contains("COGZILLA_DISK_CACHE_MB=0 (default)\n"), "{stdout}");
         assert!(
             stdout.contains("COGZILLA_DISK_CACHE_DIR=/tmp/cogzilla-cache (flag)\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST=512 (env)\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS=4096 (default)\n"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("COGZILLA_RANGE_GAP_KB=64 (env)\n"),
+            "{stdout}"
+        );
+        #[cfg(feature = "gpu")]
+        assert!(
+            stdout.contains("COGZILLA_GPU_POLICY=never (env)\n"),
             "{stdout}"
         );
         // --disk-cache-dir without non-zero disk cache size emits a clear warning.

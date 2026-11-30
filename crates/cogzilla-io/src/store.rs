@@ -350,18 +350,39 @@ fn apply_local_sidecar_to_tile(
     )
 }
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-const DEFAULT_RANGE_GAP_KB: u64 = 32;
+pub const RANGE_GAP_KB_ENV: &str = "COGZILLA_RANGE_GAP_KB";
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub const DEFAULT_RANGE_GAP_KB: u64 = 32;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub const MAX_RANGE_GAP_KB: u64 = 1024;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
 
+/// Parse `COGZILLA_RANGE_GAP_KB` from an arbitrary lookup function into bytes (clamped to
+/// `0..=MAX_RANGE_GAP_KB` KiB), warning and falling back to [`DEFAULT_RANGE_GAP_KB`] on
+/// unparseable non-empty values.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn range_gap_threshold_bytes() -> u64 {
-    std::env::var("COGZILLA_RANGE_GAP_KB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_RANGE_GAP_KB)
-        .min(1024)
-        .saturating_mul(1024)
+pub fn range_gap_threshold_bytes_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> u64 {
+    let kb = match get(RANGE_GAP_KB_ENV) {
+        Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!(
+                    "cogzilla-io: warning: {RANGE_GAP_KB_ENV}={raw:?} ignored (expected non-negative integer; using default {DEFAULT_RANGE_GAP_KB})"
+                );
+                DEFAULT_RANGE_GAP_KB
+            }
+        },
+        _ => DEFAULT_RANGE_GAP_KB,
+    };
+    kb.min(MAX_RANGE_GAP_KB).saturating_mul(1024)
+}
+
+/// Process-wide range coalescing gap threshold in bytes, parsed once from `COGZILLA_RANGE_GAP_KB`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub fn range_gap_threshold_bytes() -> u64 {
+    static THRESHOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *THRESHOLD.get_or_init(|| range_gap_threshold_bytes_from_lookup(&|k| std::env::var(k).ok()))
 }
 
 /// Opportunistically stash any complete unrequested IFD blocks that fell inside a coalesced
@@ -3813,7 +3834,7 @@ impl CogStore {
             None
         };
         if let Some(uri) = http_uri {
-            let max_retries = crate::retry::RetryPolicy::from_env_with_default(4).max_retries;
+            let max_retries = crate::retry::RetryPolicy::global().max_retries;
             let redacted = crate::backend::redact_http_url(uri);
             return crate::retry::execute_get_bytes_with_retry(
                 || Ok((self.client.get(uri), redacted.clone())),
@@ -4886,5 +4907,37 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(store.heavy_cpu_sem.available_permits(), initial_permits);
+    }
+
+    #[test]
+    fn range_gap_threshold_from_lookup_parses_clamps_and_falls_back() {
+        assert_eq!(
+            range_gap_threshold_bytes_from_lookup(&|_| None),
+            DEFAULT_RANGE_GAP_KB * 1024
+        );
+        assert_eq!(
+            range_gap_threshold_bytes_from_lookup(&|k| {
+                (k == RANGE_GAP_KB_ENV).then(|| " 64 ".into())
+            }),
+            64 * 1024
+        );
+        assert_eq!(
+            range_gap_threshold_bytes_from_lookup(&|k| {
+                (k == RANGE_GAP_KB_ENV).then(|| "0".into())
+            }),
+            0
+        );
+        assert_eq!(
+            range_gap_threshold_bytes_from_lookup(&|k| {
+                (k == RANGE_GAP_KB_ENV).then(|| "4096".into())
+            }),
+            MAX_RANGE_GAP_KB * 1024
+        );
+        assert_eq!(
+            range_gap_threshold_bytes_from_lookup(&|k| {
+                (k == RANGE_GAP_KB_ENV).then(|| "bogus".into())
+            }),
+            DEFAULT_RANGE_GAP_KB * 1024
+        );
     }
 }
