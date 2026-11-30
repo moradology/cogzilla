@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = ["native-io"]
+test-util = ["cogzilla-parquet/test-util"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",
@@ -51,6 +52,9 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
+
+[dev-dependencies]
+cogzilla-parquet = { path = "../cogzilla-parquet", features = ["test-util"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }

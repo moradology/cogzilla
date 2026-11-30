@@ -40,6 +40,7 @@ pub enum ParquetError {
     Unsupported(String),
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub fn compress_snappy_for_test(raw: &[u8]) -> Result<Vec<u8>, ParquetError> {
     snap::raw::Encoder::new()

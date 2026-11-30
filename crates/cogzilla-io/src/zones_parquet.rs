@@ -1276,7 +1276,9 @@ fn decode_prop_values(
     }
 }
 
-/// Minimal in-memory GeoParquet builder helper shared between unit and integration tests.
+/// Minimal in-memory GeoParquet builder helper shared between unit and integration tests
+/// (available to downstream integration tests when the `test-util` feature is enabled).
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_parquet_builder {
     use std::collections::BTreeMap;
 

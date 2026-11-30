@@ -55,6 +55,7 @@ name = "pgstac_api"
 required-features = ["pgstac"]
 
 [dev-dependencies]
+cogzilla-io = { path = "../cogzilla-io", features = ["test-util"] }
 libdeflater.workspace = true
 tokio-postgres.workspace = true
 zune-jpeg.workspace = true

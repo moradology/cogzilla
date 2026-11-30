@@ -1715,7 +1715,9 @@ impl<S: ByteStore> FgbFeatureStream<S> {
 }
 
 /// Minimal in-memory FlatGeobuf v3 + packed Hilbert R-tree writer helper for tests (available to
-/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder`).
+/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder` when the `test-util`
+/// feature is enabled).
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_fgb_builder {
     use super::*;
 
