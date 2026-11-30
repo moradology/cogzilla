@@ -1,6 +1,8 @@
 //! Opened PMTiles archive cache, leaf directory LRU, decoded tile LRU, and freshness validation.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -8,12 +10,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_io::{
-    ByteBudget, CogSource, EvictTarget, IoError, RemoteValidator, SingleflightLruCache,
+    ByteBudget, CogSource, EvictTarget, IoError, RangeResponse, RemoteValidator,
+    SingleflightLruCache,
 };
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
 use dashmap::DashMap;
 
 use super::{PmTilesState, map_pmtiles_err};
+use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
 
 #[cfg(unix)]
@@ -44,12 +48,62 @@ pub enum PmTilesFreshness {
     Cloud,
 }
 
+/// Type-erased byte-range reader backing an [`OpenedPmTiles`] opened from a generic [`cogzilla_io::ByteStore`].
+pub trait PmTilesRangeReader: Send + Sync + 'static {
+    fn fetch_range_validated<'a>(
+        &'a self,
+        start: u64,
+        end: u64,
+        validator: Option<&'a RemoteValidator>,
+    ) -> Pin<Box<dyn Future<Output = Result<RangeResponse, IoError>> + Send + 'a>>;
+}
+
+/// Backing byte-range source for an [`OpenedPmTiles`].
+///
+/// Native `CogStore` opens preserve zero-overhead [`CogSource`] mmap slices and HTTP ETag
+/// revalidation; generic [`cogzilla_io::ByteStore`] implementations (such as `MemoryByteStore`)
+/// use the type-erased [`PmTilesRangeReader`] variant.
+pub enum PmTilesBackend {
+    Native(CogSource),
+    Generic(Arc<dyn PmTilesRangeReader>),
+}
+
+impl std::fmt::Debug for PmTilesBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(_) => f.write_str("PmTilesBackend::Native(..)"),
+            Self::Generic(_) => f.write_str("PmTilesBackend::Generic(..)"),
+        }
+    }
+}
+
+impl PmTilesBackend {
+    pub async fn fetch_range_with_meta(
+        &self,
+        start: u64,
+        end: u64,
+        validator: Option<&RemoteValidator>,
+    ) -> Result<RangeResponse, IoError> {
+        match self {
+            Self::Native(src) => src.fetch_range_with_meta(start, end, validator).await,
+            Self::Generic(reader) => reader.fetch_range_validated(start, end, validator).await,
+        }
+    }
+
+    pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
+        match self {
+            Self::Native(src) => src.revalidate_remote(validator).await,
+            Self::Generic(_) => Ok(true),
+        }
+    }
+}
+
 pub struct OpenedPmTiles {
-    /// Owning [`cogzilla_io::CogStore::store_id`] so distinct stores/contexts never share
+    /// Owning [`cogzilla_io::ByteStore::store_id`] so distinct stores/contexts never share
     /// each other's HTTP client, credentials, limiter, metrics, or cached private payloads.
     pub store_id: u64,
     pub url: String,
-    pub source: CogSource,
+    pub backend: PmTilesBackend,
     pub header: PmTilesHeader,
     pub root_dir: Vec<DirEntry>,
     pub metadata: tokio::sync::OnceCell<Arc<PmTilesMetadata>>,
@@ -79,7 +133,7 @@ impl OpenedPmTiles {
         end: u64,
     ) -> Result<Bytes, IoError> {
         match self
-            .source
+            .backend
             .fetch_range_with_meta(start, end, self.remote_validator.as_ref())
             .await
         {
@@ -376,8 +430,8 @@ impl PmTilesDecodedTileCache {
     }
 }
 
-pub async fn is_cached_archive_fresh(
-    io: &cogzilla_io::CogStore,
+pub async fn is_cached_archive_fresh<S: CogBlockStore>(
+    io: &S,
     pmtiles: &PmTilesState,
     entry: &OpenedPmTiles,
 ) -> Result<bool, TilerError> {
@@ -430,7 +484,7 @@ pub async fn is_cached_archive_fresh(
                 pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
                 return Ok(false);
             }
-            match entry.source.revalidate_remote(validator).await {
+            match entry.backend.revalidate_remote(validator).await {
                 Ok(true) => {
                     last_checked_ms.store(opened_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     Ok(true)

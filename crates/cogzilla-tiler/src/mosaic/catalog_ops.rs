@@ -9,7 +9,7 @@ use cogzilla_catalog::catalog::{
 };
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::{ByteStore, CogStore, OpenedCog};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_catalog::coverage::SampleGrid;
 use dashmap::DashMap;
@@ -308,12 +308,12 @@ fn local_catalog_stamp(uri: &str) -> Option<LocalCatalogStamp> {
     })
 }
 
-pub async fn resolve_geoparquet_catalog_cached(
-    cache: &DashMap<String, Arc<GeoparquetCatalog>, ahash::RandomState>,
-    store: &Arc<CogStore>,
+pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
+    cache: &DashMap<String, Arc<GeoparquetCatalog<S>>, ahash::RandomState>,
+    store: &Arc<S>,
     url: &str,
     opts: GeoparquetOptions,
-) -> Result<Arc<GeoparquetCatalog>, TilerError> {
+) -> Result<Arc<GeoparquetCatalog<S>>, TilerError> {
     let key = if opts.assets.is_empty()
         && opts.collections.is_empty()
         && opts.scan_limit == GeoparquetOptions::default().scan_limit
@@ -426,9 +426,9 @@ pub async fn resolve_catalog_from_register_spec(
 }
 
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
-pub async fn resolve_catalog_from_uri(
-    cache: &DashMap<String, Arc<GeoparquetCatalog>, ahash::RandomState>,
-    store: &Arc<CogStore>,
+pub async fn resolve_catalog_from_uri<S: ByteStore>(
+    cache: &DashMap<String, Arc<GeoparquetCatalog<S>>, ahash::RandomState>,
+    store: &Arc<S>,
     uri: &str,
     geoparquet_opts: GeoparquetOptions,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
@@ -437,7 +437,7 @@ pub async fn resolve_catalog_from_uri(
         let cat = resolve_geoparquet_catalog_cached(cache, store, uri, geoparquet_opts).await?;
         return Ok(cat as Arc<dyn SceneCatalog>);
     }
-    let bytes = store.fetch_uri_bytes(uri, MAX_CATALOG_BODY_BYTES).await?;
+    let bytes = store.get_bytes_capped(uri, MAX_CATALOG_BODY_BYTES).await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_CATALOG_BODY_BYTES)

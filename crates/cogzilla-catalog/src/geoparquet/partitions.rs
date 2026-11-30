@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cogzilla_io::{CogStore, is_local_or_non_remote_uri};
+use cogzilla_io::{ByteStore, RangeResponse, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
     PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
     extract_rg_bbox_stat_with_meta, find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch,
@@ -86,26 +86,37 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
     }
 }
 
-pub(super) async fn open_parquet_partition(
-    io: &CogStore,
+pub(super) async fn open_parquet_partition<S: ByteStore>(
+    io: &S,
     uri: &str,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    let Some((tail, file_size)) = io
-        .fetch_uri_suffix_with_size(uri, SPECULATIVE_FOOTER_BYTES)
-        .await?
-    else {
-        return Err(CatalogError::NotFound(format!(
-            "GeoParquet catalog not found at {uri:?}"
-        )));
+    let (tail, file_size) = match io.get_suffix(uri, SPECULATIVE_FOOTER_BYTES).await? {
+        Some(RangeResponse {
+            bytes,
+            total_size: Some(total),
+            ..
+        }) => (bytes, total),
+        _ => {
+            let Some(size) = io.get_size(uri).await? else {
+                return Err(CatalogError::NotFound(format!(
+                    "GeoParquet catalog not found at {uri:?}"
+                )));
+            };
+            let start = size.saturating_sub(SPECULATIVE_FOOTER_BYTES);
+            let len = size.saturating_sub(start);
+            let resp = io.get_range(uri, start, len).await?;
+            (resp.bytes, size)
+        }
     };
 
     let meta = parse_footer_with_fetch(
         &tail,
         file_size,
         |offset, length| async move {
-            io.fetch_uri_range(uri, offset, offset + length)
+            io.get_range(uri, offset, length)
                 .await
+                .map(|r| r.bytes)
                 .map_err(CatalogError::from)
         },
         |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
@@ -487,8 +498,8 @@ pub(super) fn is_iceberg_metadata(val: &Value) -> bool {
             || val.get("partition-spec").is_some())
 }
 
-pub(super) async fn parse_iceberg_metadata(
-    io: &CogStore,
+pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
+    io: &S,
     metadata_uri: &str,
     is_remote: bool,
     val: &Value,
@@ -609,7 +620,7 @@ pub(super) async fn parse_iceberg_metadata(
                 "Iceberg Avro manifest-list is unsupported without apache-avro; export JSON manifest-list or JSON partition manifest".into(),
             ));
         }
-        let ml_bytes = io.fetch_uri_bytes(&ml_uri, MAX_MANIFEST_BYTES).await?;
+        let ml_bytes = io.get_bytes_capped(&ml_uri, MAX_MANIFEST_BYTES).await?;
         let ml_val: Value = serde_json::from_slice(&ml_bytes).map_err(|e| {
             CatalogError::BadRequest(format!("invalid Iceberg manifest-list JSON {ml_uri:?}: {e}"))
         })?;
@@ -792,8 +803,8 @@ fn collect_iceberg_fields(
     }
 }
 
-async fn collect_iceberg_manifest_entries(
-    io: &CogStore,
+async fn collect_iceberg_manifest_entries<S: ByteStore>(
+    io: &S,
     base_uri: &str,
     is_remote: bool,
     manifests: &[Value],
@@ -814,7 +825,7 @@ async fn collect_iceberg_manifest_entries(
         };
         let m_uri = resolve_child_uri(base_uri, m_path);
         check_child_uri_allowed(is_remote, &m_uri)?;
-        let bytes = io.fetch_uri_bytes(&m_uri, MAX_MANIFEST_BYTES).await?;
+        let bytes = io.get_bytes_capped(&m_uri, MAX_MANIFEST_BYTES).await?;
         let mv: Value = serde_json::from_slice(&bytes).map_err(|e| {
             CatalogError::BadRequest(format!("invalid Iceberg manifest JSON {m_uri:?}: {e}"))
         })?;

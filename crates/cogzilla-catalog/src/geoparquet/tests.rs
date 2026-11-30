@@ -1486,3 +1486,90 @@ async fn json_and_geoparquet_backend_parity_assets_utc_order_and_datetime_filter
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn geoparquet_catalog_works_over_memory_byte_store() {
+    use cogzilla_io::MemoryByteStore;
+
+    let (pfile, _) = build_custom_stac_geoparquet(&[
+        ([50.0, 10.0, 60.0, 20.0], "https://cdn.example/distant.tif"),
+        ([-10.0, -10.0, 10.0, 10.0], "https://cdn.example/near.tif"),
+    ]);
+
+    let store = Arc::new(MemoryByteStore::new());
+    store.insert("mem://catalog/items.parquet", pfile.clone());
+
+    // 1. Single-file GeoParquet opened directly from MemoryByteStore (no sockets or files).
+    let cat: Arc<GeoparquetCatalog<MemoryByteStore>> = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://catalog/items.parquet",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(cat.len(), 2);
+    assert_eq!(cat.bounds_wgs84(), Some([-10.0, -10.0, 60.0, 20.0]));
+    assert_eq!(cat.surviving_row_group_indices([-4.0, -4.0, 4.0, 4.0]), vec![1]);
+
+    let hits = cat
+        .query_wgs84([-4.0, -4.0, 4.0, 4.0], SampleGrid::for_image(64, 64, false))
+        .await
+        .unwrap();
+    assert_eq!(hits, vec!["https://cdn.example/near.tif"]);
+    assert!(store.requests() > 0);
+    assert!(store.bytes_read() > 0);
+
+    // 2. JSON partition manifest over MemoryByteStore (exercises get_bytes_capped + lazy open).
+    let manifest = serde_json::json!({
+        "partitions": [
+            {
+                "href": "items.parquet",
+                "bbox": [-10.0, -10.0, 60.0, 20.0],
+                "num_rows": 2
+            }
+        ]
+    });
+    store.insert(
+        "mem://catalog/manifest.json",
+        serde_json::to_vec(&manifest).unwrap(),
+    );
+    let manifest_cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://catalog/manifest.json",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(manifest_cat.partition_count(), 1);
+    let m_hits = manifest_cat
+        .query_wgs84([52.0, 12.0, 58.0, 18.0], SampleGrid::for_image(32, 32, false))
+        .await
+        .unwrap();
+    assert_eq!(m_hits, vec!["https://cdn.example/distant.tif"]);
+
+    // 3. Hive prefix listing over MemoryByteStore (exercises list_prefix).
+    store.insert("mem://hive/year=2025/part-0.parquet", pfile);
+    let hive_cat = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://hive/",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(hive_cat.partition_count(), 1);
+    let h_hits = hive_cat
+        .query_wgs84([-2.0, -2.0, 2.0, 2.0], None)
+        .await
+        .unwrap();
+    assert_eq!(h_hits, vec!["https://cdn.example/near.tif"]);
+}

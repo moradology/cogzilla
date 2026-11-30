@@ -1476,6 +1476,10 @@ impl ByteStore for CogStore {
         let prefix = uri_prefix.to_string();
         async move { store.list_uri_prefix(&prefix, max_keys).await }
     }
+
+    fn store_id(&self) -> u64 {
+        self.inner.store_id
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

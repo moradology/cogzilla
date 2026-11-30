@@ -220,6 +220,107 @@ pub trait CogBlockStore: ByteStore {
             apply_mask,
         )
     }
+
+    /// Optional native [`cogzilla_io::CogSource`] fast-path opener for backends such as
+    /// `CogStore` (preserving local mmap slices and HTTP ETag revalidation in PMTiles).
+    /// Generic [`ByteStore`] implementations return `Ok(None)` and use `ByteStore::get_range_validated`.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn try_open_native_source(&self, _uri: &str) -> Result<Option<cogzilla_io::CogSource>, IoError> {
+        Ok(None)
+    }
+
+    /// Remote metadata/archive cache revalidation TTL (defaults to zero for generic stores).
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// Maximum number of open archive/dataset handles retained in downstream caches.
+    fn max_open_uris(&self) -> usize {
+        1024
+    }
+}
+
+impl<T: CogBlockStore> CogBlockStore for Arc<T> {
+    fn caches_opened_cogs(&self) -> bool {
+        (**self).caches_opened_cogs()
+    }
+
+    fn open_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
+        (**self).open_cog(uri, id)
+    }
+
+    fn get_blocks(
+        &self,
+        cache: &Arc<SingleflightBlockCache>,
+        raw_cache: &Arc<RawBlockCache>,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_indices: &[Option<u32>],
+    ) -> impl Future<Output = Result<Vec<Option<Arc<DecodedTile>>>, IoError>> + MaybeSend {
+        (**self).get_blocks(cache, raw_cache, cog, ifd_idx, tile_indices)
+    }
+
+    fn get_blocks_unmasked(
+        &self,
+        cache: &Arc<SingleflightBlockCache>,
+        raw_cache: &Arc<RawBlockCache>,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_indices: &[Option<u32>],
+    ) -> impl Future<Output = Result<Vec<Option<Arc<DecodedTile>>>, IoError>> + MaybeSend {
+        (**self).get_blocks_unmasked(cache, raw_cache, cog, ifd_idx, tile_indices)
+    }
+
+    fn try_get_blocks_sync(
+        &self,
+        cache: &Arc<SingleflightBlockCache>,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_indices: &[Option<u32>],
+    ) -> Result<Option<Vec<Option<Arc<DecodedTile>>>>, IoError> {
+        (**self).try_get_blocks_sync(cache, cog, ifd_idx, tile_indices)
+    }
+
+    fn get_raw_block(
+        &self,
+        raw_cache: &Arc<RawBlockCache>,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_idx: u32,
+        offset: u64,
+        byte_len: u32,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        (**self).get_raw_block(raw_cache, cog, ifd_idx, tile_idx, offset, byte_len)
+    }
+
+    fn sample_coarse_blocks(
+        &self,
+        cache: &Arc<SingleflightBlockCache>,
+        raw_cache: &Arc<RawBlockCache>,
+        cog: &OpenedCog,
+        bands_1based: &[u16],
+        max_tiles: usize,
+        apply_mask: bool,
+    ) -> impl Future<Output = Result<CoarseBlockSample, IoError>> + MaybeSend {
+        (**self).sample_coarse_blocks(cache, raw_cache, cog, bands_1based, max_tiles, apply_mask)
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    fn try_open_native_source(&self, uri: &str) -> Result<Option<cogzilla_io::CogSource>, IoError> {
+        (**self).try_open_native_source(uri)
+    }
+
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        (**self).remote_cache_ttl()
+    }
+
+    fn max_open_uris(&self) -> usize {
+        (**self).max_open_uris()
+    }
 }
 
 impl CogBlockStore for MemoryByteStore {}
@@ -298,5 +399,17 @@ impl CogBlockStore for cogzilla_io::CogStore {
         apply_mask: bool,
     ) -> impl Future<Output = Result<CoarseBlockSample, IoError>> + MaybeSend {
         cogzilla_io::CogStore::sample_coarse_blocks(self, cog, bands_1based, max_tiles, apply_mask)
+    }
+
+    fn try_open_native_source(&self, uri: &str) -> Result<Option<cogzilla_io::CogSource>, IoError> {
+        self.open_source(uri).map(Some)
+    }
+
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        cogzilla_io::CogStore::remote_cache_ttl(self)
+    }
+
+    fn max_open_uris(&self) -> usize {
+        cogzilla_io::CogStore::max_open_uris(self)
     }
 }
