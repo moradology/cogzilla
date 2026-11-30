@@ -144,37 +144,13 @@ fn fold_scene_unscale(cog: &OpenedCog, style: &RenderStyle, unscale: bool) -> Op
         )
     {
         let mut s = style.clone();
-        let adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
+        s.fold_unscale(|b1| {
             let i = b1.saturating_sub(1) as usize;
-            let sc = cog.index.scales.get(i).copied().unwrap_or(1.0);
-            let off = cog.index.offsets.get(i).copied().unwrap_or(0.0);
-            if ((sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9) || sc.abs() < 1e-12 {
-                (mn, mx)
-            } else {
-                ((mn - off) / sc, (mx - off) / sc)
-            }
-        };
-        match &mut s {
-            RenderStyle::SingleBand {
-                band_1based,
-                rescale,
-                ..
-            } => {
-                *rescale = adj(*band_1based, rescale.0, rescale.1);
-            }
-            RenderStyle::Rgb {
-                bands_1based,
-                rescale_min,
-                rescale_max,
-            } => {
-                for k in 0..3 {
-                    let (mn, mx) = adj(bands_1based[k], rescale_min[k], rescale_max[k]);
-                    rescale_min[k] = mn;
-                    rescale_max[k] = mx;
-                }
-            }
-            _ => {}
-        }
+            (
+                cog.index.scales.get(i).copied().unwrap_or(1.0),
+                cog.index.offsets.get(i).copied().unwrap_or(0.0),
+            )
+        });
         Some(s)
     } else {
         None

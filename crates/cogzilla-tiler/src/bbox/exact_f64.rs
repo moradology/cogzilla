@@ -52,21 +52,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, TilerError> {
     if !native_preview {
-        if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-            return Err(TilerError::BadRequest(format!(
-                "invalid bbox: [{}, {}, {}, {}]",
-                bbox[0], bbox[1], bbox[2], bbox[3]
-            )));
-        }
-        if dst_crs.is_geographic() && bbox[0] > bbox[2] {
-            bbox[2] += 360.0;
-        }
-        if bbox[0] >= bbox[2] {
-            return Err(TilerError::BadRequest(format!(
-                "invalid bbox: [{}, {}, {}, {}]",
-                bbox[0], bbox[1], bbox[2], bbox[3]
-            )));
-        }
+        bbox = crate::geo::normalize_render_bbox(bbox, dst_crs)?;
     }
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
@@ -228,7 +214,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             let [bw, bs, be, bn] = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
             be < cw || bw > ce || bn < cs || bs > cn
         } else {
-            !crate::helpers::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
+            !crate::geo::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
         };
         if outside {
             return Err(TilerError::NotFound(format!(

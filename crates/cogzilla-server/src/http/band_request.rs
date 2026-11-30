@@ -10,7 +10,7 @@ use cogzilla_tiler::server_core::band_request as core_band;
 use cogzilla_tiler::server_core::dims as core_dims;
 
 #[cfg(test)]
-pub(super) use cogzilla_tiler::helpers::default_rescale_for_dtype;
+pub(super) use cogzilla_tiler::array_type::default_rescale_for_dtype;
 pub(super) use core_dims::{apply_unscale_cogs, aspect_preserving_dims};
 
 

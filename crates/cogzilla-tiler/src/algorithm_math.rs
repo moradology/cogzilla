@@ -10,7 +10,7 @@
 use cogzilla_raster::SampleType;
 
 use crate::error::TilerError;
-use crate::helpers::cast_type;
+use crate::array_type::cast_type;
 use crate::stac::server_helpers::substitute_band_tokens;
 
 /// The type `whole` asks for: `source` when its bands are read as its own whole numbers.

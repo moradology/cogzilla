@@ -763,7 +763,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     rb[0], rb[1], rb[2], rb[3]
                 )));
             }
-        } else if !crate::helpers::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
+        } else if !crate::geo::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
             let rb = crs.wgs84_bounds(
                 &full.pixel_to_crs,
                 full.gcp_poly.as_deref(),

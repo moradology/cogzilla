@@ -69,7 +69,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         return Err(TilerError::BadRequest("statistics read returned fewer bands than asked".into()));
     }
     // An integer band's range, as GDAL holds a resampled value to it.
-    let whole = crate::helpers::array_type_range(full.sample_type);
+    let whole = crate::array_type::array_type_range(full.sample_type);
     let nodata = nodata_override.map(f64::from).or(cog.index.nodata_f64).or(cog.index.nodata.map(f64::from));
     let opts = opts.clone();
     let sample_type = full.sample_type;

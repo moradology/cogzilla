@@ -9,7 +9,7 @@ use cogzilla_raster::{ComplexMode, SampleType};
 use crate::algorithms::{AlgorithmId, AlgorithmKind, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
 use crate::error::TilerError;
-use crate::helpers::default_rescale_for_dtype;
+use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
 use crate::stac::server_helpers::expression_parts;
 
