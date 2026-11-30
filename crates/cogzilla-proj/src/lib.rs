@@ -9,7 +9,7 @@ pub mod mercator;
 pub mod plan;
 pub mod rpc;
 
-pub use crs::{CrsModel, ProjError};
+pub use crs::{CrsModel, LonDomain, ProjError};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,

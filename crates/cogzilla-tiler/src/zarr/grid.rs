@@ -130,7 +130,7 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
     let same_3857 =
         matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-    let mut sx = if same_3857 || same_geo {
+    let sx = if same_3857 || same_geo {
         dx
     } else {
         let (lon, _) = dst_crs.to_lonlat_deg(dx, 0.0);
@@ -142,15 +142,7 @@ pub(super) fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) ->
     if !sx.is_finite() {
         return None;
     }
-    if let Some(lo) = geo.geographic_0_360_min_lon()
-        && sx < lo
-    {
-        sx += 360.0;
-    } else if let Some(hi) = geo.geographic_neg_180_max_lon()
-        && sx > hi
-    {
-        sx -= 360.0;
-    }
+    let sx = geo.lon_domain().wrap_lon_into_domain(sx);
     Some(match &geo.grid {
         ZarrGrid::Regular(aff) => {
             let inv = aff.invert()?;

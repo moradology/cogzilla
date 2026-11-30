@@ -794,3 +794,88 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
         CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord { z: 5, x: 28, y: 12 }).is_none()
     );
 }
+
+#[test]
+fn lon_domain_matches_between_pixel_to_crs_and_crs_to_pixel() {
+    // (a) Global 0.25° pixel-centered GFS grid: outer bounds [-180.125, 179.875], width 1440
+    let gfs_p2c = Affine2D {
+        a: 0.25,
+        b: 0.0,
+        c: -180.125,
+        d: 0.0,
+        e: -0.25,
+        f: 90.125,
+    };
+    let gfs_c2p = gfs_p2c.invert().unwrap();
+    let gfs_from_p2c = CrsModel::Geographic.lon_domain(&gfs_p2c, 1440);
+    let gfs_from_c2p = CrsModel::Geographic.lon_domain_from_crs_to_pixel(&gfs_c2p, 1440);
+    assert_eq!(gfs_from_p2c, gfs_from_c2p);
+    assert_eq!(gfs_from_p2c.wrap_lo, None);
+    assert_eq!(gfs_from_p2c.wrap_hi, None);
+    assert_eq!(gfs_from_p2c.global, Some((-180.125, 179.875, 0.25)));
+    // #862 half-cell antimeridian clamp brings 179.96° inside [lo, hi] without wrapping to col 0
+    let clamped = gfs_from_p2c.wrap_lon_into_domain(179.96);
+    assert!((clamped - (179.875 - 1e-9)).abs() < 1e-12, "got {clamped}");
+
+    // (b) Global 0.25° pixel-centered 0..360 ERA5 grid: outer bounds [-0.125, 359.875], width 1440
+    let era5_p2c = Affine2D {
+        a: 0.25,
+        b: 0.0,
+        c: -0.125,
+        d: 0.0,
+        e: -0.25,
+        f: 90.125,
+    };
+    let era5_c2p = era5_p2c.invert().unwrap();
+    let era5_from_p2c = CrsModel::Geographic.lon_domain(&era5_p2c, 1440);
+    let era5_from_c2p = CrsModel::Geographic.lon_domain_from_crs_to_pixel(&era5_c2p, 1440);
+    assert_eq!(era5_from_p2c, era5_from_c2p);
+    assert_eq!(era5_from_p2c.wrap_lo, Some(-0.125));
+    assert_eq!(era5_from_p2c.wrap_hi, None);
+    assert_eq!(era5_from_p2c.global, Some((-0.125, 359.875, 0.25)));
+    assert!((era5_from_p2c.wrap_lon_into_domain(-10.0) - 350.0).abs() < 1e-12);
+    assert!((era5_from_p2c.wrap_lon_into_domain(-0.05) - (-0.05)).abs() < 1e-12);
+    // -0.15° wraps to 359.85° (inside [-0.125, 359.875]), while -0.10° stays in column 0
+    assert!((era5_from_p2c.wrap_lon_into_domain(-0.15) - 359.85).abs() < 1e-12);
+
+    // (c) West-antimeridian [-190, -170] grid, width 100
+    let west_p2c = Affine2D {
+        a: 0.2,
+        b: 0.0,
+        c: -190.0,
+        d: 0.0,
+        e: -0.2,
+        f: 0.0,
+    };
+    let west_c2p = west_p2c.invert().unwrap();
+    let west_from_p2c = CrsModel::Geographic.lon_domain(&west_p2c, 100);
+    let west_from_c2p = CrsModel::Geographic.lon_domain_from_crs_to_pixel(&west_c2p, 100);
+    assert_eq!(west_from_p2c, west_from_c2p);
+    assert_eq!(west_from_p2c.wrap_lo, None);
+    assert_eq!(west_from_p2c.wrap_hi, Some(-170.0));
+    assert_eq!(west_from_p2c.global, None);
+    assert!((west_from_p2c.wrap_lon_into_domain(175.0) - (-185.0)).abs() < 1e-12);
+
+    // (d) Ordinary [-180, 180] global grid, width 360
+    let std_p2c = Affine2D {
+        a: 1.0,
+        b: 0.0,
+        c: -180.0,
+        d: 0.0,
+        e: -1.0,
+        f: 90.0,
+    };
+    let std_c2p = std_p2c.invert().unwrap();
+    let std_from_p2c = CrsModel::Geographic.lon_domain(&std_p2c, 360);
+    let std_from_c2p = CrsModel::Geographic.lon_domain_from_crs_to_pixel(&std_c2p, 360);
+    assert_eq!(std_from_p2c, std_from_c2p);
+    assert_eq!(std_from_p2c.wrap_lo, None);
+    assert_eq!(std_from_p2c.wrap_hi, None);
+    assert_eq!(std_from_p2c.global, Some((-180.0, 180.0, 1.0)));
+    assert_eq!(std_from_p2c.wrap_lon_into_domain(0.0), 0.0);
+    assert!(std_from_p2c.wrap_lon_into_domain(f64::NAN).is_nan());
+
+    // Non-geographic CRS always returns LonDomain::NONE
+    assert_eq!(CrsModel::Epsg3857.lon_domain(&std_p2c, 360), LonDomain::NONE);
+    assert_eq!(CrsModel::Epsg3857.lon_domain_from_crs_to_pixel(&std_c2p, 360), LonDomain::NONE);
+}

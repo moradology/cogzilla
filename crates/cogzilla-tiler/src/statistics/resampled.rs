@@ -179,14 +179,10 @@ pub(super) fn polygon_window_dims(
     let mut cmax = f64::NEG_INFINITY;
     let mut rmin = f64::INFINITY;
     let mut rmax = f64::NEG_INFINITY;
-    let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
-    for (mut lon, lat) in pts {
-        if let Some(lo) = wrap_lo
-            && lon < lo
-        {
-            lon += 360.0;
-        }
+    let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+    for (lon, lat) in pts {
         let (sx, sy) = crs.from_lonlat_deg(lon, lat);
+        let sx = lon_domain.wrap_lon_into_domain(sx);
         if sx.is_finite() && sy.is_finite() {
             let (col, row) = ifd.crs_to_pixel.forward(sx, sy);
             if col.is_finite() && row.is_finite() {
