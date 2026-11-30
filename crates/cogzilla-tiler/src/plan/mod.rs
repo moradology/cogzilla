@@ -1,5 +1,8 @@
 //! Read options, render plans, vector extraction specs, and dataset metadata primitives.
 
+pub mod dims;
+pub mod tile;
+
 use bytes::Bytes;
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{

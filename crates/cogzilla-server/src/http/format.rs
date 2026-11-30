@@ -1,11 +1,11 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::format`].
+//! Thin HTTP adapter over [`cogzilla_tiler::output::select`].
 
 use crate::http::array_type;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_tiler::RenderStyle;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::has_embedded_palette;
-use cogzilla_tiler::server_core::format as core_format;
+use cogzilla_tiler::output::select as core_format;
 
 pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
@@ -14,12 +14,12 @@ pub(super) use core_format::{
 };
 
 
-fn format_view<'a>(
+fn output_inputs<'a>(
     pq: &'a ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
-) -> core_format::FormatQueryView<'a> {
-    core_format::FormatQueryView {
+) -> core_format::OutputInputs<'a> {
+    core_format::OutputInputs {
         unscale: pq.unscale,
         has_rescale: !pq.rescale.is_empty(),
         colormap_explicit: pq.colormap_explicit,
@@ -44,7 +44,7 @@ pub(super) fn wants_f32_geotiff(
     bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
 ) -> bool {
-    let view = format_view(pq, source_cog, bands);
+    let view = output_inputs(pq, source_cog, bands);
     core_format::wants_f32_geotiff(ct, &view, source_cog, bands, sample_type)
 }
 
@@ -57,7 +57,7 @@ pub(super) fn geotiff_render_format(
     sample_type: cogzilla_raster::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
-    let view = format_view(pq, source_cog, bands);
+    let view = output_inputs(pq, source_cog, bands);
     core_format::geotiff_render_format(fmt, ct, &view, source_cog, bands, sample_type, allow_f64)
 }
 
@@ -69,7 +69,7 @@ pub(super) fn wants_u16_png(
     bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
 ) -> bool {
-    let view = format_view(pq, source_cog, bands);
+    let view = output_inputs(pq, source_cog, bands);
     core_format::wants_u16_png(fmt, ct, &view, bands, sample_type)
 }
 
@@ -82,6 +82,6 @@ pub(super) fn render_output_format(
     sample_type: cogzilla_raster::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
-    let view = format_view(pq, source_cog, bands);
+    let view = output_inputs(pq, source_cog, bands);
     core_format::render_output_format(fmt, ct, &view, source_cog, bands, sample_type, allow_f64)
 }

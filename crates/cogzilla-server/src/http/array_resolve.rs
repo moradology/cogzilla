@@ -9,9 +9,9 @@ use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options};
 use crate::stac::StacSource;
 use hyper::Response;
 use std::sync::Arc;
-use cogzilla_tiler::server_core::array_resolve as tiler_ar;
+use cogzilla_tiler::output::array as tiler_ar;
 pub(super) type ArrayAsked = tiler_ar::ArrayAsked<ParsedQuery>;
-pub(super) use cogzilla_tiler::server_core::ogc::finalize_image_output;
+pub(super) use cogzilla_tiler::output::finalize::finalize_image_output;
 pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
     let folded;
     let pq = if pq.asset_exprs.is_empty() { pq } else {
@@ -81,9 +81,9 @@ pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<
 }
 pub(super) async fn cog_tile_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>) -> Result<(Bytes, &'static str, Option<String>), EngineError> { tiler_ar::tile_in_its_type(rendered, |d| cog_array_in_its_type(engine, asked, urls, d)).await }
 pub(super) async fn stac_tile_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: StacSource, rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>) -> Result<(Bytes, &'static str, Option<String>), EngineError> { tiler_ar::tile_in_its_type(rendered, |d| async move { if asked.is_none() || !may_be_f32_array(&d) { return d; } match source.load_epochs(engine).await { Ok(items) => stac_items_array_in_its_type(engine, asked, &items, d).await, Err(_) => d } }).await }
-pub(super) fn geotiff_stage_options(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, will_retype: bool) -> GeoTiffWriteOptions { cogzilla_tiler::server_core::ogc::geotiff_stage_options(pq.geotiff_write_options(), fmt, ct, will_retype) }
+pub(super) fn geotiff_stage_options(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, will_retype: bool) -> GeoTiffWriteOptions { cogzilla_tiler::output::finalize::geotiff_stage_options(pq.geotiff_write_options(), fmt, ct, will_retype) }
 pub(super) fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) { attach_redacted(resp, "x-assets", assets); }
 #[cfg(test)]
 pub(super) fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) { attach_redacted(resp, "x-failed-assets", failed); }
-fn attach_redacted<B>(resp: &mut Response<B>, name: &'static str, items: &[String]) { if resp.status().is_success() && let Some(j) = tiler_ar::format_redacted_asset_header(items) && let Ok(hv) = hyper::header::HeaderValue::from_str(&j) { resp.headers_mut().insert(name, hv); } }
+fn attach_redacted<B>(resp: &mut Response<B>, name: &'static str, items: &[String]) { if resp.status().is_success() && let Some(j) = cogzilla_tiler::server_core::format_redacted_asset_header(items) && let Ok(hv) = hyper::header::HeaderValue::from_str(&j) { resp.headers_mut().insert(name, hv); } }
 

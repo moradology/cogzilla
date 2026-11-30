@@ -2443,7 +2443,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
         (cogzilla_raster::SampleType::Uint32, 4_294_967_295.0f64, 4_294_967_295u32.to_le_bytes()),
         (cogzilla_raster::SampleType::Int32, 16_777_217.0f64, 16_777_217i32.to_le_bytes()),
     ] {
-        let retyped = cogzilla_tiler::server_core::format::array_in_its_type_rounded(
+        let retyped = cogzilla_tiler::output::select::array_in_its_type_rounded(
             f32_npy.clone(),
             Some(kind),
             true,

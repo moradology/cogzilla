@@ -1,13 +1,9 @@
-//! Pure query/path/extension/bbox/dims/TileJSON parsers and route query validator
+//! Pure query/path/extension/TileJSON parsers and route query validator
 //! shared across HTTP, Lambda, and WASM frontends.
 
 use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_kernel::OutputFormat;
 
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
-
-pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
 pub fn percent_decode(input: &str) -> String {
     percent_decode_opts(input, true)
@@ -25,29 +21,6 @@ pub fn query_key(k: &str) -> std::borrow::Cow<'_, str> {
 
 pub fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
     cogzilla_raster::text::percent_decode_lossy(input, plus_as_space)
-}
-
-pub fn parse_ext_format(
-    ext: &str,
-    webp_quality: Option<f32>,
-    jpeg_quality: u8,
-) -> Result<(OutputFormat, &'static str), TilerError> {
-    match ext {
-        "png" | "pngraw" | "" => Ok((OutputFormat::Png, "image/png")),
-        "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
-        "webp" => Ok((
-            OutputFormat::Webp {
-                quality: webp_quality,
-            },
-            "image/webp",
-        )),
-        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
-        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-        other => Err(TilerError::BadRequest(format!(
-            "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
-        ))),
-    }
 }
 
 /// Parse an unsigned integer string, also accepting integer-valued decimal strings such as
@@ -180,84 +153,10 @@ pub fn parse_bbox4(seg: &str) -> Option<([f64; 4], Option<&str>)> {
     Some((b, ext))
 }
 
-/// Validate and normalize a parsed bbox `[minx, miny, maxx, maxy]` against its coordinate CRS.
-pub fn resolve_input_bbox(
-    mut bbox: [f64; 4],
-    coord_crs: Option<&cogzilla_proj::CrsModel>,
-) -> Result<[f64; 4], TilerError> {
-    if !bbox.iter().all(|v| v.is_finite()) {
-        return Err(TilerError::BadRequest(
-            "invalid bbox: coordinates must be finite".into(),
-        ));
-    }
-    if bbox[1] >= bbox[3] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: miny ({}) must be less than maxy ({})",
-            bbox[1], bbox[3]
-        )));
-    }
-    let is_geo = coord_crs.is_none_or(cogzilla_proj::CrsModel::is_geographic);
-    if is_geo
-        && (bbox[0] < -180.0 || bbox[0] > 180.0)
-        && (bbox[2] < -180.0 || bbox[2] > 180.0)
-        && let (Some(n0), Some(n2)) = (
-            cogzilla_proj::normalize_geographic_lon(bbox[0]),
-            cogzilla_proj::normalize_geographic_lon(bbox[2]),
-        )
-    {
-        let shift = n0 - bbox[0];
-        if (bbox[2] + shift - n2).abs() < 1e-9 || (bbox[2] - bbox[0]) <= 360.0 {
-            bbox[0] += shift;
-            bbox[2] += shift;
-        }
-    }
-    if bbox[0] > bbox[2] {
-        if is_geo && bbox[0] >= -180.0 && bbox[0] <= 180.0 && bbox[2] >= -180.0 && bbox[2] <= 180.0
-        {
-            bbox[2] += 360.0;
-        } else {
-            return Err(TilerError::BadRequest(format!(
-                "invalid bbox: minx ({}) must be less than maxx ({})",
-                bbox[0], bbox[2]
-            )));
-        }
-    } else if bbox[0] == bbox[2] {
-        return Err(TilerError::BadRequest(format!(
-            "invalid bbox: minx ({}) must be less than maxx ({})",
-            bbox[0], bbox[2]
-        )));
-    }
-    Ok(bbox)
-}
-
 /// A `pixel_selection` by name: TiTiler's names in any case, and `std` for `stdev`.
 pub fn parse_pixel_selection(name: &str) -> Option<Selection> {
     let name = name.to_ascii_lowercase();
     Selection::parse(if name == "std" { "stdev" } else { &name })
-}
-
-/// Whether a request's values are the raster's own whole numbers, which `mean` and `median`
-/// are cast back to; only then does the cast lose anything.
-pub fn reads_whole_numbers(
-    unscale: bool,
-    bands: &RenderStyle,
-    sample_type: cogzilla_raster::SampleType,
-) -> bool {
-    !unscale
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
-        )
-        && !matches!(
-            sample_type,
-            cogzilla_raster::SampleType::Float16
-                | cogzilla_raster::SampleType::Float32
-                | cogzilla_raster::SampleType::Float64
-                | cogzilla_raster::SampleType::CInt16
-                | cogzilla_raster::SampleType::CInt32
-                | cogzilla_raster::SampleType::CFloat32
-                | cogzilla_raster::SampleType::CFloat64
-        )
 }
 
 /// Rewrite `/mosaic/{name}/...` (when `{name}` is neither `"tiles"` nor `"register"`) into
@@ -508,45 +407,6 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     Ok(())
 }
 
-/// Apply optional `?width=` / `?height=` overrides onto aspect-preserving float dimensions,
-/// preserving exact unrounded aspect ratio when only one axis is specified (matching `rio-tiler`).
-pub fn resolve_query_dims_f64(
-    default_w: f64,
-    default_h: f64,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-) -> (u32, u32) {
-    match (q_w, q_h) {
-        (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
-        (Some(w), None) => {
-            let w = w.clamp(1, 4096);
-            let h = ((w as f64 * (default_h / default_w.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
-            (w, h)
-        }
-        (None, Some(h)) => {
-            let h = h.clamp(1, 4096);
-            let w = ((h as f64 * (default_w / default_h.max(1e-9))).round() as u32)
-                .clamp(1, 4096);
-            (w, h)
-        }
-        (None, None) => (
-            default_w.round().clamp(1.0, 4096.0) as u32,
-            default_h.round().clamp(1.0, 4096.0) as u32,
-        ),
-    }
-}
-
-/// Apply optional `?width=` / `?height=` overrides onto aspect-preserving default dimensions.
-pub fn resolve_query_dims(
-    default_w: u32,
-    default_h: u32,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-) -> (u32, u32) {
-    resolve_query_dims_f64(default_w as f64, default_h as f64, q_w, q_h)
-}
-
 /// Strip TileJSON/WMTS-only query parameters so they are not forwarded into tile URL templates.
 pub fn filter_tile_template_query(raw_query: &str) -> String {
     raw_query
@@ -607,27 +467,13 @@ pub fn apply_tilejson_overrides(
     tj["tiles"] = serde_json::json!([tile_url]);
     let cur_min = tj.get("minzoom").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
     let cur_max = tj.get("maxzoom").and_then(|v| v.as_u64()).unwrap_or(22) as u8;
-    let (new_min, new_max) = resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
+    let (new_min, new_max) = crate::plan::dims::resolve_zoom_range(cur_min, cur_max, minzoom, maxzoom);
     tj["minzoom"] = serde_json::json!(new_min);
     tj["maxzoom"] = serde_json::json!(new_max);
     if let Some(center) = tj.get_mut("center").and_then(|v| v.as_array_mut())
         && center.len() >= 3
     {
         center[2] = serde_json::json!(new_min);
-    }
-}
-
-pub fn resolve_zoom_range(
-    def_min: u8,
-    def_max: u8,
-    req_min: Option<u8>,
-    req_max: Option<u8>,
-) -> (u8, u8) {
-    match (req_min, req_max) {
-        (Some(mn), Some(mx)) => (mn, mx.max(mn)),
-        (Some(mn), None) => (mn, def_max.max(mn)),
-        (None, Some(mx)) => (def_min.min(mx), mx),
-        (None, None) => (def_min, def_max),
     }
 }
 

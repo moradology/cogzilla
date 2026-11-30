@@ -11,10 +11,42 @@ use cogzilla_raster::SampleType;
 
 use crate::plan::RenderStyle;
 use crate::array_type::{astype, wider_type};
+use crate::error::TilerError;
 use crate::stac::server_helpers::expression_parts;
 
-pub use super::parsing::GEOTIFF_CONTENT_TYPE;
-pub use crate::encode::png_of_16_bits;
+pub use crate::encode::{GEOTIFF_CONTENT_TYPE, png_of_16_bits};
+
+pub fn parse_ext_format(
+    ext: &str,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+) -> Result<(OutputFormat, &'static str), TilerError> {
+    match ext {
+        "png" | "pngraw" | "" => Ok((OutputFormat::Png, "image/png")),
+        "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
+        "webp" => Ok((
+            OutputFormat::Webp {
+                quality: webp_quality,
+            },
+            "image/webp",
+        )),
+        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
+        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
+        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
+        other => Err(TilerError::BadRequest(format!(
+            "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
+        ))),
+    }
+}
+
+/// The type that holds every band of `assets` as read.
+pub fn reads_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
+    assets
+        .iter()
+        .map(StacAssetLike::asset_sample_type)
+        .reduce(wider_type)
+        .unwrap_or(SampleType::Float32)
+}
 
 /// Number of non-alpha data bands in a TIFF IFD.
 pub fn data_band_count(ifd: &cogzilla_tiff::IfdMeta) -> u16 {
@@ -114,7 +146,7 @@ pub fn target_grid_cog<'a>(
 
 /// Borrowed view of query fields needed for output format selection.
 #[derive(Debug, Clone, Copy)]
-pub struct FormatQueryView<'a> {
+pub struct OutputInputs<'a> {
     pub unscale: bool,
     pub has_rescale: bool,
     pub colormap_explicit: bool,
@@ -134,7 +166,7 @@ pub struct FormatQueryView<'a> {
 /// (`SampleFormat=3`, `GDAL_NODATA="nan"`) instead of an 8-bit visual RGB/RGBA GeoTIFF.
 pub fn wants_f32_geotiff(
     ct: &str,
-    q: &FormatQueryView<'_>,
+    q: &OutputInputs<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
     sample_type: SampleType,
@@ -184,7 +216,7 @@ pub fn wants_f32_geotiff(
 pub fn geotiff_render_format(
     fmt: OutputFormat,
     ct: &str,
-    q: &FormatQueryView<'_>,
+    q: &OutputInputs<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
     sample_type: SampleType,
@@ -232,7 +264,7 @@ pub fn geotiff_render_format(
 pub fn wants_u16_png(
     fmt: OutputFormat,
     ct: &str,
-    q: &FormatQueryView<'_>,
+    q: &OutputInputs<'_>,
     bands: &RenderStyle,
     sample_type: SampleType,
 ) -> bool {
@@ -254,7 +286,7 @@ pub fn wants_u16_png(
 pub fn render_output_format(
     fmt: OutputFormat,
     ct: &str,
-    q: &FormatQueryView<'_>,
+    q: &OutputInputs<'_>,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     bands: &RenderStyle,
     sample_type: SampleType,

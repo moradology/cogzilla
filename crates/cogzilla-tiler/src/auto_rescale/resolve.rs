@@ -11,8 +11,8 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
-use crate::server_core::algorithm_math;
-use crate::server_core::band_request::compose_algorithm_over_expression;
+use crate::algorithm_math;
+use crate::style::resolve::compose_algorithm_over_expression;
 
 use super::{
     AutoChannel, MAX_SAMPLE_BLOCKS, cog_validator_tag, range_from_sketch, resolve_stack_slot,

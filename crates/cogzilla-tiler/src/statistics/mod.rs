@@ -2,6 +2,7 @@
 
 mod cpu;
 mod expr;
+pub mod options;
 mod polygon_mask;
 mod resampled;
 mod tiles;

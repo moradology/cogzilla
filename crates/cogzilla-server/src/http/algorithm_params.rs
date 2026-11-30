@@ -1,3 +1,3 @@
-//! Thin re-export over [`cogzilla_tiler::server_core::algorithm_params`].
+//! Thin re-export over [`cogzilla_tiler::algorithms::params`].
 
-pub(crate) use cogzilla_tiler::server_core::algorithm_params::{boolean, check, number, string};
+pub(crate) use cogzilla_tiler::algorithms::params::{boolean, check, number, string};

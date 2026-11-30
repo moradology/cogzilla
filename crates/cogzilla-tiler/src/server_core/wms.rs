@@ -3,7 +3,8 @@
 use cogzilla_kernel::OutputFormat;
 
 use crate::error::TilerError;
-use super::parsing::{parse_ext_format, query_key};
+use crate::output::select::parse_ext_format;
+use super::parsing::query_key;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
 /// in `GetCapabilities` retains only dataset/rendering parameters (e.g. `url`, `bidx`, `rescale`)

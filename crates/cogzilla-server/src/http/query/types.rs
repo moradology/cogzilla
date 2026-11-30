@@ -321,8 +321,8 @@ impl ParsedQuery {
 
     pub(in crate::http) fn numeric_rescale_pairs(
         &self,
-    ) -> Result<cogzilla_tiler::server_core::band_request::RescalePairs, &'static str> {
-        cogzilla_tiler::server_core::band_request::RescalePairs::try_from_iter(
+    ) -> Result<cogzilla_tiler::style::resolve::RescalePairs, &'static str> {
+        cogzilla_tiler::style::resolve::RescalePairs::try_from_iter(
             self.rescale
                 .iter()
                 .map(|&r| r.as_numeric().ok_or(PERCENTILE_RESCALE_ERR)),

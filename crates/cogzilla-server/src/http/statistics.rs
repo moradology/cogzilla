@@ -1,10 +1,12 @@
-//! Thin HTTP/NDJSON facade over [`cogzilla_tiler::server_core::statistics`].
+//! Thin HTTP/NDJSON facade over [`cogzilla_tiler::server_core::statistics`] and
+//! [`cogzilla_tiler::zonal_ext::zones`].
 
 use std::sync::Arc;
 
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::server_core::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
+use cogzilla_tiler::zonal_ext::zones as core_zones;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 
@@ -14,9 +16,8 @@ use crate::stats::PolygonMask;
 use super::{Resp, RespBody, StreamBody};
 use crate::http::request_helpers::fc_worker_count;
 
-pub(super) use core_stats::{
-    intersect_dataset_and_query_bbox, reject_zones_url_with_body, wants_ndjson,
-};
+pub(super) use core_stats::{reject_zones_url_with_body, wants_ndjson};
+pub(super) use core_zones::intersect_dataset_and_query_bbox;
 
 pub(super) fn format_statistics_response(
     geojson: serde_json::Value,
@@ -106,7 +107,7 @@ where
         max_workers,
     };
 
-    match core_stats::execute_zones_statistics_core(
+    match core_zones::execute_zones_statistics_core(
         source,
         zones_url,
         &stream_opts,
@@ -115,7 +116,7 @@ where
     )
     .await?
     {
-        core_stats::ZonesStatsOutput::NdjsonStream { stream, x_assets } => {
+        core_zones::ZonesStatsOutput::NdjsonStream { stream, x_assets } => {
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"))
@@ -125,7 +126,7 @@ where
             crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);
             Ok(resp)
         }
-        core_stats::ZonesStatsOutput::GeoJson { body, x_assets } => {
+        core_zones::ZonesStatsOutput::GeoJson { body, x_assets } => {
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"))

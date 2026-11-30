@@ -6,6 +6,7 @@
 
 pub mod native;
 pub mod stream;
+pub mod zones;
 
 pub use native::{
     burn_zones_to_geobox, compute_native_exact_mosaic_fold_stats,

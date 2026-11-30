@@ -6,6 +6,7 @@
 //! `BandAlgorithm` dispatch — derives its behaviour from [`ALGORITHMS`] and [`AlgorithmId`].
 
 mod dem;
+pub mod params;
 mod registry;
 
 use cogzilla_raster::SampleType;

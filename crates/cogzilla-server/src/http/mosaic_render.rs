@@ -5,7 +5,7 @@ use bytes::Bytes;
 use cogzilla_kernel::CustomColormap;
 use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
+use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::paint::Paint;

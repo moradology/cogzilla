@@ -7,11 +7,11 @@ use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
 use crate::cog::BandRequest;
-use crate::server_core::paint::Paint;
+use crate::style::paint::Paint;
 
 pub use crate::encode::{encode_picture, grey_png, npy_array, png_of_16_bits, rgba_to_npy_u8};
-pub use crate::server_core::paint::{formula_levels, rescale_byte};
-pub use crate::server_core::parsing::GEOTIFF_CONTENT_TYPE;
+pub use crate::style::paint::{formula_levels, rescale_byte};
+pub use crate::encode::GEOTIFF_CONTENT_TYPE;
 
 /// The most intervals a colour map may have: each pixel is tried against them all.
 pub const MAX_COLORMAP_INTERVALS: usize = 256;
