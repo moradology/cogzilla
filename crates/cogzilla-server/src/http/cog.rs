@@ -398,11 +398,29 @@ async fn render_cog_raster_tile(
         (GeoBox::from_bbox(bbox, tms_def.crs_model()?, out_dim, out_dim)?.with_epsg(tms_def.epsg), 0, out_dim, bbox)
     };
 
-    let plan = RenderPlan {
-        style: treq.style, format: TilerOutputFormat::Raster(treq.format),
-        resample: treq.resample, unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata),
-        return_mask: pq.return_mask, buffer_px, custom_colormap: custom_lut, color_formula: cf, ortho,
+    let mut plan = RenderPlan {
+        style: treq.style,
+        format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(treq.format) },
+        resample: treq.resample,
+        unscale: pq.unscale,
+        nodata_override: effective_nodata_override(&cogs, pq.nodata),
+        return_mask: pq.return_mask,
+        buffer_px,
+        custom_colormap: custom_lut,
+        color_formula: cf,
+        ortho,
     };
+    if auto_fmt
+        && cogs.len() == 1
+        && let Some(out) = cog_reader(engine, &cogs[0])
+            .try_auto_jpeg_passthrough(&geobox, &plan)
+            .await?
+    {
+        return Ok((out.bytes, out.content_type, auto_etag));
+    }
+    if auto_fmt {
+        plan.format = TilerOutputFormat::Raster(treq.format);
+    }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let (out_bytes, out_ct) = finalize_image_output(
         data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,

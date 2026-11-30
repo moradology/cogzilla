@@ -64,6 +64,23 @@ impl<S: CogBlockStore> CogReader<S> {
         Self { ctx, cog }
     }
 
+    /// Try zero-decode JPEG passthrough for an `Auto`-format tile request (#954).
+    ///
+    /// Returns `Ok(Some(EncodedOutput))` with `content_type = "image/jpeg"` and
+    /// `path = RenderPath::Passthrough` when `geobox` is a WebMercator XYZ tile aligned 1:1
+    /// with a guaranteed-opaque, non-sparse, JPEG-compressed 3-band RGB internal COG tile and
+    /// `plan` applies no transforms (no buffer, nodata override, colormap, color formula,
+    /// unscale, or RPC). Returns `Ok(None)` otherwise so callers can fall back to standard
+    /// RGBA rendering + auto-format encoding.
+    pub async fn try_auto_jpeg_passthrough(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Option<EncodedOutput>, TilerError> {
+        let effective_nodata = normalize_nodata_override(&self.cog, plan.nodata_override);
+        try_auto_jpeg_passthrough_inner(&self.ctx, &self.cog, geobox, plan, effective_nodata).await
+    }
+
     /// Compute [`DatasetInfo`] honouring explicit RPC00B / DEM orthorectification options (#823).
     pub fn info_with_ortho(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
         let full = self.cog.index.full_res();
@@ -113,6 +130,45 @@ impl<S: CogBlockStore> CogReader<S> {
             })
             .collect()
     }
+}
+
+/// Shared helper for zero-decode JPEG passthrough under `TilerOutputFormat::Auto` (#954).
+async fn try_auto_jpeg_passthrough_inner<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: &OpenedCog,
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+    effective_nodata: Option<f32>,
+) -> Result<Option<EncodedOutput>, TilerError> {
+    if plan.buffer_px != 0
+        || effective_nodata.is_some()
+        || plan.custom_colormap.is_some()
+        || plan.color_formula.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(tile) = match_webmercator_xyz_tile(geobox) else {
+        return Ok(None);
+    };
+    let dispatch = TileDispatch {
+        tile,
+        tile_size: geobox.width,
+        style: &plan.style,
+        resample: plan.resample,
+        format: OutputFormat::Jpeg { quality: 85 },
+        unscale: plan.unscale,
+    };
+    let Some(bytes) = ctx
+        .try_auto_jpeg_passthrough(cog, dispatch, &plan.ortho)
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(EncodedOutput {
+        bytes,
+        content_type: "image/jpeg",
+        path: RenderPath::Passthrough,
+    }))
 }
 
 /// Normalize a caller-supplied `nodata_override` against the COG's own nodata metadata.
@@ -1087,6 +1143,13 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             }
 
             // 3. Zero-decode JPEG/WebP passthrough + fused single-pass SIMD/GPU XYZ tile fast path
+            if matches!(plan.format, TilerOutputFormat::Auto)
+                && let Some(out) =
+                    try_auto_jpeg_passthrough_inner(&ctx, &cog, &geobox, &plan, effective_nodata)
+                        .await?
+            {
+                return Ok(out);
+            }
             let raster_fmt = match plan.format {
                 TilerOutputFormat::Raster(f) => f,
                 TilerOutputFormat::Auto => OutputFormat::Png,
@@ -1441,5 +1504,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn auto_format_zero_decode_jpeg_passthrough_matches_explicit_jpeg_and_guards_edge_cases() {
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::{ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor};
+
+        let tile = TileCoord { z: 12, x: 655, y: 1583 };
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let tile_size = 256u32;
+        let res_x = (max_x - min_x) / tile_size as f64;
+        let res_y = (max_y - min_y) / tile_size as f64;
+        // Anchor COG 1 tile west and 1 tile north so `tile` maps 1:1 to internal tile (1, 1) (index 3).
+        let origin_x = min_x - (max_x - min_x);
+        let origin_y = max_y + (max_y - min_y);
+        let pixel_to_crs = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: origin_x,
+            d: 0.0,
+            e: -res_y,
+            f: origin_y,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().unwrap();
+        let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_AUTO_PASSTHROUGH_PAYLOAD\xFF\xD9";
+
+        let base_ifd = IfdMeta {
+            width: tile_size * 2,
+            height: tile_size * 2,
+            tile_width: tile_size,
+            tile_height: tile_size,
+            tiles_across: 2,
+            tiles_down: 2,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 3,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Jpeg,
+            predictor: Predictor::None,
+            photometric: 6,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: vec![0, 0, 0, 0].into_boxed_slice(),
+            tile_byte_counts: vec![0, 0, 0, payload.len() as u32].into_boxed_slice(),
+        };
+
+        let make_index = |ifd: IfdMeta, nodata: Option<f32>| CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+            nodata,
+            nodata_f64: nodata.map(f64::from),
+            scales: vec![1.0; 3],
+            offsets: vec![0.0; 3],
+            scales_f64: vec![1.0; 3],
+            offsets_f64: vec![0.0; 3],
+            band_metadata: vec![Vec::new(); 3],
+            band_descriptions: vec![String::new(); 3],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://auto_passthrough.tif", payload.to_vec());
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let cog = Arc::new(OpenedCog::from_index(
+            1001,
+            "mem://auto_passthrough.tif",
+            make_index(base_ifd.clone(), None),
+        ));
+        let reader = CogReader::from_opened(Arc::clone(&ctx), cog);
+
+        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+        let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(tile_size)).unwrap();
+        let identity_rgb = RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [0.0, 0.0, 0.0],
+            rescale_max: [255.0, 255.0, 255.0],
+        };
+        let auto_plan = RenderPlan {
+            style: identity_rgb.clone(),
+            format: TilerOutputFormat::Auto,
+            resample: ResampleMode::Bilinear,
+            unscale: false,
+            nodata_override: None,
+            return_mask: true,
+            buffer_px: 0,
+            custom_colormap: None,
+            color_formula: None,
+            ortho: OrthoOptions::default(),
+        };
+        let jpeg_plan = RenderPlan {
+            format: TilerOutputFormat::Raster(OutputFormat::Jpeg { quality: 85 }),
+            ..auto_plan.clone()
+        };
+
+        let out_auto = reader.render(&geobox, &auto_plan).await.unwrap();
+        let out_jpeg = reader.render(&geobox, &jpeg_plan).await.unwrap();
+
+        assert_eq!(out_auto.path, RenderPath::Passthrough);
+        assert_eq!(out_auto.content_type, "image/jpeg");
+        assert_eq!(out_auto.bytes.as_ref(), payload);
+        assert_eq!(out_auto.bytes, out_jpeg.bytes);
+        assert_eq!(ctx.stats.passthrough_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(ctx.block_cache.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(ctx.block_cache.misses.load(Ordering::Relaxed), 0);
+
+        // Guard 1: sparse empty internal tile (tile (0, 0) has byte_count=0) must NOT passthrough under Auto.
+        let sparse_geobox =
+            GeoBox::from_tms_tile(tms, tile.z, tile.x - 1, tile.y - 1, Some(tile_size)).unwrap();
+        assert!(
+            reader
+                .try_auto_jpeg_passthrough(&sparse_geobox, &auto_plan)
+                .await
+                .unwrap()
+                .is_none(),
+            "sparse empty tile must not passthrough as opaque JPEG under Auto"
+        );
+
+        // Guard 2: partial-edge tile (raster height clipped short of full tile) must NOT passthrough.
+        let mut partial_ifd = base_ifd.clone();
+        partial_ifd.height = tile_size * 2 - 10;
+        let partial_reader = CogReader::from_opened(
+            Arc::clone(&ctx),
+            Arc::new(OpenedCog::from_index(
+                1002,
+                "mem://auto_passthrough.tif",
+                make_index(partial_ifd, None),
+            )),
+        );
+        assert!(
+            partial_reader
+                .try_auto_jpeg_passthrough(&geobox, &auto_plan)
+                .await
+                .unwrap()
+                .is_none(),
+            "partial-edge tile must not passthrough under Auto"
+        );
+
+        // Guard 3: COG with nodata set must NOT passthrough.
+        let nodata_reader = CogReader::from_opened(
+            Arc::clone(&ctx),
+            Arc::new(OpenedCog::from_index(
+                1003,
+                "mem://auto_passthrough.tif",
+                make_index(base_ifd.clone(), Some(0.0)),
+            )),
+        );
+        assert!(
+            nodata_reader
+                .try_auto_jpeg_passthrough(&geobox, &auto_plan)
+                .await
+                .unwrap()
+                .is_none(),
+            "COG with nodata must not passthrough under Auto"
+        );
+
+        // Guard 4: color_formula or non-identity rescale must NOT passthrough.
+        let mut formula_plan = auto_plan.clone();
+        formula_plan.color_formula = Some(cogzilla_kernel::ColorFormula::parse("gamma RGB 1.5").unwrap());
+        assert!(
+            reader
+                .try_auto_jpeg_passthrough(&geobox, &formula_plan)
+                .await
+                .unwrap()
+                .is_none(),
+            "color_formula must disable Auto JPEG passthrough"
+        );
+        let mut rescaled_plan = auto_plan;
+        rescaled_plan.style = RenderStyle::Rgb {
+            bands_1based: [1, 2, 3],
+            rescale_min: [10.0, 10.0, 10.0],
+            rescale_max: [240.0, 240.0, 240.0],
+        };
+        assert!(
+            reader
+                .try_auto_jpeg_passthrough(&geobox, &rescaled_plan)
+                .await
+                .unwrap()
+                .is_none(),
+            "rescaled RGB must disable Auto JPEG passthrough"
+        );
     }
 }

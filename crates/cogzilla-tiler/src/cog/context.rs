@@ -26,6 +26,16 @@ use super::{
     block_in_place_if_multithread, tile_fetch_range_for_plan,
 };
 
+/// Outcome of inspecting an RGBA / Gray+Alpha COG's alpha band for a tile.
+enum AlphaTileSample {
+    /// Tile does not intersect the COG; caller can short-circuit to an empty tile.
+    OutOfBounds,
+    /// Tile intersects the COG but has only opaque or binary `0/255` alpha.
+    NoIntermediateAlpha,
+    /// Tile contains intermediate translucency (`0 < alpha < 255`), resampled to tile space.
+    Continuous(Vec<f32>),
+}
+
 /// The blocks a terrain algorithm reads over a tile's window: one band's, or band math's
 /// over the bands it reads, block by block ([`cogzilla_kernel::band_math_blocks`]).
 pub(super) struct TerrainBlocks {
@@ -434,10 +444,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             };
             let continuous_alpha = if has_alpha_channel {
-                match req.tile_size {
+                let sample = match req.tile_size {
                     256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
                     512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
-                    _ => None,
+                    _ => AlphaTileSample::NoIntermediateAlpha,
+                };
+                match sample {
+                    AlphaTileSample::Continuous(alpha) => Some(alpha),
+                    AlphaTileSample::OutOfBounds | AlphaTileSample::NoIntermediateAlpha => None,
                 }
             } else {
                 None
@@ -461,7 +475,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba
             )
         {
-            let continuous_alpha = match req.tile_size {
+            let alpha_sample = match req.tile_size {
                 256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
                 512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
                 other => {
@@ -470,27 +484,43 @@ impl<S: CogBlockStore> TilerContext<S> {
                     )));
                 }
             };
-            if let Some(alpha) = continuous_alpha {
-                let mut rgba_req = req;
-                rgba_req.format = OutputFormat::RawRgba;
-                let (raw, path) = match rgba_req.tile_size {
-                    256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, rgba_req, ortho)).await?,
-                    512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, rgba_req, ortho)).await?,
-                    _ => unreachable!(),
-                };
-                let mut rgba = raw.to_vec();
-                cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
-                let dim = req.tile_size as usize;
-                return Ok((
-                    crate::encode::encode_rgba_output(
-                        dim,
-                        dim,
-                        &rgba,
-                        req.format,
-                        true,
-                    ),
-                    path,
-                ));
+            match alpha_sample {
+                AlphaTileSample::OutOfBounds => {
+                    self.stats
+                        .empty_short_circuits
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok((
+                        cogzilla_kernel::empty_tile_bytes(
+                            req.tile_size,
+                            req.format,
+                            req.style.output_bands(),
+                        ),
+                        RenderPath::FusedCpu,
+                    ));
+                }
+                AlphaTileSample::Continuous(alpha) => {
+                    let mut rgba_req = req;
+                    rgba_req.format = OutputFormat::RawRgba;
+                    let (raw, path) = match rgba_req.tile_size {
+                        256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, rgba_req, ortho)).await?,
+                        512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, rgba_req, ortho)).await?,
+                        _ => unreachable!(),
+                    };
+                    let mut rgba = raw.to_vec();
+                    cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
+                    let dim = req.tile_size as usize;
+                    return Ok((
+                        crate::encode::encode_rgba_output(
+                            dim,
+                            dim,
+                            &rgba,
+                            req.format,
+                            true,
+                        ),
+                        path,
+                    ));
+                }
+                AlphaTileSample::NoIntermediateAlpha => {}
             }
         }
         match req.tile_size {
@@ -569,26 +599,52 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
     /// `CoordPlan` when any intersecting block contains intermediate translucency values
-    /// (`0 < alpha < full_opaque`). Returns `Ok(None)` in O(blocks) for opaque or binary
-    /// `0/255` alpha tiles so they stay on the fast path.
-    pub(super) async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
+    /// (`0 < alpha < full_opaque`). Returns `NoIntermediateAlpha` in O(blocks) for opaque or
+    /// binary `0/255` alpha tiles so they stay on the fast path, and `OutOfBounds` when the
+    /// tile does not intersect the COG so callers can skip rebuilding `CoordPlan`.
+    async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
         tile: cogzilla_proj::TileCoord,
         resample: ResampleMode,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Option<Vec<f32>>, TilerError> {
-        let Some((_crs, ifd_idx, plan)) =
-            self.build_tile_plan_with_ortho::<N>(cog, tile, ortho).await?
-        else {
-            return Ok(None);
+    ) -> Result<AlphaTileSample, TilerError> {
+        let (ifd_idx, plan, alpha_idx) = if crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some() {
+            let Some((_crs, ifd_idx, plan)) =
+                self.build_tile_plan_with_ortho::<N>(cog, tile, ortho).await?
+            else {
+                return Ok(AlphaTileSample::OutOfBounds);
+            };
+            let ifd = &cog.index.ifds[ifd_idx];
+            let Some(alpha_idx) =
+                cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
+            else {
+                return Ok(AlphaTileSample::NoIntermediateAlpha);
+            };
+            (ifd_idx, plan, alpha_idx)
+        } else {
+            let crs = self.get_or_build_crs_arc(cog)?;
+            let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+            let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+            let ifd = &cog.index.ifds[ifd_idx];
+            let Some(alpha_idx) =
+                cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
+            else {
+                return Ok(AlphaTileSample::NoIntermediateAlpha);
+            };
+            let Some(plan) = CoordPlan::<N>::build(
+                &crs,
+                &ifd.crs_to_pixel,
+                ifd.gcp_poly.as_deref(),
+                ifd.width,
+                ifd.height,
+                tile,
+            ) else {
+                return Ok(AlphaTileSample::OutOfBounds);
+            };
+            (ifd_idx, plan, alpha_idx)
         };
         let ifd = &cog.index.ifds[ifd_idx];
-        let Some(alpha_idx) =
-            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
-        else {
-            return Ok(None);
-        };
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
@@ -602,7 +658,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 indices.push(Some(ifd.tile_index(tx, ty, fetch_band) as u32));
             }
         }
-        let tiles = self.get_blocks(cog, ifd_idx, &indices).await?;
+        let tiles = if let Some(cached) = self.try_get_blocks_sync(cog, ifd_idx, &indices)? {
+            cached
+        } else {
+            self.get_blocks(cog, ifd_idx, &indices).await?
+        };
         let band_in_decoded = match ifd.planar_config {
             PlanarConfig::Chunky => alpha_idx,
             PlanarConfig::Planar => 0,
@@ -625,7 +685,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         )
         .with_scale_offset(255.0 / full_opaque, 0.0);
         if !cogzilla_kernel::has_intermediate_alpha(&alpha_src, full_opaque) {
-            return Ok(None);
+            return Ok(AlphaTileSample::NoIntermediateAlpha);
         }
         let style = SingleBandStyle {
             rescale_min: 0.0,
@@ -639,7 +699,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         for chunk in raw.chunks_exact(4) {
             alpha.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
-        Ok(Some(alpha))
+        Ok(AlphaTileSample::Continuous(alpha))
     }
 
     /// Render a batch of XYZ tiles for a single COG (e.g. a map viewport burst or pyramid

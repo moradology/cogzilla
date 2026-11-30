@@ -61,6 +61,74 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
         Ok(Some(out))
     }
+
+    /// Try zero-decode JPEG passthrough for `TilerOutputFormat::Auto` on a WebMercator XYZ tile.
+    ///
+    /// Unlike explicit `OutputFormat::Jpeg` passthrough, `Auto` MUST only passthrough when the
+    /// tile is guaranteed 100% opaque (no alpha/nodata/mask/GCP warp, 100% in-bounds of the
+    /// raster, and a non-sparse compressed JPEG block exists). Sparse empty internal tiles
+    /// return `Ok(None)` so `Auto` falls back to transparent PNG instead of opaque JPEG.
+    pub(crate) async fn try_auto_jpeg_passthrough(
+        &self,
+        cog: &OpenedCog,
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<Bytes>, TilerError> {
+        if crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some() {
+            return Ok(None);
+        }
+        match req.tile_size {
+            256 => self.try_auto_jpeg_passthrough_sized::<256>(cog, req).await,
+            512 => self.try_auto_jpeg_passthrough_sized::<512>(cog, req).await,
+            _ => Ok(None),
+        }
+    }
+
+    async fn try_auto_jpeg_passthrough_sized<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        req: TileDispatch<'_>,
+    ) -> Result<Option<Bytes>, TilerError> {
+        if cog.index.nodata.is_some()
+            || cog.index.nodata_f64.is_some()
+            || cog.index.color_map.is_some()
+        {
+            return Ok(None);
+        }
+        let crs = self.get_or_build_crs_arc(cog)?;
+        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd = &cog.index.ifds[ifd_idx];
+        if ifd.compression != Compression::Jpeg || ifd.gcp_poly.is_some() {
+            return Ok(None);
+        }
+        let jpeg_req = TileDispatch {
+            format: OutputFormat::Jpeg { quality: 85 },
+            ..req
+        };
+        let Some((tx, ty)) =
+            aligned_passthrough_tile_coord::<N>(&crs, ifd, cog.index.nodata, jpeg_req)
+        else {
+            return Ok(None);
+        };
+        // Only passthrough when a real compressed JPEG block exists (non-sparse).
+        // Sparse empty tiles are transparent and must fall through to PNG under `Auto`.
+        let Some((offset, byte_len)) = ifd.tile_byte_range(tx, ty, 0) else {
+            return Ok(None);
+        };
+        let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
+        let raw = self
+            .get_raw_block(cog, ifd_idx, tile_idx, offset, byte_len)
+            .await?;
+        let out = if let Some(tables) = ifd.jpeg_tables.as_deref() {
+            splice_jpeg_tables(tables, &raw)
+        } else {
+            raw
+        };
+        self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(out))
+    }
 }
 
 /// Pure eligibility check for zero-decode pass-through of WebMercator-aligned JPEG/WebP COGs.
@@ -81,6 +149,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
         || ifd.samples_per_pixel != 3
         || ifd.mask_ifd.is_some()
         || !ifd.extra_samples.is_empty()
+        || ifd.gcp_poly.is_some()
         || nodata.is_some()
         || !ifd.crs_to_pixel.is_axis_aligned()
         || ifd.tile_width != N as u32
