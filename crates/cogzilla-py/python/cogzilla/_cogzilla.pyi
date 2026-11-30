@@ -21,6 +21,13 @@ class TimeoutError(CogzillaError): ...
 class LimitError(CogzillaError): ...
 
 class Context:
+    """Shared execution context (block caches, HTTP pools, ``os.fork()``-safe Tokio runtime).
+
+    In forked child processes, the Tokio runtime and HTTP pool are lazily rebuilt and any
+    shared tier-2 ``DiskBlockCache`` is disabled to prevent cross-worker races. For PyTorch
+    ``DataLoader(num_workers > 0)``, ``multiprocessing_context="spawn"`` is recommended.
+    """
+
     def __init__(
         self,
         cache_mb: int = 512,

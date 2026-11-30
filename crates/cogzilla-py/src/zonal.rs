@@ -560,7 +560,7 @@ pub fn zonal_stats(
             "ds must be a CogReader, ZarrReader, StacReader, or MosaicReader",
         )
     })?;
-    let reader = Arc::new(reader_ref.reader.clone());
+    let reader = Arc::new(reader_ref.current_reader(py)?);
     let records = context.run_gil_free(
         py,
         run_zonal_on_reader(

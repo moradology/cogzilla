@@ -1,4 +1,17 @@
-"""GIL-free Python bindings for Cogzilla."""
+"""GIL-free Python bindings for Cogzilla.
+
+Multiprocessing & PyTorch ``DataLoader`` best practices:
+- ``Context``, ``Catalog``, and all ``DatasetReader`` subclasses (``CogReader``,
+  ``ZarrReader``, ``StacReader``, ``MosaicReader``) are ``os.fork()``-safe: forked
+  child processes lazily rebuild a fresh Tokio runtime, HTTP connection pool, and
+  store (with the shared tier-2 ``DiskBlockCache`` disabled to avoid cross-worker
+  cache races and N× disk amplification), and readers opened before ``fork()``
+  lazily re-open against the child's fresh context.
+- For ``torch.utils.data.DataLoader(num_workers > 0)``, prefer
+  ``multiprocessing_context="spawn"`` (or open ``Context`` / readers inside
+  ``worker_init_fn``) so each worker starts with a clean address space and an
+  independent cache budget.
+"""
 
 from cogzilla._cogzilla import (
     TMS,

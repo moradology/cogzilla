@@ -459,11 +459,10 @@ def test_uniform_dataset_reader_api_point_statistics_render_and_pairs(tmp_path):
     assert int(pair_batch[1].data[0, 2, 2]) == 64
 
 
-def test_open_zarr_sel_point_statistics_render(tmp_path):
-    """Verify open_zarr(..., sel=...) selects the requested slice and exposes point/statistics/render."""
+def _write_temporal_zarr_v2(zroot) -> None:
+    """Write a 3D (time=4, y=4, x=4) Zarr v2 consolidated store where slice t has value 10 + 10*t."""
     import json
 
-    zroot = tmp_path / "temporal.zarr"
     for sub in ("time", "x", "y", "temp"):
         (zroot / sub).mkdir(parents=True, exist_ok=True)
     zmeta = {
@@ -502,6 +501,12 @@ def test_open_zarr_sel_point_statistics_render(tmp_path):
     (zroot / "temp" / "0.0.0").write_bytes(c0.tobytes())
     (zroot / "temp" / "1.0.0").write_bytes(c1.tobytes())
 
+
+def test_open_zarr_sel_point_statistics_render(tmp_path):
+    """Verify open_zarr(..., sel=...) selects the requested slice and exposes point/statistics/render."""
+    zroot = tmp_path / "temporal.zarr"
+    _write_temporal_zarr_v2(zroot)
+
     ds = cogzilla.open_zarr(str(zroot), variable="temp", sel=["time=2"])
     assert isinstance(ds, cogzilla.DatasetReader)
     assert isinstance(ds, cogzilla.ZarrReader)
@@ -509,6 +514,101 @@ def test_open_zarr_sel_point_statistics_render(tmp_path):
     assert ds.statistics()["b1"]["mean"] == pytest.approx(30.0, abs=1e-4)
     gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
     assert ds.render(gbox, format="png").startswith(b"\x89PNG")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not hasattr(os, "fork"),
+    reason="os.fork() not available on this platform",
+)
+def test_fork_safety_file_cog_and_zarr_readers_with_disk_cache(tmp_path):
+    """Verify file-backed CogReader and ZarrReader opened before os.fork() lazily re-open in child (#948)."""
+    import json
+
+    tif_path = tmp_path / "sample.tif"
+    tif_path.write_bytes(_make_minimal_geotiff_bytes(16, 16, fill=73))
+
+    zroot = tmp_path / "temporal.zarr"
+    _write_temporal_zarr_v2(zroot)
+
+    cache_dir = tmp_path / "disk_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    ctx = cogzilla.Context(cache_mb=16, disk_cache_dir=str(cache_dir), disk_cache_mb=4)
+    cog = cogzilla.open_cog(str(tif_path), ctx=ctx)
+    zarr = cogzilla.open_zarr(str(zroot), variable="temp", sel=["time=2"], ctx=ctx)
+
+    cog_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 16.0, 16.0], crs="EPSG:4326", width=8, height=8)
+    zarr_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
+
+    # Warm both readers in the parent process before fork().
+    assert np.all(cog.read(cog_gbox, resample="nearest").data == 73.0)
+    assert np.all(zarr.read(zarr_gbox, resample="nearest").data == 30.0)
+
+    r_fd, w_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(r_fd)
+        try:
+            cog_info = cog.info()
+            cog_arr = cog.read(cog_gbox, resample="nearest")
+            cog_png = cog.render(cog_gbox, format="png", resample="nearest")
+            cog_pt = cog.point(8.0, 8.0)["values"][0]
+            cog_mean = cog.statistics()["b1"]["mean"]
+
+            zarr_info = zarr.info()
+            zarr_arr = zarr.read(zarr_gbox, resample="nearest")
+            zarr_png = zarr.render(zarr_gbox, format="png", resample="nearest")
+            zarr_pt = zarr.point(2.0, 2.0)["values"][0]
+            zarr_mean = zarr.statistics()["b1"]["mean"]
+
+            payload = {
+                "cog_width": cog_info["width"],
+                "cog_all_73": bool(np.all(cog_arr.data == 73.0)),
+                "cog_png": cog_png.startswith(b"\x89PNG"),
+                "cog_pt": float(cog_pt),
+                "cog_mean": float(cog_mean),
+                "zarr_width": zarr_info["width"],
+                "zarr_all_30": bool(np.all(zarr_arr.data == 30.0)),
+                "zarr_png": zarr_png.startswith(b"\x89PNG"),
+                "zarr_pt": float(zarr_pt),
+                "zarr_mean": float(zarr_mean),
+            }
+            os.write(w_fd, json.dumps(payload).encode("utf-8"))
+            os.close(w_fd)
+            os._exit(0)
+        except BaseException as exc:
+            os.write(w_fd, repr(exc).encode("utf-8"))
+            os.close(w_fd)
+            os._exit(1)
+    else:
+        os.close(w_fd)
+        chunks = []
+        while True:
+            chunk = os.read(r_fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(r_fd)
+        _, status = os.waitpid(pid, 0)
+        raw_out = b"".join(chunks).decode("utf-8", errors="replace")
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child failed: {raw_out}"
+
+        res = json.loads(raw_out)
+        assert res["cog_width"] == 16
+        assert res["cog_all_73"] is True
+        assert res["cog_png"] is True
+        assert res["cog_pt"] == pytest.approx(73.0, abs=1e-4)
+        assert res["cog_mean"] == pytest.approx(73.0, abs=1e-4)
+
+        assert res["zarr_width"] == 4
+        assert res["zarr_all_30"] is True
+        assert res["zarr_png"] is True
+        assert res["zarr_pt"] == pytest.approx(30.0, abs=1e-4)
+        assert res["zarr_mean"] == pytest.approx(30.0, abs=1e-4)
+
+        # Parent readers remain unaffected after child exits.
+        assert np.all(cog.read(cog_gbox, resample="nearest").data == 73.0)
+        assert np.all(zarr.read(zarr_gbox, resample="nearest").data == 30.0)
 
 
 def test_zonal_stats_exact_vs_non_exact_and_resample():

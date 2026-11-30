@@ -1,10 +1,19 @@
 //! `os.fork()`-safe PID-keyed Tokio runtime and shared [`PyContext`] (zero `unsafe`).
 //!
-//! PyTorch `DataLoader(num_workers > 0)` forks Python processes on Linux/macOS. Dropping an
-//! inherited Tokio `Runtime` in a child process would close the parent's shared kqueue/epoll
-//! descriptors or deadlock waiting on dead worker threads. [`ForkSafeRuntime`] tracks the owning
-//! PID and, on mismatch, `std::mem::forget`s the inherited `Arc<Runtime>` handle without dropping
-//! it, then lazily creates a fresh child-local Tokio runtime + connection pool.
+//! PyTorch `DataLoader(num_workers > 0)` forks Python processes on Linux/macOS by default.
+//! Dropping an inherited Tokio `Runtime` or `reqwest` HTTP pool in a child process would close
+//! the parent's shared kqueue/epoll descriptors or deadlock waiting on dead worker threads, and
+//! sharing a parent's [`DiskBlockCache`] directory across N forked children would cause races and
+//! N× disk amplification.
+//!
+//! [`ForkSafeRuntime`] and [`ContextInner`] track the owning PID and, on mismatch after
+//! `os.fork()`, `std::mem::forget` the inherited pre-fork handles without dropping them, then
+//! lazily initialize a fresh child-local Tokio runtime, `CogStore`, HTTP connection pool, and
+//! `TilerContext` with the shared tier-2 [`DiskBlockCache`] disabled.
+//!
+//! **Best practice for PyTorch `DataLoader`:** prefer `multiprocessing_context="spawn"` (or
+//! construct `Context` and open readers inside `worker_init_fn`) so each worker starts with a
+//! clean address space and independent cache budget.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -162,22 +171,33 @@ impl ContextInner {
 
     /// Return the current process's `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)`,
     /// automatically rebuilding after `os.fork()`.
+    ///
+    /// In forked child processes, the shared tier-2 [`DiskBlockCache`] is disabled so N forked
+    /// workers (e.g. PyTorch `DataLoader`) never race on or delete each other's cache files or
+    /// multiply disk usage by N.
     pub fn current_tiler(&self) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
         let pid = std::process::id();
         let mut guard = self.tiler_state.lock();
         if guard.0 != pid {
-            let (cog_store, tiler) = Self::build_tiler(
-                self.cache_bytes,
-                self.disk_cache_dir.as_deref(),
-                self.disk_cache_bytes,
-                self.gpu,
-            )?;
+            let (cog_store, tiler) = Self::build_tiler(self.cache_bytes, None, 0, self.gpu)?;
             let old = std::mem::replace(&mut *guard, (pid, Arc::clone(&cog_store), Arc::clone(&tiler)));
-            // Avoid dropping pre-fork reqwest/tokio pools in a forked child.
+            // Avoid dropping pre-fork reqwest/tokio pools or DiskBlockCache handles in a forked child.
             std::mem::forget(old);
             return Ok((cog_store, tiler));
         }
         Ok((Arc::clone(&guard.1), Arc::clone(&guard.2)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_fork_pid(&self) {
+        {
+            let mut rt_guard = self.runtime.state.lock();
+            rt_guard.pid = rt_guard.pid.wrapping_add(1);
+        }
+        {
+            let mut tiler_guard = self.tiler_state.lock();
+            tiler_guard.0 = tiler_guard.0.wrapping_add(1);
+        }
     }
 
     pub fn tiler(&self) -> Result<Arc<TilerContext<PyByteStore>>, String> {
@@ -231,6 +251,15 @@ pub fn resolve_context(ctx: Option<&PyContext>) -> PyResult<ContextInner> {
 }
 
 /// Shared Cogzilla execution context (block caches, connection pools, `os.fork()`-safe runtime).
+///
+/// Fork safety & PyTorch `DataLoader` best practices:
+/// - After `os.fork()`, child processes lazily rebuild a fresh Tokio runtime, HTTP connection
+///   pool, and `CogStore` with the shared tier-2 `DiskBlockCache` disabled (preventing multi-worker
+///   cache races and N× disk amplification), and readers opened before `fork()` lazily re-open
+///   against the child's fresh context.
+/// - For PyTorch `DataLoader(num_workers > 0)`, prefer `multiprocessing_context="spawn"` (or open
+///   `Context` / readers inside `worker_init_fn`) so each worker starts with a clean address space
+///   and independent cache configuration.
 #[pyclass(name = "Context")]
 #[derive(Clone)]
 pub struct PyContext {
@@ -320,6 +349,41 @@ mod tests {
         let val = rt.block_on(async { 99u32 }).expect("rebuild after fork");
         assert_eq!(val, 99);
         assert_eq!(rt.owner_pid(), std::process::id());
+    }
+
+    #[test]
+    fn context_fork_rebuilds_tiler_and_disables_disk_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_py_ctx_fork_disk_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create disk cache dir");
+
+        let ctx = ContextInner::new(16, Some(dir.clone()), 4, false).expect("context");
+        let (store_before, tiler_before) = ctx.current_tiler().expect("tiler before fork");
+        assert!(
+            store_before.disk_cache.is_some(),
+            "parent context must enable DiskBlockCache when disk_cache_dir and disk_cache_mb > 0"
+        );
+
+        // Simulate os.fork() in child process.
+        ctx.simulate_fork_pid();
+
+        let (store_after, tiler_after) = ctx.current_tiler().expect("tiler after fork");
+        assert!(
+            !Arc::ptr_eq(&store_before, &store_after),
+            "forked child must rebuild a fresh CogStore"
+        );
+        assert!(
+            !Arc::ptr_eq(&tiler_before, &tiler_after),
+            "forked child must rebuild a fresh TilerContext"
+        );
+        assert!(
+            store_after.disk_cache.is_none(),
+            "forked child must disable shared DiskBlockCache to prevent cross-worker races"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
