@@ -5,7 +5,7 @@ use cogzilla_kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::format::{geotiff_render_format, wrap_geotiff_fmt};
+use crate::http::format::{render_output_format, wrap_geotiff_fmt};
 use crate::http::mosaic_render::{paint_selected, prepare_mosaic_pq};
 use crate::http::ogc::build_style_for_output;
 use crate::http::query::ParsedQuery;
@@ -32,7 +32,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
         |db, st| build_style_for_output(pq, db, st, fmt, ct),
-        |cog, bands, st| geotiff_render_format(fmt, ct, pq, Some(cog), bands, st, false),
+        |cog, bands, st| render_output_format(fmt, ct, pq, Some(cog), bands, st, false),
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),

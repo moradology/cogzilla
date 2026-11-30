@@ -1235,20 +1235,20 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     ));
                 }
             };
-            let xyz_tile_style_supported = !matches!(
-                plan.style,
-                RenderStyle::ExprRgb { .. }
-                    | RenderStyle::ExprMulti { .. }
-                    | RenderStyle::Pansharpen { .. }
-                    | RenderStyle::MultiBand { .. }
-                    | RenderStyle::Vector { .. }
-            );
-            if plan.buffer_px == 0
-                && effective_nodata.is_none()
-                && plan.custom_colormap.is_none()
-                && plan.color_formula.is_none()
-                && plan.return_mask
-                && xyz_tile_style_supported
+            let fast_check = crate::plan::XyzFastPathCheck {
+                style: &plan.style,
+                format: raster_fmt,
+                resample: plan.resample,
+                unscale: plan.unscale,
+                tile_size: geobox.width,
+                has_buffer: plan.buffer_px != 0,
+                has_nodata_override: effective_nodata.is_some(),
+                has_custom_colormap: plan.custom_colormap.is_some(),
+                has_color_formula: plan.color_formula.is_some(),
+                return_mask: plan.return_mask,
+                mosaic_mode: false,
+            };
+            if fast_check.can_use_fast_path()
                 && let Some(tile) = match_webmercator_xyz_tile(&geobox)
             {
                 let dispatch = TileDispatch {

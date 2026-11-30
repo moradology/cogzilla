@@ -346,7 +346,7 @@ async fn render_cog_raster_tile(
     let Some(((z, x), (y, sc, ext))) = parsed_xyz else {
         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
     };
-    let db = if cogs.len() > 1 { cogs.len() as u16 } else { cogs[0].index.full_res().samples_per_pixel };
+    let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let st = widest_sample_type(&cogs);
     let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
         engine, TileCoord { z, x, y }, sc, ext, &mut pq, &cogs, None, db, st, tms, true,

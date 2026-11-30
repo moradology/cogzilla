@@ -155,14 +155,7 @@ pub(super) async fn tile(
         }
         let cache_key = format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes));
         let made = engine.tile_cache.get_or_render(cache_key, || async {
-            let pq_tile = if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
-                let mut first = pq.clone();
-                first.rescale.truncate(1);
-                std::borrow::Cow::Owned(first)
-            } else {
-                std::borrow::Cow::Borrowed(&pq)
-            };
-            let pq_ref: &ParsedQuery = &pq_tile;
+            let pq_ref: &ParsedQuery = &pq;
             let params = WebMercatorTileParams {
                 scenes: &scenes, specs: &query.assets, tile, dim, explicit: &explicit, tiff, auto_format,
                 resampling: query.resampling, reproject: query.reproject, asset_as_band: query.asset_as_band,

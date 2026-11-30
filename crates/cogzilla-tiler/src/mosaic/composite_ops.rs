@@ -213,7 +213,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
                 tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                OutputFormat::RawRgba, None, custom_lut.as_ref(), opts.color_formula, true, opts.unscale,
+                OutputFormat::RawRgba, None, custom_lut.as_ref(), opts.color_formula, opts.return_mask, opts.unscale,
             ).await,
             scene,
             None,

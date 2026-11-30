@@ -510,44 +510,35 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         use cogzilla_kernel::OutputFormat;
 
         if self.query.pixel_selection != Selection::First
-            || self.query.quality_expr.is_none().then_some(()).is_none()
-            || plan.buffer_px != 0
-            || plan.nodata_override.is_some()
-            || plan.custom_colormap.is_some()
+            || self.query.quality_expr.is_some()
             || plan.ortho.is_explicitly_requested()
-            || (geobox.width != 256 && geobox.width != 512)
         {
             return Ok(None);
         }
         let fmt = match plan.format {
-            TilerOutputFormat::Raster(f) if !matches!(f, OutputFormat::Npy) => f,
+            TilerOutputFormat::Raster(f) => f,
             TilerOutputFormat::Auto => OutputFormat::Png,
             _ => return Ok(None),
         };
+        let fast_check = crate::plan::XyzFastPathCheck {
+            style: &plan.style,
+            format: fmt,
+            resample: plan.resample,
+            unscale: plan.unscale,
+            tile_size: geobox.width,
+            has_buffer: plan.buffer_px != 0,
+            has_nodata_override: plan.nodata_override.is_some(),
+            has_custom_colormap: plan.custom_colormap.is_some(),
+            has_color_formula: plan.color_formula.is_some(),
+            return_mask: plan.return_mask,
+            mosaic_mode: true,
+        };
+        if !fast_check.can_use_fast_path() {
+            return Ok(None);
+        }
         let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(geobox) else {
             return Ok(None);
         };
-        if matches!(plan.style, RenderStyle::Vector { .. } | RenderStyle::Speckle { .. })
-            || (matches!(
-                plan.style,
-                RenderStyle::ExprRgb { .. }
-                    | RenderStyle::ExprMulti { .. }
-                    | RenderStyle::MultiBand { .. }
-                    | RenderStyle::Pansharpen { .. }
-            ) && !matches!(fmt, OutputFormat::RawF64 | OutputFormat::NpyF64))
-            || (plan.color_formula.is_some()
-                && !matches!(
-                    plan.style,
-                    RenderStyle::Rgb { .. }
-                        | RenderStyle::SarRgb { .. }
-                        | RenderStyle::LuptonRgb { .. }
-                        | RenderStyle::ExprRgb { .. }
-                        | RenderStyle::Terrain { .. }
-                        | RenderStyle::Pansharpen { .. }
-                ))
-        {
-            return Ok(None);
-        }
 
         if scenes.is_empty() {
             return Ok(Some(MosaicRenderReport {
