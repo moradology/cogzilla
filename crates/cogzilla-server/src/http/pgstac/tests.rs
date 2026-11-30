@@ -1020,7 +1020,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
     for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
-        let err = cogzilla_kernel::point_expr::Program::parse(op, 2).err().expect("expected error");
+        let err = cogzilla_kernel::point_expr::Program::parse(op, 2).expect_err("expected error");
         assert!(err.contains(op.split('(').next().unwrap()), "{op}: {err}");
     }
     let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
