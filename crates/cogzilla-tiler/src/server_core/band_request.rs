@@ -21,6 +21,18 @@ const MAX_EXPR_CACHE_ENTRIES: usize = 512;
 static EXPR_DEFAULT_CACHE: OnceLock<SyncMap<String, ExprProgram>> = OnceLock::new();
 static EXPR_BUDGET_CACHE: OnceLock<SyncMap<(usize, String), ExprProgram>> = OnceLock::new();
 
+/// Match a trivial single-band reference expression: whitespace-trimmed `b<N>` where `<N>` is a
+/// positive 1-based integer (`>= 1`) with no leading zeros, operators, internal whitespace, or
+/// function calls. Case-sensitive (`b1` matches; `B1` does not).
+pub(crate) fn parse_trivial_band_ref(expr: &str) -> Option<usize> {
+    let rest = expr.trim().strip_prefix('b')?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = rest.parse::<u16>().ok()?;
+    (n >= 1).then_some(usize::from(n))
+}
+
 /// Compile `expr` with `max_ops`, reusing a bounded process-wide cache of compiled
 /// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
 fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
@@ -591,8 +603,34 @@ pub fn build_render_style(
                     "colormap cannot be applied to 3-band RGB output".into(),
                 ));
             }
-            let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
-            let (p0, p1, p2) = (compile(parts[0])?, compile(parts[1])?, compile(parts[2])?);
+            // Direct-band RGB fast path for trivial `bR;bG;bB` expressions.
+            // Keep `ExprRgb` for unrescaled, unscaled Uint8 requests so `wants_f32_geotiff`
+            // preserves exact GeoTIFF dtype semantics (`RawF32` -> `Int32` retype).
+            let can_direct_rgb = !sample_type.is_complex()
+                && (pq.has_any_rescale
+                    || !rescale_vals.is_empty()
+                    || pq.unscale
+                    || !matches!(sample_type, SampleType::Uint8));
+            let trivial_rgb = if can_direct_rgb
+                && let (Some(b0), Some(b1), Some(b2)) = (
+                    parse_trivial_band_ref(parts[0]),
+                    parse_trivial_band_ref(parts[1]),
+                    parse_trivial_band_ref(parts[2]),
+                )
+                && b0 <= usize::from(default_bands)
+                && b1 <= usize::from(default_bands)
+                && b2 <= usize::from(default_bands)
+            {
+                Some([b0 as u16, b1 as u16, b2 as u16])
+            } else {
+                None
+            };
+            let progs = if trivial_rgb.is_none() {
+                let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
+                Some([compile(parts[0])?, compile(parts[1])?, compile(parts[2])?])
+            } else {
+                None
+            };
             let (rmin, rmax) = match rescale_vals.len() {
                 0 => {
                     let (lo, hi) = default_rescale_for_dtype(sample_type, false);
@@ -609,8 +647,15 @@ pub fn build_render_style(
                     )));
                 }
             };
+            if let Some(bands_1based) = trivial_rgb {
+                return Ok(RenderStyle::Rgb {
+                    bands_1based,
+                    rescale_min: rmin,
+                    rescale_max: rmax,
+                });
+            }
             return Ok(RenderStyle::ExprRgb {
-                progs: [p0, p1, p2],
+                progs: progs.expect("compiled when trivial_rgb is None"),
                 rescale_min: rmin,
                 rescale_max: rmax,
             });
@@ -638,8 +683,28 @@ pub fn build_render_style(
                 rescale_vals.len()
             )));
         }
-        let prog = compile_expr_cached(parts[0], pq.expr_op_budget)?;
         let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
+        // Direct-band fast path for trivial `bN` expressions.
+        // Keep `ExprVm` for unstyled, unscaled Uint8 requests so `wants_f32_geotiff`
+        // (Uint8 GeoTIFF -> RawF32 -> Int32) and `has_embedded_palette` remain 100% exact.
+        let can_direct_single = !sample_type.is_complex()
+            && (pq.has_any_rescale
+                || !rescale_vals.is_empty()
+                || pq.colormap_explicit
+                || pq.has_custom_colormap
+                || pq.unscale
+                || !matches!(sample_type, SampleType::Uint8));
+        if can_direct_single
+            && let Some(b) = parse_trivial_band_ref(parts[0])
+            && b <= usize::from(default_bands)
+        {
+            return Ok(RenderStyle::SingleBand {
+                band_1based: b as u16,
+                rescale,
+                colormap: pq.colormap,
+            });
+        }
+        let prog = compile_expr_cached(parts[0], pq.expr_op_budget)?;
         return Ok(RenderStyle::ExprVm {
             prog,
             rescale,
@@ -798,5 +863,423 @@ mod tests {
         assert_eq!(first.ops, high_budget.ops);
 
         assert!(compile_expr_cached("((b1 +", ExprProgram::MAX_OPS).is_err());
+    }
+
+    fn base_query() -> BandQuery {
+        BandQuery {
+            bidx: Vec::new(),
+            expr_raw: None,
+            expr_op_budget: ExprProgram::MAX_OPS,
+            algorithm: None,
+            algorithm_params: None,
+            cast_dtype: None,
+            threshold: 0.0,
+            unscale: false,
+            band_math_type: None,
+            complex_mode: None,
+            complex_mode_error: None,
+            colormap: ColormapName::Grayscale,
+            colormap_explicit: false,
+            colormap_name_set: false,
+            has_custom_colormap: false,
+            rescale_vals: Ok(Vec::new()),
+            has_any_rescale: false,
+            dem_params: DemParams {
+                azimuth: 315.0,
+                azimuth_param: None,
+                altitude: None,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
+                curvature_kind: cogzilla_kernel::CurvatureKind::Mean,
+                dem_normalize: false,
+                radius: None,
+                tpi_radius_m: None,
+                directions: 8,
+                openness_kind: cogzilla_kernel::OpennessKind::Positive,
+                minz_opt: None,
+                maxz_opt: None,
+                contour_increment: 10.0,
+                contour_thickness: 1,
+                contour_minz: 0.0,
+                contour_maxz: 1000.0,
+            },
+            speckle_window: 5,
+            speckle_looks: 1.0,
+            speckle_to_db: false,
+            resample: ResampleMode::Nearest,
+            has_explicit_resampling: false,
+        }
+    }
+
+    #[test]
+    fn parse_trivial_band_ref_accepts_and_rejects_strictly() {
+        assert_eq!(parse_trivial_band_ref("b1"), Some(1));
+        assert_eq!(parse_trivial_band_ref(" b3 "), Some(3));
+        assert_eq!(parse_trivial_band_ref("\tb12\n"), Some(12));
+        assert_eq!(parse_trivial_band_ref("b65535"), Some(65535));
+
+        for rejected in [
+            "",
+            "   ",
+            "b",
+            "b0",
+            "b01",
+            "b00",
+            "b1+1",
+            "b1*2",
+            "b1;b2",
+            "b 1",
+            "sin(b1)",
+            "B1",
+            "B12",
+            "(b1)",
+            "-b1",
+            "b65536",
+            "1",
+        ] {
+            assert_eq!(
+                parse_trivial_band_ref(rejected),
+                None,
+                "expected None for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
+        // 1. Single trivial `b1` on Float32 -> SingleBand with ExprVm default rescale (-1, 1).
+        let mut q = base_query();
+        q.expr_raw = Some(" b2 ".into());
+        match build_render_style(&q, 4, SampleType::Float32).unwrap() {
+            RenderStyle::SingleBand {
+                band_1based,
+                rescale,
+                colormap,
+            } => {
+                assert_eq!(band_1based, 2);
+                assert_eq!(rescale, (-1.0, 1.0));
+                assert_eq!(colormap, ColormapName::Grayscale);
+            }
+            other => panic!("expected SingleBand, got {other:?}"),
+        }
+
+        // 2. Single trivial `b1` on Uint8 with explicit rescale -> SingleBand.
+        let mut q_u8_rescaled = base_query();
+        q_u8_rescaled.expr_raw = Some("b1".into());
+        q_u8_rescaled.rescale_vals = Ok(vec![(0.0, 255.0)]);
+        q_u8_rescaled.has_any_rescale = true;
+        q_u8_rescaled.colormap = ColormapName::Viridis;
+        q_u8_rescaled.colormap_explicit = true;
+        match build_render_style(&q_u8_rescaled, 3, SampleType::Uint8).unwrap() {
+            RenderStyle::SingleBand {
+                band_1based,
+                rescale,
+                colormap,
+            } => {
+                assert_eq!(band_1based, 1);
+                assert_eq!(rescale, (0.0, 255.0));
+                assert_eq!(colormap, ColormapName::Viridis);
+            }
+            other => panic!("expected SingleBand, got {other:?}"),
+        }
+
+        // 3. Unrescaled, unstyled, unscaled Uint8 `b1` stays ExprVm so GeoTIFF dtype & embedded
+        //    palette semantics remain 100% exact.
+        let mut q_u8_raw = base_query();
+        q_u8_raw.expr_raw = Some("b1".into());
+        assert!(matches!(
+            build_render_style(&q_u8_raw, 3, SampleType::Uint8).unwrap(),
+            RenderStyle::ExprVm { .. }
+        ));
+
+        // 4. Trivial RGB `b4;b3;b2` on Uint16 -> Rgb.
+        let mut q_rgb = base_query();
+        q_rgb.expr_raw = Some("b4; b3 ;b2".into());
+        match build_render_style(&q_rgb, 4, SampleType::Uint16).unwrap() {
+            RenderStyle::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } => {
+                assert_eq!(bands_1based, [4, 3, 2]);
+                assert_eq!(rescale_min, [0.0; 3]);
+                assert_eq!(rescale_max, [65535.0; 3]);
+            }
+            other => panic!("expected Rgb, got {other:?}"),
+        }
+
+        // 5. Trivial RGB `b3;b2;b1` on Uint8 with rescale -> Rgb.
+        let mut q_rgb_u8 = base_query();
+        q_rgb_u8.expr_raw = Some("b3;b2;b1".into());
+        q_rgb_u8.rescale_vals = Ok(vec![(0.0, 100.0), (10.0, 200.0), (20.0, 255.0)]);
+        q_rgb_u8.has_any_rescale = true;
+        match build_render_style(&q_rgb_u8, 3, SampleType::Uint8).unwrap() {
+            RenderStyle::Rgb {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+            } => {
+                assert_eq!(bands_1based, [3, 2, 1]);
+                assert_eq!(rescale_min, [0.0, 10.0, 20.0]);
+                assert_eq!(rescale_max, [100.0, 200.0, 255.0]);
+            }
+            other => panic!("expected Rgb, got {other:?}"),
+        }
+
+        // 6. Out-of-range band ref falls back to ExprVm / ExprRgb.
+        let mut q_oob = base_query();
+        q_oob.expr_raw = Some("b5".into());
+        assert!(matches!(
+            build_render_style(&q_oob, 3, SampleType::Float32).unwrap(),
+            RenderStyle::ExprVm { .. }
+        ));
+
+        // 7. Real math expressions stay on ExprVm / ExprRgb.
+        let mut q_ndvi = base_query();
+        q_ndvi.expr_raw = Some("(b2-b1)/(b2+b1)".into());
+        assert!(matches!(
+            build_render_style(&q_ndvi, 4, SampleType::Uint16).unwrap(),
+            RenderStyle::ExprVm { .. }
+        ));
+
+        let mut q_rgb_math = base_query();
+        q_rgb_math.expr_raw = Some("b4*1.0;b3;b2".into());
+        assert!(matches!(
+            build_render_style(&q_rgb_math, 4, SampleType::Uint16).unwrap(),
+            RenderStyle::ExprRgb { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
+        use std::sync::Arc;
+
+        use cogzilla_io::{MemoryByteStore, OpenedCog};
+        use cogzilla_kernel::OutputFormat;
+        use cogzilla_proj::CrsModel;
+        use cogzilla_raster::Affine2D;
+        use cogzilla_tiff::{
+            ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+        };
+
+        use crate::bbox::render_crs_bbox_style_with_ortho;
+        use crate::cog::TilerContext;
+        use crate::ortho::OrthoOptions;
+
+        // Build a tiny 8x8 4-band Uint16 COG with non-trivial per-band values & scale/offset.
+        let (w, h, spp) = (8u32, 8u32, 4u16);
+        let mut raw_bytes = Vec::with_capacity((w * h * u32::from(spp) * 2) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                for b in 0..spp {
+                    let v: u16 = 100 + (x as u16) * 130 + (y as u16) * 210 + b * 700;
+                    raw_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let pixel_to_crs = Affine2D {
+            a: 10.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -10.0,
+            f: 80.0,
+        };
+        let ifd = IfdMeta {
+            width: w,
+            height: h,
+            tile_width: w,
+            tile_height: h,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: SampleType::Uint16,
+            samples_per_pixel: spp,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs,
+            crs_to_pixel: pixel_to_crs.invert().unwrap(),
+            gcp_poly: None,
+            tile_offsets: vec![0u64].into_boxed_slice(),
+            tile_byte_counts: vec![raw_bytes.len() as u32].into_boxed_slice(),
+        };
+        let geo_keys = GeoKeys {
+            projected_cs_type: Some(3857),
+            ..GeoKeys::default()
+        };
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys,
+            nodata: None,
+            nodata_f64: None,
+            scales: vec![0.5, 0.25, 1.0, 2.0],
+            offsets: vec![10.0, -5.0, 0.0, 3.0],
+            scales_f64: vec![0.5, 0.25, 1.0, 2.0],
+            offsets_f64: vec![10.0, -5.0, 0.0, 3.0],
+            band_metadata: vec![Vec::new(); 4],
+            band_descriptions: vec![String::new(); 4],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+        let store = MemoryByteStore::new();
+        store.insert("mem://trivial_expr.tif", raw_bytes);
+        let cog = Arc::new(OpenedCog::from_index(1, "mem://trivial_expr.tif", index));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let bbox = [0.0, 0.0, 80.0, 80.0];
+        let crs = CrsModel::Epsg3857;
+
+        let ortho = OrthoOptions::default();
+
+        // Compare SingleBand vs ExprVm("b1") across RawRgba and RawF32, unscale=false and true.
+        let single_direct = RenderStyle::SingleBand {
+            band_1based: 1,
+            rescale: (0.0, 4000.0),
+            colormap: ColormapName::Viridis,
+        };
+        let single_vm = RenderStyle::ExprVm {
+            prog: ExprProgram::compile("b1").unwrap(),
+            rescale: (0.0, 4000.0),
+            colormap: ColormapName::Viridis,
+        };
+        for fmt in [OutputFormat::RawRgba, OutputFormat::RawF32] {
+            for unscale in [false, true] {
+                let mut direct = single_direct.clone();
+                if unscale && fmt == OutputFormat::RawRgba {
+                    crate::server_core::dims::apply_unscale_cogs(
+                        &mut direct,
+                        std::slice::from_ref(&cog),
+                        None,
+                    );
+                }
+                let a = render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&cog),
+                    bbox,
+                    &crs,
+                    8,
+                    8,
+                    None,
+                    &direct,
+                    ResampleMode::Nearest,
+                    fmt,
+                    None,
+                    None,
+                    None,
+                    true,
+                    unscale,
+                    &ortho,
+                )
+                .await
+                .unwrap();
+                let b = render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&cog),
+                    bbox,
+                    &crs,
+                    8,
+                    8,
+                    None,
+                    &single_vm,
+                    ResampleMode::Nearest,
+                    fmt,
+                    None,
+                    None,
+                    None,
+                    true,
+                    unscale,
+                    &ortho,
+                )
+                .await
+                .unwrap();
+                assert_eq!(a, b, "SingleBand vs ExprVm mismatch for {fmt:?} unscale={unscale}");
+            }
+        }
+
+        // Compare Rgb([4, 3, 2]) vs ExprRgb(["b4", "b3", "b2"]) across RawRgba and RawF32.
+        let rgb_direct = RenderStyle::Rgb {
+            bands_1based: [4, 3, 2],
+            rescale_min: [0.0, 0.0, 0.0],
+            rescale_max: [6000.0, 4000.0, 4000.0],
+        };
+        let rgb_vm = RenderStyle::ExprRgb {
+            progs: [
+                ExprProgram::compile("b4").unwrap(),
+                ExprProgram::compile("b3").unwrap(),
+                ExprProgram::compile("b2").unwrap(),
+            ],
+            rescale_min: [0.0, 0.0, 0.0],
+            rescale_max: [6000.0, 4000.0, 4000.0],
+        };
+        for fmt in [OutputFormat::RawRgba, OutputFormat::RawF32] {
+            for unscale in [false, true] {
+                let mut direct = rgb_direct.clone();
+                if unscale && fmt == OutputFormat::RawRgba {
+                    crate::server_core::dims::apply_unscale_cogs(
+                        &mut direct,
+                        std::slice::from_ref(&cog),
+                        None,
+                    );
+                }
+                let a = render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&cog),
+                    bbox,
+                    &crs,
+                    8,
+                    8,
+                    None,
+                    &direct,
+                    ResampleMode::Nearest,
+                    fmt,
+                    None,
+                    None,
+                    None,
+                    true,
+                    unscale,
+                    &ortho,
+                )
+                .await
+                .unwrap();
+                let b = render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&cog),
+                    bbox,
+                    &crs,
+                    8,
+                    8,
+                    None,
+                    &rgb_vm,
+                    ResampleMode::Nearest,
+                    fmt,
+                    None,
+                    None,
+                    None,
+                    true,
+                    unscale,
+                    &ortho,
+                )
+                .await
+                .unwrap();
+                assert_eq!(a, b, "Rgb vs ExprRgb mismatch for {fmt:?} unscale={unscale}");
+            }
+        }
     }
 }
