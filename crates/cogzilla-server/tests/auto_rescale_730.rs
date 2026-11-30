@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{TempDir, decode_png_rgba, fixture, get, get_hdrs, send, test_engine};
+use common::{
+    GeoTiffBuilder, TempDir, decode_png_rgba, get, get_hdrs, send, test_engine,
+    write_stac_item_json,
+};
 
 use cogzilla_server::TileEngine;
 use cogzilla_server::config::Config;
@@ -394,33 +397,49 @@ async fn singleflight_warm_cache_zero_rtt_and_etag_invalidation_on_remote_http()
 #[tokio::test]
 async fn rescale_auto_landsat_stac_and_zarr_end_to_end() {
     let engine = test_engine();
+    let tmp = TempDir::new("730_e2e");
     let assert_png_ok = |r: common::TestResp| {
         assert_eq!(r.status, StatusCode::OK);
         assert_eq!(&r.body[0..8], b"\x89PNG\r\n\x1a\n");
     };
 
-    let lsat_b4 = fixture("landsat_c2_B4.tif");
-    if lsat_b4.exists() {
-        let u = lsat_b4.canonicalize().unwrap().to_string_lossy().to_string();
-        assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto")).await);
-        assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto&unscale=true")).await);
-    }
+    // 1. Single-band uint16 COG with GDAL scale/offset metadata (rescale=auto & unscale=true)
+    let lsat_b4 = tmp.join("synth_b4.tif");
+    let b4_px: Vec<u16> = (0..64 * 64).map(|i| 7000 + ((i % 64) * 150 + (i / 64) * 40) as u16).collect();
+    GeoTiffBuilder::new(64, 64)
+        .geo_4326_bbox([0.0, 0.0, 1.0, 1.0])
+        .gdal_metadata(r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.0001</Item><Item name="OFFSET" sample="0" role="offset">-0.1</Item></GDALMetadata>"#)
+        .pixels_u16(&b4_px)
+        .write(&lsat_b4);
+    let u = lsat_b4.to_string_lossy().to_string();
+    assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto")).await);
+    assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto&unscale=true")).await);
 
-    let stac_item = fixture("landsat_c2_stac.json");
-    if stac_item.exists() {
-        let u = stac_item.canonicalize().unwrap().to_string_lossy().to_string();
-        assert_png_ok(get(&engine, &format!("/stac/preview/64x64.png?url={u}&assets=red&assets=green&assets=blue&rescale=auto")).await);
-        assert_png_ok(get(&engine, &format!("/stac/preview/64x64.png?url={u}&assets=red&assets=green&expression=(red-green)/(red%2Bgreen)&rescale=auto&colormap_name=rdylgn")).await);
-    }
+    // 2. Multi-asset STAC item (RGB + normalized difference expression with rescale=auto)
+    let (r_tif, g_tif, b_tif) = (tmp.join("stac_r.tif"), tmp.join("stac_g.tif"), tmp.join("stac_b.tif"));
+    let mk_band = |p: &Path, base: u16, step: u16| {
+        let px: Vec<u16> = (0..64 * 64).map(|i| base + ((i % 64) as u16) * step).collect();
+        GeoTiffBuilder::new(64, 64).geo_4326_bbox([0.0, 0.0, 1.0, 1.0]).pixels_u16(&px).write(p);
+    };
+    mk_band(&r_tif, 8000, 120);
+    mk_band(&g_tif, 6000, 90);
+    mk_band(&b_tif, 5000, 70);
+    let stac_item = tmp.join("synth_stac.json");
+    write_stac_item_json(&stac_item, "synth-730", [0.0, 0.0, 1.0, 1.0], &[("red", &r_tif), ("green", &g_tif), ("blue", &b_tif)]);
+    let u = stac_item.to_string_lossy().to_string();
+    assert_png_ok(get(&engine, &format!("/stac/preview/64x64.png?url={u}&assets=red&assets=green&assets=blue&rescale=auto")).await);
+    assert_png_ok(get(&engine, &format!("/stac/preview/64x64.png?url={u}&assets=red&assets=green&expression=(red-green)/(red%2Bgreen)&rescale=auto&colormap_name=rdylgn")).await);
 
-    let no_ovr = fixture("oracle_extra/struct_512tiles_no_ovr.tif");
-    if no_ovr.exists() {
-        let u = no_ovr.canonicalize().unwrap().to_string_lossy().to_string();
-        assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto")).await);
-    }
+    // 3. Overview-less multi-tile COG (16x16 = 256 tiles, no overview IFD)
+    let no_ovr = tmp.join("struct_no_ovr.tif");
+    let tiles256: Vec<Vec<u8>> = (0..16u32)
+        .flat_map(|ty| (0..16u32).map(move |tx| u16_tile_bytes(16, 16, 1, |x, _, _| ((ty * 16 + tx) * 40 + x * 5) as u16)))
+        .collect();
+    write_tiled_geotiff_u16(&no_ovr, 256, 256, 16, 16, 1, &tiles256, None, None);
+    let u = no_ovr.to_string_lossy().to_string();
+    assert_png_ok(get(&engine, &format!("/cog/preview/64x64.png?url={u}&rescale=auto")).await);
 
     // Zarr multiscale-less v2 store with 64 chunks (> 16) -> strided sample + 400 DEM guard.
-    let tmp = TempDir::new("730_zarr");
     let zarr_dir = tmp.join("flat.zarr");
     for sub in ["temp", "y", "x"] {
         std::fs::create_dir_all(zarr_dir.join(sub)).unwrap();

@@ -7,7 +7,10 @@
 
 mod common;
 
-use common::{TempDir, fixture, get, send, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
+use common::{
+    TempDir, get, send, test_engine, write_f32_cog_4326, write_stac_item_json,
+    write_zarr_v3_f32_4326,
+};
 
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use hyper::StatusCode;
@@ -174,15 +177,24 @@ async fn adjacent_geojson_tiles_across_cog_and_zarr_share_exact_boundary_coordin
     }
 
     // 4. STAC contours with band-math expression + 405 Allow: GET, HEAD on POST /*/contours
-    let stac_path = fixture("landsat_c2_stac.json");
-    if stac_path.exists() {
-        let s_url = stac_path.canonicalize().unwrap().to_string_lossy().to_string();
-        let r_s = get(&engine, &format!("/stac/contours?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&increment=0.01&max_size=128")).await;
-        let gj_s = r_s.json();
-        assert_eq!(r_s.status, StatusCode::OK, "stac contours failed: {gj_s}");
-        assert_eq!(r_s.content_type(), Some("application/geo+json"));
-        assert!(!gj_s["features"].as_array().unwrap().is_empty());
-    }
+    let (stac_green, stac_red) = (tmp.join("stac_green.tif"), tmp.join("stac_red.tif"));
+    write_f32_cog_4326(&stac_green, 64, 64, orig_lon, orig_lat, span_lon / 64.0, span_lat / 64.0, |lon, lat| {
+        (10_000.0 + 3_000.0 * ((lon - orig_lon) / span_lon) + 1_500.0 * ((orig_lat - lat) / span_lat)) as f32
+    });
+    write_f32_cog_4326(&stac_red, 64, 64, orig_lon, orig_lat, span_lon / 64.0, span_lat / 64.0, |_, _| 10_000.0);
+    let stac_path = tmp.join("synth_stac.json");
+    write_stac_item_json(
+        &stac_path,
+        "synth-734",
+        [orig_lon, orig_lat - span_lat, orig_lon + span_lon, orig_lat],
+        &[("green", &stac_green), ("red", &stac_red)],
+    );
+    let s_url = stac_path.to_string_lossy().to_string();
+    let r_s = get(&engine, &format!("/stac/contours?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&increment=0.01&max_size=128")).await;
+    let gj_s = r_s.json();
+    assert_eq!(r_s.status, StatusCode::OK, "stac contours failed: {gj_s}");
+    assert_eq!(r_s.content_type(), Some("application/geo+json"));
+    assert!(!gj_s["features"].as_array().unwrap().is_empty());
 
     for path in ["/cog/contours", "/stac/contours"] {
         let r_405 = send(&engine, "POST", &format!("{path}?url={cog_url}"), &[], None).await;

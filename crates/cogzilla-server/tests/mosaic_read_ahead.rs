@@ -1,8 +1,8 @@
 //! The scenes of a mosaic are read together, and composited in order.
 //!
 //! Storage is a local HTTP server that takes a fixed time over every request, serves one
-//! fixture under any path, and records which paths were asked for and how many of them
-//! had a request in flight at once. Needs the generated fixtures; skips itself without them.
+//! synthetic Web Mercator fixture under any path, and records which paths were asked for and
+//! how many of them had a request in flight at once.
 
 mod common;
 
@@ -12,9 +12,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{decode_png_rgba, fixture};
+use common::{GeoTiffBuilder, decode_png_rgba};
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_proj::TileCoord;
+use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_server::engine::MOSAIC_SCENES_AHEAD;
 use cogzilla_server::{BandRequest, TileEngine, TileRequest};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -117,10 +117,31 @@ async fn slow_storage(body: Arc<Vec<u8>>, seen: Arc<Seen>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mosaic_scenes_are_read_together_and_composited_in_order() {
-    let Ok(body) = std::fs::read(fixture("mercator_4k_zstd_p3.tif")) else {
-        eprintln!("fixtures not generated; skipping mosaic read-ahead test");
-        return;
-    };
+    // Synthesize a tiled Web Mercator (EPSG:3857) COG whose extent reaches 14% into tile
+    // (12, 652, 1580) (so that tile is never full) and wholly covers tile (12, 655, 1583).
+    let (ex0, _ey0, ex1, ey1) = tile_bounds_3857(TileCoord { z: 12, x: 652, y: 1580 });
+    let (_ix0, iy0, ix1, _iy1) = tile_bounds_3857(TileCoord { z: 12, x: 655, y: 1583 });
+    let bbox = [ex1 - 0.14 * (ex1 - ex0), iy0 - 1000.0, ix1 + 1000.0, ey1 + 1000.0];
+    let mut tiles = Vec::with_capacity(16);
+    for ty in 0..4u32 {
+        for tx in 0..4u32 {
+            let mut tile = Vec::with_capacity(128 * 128 * 4);
+            for py in 0..128u32 {
+                for px in 0..128u32 {
+                    let v = 500.0 + ((tx * 128 + px) + (ty * 128 + py)) as f32 * 2.0;
+                    tile.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            tiles.push(tile);
+        }
+    }
+    let body = GeoTiffBuilder::new(512, 512)
+        .bps(32)
+        .sample_format(3)
+        .tiled(128, 128)
+        .geo_bbox(3857, bbox)
+        .tiles_bytes(tiles)
+        .build();
     let seen = Arc::new(Seen::default());
     let storage = slow_storage(Arc::new(body), seen.clone()).await;
     let engine = TileEngine::new(64 * 1024 * 1024);

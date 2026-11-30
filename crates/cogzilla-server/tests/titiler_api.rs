@@ -9,16 +9,6 @@ use common::{GeoTiffBuilder, write_f32_projected_geotiff as write_synthetic_f32_
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures")
-        .join(name)
-}
-
-fn fixture_str(name: &str) -> String {
-    fixture(name).canonicalize().unwrap().to_string_lossy().to_string()
-}
-
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -334,18 +324,130 @@ fn stac_asset(path: &Path) -> Value {
 
 #[tokio::test]
 async fn full_titiler_cog_api_surface_works_end_to_end() {
-    let sat_path = fixture("satellite_utm10n_rgb_zstd_p3.tif");
-    if !sat_path.exists() {
-        eprintln!("fixtures not generated; skipping HTTP integration test");
-        return;
-    }
-    let sat_url = fixture_str("satellite_utm10n_rgb_zstd_p3.tif");
-    let lsat_b4 = fixture_str("landsat_c2_B4.tif");
-    let lsat_b3 = fixture_str("landsat_c2_B3.tif");
-    let lsat_b2 = fixture_str("landsat_c2_B2.tif");
-
     let srv = TestServer::with_cache(128 * 1024 * 1024).await;
     let tmp = TempDir::new("full_api");
+
+    // Synthesize 2048x2048 3-band Float32 UTM 10N (30m) satellite COG using a repeated 256x256 tile (~768 KiB).
+    let sat_path = tmp.path("synth_sat_utm10n_rgb.tif");
+    {
+        let mut tile = Vec::with_capacity(256 * 256 * 3 * 4);
+        for y in 0..256u32 {
+            for x in 0..256u32 {
+                let b1 = 0.10 + 0.20 * (x as f32 / 255.0);
+                let b2 = 0.08 + 0.15 * (y as f32 / 255.0);
+                let b3 = 0.05 + 0.10 * ((x + y) as f32 / 510.0);
+                for v in [b1, b2, b3] {
+                    tile.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        GeoTiffBuilder::new(2048, 2048)
+            .bands(3)
+            .bps(32)
+            .sample_format(3)
+            .photometric(2)
+            .tiled(256, 256)
+            .geo_projected(32610, 500_000.0, 4_211_440.0, 30.0)
+            .nodata("NaN")
+            .repeated_tile(tile, 64)
+            .write(&sat_path);
+    }
+    let sat_url = sat_path.to_string_lossy().to_string();
+
+    // Synthesize 3 single-band uint16 Landsat-like bands covering SF Bay (with odd B2+B3 sums for pixel_selection tests).
+    let lsat_bbox = [-123.0, 37.5, -122.2, 38.0];
+    let (lsat_b4_path, lsat_b3_path, lsat_b2_path) = (
+        tmp.path("synth_lsat_b4.tif"),
+        tmp.path("synth_lsat_b3.tif"),
+        tmp.path("synth_lsat_b2.tif"),
+    );
+    let write_lsat = |p: &Path, f: fn(u32, u32) -> u16| {
+        let px: Vec<u16> = (0..128u32).flat_map(|y| (0..128u32).map(move |x| f(x, y))).collect();
+        GeoTiffBuilder::new(128, 128).geo_4326_bbox(lsat_bbox).pixels_u16(&px).write(p);
+    };
+    write_lsat(&lsat_b4_path, |x, y| 14_000 + (x * 20 + y * 10) as u16);
+    write_lsat(&lsat_b3_path, |x, y| 11_000 + (x * 10 + y * 15) as u16);
+    write_lsat(&lsat_b2_path, |x, y| 8_001 + (x * 10 + y * 15) as u16);
+    let (lsat_b4, lsat_b3, lsat_b2) = (
+        lsat_b4_path.to_string_lossy().to_string(),
+        lsat_b3_path.to_string_lossy().to_string(),
+        lsat_b2_path.to_string_lossy().to_string(),
+    );
+
+    // Synthesize STAC item referencing the synthetic Landsat bands + a non-data thumbnail.
+    let stac_path = tmp.write_json(
+        "synth_landsat_stac.json",
+        &stac_item(
+            "synth-landsat-c2",
+            lsat_bbox,
+            json!({
+                "red": stac_asset(&lsat_b4_path),
+                "green": stac_asset(&lsat_b3_path),
+                "blue": stac_asset(&lsat_b2_path),
+                "thumbnail": {"href": "thumb.png", "type": "image/png", "roles": ["thumbnail"]}
+            }),
+        ),
+    );
+
+    // Synthesize EPSG:3857 DEM (merc_path), partial-nodata coastal overlay (coastal_path), and EPSG:4326 DEM (geo4326_path).
+    let merc_bounds = [-13_680_000.0, 4_520_000.0, -13_580_000.0, 4_620_000.0];
+    let merc_path = tmp.path("synth_merc_dem.tif");
+    {
+        let mut tiles = Vec::with_capacity(16);
+        for ty in 0..4u32 {
+            for tx in 0..4u32 {
+                let mut tile = Vec::with_capacity(128 * 128 * 4);
+                for py in 0..128u32 {
+                    for px in 0..128u32 {
+                        let gx = (tx * 128 + px) as f32;
+                        let gy = (ty * 128 + py) as f32;
+                        let elev = 1000.0 + 300.0 * (gx * 0.05).sin() * (gy * 0.05).cos() + gx * 0.5;
+                        tile.extend_from_slice(&elev.to_le_bytes());
+                    }
+                }
+                tiles.push(tile);
+            }
+        }
+        GeoTiffBuilder::new(512, 512)
+            .bps(32)
+            .sample_format(3)
+            .tiled(128, 128)
+            .geo_bbox(3857, merc_bounds)
+            .nodata("NaN")
+            .tiles_bytes(tiles)
+            .write(&merc_path);
+    }
+    let merc_url = merc_path.to_string_lossy().to_string();
+
+    let coastal_path = tmp.path("synth_coastal_nodata.tif");
+    {
+        let px: Vec<f32> = (0..128u32)
+            .flat_map(|_y| (0..128u32).map(|x| if x < 64 { f32::NAN } else { 500.0 }))
+            .collect();
+        GeoTiffBuilder::new(128, 128)
+            .geo_bbox(3857, merc_bounds)
+            .nodata("NaN")
+            .pixels_f32(&px)
+            .write(&coastal_path);
+    }
+    let coastal_url = coastal_path.to_string_lossy().to_string();
+
+    let geo4326_path = tmp.path("synth_geo4326_dem.tif");
+    {
+        let px: Vec<f32> = (0..256u32)
+            .flat_map(|y| {
+                (0..256u32).map(move |x| {
+                    1000.0 + 300.0 * (x as f32 * 0.08).sin() * (y as f32 * 0.08).cos()
+                })
+            })
+            .collect();
+        GeoTiffBuilder::new(256, 256)
+            .geo_4326_bbox([-123.0, 37.0, -122.0, 38.0])
+            .nodata("NaN")
+            .pixels_f32(&px)
+            .write(&geo4326_path);
+    }
+    let geo_url = geo4326_path.to_string_lossy().to_string();
 
     // 0. GET / serves the landing page with the crate version filled in
     let landing = srv.get_status("/", 200).await;
@@ -561,8 +663,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     assert_eq!(tms_wm["tileMatrices"].as_array().unwrap().len(), 25);
 
     // 15. /stac/* (MultiBaseTilerFactory(reader=STACReader))
-    let stac_path = fixture("landsat_c2_stac.json");
-    if stac_path.exists() {
+    {
         let stac_url = stac_path.to_string_lossy();
         let assets = srv.get_json(&format!("/stac/assets?url={stac_url}")).await;
         let arr = assets.as_array().unwrap();
@@ -591,9 +692,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
     }
 
     // 16. Dynamic early-exit COG mosaic (/mosaic/tiles/...)
-    let merc_path = fixture("mercator_4k_zstd_p3.tif");
-    if merc_path.exists() {
-        let merc_url = fixture_str("mercator_4k_zstd_p3.tif");
+    {
         let engine = &srv.engine;
         let client = &srv.client;
         let base = &srv.base;
@@ -615,9 +714,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
 
         // Proof 2: When the front scene has partial nodata holes (coastal_4k_nodata.tif),
         // the mosaic fills those holes from the background scene!
-        let coastal_path = fixture("coastal_4k_nodata.tif");
-        if coastal_path.exists() {
-            let coastal_url = fixture_str("coastal_4k_nodata.tif");
+        {
             let bytes = srv.get_png(&format!("/mosaic/tiles/WebMercatorQuad/12/655/1583.png?url={coastal_url}&url={merc_url}&rescale=0,2500&colormap_name=viridis")).await;
             assert_eq!(bytes[25], 2, "expected opaque RGB PNG (color_type=2) after filling coastal nodata holes");
         }
@@ -733,8 +830,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             let merc_st = srv.get_json(&format!("/cog/statistics?url={merc_url}&algorithm=curvature")).await;
             assert!(merc_st["b1"]["min"].as_f64().unwrap().abs() < 1.0 && merc_st["b1"]["max"].as_f64().unwrap().abs() < 1.0);
 
-            if fixture("geo4326_4k_deflate_p3.tif").exists() {
-                let geo_url = fixture_str("geo4326_4k_deflate_p3.tif");
+            {
                 let geo_st = srv.get_json(&format!("/cog/statistics?url={geo_url}&algorithm=curvature")).await;
                 let (gmin, gmax) = (geo_st["b1"]["min"].as_f64().unwrap(), geo_st["b1"]["max"].as_f64().unwrap());
                 assert!(gmin.abs() < 5.0 && gmax.abs() < 5.0 && (gmax - gmin) > 1e-5, "expected physical m^-1 on 4326: {geo_st}");
@@ -900,7 +996,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
                 srv.get_bytes(&format!("{sat_tile}.f32?url={sat_url}&url={sat_url}&bidx=1&pixel_selection=highest")).await
             );
 
-            if fixture("landsat_c2_B2.tif").exists() && fixture("landsat_c2_B3.tif").exists() {
+            {
                 let pair = format!("url={lsat_b2}&url={lsat_b3}&bidx=1");
                 let hi = f32s(&srv.get_bytes(&format!("{sat_tile}.f32?{pair}&pixel_selection=highest")).await);
                 let lo = f32s(&srv.get_bytes(&format!("{sat_tile}.f32?{pair}&pixel_selection=lowest")).await);
@@ -2109,12 +2205,15 @@ async fn parity_nn1_r2_raster_layers_and_f2_sample_types() {
     }
 
     // 4. R2: unsized /cog/bbox + dst_crs matches GDAL/TiTiler WarpedVRT dimensions exactly
-    let sat_fixture = fixture("satellite_utm10n_rgb_zstd_p3.tif");
-    if sat_fixture.exists() {
-        let sat = sat_fixture.display();
-        for (q, exp_w, exp_h) in [("", 976u32, 976u32), ("&dst_crs=EPSG:3857", 879, 1111), ("&dst_crs=EPSG:32610", 885, 1113)] {
-            assert_eq!(png_dims(&srv.get_png(&format!("/cog/bbox/-122.8,37.6,-122.5,37.9.png?url={sat}&max_size=0{q}")).await), (exp_w, exp_h));
-        }
+    // Synthesize a 2048x2048 30 m UTM 10N (EPSG:32610) raster matching the SF Bay footprint.
+    let sat_fixture = tmp.path("synth_utm10n_30m.tif");
+    GeoTiffBuilder::new(2048, 2048)
+        .geo_projected(32610, 500_000.0, 4_211_440.0, 30.0)
+        .pixels_u8(&vec![128u8; 2048 * 2048])
+        .write(&sat_fixture);
+    let sat = sat_fixture.display();
+    for (q, exp_w, exp_h) in [("", 976u32, 976u32), ("&dst_crs=EPSG:3857", 879, 1111), ("&dst_crs=EPSG:32610", 885, 1113)] {
+        assert_eq!(png_dims(&srv.get_png(&format!("/cog/bbox/-122.8,37.6,-122.5,37.9.png?url={sat}&max_size=0{q}")).await), (exp_w, exp_h));
     }
 }
 
@@ -2197,11 +2296,21 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
 /// numbers, as GDAL rounds them into the band's type, in the statistics and the array alike.
 #[tokio::test]
 async fn statistics_follow_the_resampling_of_the_preview() {
-    if !fixture("landsat_c2_B4.tif").exists() {
-        eprintln!("fixtures not generated; skipping");
-        return;
+    let tmp = TempDir::new("stats_resampling");
+    let tif = tmp.path("synth_u16_512.tif");
+    let mut px = Vec::with_capacity(512 * 512);
+    for y in 0..512u32 {
+        for x in 0..512u32 {
+            // Non-linear high-frequency pattern so nearest, bilinear, and average at max_size=300 differ.
+            let v = 5000 + (((x * 7 + y * 13) % 97) * 100 + ((x * x + y * 3) % 251) * 40) as u16;
+            px.push(v);
+        }
     }
-    let url = fixture_str("landsat_c2_B4.tif");
+    GeoTiffBuilder::new(512, 512)
+        .geo_4326_bbox([-122.8, 37.5, -122.4, 37.9])
+        .pixels_u16(&px)
+        .write(&tif);
+    let url = tif.to_string_lossy().to_string();
     let srv = TestServer::with_cache(128 * 1024 * 1024).await;
     let mut means = Vec::new();
     for resampling in ["nearest", "bilinear", "average"] {
@@ -2349,11 +2458,15 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
 
 #[tokio::test]
 async fn encoded_query_keys_and_grey_mosaic_tiles() {
-    if !fixture("landsat_c2_B4.tif").exists() || !fixture("landsat_c2_B3.tif").exists() {
-        eprintln!("fixtures not generated; skipping");
-        return;
-    }
-    let (b4, b3) = (fixture_str("landsat_c2_B4.tif"), fixture_str("landsat_c2_B3.tif"));
+    let tmp = TempDir::new("encoded_keys_grey");
+    let (tx0, ty0, tx1, ty1) = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 12, x: 653, y: 1583 });
+    let bbox = [tx0 - 500.0, ty0 - 500.0, tx1 + 500.0, ty1 + 500.0];
+    let (b4_path, b3_path) = (tmp.path("synth_b4.tif"), tmp.path("synth_b3.tif"));
+    let px4: Vec<u16> = (0..128 * 128).map(|i| 8000 + ((i % 128) * 100) as u16).collect();
+    let px3: Vec<u16> = (0..128 * 128).map(|i| 12000 + ((i / 128) * 80) as u16).collect();
+    GeoTiffBuilder::new(128, 128).geo_bbox(3857, bbox).pixels_u16(&px4).write(&b4_path);
+    GeoTiffBuilder::new(128, 128).geo_bbox(3857, bbox).pixels_u16(&px3).write(&b3_path);
+    let (b4, b3) = (b4_path.to_string_lossy().to_string(), b3_path.to_string_lossy().to_string());
     let srv = TestServer::with_cache(128 * 1024 * 1024).await;
     for key in ["max_size", "max%5Fsize", "max%5fsize"] {
         let (w, h) = png_dims(&srv.get_png(&format!("/cog/preview.png?url={b4}&{key}=64&rescale=0,30000")).await);
@@ -2371,11 +2484,21 @@ async fn encoded_query_keys_and_grey_mosaic_tiles() {
 
 #[tokio::test]
 async fn ogc_wms_getcapabilities_and_getmap_end_to_end() {
-    if !fixture("satellite_utm10n_rgb_zstd_p3.tif").exists() {
-        eprintln!("fixtures not generated; skipping");
-        return;
+    let tmp = TempDir::new("ogc_wms");
+    let sat_path = tmp.path("synth_rgb.tif");
+    let mut rgb = Vec::with_capacity(128 * 128 * 3);
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            rgb.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8]);
+        }
     }
-    let sat_url = fixture_str("satellite_utm10n_rgb_zstd_p3.tif");
+    GeoTiffBuilder::new(128, 128)
+        .bands(3)
+        .photometric(2)
+        .geo_4326_bbox([-122.9, 37.5, -122.4, 37.9])
+        .pixels_u8(&rgb)
+        .write(&sat_path);
+    let sat_url = sat_path.to_string_lossy().to_string();
     let srv = TestServer::start().await;
     let cap_xml = srv.get_text(&format!("/cog/wms?url={sat_url}&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0")).await;
     assert!(cap_xml.contains("<WMS_Capabilities version=\"1.3.0\"") && !cap_xml.contains("REQUEST=GetCapabilities"));
@@ -2800,12 +2923,25 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
 
 #[tokio::test]
 async fn sar_speckle_lee_and_gamma_map_opera_rtc_and_stac_sar_rgb() {
-    if !fixture("opera_rtc_s1_VV.tif").exists() || !fixture("opera_rtc_s1_VH.tif").exists() {
-        eprintln!("OPERA RTC-S1 fixtures missing; skipping SAR speckle E2E test");
-        return;
-    }
-    let (vv_url, vh_url) = (fixture_str("opera_rtc_s1_VV.tif"), fixture_str("opera_rtc_s1_VH.tif"));
     let tmp = TempDir::new("sar_speckle");
+    let (vv_path, vh_path) = (tmp.path("synth_vv.tif"), tmp.path("synth_vh.tif"));
+    let mut vv_px = Vec::with_capacity(128 * 128);
+    let mut vh_px = Vec::with_capacity(128 * 128);
+    for y in 0..128u32 {
+        for x in 0..128u32 {
+            // Deterministic zero-mean multiplicative speckle so Lee & Gamma-MAP reduce std while preserving mean.
+            let h = x.wrapping_mul(374_761_393).wrapping_add(y.wrapping_mul(668_265_263));
+            let h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+            let u = ((h ^ (h >> 16)) & 0xFFFF) as f32 / 65535.0; // [0, 1]
+            let speckle = 0.6 + 0.8 * u; // mean 1.0, range [0.6, 1.4]
+            vv_px.push(0.15 * speckle);
+            vh_px.push(0.04 * speckle);
+        }
+    }
+    let sar_bbox = [-122.5, 37.5, -122.1, 37.9];
+    GeoTiffBuilder::new(128, 128).geo_4326_bbox(sar_bbox).pixels_f32(&vv_px).write(&vv_path);
+    GeoTiffBuilder::new(128, 128).geo_4326_bbox(sar_bbox).pixels_f32(&vh_px).write(&vh_path);
+    let (vv_url, vh_url) = (vv_path.to_string_lossy().to_string(), vh_path.to_string_lossy().to_string());
     let srv = TestServer::with_cache(128 * 1024 * 1024).await;
 
     let info = srv.get_json(&format!("/cog/bounds?url={vv_url}")).await;
