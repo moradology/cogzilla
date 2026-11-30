@@ -2,10 +2,15 @@
 //! and concurrent multi-asset / multi-epoch opening over any [`CogBlockStore`] + [`ZarrByteStore`].
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_raster::SampleType;
 use futures_util::future::try_join_all;
+
+/// Monotonic view ID allocator for store-agnostic STAC nodata/RPC views, kept disjoint from
+/// `TilerContext::next_cog_id` (which starts at `1`) so decoded-block cache keys never collide.
+static NEXT_STAC_VIEW_ID: AtomicU64 = AtomicU64::new(1u64 << 60);
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -150,6 +155,91 @@ impl<S: ByteStore> ResolvedAssets<S> {
     }
 }
 
+async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: Arc<OpenedCog>,
+    meta_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    sidecar_href: Option<&str>,
+    nodata: Option<f32>,
+) -> Arc<OpenedCog> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    if let Some(store) = (&ctx.store as &dyn std::any::Any).downcast_ref::<cogzilla_io::CogStore>() {
+        let mut cog = cog;
+        if cog.index.rpc.is_none() {
+            if let Some(rpc) = meta_rpc.or(item_rpc) {
+                cog = store.with_rpc(&cog, rpc);
+            } else if let Some(rpb_href) = sidecar_href
+                && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
+                && let Some(rpc) =
+                    cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
+            {
+                cog = store.with_rpc(&cog, rpc);
+            }
+        }
+        return store.with_nodata(&cog, nodata);
+    }
+
+    let resolved_rpc = if cog.index.rpc.is_none() {
+        if let Some(rpc) = meta_rpc.or(item_rpc) {
+            rpc.is_valid().then_some(rpc)
+        } else if let Some(rpb_href) = sidecar_href
+            && let Ok(bytes) = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await
+        {
+            cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
+                .filter(cogzilla_tiff::RpcCoeffs::is_valid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let effective_nodata = nodata.filter(|&nd| {
+        let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
+            Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+            None => nd.is_nan(),
+        };
+        !same
+    });
+
+    if resolved_rpc.is_none() && effective_nodata.is_none() {
+        return cog;
+    }
+
+    let mut index = cog.index.clone();
+    if let Some(rpc) = resolved_rpc {
+        index.attach_rpc(rpc);
+    }
+    let sparse_fill = if let Some(nd) = effective_nodata {
+        let fill = cog
+            .index
+            .nodata_f64
+            .or(cog.index.nodata.map(f64::from))
+            .unwrap_or(0.0);
+        let masked = cog.index.ifds.iter().any(|ifd| {
+            ifd.mask_ifd.is_some()
+                || cogzilla_codec::alpha_channel_index(
+                    ifd.samples_per_pixel as usize,
+                    &ifd.extra_samples,
+                )
+                .is_some()
+        });
+        index.nodata = Some(nd);
+        index.nodata_f64 = Some(f64::from(nd));
+        (!fill.is_nan() && fill != f64::from(nd) && !masked).then_some(fill)
+    } else {
+        cog.sparse_fill
+    };
+    let id = NEXT_STAC_VIEW_ID.fetch_add(1, Ordering::Relaxed);
+    let mut view =
+        OpenedCog::from_index(id, cog.uri.clone(), index).with_validator(cog.validator.clone());
+    view.source_id = cog.source_id;
+    view.sparse_fill = sparse_fill;
+    Arc::new(view)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     ctx: &TilerContext<S>,
     meta: &StacAssetMeta,
@@ -157,6 +247,9 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     top_variable: Option<&str>,
     top_group: Option<&str>,
     cube_hint: Option<&[String]>,
+    item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    sidecar_href: Option<&str>,
+    nodata: Option<f32>,
 ) -> Result<StacRasterAsset<S>, TilerError> {
     match meta.format {
         AssetFormat::Cog => {
@@ -164,6 +257,9 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
                 TilerError::Io(io) => asset_fetch_error(&meta.href, io),
                 other => other,
             })?;
+            let cog =
+                apply_cog_nodata_and_rpc(ctx, cog, meta.rpc.clone(), item_rpc, sidecar_href, nodata)
+                    .await;
             Ok(StacRasterAsset::Cog(cog))
         }
         AssetFormat::Zarr => {
@@ -209,7 +305,7 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
     top_variable: Option<&str>,
     top_group: Option<&str>,
     expr_raw: Option<&str>,
-    _nodata: Option<f32>,
+    nodata: Option<f32>,
 ) -> Result<(Vec<String>, ResolvedAssets<S>, Option<String>), TilerError> {
     let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
     let cube_hint = (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
@@ -224,11 +320,19 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
         })?;
         metas.push((meta, slot_zarr_opts.get(idx).unwrap_or(&default_slot)));
     }
-    let resolved_vec = try_join_all(
-        metas
-            .into_iter()
-            .map(|(meta, slot_opt)| open_one_asset(ctx, meta, slot_opt, top_variable, top_group, cube_hint)),
-    )
+    let resolved_vec = try_join_all(metas.into_iter().map(|(meta, slot_opt)| {
+        open_one_asset(
+            ctx,
+            meta,
+            slot_opt,
+            top_variable,
+            top_group,
+            cube_hint,
+            item.item_rpc.clone(),
+            item.rpc_sidecar_href.as_deref(),
+            nodata,
+        )
+    }))
     .await?;
     let rewritten_expr = expr_raw.map(|expr| rewrite_stac_expr(expr, &names)).transpose()?;
     Ok((names, ResolvedAssets::from_vec(resolved_vec), rewritten_expr))
@@ -241,7 +345,7 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
     plan: &MultiEpochPlan,
     top_variable: Option<&str>,
     top_group: Option<&str>,
-    _nodata: Option<f32>,
+    nodata: Option<f32>,
 ) -> Result<ResolvedAssets<S>, TilerError> {
     let mut metas = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {
@@ -253,13 +357,29 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
             ))
         })?;
         let cube_hint = (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
-        metas.push((meta, &sel.zarr_opts, cube_hint));
+        metas.push((
+            meta,
+            &sel.zarr_opts,
+            cube_hint,
+            item.item_rpc.clone(),
+            item.rpc_sidecar_href.as_deref(),
+        ));
     }
-    let resolved_vec = try_join_all(
-        metas
-            .into_iter()
-            .map(|(meta, slot_opt, cube_hint)| open_one_asset(ctx, meta, slot_opt, top_variable, top_group, cube_hint)),
-    )
+    let resolved_vec = try_join_all(metas.into_iter().map(
+        |(meta, slot_opt, cube_hint, item_rpc, sidecar_href)| {
+            open_one_asset(
+                ctx,
+                meta,
+                slot_opt,
+                top_variable,
+                top_group,
+                cube_hint,
+                item_rpc,
+                sidecar_href,
+                nodata,
+            )
+        },
+    ))
     .await?;
     Ok(ResolvedAssets::from_vec(resolved_vec))
 }

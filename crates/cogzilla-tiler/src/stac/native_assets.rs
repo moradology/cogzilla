@@ -413,8 +413,8 @@ where
             meta,
             slot_opt: sel.zarr_opts.clone(),
             cube_hint: (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone()),
-            item_rpc: None,
-            sidecar: None,
+            item_rpc: item.item_rpc.clone(),
+            sidecar: item.rpc_sidecar_href.clone(),
         });
     }
     open_native_slots_with_zarr(
