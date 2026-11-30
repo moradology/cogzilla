@@ -28,6 +28,7 @@ cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
 cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
 bytes.workspace = true

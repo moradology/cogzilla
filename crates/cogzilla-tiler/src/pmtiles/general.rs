@@ -1,7 +1,30 @@
-use super::*;
+//! General-dimension (arbitrary tile size / buffered / custom colormap / color formula)
+//! CPU rendering for decoded PMTiles terrain and raster tiles.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_kernel::{
+    ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
+    apply_continuous_alpha_to_rgba, eval_dem_stencil, sample_general,
+    wrap_raw_f32_as_npy_with_mask,
+};
+
+use crate::cog::BandRequest;
+use crate::encode::encode_rgba_output;
+use crate::error::TilerError;
+
+/// Pure rendering options for general-dimension PMTiles tile rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct PmTilesGeneralOpts {
+    pub resample: ResampleMode,
+    pub nodata: Option<f32>,
+    pub return_mask: bool,
+}
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_pmtiles_general_terrain(
+pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,
     bands: &BandRequest,
     tile_px: u32,
@@ -11,11 +34,11 @@ pub(super) fn render_pmtiles_general_terrain(
     ox: u32,
     oy: u32,
     pixel_size_m: f32,
-    pq: &ParsedQuery,
+    opts: PmTilesGeneralOpts,
     format: OutputFormat,
     color_formula: Option<&ColorFormula>,
     custom_cmap: Option<&CustomColormap>,
-) -> Result<Bytes, PmTilesRouteError> {
+) -> Result<Bytes, TilerError> {
     let w = out_dim as usize;
     let h = out_dim as usize;
     let step = (tile_px as f64) / (tile_size.max(1) as f64);
@@ -26,7 +49,7 @@ pub(super) fn render_pmtiles_general_terrain(
     let sample_at = |px_i: isize, py_i: isize| -> f32 {
         let u = (ox_f + (px_i as f64 - buf + 0.5) * step - 0.5) as f32;
         let v = (oy_f + (py_i as f64 - buf + 0.5) * step - 0.5) as f32;
-        sample_general(src, u, v, pq.resample)
+        sample_general(src, u, v, opts.resample)
     };
 
     let mut out_plane = vec![f32::NAN; w * h];
@@ -115,10 +138,10 @@ pub(super) fn render_pmtiles_general_terrain(
                         w,
                         cogzilla_raster::SampleType::Uint8,
                         None,
-                        pq.return_mask,
+                        opts.return_mask,
                     ));
                 }
-                return Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask));
+                return Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask));
             } else if let cogzilla_raster::DemAlgorithm::Tpi {
                 radius, normalize, ..
             } = resolved
@@ -156,12 +179,7 @@ pub(super) fn render_pmtiles_general_terrain(
                             r2,
                             px + halo,
                         );
-                        out_plane[py * w + px] = eval_dem_stencil(
-                            stencil,
-                            inv_d,
-                            inv_d,
-                            resolved,
-                        );
+                        out_plane[py * w + px] = eval_dem_stencil(stencil, inv_d, inv_d, resolved);
                     }
                 }
             }
@@ -192,7 +210,7 @@ pub(super) fn render_pmtiles_general_terrain(
         } => {
             for &b in &prog.used_bands {
                 if b > 1 {
-                    return Err(PmTilesRouteError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "expression references band b{b}, but terrain PMTiles has 1 elevation band"
                     )));
                 }
@@ -210,7 +228,7 @@ pub(super) fn render_pmtiles_general_terrain(
             (*rescale, *colormap, None)
         }
         _ => {
-            return Err(PmTilesRouteError::BadRequest(
+            return Err(TilerError::BadRequest(
                 "unsupported multi-band operation on terrain PMTiles".into(),
             ));
         }
@@ -227,7 +245,7 @@ pub(super) fn render_pmtiles_general_terrain(
             1,
             out_dim,
             out_dim,
-            pq.return_mask,
+            opts.return_mask,
         ));
     }
     if matches!(format, OutputFormat::RawF32) {
@@ -279,11 +297,11 @@ pub(super) fn render_pmtiles_general_terrain(
     if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
-    Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask))
+    Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_pmtiles_general_raster(
+pub fn render_pmtiles_general_raster(
     grid_tiles: &[Option<Arc<DecodedTile>>],
     grid_w: u32,
     grid_h: u32,
@@ -297,11 +315,11 @@ pub(super) fn render_pmtiles_general_raster(
     buffer: f32,
     ox: u32,
     oy: u32,
-    pq: &ParsedQuery,
+    opts: PmTilesGeneralOpts,
     format: OutputFormat,
     color_formula: Option<&ColorFormula>,
     custom_cmap: Option<&CustomColormap>,
-) -> Result<Bytes, PmTilesRouteError> {
+) -> Result<Bytes, TilerError> {
     let w = out_dim as usize;
     let h = out_dim as usize;
     let step = (tile_px as f64) / (tile_size.max(1) as f64);
@@ -309,9 +327,9 @@ pub(super) fn render_pmtiles_general_raster(
     let ox_f = ox as f64;
     let oy_f = oy as f64;
 
-    let sample_band = |b0: usize| -> Result<Vec<f32>, PmTilesRouteError> {
+    let sample_band = |b0: usize| -> Result<Vec<f32>, TilerError> {
         if b0 >= n_channels {
-            return Err(PmTilesRouteError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "band {} out of range (PMTiles tile has {n_channels} channels)",
                 b0 + 1
             )));
@@ -331,13 +349,13 @@ pub(super) fn render_pmtiles_general_raster(
             grid_h,
             &refs,
         )
-        .with_nodata_override(pq.nodata);
+        .with_nodata_override(opts.nodata);
         let mut out = vec![f32::NAN; w * h];
         for py in 0..h {
             let v = (oy_f + (py as f64 - buf + 0.5) * step - 0.5) as f32;
             for px in 0..w {
                 let u = (ox_f + (px as f64 - buf + 0.5) * step - 0.5) as f32;
-                out[py * w + px] = sample_general(&src, u, v, pq.resample);
+                out[py * w + px] = sample_general(&src, u, v, opts.resample);
             }
         }
         Ok(out)
@@ -353,7 +371,7 @@ pub(super) fn render_pmtiles_general_raster(
             let v = (oy_f + (py as f64 - buf + 0.5) * step - 0.5) as f32;
             for px in 0..w {
                 let u = (ox_f + (px as f64 - buf + 0.5) * step - 0.5) as f32;
-                out[py * w + px] = sample_general(a_src, u, v, pq.resample);
+                out[py * w + px] = sample_general(a_src, u, v, opts.resample);
             }
         }
         Some(out)
@@ -377,7 +395,7 @@ pub(super) fn render_pmtiles_general_raster(
                 }
                 let raw_b = Bytes::from(raw);
                 return Ok(if matches!(format, OutputFormat::Npy) {
-                    wrap_raw_f32_as_npy_with_mask(raw_b, 3, out_dim, out_dim, pq.return_mask)
+                    wrap_raw_f32_as_npy_with_mask(raw_b, 3, out_dim, out_dim, opts.return_mask)
                 } else {
                     raw_b
                 });
@@ -389,9 +407,12 @@ pub(super) fn render_pmtiles_general_raster(
             for i in 0..(w * h) {
                 let (v0, v1, v2) = (p0[i], p1[i], p2[i]);
                 if v0.is_finite() && v1.is_finite() && v2.is_finite() {
-                    rgba[i * 4] = (((v0 - rescale_min[0]) / d0) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = (((v1 - rescale_min[1]) / d1) * 255.0).round().clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] = (((v2 - rescale_min[2]) / d2) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    rgba[i * 4] =
+                        (((v0 - rescale_min[0]) / d0) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 1] =
+                        (((v1 - rescale_min[1]) / d1) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    rgba[i * 4 + 2] =
+                        (((v2 - rescale_min[2]) / d2) * 255.0).round().clamp(0.0, 255.0) as u8;
                     rgba[i * 4 + 3] = 255;
                 }
             }
@@ -401,7 +422,7 @@ pub(super) fn render_pmtiles_general_raster(
             if let Some(cf) = color_formula {
                 cf.apply_buffer_in_place(&mut rgba, 4);
             }
-            Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask))
+            Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
         }
         BandRequest::Single {
             band_1based,
@@ -412,7 +433,7 @@ pub(super) fn render_pmtiles_general_raster(
             if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
                 let raw_b = Bytes::from(p.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
                 return Ok(if matches!(format, OutputFormat::Npy) {
-                    wrap_raw_f32_as_npy_with_mask(raw_b, 1, out_dim, out_dim, pq.return_mask)
+                    wrap_raw_f32_as_npy_with_mask(raw_b, 1, out_dim, out_dim, opts.return_mask)
                 } else {
                     raw_b
                 });
@@ -431,7 +452,9 @@ pub(super) fn render_pmtiles_general_raster(
                 let lut = colormap.lut();
                 for (i, &val) in p.iter().enumerate() {
                     if val.is_finite() {
-                        let idx = (((val - rescale.0) / denom) * 255.0).round().clamp(0.0, 255.0) as usize;
+                        let idx = (((val - rescale.0) / denom) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as usize;
                         let c = lut.rgb[idx];
                         rgba[i * 4] = c[0];
                         rgba[i * 4 + 1] = c[1];
@@ -446,7 +469,7 @@ pub(super) fn render_pmtiles_general_raster(
             if let Some(cf) = color_formula {
                 cf.apply_buffer_in_place(&mut rgba, 4);
             }
-            Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask))
+            Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
         }
         BandRequest::MultiBand { bands_1based } => {
             let mut raw = Vec::with_capacity(w * h * bands_1based.len() * 4);
@@ -458,16 +481,19 @@ pub(super) fn render_pmtiles_general_raster(
             }
             let raw_b = Bytes::from(raw);
             Ok(if matches!(format, OutputFormat::Npy) {
-                wrap_raw_f32_as_npy_with_mask(raw_b, bands_1based.len(), out_dim, out_dim, pq.return_mask)
+                wrap_raw_f32_as_npy_with_mask(
+                    raw_b,
+                    bands_1based.len(),
+                    out_dim,
+                    out_dim,
+                    opts.return_mask,
+                )
             } else {
                 raw_b
             })
         }
-        _ => {
-            // Fall back to fixed 256/512 evaluation or report cleanly if unsupported shape.
-            Err(PmTilesRouteError::BadRequest(
-                "unsupported custom expression/tilesize combination on PMTiles raster tile".into(),
-            ))
-        }
+        _ => Err(TilerError::BadRequest(
+            "unsupported custom expression/tilesize combination on PMTiles raster tile".into(),
+        )),
     }
 }
