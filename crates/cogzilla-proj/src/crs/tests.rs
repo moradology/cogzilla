@@ -1045,3 +1045,114 @@ fn crs_model_epsg_recovers_canonical_codes() {
     ));
     assert_eq!(custom.epsg(), None);
 }
+
+#[test]
+fn crs_model_from_crs_and_to_crs_roundtrip() {
+    use crate::{Bounds, Crs, Size, ValueRange};
+
+    // Re-exports from cogzilla_proj root are usable
+    let _sz = Size::square(256);
+    let _vr = ValueRange::new(0.0, 1.0);
+    let _b = Bounds::new(0.0, 0.0, 1.0, 1.0);
+
+    // EPSG variants
+    let wgs84 = CrsModel::from_crs(&Crs::WGS84).unwrap();
+    assert_eq!(wgs84, CrsModel::Geographic);
+    assert_eq!(wgs84.to_crs(), Some(Crs::WGS84));
+
+    let merc = CrsModel::from_crs(&Crs::WEB_MERCATOR).unwrap();
+    assert_eq!(merc, CrsModel::Epsg3857);
+    assert_eq!(merc.to_crs(), Some(Crs::WEB_MERCATOR));
+
+    let utm10 = CrsModel::from_crs(&Crs::Epsg(32610)).unwrap();
+    assert_eq!(utm10.to_crs(), Some(Crs::Epsg(32610)));
+
+    // Legacy 900913 & 3D WGS84 4979
+    assert_eq!(
+        CrsModel::from_crs(&Crs::Epsg(900913)).unwrap(),
+        CrsModel::Epsg3857
+    );
+    assert_eq!(
+        CrsModel::from_crs(&Crs::Epsg(4979)).unwrap(),
+        CrsModel::Geographic
+    );
+
+    // Out-of-u16-range and unknown EPSG codes fail cleanly
+    assert!(CrsModel::from_crs(&Crs::Epsg(100_000)).is_err());
+    assert!(CrsModel::from_crs(&Crs::Epsg(9999)).is_err());
+
+    // WKT1 & WKT2
+    let wkt1 = Crs::Wkt(
+        r#"PROJCS["WGS 84 / Pseudo-Mercator",AUTHORITY["EPSG","3857"]]"#.to_string(),
+    );
+    assert_eq!(CrsModel::from_crs(&wkt1).unwrap(), CrsModel::Epsg3857);
+
+    let wkt2 = Crs::Wkt(
+        r#"PROJCRS["WGS 84 / UTM zone 10N",BASEGEOGCRS["WGS 84",ID["EPSG",4326]],ID["EPSG",32610]]"#
+            .to_string(),
+    );
+    assert_eq!(
+        CrsModel::from_crs(&wkt2).unwrap().to_crs(),
+        Some(Crs::Epsg(32610))
+    );
+
+    let wkt_no_epsg = Crs::Wkt(r#"PROJCS["Custom",UNIT["metre",1]]"#.to_string());
+    assert!(CrsModel::from_crs(&wkt_no_epsg).is_err());
+
+    // PROJ4
+    let proj_utm = Crs::Proj4("+proj=utm +zone=10 +south".to_string());
+    assert_eq!(
+        CrsModel::from_crs(&proj_utm).unwrap().to_crs(),
+        Some(Crs::Epsg(32710))
+    );
+    let proj_ll = Crs::Proj4("+proj=longlat +datum=WGS84".to_string());
+    assert_eq!(CrsModel::from_crs(&proj_ll).unwrap(), CrsModel::Geographic);
+    assert!(CrsModel::from_crs(&Crs::Proj4("+proj=bogus".to_string())).is_err());
+
+    // Custom projection has no EPSG -> to_crs() returns None
+    let custom = CrsModel::TransverseMercator(TransverseMercator::new(
+        Ellipsoid::WGS84,
+        12.345,
+        1.234,
+        0.9997,
+        123_456.0,
+        654_321.0,
+    ));
+    assert_eq!(custom.to_crs(), None);
+}
+
+#[test]
+fn crs_model_transform_bounds_and_wgs84_bounds_of() {
+    use crate::Bounds;
+
+    let wgs84 = CrsModel::Geographic;
+    let merc = CrsModel::Epsg3857;
+    let utm10 = CrsModel::from_epsg(32610).unwrap();
+
+    // Same-CRS fast path
+    let sf_wgs = Bounds::new(-122.5, 37.7, -122.3, 37.85);
+    assert_eq!(wgs84.transform_bounds(&wgs84, sf_wgs), Some(sf_wgs));
+    assert_eq!(wgs84.wgs84_bounds_of(sf_wgs), Some(sf_wgs));
+
+    // WGS84 -> Web Mercator -> WGS84 round-trip
+    let sf_merc = wgs84.transform_bounds(&merc, sf_wgs).unwrap();
+    assert!(sf_merc.is_finite());
+    assert!(sf_merc.min_x < -13_600_000.0 && sf_merc.max_x > -13_650_000.0);
+    let sf_back = merc.wgs84_bounds_of(sf_merc).unwrap();
+    assert!((sf_back.min_x - sf_wgs.min_x).abs() < 1e-6);
+    assert!((sf_back.min_y - sf_wgs.min_y).abs() < 1e-6);
+    assert!((sf_back.max_x - sf_wgs.max_x).abs() < 1e-6);
+    assert!((sf_back.max_y - sf_wgs.max_y).abs() < 1e-6);
+
+    // UTM Zone 10N -> WGS84 via wgs84_bounds_of
+    let sf_utm = wgs84.transform_bounds(&utm10, sf_wgs).unwrap();
+    let utm_wgs = utm10.wgs84_bounds_of(sf_utm).unwrap();
+    assert!(utm_wgs.contains(-122.4, 37.77));
+    assert!((utm_wgs.min_x - sf_wgs.min_x).abs() < 0.05);
+    assert!((utm_wgs.max_y - sf_wgs.max_y).abs() < 0.05);
+
+    // Non-finite input returns None
+    let bad = Bounds::new(f64::NAN, 0.0, 1.0, 1.0);
+    assert_eq!(wgs84.transform_bounds(&merc, bad), None);
+    assert_eq!(merc.wgs84_bounds_of(bad), None);
+}

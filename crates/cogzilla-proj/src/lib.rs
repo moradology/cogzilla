@@ -31,7 +31,7 @@ pub mod plan;
 pub mod rpc;
 mod zoom;
 
-pub use cogzilla_raster::Affine2D;
+pub use cogzilla_raster::{Affine2D, Bounds, Crs, Size, ValueRange};
 pub use cogzilla_tiff::GcpPoly;
 pub use crs::{CrsModel, LonDomain, ProjError};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
