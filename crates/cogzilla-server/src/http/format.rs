@@ -13,7 +13,7 @@ use super::*;
 fn format_view<'a>(
     pq: &'a ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
 ) -> core_format::FormatQueryView<'a> {
     core_format::FormatQueryView {
         unscale: pq.unscale,
@@ -37,7 +37,7 @@ pub(super) fn wants_f32_geotiff(
     ct: &str,
     pq: &ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
 ) -> bool {
     let view = format_view(pq, source_cog, bands);
@@ -49,7 +49,7 @@ pub(super) fn geotiff_render_format(
     ct: &str,
     pq: &ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
@@ -62,7 +62,7 @@ pub(super) fn wants_u16_png(
     ct: &str,
     pq: &ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
 ) -> bool {
     let view = format_view(pq, source_cog, bands);
@@ -74,7 +74,7 @@ pub(super) fn render_output_format(
     ct: &str,
     pq: &ParsedQuery,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {

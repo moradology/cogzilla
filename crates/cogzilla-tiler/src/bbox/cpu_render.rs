@@ -5,7 +5,7 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, OutputFormat, fast_db_from_power,
 };
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 
 use super::paint_rgb_band_math;
@@ -56,13 +56,13 @@ fn colorize_plane(
 
 pub(super) fn render_cpu_raw_f32(
     sampler: &BboxSampler<'_>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     custom_lut: Option<&CustomColormap>,
 ) -> Bytes {
     let npix = sampler.w * sampler.h;
     let mut out = BytesMut::with_capacity(npix * 4);
     match bands {
-        BandRequest::Dem {
+        RenderStyle::Dem {
             band_1based,
             algorithm,
             rescale,
@@ -99,8 +99,8 @@ pub(super) fn render_cpu_raw_f32(
                 write_f32_plane(&mut out, &sampler.eval_dem_scalar_plane(&src, *algorithm));
             }
         }
-        BandRequest::Single { band_1based, .. } => write_band_f32(sampler, &mut out, *band_1based),
-        BandRequest::Terrain {
+        RenderStyle::SingleBand { band_1based, .. } => write_band_f32(sampler, &mut out, *band_1based),
+        RenderStyle::Terrain {
             band_1based,
             algorithm,
             math,
@@ -130,25 +130,25 @@ pub(super) fn render_cpu_raw_f32(
             out.put_slice(&g_plane);
             out.put_slice(&b_plane);
         }
-        BandRequest::CustomExpr { prog, .. } => {
+        RenderStyle::ExprVm { prog, .. } => {
             write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
         }
-        BandRequest::CustomExprRgb { progs, .. } => {
+        RenderStyle::ExprRgb { progs, .. } => {
             for prog in progs {
                 write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
             }
         }
-        BandRequest::CustomExprMulti { progs } => {
+        RenderStyle::ExprMulti { progs } => {
             for prog in progs {
                 write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
             }
         }
-        BandRequest::Spectral {
+        RenderStyle::Spectral {
             expr, bands_1based, ..
         } => {
             write_f32_plane(&mut out, &sampler.eval_spectral_plane(*expr, bands_1based));
         }
-        BandRequest::LuptonRgb {
+        RenderStyle::LuptonRgb {
             bands_1based,
             params,
         } => {
@@ -188,17 +188,17 @@ pub(super) fn render_cpu_raw_f32(
             out.put_slice(&g_plane);
             out.put_slice(&b_plane);
         }
-        BandRequest::Rgb { bands_1based, .. } => {
+        RenderStyle::Rgb { bands_1based, .. } => {
             for &b1 in bands_1based {
                 write_band_f32(sampler, &mut out, b1);
             }
         }
-        BandRequest::MultiBand { bands_1based } => {
+        RenderStyle::MultiBand { bands_1based } => {
             for &b1 in bands_1based {
                 write_band_f32(sampler, &mut out, b1);
             }
         }
-        BandRequest::SarRgb { bands_1based, .. } => {
+        RenderStyle::SarRgb { bands_1based, .. } => {
             let r0 = sampler.band_refs(bands_1based[0]);
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
@@ -215,7 +215,7 @@ pub(super) fn render_cpu_raw_f32(
             out.put_slice(&vh_plane);
             out.put_slice(&diff_plane);
         }
-        BandRequest::Speckle {
+        RenderStyle::Speckle {
             bands_1based,
             algorithm,
             post,
@@ -225,7 +225,7 @@ pub(super) fn render_cpu_raw_f32(
                 write_f32_plane(&mut out, &plane[..npix]);
             }
         }
-        BandRequest::Pansharpen {
+        RenderStyle::Pansharpen {
             bands_1based,
             band_count,
             params,
@@ -238,12 +238,12 @@ pub(super) fn render_cpu_raw_f32(
                 write_f32_plane(&mut out, &plane[..npix]);
             }
         }
-        BandRequest::Complex {
+        RenderStyle::Complex {
             band_1based, mode, ..
         } => {
             write_f32_plane(&mut out, &sampler.eval_complex_plane(*band_1based, *mode)[..npix]);
         }
-        BandRequest::ComplexCoherence {
+        RenderStyle::ComplexCoherence {
             bands_1based,
             window,
             ..
@@ -253,6 +253,7 @@ pub(super) fn render_cpu_raw_f32(
                 &sampler.eval_complex_coherence_plane(*bands_1based, *window)[..npix],
             );
         }
+        RenderStyle::Vector { .. } => {}
     }
     out.freeze()
 }
@@ -260,7 +261,7 @@ pub(super) fn render_cpu_raw_f32(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_cpu_rgba(
     sampler: &BboxSampler<'_>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     format: OutputFormat,
     return_mask: bool,
     custom_lut: Option<&CustomColormap>,
@@ -273,13 +274,13 @@ pub(super) fn render_cpu_rgba(
     let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
         && (matches!(
             bands,
-            BandRequest::Single { .. }
-                | BandRequest::Complex { .. }
-                | BandRequest::ComplexCoherence { .. }
-                | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral { .. }
-                | BandRequest::Speckle { .. }
-        ) || matches!(bands, BandRequest::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Complex { .. }
+                | RenderStyle::ComplexCoherence { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
+        ) || matches!(bands, RenderStyle::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
     {
         color_formula.map(|cf| {
             let mut t = [0u8; 256];
@@ -307,7 +308,7 @@ pub(super) fn render_cpu_rgba(
 
     let mut rgba = vec![0u8; npix * 4];
     match bands {
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             band_1based,
             rescale,
             colormap,
@@ -327,7 +328,7 @@ pub(super) fn render_cpu_rgba(
                 });
             }
         }
-        BandRequest::Terrain {
+        RenderStyle::Terrain {
             band_1based,
             algorithm,
             math,
@@ -346,7 +347,7 @@ pub(super) fn render_cpu_rgba(
                 }
             });
         }
-        BandRequest::Dem {
+        RenderStyle::Dem {
             band_1based,
             algorithm,
             rescale,
@@ -371,7 +372,7 @@ pub(super) fn render_cpu_rgba(
                 colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
             }
         }
-        BandRequest::Rgb {
+        RenderStyle::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,
@@ -417,7 +418,7 @@ pub(super) fn render_cpu_rgba(
                 });
             }
         }
-        BandRequest::SarRgb {
+        RenderStyle::SarRgb {
             bands_1based,
             rescale_min,
             rescale_max,
@@ -438,7 +439,7 @@ pub(super) fn render_cpu_rgba(
                 }
             });
         }
-        BandRequest::CustomExpr {
+        RenderStyle::ExprVm {
             prog,
             rescale,
             colormap,
@@ -446,7 +447,7 @@ pub(super) fn render_cpu_rgba(
             let plane = sampler.eval_expr_plane(prog);
             colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
         }
-        BandRequest::CustomExprRgb {
+        RenderStyle::ExprRgb {
             progs,
             rescale_min,
             rescale_max,
@@ -495,7 +496,7 @@ pub(super) fn render_cpu_rgba(
                 );
             }
         }
-        BandRequest::Spectral {
+        RenderStyle::Spectral {
             expr,
             bands_1based,
             rescale,
@@ -504,7 +505,7 @@ pub(super) fn render_cpu_rgba(
             let plane = sampler.eval_spectral_plane(*expr, bands_1based);
             colorize_plane(&mut rgba, &plane, *rescale, *colormap, &map_color);
         }
-        BandRequest::LuptonRgb {
+        RenderStyle::LuptonRgb {
             bands_1based,
             params,
         } => {
@@ -534,7 +535,7 @@ pub(super) fn render_cpu_rgba(
                 }
             });
         }
-        BandRequest::Pansharpen {
+        RenderStyle::Pansharpen {
             bands_1based,
             band_count,
             params,
@@ -555,8 +556,10 @@ pub(super) fn render_cpu_rgba(
                 }
             }
         }
-        BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. } => {}
-        BandRequest::Speckle {
+        RenderStyle::MultiBand { .. }
+        | RenderStyle::ExprMulti { .. }
+        | RenderStyle::Vector { .. } => {}
+        RenderStyle::Speckle {
             bands_1based,
             algorithm,
             post,
@@ -598,7 +601,7 @@ pub(super) fn render_cpu_rgba(
                 }
             }
         }
-        BandRequest::Complex {
+        RenderStyle::Complex {
             band_1based,
             mode,
             rescale,
@@ -607,7 +610,7 @@ pub(super) fn render_cpu_rgba(
             let plane = sampler.eval_complex_plane(*band_1based, *mode);
             colorize_plane(&mut rgba, &plane[..npix], *rescale, *colormap, &map_color);
         }
-        BandRequest::ComplexCoherence {
+        RenderStyle::ComplexCoherence {
             bands_1based,
             window,
             rescale,

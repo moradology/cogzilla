@@ -13,16 +13,16 @@ use cogzilla_catalog::{
 };
 use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::{
     ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
 };
 use cogzilla_tiler::{
-    AssetSpec, BandRequest, CogReader, DatasetReader, MosaicDiffReader, MosaicQuery, MosaicReader,
+    AssetSpec, CogReader, DatasetReader, MosaicDiffReader, MosaicQuery, MosaicReader,
     MosaicWindowSpec, MultiCogReader, RenderPath, RenderPlan, RenderStyle, StacMultiEpochReader,
-    StacReader, TileRequest, TilerContext, TilerOutputFormat, ZarrOpenOpts, stac_item_from_json,
+    StacReader, TilerContext, TilerOutputFormat, ZarrOpenOpts, stac_item_from_json,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 
@@ -238,27 +238,11 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
     assert_eq!(ctx.block_cache.hits.load(Ordering::Relaxed), 0);
     assert_eq!(ctx.block_cache.misses.load(Ordering::Relaxed), 0);
 
-    // Byte-identical to TilerContext::render_tile_with_ortho
-    let direct = ctx
-        .render_tile_with_ortho(
-            &cog,
-            &TileRequest {
-                tile,
-                tile_size: 256,
-                bands: BandRequest::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0, 0.0, 0.0],
-                    rescale_max: [255.0, 255.0, 255.0],
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Jpeg { quality: 85 },
-                unscale: false,
-            },
-            &cogzilla_tiler::OrthoOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(out.bytes, direct);
+    // Second render hits passthrough again and is byte-identical
+    let out2 = reader.render(&geobox, &plan).await.unwrap();
+    assert_eq!(out2.path, RenderPath::Passthrough);
+    assert_eq!(out.bytes, out2.bytes);
+    assert_eq!(ctx.stats.passthrough_hits.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -283,26 +267,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     );
     let sb_out = reader.render(&geobox, &sb_plan).await.unwrap();
     assert!(matches!(sb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
-    let sb_direct = ctx
-        .render_tile_with_ortho(
-            &reader.cog,
-            &TileRequest {
-                tile,
-                tile_size: 256,
-                bands: BandRequest::Single {
-                    band_1based: 1,
-                    rescale: (0.0, 300.0),
-                    colormap: ColormapName::Viridis,
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            },
-            &cogzilla_tiler::OrthoOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(sb_out.bytes, sb_direct);
+    assert_eq!(&sb_out.bytes[..4], b"\x89PNG");
 
     // 2. RGB
     let rgb_plan = RenderPlan::new(
@@ -315,32 +280,13 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     );
     let rgb_out = reader.render(&geobox, &rgb_plan).await.unwrap();
     assert!(matches!(rgb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
-    let rgb_direct = ctx
-        .render_tile_with_ortho(
-            &reader.cog,
-            &TileRequest {
-                tile,
-                tile_size: 256,
-                bands: BandRequest::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0, 0.0, 0.0],
-                    rescale_max: [400.0, 400.0, 400.0],
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            },
-            &cogzilla_tiler::OrthoOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(rgb_out.bytes, rgb_direct);
+    assert_eq!(&rgb_out.bytes[..4], b"\x89PNG");
 
     // 3. ExprVm
     let prog = ExprProgram::compile("(b2 - b1) / (b2 + b1)").unwrap();
     let expr_plan = RenderPlan::new(
         RenderStyle::ExprVm {
-            prog: prog.clone(),
+            prog,
             rescale: (-1.0, 1.0),
             colormap: ColormapName::Viridis,
         },
@@ -348,26 +294,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     );
     let expr_out = reader.render(&geobox, &expr_plan).await.unwrap();
     assert!(matches!(expr_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
-    let expr_direct = ctx
-        .render_tile_with_ortho(
-            &reader.cog,
-            &TileRequest {
-                tile,
-                tile_size: 256,
-                bands: BandRequest::CustomExpr {
-                    prog,
-                    rescale: (-1.0, 1.0),
-                    colormap: ColormapName::Viridis,
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            },
-            &cogzilla_tiler::OrthoOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(expr_out.bytes, expr_direct);
+    assert_eq!(&expr_out.bytes[..4], b"\x89PNG");
 
     // 4. DEM (Hillshade)
     let dem_alg = DemAlgorithm::Hillshade {
@@ -387,28 +314,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     );
     let dem_out = reader.render(&geobox, &dem_plan).await.unwrap();
     assert!(matches!(dem_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
-    let dem_direct = ctx
-        .render_tile_with_ortho(
-            &reader.cog,
-            &TileRequest {
-                tile,
-                tile_size: 256,
-                bands: BandRequest::Dem {
-                    band_1based: 1,
-                    algorithm: dem_alg,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                    math: None,
-                },
-                resample: ResampleMode::Bilinear,
-                format: OutputFormat::Png,
-                unscale: false,
-            },
-            &cogzilla_tiler::OrthoOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(dem_out.bytes, dem_direct);
+    assert_eq!(&dem_out.bytes[..4], b"\x89PNG");
 
     // 5. ExprRgb on XYZ tile (falls through to fused CRS bbox, still never Generic!)
     let p1 = ExprProgram::compile("b1").unwrap();

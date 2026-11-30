@@ -304,17 +304,17 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn selected_values_are_painted_with_the_requests_own_rescale() {
     let nan = f32::NAN;
-    let gray = Paint::of(&BandRequest::Single { band_1based: 1, rescale: (0.0, 100.0), colormap: ColormapName::Grayscale }).unwrap();
+    let gray = Paint::of(&RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 100.0), colormap: ColormapName::Grayscale }).unwrap();
     assert_eq!(gray.rgba(&Selected { bands: 1, values: vec![0.0, 50.0, 100.0, 250.0, -5.0, nan] }, 6), [0, 0, 0, 255, 127, 127, 127, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
-    let viridis = Paint::of(&BandRequest::Single { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Viridis }).unwrap();
+    let viridis = Paint::of(&RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Viridis }).unwrap();
     let rgba = viridis.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2);
     let vlut = ColormapName::Viridis.lut();
     assert_eq!(rgba[..4], [vlut.rgb[0][0], vlut.rgb[0][1], vlut.rgb[0][2], 255]);
     assert_eq!(rgba[4..7], vlut.rgb[255]);
-    let rgb = Paint::of(&BandRequest::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
+    let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
     assert_eq!(rgb.rgba(&Selected { bands: 3, values: vec![255.0, nan, nan, 50.0, 50.0, nan, 5.0, nan, nan] }, 3), [255, 127, 127, 255, 0, 127, 0, 255, 0, 0, 0, 0]);
     assert_eq!(rgb.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2), [0, 0, 0, 255, 255, 255, 255, 255]);
-    assert!(Paint::of(&BandRequest::Terrain { band_1based: 1, algorithm: cogzilla_kernel::DemAlgorithm::Terrarium, math: None }).is_none());
+    assert!(Paint::of(&RenderStyle::Terrain { band_1based: 1, algorithm: cogzilla_kernel::DemAlgorithm::Terrarium, math: None }).is_none());
 }
 #[test] fn bands_are_painted_as_titiler_encodes_them() {
     let nan = f32::NAN;
@@ -893,11 +893,11 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     for def in ALGORITHMS {
         let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
         if def.kind == AlgorithmKind::Vector {
-            assert!(super::super::build_band_request(&pq, 1, SampleType::Float32).is_err() && BandAlgorithm::parse(def.name, None).is_err(), "{}", def.name);
+            assert!(super::super::build_render_style(&pq, 1, SampleType::Float32).is_err() && BandAlgorithm::parse(def.name, None).is_err(), "{}", def.name);
             continue;
         }
-        let req = super::super::build_band_request(&pq, if def.id == AlgorithmId::Pansharpen { 4 } else { 3 }, SampleType::Float32).unwrap();
-        assert!(matches!(req, BandRequest::Dem { .. } | BandRequest::Terrain { .. } | BandRequest::LuptonRgb { .. } | BandRequest::Pansharpen { .. } | BandRequest::CustomExpr { .. } | BandRequest::CustomExprRgb { .. } | BandRequest::Speckle { .. }), "{}", def.name);
+        let req = super::super::build_render_style(&pq, if def.id == AlgorithmId::Pansharpen { 4 } else { 3 }, SampleType::Float32).unwrap();
+        assert!(matches!(req, RenderStyle::Dem { .. } | RenderStyle::Terrain { .. } | RenderStyle::LuptonRgb { .. } | RenderStyle::Pansharpen { .. } | RenderStyle::ExprVm { .. } | RenderStyle::ExprRgb { .. } | RenderStyle::Speckle { .. }), "{}", def.name);
         if def.id == AlgorithmId::NormalizedIndex {
             assert_eq!(BandAlgorithm::parse(def.name, None), Ok(None));
             let mut pq_ni = super::super::parse_query(Some("assets=red&assets=nir&algorithm=normalizedIndex"));

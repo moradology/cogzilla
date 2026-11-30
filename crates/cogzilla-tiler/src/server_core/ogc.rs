@@ -11,13 +11,14 @@ use cogzilla_raster::SampleType;
 use crate::array_type::wider_type;
 use crate::band_stats::StatsOptions;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TileRequest, TilerContext};
+use crate::cog::TilerContext;
 use crate::encode::encode_auto_image;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 pub use crate::stac::server_helpers::{apply_point_filters, compile_expr_or_preset, expression_parts};
 
 use super::algorithm_math;
-use super::band_request::{BandQuery, band_math_output_type, build_band_request};
+use super::band_request::{BandQuery, band_math_output_type, build_render_style};
 use super::dims::resolve_resample;
 use super::format::{
     FormatQueryView, GEOTIFF_CONTENT_TYPE, StacAssetLike, data_band_count, geotiff_render_format,
@@ -292,7 +293,7 @@ pub fn reads_type<A: StacAssetLike>(assets: &[A]) -> SampleType {
 
 #[allow(clippy::too_many_arguments)]
 pub fn maybe_upgrade_multiband_default(
-    bands: BandRequest,
+    bands: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
     bidx_empty: bool,
@@ -303,10 +304,10 @@ pub fn maybe_upgrade_multiband_default(
     has_custom_colormap: bool,
     has_color_formula: bool,
     default_bands: u16,
-) -> BandRequest {
+) -> RenderStyle {
     if matches!(
         bands,
-        BandRequest::Complex { .. } | BandRequest::ComplexCoherence { .. }
+        RenderStyle::Complex { .. } | RenderStyle::ComplexCoherence { .. }
     ) {
         return bands;
     }
@@ -321,7 +322,7 @@ pub fn maybe_upgrade_multiband_default(
                 && !has_custom_colormap
                 && !has_color_formula))
     {
-        return BandRequest::MultiBand {
+        return RenderStyle::MultiBand {
             bands_1based: (1..=default_bands).collect(),
         };
     }
@@ -330,7 +331,7 @@ pub fn maybe_upgrade_multiband_default(
 
 #[allow(clippy::too_many_arguments)]
 pub fn keep_algorithm_bands(
-    bands: BandRequest,
+    bands: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
     bidx: &[u16],
@@ -339,7 +340,7 @@ pub fn keep_algorithm_bands(
     is_shown: bool,
     has_asset_exprs: bool,
     default_bands: u16,
-) -> BandRequest {
+) -> RenderStyle {
     let array = fmt == OutputFormat::Npy || ct == GEOTIFF_CONTENT_TYPE;
     let asked = if bidx.is_empty() {
         usize::from(default_bands)
@@ -358,7 +359,7 @@ pub fn keep_algorithm_bands(
         } else {
             bidx.to_vec()
         };
-        return BandRequest::MultiBand { bands_1based };
+        return RenderStyle::MultiBand { bands_1based };
     }
     bands
 }
@@ -380,6 +381,17 @@ pub struct TileQueryView<'a> {
     pub return_mask: bool,
 }
 
+/// Resolved tile coordinate, dimensions, and [`RenderStyle`] produced by [`build_tile_request_for_tms`].
+#[derive(Debug, Clone)]
+pub struct ResolvedTileRequest {
+    pub tile: TileCoord,
+    pub tile_size: u32,
+    pub style: RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub unscale: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_tile_request_for_tms<S: CogBlockStore>(
     tiler: Option<&TilerContext<S>>,
@@ -392,7 +404,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     tms_id: &str,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     typed_arrays: bool,
-) -> Result<(TileRequest, &'static str), TilerError> {
+) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
     let (cols, rows, target_epsg, base_tile_size) =
         if let Some(tms_def) = cogzilla_tms::lookup_tms(tms_id) {
             let Some(m) = tms_def.matrix(tile.z) else {
@@ -427,9 +439,9 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         _ => default_bands,
     };
     let bq = &q.band_query;
-    let bands = build_band_request(bq, eff_default_bands, sample_type)?;
-    let bands = maybe_upgrade_multiband_default(
-        bands,
+    let style = build_render_style(bq, eff_default_bands, sample_type)?;
+    let style = maybe_upgrade_multiband_default(
+        style,
         format,
         content_type,
         bq.bidx.is_empty(),
@@ -441,9 +453,9 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         q.has_color_formula,
         eff_default_bands,
     );
-    let bands = if typed_arrays {
+    let style = if typed_arrays {
         keep_algorithm_bands(
-            bands,
+            style,
             format,
             content_type,
             &bq.bidx,
@@ -454,7 +466,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             eff_default_bands,
         )
     } else {
-        bands
+        style
     };
     let fmt_view = FormatQueryView {
         unscale: bq.unscale,
@@ -476,7 +488,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         content_type,
         &fmt_view,
         source_cog,
-        &bands,
+        &style,
         sample_type,
         false,
     );
@@ -484,8 +496,8 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     ) {
-        match bands {
-            BandRequest::MultiBand { ref bands_1based }
+        match style {
+            RenderStyle::MultiBand { ref bands_1based }
                 if !(q.pixel_selection.by_last_band()
                     && matches!(bands_1based.len(), 2 | 4)) =>
             {
@@ -494,7 +506,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
                         .into(),
                 ));
             }
-            BandRequest::CustomExprMulti { ref progs }
+            RenderStyle::ExprMulti { ref progs }
                 if !(q.pixel_selection.by_last_band() && matches!(progs.len(), 2 | 4)) =>
             {
                 return Err(TilerError::BadRequest(format!(
@@ -536,10 +548,10 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         )));
     }
     Ok((
-        TileRequest {
+        ResolvedTileRequest {
             tile,
             tile_size,
-            bands,
+            style,
             resample: resolve_resample(tiler, bq.resample, q.reproject, source_cog, target_epsg),
             format,
             unscale: bq.unscale,

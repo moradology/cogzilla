@@ -21,7 +21,8 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 };
 use hyper::{Method, StatusCode};
 
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use cogzilla_tiler::RenderStyle;
+use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
 
 use super::{
@@ -64,7 +65,7 @@ fn encode_temporal_selected_output(
     if !(selected.bands == 1 || selected.bands == 3) {
         return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output (expected 1 or 3; use .tif, .npy, or .f32)", selected.bands)));
     }
-    let dummy_bands = BandRequest::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
+    let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
     let rgba = paint_selected(selected, (out_w as usize).saturating_mul(out_h as usize), &dummy_bands, pq, None)?;
     if auto_fmt { return Ok(super::encode_auto_image(out_w as usize, out_h as usize, &rgba, pq.jpeg_quality, pq.return_mask)); }
     let encoded = encode_rgba_output(out_w as usize, out_h as usize, &Bytes::from(rgba), fmt, pq.return_mask);

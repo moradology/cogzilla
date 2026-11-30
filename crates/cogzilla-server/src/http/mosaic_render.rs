@@ -1,6 +1,6 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use cogzilla_tiler::mosaic::render_ops::{self, MosaicTileRenderOpts};
+use cogzilla_tiler::mosaic::render_ops::{self, MosaicTileRenderOpts, MosaicTileSpec};
 
 use super::*;
 
@@ -29,19 +29,19 @@ pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[
 }
 
 pub(super) fn paint_selected(
-    mut selected: Selected, pixels: usize, bands: &BandRequest, pq: &ParsedQuery, custom: Option<&CustomColormap>,
+    mut selected: Selected, pixels: usize, bands: &RenderStyle, pq: &ParsedQuery, custom: Option<&CustomColormap>,
 ) -> Result<Vec<u8>, EngineError> {
     let (formula, three) = (pq.parse_color_formula()?, selected.bands >= 3);
     let paint = match (Paint::of(bands), bands) {
         (Some(p @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => p,
         (Some(p @ Paint::Gray { .. }), _) if !three => p,
-        (_, BandRequest::CustomExprRgb { rescale_min, rescale_max, .. }) if three => Paint::Rgb { min: *rescale_min, max: *rescale_max },
-        (_, BandRequest::MultiBand { .. }) if three && !pq.rescale.is_empty() => {
+        (_, RenderStyle::ExprRgb { rescale_min, rescale_max, .. }) if three => Paint::Rgb { min: *rescale_min, max: *rescale_max },
+        (_, RenderStyle::MultiBand { .. }) if three && !pq.rescale.is_empty() => {
             let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
             let (r1, r2) = (pq.numeric_rescale_at(1)?.unwrap_or(r0), pq.numeric_rescale_at(2)?.unwrap_or(r0));
             Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
         }
-        (_, BandRequest::MultiBand { .. }) if !three && !pq.rescale.is_empty() => {
+        (_, RenderStyle::MultiBand { .. }) if !three && !pq.rescale.is_empty() => {
             let (min, max) = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
             Paint::Gray { min, max, colormap: pq.colormap }
         }
@@ -70,7 +70,7 @@ pub(super) fn paint_selected(
 }
 
 pub(super) async fn render_mosaic_tile_styled(
-    engine: &TileEngine, urls: &[String], treq: TileRequest, pq: &ParsedQuery,
+    engine: &TileEngine, urls: &[String], treq: ResolvedTileRequest, pq: &ParsedQuery,
     first_has_colormap: bool, failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
     let scenes: Vec<Vec<String>> = urls.iter().map(|u| vec![u.clone()]).collect();
@@ -78,11 +78,19 @@ pub(super) async fn render_mosaic_tile_styled(
 }
 
 pub(super) async fn render_mosaic_scenes_styled(
-    engine: &TileEngine, scenes: &[Vec<String>], treq: TileRequest, pq: &ParsedQuery,
+    engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
     first_has_colormap: bool, first_on_one_grid: bool, failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
+    let spec = MosaicTileSpec {
+        tile: treq.tile,
+        tile_size: treq.tile_size,
+        style: treq.style,
+        resample: treq.resample,
+        format: treq.format,
+        unscale: treq.unscale,
+    };
     let opts = MosaicTileRenderOpts {
         pixel_selection: pq.pixel_selection, nodata: pq.nodata, buffer: pq.buffer, unscale: pq.unscale,
         return_mask: pq.return_mask, bidx_empty: pq.bidx.is_empty(), has_expr: pq.expr_raw.is_some(),
@@ -90,7 +98,7 @@ pub(super) async fn render_mosaic_scenes_styled(
         colormap_explicit: pq.colormap_explicit, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
     };
     render_ops::render_mosaic_scenes_styled(
-        &engine.tiler, scenes, treq, &opts, first_has_colormap, first_on_one_grid, failed_out,
+        &engine.tiler, scenes, spec, &opts, first_has_colormap, first_on_one_grid, failed_out,
         |b, cogs| apply_unscale_cogs(b, cogs, None),
         |cog, b| resolve_custom_lut(pq, cog, b),
         |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),

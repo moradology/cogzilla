@@ -141,7 +141,7 @@ pub use crate::block_store::CogBlockStore;
 pub use crate::buffer::{
     BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
-pub use crate::cog::{BandRequest, EngineStats, TileRequest, TilerContext};
+pub use crate::cog::{EngineStats, TilerContext};
 pub use crate::cog_reader::CogReader;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};

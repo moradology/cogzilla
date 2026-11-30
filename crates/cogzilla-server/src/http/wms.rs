@@ -3,7 +3,7 @@
 use bytes::Bytes;
 
 use crate::engine::{EngineError, TileEngine};
-use cogzilla_tiler::bbox::render_crs_bbox_with_ortho;
+use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
 
 use super::{
     ParsedQuery, apply_unscale_cogs, data_band_count, geotiff_render_format, open_query_urls,
@@ -134,7 +134,7 @@ pub(super) async fn handle_cog_wms(
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
             let mut pq_wms = pq.clone();
-            let mut bands = super::build_resolved_band_request_for_output(
+            let mut bands = super::build_resolved_style_for_output(
                 engine, &mut pq_wms, &cogs, None, db, st, fmt, ct,
             )
             .await?;
@@ -146,7 +146,7 @@ pub(super) async fn handle_cog_wms(
             let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let data = render_crs_bbox_with_ortho(&engine.tiler,
+            let data = render_crs_bbox_style_with_ortho(&engine.tiler,
                 &cogs,
                 bbox,
                 &dst_crs,

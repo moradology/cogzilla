@@ -2,7 +2,7 @@
 //! [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`) with TileCache & ETag.
 
 use cogzilla_tiler::stac::route_ops::{check_stac_tile_bounds_native, collect_cached_stac_urls};
-use cogzilla_tiler::{RenderPlan, RenderStyle, TilerOutputFormat};
+use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
 use cogzilla_tms::GeoBox;
 
 use super::*;
@@ -64,7 +64,7 @@ pub(super) async fn handle_tile(
                 let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
                     engine, coord, sc, ext, &mut pq_stac, &cogs, slot_bands.as_deref(), db_cog, st, tms, true,
                 ).await?;
-                let grid_cog = target_grid_cog(&cogs, &tr.bands);
+                let grid_cog = target_grid_cog(&cogs, &tr.style);
                 if !Arc::ptr_eq(grid_cog, &cogs[0]) {
                     tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tms::lookup_tms(tms).map_or(3857, |d| d.epsg));
                 }
@@ -74,17 +74,17 @@ pub(super) async fn handle_tile(
                 (tr, ct, None)
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
-            if pq_stac.unscale { apply_unscale_cogs(&mut treq.bands, &r.assets, slot_bands.as_deref()); }
+            if pq_stac.unscale { apply_unscale_cogs(&mut treq.style, &r.assets, slot_bands.as_deref()); }
             if slot_bands.is_none() && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.bands, st, true);
+                treq.format = geotiff_render_format(treq.format, ct, &pq_stac, first_cog, &treq.style, st, true);
             }
             check_stac_tile_bounds_native(
                 &engine.tiler, &r.assets, all_cog, &r.slot_epochs, &r.referenced_epochs,
                 r.footprint_mode, tms, coord, pq_stac.buffer, treq.tile_size, &ortho,
             )?;
             if auto_fmt { treq.format = OutputFormat::RawRgba; }
-            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.bands, st) { treq.format = OutputFormat::RawF32; }
-            let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.bands)?;
+            else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = OutputFormat::RawF32; }
+            let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
             let tms_def = cogzilla_tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
@@ -107,7 +107,7 @@ pub(super) async fn handle_tile(
             };
 
             let plan = RenderPlan {
-                style: RenderStyle::from(treq.bands),
+                style: treq.style,
                 format: TilerOutputFormat::Raster(treq.format),
                 resample: treq.resample,
                 unscale: pq_stac.unscale,

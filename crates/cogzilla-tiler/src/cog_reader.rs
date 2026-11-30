@@ -15,10 +15,10 @@ use cogzilla_raster::{ContourGrid, SampleType};
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::bbox::{render_crs_bbox_with_ortho, render_crs_bbox_with_ortho_and_path};
+use crate::bbox::{render_crs_bbox_style_with_ortho, render_crs_bbox_style_with_ortho_and_path};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::{BandRequest, TileRequest, TilerContext};
+use crate::cog::{BandRequest, TileDispatch, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
@@ -633,20 +633,20 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         | SampleType::CFloat64
                 )
             {
-                let req_re = BandRequest::Complex {
+                let req_re = RenderStyle::Complex {
                     band_1based,
                     mode: ComplexMode::Real,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
-                let req_im = BandRequest::Complex {
+                let req_im = RenderStyle::Complex {
                     band_1based,
                     mode: ComplexMode::Imag,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
                 let (raw_re, raw_im) = futures_util::future::try_join(
-                    render_crs_bbox_with_ortho(
+                    render_crs_bbox_style_with_ortho(
                         &ctx,
                         std::slice::from_ref(&cog),
                         bbox,
@@ -664,7 +664,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         opts.unscale,
                         &opts.ortho,
                     ),
-                    render_crs_bbox_with_ortho(
+                    render_crs_bbox_style_with_ortho(
                         &ctx,
                         std::slice::from_ref(&cog),
                         bbox,
@@ -716,18 +716,18 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 });
             }
 
-            let (band_req, out_bands, band_meta) = match &opts.bands {
+            let (style, out_bands, band_meta) = match &opts.bands {
                 BandSelection::All => {
                     let indices: Vec<u16> = (1..=full.samples_per_pixel.max(1)).collect();
                     let meta = band_meta_builder.build_band_meta(&indices);
                     let req = if indices.len() == 1 {
-                        BandRequest::Single {
+                        RenderStyle::SingleBand {
                             band_1based: indices[0],
                             rescale: (0.0, 1.0),
                             colormap: ColormapName::Grayscale,
                         }
                     } else {
-                        BandRequest::MultiBand {
+                        RenderStyle::MultiBand {
                             bands_1based: indices.clone(),
                         }
                     };
@@ -741,20 +741,20 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     }
                     let meta = band_meta_builder.build_band_meta(indices);
                     let req = if indices.len() == 1 {
-                        BandRequest::Single {
+                        RenderStyle::SingleBand {
                             band_1based: indices[0],
                             rescale: (0.0, 1.0),
                             colormap: ColormapName::Grayscale,
                         }
                     } else {
-                        BandRequest::MultiBand {
+                        RenderStyle::MultiBand {
                             bands_1based: indices.clone(),
                         }
                     };
                     (req, indices.len(), meta)
                 }
                 BandSelection::Expr(prog) => (
-                    BandRequest::CustomExpr {
+                    RenderStyle::ExprVm {
                         prog: prog.clone(),
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
@@ -776,7 +776,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                         })
                         .collect();
                     (
-                        BandRequest::CustomExprMulti {
+                        RenderStyle::ExprMulti {
                             progs: progs.clone(),
                         },
                         n,
@@ -784,7 +784,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     )
                 }
                 BandSelection::Complex { band_1based, mode } => (
-                    BandRequest::Complex {
+                    RenderStyle::Complex {
                         band_1based: *band_1based,
                         mode: mode.unwrap_or(ComplexMode::Amplitude),
                         rescale: (0.0, 1.0),
@@ -797,7 +797,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     bands_1based,
                     window,
                 } => (
-                    BandRequest::ComplexCoherence {
+                    RenderStyle::ComplexCoherence {
                         bands_1based: *bands_1based,
                         window: *window,
                         rescale: (0.0, 1.0),
@@ -815,7 +815,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     algorithm,
                     post,
                 } => {
-                    let req = BandRequest::Speckle {
+                    let req = RenderStyle::Speckle {
                         bands_1based: bands_1based.clone(),
                         algorithm: *algorithm,
                         post: *post,
@@ -839,7 +839,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     params,
                     ms_resample,
                 } => (
-                    BandRequest::Pansharpen {
+                    RenderStyle::Pansharpen {
                         bands_1based: *bands_1based,
                         band_count: *band_count,
                         params: *params,
@@ -852,7 +852,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 ),
             };
 
-            let raw = render_crs_bbox_with_ortho(
+            let raw = render_crs_bbox_style_with_ortho(
                 &ctx,
                 std::slice::from_ref(&cog),
                 bbox,
@@ -860,7 +860,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 w,
                 h,
                 None,
-                &band_req,
+                &style,
                 opts.resample,
                 OutputFormat::RawF32,
                 nodata_f32,
@@ -995,12 +995,10 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 });
             }
 
-            let band_req = render_style_to_band_request(&plan.style)?;
-
             // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
                 let epsg = crate::reader::geobox_geotiff_epsg(&geobox)?;
-                let (raw, path) = render_crs_bbox_with_ortho_and_path(
+                let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
                     &ctx,
                     std::slice::from_ref(&cog),
                     geobox.bounds(),
@@ -1008,7 +1006,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     geobox.width,
                     geobox.height,
                     None,
-                    &band_req,
+                    &plan.style,
                     plan.resample,
                     OutputFormat::RawF32,
                     plan.nodata_override,
@@ -1049,31 +1047,32 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     ));
                 }
             };
-            let xyz_tile_band_supported = !matches!(
-                band_req,
-                BandRequest::CustomExprRgb { .. }
-                    | BandRequest::CustomExprMulti { .. }
-                    | BandRequest::Pansharpen { .. }
-                    | BandRequest::MultiBand { .. }
+            let xyz_tile_style_supported = !matches!(
+                plan.style,
+                RenderStyle::ExprRgb { .. }
+                    | RenderStyle::ExprMulti { .. }
+                    | RenderStyle::Pansharpen { .. }
+                    | RenderStyle::MultiBand { .. }
+                    | RenderStyle::Vector { .. }
             );
             if plan.buffer_px == 0
                 && plan.nodata_override.is_none()
                 && plan.custom_colormap.is_none()
                 && plan.color_formula.is_none()
                 && plan.return_mask
-                && xyz_tile_band_supported
+                && xyz_tile_style_supported
                 && let Some(tile) = match_webmercator_xyz_tile(&geobox)
             {
-                let req = TileRequest {
+                let dispatch = TileDispatch {
                     tile,
                     tile_size: geobox.width,
-                    bands: band_req,
+                    style: &plan.style,
                     resample: plan.resample,
                     format: raster_fmt,
                     unscale: plan.unscale,
                 };
                 let (bytes, path) = ctx
-                    .render_tile_with_ortho_and_path(&cog, &req, &plan.ortho)
+                    .render_tile_style_with_ortho_and_path(&cog, dispatch, &plan.ortho)
                     .await?;
                 return Ok(EncodedOutput {
                     bytes,
@@ -1083,7 +1082,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             }
 
             // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-            let (bytes, path) = render_crs_bbox_with_ortho_and_path(
+            let (bytes, path) = render_crs_bbox_style_with_ortho_and_path(
                 &ctx,
                 std::slice::from_ref(&cog),
                 geobox.bounds(),
@@ -1091,7 +1090,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 geobox.width,
                 geobox.height,
                 None,
-                &band_req,
+                &plan.style,
                 plan.resample,
                 raster_fmt,
                 plan.nodata_override,

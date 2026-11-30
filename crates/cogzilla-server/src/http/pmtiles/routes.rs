@@ -453,8 +453,9 @@ async fn handle_tile(
             let out = render_pmtiles_decoded(
                 engine.gpu.as_deref(), &engine.stats, &arch, params,
                 |data_bands, sample_type| {
-                    let bands = build_band_request(pq, data_bands, sample_type)?;
-                    let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &bands, sample_type, false);
+                    let style = crate::http::build_render_style(pq, data_bands, sample_type)?;
+                    let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
+                    let bands = crate::http::build_band_request_from_style(&style)?;
                     Ok((bands, eff_fmt))
                 },
             )

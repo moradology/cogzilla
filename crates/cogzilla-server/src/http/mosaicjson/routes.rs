@@ -61,7 +61,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let (mut treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, pq, db, st, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.bands, st, pq.return_mask && pq.pixel_selection == Selection::First);
+            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.return_mask && pq.pixel_selection == Selection::First);
         }
         let (ts, fmt) = (treq.tile_size, treq.format);
         let (out_dim, buf_bbox) = ((ts as f32 + 2.0 * pq.buffer).round() as u32, web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts));

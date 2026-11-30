@@ -88,7 +88,7 @@ pub(super) fn stac_stats_band_math<A: StacAssetLike>(
 pub(super) async fn render_stac_bbox_opt_with_ortho(
     engine: &TileEngine, cogs: &[Arc<cogzilla_io::OpenedCog>], slot_bands: Option<&[u16]>,
     bbox: [f64; 4], dst_crs: &cogzilla_proj::CrsModel, native_preview: bool,
-    out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, bands: &BandRequest,
+    out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, bands: &RenderStyle,
     resample: ResampleMode, fmt: OutputFormat, nodata: Option<f32>,
     custom_lut: Option<&CustomColormap>, cf: Option<&ColorFormula>,
     return_mask: bool, unscale: bool, ortho: &cogzilla_tiler::ortho::OrthoOptions,

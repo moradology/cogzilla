@@ -10,11 +10,18 @@ pub(super) async fn run_crs_mosaic(
             let full = cog.index.full_res();
             let default_bands = if n_cogs > 1 { n_cogs as u16 } else { full.samples_per_pixel };
             if pq_bands.rescale.len() > 1 && pq_bands.rescale.len() != 3 { pq_bands.rescale.truncate(1); }
-            let bands = build_band_request(&pq_bands, default_bands, full.sample_type)?;
-            Ok((bands.clone(), crate::http::has_embedded_palette(&pq_bands, cog, &bands), crate::http::reads_whole_numbers(pq_bands.unscale, &bands, full.sample_type)))
+            let style = build_render_style(&pq_bands, default_bands, full.sample_type)?;
+            let bands = crate::http::build_band_request_from_style(&style)?;
+            Ok((bands, crate::http::has_embedded_palette(&pq_bands, cog, &style), crate::http::reads_whole_numbers(pq_bands.unscale, &style, full.sample_type)))
         },
-        apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| apply_unscale_cogs(bands, cogs, None),
-        paint_selected: |bands: &BandRequest, sel: &Selected, pixels: usize| Paint::of(bands).map(|p| p.rgba(sel, pixels)),
+        apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| {
+            let mut style = RenderStyle::from(&*bands);
+            apply_unscale_cogs(&mut style, cogs, None);
+            if let Ok(b) = crate::http::build_band_request_from_style(&style) {
+                *bands = b;
+            }
+        },
+        paint_selected: |bands: &BandRequest, sel: &Selected, pixels: usize| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
         resolve_raw_st: |raw_reads: &[SampleType]| match selection {
             Some(Selection::Count) => SampleType::Uint8,
             Some(s) if s.is_dispersion() => SampleType::Float64,

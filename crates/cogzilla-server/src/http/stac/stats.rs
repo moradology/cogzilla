@@ -48,7 +48,7 @@ pub(super) async fn handle_get_statistics(
             (assets, None)
         };
         let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-        let mut bands = build_band_request(&pq_dem, db, widest_sample_type(&assets))?;
+        let mut bands = build_render_style(&pq_dem, db, widest_sample_type(&assets))?;
         if pq_dem.unscale { apply_unscale_cogs(&mut bands, &assets, dem_slots.as_deref()); }
         let (_, full_w, full_h, bbox, _, _, _) = target_grid_asset(&assets, &bands).crs_and_bounds_with_ortho(&engine.tiler, &ortho_def)?;
         let (out_w, out_h) = preview_scaled_dims(full_w, full_h, pq_dem.max_size, pq_dem.width, pq_dem.height);
@@ -100,7 +100,7 @@ async fn handle_get_statistics_multi_epoch(
 
     if is_spatial_alg {
         let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
-        let mut bands = build_band_request(&pq_stac, db, widest_sample_type(&r.assets))?;
+        let mut bands = build_render_style(&pq_stac, db, widest_sample_type(&r.assets))?;
         if pq_stac.unscale { apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref()); }
         let raw = render_stac_raster_bbox_opt_with_ortho(&engine.tiler, &r.assets, r.slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands, pq_stac.resample, OutputFormat::RawF32, pq_stac.nodata, None, None, true, pq_stac.unscale, &ortho_def).await?;
         let val = raw_f32_planes_to_stats_map(&engine.tiler, &raw, (out_w as usize) * (out_h as usize), pq_stac.algorithm.as_deref().unwrap_or("algorithm"), &build_stats_options(&pq_stac, false)?);

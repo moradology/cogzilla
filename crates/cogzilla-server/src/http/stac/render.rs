@@ -4,13 +4,12 @@
 use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
-use cogzilla_tiler::{RenderPlan, RenderStyle as TilerRenderStyle, TilerOutputFormat};
 use cogzilla_tms::GeoBox;
 
 use super::*;
 
 struct PreparedStacStyle {
-    bands: BandRequest,
+    style: RenderStyle,
     fmt: OutputFormat,
     ct: &'static str,
     custom_lut: Option<cogzilla_kernel::CustomColormap>,
@@ -23,12 +22,12 @@ async fn prepare_render_style(
     let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(assets);
-    let mut bands = build_resolved_band_request_for_assets(engine, pq, assets, slot_bands, db, st, fmt, ct).await?;
-    let first_cog = target_grid_asset(assets, &bands).as_cog().map(|c| c.as_ref());
-    let fmt = if auto_fmt { OutputFormat::RawRgba } else { render_output_format(fmt, ct, pq, first_cog, &bands, st, slot_bands.is_none()) };
-    if pq.unscale { apply_unscale_cogs(&mut bands, assets, slot_bands); }
-    let (custom_lut, cf) = (resolve_custom_lut_opt(pq, first_cog, &bands)?, pq.parse_color_formula()?);
-    Ok(PreparedStacStyle { bands, fmt, ct, custom_lut, cf })
+    let mut style = build_resolved_style_for_assets(engine, pq, assets, slot_bands, db, st, fmt, ct).await?;
+    let first_cog = target_grid_asset(assets, &style).as_cog().map(|c| c.as_ref());
+    let fmt = if auto_fmt { OutputFormat::RawRgba } else { render_output_format(fmt, ct, pq, first_cog, &style, st, slot_bands.is_none()) };
+    if pq.unscale { apply_unscale_cogs(&mut style, assets, slot_bands); }
+    let (custom_lut, cf) = (resolve_custom_lut_opt(pq, first_cog, &style)?, pq.parse_color_formula()?);
+    Ok(PreparedStacStyle { style, fmt, ct, custom_lut, cf })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -43,7 +42,7 @@ async fn render_and_finalize(
     let data = if !native_preview && mask.is_none() {
         let geobox = GeoBox::from_bbox(render_bbox, dst_crs.clone(), out_w, out_h)?;
         let plan = RenderPlan {
-            style: TilerRenderStyle::from(&style.bands),
+            style: style.style.clone(),
             format: TilerOutputFormat::Raster(style.fmt),
             resample,
             unscale: pq.unscale,
@@ -58,7 +57,7 @@ async fn render_and_finalize(
     } else {
         render_stac_raster_bbox_opt_with_ortho(
             &engine.tiler, assets, slot_bands, render_bbox, dst_crs, native_preview, out_w, out_h, mask,
-            &style.bands, resample, style.fmt, pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
+            &style.style, resample, style.fmt, pq.nodata, style.custom_lut.as_ref(), style.cf.as_ref(),
             pq.return_mask, pq.unscale, ortho,
         ).await?
     };
@@ -104,7 +103,7 @@ pub(super) async fn handle_preview(
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, stac_prefix, true).await?;
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png").to_string();
     let style = prepare_render_style(engine, &mut pq, &r.assets, r.slot_bands.as_deref(), &ext, auto_fmt).await?;
-    let grid_asset = target_grid_asset(&r.assets, &style.bands);
+    let grid_asset = target_grid_asset(&r.assets, &style.style);
     let bbox = if r.items.len() > 1 {
         compute_epochs_wgs84_bounds(engine, &r.items, Some((&r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode)), &pq).await?
     } else { grid_asset.wgs84_bounds_with_ortho(&engine.tiler, &ortho)? };
@@ -133,7 +132,7 @@ pub(super) async fn handle_bbox(
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png").to_string();
     let style = prepare_render_style(engine, &mut pq, &r.assets, r.slot_bands.as_deref(), &ext, auto_fmt).await?;
     let (dst_crs, out_bbox, epsg) = select_bbox_target(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.dst_crs.clone(), pq.coord_crs_epsg, pq.coord_crs_3857)?;
-    let grid_asset = if explicit_dims.is_none() { target_grid_asset(&r.assets, &style.bands) } else { &r.assets[0] };
+    let grid_asset = if explicit_dims.is_none() { target_grid_asset(&r.assets, &style.style) } else { &r.assets[0] };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &dst_crs, wgs_bbox, out_bbox, effective_bbox_max_size(&pq), pq.width, pq.height, &ortho));
     render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, None, primary_resample(engine, &pq, grid_asset, epsg), &style, &pq, &ortho, auto_fmt, epsg, stac_has_typed_retype, geo_meta).await
 }
@@ -156,7 +155,7 @@ where
     check_epochs_intersect_wgs84(engine, &r.items, &r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode, bbox)?;
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png").to_string();
     let style = prepare_render_style(engine, &mut pq, &r.assets, r.slot_bands.as_deref(), &ext, auto_fmt).await?;
-    let grid_asset = target_grid_asset(&r.assets, &style.bands);
+    let grid_asset = target_grid_asset(&r.assets, &style.style);
     let (dst_crs, out_bbox, out_epsg) = match resolve_bbox_dst_crs(&pq) {
         Some((c, e)) => (c.clone(), reproject_wgs84_bounds(bbox, &c)?, e),
         None => (cogzilla_proj::CrsModel::Geographic, bbox, 4326u16),

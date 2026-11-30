@@ -8,7 +8,8 @@ use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::BboxRenderOutput;
@@ -132,7 +133,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     width: u32,
     height: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -170,13 +171,13 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     }
     if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
         match bands {
-            BandRequest::MultiBand { bands_1based } => {
+            RenderStyle::MultiBand { bands_1based } => {
                 return Err(TilerError::BadRequest(format!(
                     "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
                     bands_1based.len()
                 )));
             }
-            BandRequest::CustomExprMulti { progs } => {
+            RenderStyle::ExprMulti { progs } => {
                 return Err(TilerError::BadRequest(format!(
                     "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
                     progs.len()
@@ -196,9 +197,9 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         let bands_1based: Option<Vec<u16>> = match bands {
-            BandRequest::Single { band_1based, .. } => Some(vec![*band_1based]),
-            BandRequest::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
-            BandRequest::MultiBand { bands_1based } => Some(bands_1based.clone()),
+            RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
+            RenderStyle::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
+            RenderStyle::MultiBand { bands_1based } => Some(bands_1based.clone()),
             _ => None,
         };
         if let Some(b1) = bands_1based {

@@ -10,7 +10,7 @@ pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32
 pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
     cog: Option<&cogzilla_io::OpenedCog>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
     if let Some(ref j) = pq.custom_colormap_json {
         return CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
@@ -29,7 +29,7 @@ pub(super) fn resolve_custom_lut_opt(
 pub(super) fn resolve_custom_lut(
     pq: &ParsedQuery,
     cog: &cogzilla_io::OpenedCog,
-    bands: &BandRequest,
+    bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
     resolve_custom_lut_opt(pq, Some(cog), bands)
 }
@@ -37,12 +37,12 @@ pub(super) fn resolve_custom_lut(
 pub(super) fn has_embedded_palette(
     pq: &ParsedQuery,
     cog: &cogzilla_io::OpenedCog,
-    bands: &BandRequest,
+    bands: &RenderStyle,
 ) -> bool {
     pq.custom_colormap_json.is_none()
         && !pq.colormap_explicit
         && pq.rescale.is_empty()
-        && matches!(bands, BandRequest::Single { .. })
+        && matches!(bands, RenderStyle::SingleBand { .. })
         && cog.index.color_map.is_some()
 }
 

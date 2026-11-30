@@ -1,4 +1,4 @@
-//! Sized tile rendering implementation across all `BandRequest` modes.
+//! Sized tile rendering implementation across all `RenderStyle` modes.
 
 use std::sync::atomic::Ordering;
 
@@ -15,19 +15,16 @@ use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
-use crate::plan::RenderPath;
+use crate::plan::{RenderPath, RenderStyle};
 
 use super::context::band_scale_offset;
-use super::{
-    BandRequest, TileRequest, TilerContext, needs_source_unscale, run_cpu_render,
-    tile_fetch_range_for_plan,
-};
+use super::{TileDispatch, TilerContext, run_cpu_render, tile_fetch_range_for_plan};
 
 impl<S: CogBlockStore> TilerContext<S> {
     pub(super) async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
-        req: &TileRequest,
+        req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, RenderPath), TilerError> {
         let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
@@ -36,7 +33,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
             else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), RenderPath::FusedCpu));
+                return Ok((empty_tile_bytes(N as u32, req.format, req.style.output_bands()), RenderPath::FusedCpu));
             };
             (ifd_idx, plan)
         } else {
@@ -65,7 +62,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 req.tile,
             ) else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), RenderPath::FusedCpu));
+                return Ok((empty_tile_bytes(N as u32, req.format, req.style.output_bands()), RenderPath::FusedCpu));
             };
             (ifd_idx, plan)
         };
@@ -76,15 +73,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            req.bands.halo_out_px_for_pixel_size(tile_pixel_size_m),
+            req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let grid_len = (grid_w * grid_h) as usize;
 
-        match &req.bands {
-            BandRequest::Single {
+        match req.style {
+            RenderStyle::SingleBand {
                 band_1based,
                 rescale,
                 colormap,
@@ -113,7 +110,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .map(|opt| opt.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
                     .collect();
 
-                let apply_unscale = req.unscale && needs_source_unscale(&req.bands, req.format);
+                let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
                 let (sc, off) = if apply_unscale {
                     (
                         cog.index.scales.get(band0 as usize).copied().unwrap_or(1.0),
@@ -158,7 +155,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     render_single_band::<N>(&plan, &src, &style)
                 }).await, RenderPath::FusedCpu))
             }
-            BandRequest::Terrain {
+            RenderStyle::Terrain {
                 band_1based,
                 algorithm,
                 math,
@@ -299,7 +296,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
                 }).await, RenderPath::FusedCpu))
             }
-            BandRequest::Dem {
+            RenderStyle::Dem {
                 band_1based,
                 algorithm,
                 rescale,
@@ -464,7 +461,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                 }).await, RenderPath::FusedCpu))
             }
-            BandRequest::Spectral {
+            RenderStyle::Spectral {
                 expr,
                 bands_1based,
                 rescale,
@@ -598,7 +595,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
             }
-            BandRequest::LuptonRgb {
+            RenderStyle::LuptonRgb {
                 bands_1based,
                 params,
             } => {
@@ -713,7 +710,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
             }
-            BandRequest::SarRgb {
+            RenderStyle::SarRgb {
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -850,7 +847,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
             }
-            BandRequest::Rgb {
+            RenderStyle::Rgb {
                 bands_1based,
                 rescale_min,
                 rescale_max,
@@ -901,7 +898,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .collect();
 
                         let apply_unscale =
-                            req.unscale && needs_source_unscale(&req.bands, req.format);
+                            req.unscale && req.style.needs_source_unscale(req.format);
                         let so = |b: u16| -> (f32, f32) {
                             if apply_unscale {
                                 (
@@ -972,7 +969,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .collect();
 
                         let apply_unscale =
-                            req.unscale && needs_source_unscale(&req.bands, req.format);
+                            req.unscale && req.style.needs_source_unscale(req.format);
                         let so = |b: u16| -> (f32, f32) {
                             if apply_unscale {
                                 (
@@ -1020,13 +1017,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
             }
-            BandRequest::CustomExprRgb { .. }
-            | BandRequest::CustomExprMulti { .. }
-            | BandRequest::Pansharpen { .. }
-            | BandRequest::MultiBand { .. } => Err(TilerError::BadRequest(
-                "multi-band custom expressions and pansharpening are rendered via bbox pipeline".into(),
+            RenderStyle::ExprRgb { .. }
+            | RenderStyle::ExprMulti { .. }
+            | RenderStyle::Pansharpen { .. }
+            | RenderStyle::MultiBand { .. }
+            | RenderStyle::Vector { .. } => Err(TilerError::BadRequest(
+                "multi-band custom expressions, pansharpening, and vector extraction are rendered via bbox/vector pipeline".into(),
             )),
-            BandRequest::CustomExpr {
+            RenderStyle::ExprVm {
                 prog,
                 rescale,
                 colormap,
@@ -1160,7 +1158,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
             }
-            BandRequest::Speckle {
+            RenderStyle::Speckle {
                 bands_1based,
                 algorithm,
                 post,
@@ -1293,7 +1291,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 })
                 .await, RenderPath::FusedCpu))
             }
-            BandRequest::Complex {
+            RenderStyle::Complex {
                 band_1based,
                 mode,
                 rescale,
@@ -1345,7 +1343,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 })
                 .await, RenderPath::FusedCpu))
             }
-            BandRequest::ComplexCoherence {
+            RenderStyle::ComplexCoherence {
                 bands_1based,
                 window,
                 rescale,

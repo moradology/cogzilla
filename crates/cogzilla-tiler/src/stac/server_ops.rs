@@ -14,8 +14,9 @@ use cogzilla_zonal::{
 use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::{render_native_preview_stats, render_wgs84_bbox_stats_with_ortho};
-use crate::cog::{BandRequest, TilerContext};
+use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::helpers::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
@@ -36,15 +37,15 @@ use crate::zarr::{
 };
 use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
 
-pub(crate) fn is_single_band_fast_stats(bands: &BandRequest) -> bool {
+pub(crate) fn is_single_band_fast_stats(bands: &RenderStyle) -> bool {
     bands.output_bands() == 1
         && matches!(
             bands,
-            BandRequest::Single { .. }
-                | BandRequest::Dem { .. }
-                | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral { .. }
-                | BandRequest::Speckle { .. }
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Dem { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
         )
 }
 
@@ -57,7 +58,7 @@ async fn render_expr_f32_plane(
     native_preview: bool,
     out_w: u32,
     out_h: u32,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     nodata: Option<f32>,
     unscale: bool,
@@ -321,7 +322,7 @@ pub async fn eval_compiled_expr_stats_native(
     nodata: Option<f32>,
     unscale: bool,
     stats_opts: &StatsOptions,
-    apply_unscale: impl Fn(&mut BandRequest),
+    apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     let all_cog = assets.iter().all(|a| matches!(a, NativeStacAsset::Cog(_)));
     let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
@@ -329,7 +330,7 @@ pub async fn eval_compiled_expr_stats_native(
     let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let mut map = Map::new();
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let mut bands = BandRequest::CustomExpr {
+        let mut bands = RenderStyle::ExprVm {
             prog,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
@@ -338,7 +339,7 @@ pub async fn eval_compiled_expr_stats_native(
             apply_unscale(&mut bands);
         }
         let stat = if let Some(ref cogs) = cogs_fast {
-            render_native_preview_stats(
+            render_native_preview_stats_style(
                 ctx, cogs, bbox, out_w, out_h, &bands, resample, nodata, unscale, &desc, stats_opts,
             )
             .await?
@@ -362,7 +363,7 @@ pub async fn eval_post_dem_polygon_stats_native(
     assets: &[NativeStacAsset],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
     dem_slots: Option<&[u16]>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     alg_name: &str,
     mask: &PolygonMask,
     poly_bbox: [f64; 4],
@@ -384,7 +385,7 @@ pub async fn eval_post_dem_polygon_stats_native(
         && dem_slots.is_none()
         && is_single_band_fast_stats(bands)
     {
-        let stat = render_wgs84_bbox_stats_with_ortho(
+        let stat = render_wgs84_bbox_stats_style_with_ortho(
             ctx, cogs, poly_bbox, out_w, out_h, Some(mask), bands, resample, nodata, unscale,
             alg_name, stats_opts, ortho,
         )
@@ -423,7 +424,7 @@ pub async fn eval_post_expr_polygon_stats_native(
     unscale: bool,
     stats_opts: &StatsOptions,
     ortho: &OrthoOptions,
-    apply_unscale: impl Fn(&mut BandRequest),
+    apply_unscale: impl Fn(&mut RenderStyle),
 ) -> Result<Value, TilerError> {
     if mask.is_empty() {
         return Ok(empty_expr_stats_map(&compiled, stats_opts));
@@ -489,7 +490,7 @@ pub async fn eval_post_expr_polygon_stats_native(
     let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let mut rendered = Vec::with_capacity(compiled.len());
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-        let mut bands = BandRequest::CustomExpr {
+        let mut bands = RenderStyle::ExprVm {
             prog,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,

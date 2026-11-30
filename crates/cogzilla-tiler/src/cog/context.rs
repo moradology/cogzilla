@@ -19,8 +19,10 @@ use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
 use cogzilla_io::SyncMap;
 
+use crate::plan::RenderStyle;
+
 use super::{
-    BandRequest, CatalogCaches, EngineStats, TileRequest, TilerContext,
+    BandRequest, CatalogCaches, EngineStats, TileDispatch, TileRequest, TilerContext,
     block_in_place_if_multithread, tile_fetch_range_for_plan,
 };
 
@@ -356,14 +358,23 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
-        Ok(self.render_tile_with_ortho_and_path(cog, req, ortho).await?.0)
+        let style = RenderStyle::from(&req.bands);
+        let dispatch = TileDispatch {
+            tile: req.tile,
+            tile_size: req.tile_size,
+            style: &style,
+            resample: req.resample,
+            format: req.format,
+            unscale: req.unscale,
+        };
+        Ok(self.render_tile_style_with_ortho_and_path(cog, dispatch, ortho).await?.0)
     }
 
-    /// Render a single XYZ tile and report the exact [`crate::plan::RenderPath`] executed.
-    pub(crate) async fn render_tile_with_ortho_and_path(
+    /// Render a single XYZ tile directly from [`TileDispatch`] and report the exact [`crate::plan::RenderPath`] executed.
+    pub(crate) async fn render_tile_style_with_ortho_and_path(
         &self,
         cog: &OpenedCog,
-        req: &TileRequest,
+        req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
         use crate::plan::RenderPath;
@@ -373,10 +384,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             && matches!(req.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
             && cog.index.full_res().sample_type.needs_f64()
         {
-            let bands_1based: Option<Vec<u16>> = match &req.bands {
-                BandRequest::Single { band_1based, .. } => Some(vec![*band_1based]),
-                BandRequest::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
-                BandRequest::MultiBand { bands_1based } => Some(bands_1based.clone()),
+            let bands_1based: Option<Vec<u16>> = match req.style {
+                RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
+                RenderStyle::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
+                RenderStyle::MultiBand { bands_1based } => Some(bands_1based.clone()),
                 _ => None,
             };
             if let Some(b1) = bands_1based {
@@ -411,11 +422,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .is_some()
         };
         if req.format == OutputFormat::Npy {
-            let mut raw_req = req.clone();
+            let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
             let (raw, path) = match raw_req.tile_size {
-                256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &raw_req, ortho)).await?,
-                512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &raw_req, ortho)).await?,
+                256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, raw_req, ortho)).await?,
+                512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, raw_req, ortho)).await?,
                 other => {
                     return Err(TilerError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -424,14 +435,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             let continuous_alpha = if has_alpha_channel {
                 match req.tile_size {
-                    256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
-                    512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
+                    256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
+                    512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
                     _ => None,
                 }
             } else {
                 None
             };
-            let nb = req.bands.output_bands();
+            let nb = req.style.output_bands();
             return Ok((
                 cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                     raw,
@@ -451,8 +462,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             )
         {
             let continuous_alpha = match req.tile_size {
-                256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
-                512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
+                256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
+                512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
                 other => {
                     return Err(TilerError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -460,11 +471,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             };
             if let Some(alpha) = continuous_alpha {
-                let mut rgba_req = req.clone();
+                let mut rgba_req = req;
                 rgba_req.format = OutputFormat::RawRgba;
                 let (raw, path) = match rgba_req.tile_size {
-                    256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &rgba_req, ortho)).await?,
-                    512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &rgba_req, ortho)).await?,
+                    256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, rgba_req, ortho)).await?,
+                    512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, rgba_req, ortho)).await?,
                     _ => unreachable!(),
                 };
                 let mut rgba = raw.to_vec();
@@ -563,11 +574,12 @@ impl<S: CogBlockStore> TilerContext<S> {
     pub(super) async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
-        req: &TileRequest,
+        tile: cogzilla_proj::TileCoord,
+        resample: ResampleMode,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Option<Vec<f32>>, TilerError> {
         let Some((_crs, ifd_idx, plan)) =
-            self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+            self.build_tile_plan_with_ortho::<N>(cog, tile, ortho).await?
         else {
             return Ok(None);
         };
@@ -577,7 +589,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         else {
             return Ok(None);
         };
-        let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, req.resample, 0, ifd);
+        let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let fetch_band = match ifd.planar_config {
@@ -619,7 +631,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             rescale_min: 0.0,
             rescale_max: 255.0,
             colormap: ColormapName::Grayscale,
-            resample: req.resample,
+            resample,
             format: OutputFormat::RawF32,
         };
         let raw = render_single_band::<N>(&plan, &alpha_src, &style);

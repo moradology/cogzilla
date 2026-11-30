@@ -4,7 +4,7 @@
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::OutputFormat;
 
-use crate::BandRequest;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
@@ -240,13 +240,13 @@ pub fn parse_pixel_selection(name: &str) -> Option<Selection> {
 /// are cast back to; only then does the cast lose anything.
 pub fn reads_whole_numbers(
     unscale: bool,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     sample_type: cogzilla_raster::SampleType,
 ) -> bool {
     !unscale
         && matches!(
             bands,
-            BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+            RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
         )
         && !matches!(
             sample_type,

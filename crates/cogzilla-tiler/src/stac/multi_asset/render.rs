@@ -12,7 +12,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext, needs_source_unscale};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::stac::assets::StacRasterAsset;
@@ -40,7 +41,7 @@ pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
     width: u32,
     height: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -68,7 +69,7 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -104,7 +105,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -162,7 +163,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
 
     let needed = collect_needed_bands(bands, assets.len() as u16)?;
 
-    if let BandRequest::Pansharpen {
+    if let RenderStyle::Pansharpen {
         bands_1based, band_count, params, ms_resample, rescale_min, rescale_max,
     } = bands
     {
@@ -179,15 +180,15 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     }
 
     let sub_unscale = unscale
-        && (needs_source_unscale(bands, format)
+        && (bands.needs_source_unscale(format)
             || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
     let mut planes: Vec<(u16, Vec<f32>)> = Vec::with_capacity(needed.len());
     let slot_complex_mode = match bands {
-        BandRequest::Complex { mode, .. } => Some(*mode),
+        RenderStyle::Complex { mode, .. } => Some(*mode),
         _ => None,
     };
     let speckle_cfg = match bands {
-        BandRequest::Speckle { algorithm, post, .. } => {
+        RenderStyle::Speckle { algorithm, post, .. } => {
             let filter_alg = if post.is_some() && algorithm.to_db() {
                 algorithm.with_to_db(false)
             } else {
@@ -198,7 +199,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         _ => None,
     };
     let dem_halo = match bands {
-        BandRequest::Dem { algorithm, .. } => {
+        RenderStyle::Dem { algorithm, .. } => {
             let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
             let resolved = algorithm.resolve_for_pixel_size(step_x);
             Some((resolved, resolved.halo_pixels().max(1) as usize))
@@ -206,9 +207,9 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         _ => None,
     };
     let expr_halo = match bands {
-        BandRequest::CustomExpr { .. }
-        | BandRequest::CustomExprRgb { .. }
-        | BandRequest::CustomExprMulti { .. } => bands.halo_out_px(),
+        RenderStyle::ExprVm { .. }
+        | RenderStyle::ExprRgb { .. }
+        | RenderStyle::ExprMulti { .. } => bands.halo_out_px(),
         _ => 0,
     };
     let spatial_halo = speckle_cfg.map_or(expr_halo, |(h, _)| h);
@@ -217,7 +218,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
 
-    if let BandRequest::ComplexCoherence { bands_1based, window, .. } = bands {
+    if let RenderStyle::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
         let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, halo);
         let mut comp_pairs = Vec::with_capacity(2);
@@ -277,7 +278,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
 
     let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
     let mut single_cog_masks: Vec<(usize, Vec<bool>)> = Vec::new();
-    let mask_band = BandRequest::CustomExpr {
+    let mask_band = RenderStyle::ExprVm {
         prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
@@ -286,9 +287,9 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     let mut expr_rgb_masks: [Option<Vec<bool>>; 3] = [None, None, None];
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
     let expr_progs: &[ExprProgram] = match bands {
-        BandRequest::CustomExpr { prog, .. } => std::slice::from_ref(prog),
-        BandRequest::CustomExprRgb { progs, .. } => progs.as_slice(),
-        BandRequest::CustomExprMulti { progs } => progs.as_slice(),
+        RenderStyle::ExprVm { prog, .. } => std::slice::from_ref(prog),
+        RenderStyle::ExprRgb { progs, .. } => progs.as_slice(),
+        RenderStyle::ExprMulti { progs } => progs.as_slice(),
         _ => &[],
     };
     if !expr_progs.is_empty() {
@@ -307,13 +308,13 @@ pub async fn render_mixed_raster_bbox_with_ortho<
             }
         }
         match bands {
-            BandRequest::CustomExpr { .. } => expr_valid_mask = resolved.into_iter().next().flatten(),
-            BandRequest::CustomExprRgb { .. } => {
+            RenderStyle::ExprVm { .. } => expr_valid_mask = resolved.into_iter().next().flatten(),
+            RenderStyle::ExprRgb { .. } => {
                 for (dst, src) in expr_rgb_masks.iter_mut().zip(resolved) {
                     *dst = src;
                 }
             }
-            BandRequest::CustomExprMulti { .. } => expr_multi_masks = resolved,
+            RenderStyle::ExprMulti { .. } => expr_multi_masks = resolved,
             _ => {}
         }
     }
@@ -329,7 +330,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     );
 
     let terrain_math: Option<Vec<f32>> = match bands {
-        BandRequest::Terrain { math: Some(prog), .. } => {
+        RenderStyle::Terrain { math: Some(prog), .. } => {
             let inputs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
             let mut vals = vec![0.0f32; inputs.len()];
             Some(
@@ -351,7 +352,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     };
 
     let speckle_outputs: Option<Vec<Vec<f32>>> = match bands {
-        BandRequest::Speckle { bands_1based, post, .. } => {
+        RenderStyle::Speckle { bands_1based, post, .. } => {
             let input_planes: Vec<Vec<f32>> =
                 bands_1based.iter().map(|&b1| get_plane(b1).to_vec()).collect();
             Some(match post {
@@ -359,7 +360,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                 None => input_planes,
             })
         }
-        BandRequest::ComplexCoherence { .. } => Some(vec![get_plane(0).to_vec()]),
+        RenderStyle::ComplexCoherence { .. } => Some(vec![get_plane(0).to_vec()]),
         _ => None,
     };
 
@@ -388,9 +389,9 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                         prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
                     }
                     let valid_mask = match bands {
-                        BandRequest::CustomExpr { .. } => expr_valid_mask.as_deref(),
-                        BandRequest::CustomExprRgb { .. } => expr_rgb_masks[i].as_deref(),
-                        BandRequest::CustomExprMulti { .. } => {
+                        RenderStyle::ExprVm { .. } => expr_valid_mask.as_deref(),
+                        RenderStyle::ExprRgb { .. } => expr_rgb_masks[i].as_deref(),
+                        RenderStyle::ExprMulti { .. } => {
                             expr_multi_masks.get(i).and_then(|m| m.as_deref())
                         }
                         _ => None,

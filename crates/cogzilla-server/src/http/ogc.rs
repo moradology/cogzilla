@@ -39,14 +39,14 @@ pub(super) fn effective_bbox_max_size(pq: &ParsedQuery) -> u32 {
 }
 
 pub(super) fn maybe_upgrade_multiband_default(
-    bands: BandRequest,
+    style: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
     default_bands: u16,
-) -> BandRequest {
+) -> RenderStyle {
     core_ogc::maybe_upgrade_multiband_default(
-        bands,
+        style,
         fmt,
         ct,
         pq.bidx.is_empty(),
@@ -61,14 +61,14 @@ pub(super) fn maybe_upgrade_multiband_default(
 }
 
 pub(super) fn keep_algorithm_bands(
-    bands: BandRequest,
+    style: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
     default_bands: u16,
-) -> BandRequest {
+) -> RenderStyle {
     core_ogc::keep_algorithm_bands(
-        bands,
+        style,
         fmt,
         ct,
         &pq.bidx,
@@ -81,7 +81,7 @@ pub(super) fn keep_algorithm_bands(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn build_resolved_band_request_for_output(
+pub(super) async fn build_resolved_style_for_output(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
     cogs: &[Arc<cogzilla_io::OpenedCog>],
@@ -90,12 +90,12 @@ pub(super) async fn build_resolved_band_request_for_output(
     sample_type: cogzilla_raster::SampleType,
     fmt: OutputFormat,
     ct: &str,
-) -> Result<BandRequest, EngineError> {
+) -> Result<RenderStyle, EngineError> {
     let _ = crate::stats::auto_rescale::resolve_cog_rescale(
         engine, pq, cogs, slot_bands, default_bands, sample_type, fmt, ct,
     )
     .await?;
-    build_band_request_for_output(pq, default_bands, sample_type, fmt, ct)
+    build_style_for_output(pq, default_bands, sample_type, fmt, ct)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -111,7 +111,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     sample_type: cogzilla_raster::SampleType,
     tms_id: &str,
     typed_arrays: bool,
-) -> Result<(TileRequest, &'static str, Option<String>), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str, Option<String>), EngineError> {
     let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
     let (format, content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
     let source_cog = cogs.first().map(Arc::as_ref);
@@ -147,16 +147,16 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     Ok((treq, ct, etag_extra))
 }
 
-pub(super) fn build_band_request_for_output(
+pub(super) fn build_style_for_output(
     pq: &ParsedQuery,
     default_bands: u16,
     sample_type: cogzilla_raster::SampleType,
     fmt: OutputFormat,
     ct: &str,
-) -> Result<BandRequest, EngineError> {
-    let bands = build_band_request(pq, default_bands, sample_type)?;
-    let bands = maybe_upgrade_multiband_default(bands, fmt, ct, pq, default_bands);
-    Ok(keep_algorithm_bands(bands, fmt, ct, pq, default_bands))
+) -> Result<RenderStyle, EngineError> {
+    let style = build_render_style(pq, default_bands, sample_type)?;
+    let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
+    Ok(keep_algorithm_bands(style, fmt, ct, pq, default_bands))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,7 +170,7 @@ pub(super) fn build_tile_request(
     sample_type: cogzilla_raster::SampleType,
     is_crs84: bool,
     source_cog: Option<&cogzilla_io::OpenedCog>,
-) -> Result<(TileRequest, &'static str), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
     let tms_id = if is_crs84 {
         "WorldCRS84Quad"
     } else {
@@ -202,7 +202,7 @@ pub(super) fn build_tile_request_for_tms(
     tms_id: &str,
     source_cog: Option<&cogzilla_io::OpenedCog>,
     typed_arrays: bool,
-) -> Result<(TileRequest, &'static str), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
     let view = core_ogc::TileQueryView {
         band_query: to_band_query(pq),
         format_param: pq.format_param.as_deref(),

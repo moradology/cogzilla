@@ -9,18 +9,19 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::DemAlgorithm;
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::render_bbox_impl_with_ortho;
+use crate::bbox::render_bbox_style_impl_with_ortho;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 use crate::multi_cog::cogs_share_base_grid;
 use crate::ortho::OrthoOptions;
 use crate::stac::assets::StacRasterAsset;
 
 use super::{apply_bool_mask_nan, slot_band_at};
 
-/// When all assets are COGs and `bands` is `BandRequest::Dem`, delegate directly to
-/// [`render_bbox_impl_with_ortho`] after validating and remapping band indices.
+/// When all assets are COGs and `bands` is `RenderStyle::Dem`, delegate directly to
+/// [`render_bbox_style_impl_with_ortho`] after validating and remapping band indices.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
@@ -31,7 +32,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
     w: usize,
     h: usize,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f32>,
@@ -46,7 +47,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
     if !all_cogs {
         return Ok(None);
     }
-    let BandRequest::Dem {
+    let RenderStyle::Dem {
         band_1based,
         algorithm,
         rescale,
@@ -73,7 +74,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
     let (read_cogs, single_dem) = match math {
         None => (
             vec![cogs[(*band_1based - 1) as usize].clone()],
-            BandRequest::Dem {
+            RenderStyle::Dem {
                 band_1based: slot_band(*band_1based),
                 algorithm: *algorithm,
                 rescale: *rescale,
@@ -120,7 +121,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
             };
             (
                 read_cogs,
-                BandRequest::Dem {
+                RenderStyle::Dem {
                     band_1based: 1,
                     algorithm: *algorithm,
                     rescale: *rescale,
@@ -130,7 +131,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
             )
         }
     };
-    let bytes = Box::pin(render_bbox_impl_with_ortho(
+    let bytes = Box::pin(render_bbox_style_impl_with_ortho(
         ctx,
         &read_cogs,
         bbox,
@@ -154,10 +155,10 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
 }
 
 /// Evaluate DEM algorithms directly over halo-padded sampled planes (used when Zarr assets
-/// participate in `BandRequest::Dem`).
+/// participate in `RenderStyle::Dem`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_dem_planes<'a>(
-    bands: &BandRequest,
+    bands: &RenderStyle,
     get_plane: &dyn Fn(u16) -> &'a [f32],
     dem_halo: Option<(DemAlgorithm, usize)>,
     dem_poly_keep: Option<&[bool]>,
@@ -167,7 +168,7 @@ pub(super) fn eval_dem_planes<'a>(
     h: usize,
     custom_lut: Option<&CustomColormap>,
 ) -> (Option<Vec<f32>>, Option<Vec<u8>>) {
-    let BandRequest::Dem {
+    let RenderStyle::Dem {
         band_1based,
         algorithm,
         rescale,

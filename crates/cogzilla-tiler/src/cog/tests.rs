@@ -64,73 +64,75 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     let ifd_jpeg = make_aligned_ifd(tile, Compression::Jpeg, 256, 4, 4);
     let ifd_webp = make_aligned_ifd(tile, Compression::Webp, 256, 4, 4);
 
-    let rgb_id = BandRequest::Rgb {
+    let rgb_id = crate::plan::RenderStyle::Rgb {
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
     };
 
-    let req_jpeg = TileRequest {
+    let req_jpeg = TileDispatch {
         tile,
         tile_size: 256,
-        bands: rgb_id.clone(),
+        style: &rgb_id,
         resample: ResampleMode::Bilinear,
         format: OutputFormat::Jpeg { quality: 85 },
         unscale: false,
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, &req_jpeg),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_jpeg),
         Some((1, 1))
     );
 
-    let req_webp = TileRequest {
+    let req_webp = TileDispatch {
         tile,
         tile_size: 256,
-        bands: rgb_id.clone(),
+        style: &rgb_id,
         resample: ResampleMode::Bilinear,
         format: OutputFormat::Webp { quality: Some(85.0) },
         unscale: false,
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_webp, None, &req_webp),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_webp, None, req_webp),
         Some((1, 1))
     );
 
     // Reject mismatched format (PNG requested on JPEG COG)
-    let req_png = TileRequest {
+    let req_png = TileDispatch {
         format: OutputFormat::Png,
-        ..req_jpeg.clone()
+        ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, &req_png),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_png),
         None
     );
 
     // Reject rescaled request
-    let req_rescaled = TileRequest {
-        bands: BandRequest::Rgb {
-            bands_1based: [1, 2, 3],
-            rescale_min: [10.0, 10.0, 10.0],
-            rescale_max: [200.0, 200.0, 200.0],
-        },
-        ..req_jpeg.clone()
+    let rescaled_style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [10.0, 10.0, 10.0],
+        rescale_max: [200.0, 200.0, 200.0],
+    };
+    let req_rescaled = TileDispatch {
+        style: &rescaled_style,
+        ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, &req_rescaled),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_rescaled),
         None
     );
 
     // Reject band-swapped request
-    let req_swap = TileRequest {
-        bands: BandRequest::Rgb {
-            bands_1based: [3, 2, 1],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [255.0, 255.0, 255.0],
-        },
-        ..req_jpeg.clone()
+    let swap_style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [3, 2, 1],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+    };
+    let req_swap = TileDispatch {
+        style: &swap_style,
+        ..req_jpeg
     };
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, &req_swap),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, req_swap),
         None
     );
 
@@ -139,7 +141,7 @@ fn zero_decode_passthrough_matches_aligned_jpeg_and_webp_and_rejects_transforms(
     ifd_shifted.pixel_to_crs.c += ifd_shifted.pixel_to_crs.a * 128.0;
     ifd_shifted.crs_to_pixel = ifd_shifted.pixel_to_crs.invert().unwrap();
     assert_eq!(
-        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_shifted, None, &req_jpeg),
+        aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_shifted, None, req_jpeg),
         None
     );
 
@@ -200,22 +202,24 @@ async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
     let cog = OpenedCog::from_index(999_999, "mem://passthrough.tif", index);
 
     let engine = TilerContext::new(store, 16 * 1024 * 1024);
-    let req = TileRequest {
+    let style = crate::plan::RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0, 0.0, 0.0],
+        rescale_max: [255.0, 255.0, 255.0],
+    };
+    let req = TileDispatch {
         tile,
         tile_size: 256,
-        bands: BandRequest::Rgb {
-            bands_1based: [1, 2, 3],
-            rescale_min: [0.0, 0.0, 0.0],
-            rescale_max: [255.0, 255.0, 255.0],
-        },
+        style: &style,
         resample: ResampleMode::Bilinear,
         format: OutputFormat::Jpeg { quality: 85 },
         unscale: false,
     };
-    let out = engine
-        .render_tile_with_ortho(&cog, &req, &crate::ortho::OrthoOptions::default())
+    let (out, path) = engine
+        .render_tile_style_with_ortho_and_path(&cog, req, &crate::ortho::OrthoOptions::default())
         .await
         .unwrap();
+    assert_eq!(path, crate::plan::RenderPath::Passthrough);
     let _ = std::fs::remove_file(&tmp_path);
 
     assert_eq!(out.as_ref(), payload);
@@ -275,7 +279,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
 fn value_bands_covers_custom_expr_and_terrain() {
     let p = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
     assert_eq!(
-        BandRequest::CustomExprRgb {
+        crate::plan::RenderStyle::ExprRgb {
             progs: [p.clone(), p.clone(), p.clone()],
             rescale_min: [0.0; 3],
             rescale_max: [1.0; 3],
@@ -284,14 +288,14 @@ fn value_bands_covers_custom_expr_and_terrain() {
         3
     );
     assert_eq!(
-        BandRequest::CustomExprMulti {
+        crate::plan::RenderStyle::ExprMulti {
             progs: vec![p.clone(), p.clone(), p.clone(), p.clone()],
         }
         .output_bands(),
         4
     );
     assert_eq!(
-        BandRequest::Terrain {
+        crate::plan::RenderStyle::Terrain {
             band_1based: 1,
             algorithm: cogzilla_kernel::DemAlgorithm::Terrarium,
             math: None,
@@ -300,14 +304,14 @@ fn value_bands_covers_custom_expr_and_terrain() {
         3
     );
     assert_eq!(
-        BandRequest::MultiBand {
+        crate::plan::RenderStyle::MultiBand {
             bands_1based: vec![1, 2],
         }
         .output_bands(),
         2
     );
     assert_eq!(
-        BandRequest::Single {
+        crate::plan::RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,

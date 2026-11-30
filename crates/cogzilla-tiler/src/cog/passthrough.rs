@@ -11,8 +11,9 @@ use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
-use super::{BandRequest, TileRequest, TilerContext};
+use super::{TileDispatch, TilerContext};
 
 impl<S: CogBlockStore> TilerContext<S> {
     pub(super) async fn try_zero_decode_passthrough<const N: usize>(
@@ -21,7 +22,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         crs: &CrsModel,
         ifd_idx: usize,
         ifd: &IfdMeta,
-        req: &TileRequest,
+        req: TileDispatch<'_>,
     ) -> Result<Option<Bytes>, TilerError> {
         let Some((tx, ty)) =
             aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
@@ -69,7 +70,7 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
     crs: &CrsModel,
     ifd: &IfdMeta,
     nodata: Option<f32>,
-    req: &TileRequest,
+    req: TileDispatch<'_>,
 ) -> Option<(u32, u32)> {
     if !matches!(crs, CrsModel::Epsg3857) || req.unscale {
         return None;
@@ -100,8 +101,8 @@ pub(super) fn aligned_passthrough_tile_coord<const N: usize>(
         return None;
     }
 
-    match &req.bands {
-        BandRequest::Rgb {
+    match req.style {
+        RenderStyle::Rgb {
             bands_1based: [1, 2, 3],
             rescale_min,
             rescale_max,
