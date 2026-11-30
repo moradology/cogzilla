@@ -5,10 +5,12 @@
 pub mod cache;
 pub mod grid;
 pub mod metadata;
+pub mod ops;
 pub mod render;
 pub mod store_adapter;
 pub mod tile;
 pub mod timeseries;
+pub mod timeseries_exec;
 pub mod zonal;
 
 use std::collections::BTreeMap;
@@ -78,18 +80,32 @@ pub use self::store_adapter::{
 };
 pub use self::metadata::{
     build_zarr_bounds_json, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
-    build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
+    build_zarr_info_geojson, build_zarr_info_json, build_zarr_tilejson, build_zarr_tileset_json,
+    build_zarr_tileset_list_json, build_zarr_validate_json, build_zarr_wmts_xml,
     resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+};
+pub use self::ops::{
+    OwnedSelectedVariable, ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
+    eval_scalar_plane_expr_f64, format_zarr_metrics_prometheus, format_zarr_stats_json,
+    parse_lon_lat_pair, render_zarr_tile_raster_bytes, reproject_bbox_between_crs,
+    reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
+    resolve_zarr_feature_bounds, resolve_zarr_profile_target, validate_point_query_spec,
+    wrap_feature_statistics, zarr_bbox_to_wgs84,
 };
 pub use self::tile::{
     compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
-    extract_zarr_contours_bytes, query_zarr_point_single, render_zarr_tile_fast_256,
+    extract_zarr_contours_bytes, parse_dims_ext, query_zarr_point_single,
+    render_zarr_contours_full, render_zarr_tile_fast_256, split_bbox_ext,
 };
 pub use self::timeseries::{
     PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, TimeseriesPointSeries,
     TimeseriesPointsOutput, TimeseriesZonesOutput, build_timeseries_plan, eval_zone_slice_stats,
     f64_to_json, is_points_geojson, prepare_feature_slots, prepare_mask_slots, slice_time_label,
     timeseries_at_points, timeseries_over_zones,
+};
+pub use self::timeseries_exec::{
+    TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
+    run_zones_timeseries,
 };
 pub use self::zonal::{
     PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot, compute_zarr_mask_stats,

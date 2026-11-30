@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! Unit tests for virtual Zarr, Kerchunk JSON, and Kerchunk Parquet HTTP serving.
 
 use super::*;
