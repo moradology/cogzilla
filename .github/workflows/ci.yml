@@ -178,6 +178,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Check crate boundaries and ratchets
+        run: python3 scripts/check_crate_boundaries.py
       - uses: Swatinem/rust-cache@v2
       # Deny clippy warnings across the workspace. Allow `chunks_exact_to_as_chunks`
       # (added in Rust 1.100) here rather than Cargo.toml so older local toolchains

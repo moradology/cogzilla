@@ -1,0 +1,160 @@
+{
+  "_notes": [
+    "Workspace crate dependency allow-list and architectural boundary ratchets (issue #1013).",
+    "Removing an edge from Cargo.toml is always allowed and encouraged; adding any workspace-internal",
+    "normal dependency edge not listed in `allowed_edges` fails CI so it is explicitly reviewed.",
+    "`cogzilla-tiff -> cogzilla-codec` is pre-allowed as the target edge for #1010.",
+    "Ratchets may only stay equal or decrease; exceeding a ratchet fails CI."
+  ],
+  "allowed_edges": {
+    "cogmark": [
+      "cogzilla-codec",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-server",
+      "cogzilla-tiff",
+      "cogzilla-tiler",
+      "cogzilla-tms"
+    ],
+    "cogzilla-catalog": [
+      "cogzilla-codec",
+      "cogzilla-io",
+      "cogzilla-parquet",
+      "cogzilla-proj",
+      "cogzilla-raster"
+    ],
+    "cogzilla-codec": [
+      "cogzilla-raster",
+      "cogzilla-tiff"
+    ],
+    "cogzilla-gpu": [
+      "cogzilla-raster"
+    ],
+    "cogzilla-io": [
+      "cogzilla-codec",
+      "cogzilla-parquet",
+      "cogzilla-raster",
+      "cogzilla-tiff"
+    ],
+    "cogzilla-kernel": [
+      "cogzilla-codec",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiff"
+    ],
+    "cogzilla-lambda": [
+      "cogzilla-server"
+    ],
+    "cogzilla-ml": [
+      "cogzilla-catalog",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-parquet",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiler",
+      "cogzilla-tms",
+      "cogzilla-zonal"
+    ],
+    "cogzilla-parquet": [
+      "cogzilla-codec"
+    ],
+    "cogzilla-pgstac": [
+      "cogzilla-catalog",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tms"
+    ],
+    "cogzilla-pmtiles": [
+      "cogzilla-codec",
+      "cogzilla-proj"
+    ],
+    "cogzilla-proj": [
+      "cogzilla-raster",
+      "cogzilla-tiff"
+    ],
+    "cogzilla-py": [
+      "cogzilla-catalog",
+      "cogzilla-codec",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiler",
+      "cogzilla-tms",
+      "cogzilla-zonal"
+    ],
+    "cogzilla-raster": [],
+    "cogzilla-server": [
+      "cogzilla-catalog",
+      "cogzilla-codec",
+      "cogzilla-gpu",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-pgstac",
+      "cogzilla-pmtiles",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiff",
+      "cogzilla-tiler",
+      "cogzilla-tms",
+      "cogzilla-zarr",
+      "cogzilla-zonal"
+    ],
+    "cogzilla-tiff": [
+      "cogzilla-codec",
+      "cogzilla-raster"
+    ],
+    "cogzilla-tiler": [
+      "cogzilla-catalog",
+      "cogzilla-codec",
+      "cogzilla-gpu",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-parquet",
+      "cogzilla-pmtiles",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiff",
+      "cogzilla-tms",
+      "cogzilla-zarr",
+      "cogzilla-zonal"
+    ],
+    "cogzilla-tms": [
+      "cogzilla-proj",
+      "cogzilla-raster"
+    ],
+    "cogzilla-wasm": [
+      "cogzilla-catalog",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-proj",
+      "cogzilla-tiler",
+      "cogzilla-tms",
+      "cogzilla-zarr"
+    ],
+    "cogzilla-zarr": [
+      "cogzilla-codec",
+      "cogzilla-kernel",
+      "cogzilla-parquet",
+      "cogzilla-proj",
+      "cogzilla-raster"
+    ],
+    "cogzilla-zonal": [
+      "cogzilla-codec",
+      "cogzilla-io",
+      "cogzilla-kernel",
+      "cogzilla-proj",
+      "cogzilla-raster",
+      "cogzilla-tiff",
+      "cogzilla-zarr"
+    ]
+  },
+  "ratchets": {
+    "cogstore_in_non_io_signatures": 96,
+    "url_vocab_in_lib_signatures": 44,
+    "frontend_direct_lower_crate_deps": 35
+  }
+}
