@@ -14,7 +14,7 @@ use cogzilla_tiler::profile::{
 use serde_json::Value;
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::point_batch::{
+use cogzilla_tiler::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd,
 };
 use crate::stats::query_point;
@@ -279,8 +279,7 @@ async fn sample_temporal_mosaic_matrix(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(
-                engine,
+            let mat = sample_cog_points_at_ifd(&engine.tiler,
                 &cog,
                 ifd_idx,
                 &sub_pts,

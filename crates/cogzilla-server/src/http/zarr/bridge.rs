@@ -51,7 +51,7 @@ pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
     cogzilla_tiler::zarr::build_zarr_asset_info_value(z)
 }
 
-pub(crate) fn zarr_zoom_range(tms: &crate::tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
+pub(crate) fn zarr_zoom_range(tms: &cogzilla_tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
     cogzilla_tiler::zarr::zarr_zoom_range(tms, z)
 }
 

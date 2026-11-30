@@ -21,8 +21,8 @@ use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::point_batch::{PointResample, normalize_batch_coords};
-use crate::zonal::StreamingZonalAcc;
+use cogzilla_tiler::point_batch::{PointResample, normalize_batch_coords};
+use cogzilla_zonal::StreamingZonalAcc;
 
 use super::query::{ZarrQuery, open_store_and_hierarchy, resolve_temporal_axis_and_slices};
 use super::{

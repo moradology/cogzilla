@@ -230,13 +230,13 @@ pub(super) async fn part_image_of(
                 "dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into(),
             ));
         }
-        if arbitrary_crs && !TileEngine::on_one_grid(&first) {
+        if arbitrary_crs && !cogzilla_tiler::mosaic::on_one_grid(&first) {
             return Err(EngineError::BadRequest(format!(
                 "multi-asset scenes on different grids are not supported with dst_crs 'epsg:{drawn_epsg}'"
             )));
         }
         let renderer_in_mercator = mercator && mask.is_none() && !planes_needed && (pq.algorithm.is_some() || !planes_can || alpha);
-        if !arbitrary_crs && ((mercator && !renderer_in_mercator) || planes_needed || !TileEngine::on_one_grid(&first) || (planes_preferred && !alpha)) {
+        if !arbitrary_crs && ((mercator && !renderer_in_mercator) || planes_needed || !cogzilla_tiler::mosaic::on_one_grid(&first) || (planes_preferred && !alpha)) {
             if pq.algorithm.is_some() {
                 return Err(EngineError::BadRequest(
                     "`algorithm` is not supported with these assets and options yet".into(),
@@ -356,7 +356,7 @@ pub(super) async fn part_image_of(
                 && !matches!(bands, BandRequest::Dem { algorithm, .. } if algorithm.is_colorized_rgba());
             if let Some(method) = query.selection.or((exact || raw_npy).then_some(Selection::First)) {
                 // The scene's values rather than its colours; only `first` stops early.
-                let count = TileEngine::value_bands(&bands);
+                let count = cogzilla_tiler::mosaic::value_bands(&bands);
                 if n == 0 {
                     let paint = if raw_npy {
                         None
@@ -380,8 +380,7 @@ pub(super) async fn part_image_of(
                         count,
                     ));
                 }
-                let values = render_crs_bbox(
-                    engine,
+                let values = render_crs_bbox(&engine.tiler,
                     &cogs,
                     bbox,
                     &drawn_in,
@@ -411,8 +410,7 @@ pub(super) async fn part_image_of(
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
-            let rgba = render_crs_bbox(
-                engine,
+            let rgba = render_crs_bbox(&engine.tiler,
                 &cogs,
                 bbox,
                 &drawn_in,

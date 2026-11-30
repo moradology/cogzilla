@@ -212,7 +212,7 @@ pub(super) fn tileset(
     tms: &str,
     pairs: &[(String, String)],
 ) -> Resp {
-    let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+    let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
         return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet");
     };
     let (minzoom, maxzoom, bounds) = match mosaic_extent(metadata, pairs) {
@@ -277,9 +277,9 @@ pub(super) fn tilesets(ctx: &Ctx<'_>, base: &str, metadata: &Value, pairs: &[(St
     let host = ctx.host;
     let qs = encoded_query(pairs);
     let with_qs = |url: String| if qs.is_empty() { url } else { format!("{url}?{qs}") };
-    let ordered = crate::tms::lookup_tms("WebMercatorQuad")
+    let ordered = cogzilla_tms::lookup_tms("WebMercatorQuad")
         .into_iter()
-        .chain(crate::tms::ALL_TMS.iter().filter(|t| t.id != "WebMercatorQuad"));
+        .chain(cogzilla_tms::ALL_TMS.iter().filter(|t| t.id != "WebMercatorQuad"));
     let list: Vec<Value> = ordered
         .map(|t| {
             let tms = t.id;
@@ -524,7 +524,7 @@ pub(super) fn tilejson(
         Err(r) => return r,
     };
     if tms != "WebMercatorQuad"
-        && let Some(tms_def) = crate::tms::lookup_tms(tms)
+        && let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
     {
         let tms_min = tms_def.matrices.iter().filter_map(|m| m.id.parse::<i64>().ok()).min().unwrap_or(0);
         let tms_max = tms_def.matrices.iter().filter_map(|m| m.id.parse::<i64>().ok()).max().unwrap_or(24);

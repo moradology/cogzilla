@@ -300,9 +300,9 @@ pub(super) async fn handle_tile(
     .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
-    if let Some(vfmt) = ext_opt.and_then(crate::stats::contours::VectorTileFormat::from_ext) {
+    if let Some(vfmt) = ext_opt.and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext) {
         let spec = zarr_contour_spec(q)?;
-        let mode = crate::stats::contours::VectorExtractMode::from_tile_algorithm(
+        let mode = cogzilla_tiler::vector::VectorExtractMode::from_tile_algorithm(
             q.algorithm.as_deref(),
         )
         .map_err(|e| ZarrError::InvalidSelection {
@@ -315,7 +315,7 @@ pub(super) async fn handle_tile(
         })?;
         let mode_rs = if q.resample_explicit {
             q.resample_mode()
-        } else if mode == crate::stats::contours::VectorExtractMode::Polygonize {
+        } else if mode == cogzilla_tiler::vector::VectorExtractMode::Polygonize {
             ResampleMode::Nearest
         } else {
             ResampleMode::Bilinear
@@ -483,16 +483,16 @@ pub(super) async fn handle_get_contours(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let mode_extract = crate::stats::contours::VectorExtractMode::from_contours_route_algorithm(
+    let mode_extract = cogzilla_tiler::vector::VectorExtractMode::from_contours_route_algorithm(
         q.algorithm.as_deref(),
     )
     .map_err(|e| ZarrError::InvalidSelection {
         detail: e.to_string(),
     })?;
     let vfmt = match q.format.as_deref().map(str::trim) {
-        None | Some("") => crate::stats::contours::VectorTileFormat::GeoJson,
+        None | Some("") => cogzilla_tiler::vector::VectorTileFormat::GeoJson,
         Some(ext) => {
-            crate::stats::contours::VectorTileFormat::from_ext(ext).ok_or_else(|| {
+            cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).ok_or_else(|| {
                 ZarrError::InvalidSelection {
                     detail: format!(
                         "unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"
@@ -573,7 +573,7 @@ pub(super) async fn handle_get_contours(
 
     let mode = if q.resample_explicit {
         q.resample_mode()
-    } else if mode_extract == crate::stats::contours::VectorExtractMode::Polygonize {
+    } else if mode_extract == cogzilla_tiler::vector::VectorExtractMode::Polygonize {
         ResampleMode::Nearest
     } else {
         ResampleMode::Bilinear

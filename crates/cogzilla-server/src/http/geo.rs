@@ -495,7 +495,7 @@ pub(super) fn tile_intersects_cog_with_ortho(
 ) -> Result<bool, EngineError> {
     let full = cog.index.full_res();
     if let Some(resolved) = cogzilla_tiler::ortho::resolve_cog_rpc(cog, ortho)? {
-        let (dst_crs, tb) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
+        let (dst_crs, tb) = if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
             let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
                 return Ok(false);
             };
@@ -522,7 +522,7 @@ pub(super) fn tile_intersects_cog_with_ortho(
         full.width,
         full.height,
     );
-    if let Some(tms_def) = crate::tms::lookup_tms(tms) {
+    if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
         let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
             return Ok(false);
         };
@@ -808,7 +808,7 @@ mod tests {
             f: 0.0,
         };
         let ring = vec![(-100.0, 40.0), (-99.0, 40.0), (-99.0, 41.0), (-100.0, 40.0)];
-        let shifted = crate::zonal::densify_ring_lonlat_to_pixel(
+        let shifted = cogzilla_zonal::densify_ring_lonlat_to_pixel(
             &ring,
             &nad27,
             &identity,

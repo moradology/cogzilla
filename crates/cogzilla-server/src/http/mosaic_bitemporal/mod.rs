@@ -20,9 +20,9 @@ use hyper::{Method, StatusCode};
 use serde_json::Value;
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
-use crate::stats::{
-    PolygonMask, compute_f32_band_stats, compute_f32_band_stats_with_engine, render_crs_bbox,
-};
+use cogzilla_tiler::band_stats::compute_f32_band_stats_with_context;
+use cogzilla_tiler::bbox::render_crs_bbox;
+use crate::stats::{PolygonMask, compute_f32_band_stats};
 
 use super::query::EpochWindow;
 use super::{
@@ -241,8 +241,7 @@ async fn composite_temporal_windows_raster(
                 apply_unscale_cogs(&mut scene_bands, &cogs, None);
             }
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let raw = match render_crs_bbox(
-                engine,
+            let raw = match render_crs_bbox(&engine.tiler,
                 &cogs,
                 bbox,
                 dst_crs,
@@ -261,8 +260,8 @@ async fn composite_temporal_windows_raster(
             .await
             {
                 Ok(b) => b,
-                Err(EngineError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+                Err(cogzilla_tiler::TilerError::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
             };
             any_ok = true;
             if total_px == 0 || raw.len() % (total_px * 4) != 0 {
@@ -488,7 +487,7 @@ pub(super) async fn render_temporal_mosaic_tile(
         Ok(w) => w,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
-    let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+    let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
         return to_http_response(
             engine,
             Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))),
@@ -511,7 +510,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     };
     let dst_crs = match tms_def.crs_model() {
         Ok(c) => c,
-        Err(e) => return to_http_response(engine, Err(e), if_none_match),
+        Err(e) => return to_http_response(engine, Err(e.into()), if_none_match),
     };
     let out_dim = (query_ts as f32 + 2.0 * pq.buffer).round() as u32;
     let bbox_3857 = if tms_def.epsg == 3857 {

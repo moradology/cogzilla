@@ -66,7 +66,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
     if let (Some(z), Some(x), Some((y, _, _))) = parsed_coords
         && let Ok(mosaic) = endpoint.resolve(engine).await
-        && let Some(tms_def) = crate::tms::lookup_tms(tms)
+        && let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
         && let Some(b) = tms_def.tile_bounds(z, x, y, pq.buffer, 256)
     {
         let query_bbox = if tms_def.id == "WebMercatorQuad" {
@@ -112,7 +112,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             };
 
             if tms != "WebMercatorQuad" {
-                let tms_def = crate::tms::lookup_tms(tms)
+                let tms_def = cogzilla_tms::lookup_tms(tms)
                     .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
                 let tb = tms_def.tile_bounds(z, x, y, pq.buffer, query_ts).ok_or_else(|| {
                     EngineError::NotFound(format!(
@@ -223,7 +223,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             let first_cogs = open_first_mosaic_scene_cogs(engine, &scenes).await?;
             let (db, st) = scene_data_bands_and_dtype(&first_cogs);
             let first_has_colormap = first_cogs.len() == 1 && first_cogs[0].index.color_map.is_some();
-            let first_on_one_grid = first_cogs.len() == 1 || TileEngine::on_one_grid(&first_cogs);
+            let first_on_one_grid = first_cogs.len() == 1 || cogzilla_tiler::mosaic::on_one_grid(&first_cogs);
             let (mut treq, ct) = build_tile_request(
                 Some(engine),
                 tile,
@@ -313,7 +313,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                 if let Ok((_, grouped)) = if tms == "WebMercatorQuad" {
                     let b = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
                     query_scenes_3857(&mosaic, b, pq, None).await
-                } else if let Some(tms_def) = crate::tms::lookup_tms(tms)
+                } else if let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
                     && let Some(tb) = tms_def.tile_bounds(z, x, y, pq.buffer, query_ts)
                     && let Ok(dst_crs) = tms_def.crs_model()
                     && let Ok(wgs) = bbox_to_wgs84(tb, Some(&dst_crs))
@@ -433,8 +433,7 @@ where
                             .map(|c| eng.store.with_nodata(&c, pq_c.nodata))
                         {
                             Ok(cog) => {
-                                let stats = compute_statistics_with_options(
-                                    &eng,
+                                let stats = compute_statistics_with_options(&eng.tiler,
                                     &cog,
                                     pq_c.max_size,
                                     Some(&mask),

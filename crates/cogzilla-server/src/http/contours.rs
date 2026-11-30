@@ -12,12 +12,12 @@ use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
-use crate::stats::contours::{
+use cogzilla_tiler::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
     expanded_corner_bbox, extract_vector_geojson, extract_vector_mvt,
     sample_cog_scalar_grid_with_ortho,
 };
-use crate::tms::TmsDef;
+use cogzilla_tms::TmsDef;
 
 use super::{
     ParsedQuery, apply_unscale_cogs, bbox_to_wgs84, build_band_request_for_output,
@@ -341,8 +341,7 @@ pub(super) async fn handle_cog_contours(
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
     let rs = vector_resample(pq, mode);
 
-    let values = sample_cog_scalar_grid_with_ortho(
-        engine,
+    let values = sample_cog_scalar_grid_with_ortho(&engine.tiler,
         &cogs,
         dst_bbox,
         &dst_crs,
@@ -535,7 +534,7 @@ pub(super) async fn handle_cog_vector_tile(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
-    let tms_def = crate::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let base_ts = if pq.keys.iter().any(|k| matches!(k.as_str(), "tilesize" | "tile_size")) {
         pq.tile_size
@@ -593,8 +592,7 @@ pub(super) async fn handle_cog_vector_tile(
     let st = widest_sample_type(&cogs);
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
 
-    let values = sample_cog_scalar_grid_with_ortho(
-        engine,
+    let values = sample_cog_scalar_grid_with_ortho(&engine.tiler,
         &cogs,
         plan.render_bbox,
         &tms_crs,
@@ -622,7 +620,7 @@ pub(super) async fn handle_stac_vector_tile(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
-    let tms_def = crate::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let base_ts = if pq.keys.iter().any(|k| matches!(k.as_str(), "tilesize" | "tile_size")) {
         pq.tile_size

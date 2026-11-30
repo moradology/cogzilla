@@ -7,7 +7,7 @@ pub(super) async fn render_non_mercator_tms_tile(
     ctx: &Ctx<'_>,
     pg: &PgStac,
     id: &str,
-    tms_def: &'static crate::tms::TmsDef,
+    tms_def: &'static cogzilla_tms::TmsDef,
     addr: TmsTileAddr,
     scale: Option<u32>,
     ext: &str,
@@ -60,7 +60,7 @@ pub(super) async fn render_non_mercator_tms_tile(
 
     let dst_crs = match tms_def.crs_model() {
         Ok(c) => c,
-        Err(e) => return engine_error(&e),
+        Err(e) => return engine_error(&e.into()),
     };
     let ext_opt = (!ext.is_empty()).then_some(ext);
     let _index = normalized_index_as_band_math(&mut pq, ext_opt);
@@ -170,7 +170,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             let raw_values = ((want_array && !visual_array) || (tiff && pq.algorithm.is_none()))
                 && !matches!(bands, BandRequest::Terrain { .. });
             if let Some(method) = query.selection.or((exact || raw_values).then_some(Selection::First)) {
-                let count = TileEngine::value_bands(&bands);
+                let count = cogzilla_tiler::mosaic::value_bands(&bands);
                 if n == 0 {
                     let paint = if raw_values {
                         None
@@ -188,8 +188,7 @@ pub(super) async fn render_non_mercator_tms_tile(
                         count,
                     ));
                 }
-                let values = render_crs_bbox(
-                    engine,
+                let values = render_crs_bbox(&engine.tiler,
                     &cogs,
                     bbox,
                     &dst_crs,
@@ -219,8 +218,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
-            let rgba = render_crs_bbox(
-                engine,
+            let rgba = render_crs_bbox(&engine.tiler,
                 &cogs,
                 bbox,
                 &dst_crs,
@@ -517,7 +515,7 @@ pub(super) async fn tile(
                 for uri in &scenes[0][1..] {
                     cogs.push(engine.store.open_uri(uri).await?);
                 }
-                one_grid = TileEngine::on_one_grid(&cogs);
+                one_grid = cogzilla_tiler::mosaic::on_one_grid(&cogs);
             }
             // Left to the renderer: a raster with an alpha band, which it reads as the mask,
             // and raw arrays.
@@ -684,7 +682,7 @@ pub(super) async fn tile(
                 && full.extra_samples.is_empty()
                 && !crate::http::has_embedded_palette(pq, &first, &treq.bands)
             {
-                let bands = TileEngine::value_bands(&treq.bands);
+                let bands = cogzilla_tiler::mosaic::value_bands(&treq.bands);
                 treq.format = OutputFormat::RawF32;
                 let raw = engine.render_mosaic_scenes_ahead(&scenes, &treq, MOSAIC_SCENES_AHEAD).await?;
                 if raw.len() == bands * dim * dim * 4 {
@@ -770,7 +768,7 @@ pub(super) async fn tile(
                 // `mean` and `median` are cast back to the source's type, which only loses
                 // anything when the values are the raster's own whole numbers.
                 let integer = crate::http::reads_whole_numbers(pq.unscale, &treq.bands, full.sample_type);
-                let bands = TileEngine::value_bands(&treq.bands);
+                let bands = cogzilla_tiler::mosaic::value_bands(&treq.bands);
                 // The median has to hold every scene, so it is refused before anything is
                 // read when that would be too much.
                 let mut fold = fold_within_limits::<f32>(method, quality_expr.as_deref(), scenes.len(), bands, dim * dim, integer, true)?;
@@ -780,14 +778,14 @@ pub(super) async fn tile(
                 if array && integer {
                     let pixels = bands * dim * dim * 4;
                     engine
-                        .mosaic_scene_values(&scenes, &treq, |scene| {
+                        .tiler.mosaic_scene_values(&scenes, &treq, |scene| {
                             if scene.len() == pixels {
                                 fold.add(scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]).round()));
                             }
                         })
                         .await?;
                 } else {
-                    engine.mosaic_scene_values(&scenes, &treq, |scene| fold.add_le_bytes(scene)).await?;
+                    engine.tiler.mosaic_scene_values(&scenes, &treq, |scene| fold.add_le_bytes(scene)).await?;
                 }
                 let selected = fold
                     .try_gpu_composite(&engine.tiler, dim as u32, dim as u32)
@@ -866,7 +864,7 @@ pub(super) async fn tile(
             let one_grey = matches!(Paint::of(&treq.bands), Some(Paint::Gray { colormap: ColormapName::Grayscale, .. }))
                 && !crate::http::has_embedded_palette(pq, &first, &treq.bands)
                 && rgba.chunks_exact(4).all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
-            let grey = (one_grey || selection.is_some_and(|method| method == Selection::Count || TileEngine::value_bands(&treq.bands) == 1))
+            let grey = (one_grey || selection.is_some_and(|method| method == Selection::Count || cogzilla_tiler::mosaic::value_bands(&treq.bands) == 1))
                 && !pq.colormap_explicit;
             let formula = match &map_after {
                 Some(map_after) => {

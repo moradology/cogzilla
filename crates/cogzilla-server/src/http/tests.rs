@@ -884,7 +884,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     ));
 
     // 19. OGC tileset & STAC render links must never double X-Forwarded-Prefix
-    let tms = crate::tms::lookup_tms("WebMercatorQuad").unwrap();
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let ts_json = build_ogc_tileset_json(
         "https://api.example.com/prod",
         "/prod",
@@ -947,7 +947,7 @@ async fn sweep22_body_limits_timeout_and_feature_collection_cap() {
 #[test]
 fn ogc_tileset_filters_template_query_and_skips_negative_cdb_matrices_and_stac_renders_encodes() {
     // 1. OGC tileset strips minzoom/maxzoom/crs from item href and skips CDB1GlobalGrid negative matrices.
-    let cdb = crate::tms::lookup_tms("CDB1GlobalGrid").unwrap();
+    let cdb = cogzilla_tms::lookup_tms("CDB1GlobalGrid").unwrap();
     let ts = build_ogc_tileset_json(
         "example.com",
         "",

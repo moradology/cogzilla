@@ -11,7 +11,7 @@ use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::stats::build_map_html;
-use crate::tms::{TmsDef, lookup_tms};
+use cogzilla_tms::{TmsDef, lookup_tms};
 
 use super::query::{ZarrQuery, open_store_and_hierarchy};
 use super::routes::json_ok;
@@ -169,7 +169,7 @@ pub(super) async fn handle_tileset_list(
     } else {
         format!("?{raw_query}")
     };
-    let tilesets: Vec<Value> = crate::tms::ALL_TMS
+    let tilesets: Vec<Value> = cogzilla_tms::ALL_TMS
         .iter()
         .map(|tms| {
             json!({

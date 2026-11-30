@@ -315,7 +315,7 @@ pub(in crate::http) async fn item_tile_auto_format(
         .transpose()
         .map_err(EngineError::BadRequest)?;
     treq.format = OutputFormat::RawRgba;
-    let mut rgba = engine.render_multi_cog_tile(cogs, &treq).await?.to_vec();
+    let mut rgba = engine.tiler.render_multi_cog_tile(cogs, &treq).await?.to_vec();
     if let Some(formula) = formula {
         formula.apply_buffer_in_place(&mut rgba, 4);
     }

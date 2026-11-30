@@ -13,8 +13,8 @@ use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 use cogzilla_catalog::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::extract_geojson_crs;
-use crate::stats::point_batch::sample_cog_points_at_ifd;
-use crate::stats::point_batch::{
+use cogzilla_tiler::point_batch::sample_cog_points_at_ifd;
+use cogzilla_tiler::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
     sample_zarr_points,
 };
@@ -306,8 +306,7 @@ async fn sample_cog_matrix(
             }
             _ => 0,
         };
-        let mut mat = sample_cog_points_at_ifd_with_ortho(
-            engine,
+        let mut mat = sample_cog_points_at_ifd_with_ortho(&engine.tiler,
             &cogs[0],
             ifd_idx,
             &lonlat_pts,
@@ -341,8 +340,7 @@ async fn sample_cog_matrix(
                     }
                     _ => 0,
                 };
-                let mat = sample_cog_points_at_ifd_with_ortho(
-                    &eng, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks, &ortho_i,
+                let mat = sample_cog_points_at_ifd_with_ortho(&eng.tiler, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks, &ortho_i,
                 )
                 .await?;
                 Ok::<_, EngineError>((idx, mat))
@@ -541,8 +539,7 @@ async fn sample_stac_matrix(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd_with_ortho(
-                &eng,
+            let mat = sample_cog_points_at_ifd_with_ortho(&eng.tiler,
                 &cog,
                 ifd_idx,
                 &pts,
@@ -743,8 +740,7 @@ async fn sample_multi_epoch_stac_matrix(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(
-                &eng,
+            let mat = sample_cog_points_at_ifd(&eng.tiler,
                 &cog_c,
                 ifd_idx,
                 &pts,
@@ -1119,8 +1115,7 @@ async fn sample_mosaic_matrix(
             }
             _ => 0,
         };
-        let mat = sample_cog_points_at_ifd_with_ortho(
-            engine,
+        let mat = sample_cog_points_at_ifd_with_ortho(&engine.tiler,
             &cog,
             ifd_idx,
             &sub_pts,

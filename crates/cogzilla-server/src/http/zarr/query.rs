@@ -367,13 +367,13 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
 
 pub(super) fn zarr_contour_spec(
     q: &ZarrQuery,
-) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
+) -> Result<cogzilla_tiler::vector::ContourExtractSpec, ZarrError> {
     if let Some(msg) = q.algorithm_error.as_deref() {
         return Err(ZarrError::InvalidSelection {
             detail: msg.to_string(),
         });
     }
-    crate::stats::contours::ContourExtractSpec::from_opts(
+    cogzilla_tiler::vector::ContourExtractSpec::from_opts(
         q.contour_increment_f64,
         q.contour_minz_f64,
         q.contour_maxz_f64,

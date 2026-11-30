@@ -72,7 +72,7 @@ pub(super) fn asset_crs_and_bounds_with_ortho(
 pub(super) fn asset_zoom_range(
     engine: &TileEngine,
     asset: &StacRasterAsset,
-    tms: &crate::tms::TmsDef,
+    tms: &cogzilla_tms::TmsDef,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(u8, u8), EngineError> {
     match asset {
@@ -166,7 +166,7 @@ pub(super) fn asset_info_json(
 ) -> Result<serde_json::Value, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
-            let mut info = build_cog_info_with_ortho(engine, cog, ortho)?;
+            let mut info = build_cog_info_with_ortho(&engine.tiler, cog, ortho)?;
             if bounds_crs.is_some() {
                 let wgs84 = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, cog, ortho)?;
                 apply_info_bounds_crs(&mut info, wgs84, bounds_crs)?;

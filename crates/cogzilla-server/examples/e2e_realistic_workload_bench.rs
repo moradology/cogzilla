@@ -19,10 +19,9 @@ use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
-use cogzilla_server::stats::{
-    PolygonMask, StatsOptions, render_wgs84_bbox, render_wgs84_bbox_stats,
-};
-use cogzilla_server::zonal::compute_native_exact_polygon_stats;
+use cogzilla_server::stats::{PolygonMask, StatsOptions};
+use cogzilla_tiler::bbox::{render_wgs84_bbox, render_wgs84_bbox_stats};
+use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
 /// Build a valid 2048×2048 3-band F32 tiled GeoTIFF (EPSG:4326, `[-10.0, 35.0, -8.0, 37.0]`,
 /// 512×512 tiles, planar configuration = 2).
@@ -415,8 +414,7 @@ async fn run_mixed_contention_soak(
                 let t0 = Instant::now();
                 match iter % 3 {
                     0 => {
-                        let b = render_wgs84_bbox(
-                            &eng,
+                        let b = render_wgs84_bbox(&eng.tiler,
                             &cogs,
                             sub_bbox,
                             2048,
@@ -440,8 +438,7 @@ async fn run_mixed_contention_soak(
                         std::hint::black_box(b.len());
                     }
                     1 => {
-                        let j = render_wgs84_bbox_stats(
-                            &eng,
+                        let j = render_wgs84_bbox_stats(&eng.tiler,
                             &cogs,
                             sub_bbox,
                             2048,
@@ -463,8 +460,7 @@ async fn run_mixed_contention_soak(
                         std::hint::black_box(j.is_object());
                     }
                     _ => {
-                        let j = compute_native_exact_polygon_stats(
-                            &eng,
+                        let j = compute_native_exact_polygon_stats(&eng.tiler,
                             &cog,
                             &crs,
                             &pm,
