@@ -29,9 +29,9 @@ pub mod reducers;
 
 pub use self::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
-    compute_f32_band_stats, compute_f64_band_stats, compute_weighted_step_band_stats,
-    empty_band_stats_json, format_category_key, percentile_key, quantile_linear_type7,
-    quantile_linear_type7_f32, quantile_rank,
+    TileStrideWindow, TileTransformParams, compute_f32_band_stats, compute_f64_band_stats,
+    compute_weighted_step_band_stats, empty_band_stats_json, format_category_key, percentile_key,
+    quantile_linear_type7, quantile_linear_type7_f32, quantile_rank,
 };
 pub use self::burn::{
     BurnMerge, BurnMode, BurnedLabels, DEFAULT_MAX_BURN_BYTES, burn_zone_iter_to_grid,
@@ -39,11 +39,11 @@ pub use self::burn::{
 };
 pub use self::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, densify_ring_lonlat_to_pixel_for_zarr, geo_point_lon_shift,
-    geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, polygon_total_area_px,
-    project_mask_to_ifd, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
-    ring_area_px, snap_near_int, wgs84_authalic_q, wgs84_geographic_cell_area_m2,
-    zarr_ring_lon_shifts,
+    densify_ring_lonlat_to_pixel, densify_ring_lonlat_to_pixel_for_zarr, densify_ring_lonlat_with,
+    geo_point_lon_shift, geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields,
+    polygon_total_area_px, project_mask_to_ifd, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m, ring_area_px, ring_lon_shifts, snap_near_int,
+    wgs84_authalic_q, wgs84_geographic_cell_area_m2, zarr_ring_lon_shifts,
 };
 pub use self::crs::parse_coord_crs_with_epsg;
 pub use self::error::ZonalError;
@@ -55,7 +55,9 @@ pub use self::polygon::{
     PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
 };
 pub use self::reducers::{
-    StreamingZonalAcc, compute_exact_grid_polygon_stats, compute_exact_grid_polygon_stats_in_crs,
-    compute_weighted_band_stats, compute_weighted_band_stats_with_geom,
-    compute_weighted_f64_band_stats_with_geom, sort_f32_radix, weighted_valid_percent_and_masked,
+    StreamingZonalAcc, WeightedStatsParams, compute_exact_grid_polygon_stats,
+    compute_exact_grid_polygon_stats_in_crs, compute_weighted_band_stats,
+    compute_weighted_band_stats_with_geom, compute_weighted_band_stats_with_params,
+    compute_weighted_f64_band_stats_with_geom, compute_weighted_f64_band_stats_with_params,
+    sort_f32_radix, weighted_valid_percent_and_masked,
 };

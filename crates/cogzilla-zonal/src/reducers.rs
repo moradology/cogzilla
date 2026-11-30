@@ -11,7 +11,7 @@ pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ZonalGeomKind, densify_ring_lonlat_to_pixel,
     polygon_total_area_px, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
-    snap_near_int,
+    ring_lon_shifts, snap_near_int,
 };
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::PolygonMask;
@@ -69,18 +69,20 @@ pub fn compute_weighted_band_stats(
     description: &str,
     opts: &StatsOptions,
 ) -> serde_json::Value {
-    compute_weighted_band_stats_with_geom(
+    compute_weighted_band_stats_with_params(
         pixels,
-        cov,
-        win_w,
-        win_h,
-        area_model,
-        area_weighted,
-        ZonalGeomKind::Polygon,
-        None,
-        None,
-        description,
-        opts,
+        &WeightedStatsParams {
+            cov,
+            win_w,
+            win_h,
+            area_model,
+            area_weighted,
+            geom_kind: ZonalGeomKind::Polygon,
+            line_len_m: None,
+            total_geom_area_px: None,
+            description,
+            opts,
+        },
     )
 }
 
@@ -176,6 +178,39 @@ impl ZonalSample for f64 {
     }
 }
 
+/// Geometry, weighting, and statistics configuration for weighted zonal band reducers
+/// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
+#[derive(Debug, Clone, Copy)]
+pub struct WeightedStatsParams<'a> {
+    pub cov: &'a [f64],
+    pub win_w: usize,
+    pub win_h: usize,
+    pub area_model: &'a PixelAreaModel,
+    pub area_weighted: bool,
+    pub geom_kind: ZonalGeomKind,
+    pub line_len_m: Option<&'a [f64]>,
+    pub total_geom_area_px: Option<f64>,
+    pub description: &'a str,
+    pub opts: &'a StatsOptions,
+}
+
+/// Compute weighted zonal statistics for `f32` pixels using a [`WeightedStatsParams`] bundle.
+pub fn compute_weighted_band_stats_with_params(
+    pixels: &[f32],
+    params: &WeightedStatsParams<'_>,
+) -> serde_json::Value {
+    compute_weighted_band_stats_inner(pixels, params)
+}
+
+/// Compute weighted zonal statistics for `f64` pixels using a [`WeightedStatsParams`] bundle,
+/// preserving full 64-bit precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
+pub fn compute_weighted_f64_band_stats_with_params(
+    pixels: &[f64],
+    params: &WeightedStatsParams<'_>,
+) -> serde_json::Value {
+    compute_weighted_band_stats_inner(pixels, params)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_weighted_band_stats_with_geom(
     pixels: &[f32],
@@ -192,16 +227,18 @@ pub fn compute_weighted_band_stats_with_geom(
 ) -> serde_json::Value {
     compute_weighted_band_stats_inner(
         pixels,
-        cov,
-        win_w,
-        win_h,
-        area_model,
-        area_weighted,
-        geom_kind,
-        line_len_m,
-        total_geom_area_px,
-        description,
-        opts,
+        &WeightedStatsParams {
+            cov,
+            win_w,
+            win_h,
+            area_model,
+            area_weighted,
+            geom_kind,
+            line_len_m,
+            total_geom_area_px,
+            description,
+            opts,
+        },
     )
 }
 
@@ -223,6 +260,26 @@ pub fn compute_weighted_f64_band_stats_with_geom(
 ) -> serde_json::Value {
     compute_weighted_band_stats_inner(
         pixels,
+        &WeightedStatsParams {
+            cov,
+            win_w,
+            win_h,
+            area_model,
+            area_weighted,
+            geom_kind,
+            line_len_m,
+            total_geom_area_px,
+            description,
+            opts,
+        },
+    )
+}
+
+fn compute_weighted_band_stats_inner<T: ZonalSample>(
+    pixels: &[T],
+    params: &WeightedStatsParams<'_>,
+) -> serde_json::Value {
+    let &WeightedStatsParams {
         cov,
         win_w,
         win_h,
@@ -233,23 +290,7 @@ pub fn compute_weighted_f64_band_stats_with_geom(
         total_geom_area_px,
         description,
         opts,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_weighted_band_stats_inner<T: ZonalSample>(
-    pixels: &[T],
-    cov: &[f64],
-    win_w: usize,
-    win_h: usize,
-    area_model: &PixelAreaModel,
-    area_weighted: bool,
-    geom_kind: ZonalGeomKind,
-    line_len_m: Option<&[f64]>,
-    total_geom_area_px: Option<f64>,
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
+    } = params;
     let use_area_w = geom_kind == ZonalGeomKind::Polygon
         && area_weighted
         && !area_model.is_constant();
@@ -1084,26 +1125,7 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
         if !is_geo {
             return vec![0.0];
         }
-        let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &(lon, _) in ring {
-            if lon.is_finite() {
-                rmin = rmin.min(lon);
-                rmax = rmax.max(lon);
-            }
-        }
-        if !rmin.is_finite() {
-            return vec![0.0];
-        }
-        let mut shifts = Vec::new();
-        for s_deg in [-360.0_f64, 0.0, 360.0] {
-            if rmax + s_deg >= w - 1e-9 && rmin + s_deg <= e + 1e-9 {
-                shifts.push(s_deg);
-            }
-        }
-        if shifts.is_empty() {
-            shifts.push(0.0);
-        }
-        shifts
+        ring_lon_shifts(ring, (w - 1e-9, e + 1e-9))
     };
 
     let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(pm.polygons.len());
@@ -1191,18 +1213,20 @@ pub fn compute_exact_grid_polygon_stats_in_crs(
     for &(key, desc, plane) in planes {
         out.insert(
             key.to_string(),
-            compute_weighted_band_stats_with_geom(
+            compute_weighted_band_stats_with_params(
                 plane,
-                &cov,
-                win_w,
-                win_h,
-                &area_model,
-                opts.area_weighted,
-                geom_kind,
-                line_len_m.as_deref(),
-                total_poly_area_px,
-                desc,
-                opts,
+                &WeightedStatsParams {
+                    cov: &cov,
+                    win_w,
+                    win_h,
+                    area_model: &area_model,
+                    area_weighted: opts.area_weighted,
+                    geom_kind,
+                    line_len_m: line_len_m.as_deref(),
+                    total_geom_area_px: total_poly_area_px,
+                    description: desc,
+                    opts,
+                },
             ),
         );
     }
