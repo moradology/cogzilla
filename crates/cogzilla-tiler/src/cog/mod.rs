@@ -302,7 +302,6 @@ pub struct TilerContext<S: CogBlockStore> {
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
     pub stats: Arc<EngineStats>,
     pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
-    zarr_opener: std::sync::OnceLock<Arc<dyn crate::zarr_seam::ZarrAssetOpener<S>>>,
     pub catalog_caches: Arc<CatalogCaches>,
 }
 

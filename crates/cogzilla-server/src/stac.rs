@@ -8,8 +8,6 @@ use cogzilla_tiler::stac::native_assets::{
     NativeOpenedZarrAsset, finalize_multi_epoch_expr_native, load_stac_item_cached,
     open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
 };
-use cogzilla_tiler::zarr::ZarrReaderOpener;
-use cogzilla_tiler::zarr_seam::ZarrAssetOpener;
 use dashmap::DashMap;
 
 pub(crate) use cogzilla_tiler::stac::native_assets::{
@@ -31,15 +29,6 @@ fn _retain_zarr_bridge_shims() {
         crate::http::zarr::sample_zarr_footprint, crate::http::zarr::query_zarr_point_value,
         crate::http::zarr::compute_zarr_asset_stats, crate::http::zarr::compute_zarr_polygon_stats,
     );
-}
-
-pub(crate) fn ensure_zarr_opener(engine: &TileEngine) {
-    if engine.tiler.zarr_opener().is_none() {
-        let opener: Arc<dyn ZarrAssetOpener<cogzilla_io::CogStore>> = Arc::new(
-            ZarrReaderOpener::new(Arc::clone(&engine.tiler.zarr_caches), engine.tiler.gpu.clone(), Some(Arc::clone(&engine.tiler.stats))),
-        );
-        let _ = engine.tiler.set_zarr_opener(opener);
-    }
 }
 
 #[derive(Clone)]
@@ -113,7 +102,6 @@ pub(crate) async fn resolve_stac_assets_poly(
     top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
     decode_times: bool, expr_raw: Option<&str>, nodata: Option<f32>, require_pinned: bool,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
-    ensure_zarr_opener(engine);
     resolve_stac_assets_with_zarr(
         &engine.store, item, requested_assets, slot_zarr_opts, top_variable, top_group, top_sel,
         decode_times, expr_raw, nodata, require_pinned, open_server_zarr,
@@ -149,7 +137,6 @@ pub(crate) async fn open_multi_epoch_assets(
     top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
     decode_times: bool, nodata: Option<f32>, require_pinned: bool,
 ) -> Result<ResolvedAssets, EngineError> {
-    ensure_zarr_opener(engine);
     open_multi_epoch_assets_with_zarr(
         &engine.store, items, plan, top_variable, top_group, top_sel, decode_times, nodata, require_pinned, open_server_zarr,
     ).await.map_err(Into::into)

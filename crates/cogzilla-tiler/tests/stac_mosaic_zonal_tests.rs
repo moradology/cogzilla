@@ -1,5 +1,5 @@
-//! End-to-end `MemoryByteStore` unit tests for #856:
-//! - `StacReader<MemoryByteStore>` (mixed-resolution COG+COG co-registration + SCL mask + `ZarrAssetHandle` mock)
+//! End-to-end `MemoryByteStore` unit tests for #856 / #944:
+//! - `StacReader<MemoryByteStore>` (mixed-resolution COG+COG co-registration + SCL mask + real Zarr asset)
 //! - `StacMultiEpochReader<MemoryByteStore>` (2..=4 epochs, `t1_`/`t2_`, `where(...)` `Union` mode)
 //! - `MosaicReader<MemoryByteStore, C>` (`First` short-circuiting vs `Median` vs `QualityHigh`)
 //! - `MosaicDiffReader<MemoryByteStore, C>` (2-window change algebra)
@@ -22,14 +22,11 @@ use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiler::{
-    AssetSpec, BandMeta, BoxZarrFuture, ContourExtractSpec, DatasetInfo, DatasetReader,
-    DatasetStatistics, DatasetStatsOpts, EncodedOutput, EpochFootprintMode, MosaicDiffReader,
-    MosaicQuery, MosaicReader, MosaicWindowSpec, PointOpts, PointResult, RasterBuffer, RasterMask,
-    RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochReader,
-    StacReader, TilerContext, TilerError, TilerOutputFormat, VectorExtractMode, ZarrAssetHandle,
-    ZarrAssetOpener, ZoneStatsRecord, burn_zones_to_geobox, compute_dataset_polygon_stats,
+    AssetSpec, ContourExtractSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode,
+    MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan,
+    RenderStyle, StacMultiEpochReader, StacReader, TilerContext, TilerOutputFormat,
+    VectorExtractMode, ZoneStatsRecord, burn_zones_to_geobox, compute_dataset_polygon_stats,
     compute_native_exact_mosaic_fold_stats, compute_native_exact_multi_cog_expr_stats,
-    encode_raster_buffer,
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BurnMode, PolygonMask, StatsOptions};
@@ -90,119 +87,56 @@ fn make_split_cog_bytes(
     .to_vec()
 }
 
-/// Mock `ZarrAssetHandle` returning a constant value over `bounds` for testing the `#855`/`#856` seam.
-struct MockZarrHandle {
-    value: f32,
-    bounds: [f64; 4],
-}
-
-impl ZarrAssetHandle for MockZarrHandle {
-    fn info(&self) -> DatasetInfo {
-        DatasetInfo {
-            bounds_wgs84: self.bounds,
-            minzoom: 0,
-            maxzoom: 12,
-            width: 16,
-            height: 16,
-            band_count: 1,
-            sample_type: SampleType::Float32,
-            nodata: None,
-            band_descriptions: vec!["temp".to_string()],
+/// Insert a real consolidated 2D Zarr v2 store filled with `value` over `bounds` in WGS84.
+fn insert_const_zarr_v2(store: &MemoryByteStore, base: &str, bounds: [f64; 4], value: f32) {
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
         }
-    }
-
-    fn read<'a>(
-        &'a self,
-        geobox: &'a GeoBox,
-        _opts: &'a ReadOpts,
-    ) -> BoxZarrFuture<'a, Result<RasterBuffer, TilerError>> {
-        let val = self.value;
-        let gb = geobox.clone();
-        Box::pin(async move {
-            let n = (gb.width as usize) * (gb.height as usize);
-            let plane = vec![val; n];
-            Ok(RasterBuffer {
-                geobox: gb,
-                storage: RasterStorage::ContiguousChw {
-                    bands: 1,
-                    data: RasterPlanes::from_f32_planes(&[plane.as_slice()]),
-                },
-                mask: RasterMask::AllValid,
-                band_meta: vec![BandMeta {
-                    name: "temp".to_string(),
-                    source_sample_type: SampleType::Float32,
-                    ..Default::default()
-                }],
-            })
-        })
-    }
-
-    fn render<'a>(
-        &'a self,
-        geobox: &'a GeoBox,
-        plan: &'a RenderPlan,
-    ) -> BoxZarrFuture<'a, Result<EncodedOutput, TilerError>> {
-        let gb = geobox.clone();
-        let plan = plan.clone();
-        Box::pin(async move {
-            let buf = self.read(&gb, &ReadOpts::default()).await?;
-            encode_raster_buffer(&buf, &plan)
-        })
-    }
-
-    fn point<'a>(
-        &'a self,
-        lon: f64,
-        lat: f64,
-        _opts: &'a PointOpts,
-    ) -> BoxZarrFuture<'a, Result<PointResult, TilerError>> {
-        let val = f64::from(self.value);
-        Box::pin(async move {
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values: vec![Some(val)],
-                band_names: vec!["temp".to_string()],
-            })
-        })
-    }
-
-    fn statistics<'a>(
-        &'a self,
-        _opts: &'a DatasetStatsOpts,
-    ) -> BoxZarrFuture<'a, Result<DatasetStatistics, TilerError>> {
-        Box::pin(async { Ok(DatasetStatistics::new()) })
-    }
-}
-
-struct MockZarrOpener {
-    value: f32,
-    bounds: [f64; 4],
-}
-
-impl ZarrAssetOpener<MemoryByteStore> for MockZarrOpener {
-    fn open_zarr_asset<'a>(
-        &'a self,
-        _store: &'a MemoryByteStore,
-        _uri: &'a str,
-        _variable: Option<&'a str>,
-        _group: Option<&'a str>,
-    ) -> BoxZarrFuture<'a, Result<Arc<dyn ZarrAssetHandle>, TilerError>> {
-        let h: Arc<dyn ZarrAssetHandle> = Arc::new(MockZarrHandle {
-            value: self.value,
-            bounds: self.bounds,
-        });
-        Box::pin(async move { Ok(h) })
-    }
+    });
+    store.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+    let dx = (bounds[2] - bounds[0]) / 4.0;
+    let dy = (bounds[3] - bounds[1]) / 4.0;
+    let xs: Vec<u8> = (0..4)
+        .flat_map(|i| (bounds[0] + (i as f64 + 0.5) * dx).to_le_bytes())
+        .collect();
+    let ys: Vec<u8> = (0..4)
+        .flat_map(|i| (bounds[3] - (i as f64 + 0.5) * dy).to_le_bytes())
+        .collect();
+    let data: Vec<u8> = std::iter::repeat_n(value, 16)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    store.insert(format!("{base}/x/0"), xs);
+    store.insert(format!("{base}/y/0"), ys);
+    store.insert(format!("{base}/temp/0.0"), data);
 }
 
 #[tokio::test]
-async fn stac_reader_mixed_resolution_scl_mask_and_zarr_seam() {
+async fn stac_reader_mixed_resolution_scl_mask_and_real_zarr_asset() {
     let bounds = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
-    // 32x32 "10m" red & nir, 16x16 "20m" SCL (left=4 clear, right=9 cloud)
+    // 32x32 "10m" red & nir, 16x16 "20m" SCL (left=4 clear, right=9 cloud), and a real Zarr v2 store
     store.insert("mem://s2/B04.tif", make_const_cog_bytes(32, 32, bounds, &[100.0]));
     store.insert("mem://s2/B08.tif", make_const_cog_bytes(32, 32, bounds, &[300.0]));
     store.insert("mem://s2/SCL.tif", make_split_cog_bytes(16, 16, bounds, 4.0, 9.0));
+    insert_const_zarr_v2(&store, "mem://era5.zarr", bounds, 25.0);
     let item_json = serde_json::json!({
         "type": "Feature",
         "id": "s2-mixed",
@@ -216,11 +150,8 @@ async fn stac_reader_mixed_resolution_scl_mask_and_zarr_seam() {
     });
     store.insert("mem://s2/item.json", item_json.to_string().into_bytes());
 
+    // Zero registration boilerplate: TilerContext opens Zarr STAC assets directly via its ZarrCaches.
     let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
-    assert!(ctx.set_zarr_opener(Arc::new(MockZarrOpener {
-        value: 25.0,
-        bounds,
-    })));
 
     // 1. Mixed-resolution 10m B04/B08 + 20m SCL cloud-masked NDVI
     let reader = StacReader::open(
@@ -249,7 +180,40 @@ async fn stac_reader_mixed_resolution_scl_mask_and_zarr_seam() {
     // Right half cloud-masked: NaN
     assert!(ndvi[15].is_nan(), "expected NaN on cloud half, got {}", ndvi[15]);
 
-    // 2. Mixed COG + Zarr via ZarrAssetOpener seam
+    // 2. Single Zarr asset via StacReader::open (no mock, no opener registration)
+    let zarr_only = StacReader::open(
+        Arc::clone(&ctx),
+        "mem://s2/item.json",
+        &["ERA5".into()],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let zbuf = zarr_only.read(&geobox, &ReadOpts::default()).await.unwrap();
+    let zvals = zbuf.band_to_f32(0).unwrap();
+    assert!((zvals[0] - 25.0).abs() < 1e-3, "expected 25.0, got {}", zvals[0]);
+    let zpt = zarr_only.point(-9.5, 40.5, &PointOpts::default()).await.unwrap();
+    assert!((zpt.values[0].unwrap() - 25.0).abs() < 1e-3);
+    let zstats = zarr_only.statistics(&DatasetStatsOpts::default()).await.unwrap();
+    assert!((zstats.bands.get("ERA5").unwrap().mean.unwrap() - 25.0).abs() < 1e-3);
+    let zpng = zarr_only
+        .render(
+            &geobox,
+            &RenderPlan::new(
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 50.0),
+                    colormap: ColormapName::Viridis,
+                },
+                TilerOutputFormat::Raster(OutputFormat::Png),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(&zpng.bytes[..4], b"\x89PNG");
+
+    // 3. Mixed COG + Zarr directly through TilerContext::zarr_caches
     let mixed = StacReader::open(
         Arc::clone(&ctx),
         "mem://s2/item.json",

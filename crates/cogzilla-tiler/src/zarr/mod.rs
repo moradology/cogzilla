@@ -1,6 +1,6 @@
 //! Zarr v2/v3, Kerchunk (JSON/Parquet), and Icechunk dataset reader, unified
-//! [`ByteStoreZarrAdapter<S>`], per-context [`ZarrCaches`], spatiotemporal cube & timeseries
-//! extraction, and STAC [`crate::zarr_seam`] integration (#855).
+//! [`ByteStoreZarrAdapter<S>`], per-context [`ZarrCaches`], and spatiotemporal cube & timeseries
+//! extraction (#855).
 
 mod asset;
 pub mod cache;
@@ -25,10 +25,8 @@ pub mod zonal;
 use std::sync::Arc;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{EngineStats, TilerContext};
+use crate::cog::TilerContext;
 use crate::error::TilerError;
-use crate::gpu::GpuBackend;
-use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle, ZarrAssetOpener};
 
 pub use self::asset::{
     OpenedZarrAsset, TemporalRasterCube, ZarrOpenOpts, build_zarr_asset_info_value,
@@ -104,51 +102,6 @@ pub fn clear_zarr_caches<S: CogBlockStore>(ctx: &TilerContext<S>) {
     ctx.zarr_caches.clear();
 }
 
-/// Default [`ZarrAssetOpener`] registered on [`TilerContext<S>`] so `#856`'s `StacReader<S>`
-/// can open Zarr STAC assets via [`ZarrAssetOpener`] without importing `cogzilla_tiler::zarr`.
-pub struct ZarrReaderOpener {
-    caches: Arc<ZarrCaches>,
-    gpu: Option<Arc<GpuBackend>>,
-    stats: Option<Arc<EngineStats>>,
-}
-
-impl ZarrReaderOpener {
-    pub fn new(
-        caches: Arc<ZarrCaches>,
-        gpu: Option<Arc<GpuBackend>>,
-        stats: Option<Arc<EngineStats>>,
-    ) -> Self {
-        Self { caches, gpu, stats }
-    }
-}
-
-impl<S: ZarrByteStore> ZarrAssetOpener<S> for ZarrReaderOpener {
-    fn open_zarr_asset<'a>(
-        &'a self,
-        store: &'a S,
-        uri: &'a str,
-        variable: Option<&'a str>,
-        group: Option<&'a str>,
-    ) -> BoxZarrFuture<'a, Result<Arc<dyn ZarrAssetHandle>, TilerError>> {
-        Box::pin(async move {
-            let opts = ZarrOpenOpts::default_pinned();
-            let reader = ZarrReader::open(
-                store,
-                &self.caches,
-                self.gpu.clone(),
-                self.stats.clone(),
-                uri,
-                variable,
-                group,
-                &opts,
-            )
-            .await?;
-            let handle: Arc<dyn ZarrAssetHandle> = reader;
-            Ok(handle)
-        })
-    }
-}
-
 impl<S: CogBlockStore + ZarrByteStore> TilerContext<S> {
     /// Open a [`ZarrReader<S>`] backed by this context's store, [`ZarrCaches`], and [`GpuBackend`].
     pub async fn open_zarr(
@@ -169,22 +122,6 @@ impl<S: CogBlockStore + ZarrByteStore> TilerContext<S> {
             opts,
         )
         .await
-    }
-
-    /// Return the registered [`ZarrAssetOpener<S>`], lazily initializing a default
-    /// [`ZarrReaderOpener`] bound to this context's [`ZarrCaches`] and [`GpuBackend`].
-    pub fn zarr_opener_or_default(&self) -> &Arc<dyn ZarrAssetOpener<S>> {
-        if let Some(existing) = self.zarr_opener() {
-            return existing;
-        }
-        let opener: Arc<dyn ZarrAssetOpener<S>> = Arc::new(ZarrReaderOpener::new(
-            Arc::clone(&self.zarr_caches),
-            self.gpu.clone(),
-            Some(Arc::clone(&self.stats)),
-        ));
-        let _ = self.set_zarr_opener(opener);
-        self.zarr_opener()
-            .expect("zarr_opener initialized by zarr_opener_or_default")
     }
 }
 
@@ -430,18 +367,6 @@ mod tests {
         let b1 = stats.bands.get("b1").expect("b1 stats");
         assert!(matches!(b1.valid_pixels, StatCount::Int(16)));
         assert!((b1.mean.unwrap() - 85.0).abs() < 1e-3);
-
-        // ZarrAssetOpener / ZarrAssetHandle seam (#855 <-> #856)
-        let opener = ctx.zarr_opener_or_default();
-        let handle = opener
-            .open_zarr_asset(&ctx.store, "mem://v2.zarr", Some("temp"), None)
-            .await
-            .expect("open via zarr_seam");
-        let seam_pt = handle
-            .point(3.5, 0.5, &PointOpts::default())
-            .await
-            .expect("seam point");
-        assert!((seam_pt.values[0].unwrap() - 160.0).abs() < 1e-3);
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ pub(crate) fn is_single_band_fast_stats(bands: &BandRequest) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn render_expr_f32_plane(
     ctx: &TilerContext<CogStore>,
-    tiler_assets: &[crate::stac::StacRasterAsset],
+    tiler_assets: &[crate::stac::StacRasterAsset<Arc<CogStore>>],
     bbox: [f64; 4],
     eval_crs: &CrsModel,
     native_preview: bool,

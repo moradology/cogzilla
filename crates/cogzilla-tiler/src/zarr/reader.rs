@@ -1,4 +1,4 @@
-//! [`ZarrReader<S>`] implementing [`DatasetReader`] and [`ZarrAssetHandle`] over any [`ZarrByteStore`].
+//! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ZarrByteStore`].
 
 use std::future::Future;
 use std::sync::Arc;
@@ -25,7 +25,6 @@ use crate::vector::{
     ContourExtractSpec as VecContourSpec, VectorExtractMode as VecExtractMode,
     extract_vector_geojson, extract_vector_mvt,
 };
-use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle};
 
 use super::asset::{
     OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed, query_zarr_point_value,
@@ -54,7 +53,7 @@ fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> Rast
 }
 
 
-/// High-level Zarr dataset reader implementing [`DatasetReader`], [`ZarrAssetHandle`],
+/// High-level Zarr dataset reader implementing [`DatasetReader`],
 /// multidimensional [`Self::read_cube`] `(T, C, H, W)`, and chunk-amortized timeseries APIs (#855).
 #[derive(Clone)]
 pub struct ZarrReader<S: ByteStore> {
@@ -701,63 +700,6 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
         async move {
             compute_zarr_asset_stats_typed(gpu.as_deref(), stats.as_deref(), &asset, &opts).await
         }
-    }
-}
-
-impl<S: ZarrByteStore> ZarrAssetHandle for ZarrReader<S> {
-    fn info(&self) -> DatasetInfo {
-        self.dataset_info()
-    }
-
-    fn read<'a>(
-        &'a self,
-        geobox: &'a GeoBox,
-        opts: &'a ReadOpts,
-    ) -> BoxZarrFuture<'a, Result<RasterBuffer, TilerError>> {
-        Box::pin(async move { self.read_impl(geobox, opts).await })
-    }
-
-    fn render<'a>(
-        &'a self,
-        geobox: &'a GeoBox,
-        plan: &'a RenderPlan,
-    ) -> BoxZarrFuture<'a, Result<EncodedOutput, TilerError>> {
-        Box::pin(async move { self.render_impl(geobox, plan).await })
-    }
-
-    fn point<'a>(
-        &'a self,
-        lon: f64,
-        lat: f64,
-        opts: &'a PointOpts,
-    ) -> BoxZarrFuture<'a, Result<PointResult, TilerError>> {
-        Box::pin(async move {
-            query_zarr_point_value(
-                &self.asset,
-                lon,
-                lat,
-                lon,
-                lat,
-                opts.unscale,
-                opts.nodata_override,
-            )
-            .await
-        })
-    }
-
-    fn statistics<'a>(
-        &'a self,
-        opts: &'a DatasetStatsOpts,
-    ) -> BoxZarrFuture<'a, Result<DatasetStatistics, TilerError>> {
-        Box::pin(async move {
-            compute_zarr_asset_stats_typed(
-                self.gpu.as_deref(),
-                self.stats.as_deref(),
-                &self.asset,
-                opts,
-            )
-            .await
-        })
     }
 }
 

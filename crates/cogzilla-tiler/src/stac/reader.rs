@@ -32,20 +32,21 @@ use crate::stac::multi_asset::{
     sample_slot_plane,
 };
 use crate::stac::server_helpers::expression_parts;
+use crate::zarr::{ZarrByteStore, compute_zarr_asset_stats_typed, query_zarr_point_value};
 
-fn asset_dataset_info<S: CogBlockStore>(
+fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
 ) -> DatasetInfo {
     match asset {
         StacRasterAsset::Cog(cog) => CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info(),
-        StacRasterAsset::Zarr(z) => z.info(),
+        StacRasterAsset::Zarr(z) => z.dataset_info(),
     }
 }
 
-fn compute_assets_info<S: CogBlockStore>(
+fn compute_assets_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     names: &[String],
     fallback_bbox: Option<[f64; 4]>,
     mode: EpochFootprintMode,
@@ -111,9 +112,9 @@ fn apply_rewritten_expr_selection(
     Ok(())
 }
 
-async fn sample_assets_point_values<S: CogBlockStore>(
+async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
     ctx: &Arc<TilerContext<S>>,
-    assets: &[StacRasterAsset],
+    assets: &[StacRasterAsset<Z>],
     slot_bands: Option<&[u16]>,
     lon: f64,
     lat: f64,
@@ -132,7 +133,10 @@ async fn sample_assets_point_values<S: CogBlockStore>(
                     Ok::<_, TilerError>(pr.values.get((band_1based - 1) as usize).copied().flatten())
                 }
                 StacRasterAsset::Zarr(z) => {
-                    let pr = z.point(lon, lat, &opts).await?;
+                    let pr = query_zarr_point_value(
+                        z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
+                    )
+                    .await?;
                     Ok::<_, TilerError>(pr.values.first().copied().flatten())
                 }
             }
@@ -142,17 +146,17 @@ async fn sample_assets_point_values<S: CogBlockStore>(
 }
 
 /// Single-item STAC dataset reader supporting homogeneous COG, mixed-resolution COG+COG,
-/// and mixed COG+Zarr (via [`crate::zarr_seam::ZarrAssetHandle`]) assets.
-pub struct StacReader<S: CogBlockStore> {
+/// and mixed COG+Zarr assets.
+pub struct StacReader<S: CogBlockStore + ZarrByteStore> {
     pub ctx: Arc<TilerContext<S>>,
     pub item: Arc<StacItem>,
     pub asset_names: Vec<String>,
-    pub assets: ResolvedAssets,
+    pub assets: ResolvedAssets<S>,
     pub slot_bands: Option<Vec<u16>>,
     pub rewritten_expr: Option<String>,
 }
 
-impl<S: CogBlockStore> StacReader<S> {
+impl<S: CogBlockStore + ZarrByteStore> StacReader<S> {
     /// Load a STAC Item from `item_uri` and open its requested raster assets.
     pub async fn open(
         ctx: Arc<TilerContext<S>>,
@@ -202,7 +206,7 @@ impl<S: CogBlockStore> StacReader<S> {
     }
 }
 
-impl<S: CogBlockStore> DatasetReader for StacReader<S> {
+impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacReader<S> {
     fn info(&self) -> DatasetInfo {
         let poly = self.assets.as_polymorphic();
         compute_assets_info(&self.ctx, &poly, &self.asset_names, self.item.bbox, EpochFootprintMode::Union)
@@ -258,9 +262,6 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
                     return CogReader::from_opened(ctx, Arc::clone(cog))
                         .render(&geobox, &plan)
                         .await;
-                }
-                if let [StacRasterAsset::Zarr(z)] = poly.as_slice() {
-                    return z.render(&geobox, &plan).await;
                 }
                 if poly.len() > 1 && poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
                     let cogs = poly
@@ -449,7 +450,15 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
                     StacRasterAsset::Cog(cog) => {
                         CogReader::from_opened(Arc::clone(&ctx), Arc::clone(cog)).statistics(&opts).await?
                     }
-                    StacRasterAsset::Zarr(z) => z.statistics(&opts).await?,
+                    StacRasterAsset::Zarr(z) => {
+                        compute_zarr_asset_stats_typed(
+                            ctx.gpu.as_deref(),
+                            Some(&ctx.stats),
+                            z,
+                            &opts,
+                        )
+                        .await?
+                    }
                 };
                 if let Some((_, band_stat)) = sub.bands.into_iter().next() {
                     stats.bands.insert(name, band_stat);
@@ -462,18 +471,18 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
 
 /// Multi-epoch (`2..=4` STAC items, `t1_`..`t4_` & `t{e}_b{k}`) dataset reader implementing
 /// [`DatasetReader`], preserving `EpochFootprintMode::Intersection` vs `Op::Where` `Union` (#833).
-pub struct StacMultiEpochReader<S: CogBlockStore> {
+pub struct StacMultiEpochReader<S: CogBlockStore + ZarrByteStore> {
     pub ctx: Arc<TilerContext<S>>,
     pub items: Vec<Arc<StacItem>>,
     pub plan: MultiEpochPlan,
-    pub assets: Vec<StacRasterAsset>,
+    pub assets: Vec<StacRasterAsset<S>>,
     pub slot_bands: Option<Vec<u16>>,
     pub slot_epochs: Vec<usize>,
     pub rewritten_expr: Option<String>,
     pub slot_descriptions: Vec<String>,
 }
 
-impl<S: CogBlockStore> StacMultiEpochReader<S> {
+impl<S: CogBlockStore + ZarrByteStore> StacMultiEpochReader<S> {
     /// Load `2..=4` STAC Item URLs, plan asset slots, open all COG/Zarr assets concurrently,
     /// and finalize the rewritten `t1_`..`t4_` expression.
     #[allow(clippy::too_many_arguments)]
@@ -523,7 +532,7 @@ impl<S: CogBlockStore> StacMultiEpochReader<S> {
     }
 }
 
-impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
+impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S> {
     fn info(&self) -> DatasetInfo {
         compute_assets_info(
             &self.ctx, &self.assets, &self.slot_descriptions,
@@ -697,9 +706,9 @@ fn json_to_band_stats(v: &serde_json::Value) -> cogzilla_zonal::BandStats {
 }
 
 /// Convenience helper: sample a single [`StacRasterAsset`] into a `(1, H, W)` [`RasterBuffer`].
-pub async fn sample_asset_to_buffer<S: CogBlockStore>(
+pub async fn sample_asset_to_buffer<S: CogBlockStore, Z: ZarrByteStore>(
     ctx: &TilerContext<S>,
-    asset: &StacRasterAsset,
+    asset: &StacRasterAsset<Z>,
     band_1based: u16,
     geobox: &GeoBox,
     opts: &ReadOpts,
