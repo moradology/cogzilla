@@ -14,24 +14,36 @@
 //! When using `DiskBlockCache`, call `DiskBlockCache::flush()` during graceful shutdown to drain
 //! all queued background `DiskBlockCache::put_async` writes to disk before process exit.
 
+// Every module except `backend` (which contains the single `Mmap::map` call) forbids `unsafe_code`,
+// either via `#[forbid(unsafe_code)]` here or `#![forbid(unsafe_code)]` inside the module file.
+#[forbid(unsafe_code)]
 pub mod allowlist;
 pub mod backend;
 pub mod budget;
+#[forbid(unsafe_code)]
 pub mod byte_store;
 pub mod cache;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod cloud;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod coalescer;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod disk_cache;
+#[forbid(unsafe_code)]
 pub mod error;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod retry;
+#[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod s3;
+#[forbid(unsafe_code)]
 pub mod store;
 pub mod sync_map;
 pub mod zone_types;
