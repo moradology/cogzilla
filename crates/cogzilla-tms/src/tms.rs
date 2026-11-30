@@ -8,16 +8,30 @@ use cogzilla_raster::Affine2D;
 
 use crate::TmsError;
 
+/// Definition of a single zoom level (tile matrix) within an OGC [`TmsDef`].
+///
+/// `origin_x` and `origin_y` are always stored in `(easting/lon, northing/lat)` order regardless
+/// of [`TmsDef::ordered_axes`] or [`TmsDef::invert_axis`]; axis inversion is only applied when
+/// serializing OGC JSON via [`TmsDef::to_ogc_json`].
 #[derive(Debug, Clone, Copy)]
 pub struct TileMatrixDef {
+    /// Canonical OGC tile matrix identifier (usually `"0"`, `"1"`, ..., or negative in `CDB1GlobalGrid`).
     pub id: &'static str,
+    /// OGC scale denominator (relative to 0.28 mm standard pixel size).
     pub scale_denominator: f64,
+    /// Ground resolution per pixel in CRS units (metres for projected CRSes, degrees for geographic).
     pub cell_size: f64,
+    /// Upper-left corner X coordinate (easting or longitude) in CRS units.
     pub origin_x: f64,
+    /// Upper-left corner Y coordinate (northing or latitude) in CRS units.
     pub origin_y: f64,
+    /// Native tile width in pixels.
     pub tile_width: u32,
+    /// Native tile height in pixels.
     pub tile_height: u32,
+    /// Number of tile columns across the matrix.
     pub matrix_width: u64,
+    /// Number of tile rows across the matrix.
     pub matrix_height: u64,
 }
 
@@ -62,17 +76,157 @@ const fn build_zoom_index(matrices: &[TileMatrixDef]) -> [Option<usize>; MAX_IND
     index
 }
 
+/// OGC TileMatrixSet 2.0 definition with pre-indexed integer zoom levels.
+///
+/// Look up any of the 13 built-in TileMatrixSets with [`TmsDef::by_id`] (or [`lookup_tms`]).
+///
+/// # Axis order
+///
+/// All geometric methods on `TmsDef` — including [`TmsDef::tile_bounds`],
+/// [`TmsDef::tile_bounds_for_matrix`], [`TmsDef::tile_at`], and [`TmsDef::tiles_covering_wgs84`] —
+/// operate in `(x/lon, y/lat)` order regardless of [`Self::ordered_axes`] or [`Self::invert_axis`].
+/// `ordered_axes` and `invert_axis` only govern OGC JSON serialization in [`Self::to_ogc_json`].
 #[derive(Debug, Clone, Copy)]
 pub struct TmsDef {
+    /// Canonical TileMatrixSet identifier (e.g. `"WebMercatorQuad"`, `"WorldCRS84Quad"`).
     pub id: &'static str,
+    /// Human-readable title.
     pub title: &'static str,
+    /// OGC CRS URI or URN.
     pub crs_uri: &'static str,
+    /// EPSG code identifying the TileMatrixSet CRS.
     pub epsg: u16,
+    /// OGC axis labels in CRS definition order (used for OGC JSON serialization).
     pub ordered_axes: [&'static str; 2],
+    /// Whether OGC JSON `pointOfOrigin` swaps `(origin_x, origin_y)` to `[origin_y, origin_x]`.
     pub invert_axis: bool,
+    /// Ordered slice of tile matrices (zoom levels) belonging to this TileMatrixSet.
     pub matrices: &'static [TileMatrixDef],
     zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
 }
+
+/// Iterator over `(x, y)` tile coordinates covering a WGS84 bounding box at a fixed zoom level.
+///
+/// Returned by [`TmsDef::tiles_covering_wgs84`]. Handles antimeridian-crossing bounding boxes
+/// via up to two disjoint horizontal column spans so tiles in the middle of the globe are not
+/// yielded and no duplicate coordinates are emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileRangeIter {
+    col_span_a: Option<(u32, u32)>,
+    col_span_b: Option<(u32, u32)>,
+    row_end: u32,
+    cur_row: u32,
+    cur_col: u32,
+    in_second_span: bool,
+    done: bool,
+}
+
+impl TileRangeIter {
+    const fn empty() -> Self {
+        Self {
+            col_span_a: None,
+            col_span_b: None,
+            row_end: 0,
+            cur_row: 0,
+            cur_col: 0,
+            in_second_span: false,
+            done: true,
+        }
+    }
+
+    const fn from_spans(
+        col_span_a: (u32, u32),
+        col_span_b: Option<(u32, u32)>,
+        row_start: u32,
+        row_end: u32,
+    ) -> Self {
+        if col_span_a.0 > col_span_a.1 || row_start > row_end {
+            return Self::empty();
+        }
+        Self {
+            col_span_a: Some(col_span_a),
+            col_span_b,
+            row_end,
+            cur_row: row_start,
+            cur_col: col_span_a.0,
+            in_second_span: false,
+            done: false,
+        }
+    }
+
+    fn remaining_u64(&self) -> u64 {
+        if self.done {
+            return 0;
+        }
+        let Some((a0, a1)) = self.col_span_a else {
+            return 0;
+        };
+        let a_width = u64::from(a1) - u64::from(a0) + 1;
+        let b_width = match self.col_span_b {
+            Some((b0, b1)) if b0 <= b1 => u64::from(b1) - u64::from(b0) + 1,
+            _ => 0,
+        };
+        let cols_per_row = a_width + b_width;
+        let remaining_full_rows = u64::from(self.row_end) - u64::from(self.cur_row);
+        let remaining_in_cur_row = if self.in_second_span {
+            match self.col_span_b {
+                Some((_, b1)) => u64::from(b1) - u64::from(self.cur_col) + 1,
+                None => 0,
+            }
+        } else {
+            (u64::from(a1) - u64::from(self.cur_col) + 1) + b_width
+        };
+        remaining_full_rows
+            .saturating_mul(cols_per_row)
+            .saturating_add(remaining_in_cur_row)
+    }
+}
+
+impl Iterator for TileRangeIter {
+    type Item = (u32, u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let (x, y) = (self.cur_col, self.cur_row);
+        let active_end = if self.in_second_span {
+            self.col_span_b.map_or(self.cur_col, |(_, e)| e)
+        } else {
+            self.col_span_a.map_or(self.cur_col, |(_, e)| e)
+        };
+        if self.cur_col < active_end {
+            self.cur_col += 1;
+        } else if !self.in_second_span {
+            if let Some((b_start, _)) = self.col_span_b {
+                self.in_second_span = true;
+                self.cur_col = b_start;
+            } else if self.cur_row < self.row_end {
+                self.cur_row += 1;
+                self.cur_col = self.col_span_a.map_or(0, |(s, _)| s);
+            } else {
+                self.done = true;
+            }
+        } else if self.cur_row < self.row_end {
+            self.cur_row += 1;
+            self.in_second_span = false;
+            self.cur_col = self.col_span_a.map_or(0, |(s, _)| s);
+        } else {
+            self.done = true;
+        }
+        Some((x, y))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.remaining_u64();
+        match usize::try_from(rem) {
+            Ok(n) => (n, Some(n)),
+            Err(_) => (usize::MAX, None),
+        }
+    }
+}
+
+impl std::iter::FusedIterator for TileRangeIter {}
 
 const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
     TileMatrixDef { id: "-10", scale_denominator: 397569609.9759771_f64, cell_size: 1.0_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 1, tile_height: 1, matrix_width: 360, matrix_height: 180 },
@@ -467,6 +621,14 @@ pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, 
 }
 
 impl TmsDef {
+    /// Look up one of the built-in OGC TileMatrixSets by its canonical identifier
+    /// (e.g. `"WebMercatorQuad"`, `"WorldCRS84Quad"`), returning
+    /// [`TmsError::UnknownTileMatrixSet`] if `id` is not registered.
+    #[inline]
+    pub fn by_id(id: &str) -> Result<&'static Self, TmsError> {
+        lookup_tms_or_err(id)
+    }
+
     /// Construct a [`TmsDef`] and pre-index its integer zoom levels (`0..=32`) for O(1) lookup.
     pub const fn new(
         id: &'static str,
@@ -514,13 +676,21 @@ impl TmsDef {
         self.matrices.iter().find(|m| m.id == id)
     }
 
-    /// Return `[min_x, min_y, max_x, max_y]` in the TMS's native `(easting/lon, northing/lat)` CRS,
-    /// expanded by `buffer` pixels on all 4 sides.
+    /// Return `[minx, miny, maxx, maxy]` in the TMS's native CRS, expanded by `buffer` pixels on
+    /// all 4 sides.
+    ///
+    /// Coordinates are always returned in `(x/lon, y/lat)` order regardless of
+    /// [`Self::ordered_axes`] or [`Self::invert_axis`].
     pub fn tile_bounds(&self, z: u8, x: u32, y: u32, buffer: f32, tile_size: u32) -> Option<[f64; 4]> {
         let m = self.matrix(z)?;
         self.tile_bounds_for_matrix(m, x, y, buffer, tile_size)
     }
 
+    /// Return `[minx, miny, maxx, maxy]` for tile `(x, y)` in matrix `m`, expanded by `buffer`
+    /// pixels on all 4 sides.
+    ///
+    /// Coordinates are always returned in `(x/lon, y/lat)` order regardless of
+    /// [`Self::ordered_axes`] or [`Self::invert_axis`].
     pub fn tile_bounds_for_matrix(
         &self,
         m: &TileMatrixDef,
@@ -540,6 +710,222 @@ impl TmsDef {
         let max_y = tile_max_y + pad_y;
         let min_y = max_y - span_y - 2.0 * pad_y;
         Some([min_x, min_y, max_x, max_y])
+    }
+
+    /// Map WGS84 `(lon, lat)` in degrees to the tile `(x, y)` containing it at zoom `z`.
+    ///
+    /// Returns `None` if `lon` or `lat` is non-finite or outside WGS84 / TMS domain bounds
+    /// (for example `|lat| > 85.0511287798°` in `WebMercatorQuad`, or points outside a regional
+    /// grid), or if zoom `z` is not defined in this TileMatrixSet.
+    pub fn tile_at(&self, lon: f64, lat: f64, z: u8) -> Option<(u32, u32)> {
+        if !lon.is_finite()
+            || !lat.is_finite()
+            || !(-180.0..=180.0).contains(&lon)
+            || !(-90.0..=90.0).contains(&lat)
+        {
+            return None;
+        }
+        let m = self.matrix(z)?;
+        if m.matrix_width == 0 || m.matrix_height == 0 {
+            return None;
+        }
+        let dst_crs = self.crs_model().ok()?;
+        if matches!(dst_crs, CrsModel::Epsg3857)
+            && lat.abs() > cogzilla_proj::WEB_MERCATOR_MAX_LAT
+        {
+            return None;
+        }
+        let (x, y) = dst_crs.from_lonlat_deg(lon, lat);
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let span_x = m.cell_size * (m.tile_width as f64);
+        let span_y = m.cell_size * (m.tile_height as f64);
+        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
+            return None;
+        }
+        let col_f = (x - m.origin_x) / span_x;
+        let row_f = (m.origin_y - y) / span_y;
+        if !col_f.is_finite() || !row_f.is_finite() {
+            return None;
+        }
+        let mw = m.matrix_width as f64;
+        let mh = m.matrix_height as f64;
+        let eps = 1e-9;
+        if col_f < -eps || col_f > mw + eps || row_f < -eps || row_f > mh + eps {
+            return None;
+        }
+        let col = (col_f.floor() as i64).clamp(0, (m.matrix_width - 1) as i64) as u64;
+        let row = (row_f.floor() as i64).clamp(0, (m.matrix_height - 1) as i64) as u64;
+        Some((u32::try_from(col).ok()?, u32::try_from(row).ok()?))
+    }
+
+    /// Return an iterator over all `(x, y)` tiles at zoom `z` covering `wgs84_bounds`
+    /// (`[min_lon, min_lat, max_lon, max_lat]`).
+    ///
+    /// Returns `None` if zoom `z` is not defined, the TMS CRS cannot be constructed, or
+    /// `wgs84_bounds` contains non-finite values or invalid latitudes (`min_lat > max_lat` or
+    /// outside `[-90, 90]`). Returns an empty iterator when the bounding box does not intersect
+    /// the tile matrix extent.
+    ///
+    /// Antimeridian-crossing bounding boxes (RFC 7946 `min_lon > max_lon` such as
+    /// `[170.0, -10.0, -170.0, 10.0]`, or unwrapped intervals such as `[170.0, -10.0, 190.0, 10.0]`)
+    /// are split cleanly into eastern and western column spans on global cylindrical/geographic
+    /// grids without yielding tiles in the middle of the globe or duplicates.
+    pub fn tiles_covering_wgs84(
+        &self,
+        wgs84_bounds: [f64; 4],
+        z: u8,
+    ) -> Option<TileRangeIter> {
+        if !wgs84_bounds.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let [mut w, s, mut e, n] = wgs84_bounds;
+        if s > n || s < -90.0 || n > 90.0 {
+            return None;
+        }
+        let m = self.matrix(z)?;
+        if m.matrix_width == 0 || m.matrix_height == 0 {
+            return Some(TileRangeIter::empty());
+        }
+        let dst_crs = self.crs_model().ok()?;
+
+        // Normalize wholly-shifted 0..360 or -360..0 regional intervals (e.g. [235, 295]).
+        if w <= e && (e - w) < 360.0 - 1e-9 {
+            if w >= 180.0 - 1e-9 && e > 180.0 + 1e-9 {
+                w -= 360.0;
+                e -= 360.0;
+            } else if e <= -180.0 + 1e-9 && w < -180.0 - 1e-9 {
+                w += 360.0;
+                e += 360.0;
+            }
+        }
+
+        let span_x = m.cell_size * (m.tile_width as f64);
+        let span_y = m.cell_size * (m.tile_height as f64);
+        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
+            return None;
+        }
+        let total_w = span_x * (m.matrix_width as f64);
+        let total_h = span_y * (m.matrix_height as f64);
+        let grid_min_x = m.origin_x;
+        let grid_max_x = m.origin_x + total_w;
+        let grid_max_y = m.origin_y;
+        let grid_min_y = m.origin_y - total_h;
+        let max_c = m.matrix_width - 1;
+        let max_r = m.matrix_height - 1;
+
+        let wrap_lon = |l: f64| {
+            if (-180.0..=180.0).contains(&l) {
+                l
+            } else {
+                ((l + 180.0).rem_euclid(360.0)) - 180.0
+            }
+        };
+
+        let project_piece = |pw: f64, pe: f64, ps: f64, pn: f64| -> Option<(u32, u32, u32, u32)> {
+            let (lat_s, lat_n) = if matches!(dst_crs, CrsModel::Epsg3857) {
+                if pn < -cogzilla_proj::WEB_MERCATOR_MAX_LAT
+                    || ps > cogzilla_proj::WEB_MERCATOR_MAX_LAT
+                {
+                    return None;
+                }
+                (
+                    ps.clamp(
+                        -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                        cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    ),
+                    pn.clamp(
+                        -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                        cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                    ),
+                )
+            } else {
+                (ps.clamp(-90.0, 90.0), pn.clamp(-90.0, 90.0))
+            };
+            let acc = walk_edge_bounds(1.0, 1.0, 8, f64::INFINITY, |u, v| {
+                let lon = wrap_lon(pw + u * (pe - pw));
+                let lat = lat_s + v * (lat_n - lat_s);
+                Some(dst_crs.from_lonlat_deg(lon, lat))
+            });
+            if !acc.is_valid() {
+                return None;
+            }
+            let [min_x, min_y, max_x, max_y] = acc.bounds();
+            let eps = 1e-9;
+            if max_x < grid_min_x - eps
+                || min_x > grid_max_x + eps
+                || max_y < grid_min_y - eps
+                || min_y > grid_max_y + eps
+            {
+                return None;
+            }
+            let c0 = ((min_x - m.origin_x) / span_x)
+                .floor()
+                .clamp(0.0, max_c as f64) as u64;
+            let c1_raw = if (max_x - min_x).abs() <= 1e-12 {
+                ((max_x - m.origin_x) / span_x).floor()
+            } else {
+                (((max_x - m.origin_x) / span_x) - 1e-9).floor()
+            };
+            let c1 = c1_raw.clamp(c0 as f64, max_c as f64) as u64;
+            let r0 = ((m.origin_y - max_y) / span_y)
+                .floor()
+                .clamp(0.0, max_r as f64) as u64;
+            let r1_raw = if (max_y - min_y).abs() <= 1e-12 {
+                ((m.origin_y - min_y) / span_y).floor()
+            } else {
+                (((m.origin_y - min_y) / span_y) - 1e-9).floor()
+            };
+            let r1 = r1_raw.clamp(r0 as f64, max_r as f64) as u64;
+            Some((
+                u32::try_from(c0).ok()?,
+                u32::try_from(c1).ok()?,
+                u32::try_from(r0).ok()?,
+                u32::try_from(r1).ok()?,
+            ))
+        };
+
+        let is_global_cylindrical = dst_crs.is_geographic()
+            || dst_crs.is_web_mercator()
+            || matches!(dst_crs, CrsModel::WorldMercator);
+
+        if is_global_cylindrical {
+            if w <= e && (e - w) >= 360.0 - 1e-9 {
+                return Some(match project_piece(-180.0, 180.0, s, n) {
+                    Some((c0, c1, r0, r1)) => TileRangeIter::from_spans((c0, c1), None, r0, r1),
+                    None => TileRangeIter::empty(),
+                });
+            }
+            let crosses_am = w > e || e > 180.0 + 1e-9 || w < -180.0 - 1e-9;
+            if crosses_am {
+                let w_norm = wrap_lon(w);
+                let e_norm = wrap_lon(e);
+                let east = project_piece(w_norm, 180.0, s, n);
+                let west = project_piece(-180.0, e_norm, s, n);
+                return Some(match (west, east) {
+                    (Some((wc0, wc1, wr0, wr1)), Some((ec0, ec1, er0, er1))) => {
+                        let r0 = wr0.min(er0);
+                        let r1 = wr1.max(er1);
+                        if wc1.saturating_add(1) >= ec0 {
+                            TileRangeIter::from_spans((wc0.min(ec0), wc1.max(ec1)), None, r0, r1)
+                        } else {
+                            TileRangeIter::from_spans((wc0, wc1), Some((ec0, ec1)), r0, r1)
+                        }
+                    }
+                    (Some((c0, c1, r0, r1)), None) | (None, Some((c0, c1, r0, r1))) => {
+                        TileRangeIter::from_spans((c0, c1), None, r0, r1)
+                    }
+                    (None, None) => TileRangeIter::empty(),
+                });
+            }
+        }
+
+        let (w_eff, e_eff) = if w > e { (w, e + 360.0) } else { (w, e) };
+        Some(match project_piece(w_eff, e_eff, s, n) {
+            Some((c0, c1, r0, r1)) => TileRangeIter::from_spans((c0, c1), None, r0, r1),
+            None => TileRangeIter::empty(),
+        })
     }
 
     /// Compute `(min_col, max_col, min_row, max_row)` tile index limits for `wgs84_bounds`
@@ -905,6 +1291,106 @@ mod tests {
         // Out-of-bounds coordinates rejected
         assert_eq!(tile_origin_span(m4, 16, 0), None);
         assert_eq!(tile_origin_span(m4, 0, 16), None);
+    }
+
+    #[test]
+    fn tms_by_id_resolves_known_and_rejects_unknown() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+        assert_eq!(wm.id, "WebMercatorQuad");
+        assert_eq!(wm.epsg, 3857);
+        let crs84 = TmsDef::by_id("WorldCRS84Quad").unwrap();
+        assert_eq!(crs84.epsg, 4326);
+        assert!(matches!(
+            TmsDef::by_id("UnknownGrid"),
+            Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "UnknownGrid"
+        ));
+    }
+
+    #[test]
+    fn tile_at_maps_wgs84_and_rejects_out_of_domain_and_non_finite() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+        // z=0 single tile
+        assert_eq!(wm.tile_at(0.0, 0.0, 0), Some((0, 0)));
+        assert_eq!(wm.tile_at(-180.0, 85.0, 0), Some((0, 0)));
+        assert_eq!(wm.tile_at(180.0, -85.0, 0), Some((0, 0)));
+        // z=1 quadrants
+        assert_eq!(wm.tile_at(-90.0, 45.0, 1), Some((0, 0)));
+        assert_eq!(wm.tile_at(90.0, 45.0, 1), Some((1, 0)));
+        assert_eq!(wm.tile_at(-90.0, -45.0, 1), Some((0, 1)));
+        assert_eq!(wm.tile_at(90.0, -45.0, 1), Some((1, 1)));
+        // San Francisco at z=4
+        assert_eq!(wm.tile_at(-122.4194, 37.7749, 4), Some((2, 6)));
+        // Beyond Web Mercator latitude limit
+        assert_eq!(wm.tile_at(0.0, 89.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, -89.0, 2), None);
+        // Invalid WGS84 coords, non-finite, unknown zoom
+        assert_eq!(wm.tile_at(181.0, 0.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, 91.0, 2), None);
+        assert_eq!(wm.tile_at(f64::NAN, 0.0, 2), None);
+        assert_eq!(wm.tile_at(0.0, f64::INFINITY, 2), None);
+        assert_eq!(wm.tile_at(0.0, 0.0, 30), None);
+
+        // WorldCRS84Quad (2x1 at z=0)
+        let crs84 = TmsDef::by_id("WorldCRS84Quad").unwrap();
+        assert_eq!(crs84.tile_at(-90.0, 0.0, 0), Some((0, 0)));
+        assert_eq!(crs84.tile_at(90.0, 0.0, 0), Some((1, 0)));
+        assert_eq!(crs84.tile_at(180.0, -90.0, 0), Some((1, 0)));
+
+        // Regional TMS: UTM31WGS84Quad has no z=0 and rejects points far outside zone 31
+        let utm31 = TmsDef::by_id("UTM31WGS84Quad").unwrap();
+        assert_eq!(utm31.tile_at(3.0, 45.0, 0), None);
+        assert!(utm31.tile_at(3.0, 45.0, 1).is_some());
+        assert_eq!(utm31.tile_at(-120.0, 0.0, 1), None);
+    }
+
+    #[test]
+    fn tiles_covering_wgs84_handles_normal_antimeridian_and_edge_cases() {
+        let wm = TmsDef::by_id("WebMercatorQuad").unwrap();
+
+        // Normal bbox around null island at z=2 (4x4): touches (1,1), (2,1), (1,2), (2,2)
+        let iter = wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 2).unwrap();
+        assert_eq!(iter.size_hint(), (4, Some(4)));
+        let tiles: Vec<(u32, u32)> = iter.collect();
+        assert_eq!(tiles, vec![(1, 1), (2, 1), (1, 2), (2, 2)]);
+
+        // Antimeridian crossing (RFC 7946 w > e) at z=4 (16x16):
+        // Should ONLY yield columns 0 and 15 across rows 7..=8 (4 tiles, not 32!)
+        let am_iter = wm.tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 4).unwrap();
+        assert_eq!(am_iter.size_hint(), (4, Some(4)));
+        let am_tiles: Vec<(u32, u32)> = am_iter.collect();
+        assert_eq!(am_tiles, vec![(0, 7), (15, 7), (0, 8), (15, 8)]);
+
+        // Unwrapped antimeridian crossing [170, -10, 190, 10] produces identical tiles
+        let am_unwrapped: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, 190.0, 10.0], 4)
+            .unwrap()
+            .collect();
+        assert_eq!(am_unwrapped, am_tiles);
+
+        // Antimeridian crossing at z=0 and z=1 merges touching/overlapping spans without duplicates
+        let z0_tiles: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 0)
+            .unwrap()
+            .collect();
+        assert_eq!(z0_tiles, vec![(0, 0)]);
+
+        let z1_tiles: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([170.0, -10.0, -170.0, 10.0], 1)
+            .unwrap()
+            .collect();
+        assert_eq!(z1_tiles, vec![(0, 0), (1, 0), (0, 1), (1, 1)]);
+
+        // Entirely above Web Mercator max latitude yields empty iterator
+        let polar_empty: Vec<(u32, u32)> = wm
+            .tiles_covering_wgs84([-10.0, 86.0, 10.0, 89.0], 2)
+            .unwrap()
+            .collect();
+        assert!(polar_empty.is_empty());
+
+        // Unknown zoom, inverted latitude, or NaN returns None
+        assert!(wm.tiles_covering_wgs84([-10.0, -10.0, 10.0, 10.0], 30).is_none());
+        assert!(wm.tiles_covering_wgs84([-10.0, 20.0, 10.0, 10.0], 2).is_none());
+        assert!(wm.tiles_covering_wgs84([f64::NAN, -10.0, 10.0, 10.0], 2).is_none());
     }
 }
 
