@@ -12,7 +12,7 @@ const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 thread_local! {
     static PNG_COMPRESSOR: RefCell<Compressor> = RefCell::new(
-        Compressor::new(CompressionLvl::fastest()),
+        Compressor::new(CompressionLvl::new(1).unwrap_or_default()),
     );
 }
 
