@@ -42,4 +42,18 @@ pub enum MlError {
     Tms(#[from] cogzilla_tms::TmsError),
     #[error("raster error: {0}")]
     Raster(String),
+    #[error("patch {patch_id:?} failed: {source}")]
+    PatchFailed {
+        patch_id: String,
+        #[source]
+        source: Box<MlError>,
+    },
+    #[error("patch {patch_id:?} modality {modality:?} ({uri}) failed: {source}")]
+    ModalityFailed {
+        patch_id: String,
+        modality: String,
+        uri: String,
+        #[source]
+        source: Box<MlError>,
+    },
 }

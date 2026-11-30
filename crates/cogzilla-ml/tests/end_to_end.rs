@@ -18,12 +18,12 @@ use cogzilla_kernel::render::tensor::{
     SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
 };
 use cogzilla_ml::chip::{
-    ChipConfig, ChipFormat, evaluate_patch, parse_speckle_algo, run_chip_with_store,
-    run_pipe_with_store,
+    ChipConfig, ChipFormat, RESUME_FINGERPRINT_FILE, evaluate_patch, parse_speckle_algo,
+    run_chip_with_store, run_pipe_with_store,
 };
 use cogzilla_ml::inspect::{InspectOptions, inspect_uri_with_store};
 use cogzilla_ml::manifest::{ManifestPatch, load_manifest};
-use cogzilla_ml::recipe::{DatasetRecipe, ModalitySpec, parse_simple_toml_recipe};
+use cogzilla_ml::recipe::{DatasetRecipe, ModalityKind, ModalitySpec, parse_simple_toml_recipe};
 use cogzilla_ml::sample::{SampleConfig, sample_patches_with_store};
 use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
 use cogzilla_ml::stitch::{
@@ -284,6 +284,7 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
         shuffle: false,
         shard: None,
         resume: true,
+        continue_on_error: false,
         concurrency: 4,
         prefetch: 8,
     };
@@ -352,15 +353,15 @@ async fn end_to_end_sample_chip_pipe_stats_stitch_and_resume() {
     let mut pipe1_buf = Vec::new();
     let pipe0_cfg = ChipConfig {
         recipe: DatasetRecipe {
+            version: Some(1),
             modalities: vec![ModalitySpec {
                 name: "image".into(),
-                kind: "cog".into(),
+                kind: ModalityKind::Cog,
                 uri: "mem://rgb.tif".into(),
                 bands: vec![],
                 assets: vec![],
                 variable: None,
                 expression: None,
-                dem_algorithm: None,
                 sar_filter: None,
                 resample: "bilinear".into(),
                 nodata: None,
@@ -561,16 +562,16 @@ async fn stac_recipe_routes_through_stac_reader() {
     };
 
     let recipe = DatasetRecipe {
+        version: Some(1),
         modalities: vec![
             ModalitySpec {
                 name: "s2_stack".into(),
-                kind: "stac".into(),
+                kind: ModalityKind::Stac,
                 uri: "mem://s2/item.json".into(),
                 bands: vec![],
                 assets: vec!["B08".into(), "B04".into()],
                 variable: None,
                 expression: None,
-                dem_algorithm: None,
                 sar_filter: None,
                 resample: "nearest".into(),
                 nodata: None,
@@ -578,13 +579,12 @@ async fn stac_recipe_routes_through_stac_reader() {
             },
             ModalitySpec {
                 name: "s2_ndvi".into(),
-                kind: "stac".into(),
+                kind: ModalityKind::Stac,
                 uri: String::new(),
                 bands: vec![],
                 assets: vec!["B08".into(), "B04".into()],
                 variable: None,
                 expression: Some("(B08 - B04) / (B08 + B04)".into()),
-                dem_algorithm: None,
                 sar_filter: None,
                 resample: "nearest".into(),
                 nodata: None,
@@ -640,16 +640,16 @@ async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
     };
 
     let recipe = DatasetRecipe {
+        version: Some(1),
         modalities: vec![
             ModalitySpec {
                 name: "mosaic_from_patch_scenes".into(),
-                kind: "mosaic".into(),
+                kind: ModalityKind::Mosaic,
                 uri: String::new(),
                 bands: vec![],
                 assets: vec![],
                 variable: None,
                 expression: None,
-                dem_algorithm: None,
                 sar_filter: None,
                 resample: "nearest".into(),
                 nodata: None,
@@ -657,13 +657,12 @@ async fn mosaic_recipe_composites_multiple_scenes_via_mosaic_reader() {
             },
             ModalitySpec {
                 name: "mosaic_from_catalog".into(),
-                kind: "mosaic".into(),
+                kind: ModalityKind::Mosaic,
                 uri: "mem://m/catalog.json".into(),
                 bands: vec![],
                 assets: vec![],
                 variable: None,
                 expression: None,
-                dem_algorithm: None,
                 sar_filter: None,
                 resample: "nearest".into(),
                 nodata: None,
@@ -728,4 +727,207 @@ fn speckle_defaults_match_tiler_algorithm_registry() {
 
     assert!(parse_speckle_algo("hillshade").is_err());
     assert!(parse_speckle_algo("nonexistent").is_err());
+}
+
+#[tokio::test]
+async fn patch_error_includes_patch_id_and_modality_and_continue_on_error_records_failures() {
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    store.insert("mem://ok.tif", build_const_geo_cog(bounds, 8, 8, 5.0));
+    let item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "ok-item",
+        "bbox": bounds,
+        "properties": { "datetime": "2025-05-10T00:00:00Z" },
+        "assets": {
+            "visual": { "href": "mem://ok.tif", "type": "image/tiff; application=geotiff" }
+        }
+    });
+    store.insert("mem://ok_item.json", item.to_string().into_bytes());
+
+    let good_patch = ManifestPatch {
+        patch_id: "patch_good_01".into(),
+        epsg: 4326,
+        affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+        width: 8,
+        height: 8,
+        bbox: bounds,
+        scene_ids: vec!["mem://ok_item.json".into()],
+        timestamp: None,
+    };
+    let bad_patch = ManifestPatch {
+        patch_id: "patch_bad_02".into(),
+        epsg: 4326,
+        affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+        width: 8,
+        height: 8,
+        bbox: bounds,
+        scene_ids: vec!["mem://missing_item.json".into()],
+        timestamp: None,
+    };
+
+    // STAC modality with empty URI uses each patch's `scene_ids[0]`, so `bad_patch` fails
+    // while `good_patch` succeeds.
+    let recipe = DatasetRecipe {
+        version: Some(1),
+        modalities: vec![ModalitySpec {
+            name: "optical_stac".into(),
+            kind: ModalityKind::Stac,
+            uri: String::new(),
+            bands: vec![],
+            assets: vec!["visual".into()],
+            variable: None,
+            expression: None,
+            sar_filter: None,
+            resample: "nearest".into(),
+            nodata: None,
+            unscale: false,
+        }],
+        labels: None,
+    };
+
+    let work = temp_dir("err_ctx");
+    let fail_fast_cfg = ChipConfig {
+        recipe: recipe.clone(),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: work.join("fail_fast"),
+        shard_size: 4,
+        continue_on_error: false,
+        ..Default::default()
+    };
+
+    // Default fail-fast error includes both patch_id and modality name.
+    let err = run_chip_with_store(
+        store.clone(),
+        &[good_patch.clone(), bad_patch.clone()],
+        &fail_fast_cfg,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("patch_bad_02"), "error should contain patch_id: {err}");
+    assert!(err.contains("optical_stac"), "error should contain modality name: {err}");
+
+    // With continue_on_error = true, good_patch is emitted and bad_patch is recorded.
+    let continue_cfg = ChipConfig {
+        recipe,
+        format: ChipFormat::WebDatasetTar,
+        out_dir: work.join("continue"),
+        shard_size: 4,
+        continue_on_error: true,
+        ..Default::default()
+    };
+    let summary = run_chip_with_store(store, &[good_patch, bad_patch], &continue_cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_emitted, 1);
+    assert_eq!(summary.patches_failed, 1);
+    assert_eq!(summary.failed_patches.len(), 1);
+    assert_eq!(summary.failed_patches[0].patch_id, "patch_bad_02");
+    assert!(summary.failed_patches[0].error.contains("optical_stac"));
+
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[tokio::test]
+async fn resume_detects_changed_recipe_or_shard_size_and_allows_legacy_dir_without_fingerprint() {
+    let bounds = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    store.insert("mem://a.tif", build_const_geo_cog(bounds, 8, 8, 1.0));
+    store.insert("mem://b.tif", build_const_geo_cog(bounds, 8, 8, 2.0));
+
+    let patches = vec![
+        ManifestPatch {
+            patch_id: "p0".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec![],
+            timestamp: None,
+        },
+        ManifestPatch {
+            patch_id: "p1".into(),
+            epsg: 4326,
+            affine: [1.0 / 8.0, 0.0, -10.0, 0.0, -1.0 / 8.0, 41.0],
+            width: 8,
+            height: 8,
+            bbox: bounds,
+            scene_ids: vec![],
+            timestamp: None,
+        },
+    ];
+
+    let make_recipe = |uri: &str| DatasetRecipe {
+        version: Some(1),
+        modalities: vec![ModalitySpec {
+            name: "img".into(),
+            kind: ModalityKind::Cog,
+            uri: uri.into(),
+            bands: vec![],
+            assets: vec![],
+            variable: None,
+            expression: None,
+            sar_filter: None,
+            resample: "nearest".into(),
+            nodata: None,
+            unscale: false,
+        }],
+        labels: None,
+    };
+
+    let work = temp_dir("resume_fp");
+    let base_cfg = ChipConfig {
+        recipe: make_recipe("mem://a.tif"),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: work.clone(),
+        shard_size: 1,
+        resume: true,
+        ..Default::default()
+    };
+
+    // Initial run writes shards + fingerprint sidecar.
+    let s1 = run_chip_with_store(store.clone(), &patches, &base_cfg)
+        .await
+        .unwrap();
+    assert_eq!(s1.patches_emitted, 2);
+    assert!(work.join(RESUME_FINGERPRINT_FILE).exists());
+
+    // Changing recipe URI must error on --resume.
+    let changed_recipe_cfg = ChipConfig {
+        recipe: make_recipe("mem://b.tif"),
+        ..base_cfg.clone()
+    };
+    let err_recipe = run_chip_with_store(store.clone(), &patches, &changed_recipe_cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_recipe.contains("recipe changed"), "expected recipe mismatch error: {err_recipe}");
+
+    // Changing shard_size must error on --resume.
+    let changed_shard_cfg = ChipConfig {
+        shard_size: 2,
+        ..base_cfg.clone()
+    };
+    let err_shard = run_chip_with_store(store.clone(), &patches, &changed_shard_cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_shard.contains("shard_size changed"),
+        "expected shard_size mismatch error: {err_shard}"
+    );
+
+    // Removing the fingerprint file preserves backward compatibility with legacy shard dirs.
+    std::fs::remove_file(work.join(RESUME_FINGERPRINT_FILE)).unwrap();
+    let s_legacy = run_chip_with_store(store, &patches, &base_cfg)
+        .await
+        .unwrap();
+    assert_eq!(s_legacy.patches_emitted, 0);
+    assert_eq!(s_legacy.patches_skipped_resume, 2);
+    assert!(work.join(RESUME_FINGERPRINT_FILE).exists());
+
+    let _ = std::fs::remove_dir_all(&work);
 }
