@@ -2,7 +2,7 @@
 //! and TileRequest assembly.
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;

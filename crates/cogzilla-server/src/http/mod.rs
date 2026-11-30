@@ -204,8 +204,8 @@ use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::engine::{BandRequest, EngineError, TileEngine, TileRequest};
 use self::paint::Paint;
 #[cfg(test)]
-use cogzilla_catalog::pixel_selection::Fold;
-use cogzilla_catalog::pixel_selection::{Selected, Selection};
+use cogzilla_kernel::pixel_selection::Fold;
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
     list_colormaps_json, list_tms_json,

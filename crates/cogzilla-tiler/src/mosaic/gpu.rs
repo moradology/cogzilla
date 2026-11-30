@@ -1,6 +1,6 @@
-//! GPU mosaic compositing extension (`FoldGpuExt`) for [`cogzilla_catalog::pixel_selection::Fold<f32>`].
+//! GPU mosaic compositing extension (`FoldGpuExt`) for [`cogzilla_kernel::pixel_selection::Fold<f32>`].
 
-use cogzilla_catalog::pixel_selection::{Fold, Selected};
+use cogzilla_kernel::pixel_selection::{Fold, Selected};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;

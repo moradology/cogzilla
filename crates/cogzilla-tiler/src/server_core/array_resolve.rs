@@ -4,7 +4,7 @@
 use std::future::Future;
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::{Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, encode_npy_header, f32_npy_shape,

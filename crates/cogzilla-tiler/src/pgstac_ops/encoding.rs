@@ -1,7 +1,7 @@
 //! Encoding, colormap, and band-painting helpers for pgSTAC mosaics.
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::Selected;
+use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;

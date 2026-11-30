@@ -9,11 +9,16 @@
 //! and its functions of one and two arguments. A program that uses any of that says so
 //! ([`Program::plain`]): band math over planes, whose arrays are typed from the expression's
 //! text, reads plain arithmetic only.
+//!
+//! Parsing delegates to [`crate::expr_ast`] so `point_expr` and [`crate::expr_vm`] share one
+//! canonical tokenizer and precedence grammar.
+
+use crate::expr_ast::{BinaryOp, CmpOp, Expr, ParseOptions, UnaryOp, parse_expr};
 
 /// A parsed expression: one tree per `;`-separated part.
 pub struct Program {
-    /// Each part's tree, its text, and the bands it reads, by index.
-    parts: Vec<(Node, String, Box<[usize]>)>,
+    /// Each part's tree, its text, the bands it reads (by index), and its numexpr result kind.
+    parts: Vec<(Node, String, Box<[usize]>, Kind)>,
     /// Whether any part goes beyond arithmetic and the first functions.
     extended: bool,
 }
@@ -41,7 +46,7 @@ enum BitOp {
 enum More {
     Call2(fn(f64, f64) -> f64, Node, Node),
     /// A comparison, 1 where it holds and 0 where not.
-    Cmp(Cmp, Node, Node),
+    Cmp(CmpOp, Node, Node),
     /// `&`, `|`, or `xor`: logic over comparisons/predicates, bits over whole numbers.
     Bits(BitOp, Node, Node),
     /// `<<` (`true`) or `>>` (`false`): bit shifts over whole numbers.
@@ -66,16 +71,6 @@ pub enum Kind {
     Bool,
     Whole,
     Double,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Cmp {
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    Eq,
-    Ne,
 }
 
 /// `x` as a whole number for numexpr's bit operations, which take no fractions.
@@ -134,28 +129,6 @@ impl Node {
             Node::More(more) => more.reads(into),
         }
     }
-
-    /// What numexpr makes of this tree over bands of whole numbers: sums, differences,
-    /// products, `%`, `//`, `**`, bits and `where` keep them whole; a division, a function
-    /// (`abs` included) and a literal with a fraction make doubles; a comparison is a bool.
-    /// The tree is one parsed with `typing`, where a literal with a fraction is marked.
-    fn kind(&self) -> Kind {
-        match self {
-            Node::Num(_) | Node::Band(_) => Kind::Whole,
-            Node::Call(..) => Kind::Double,
-            Node::Neg(a) => a.kind().max(Kind::Whole),
-            Node::Bin(b'/', ..) => Kind::Double,
-            Node::Bin(_, a, b) => a.kind().max(b.kind()).max(Kind::Whole),
-            Node::More(more) => match more.as_ref() {
-                More::FloorDiv(a, b) | More::Shift(_, a, b) => a.kind().max(b.kind()).max(Kind::Whole),
-                More::BitNotInt(a) => a.kind().max(Kind::Whole),
-                More::Bits(_, a, b) | More::Where(_, a, b) => a.kind().max(b.kind()),
-                More::Not(a) => a.kind(),
-                More::Cmp(..) | More::Bit(..) | More::In(..) => Kind::Bool,
-                More::Call2(..) => Kind::Double,
-            },
-        }
-    }
 }
 
 impl More {
@@ -172,12 +145,12 @@ impl More {
                     return f64::NAN;
                 }
                 let holds = match op {
-                    Cmp::Lt => a < b,
-                    Cmp::Le => a <= b,
-                    Cmp::Gt => a > b,
-                    Cmp::Ge => a >= b,
-                    Cmp::Eq => a == b,
-                    Cmp::Ne => a != b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Ge => a >= b,
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
                 };
                 f64::from(u8::from(holds))
             }
@@ -293,16 +266,16 @@ impl Program {
             if parts.len() == MAX_RESULTS {
                 return Err(format!("expression has more than {MAX_RESULTS} results"));
             }
-            let mut parser = Parser { src: part.as_bytes(), pos: 0, bands, depth: 0, extended: false, typing: false };
-            let node = parser.comparison()?;
-            extended |= parser.extended;
-            parser.skip_space();
-            if parser.pos != parser.src.len() {
-                return Err(format!("Invalid expression '{part}'"));
-            }
+            let ast = parse_expr(part, ParseOptions::point_expr())?;
+            let mut lowerer = Lowerer {
+                bands,
+                extended: false,
+            };
+            let (node, kind) = lowerer.lower(&ast)?;
+            extended |= lowerer.extended;
             let mut reads = Vec::new();
             node.reads(&mut reads);
-            parts.push((node, part.to_string(), reads.into_boxed_slice()));
+            parts.push((node, part.to_string(), reads.into_boxed_slice(), kind));
         }
         if parts.is_empty() {
             return Err("Invalid expression ''".into());
@@ -318,16 +291,10 @@ impl Program {
 
     /// The type of the results stacked, over bands of whole numbers, as numexpr and numpy
     /// give it: bools if every result is a comparison, doubles if any is, whole otherwise.
-    ///
-    /// Each part is parsed again to read it: the tree that is worked out per pixel does not
-    /// tell `2.0` from `2`, so that the loop over a plane's pixels stays as it is.
     pub fn kind(&self) -> Kind {
         self.parts
             .iter()
-            .map(|(_, text, _)| {
-                let mut parser = Parser { src: text.as_bytes(), pos: 0, bands: usize::MAX, depth: 0, extended: false, typing: true };
-                parser.comparison().map_or(Kind::Double, |tree| tree.kind())
-            })
+            .map(|(_, _, _, kind)| *kind)
             .max()
             .unwrap_or(Kind::Double)
     }
@@ -348,7 +315,7 @@ impl Program {
     /// `nan_to_num`: zero for `0/0`, and the largest number there is, of either sign, for
     /// a division by zero.
     pub fn eval(&self, part: usize, bands: &[f64]) -> f64 {
-        let (tree, _, reads) = &self.parts[part];
+        let (tree, _, reads, _) = &self.parts[part];
         let v = tree.eval(bands);
         if v.is_finite() {
             return v;
@@ -359,17 +326,20 @@ impl Program {
                 _ => return f64::NAN,
             }
         }
-        cogzilla_kernel::band_math_nan_to_num_f64(v)
+        crate::band_math_nan_to_num_f64(v)
     }
 
     /// The text of each part, as it was written.
     pub fn sources(&self) -> impl Iterator<Item = &str> {
-        self.parts.iter().map(|(_, text, _)| text.as_str())
+        self.parts.iter().map(|(_, text, _, _)| text.as_str())
     }
 
     /// Each part with every `bN` replaced by that band's description.
     pub fn describe(&self, descriptions: &[String]) -> Vec<String> {
-        self.parts.iter().map(|(_, text, _)| describe(text, descriptions)).collect()
+        self.parts
+            .iter()
+            .map(|(_, text, _, _)| describe(text, descriptions))
+            .collect()
     }
 }
 
@@ -419,244 +389,111 @@ fn describe(part: &str, descriptions: &[String]) -> String {
     out
 }
 
-/// The longest expression taken, the most results one may have, and how deep it may nest.
+/// The longest expression taken, and the most `;`-separated results one may have.
 pub const MAX_EXPRESSION_BYTES: usize = 4096;
 pub const MAX_RESULTS: usize = 16;
-const MAX_DEPTH: usize = 64;
 
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
+struct Lowerer {
     bands: usize,
-    /// How many operands are open around the one being read.
-    depth: usize,
-    /// Whether anything beyond arithmetic and the first functions was read.
     extended: bool,
-    /// Whether the tree is read for its type ([`Program::kind`]): a literal with a fraction
-    /// or an exponent, a double to numexpr, is then a call, which types as one.
-    typing: bool,
 }
 
-/// What a literal with a fraction is wrapped in when a tree is read for its type.
-fn real(x: f64) -> f64 {
-    x
-}
-
-impl Parser<'_> {
-    fn skip_space(&mut self) {
-        while self.src.get(self.pos).is_some_and(u8::is_ascii_whitespace) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat(&mut self, token: &str) -> bool {
-        self.skip_space();
-        if self.src[self.pos..].starts_with(token.as_bytes()) {
-            self.pos += token.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    /// One comparison at most, as numexpr has them: `a < b < c` is not read.
-    fn comparison(&mut self) -> Result<Node, String> {
-        let left = self.bit_or()?;
-        self.skip_space();
-        let rest = &self.src[self.pos..];
-        let op = if rest.starts_with(b"<=") {
-            Some((Cmp::Le, 2))
-        } else if rest.starts_with(b">=") {
-            Some((Cmp::Ge, 2))
-        } else if rest.starts_with(b"==") {
-            Some((Cmp::Eq, 2))
-        } else if rest.starts_with(b"!=") {
-            Some((Cmp::Ne, 2))
-        } else if rest.starts_with(b"<") && !rest.starts_with(b"<<") {
-            Some((Cmp::Lt, 1))
-        } else if rest.starts_with(b">") && !rest.starts_with(b">>") {
-            Some((Cmp::Gt, 1))
-        } else {
-            None
-        };
-        let Some((op, len)) = op else { return Ok(left) };
-        self.pos += len;
-        self.extended = true;
-        let right = self.bit_or()?;
-        Ok(Node::More(Box::new(More::Cmp(op, left, right))))
-    }
-
-    fn bit_or(&mut self) -> Result<Node, String> {
-        let mut v = self.bit_and()?;
-        while self.eat("|") {
-            self.extended = true;
-            v = Node::More(Box::new(More::Bits(BitOp::Or, v, self.bit_and()?)));
-        }
-        Ok(v)
-    }
-
-    fn bit_and(&mut self) -> Result<Node, String> {
-        let mut v = self.shift()?;
-        while self.eat("&") {
-            self.extended = true;
-            v = Node::More(Box::new(More::Bits(BitOp::And, v, self.shift()?)));
-        }
-        Ok(v)
-    }
-
-    fn shift(&mut self) -> Result<Node, String> {
-        let mut v = self.sum()?;
-        loop {
-            if self.eat("<<") {
-                self.extended = true;
-                v = Node::More(Box::new(More::Shift(true, v, self.sum()?)));
-            } else if self.eat(">>") {
-                self.extended = true;
-                v = Node::More(Box::new(More::Shift(false, v, self.sum()?)));
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-
-    fn sum(&mut self) -> Result<Node, String> {
-        let mut v = self.product()?;
-        loop {
-            if self.eat("+") {
-                v = Node::Bin(b'+', Box::new(v), Box::new(self.product()?));
-            } else if self.eat("-") {
-                v = Node::Bin(b'-', Box::new(v), Box::new(self.product()?));
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-
-    fn product(&mut self) -> Result<Node, String> {
-        let mut v = self.unary()?;
-        loop {
-            self.skip_space();
-            // `**` belongs to the power rule, not to multiplication.
-            if self.src[self.pos..].starts_with(b"**") {
-                return Ok(v);
-            }
-            if self.eat("*") {
-                v = Node::Bin(b'*', Box::new(v), Box::new(self.unary()?));
-            } else if self.eat("//") {
-                self.extended = true;
-                v = Node::More(Box::new(More::FloorDiv(v, self.unary()?)));
-            } else if self.eat("/") {
-                v = Node::Bin(b'/', Box::new(v), Box::new(self.unary()?));
-            } else if self.eat("%") {
-                v = Node::Bin(b'%', Box::new(v), Box::new(self.unary()?));
-            } else {
-                return Ok(v);
-            }
-        }
-    }
-
-    /// Every way the parser calls itself goes through here, so this is where depth is counted.
-    fn unary(&mut self) -> Result<Node, String> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(format!("expression nests deeper than {MAX_DEPTH}"));
-        }
-        let node = self.operand();
-        self.depth -= 1;
-        node
-    }
-
-    fn operand(&mut self) -> Result<Node, String> {
-        if self.eat("-") {
-            return Ok(Node::Neg(Box::new(self.unary()?)));
-        }
-        if self.eat("+") {
-            return self.unary();
-        }
-        if self.eat("~") {
-            self.extended = true;
-            return Ok(Node::More(Box::new(More::Not(self.unary()?))));
-        }
-        let base = self.primary()?;
-        if self.eat("**") {
-            // Right-associative, and binds tighter than a leading minus on its right.
-            return Ok(Node::Bin(b'^', Box::new(base), Box::new(self.unary()?)));
-        }
-        Ok(base)
-    }
-
-    fn primary(&mut self) -> Result<Node, String> {
-        self.skip_space();
-        let start = self.pos;
-        let Some(&c) = self.src.get(self.pos) else {
-            return Err("Invalid expression: unexpected end".into());
-        };
-        if c == b'(' {
-            self.pos += 1;
-            let v = self.comparison()?;
-            if !self.eat(")") {
-                return Err("Invalid expression: missing ')'".into());
-            }
-            return Ok(v);
-        }
-        if c.is_ascii_digit() || c == b'.' {
-            while self.src.get(self.pos).is_some_and(|b| b.is_ascii_digit() || *b == b'.') {
-                self.pos += 1;
-            }
-            // An exponent: 1e-3, 2E5.
-            if self.src.get(self.pos).is_some_and(|b| matches!(b, b'e' | b'E')) {
-                let mark = self.pos;
-                self.pos += 1;
-                if self.src.get(self.pos).is_some_and(|b| matches!(b, b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                        self.pos += 1;
-                    }
-                } else {
-                    self.pos = mark;
-                }
-            }
-            let text = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
-            let v = text.parse::<f64>().map_err(|_| format!("Invalid number '{text}'"))?;
-            return Ok(if self.typing && text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
-                Node::Call(real, Box::new(Node::Num(v)))
-            } else {
-                Node::Num(v)
-            });
-        }
-        if c.is_ascii_alphabetic() || c == b'_' {
-            while self.src.get(self.pos).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-                self.pos += 1;
-            }
-            let ident = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
-            if self.eat("(") {
-                let mut args = vec![self.comparison()?];
-                while self.eat(",") {
-                    if args.len() == 17 {
-                        return Err(format!("function '{ident}' takes at most 17 arguments"));
-                    }
-                    args.push(self.comparison()?);
-                }
-                if !self.eat(")") {
-                    return Err("Invalid expression: missing ')'".into());
-                }
-                if ident != "in" && args.len() > 3 {
-                    return Err(format!("function '{ident}' takes at most three arguments"));
-                }
-                return self.call(ident, args);
-            }
-            return match band_index(ident).filter(|n| *n < self.bands) {
-                Some(n) => Ok(Node::Band(n)),
+impl Lowerer {
+    fn lower(&mut self, expr: &Expr<'_>) -> Result<(Node, Kind), String> {
+        match expr {
+            Expr::Num {
+                value, is_float, ..
+            } => Ok((
+                Node::Num(*value),
+                if *is_float { Kind::Double } else { Kind::Whole },
+            )),
+            Expr::Ident(ident) => match band_index(ident).filter(|n| *n < self.bands) {
+                Some(n) => Ok((Node::Band(n), Kind::Whole)),
                 None => Err(format!("Invalid band/asset name '{ident}'")),
-            };
+            },
+            Expr::Unary { op, expr } => {
+                let (inner, k) = self.lower(expr)?;
+                match op {
+                    UnaryOp::Neg => Ok((Node::Neg(Box::new(inner)), k.max(Kind::Whole))),
+                    UnaryOp::Not => {
+                        self.extended = true;
+                        Ok((Node::More(Box::new(More::Not(inner))), k))
+                    }
+                }
+            }
+            Expr::Binary { op, lhs, rhs } => {
+                let (l, lk) = self.lower(lhs)?;
+                let (r, rk) = self.lower(rhs)?;
+                match op {
+                    BinaryOp::Add => Ok((
+                        Node::Bin(b'+', Box::new(l), Box::new(r)),
+                        lk.max(rk).max(Kind::Whole),
+                    )),
+                    BinaryOp::Sub => Ok((
+                        Node::Bin(b'-', Box::new(l), Box::new(r)),
+                        lk.max(rk).max(Kind::Whole),
+                    )),
+                    BinaryOp::Mul => Ok((
+                        Node::Bin(b'*', Box::new(l), Box::new(r)),
+                        lk.max(rk).max(Kind::Whole),
+                    )),
+                    BinaryOp::Div => Ok((Node::Bin(b'/', Box::new(l), Box::new(r)), Kind::Double)),
+                    BinaryOp::FloorDiv => {
+                        self.extended = true;
+                        Ok((
+                            Node::More(Box::new(More::FloorDiv(l, r))),
+                            lk.max(rk).max(Kind::Whole),
+                        ))
+                    }
+                    BinaryOp::Mod => Ok((
+                        Node::Bin(b'%', Box::new(l), Box::new(r)),
+                        lk.max(rk).max(Kind::Whole),
+                    )),
+                    BinaryOp::Pow => Ok((
+                        Node::Bin(b'^', Box::new(l), Box::new(r)),
+                        lk.max(rk).max(Kind::Whole),
+                    )),
+                    BinaryOp::BitAnd => {
+                        self.extended = true;
+                        Ok((
+                            Node::More(Box::new(More::Bits(BitOp::And, l, r))),
+                            lk.max(rk),
+                        ))
+                    }
+                    BinaryOp::BitOr => {
+                        self.extended = true;
+                        Ok((
+                            Node::More(Box::new(More::Bits(BitOp::Or, l, r))),
+                            lk.max(rk),
+                        ))
+                    }
+                    BinaryOp::Shl => {
+                        self.extended = true;
+                        Ok((
+                            Node::More(Box::new(More::Shift(true, l, r))),
+                            lk.max(rk).max(Kind::Whole),
+                        ))
+                    }
+                    BinaryOp::Shr => {
+                        self.extended = true;
+                        Ok((
+                            Node::More(Box::new(More::Shift(false, l, r))),
+                            lk.max(rk).max(Kind::Whole),
+                        ))
+                    }
+                }
+            }
+            Expr::Cmp { op, lhs, rhs } => {
+                let (l, _) = self.lower(lhs)?;
+                let (r, _) = self.lower(rhs)?;
+                self.extended = true;
+                Ok((Node::More(Box::new(More::Cmp(*op, l, r))), Kind::Bool))
+            }
+            Expr::Call { name, args } => self.lower_call(name, args),
         }
-        Err(format!("Invalid expression: unexpected '{}'", c as char))
     }
 
-    /// A call of `ident` on `args`, by numexpr's functions.
-    fn call(&mut self, ident: &str, mut args: Vec<Node>) -> Result<Node, String> {
+    fn lower_call(&mut self, ident: &str, raw_args: &[Expr<'_>]) -> Result<(Node, Kind), String> {
         if matches!(
             ident,
             "focal_max" | "focal_min" | "focal_mean" | "focal_std" | "dx" | "dy" | "grad"
@@ -665,13 +502,31 @@ impl Parser<'_> {
                 "spatial operator '{ident}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
             ));
         }
+        if raw_args.len() > 17 {
+            return Err(format!("function '{ident}' takes at most 17 arguments"));
+        }
+        if ident != "in" && raw_args.len() > 3 {
+            return Err(format!("function '{ident}' takes at most three arguments"));
+        }
+        let mut args = Vec::with_capacity(raw_args.len());
+        let mut kinds = Vec::with_capacity(raw_args.len());
+        for a in raw_args {
+            let (node, kind) = self.lower(a)?;
+            args.push(node);
+            kinds.push(kind);
+        }
+
         let arity = |n: usize| {
             if args.len() == n {
                 Ok(())
             } else {
-                Err(format!("function '{ident}' takes {n} argument{}", if n == 1 { "" } else { "s" }))
+                Err(format!(
+                    "function '{ident}' takes {n} argument{}",
+                    if n == 1 { "" } else { "s" }
+                ))
             }
         };
+
         let two: Option<fn(f64, f64) -> f64> = match ident {
             "arctan2" => Some(f64::atan2),
             "fmod" => Some(|a, b| a % b),
@@ -684,15 +539,17 @@ impl Parser<'_> {
             self.extended = true;
             let b = args.pop().unwrap_or(Node::Num(f64::NAN));
             let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok(Node::More(Box::new(More::Call2(function, a, b))));
+            return Ok((Node::More(Box::new(More::Call2(function, a, b))), Kind::Double));
         }
         if ident == "where" {
             arity(3)?;
             self.extended = true;
+            let kb = kinds[2];
+            let ka = kinds[1];
             let b = args.pop().unwrap_or(Node::Num(f64::NAN));
             let a = args.pop().unwrap_or(Node::Num(f64::NAN));
             let c = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok(Node::More(Box::new(More::Where(c, a, b))));
+            return Ok((Node::More(Box::new(More::Where(c, a, b))), ka.max(kb)));
         }
         if ident == "in" {
             if !(2..=17).contains(&args.len()) {
@@ -700,28 +557,36 @@ impl Parser<'_> {
             }
             self.extended = true;
             let x = args.remove(0);
-            return Ok(Node::More(Box::new(More::In(x, args.into_boxed_slice()))));
+            return Ok((
+                Node::More(Box::new(More::In(x, args.into_boxed_slice()))),
+                Kind::Bool,
+            ));
         }
         if matches!(ident, "bitand" | "bitor" | "xor" | "bitxor" | "shl" | "shr" | "bit") {
             arity(2)?;
             self.extended = true;
+            let (ka, kb) = (kinds[0], kinds[1]);
             let b = args.pop().unwrap_or(Node::Num(f64::NAN));
             let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-            let more = match ident {
-                "bitand" => More::Bits(BitOp::And, a, b),
-                "bitor" => More::Bits(BitOp::Or, a, b),
-                "xor" | "bitxor" => More::Bits(BitOp::Xor, a, b),
-                "shl" => More::Shift(true, a, b),
-                "shr" => More::Shift(false, a, b),
-                _ => More::Bit(a, b),
+            let (more, kind) = match ident {
+                "bitand" => (More::Bits(BitOp::And, a, b), ka.max(kb)),
+                "bitor" => (More::Bits(BitOp::Or, a, b), ka.max(kb)),
+                "xor" | "bitxor" => (More::Bits(BitOp::Xor, a, b), ka.max(kb)),
+                "shl" => (More::Shift(true, a, b), ka.max(kb).max(Kind::Whole)),
+                "shr" => (More::Shift(false, a, b), ka.max(kb).max(Kind::Whole)),
+                _ => (More::Bit(a, b), Kind::Bool),
             };
-            return Ok(Node::More(Box::new(more)));
+            return Ok((Node::More(Box::new(more)), kind));
         }
         if ident == "bitnot" {
             arity(1)?;
             self.extended = true;
+            let ka = kinds[0];
             let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-            return Ok(Node::More(Box::new(More::BitNotInt(arg))));
+            return Ok((
+                Node::More(Box::new(More::BitNotInt(arg))),
+                ka.max(Kind::Whole),
+            ));
         }
         arity(1)?;
         let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
@@ -746,7 +611,7 @@ impl Parser<'_> {
         };
         if let Some(function) = later {
             self.extended = true;
-            return Ok(Node::Call(function, Box::new(arg)));
+            return Ok((Node::Call(function, Box::new(arg)), Kind::Double));
         }
         // The functions every expression reader here has always taken.
         let function: fn(f64) -> f64 = match ident {
@@ -765,7 +630,7 @@ impl Parser<'_> {
             "ceil" => f64::ceil,
             other => return Err(format!("function '{other}' is not supported in expressions")),
         };
-        Ok(Node::Call(function, Box::new(arg)))
+        Ok((Node::Call(function, Box::new(arg)), Kind::Double))
     }
 }
 
@@ -774,7 +639,10 @@ mod tests {
     use super::*;
 
     fn run(expr: &str, values: &[Option<f64>]) -> Result<(Vec<Option<f64>>, Vec<String>), String> {
-        let names: Vec<String> = ["red_b1", "nir_b1", "blue_b1"].iter().map(|s| s.to_string()).collect();
+        let names: Vec<String> = ["red_b1", "nir_b1", "blue_b1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         apply(expr, values, &names[..values.len().min(3)])
     }
 
@@ -795,10 +663,30 @@ mod tests {
     fn whole_numbers_as_numexpr_types_them() {
         // Read from numexpr itself, over uint16 bands.
         let kind = |e: &str| Program::parse(e, 2).unwrap().kind();
-        for e in ["b1*2", "b1+b2;b2-b1", "-b1", "b1%3", "b1//2", "b1**2", "where(b1>5,b1,0)", "where(b1>1.5,b1,0)", "b1&3", "b1>5;b1*2"] {
+        for e in [
+            "b1*2",
+            "b1+b2;b2-b1",
+            "-b1",
+            "b1%3",
+            "b1//2",
+            "b1**2",
+            "where(b1>5,b1,0)",
+            "where(b1>1.5,b1,0)",
+            "b1&3",
+            "b1>5;b1*2",
+        ] {
             assert_eq!(kind(e), Kind::Whole, "{e}");
         }
-        for e in ["b1/1", "abs(b1)", "b1*2.0", "b1*1e1", ".5*b1", "minimum(b1,b2)", "b1*2;b1/2", "where(b1>5,b1,0.5)"] {
+        for e in [
+            "b1/1",
+            "abs(b1)",
+            "b1*2.0",
+            "b1*1e1",
+            ".5*b1",
+            "minimum(b1,b2)",
+            "b1*2;b1/2",
+            "where(b1>5,b1,0.5)",
+        ] {
             assert_eq!(kind(e), Kind::Double, "{e}");
         }
         for e in ["b1>5", "(b1>5)&(b2<3)", "~(b1>5);b2==1"] {
@@ -879,7 +767,8 @@ mod tests {
         assert!(!Program::parse("b1<<2", 2).unwrap().plain());
         // Functional bitwise aliases, bit(x, k), and in(x, v1..v16) QA helpers.
         let qa = [Some(21824.0), Some(21832.0), Some(9.0)];
-        let one_qa = |e: &str| apply(e, &qa, &["qa".into(), "qa2".into(), "scl".into()]).unwrap().0[0];
+        let one_qa =
+            |e: &str| apply(e, &qa, &["qa".into(), "qa2".into(), "scl".into()]).unwrap().0[0];
         assert_eq!(one_qa("bitand(b1, 24) == 0"), Some(1.0));
         assert_eq!(one_qa("bitand(b2, 24) == 0"), Some(0.0));
         assert_eq!(one_qa("bitor(8, 4)"), Some(12.0));
@@ -897,14 +786,34 @@ mod tests {
             Some(0.0)
         );
         assert_eq!(Program::parse("bit(b1, 3)", 2).unwrap().kind(), Kind::Bool);
-        assert_eq!(Program::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(), Kind::Bool);
-        assert_eq!(Program::parse("bitand(b1, 24)", 2).unwrap().kind(), Kind::Whole);
-        assert_eq!(Program::parse("bitnot(b1)", 2).unwrap().kind(), Kind::Whole);
+        assert_eq!(
+            Program::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(),
+            Kind::Bool
+        );
+        assert_eq!(
+            Program::parse("bitand(b1, 24)", 2).unwrap().kind(),
+            Kind::Whole
+        );
+        assert_eq!(
+            Program::parse("bitnot(b1)", 2).unwrap().kind(),
+            Kind::Whole
+        );
         // A band with no value is no value through all of it.
-        assert_eq!(run("where(b1>0,1,0);~(b1>0)", &[None, Some(1.0)]).unwrap().0, [None, None]);
+        assert_eq!(
+            run("where(b1>0,1,0);~(b1>0)", &[None, Some(1.0)]).unwrap().0,
+            [None, None]
+        );
         // Who reads what: plain arithmetic, or more.
         assert!(Program::parse("(b2-b1)/(b2+b1)*sqrt(b1)", 2).unwrap().plain());
-        for e in ["b1>1", "b1//2", "~b1", "where(b1>1,b1,0)", "log1p(b1)", "b1&b2", "minimum(b1,b2)"] {
+        for e in [
+            "b1>1",
+            "b1//2",
+            "~b1",
+            "where(b1>1,b1,0)",
+            "log1p(b1)",
+            "b1&b2",
+            "minimum(b1,b2)",
+        ] {
             assert!(!Program::parse(e, 2).unwrap().plain(), "{e}");
         }
         assert_eq!(run("B1+b2", &v).unwrap().1, ["red_b1+nir_b1"]);
@@ -917,10 +826,21 @@ mod tests {
         assert_eq!(out, [None, Some(6.0)]);
         // Arithmetic with no answer is a number all the same, as numpy's nan_to_num makes it.
         assert_eq!(run("b1/b2", &[Some(1.0), Some(0.0)]).unwrap().0, [Some(f64::MAX)]);
-        assert_eq!(run("-b1/b2;b2/b2;sqrt(b2-b1)", &[Some(1.0), Some(0.0)]).unwrap().0, [Some(f64::MIN), Some(0.0), Some(0.0)]);
+        assert_eq!(
+            run("-b1/b2;b2/b2;sqrt(b2-b1)", &[Some(1.0), Some(0.0)])
+                .unwrap()
+                .0,
+            [Some(f64::MIN), Some(0.0), Some(0.0)]
+        );
         // Not where a band it reads has no value, whatever the other bands hold.
-        assert_eq!(run("b1/b2;b3/b3", &[None, Some(0.0), Some(0.0)]).unwrap().0, [None, Some(0.0)]);
-        assert_eq!(run("nir-red", &[Some(1.0)]).unwrap_err(), "Invalid band/asset name 'nir'");
+        assert_eq!(
+            run("b1/b2;b3/b3", &[None, Some(0.0), Some(0.0)]).unwrap().0,
+            [None, Some(0.0)]
+        );
+        assert_eq!(
+            run("nir-red", &[Some(1.0)]).unwrap_err(),
+            "Invalid band/asset name 'nir'"
+        );
         assert!(run("b1 +", &[Some(1.0)]).is_err());
         assert!(run("(b1", &[Some(1.0)]).is_err());
         assert!(run("b1 b1", &[Some(1.0)]).is_err());

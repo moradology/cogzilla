@@ -4,7 +4,7 @@
 use cogzilla_kernel::{ColorFormula, ColormapName, ResampleMode};
 
 use crate::engine::EngineError;
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 
 use super::{
     algorithm_params, parse_bbox4, parse_coord_crs_with_epsg, parse_ext_format,

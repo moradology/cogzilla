@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use cogzilla_catalog::catalog::{DatetimeRange, SceneCatalog, wgs84_bbox_to_3857};
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::{CogStore, OpenedCog};
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};

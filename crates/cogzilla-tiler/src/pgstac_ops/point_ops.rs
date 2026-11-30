@@ -16,7 +16,7 @@ pub fn point_expression(
     descriptions: &[String],
 ) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String> {
     let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
-    let (results, described) = cogzilla_catalog::point_expr::apply(expression, &numbers, descriptions)?;
+    let (results, described) = cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)?;
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
     let values = results.into_iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect();
     Ok((values, names, described))

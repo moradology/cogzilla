@@ -2,9 +2,9 @@
 //!
 //! All algorithm names, parameter defaults, rescale windows, and colormaps come directly from
 //! [`cogzilla_tiler::algorithms`] (`lookup_algorithm`, `DemParams`, `resolve_dem_spec`) and
-//! [`cogzilla_catalog::pixel_selection::Selection::parse`] — zero duplicated default tables (#818).
+//! [`cogzilla_kernel::pixel_selection::Selection::parse`] — zero duplicated default tables (#818).
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, CurvatureKind, ResampleMode};
 use cogzilla_tiler::{
     AlgorithmId, DEFAULT_RESAMPLE_MODE, DemParams, RenderOptions as TilerRenderOptions, RenderPlan,
@@ -131,7 +131,7 @@ pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> ColormapName {
     s.and_then(ColormapName::from_str_opt).unwrap_or(fallback)
 }
 
-/// Parse a mosaic pixel-selection string via [`cogzilla_catalog::pixel_selection::Selection::parse`].
+/// Parse a mosaic pixel-selection string via [`cogzilla_kernel::pixel_selection::Selection::parse`].
 pub fn parse_pixel_selection(s: Option<&str>) -> Option<Selection> {
     s.and_then(|raw| Selection::parse(&raw.trim().to_ascii_lowercase()))
 }

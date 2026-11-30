@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
 };

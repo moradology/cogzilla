@@ -9,7 +9,7 @@
 //!    parity over `WasmByteStore` (`MemoryByteStore` host backend).
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_kernel::{ColormapName, CurvatureKind, DemAlgorithm, ResampleMode};
 use cogzilla_raster::{SampleType, SpeckleAlgorithm};
@@ -295,7 +295,7 @@ fn speckle_and_demo_options_parsing() {
     assert_eq!(p.tpi_radius_m, Some(600.0));
     assert!(p.dem_normalize);
 
-    // Pixel selection delegates to cogzilla_catalog::pixel_selection::Selection::parse.
+    // Pixel selection delegates to cogzilla_kernel::pixel_selection::Selection::parse.
     assert_eq!(parse_pixel_selection(Some("p25")), Some(Selection::Percentile(25)));
     assert_eq!(parse_pixel_selection(Some("medoid")), Some(Selection::Medoid));
     assert_eq!(parse_pixel_selection(Some("lowest")), Some(Selection::Lowest));

@@ -3,7 +3,7 @@
 //! math. The renderers work in single precision; an array they write is rewritten in this
 //! type before it is answered.
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_raster::SampleType;
 
 /// The type that holds the numbers of both, as numpy promotes them when it stacks bands.

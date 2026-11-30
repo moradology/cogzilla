@@ -1,7 +1,7 @@
 //! Pure GDAL-parity warp math, asset band selection, and pixel-selection limits.
 
-use cogzilla_catalog::pixel_selection::{Fold, Sample, Selection};
-use cogzilla_catalog::point_expr::Program;
+use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
+use cogzilla_kernel::point_expr::Program;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;

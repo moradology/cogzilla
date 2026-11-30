@@ -12,7 +12,7 @@
 
 use cogzilla_kernel::{ColorFormula, ColormapName};
 
-use cogzilla_catalog::pixel_selection::Selected;
+use cogzilla_kernel::pixel_selection::Selected;
 use crate::BandRequest;
 
 /// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double

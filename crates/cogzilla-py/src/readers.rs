@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use cogzilla_catalog::pixel_selection::Selection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_catalog::{
     CatalogQuery, GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog, SceneCatalog,
     is_geoparquet_catalog_uri, load_catalog_json_str, wgs84_bbox_to_3857,

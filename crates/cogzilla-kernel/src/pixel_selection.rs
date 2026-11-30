@@ -16,6 +16,11 @@
 //!
 //! A value is not valid when the scene has no data there, which the renderer writes as NaN.
 
+/// Validation or memory-budget error returned by [`Fold`] configuration and guard checks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PixelSelectionError(pub String);
+
 /// A pixel selection method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
@@ -275,12 +280,11 @@ impl<T: Sample> Fold<T> {
     pub fn with_quality_expr(
         mut self,
         quality_expr: Option<&str>,
-    ) -> Result<Self, crate::CatalogError> {
-        use crate::CatalogError;
-        let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
+    ) -> Result<Self, PixelSelectionError> {
+                let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
         if !self.method.accepts_quality_expr() {
             if quality_expr.is_some() {
-                return Err(CatalogError::BadRequest(format!(
+                return Err(PixelSelectionError(format!(
                     "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
                     self.method.name()
                 )));
@@ -288,15 +292,15 @@ impl<T: Sample> Fold<T> {
             return Ok(self);
         }
         let Some(expr_str) = quality_expr else {
-            return Err(CatalogError::BadRequest(format!(
+            return Err(PixelSelectionError(format!(
                 "pixel_selection={} requires ?quality_expr=...",
                 self.method.name()
             )));
         };
         let program = crate::point_expr::Program::parse(expr_str, self.bands)
-            .map_err(CatalogError::BadRequest)?;
+            .map_err(PixelSelectionError)?;
         if program.len() != 1 {
-            return Err(CatalogError::BadRequest(
+            return Err(PixelSelectionError(
                 "quality_expr must evaluate to a single scalar expression".into(),
             ));
         }
@@ -361,9 +365,9 @@ impl<T: Sample> Fold<T> {
         pixels: usize,
         limit_bytes: usize,
         context_hint: &str,
-    ) -> Result<(), crate::CatalogError> {
+    ) -> Result<(), PixelSelectionError> {
         if Self::working_bytes(method, bands, pixels) > limit_bytes {
-            return Err(crate::CatalogError::BadRequest(format!(
+            return Err(PixelSelectionError(format!(
                 "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce {context_hint}",
                 limit_bytes / (1024 * 1024)
             )));
@@ -378,9 +382,9 @@ impl<T: Sample> Fold<T> {
         pixels: usize,
         limit_bytes: usize,
         context_hint: &str,
-    ) -> Result<(), crate::CatalogError> {
+    ) -> Result<(), PixelSelectionError> {
         if Self::held_bytes(method, scenes, bands, pixels) > limit_bytes {
-            return Err(crate::CatalogError::BadRequest(format!(
+            return Err(PixelSelectionError(format!(
                 "pixel_selection={} exceeds memory budget ({} MiB limit); reduce {context_hint}",
                 method.name(),
                 limit_bytes / (1024 * 1024)

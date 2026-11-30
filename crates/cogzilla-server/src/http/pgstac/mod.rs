@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::pixel_selection::{Selected, Selection};
-use cogzilla_catalog::point_expr::Program;
+use cogzilla_kernel::pixel_selection::{Selected, Selection};
+use cogzilla_kernel::point_expr::Program;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_pgstac::item_meta::{
     CHECKED_PARAMS as CHECKED, ProjGrid, applies_algorithm, edge_points, item_applies_algorithm,

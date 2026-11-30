@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
-use cogzilla_catalog::pixel_selection::Selected;
+use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::{SampleType, coverage::SampleGrid};
