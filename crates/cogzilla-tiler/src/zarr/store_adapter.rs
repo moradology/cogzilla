@@ -81,7 +81,8 @@ pub trait ZarrByteStore: ByteStore {
             .map(|(slot, &(offset, len))| {
                 if offset.checked_add(len).is_none() {
                     return Err(IoError::InvalidUri(format!(
-                        "byte range {offset}+{len} overflows u64 for {uri_owned}"
+                        "byte range {offset}+{len} overflows u64 for {}",
+                        cogzilla_io::redact_http_url(&uri_owned)
                     )));
                 }
                 let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
@@ -322,7 +323,7 @@ impl<S: ByteStore> std::fmt::Debug for ByteStoreZarrAdapter<S> {
                 .finish_non_exhaustive(),
             Self::ByteStore { base_uri, is_remote, .. } => f
                 .debug_struct("ByteStore")
-                .field("base_uri", base_uri)
+                .field("base_uri", &cogzilla_io::redact_http_url(base_uri))
                 .field("is_remote", is_remote)
                 .finish_non_exhaustive(),
             Self::Virtual(_) => f.debug_tuple("Virtual").field(&"..").finish(),
@@ -378,6 +379,7 @@ pub fn is_remote_zarr_uri(uri: &str) -> bool {
 
 /// Map a [`cogzilla_io::IoError`] into `Result<Option<T>, ZarrError>` (404 / NotFound -> `Ok(None)`).
 pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> {
+    let key = cogzilla_io::redact_http_url(&key);
     match err.root() {
         IoError::HttpStatus { status: 404, .. } => Ok(None),
         IoError::HttpStatus {
@@ -414,12 +416,12 @@ pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> 
 /// Map a [`ZarrError`] into [`TilerError`].
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
-        ZarrError::NotFound { key } | ZarrError::GroupNotFound { path: key } => {
-            TilerError::NotFound(key)
-        }
+        ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
+        ZarrError::GroupNotFound { path } => TilerError::NotFound(path),
         ZarrError::VariableNotFound { .. } => TilerError::NotFound(err.to_string()),
         ZarrError::UpstreamRefused { key, status } => {
-            TilerError::BadRequest(format!("upstream refused ({status}) for {key}"))
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::BadRequest(format!("upstream refused ({status}) for {safe}"))
         }
         ZarrError::CapExceeded {
             kind,
@@ -431,13 +433,16 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
             bytes,
             cap,
         } => TilerError::PayloadTooLarge(format!(
-            "Zarr chunk '{chunk_key}' too large ({bytes} > {cap})"
+            "Zarr chunk '{}' too large ({bytes} > {cap})",
+            cogzilla_io::redact_http_url(&chunk_key)
         )),
         ZarrError::UpstreamTimeout { key, detail } => {
-            TilerError::RequestTimeout(format!("Zarr upstream timeout for '{key}': {detail}"))
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::RequestTimeout(format!("Zarr upstream timeout for '{safe}': {detail}"))
         }
         ZarrError::UpstreamError { key, detail } => {
-            TilerError::BadGateway(format!("Zarr upstream error for '{key}': {detail}"))
+            let safe = cogzilla_io::redact_http_url(&key);
+            TilerError::BadGateway(format!("Zarr upstream error for '{safe}': {detail}"))
         }
         other => TilerError::BadRequest(other.to_string()),
     }
@@ -461,7 +466,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
         }
         let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
             codec: "byte_range".into(),
-            chunk_key: uri.to_string(),
+            chunk_key: cogzilla_io::redact_http_url(uri),
             detail: format!("byte range {start}+{len} overflows u64"),
         })?;
         let cache_key = format!("{uri}#r:{start}-{end}");
@@ -484,7 +489,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
                     out[idx] = Some(data.to_vec());
                 }
             }
-            Err(err) => match map_io_err::<Vec<u8>>(uri.to_string(), err) {
+            Err(err) => match map_io_err::<Vec<u8>>(cogzilla_io::redact_http_url(uri), err) {
                 Ok(None) => return Ok(vec![None; ranges.len()]),
                 Err(e) => return Err(e),
                 Ok(Some(_)) => unreachable!(),
@@ -505,7 +510,7 @@ async fn store_get_object<S: ZarrByteStore>(
         .get_or_fetch(uri, || async {
             match store.get_bytes_capped(uri, max_bytes).await {
                 Ok(bytes) => Ok(Some(bytes)),
-                Err(err) => map_io_err(uri.to_string(), err),
+                Err(err) => map_io_err(cogzilla_io::redact_http_url(uri), err),
             }
         })
         .await
@@ -527,7 +532,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
         }
         if cogzilla_io::check_uri_allowed(trimmed).is_err() {
             return Err(ZarrError::UpstreamRefused {
-                key: trimmed.to_string(),
+                key: cogzilla_io::redact_http_url(trimmed),
                 status: 403,
             });
         }
@@ -554,14 +559,17 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
                 Ok(None) => trimmed,
                 Err(()) => {
                     return Err(ZarrError::InvalidSelection {
-                        detail: format!("invalid file:// URI {trimmed:?}"),
+                        detail: format!(
+                            "invalid file:// URI {:?}",
+                            cogzilla_io::redact_http_url(trimmed)
+                        ),
                     });
                 }
             };
             let p = PathBuf::from(local_path);
             if !p.exists() {
                 return Err(ZarrError::NotFound {
-                    key: trimmed.to_string(),
+                    key: cogzilla_io::redact_http_url(trimmed),
                 });
             }
             if p.is_file() {
@@ -812,7 +820,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         Err(IoError::Unsupported(d)) => {
                             Err(ZarrError::UnsupportedOperation { detail: d })
                         }
-                        Err(e) => map_io_err(uri_prefix, e),
+                        Err(e) => map_io_err(cogzilla_io::redact_http_url(&uri_prefix), e),
                     }
                 })
             }
@@ -838,13 +846,13 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
         if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
             return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
+                key: cogzilla_io::redact_http_url(uri),
                 status: 403,
             });
         }
         if cogzilla_io::check_uri_allowed(uri).is_err() {
             return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
+                key: cogzilla_io::redact_http_url(uri),
                 status: 403,
             });
         }
@@ -1001,5 +1009,176 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok, vec![Some(vec![2, 3, 4, 5])]);
+    }
+
+    #[tokio::test]
+    async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
+        let signed = "https://user:secret@example.com/store.zarr?X-Amz-Signature=TOPSECRET#frag";
+        let expected_clean = "https://example.com/store.zarr";
+
+        let assert_redacted = |msg: &str, ctx: &str| {
+            assert!(
+                !msg.contains("TOPSECRET"),
+                "{ctx}: leaked query signature in {msg:?}"
+            );
+            assert!(
+                !msg.contains("secret"),
+                "{ctx}: leaked password in {msg:?}"
+            );
+            assert!(
+                !msg.contains("X-Amz-Signature"),
+                "{ctx}: leaked query key in {msg:?}"
+            );
+            assert!(
+                msg.contains(expected_clean),
+                "{ctx}: expected clean URL {expected_clean:?} in {msg:?}"
+            );
+        };
+
+        // 1. map_io_err: 403 -> UpstreamRefused, Forbidden -> UpstreamRefused, 500 -> UpstreamError.
+        let refused = map_io_err::<()>(
+            signed.to_string(),
+            IoError::HttpStatus {
+                status: 403,
+                url: cogzilla_io::redact_http_url(signed),
+            },
+        )
+        .unwrap_err();
+        assert_redacted(&refused.to_string(), "map_io_err 403");
+
+        let forbidden = map_io_err::<()>(
+            signed.to_string(),
+            IoError::Forbidden(cogzilla_io::redact_http_url(signed)),
+        )
+        .unwrap_err();
+        assert_redacted(&forbidden.to_string(), "map_io_err Forbidden");
+
+        let upstream = map_io_err::<()>(
+            signed.to_string(),
+            IoError::HttpStatus {
+                status: 500,
+                url: cogzilla_io::redact_http_url(signed),
+            },
+        )
+        .unwrap_err();
+        assert_redacted(&upstream.to_string(), "map_io_err 500");
+
+        // 2. store_get_ranges overflow & fetch failure redact external URI.
+        #[derive(Clone)]
+        struct RefusingByteStore;
+
+        impl ByteStore for RefusingByteStore {
+            async fn get_range(
+                &self,
+                uri: &str,
+                _offset: u64,
+                _len: u64,
+            ) -> Result<cogzilla_io::RangeResponse, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_suffix(
+                &self,
+                uri: &str,
+                _suffix_len: u64,
+            ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_ranges(
+                &self,
+                uri: &str,
+                _reqs: &[TileByteReq],
+                _max_concurrency: usize,
+            ) -> Result<Vec<Bytes>, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 403,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+
+            async fn get_bytes_capped(
+                &self,
+                uri: &str,
+                _max_bytes: usize,
+            ) -> Result<Bytes, IoError> {
+                Err(IoError::HttpStatus {
+                    status: 500,
+                    url: cogzilla_io::redact_http_url(uri),
+                })
+            }
+        }
+        impl ZarrByteStore for RefusingByteStore {}
+
+        let store = MemoryByteStore::new();
+        let caches = Arc::new(ZarrCaches::default());
+        let overflow_err = store_get_ranges(&store, &caches, signed, &[(u64::MAX - 2, 10)])
+            .await
+            .unwrap_err();
+        assert_redacted(&overflow_err.to_string(), "store_get_ranges overflow");
+
+        let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, &[(0, 4)])
+            .await
+            .unwrap_err();
+        assert_redacted(&fetch_err.to_string(), "store_get_ranges fetch failure");
+
+        let obj_err = store_get_object(&RefusingByteStore, &caches, signed, 1024)
+            .await
+            .unwrap_err();
+        assert_redacted(&obj_err.to_string(), "store_get_object fetch failure");
+
+        // 3. zarr_fetch_ranges overflow redacts URI in IoError::InvalidUri.
+        let io_overflow = store
+            .zarr_fetch_ranges(signed, &[(u64::MAX - 2, 10)])
+            .await
+            .unwrap_err();
+        assert_redacted(&io_overflow.to_string(), "zarr_fetch_ranges overflow");
+
+        // 4. ByteStoreZarrAdapter Debug output redacts base_uri.
+        let adapter = ByteStoreZarrAdapter::from_url(signed, store, caches).unwrap();
+        let dbg = format!("{adapter:?}");
+        assert_redacted(&dbg, "ByteStoreZarrAdapter Debug");
+
+        // 5. check_external_uri refusal on non-remote URI from remote store redacts query/creds.
+        let local_with_secret = "file://user:secret@localhost/etc/passwd?sig=TOPSECRET";
+        let ext_err = adapter.check_external_uri(local_with_secret).unwrap_err();
+        let ext_msg = ext_err.to_string();
+        assert!(!ext_msg.contains("TOPSECRET"), "check_external_uri leaked query: {ext_msg:?}");
+        assert!(!ext_msg.contains("secret"), "check_external_uri leaked password: {ext_msg:?}");
+
+        // 6. zarr_err_to_tiler_err defense-in-depth redaction.
+        for err in [
+            ZarrError::UpstreamRefused {
+                key: signed.to_string(),
+                status: 403,
+            },
+            ZarrError::UpstreamError {
+                key: signed.to_string(),
+                detail: "truncated".into(),
+            },
+            ZarrError::UpstreamTimeout {
+                key: signed.to_string(),
+                detail: "timed out".into(),
+            },
+            ZarrError::NotFound {
+                key: signed.to_string(),
+            },
+        ] {
+            let tiler_err = zarr_err_to_tiler_err(err);
+            assert_redacted(&tiler_err.to_string(), "zarr_err_to_tiler_err");
+        }
     }
 }

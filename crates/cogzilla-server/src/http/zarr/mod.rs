@@ -102,11 +102,99 @@ pub fn zarr_error_status(err: &ZarrError) -> StatusCode {
     classify_zarr_error(err).status()
 }
 
+/// Scrub `?query`, `#fragment`, and `user:pass@` credentials from any URL tokens embedded
+/// inside free-form error text.
+fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let scheme_start = prefix
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        out.push_str(&rest[..scheme_start]);
+        let url_slice = &rest[scheme_start..];
+        let url_end = url_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(url_slice.len());
+        let token = &url_slice[..url_end];
+        out.push_str(&cogzilla_io::redact_http_url(token));
+        rest = &url_slice[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format a [`ZarrError`] into a safe HTTP JSON `detail` string, ensuring any external URL in
+/// `key`, `chunk_key`, or embedded detail text has credentials and query strings stripped (#914).
+fn redact_zarr_error_detail(err: &ZarrError) -> String {
+    match err {
+        ZarrError::NotFound { key } => format!(
+            "store or key {:?} not found at origin",
+            cogzilla_io::redact_http_url(key)
+        ),
+        ZarrError::UpstreamRefused { key, status } => format!(
+            "origin refused access to {:?} (HTTP {status})",
+            cogzilla_io::redact_http_url(key)
+        ),
+        ZarrError::UpstreamTimeout { key, detail } => format!(
+            "origin timed out reading {:?}: {}",
+            cogzilla_io::redact_http_url(key),
+            redact_urls_in_text(detail)
+        ),
+        ZarrError::UpstreamError { key, detail } => format!(
+            "origin error or truncated response reading {:?}: {}",
+            cogzilla_io::redact_http_url(key),
+            redact_urls_in_text(detail)
+        ),
+        ZarrError::Io { key, message } => format!(
+            "store I/O error on key {:?}: {}",
+            cogzilla_io::redact_http_url(key),
+            redact_urls_in_text(message)
+        ),
+        ZarrError::Codec {
+            codec,
+            chunk_key,
+            detail,
+        } => format!(
+            "codec {codec:?} failed on chunk {:?}: {}",
+            cogzilla_io::redact_http_url(chunk_key),
+            redact_urls_in_text(detail)
+        ),
+        ZarrError::UnsupportedCodec {
+            codec,
+            chunk_key,
+            supported,
+        } => format!(
+            "unsupported codec {codec:?} on chunk {:?} (supported: {supported})",
+            cogzilla_io::redact_http_url(chunk_key)
+        ),
+        ZarrError::ChunkTooLarge {
+            chunk_key,
+            bytes,
+            cap,
+        } => format!(
+            "chunk {:?} decoded size {bytes} exceeds cap {cap} bytes",
+            cogzilla_io::redact_http_url(chunk_key)
+        ),
+        ZarrError::MissingChunk { chunk_key } => format!(
+            "chunk {:?} is missing and array has no fill value",
+            cogzilla_io::redact_http_url(chunk_key)
+        ),
+        other => redact_urls_in_text(&other.to_string()),
+    }
+}
+
 pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
         server_zarr_caches().record_cap_refusal();
     }
-    let body = serde_json::to_vec(&json!({ "detail": err.to_string() })).unwrap_or_default();
+    let detail = redact_zarr_error_detail(err);
+    let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
     append_vary_accept(resp.headers_mut());
     resp
