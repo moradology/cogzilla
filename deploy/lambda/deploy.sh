@@ -7,10 +7,10 @@ set -euo pipefail
 # Usage:
 #   ./deploy.sh                                    # deploy public demo (latest release)
 #   ./deploy.sh --bucket my-cogs                   # grant s3:GetObject on s3://my-cogs/*
-#   ./deploy.sh --allow-prefixes s3://my-cogs/     # lock down allowed URL prefixes
-#   ./deploy.sh --version v0.7.23 --name my-tiler   # custom version / function name
+#   ./deploy.sh --allow-prefixes s3://my-cogs/     # lock down allowed URL prefixes (pass "" to clear)
+#   ./deploy.sh --version v0.14.0 --name my-tiler  # custom version / function name
 #   ./deploy.sh --zip /path/to/bootstrap.zip       # deploy a locally built zip
-#   ./deploy.sh --destroy                          # delete the Lambda function
+#   ./deploy.sh --destroy                          # delete Lambda function and IAM role
 
 NAME="cogzilla"
 REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
@@ -20,6 +20,7 @@ CACHE_MB=256
 DISK_CACHE_MB=256
 BUCKET=""
 ALLOW_PREFIXES=""
+ALLOW_PREFIXES_SET=false
 ZIP_PATH=""
 DESTROY=false
 REPO="moradology/cogzilla"
@@ -33,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --cache-mb)       CACHE_MB="$2"; shift 2 ;;
     --disk-cache-mb)  DISK_CACHE_MB="$2"; shift 2 ;;
     --bucket)         BUCKET="$2"; shift 2 ;;
-    --allow-prefixes) ALLOW_PREFIXES="$2"; shift 2 ;;
+    --allow-prefixes) ALLOW_PREFIXES="$2"; ALLOW_PREFIXES_SET=true; shift 2 ;;
     --zip)            ZIP_PATH="$2"; shift 2 ;;
     --destroy)        DESTROY=true; shift ;;
     -h|--help)
@@ -47,9 +48,19 @@ done
 command -v aws >/dev/null || { echo "Error: aws CLI is required (https://aws.amazon.com/cli/)" >&2; exit 1; }
 
 if [[ "$DESTROY" == true ]]; then
+  ROLE_NAME="${NAME}-lambda-role"
   echo "Deleting Lambda function '$NAME' in $REGION..."
   aws lambda delete-function-url-config --region "$REGION" --function-name "$NAME" 2>/dev/null || true
-  aws lambda delete-function --region "$REGION" --function-name "$NAME"
+  aws lambda delete-function --region "$REGION" --function-name "$NAME" 2>/dev/null || true
+  echo "Cleaning up IAM role '$ROLE_NAME' and attached policies..."
+  aws iam delete-role-policy \
+    --role-name "$ROLE_NAME" \
+    --policy-name "${NAME}-s3-read" 2>/dev/null || true
+  aws iam detach-role-policy \
+    --role-name "$ROLE_NAME" \
+    --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole 2>/dev/null || true
+  aws iam delete-role \
+    --role-name "$ROLE_NAME" 2>/dev/null || true
   echo "Deleted."
   exit 0
 fi
@@ -63,6 +74,8 @@ if [[ -z "$ZIP_PATH" ]]; then
     VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" \
       | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
     [[ -n "$VERSION" ]] || { echo "Error: could not resolve latest release tag" >&2; exit 1; }
+  else
+    VERSION="v${VERSION#v}"
   fi
   URL="https://github.com/$REPO/releases/download/$VERSION/cogzilla-lambda-$VERSION-aarch64-unknown-linux-gnu.zip"
   ZIP_PATH="$TMP_DIR/cogzilla-lambda.zip"
@@ -96,6 +109,22 @@ if [[ -n "$BUCKET" ]]; then
 fi
 
 # 3. Build environment variables JSON (avoids AWS CLI shorthand comma-splitting on ALLOW_PREFIXES)
+FUNC_EXISTS=false
+if aws lambda get-function --region "$REGION" --function-name "$NAME" >/dev/null 2>&1; then
+  FUNC_EXISTS=true
+  if [[ "$ALLOW_PREFIXES_SET" == false ]]; then
+    EXISTING_PREFIXES="$(aws lambda get-function-configuration \
+      --region "$REGION" \
+      --function-name "$NAME" \
+      --query 'Environment.Variables.COGZILLA_ALLOWED_URL_PREFIXES' \
+      --output text 2>/dev/null || true)"
+    if [[ -n "$EXISTING_PREFIXES" && "$EXISTING_PREFIXES" != "None" ]]; then
+      ALLOW_PREFIXES="$EXISTING_PREFIXES"
+      echo "Preserving existing COGZILLA_ALLOWED_URL_PREFIXES=${ALLOW_PREFIXES}"
+    fi
+  fi
+fi
+
 json_escape() {
   local s="$1"
   s="${s//\\/\\\\}"
@@ -109,7 +138,7 @@ fi
 ENV_JSON="${ENV_JSON}}}"
 
 # 4. Create or update Lambda function
-if aws lambda get-function --region "$REGION" --function-name "$NAME" >/dev/null 2>&1; then
+if [[ "$FUNC_EXISTS" == true ]]; then
   echo "Updating existing Lambda function '$NAME' in $REGION..."
   aws lambda update-function-code \
     --region "$REGION" \

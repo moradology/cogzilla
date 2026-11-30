@@ -19,9 +19,18 @@ Parameters:
     Type: String
     Default: ""
     Description: Optional S3 bucket ARN to grant s3:GetObject access (leave empty for public buckets)
+  AllowedUrlPrefixes:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated URL prefixes for COGZILLA_ALLOWED_URL_PREFIXES
+      (e.g. "s3://my-cogs-bucket/,https://my-cogs-bucket.s3.amazonaws.com/").
+      WARNING: Set this on public Function URLs (AuthType: NONE) to avoid
+      deploying an unrestricted open endpoint; leaving it empty allows any URL.
 
 Conditions:
   HasS3Bucket: !Not [!Equals [!Ref S3BucketArn, ""]]
+  HasAllowedUrlPrefixes: !Not [!Equals [!Ref AllowedUrlPrefixes, ""]]
 
 Resources:
   CogzillaFunction:
@@ -51,6 +60,7 @@ Resources:
           COGZILLA_DISK_CACHE_MB: !Ref DiskCacheMb
           COGZILLA_DISK_CACHE_DIR: /tmp/cogzilla-cache
           COGZILLA_CACHE_CONTROL_MAX_AGE: "3600"
+          COGZILLA_ALLOWED_URL_PREFIXES: !If [HasAllowedUrlPrefixes, !Ref AllowedUrlPrefixes, !Ref "AWS::NoValue"]
           RUST_LOG: info
       Policies:
         - !If

@@ -2,6 +2,9 @@
 .github
 target
 assets
+docs
+deploy
+examples
 benches/.venv
 benches/fixtures
 benches/results

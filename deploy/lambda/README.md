@@ -30,15 +30,17 @@ To tear it down:
 Download the prebuilt arm64 zip from the [releases page](https://github.com/moradology/cogzilla/releases/latest) and deploy with [template.yaml](template.yaml):
 
 ```bash
+VERSION=0.14.0
 mkdir -p dist
-curl -fL https://github.com/moradology/cogzilla/releases/latest/download/cogzilla-lambda-v0.7.23-aarch64-unknown-linux-gnu.zip \
+curl -fL "https://github.com/moradology/cogzilla/releases/download/v${VERSION}/cogzilla-lambda-v${VERSION}-aarch64-unknown-linux-gnu.zip" \
   -o dist/cogzilla-lambda-aarch64.zip
 
 sam deploy \
   --template-file deploy/lambda/template.yaml \
   --stack-name cogzilla \
   --capabilities CAPABILITY_IAM \
-  --resolve-s3
+  --resolve-s3 \
+  --parameter-overrides 'AllowedUrlPrefixes=s3://my-cogs-bucket/'
 ```
 
 ## Option 3: Terraform (ready-to-use module, with optional CloudFront CDN)
@@ -49,9 +51,9 @@ Reference it directly from your own Terraform repo:
 
 ```hcl
 module "cogzilla" {
-  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.7.23"
+  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.14.0"
 
-  cogzilla_version     = "v0.7.23"
+  cogzilla_version     = "v0.14.0"
   s3_bucket_arns       = ["arn:aws:s3:::my-cogs-bucket"]
   allowed_url_prefixes = ["s3://my-cogs-bucket/"]
   enable_cloudfront    = true # optional CDN in front of the Function URL
@@ -73,7 +75,7 @@ terraform apply \
   -var='enable_cloudfront=true'
 ```
 
-The module downloads the matching `cogzilla-lambda-v0.7.23-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
+The module downloads the matching `cogzilla-lambda-v0.14.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
 
 ## Configuration
 
