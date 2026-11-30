@@ -65,12 +65,23 @@ pub fn lowpass_pan_box_into(
     radius: usize,
     out_lp: &mut [f32],
 ) {
-    if w == 0 || sh == 0 {
+    let Some(nout) = w.checked_mul(sh) else {
+        out_lp.fill(f32::NAN);
+        return;
+    };
+    if nout == 0 {
         return;
     }
-    let pw = w + 2 * halo;
-    let ph = sh + 2 * halo;
-    assert!(pan_padded.len() >= pw * ph && out_lp.len() >= w * sh);
+    let Some((pw, _ph, npad)) = super::checked_halo_dims(w, sh, halo) else {
+        let n = out_lp.len().min(nout);
+        out_lp[..n].fill(f32::NAN);
+        return;
+    };
+    if pan_padded.len() < npad || out_lp.len() < nout {
+        let n = out_lp.len().min(nout);
+        out_lp[..n].fill(f32::NAN);
+        return;
+    }
     let r = radius.min(halo);
     if r == 0 {
         for y in 0..sh {
@@ -157,23 +168,40 @@ pub fn pansharpen_hpm_strip(
     out_g: &mut [f32],
     out_b: &mut [f32],
 ) {
-    let npix = w * sh;
+    let Some(npix) = w.checked_mul(sh) else {
+        out_r.fill(f32::NAN);
+        out_g.fill(f32::NAN);
+        out_b.fill(f32::NAN);
+        return;
+    };
     if npix == 0 {
         return;
     }
-    let pw = w + 2 * halo;
-    let ph = sh + 2 * halo;
-    assert!(
-        r.len() >= npix
-            && g.len() >= npix
-            && b.len() >= npix
-            && pan_padded.len() >= pw * ph
-            && out_r.len() >= npix
-            && out_g.len() >= npix
-            && out_b.len() >= npix
-    );
-    if params.has_nir {
-        assert!(nir.is_some_and(|n| n.len() >= npix));
+    let Some((pw, _ph, npad)) = super::checked_halo_dims(w, sh, halo) else {
+        let nr = out_r.len().min(npix);
+        let ng = out_g.len().min(npix);
+        let nb = out_b.len().min(npix);
+        out_r[..nr].fill(f32::NAN);
+        out_g[..ng].fill(f32::NAN);
+        out_b[..nb].fill(f32::NAN);
+        return;
+    };
+    let inputs_ok = r.len() >= npix
+        && g.len() >= npix
+        && b.len() >= npix
+        && pan_padded.len() >= npad
+        && out_r.len() >= npix
+        && out_g.len() >= npix
+        && out_b.len() >= npix
+        && (!params.has_nir || nir.is_some_and(|n| n.len() >= npix));
+    if !inputs_ok {
+        let nr = out_r.len().min(npix);
+        let ng = out_g.len().min(npix);
+        let nb = out_b.len().min(npix);
+        out_r[..nr].fill(f32::NAN);
+        out_g[..ng].fill(f32::NAN);
+        out_b[..nb].fill(f32::NAN);
+        return;
     }
 
     let mut pan_lp = vec![0.0f32; npix];

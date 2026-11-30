@@ -1120,4 +1120,87 @@ mod npy_typed_tests {
             }
         }
     }
+
+    #[test]
+    fn kernel_entry_guards_reject_short_slices_and_overflow_without_panicking() {
+        let short_f32 = [1.0f32; 3];
+        let short_f64 = [1.0f64; 3];
+
+        // eval_tpi_windowed
+        let tpi = eval_tpi_windowed(&short_f32, 4, 4, 2);
+        assert_eq!(tpi.len(), 16);
+        assert!(tpi.iter().all(|v| v.is_nan()));
+        assert!(eval_tpi_windowed(&short_f32, usize::MAX, 2, 1).is_empty());
+
+        // eval_horizon_plane + eval_shaded_relief_horizon_plane (including halo == 0)
+        let svf = DemAlgorithm::Svf { radius: 4, directions: 8, z_factor: 1.0 };
+        let hor = eval_horizon_plane(&short_f32, 4, 4, 2, 30.0, 30.0, svf);
+        assert_eq!(hor.len(), 16);
+        assert!(hor.iter().all(|v| v.is_nan()));
+        assert!(eval_horizon_plane(&short_f32, usize::MAX, 2, 1, 30.0, 30.0, svf).is_empty());
+
+        let lut = [[128u8; 3]; 256];
+        let sr_alg = DemAlgorithm::ShadedRelief {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+            blend_intensity: 0.5,
+            multidirectional: false,
+            cast_shadows: true,
+            ambient_svf: 0.3,
+            shadow_radius: 8,
+            penumbra_deg: 0.0,
+        };
+        let sr_short = eval_shaded_relief_horizon_plane(
+            &short_f32, 4, 4, 2, 30.0, 30.0, 0.0, 1.0, &lut, None, sr_alg, false,
+        );
+        assert_eq!(sr_short, vec![[0, 0, 0, 0]; 16]);
+        let sr_zero_halo = eval_shaded_relief_horizon_plane(
+            &[100.0f32; 16], 4, 4, 0, 30.0, 30.0, 0.0, 1.0, &lut, None, sr_alg, true,
+        );
+        assert_eq!(sr_zero_halo, vec![[0, 0, 0, 0]; 16]);
+
+        // speckle kernels
+        let alg = SpeckleAlgorithm::Lee { window: 3, looks: 4.0, to_db: false };
+        let sp = speckle_filter_plane(&short_f32, 4, 4, alg);
+        assert_eq!(sp.len(), 16);
+        assert!(sp.iter().all(|v| v.is_nan()));
+        let mut out_short = [0.0f32; 2];
+        speckle_filter_plane_into(&short_f32, 4, 4, alg, &mut out_short);
+        assert!(out_short.iter().all(|v| v.is_nan()));
+        let unpad = speckle_filter_unpadded(&short_f32, 4, 4, alg);
+        assert_eq!(unpad.len(), 16);
+        assert!(unpad.iter().all(|v| v.is_nan()));
+        let cropped = speckle_filter_plane_f64_cropped(&short_f64, 6, 6, 1, alg);
+        assert_eq!(cropped.len(), 16);
+        assert!(cropped.iter().all(|v| v.is_nan()));
+
+        // eval_coherence_plane
+        let coh = eval_coherence_plane(&short_f32, &short_f32, &short_f32, &short_f32, 4, 4, 1);
+        assert_eq!(coh.len(), 16);
+        assert!(coh.iter().all(|v| v.is_nan()));
+
+        // pansharpen kernels
+        let mut lp = [0.0f32; 16];
+        lowpass_pan_box_into(&short_f32, 4, 4, 1, 1, &mut lp);
+        assert!(lp.iter().all(|v| v.is_nan()));
+
+        let params = PansharpenParams {
+            method: PansharpenMethod::Hpm,
+            weights: [0.25; 4],
+            has_nir: true,
+            hpm_ratio: 4.0,
+        };
+        let (mut or, mut og, mut ob) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
+        pansharpen_hpm_strip(
+            &short_f32, &short_f32, &short_f32, None, &short_f32, 4, 4, 1, &params,
+            &mut or, &mut og, &mut ob,
+        );
+        assert!(or.iter().all(|v| v.is_nan()));
+        assert!(og.iter().all(|v| v.is_nan()));
+        assert!(ob.iter().all(|v| v.is_nan()));
+
+        // separable_axes overflow
+        assert!(separable_axes(&short_f32, &short_f32, usize::MAX, 2).is_none());
+    }
 }

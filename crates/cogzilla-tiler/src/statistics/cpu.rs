@@ -254,7 +254,7 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
                         let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
-                        per_band[b].push_tile_coords(
+                        let _ = per_band[b].push_tile_coords(
                             &tile.bands[b].data,
                             tw,
                             xs,
@@ -286,7 +286,7 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
                         let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
-                        per_band[b].push_tile_strided(
+                        let _ = per_band[b].push_tile_strided(
                             &tile.bands[b].data,
                             tw,
                             x_max,
@@ -311,7 +311,7 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
                         let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
-                        per_band[b].push_tile_masked(
+                        let _ = per_band[b].push_tile_masked(
                             &tile.bands[b].data,
                             tw,
                             x_max,
@@ -330,7 +330,7 @@ pub(super) fn compute_statistics_cpu(
                         }
                         let scale = cog.index.scales.get(b).copied().unwrap_or(1.0);
                         let offset = cog.index.offsets.get(b).copied().unwrap_or(0.0);
-                        per_band[b].push_tile_unmasked(
+                        let _ = per_band[b].push_tile_unmasked(
                             &tile.bands[b].data,
                             tw,
                             x_max,
@@ -369,7 +369,7 @@ pub(super) fn compute_statistics_cpu(
                         if xs.is_empty() || ys.is_empty() {
                             continue;
                         }
-                        per_band[b].push_tile_coords(
+                        let _ = per_band[b].push_tile_coords(
                             &band.data,
                             tw,
                             xs,
@@ -394,7 +394,7 @@ pub(super) fn compute_statistics_cpu(
                             },
                             None => None,
                         };
-                        per_band[b].push_tile_strided(
+                        let _ = per_band[b].push_tile_strided(
                             &band.data,
                             tw,
                             x_max,
@@ -410,7 +410,7 @@ pub(super) fn compute_statistics_cpu(
                         );
                     } else if let Some(ref masks) = tile_masks {
                         if let Some(ref mask_bits) = masks[ti] {
-                            per_band[b].push_tile_masked(
+                            let _ = per_band[b].push_tile_masked(
                                 &band.data,
                                 tw,
                                 x_max,
@@ -423,7 +423,7 @@ pub(super) fn compute_statistics_cpu(
                             );
                         }
                     } else {
-                        per_band[b].push_tile_unmasked(
+                        let _ = per_band[b].push_tile_unmasked(
                             &band.data,
                             tw,
                             x_max,

@@ -531,13 +531,18 @@ pub fn eval_coherence_plane(
     out_h: usize,
     halo: usize,
 ) -> Vec<f32> {
-    let pw = out_w + 2 * halo;
-    let ph = out_h + 2 * halo;
-    let npad = pw * ph;
-    let nout = out_w * out_h;
-    assert!(
-        re1.len() >= npad && im1.len() >= npad && re2.len() >= npad && im2.len() >= npad
-    );
+    let Some(nout) = out_w.checked_mul(out_h) else {
+        return Vec::new();
+    };
+    if nout == 0 {
+        return Vec::new();
+    }
+    let Some((pw, _ph, npad)) = super::checked_halo_dims(out_w, out_h, halo) else {
+        return vec![f32::NAN; nout];
+    };
+    if re1.len() < npad || im1.len() < npad || re2.len() < npad || im2.len() < npad {
+        return vec![f32::NAN; nout];
+    }
     let mut c_re = vec![0.0f64; npad];
     let mut c_im = vec![0.0f64; npad];
     let mut p1 = vec![0.0f64; npad];

@@ -1079,9 +1079,48 @@ const fn row_stride_hint(_spec: &GeoTiffSpec<'_>) -> usize {
     0
 }
 
+/// Fallible tiled COG writer where `fill_tile(tx, ty, band, tile_buf)` populates the valid
+/// pixels of each tile directly into the reusable `tile_buf` (pre-padded with nodata/zero).
+///
+/// Returns `Err(CodecError::Unsupported(_))` when `GeoTiffCompression::Zstd` is requested
+/// without the `c-codecs` feature (or on `wasm32`), or if tile byte dimensions overflow or
+/// compression fails.
+pub fn try_write_geotiff_tiled_with_options<F>(
+    spec: &GeoTiffSpec<'_>,
+    options: GeoTiffWriteOptions,
+    fill_tile: F,
+) -> Result<Bytes, cogzilla_codec::CodecError>
+where
+    F: FnMut(u32, u32, u16, &mut [u8]),
+{
+    let (pixel_size, corner) = spec.pixel_size_and_corner();
+    let ts = options.tile_size.unwrap_or(256).max(1);
+    let mut fill = fill_tile;
+    try_write_geotiff_tiled_levels(
+        spec,
+        pixel_size,
+        corner,
+        options,
+        &[(spec.width, spec.height)],
+        ts,
+        |level, tx, ty, band, dst| {
+            debug_assert_eq!(level, 0);
+            fill(tx, ty, band, dst);
+        },
+    )
+}
+
 /// Write a tiled COG (optionally with multiple `level_dims` overview IFDs and BigTIFF) where
 /// `fill_tile(tx, ty, band, tile_buf)` populates the valid pixels of each tile directly
 /// into the reusable `tile_buf` (pre-padded with nodata/zero).
+///
+/// On builds without `c-codecs` (or on `wasm32`), `GeoTiffCompression::Zstd` safely downgrades
+/// to `GeoTiffCompression::Deflate`. Use [`try_write_geotiff_tiled_with_options`] to handle
+/// compression or dimension errors without panicking.
+///
+/// # Panics
+///
+/// Panics if tile byte dimensions overflow or the underlying compressor returns an error.
 pub fn write_geotiff_tiled_with_options<F>(
     spec: &GeoTiffSpec<'_>,
     options: GeoTiffWriteOptions,
@@ -1090,23 +1129,9 @@ pub fn write_geotiff_tiled_with_options<F>(
 where
     F: FnMut(u32, u32, u16, &mut [u8]),
 {
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
-    let ts = options.tile_size.unwrap_or(256).max(1);
     let effective = downgrade_unsupported_compression(options);
-    let mut fill = fill_tile;
-    try_write_geotiff_tiled_levels(
-        spec,
-        pixel_size,
-        corner,
-        effective,
-        &[(spec.width, spec.height)],
-        ts,
-        |level, tx, ty, band, dst| {
-            debug_assert_eq!(level, 0);
-            fill(tx, ty, band, dst);
-        },
-    )
-    .expect("geotiff tiled compression")
+    try_write_geotiff_tiled_with_options(spec, effective, fill_tile)
+        .expect("geotiff tiled compression")
 }
 
 fn try_write_geotiff_tiled_levels<F>(
@@ -1127,9 +1152,14 @@ where
     let bands_in_tile = if planar { 1 } else { bands };
     let bw = spec.sample.byte_width();
     let tile_bytes = (tile_size as usize)
-        * (tile_size as usize)
-        * bands_in_tile
-        * bw;
+        .checked_mul(tile_size as usize)
+        .and_then(|n| n.checked_mul(bands_in_tile))
+        .and_then(|n| n.checked_mul(bw))
+        .ok_or_else(|| {
+            cogzilla_codec::CodecError::Unsupported(format!(
+                "geotiff tile byte size overflows usize (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
+            ))
+        })?;
 
     // Estimate total IFD metadata bytes to decide Classic vs BigTIFF cleanly upfront.
     let total_tiles_all: u64 = level_dims
@@ -3921,5 +3951,49 @@ mod cog_compressed_tests {
             assert_eq!(got[0][0], 0.0);
             assert_eq!(got[0][32 * 32 - 1], (32 * 32 - 1) as f64);
         }
+    }
+
+    #[test]
+    fn try_write_geotiff_tiled_returns_err_on_overflow_and_ok_on_valid() {
+        let spec = GeoTiffSpec {
+            width: 32,
+            height: 32,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [0.0, 0.0, 32.0, 32.0],
+            epsg: 3857,
+        };
+        let ok_opts = GeoTiffWriteOptions {
+            compression: GeoTiffCompression::Deflate,
+            tile_size: Some(16),
+            ..Default::default()
+        };
+        let bytes = try_write_geotiff_tiled_with_options(&spec, ok_opts, |_tx, _ty, _b, dst| {
+            dst.fill(0);
+        })
+        .expect("valid tiled deflate geotiff");
+        assert!(!bytes.is_empty());
+
+        let overflow_opts = GeoTiffWriteOptions {
+            compression: GeoTiffCompression::None,
+            tile_size: Some(u32::MAX),
+            ..Default::default()
+        };
+        let err = try_write_geotiff_tiled_with_options(
+            &GeoTiffSpec {
+                bands: u16::MAX,
+                sample: GeoTiffSample::F64,
+                ..spec
+            },
+            overflow_opts,
+            |_tx, _ty, _b, _dst| {},
+        )
+        .expect_err("overflowing tile byte size must return Err, not panic");
+        assert!(matches!(err, cogzilla_codec::CodecError::Unsupported(_)));
     }
 }

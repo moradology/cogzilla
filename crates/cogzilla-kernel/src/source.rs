@@ -1015,6 +1015,43 @@ pub fn copy_band_data_rect_to_f32(
     if copy_w == 0 || copy_h == 0 {
         return;
     }
+
+    // Validate source and destination bounds once up front (O(1), zero per-pixel cost)
+    // so malformed caller strides/offsets/slices never panic inside the row loops.
+    let Some(src_end) = ly0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(src_stride))
+        .and_then(|row| row.checked_add(lx0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    let Some(dst_end) = dst_y0
+        .checked_add(copy_h - 1)
+        .and_then(|y| y.checked_mul(dst_stride))
+        .and_then(|row| row.checked_add(dst_x0))
+        .and_then(|off| off.checked_add(copy_w))
+    else {
+        return;
+    };
+    if dst_end > dst.len() {
+        return;
+    }
+    let src_ok = match data {
+        BandData::F32(slab) => src_end <= slab.len(),
+        BandData::F64(sdata) => src_end <= sdata.len(),
+        BandData::U16 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::U8 { data: sdata, .. } => src_end <= sdata.len(),
+        BandData::RgbU8Channel { rgb, channel, .. } => {
+            (*channel as usize) < 3 && src_end.checked_mul(3).is_some_and(|n| n <= rgb.len())
+        }
+        BandData::ComplexF32 { re, im } => src_end <= re.len().min(im.len()),
+        BandData::ComplexF64 { re, im } => src_end <= re.len().min(im.len()),
+    };
+    if !src_ok {
+        return;
+    }
+
     let nd_ovr = nodata_override.filter(|nd| !nd.is_nan());
 
     match data {
@@ -1515,5 +1552,39 @@ mod tests {
     fn band_source_new_rejects_grid_overflow() {
         let blocks: [Option<&DecodedBand>; 0] = [];
         let _ = BandSource::new(512, 512, 256, 256, 0, 0, u32::MAX, 2, &blocks);
+    }
+
+    #[test]
+    fn copy_band_data_rect_to_f32_guards_short_slices_and_overflow() {
+        use std::sync::Arc;
+        use cogzilla_codec::BandData;
+
+        let u8_band = BandData::U8 {
+            data: vec![1u8, 2, 3, 4].into_boxed_slice(),
+            nodata: None,
+        };
+        let mut dst = vec![-1.0f32; 4];
+
+        // Source too short for 4x4 copy
+        copy_band_data_rect_to_f32(&u8_band, 4, 0, 0, 4, 4, &mut dst, 4, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
+
+        // Destination too short
+        let mut small_dst = vec![-1.0f32; 2];
+        copy_band_data_rect_to_f32(&u8_band, 2, 0, 0, 2, 2, &mut small_dst, 2, 0, 0, None, None, false);
+        assert_eq!(small_dst, vec![-1.0; 2]);
+
+        // Overflowing stride/offset
+        copy_band_data_rect_to_f32(&u8_band, usize::MAX, 0, 1, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
+
+        // Invalid RGB channel >= 3
+        let rgb_band = BandData::RgbU8Channel {
+            rgb: Arc::from([10u8; 12]),
+            channel: 3,
+            nodata: None,
+        };
+        copy_band_data_rect_to_f32(&rgb_band, 2, 0, 0, 2, 2, &mut dst, 2, 0, 0, None, None, false);
+        assert_eq!(dst, vec![-1.0; 4]);
     }
 }
