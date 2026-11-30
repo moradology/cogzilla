@@ -10,7 +10,7 @@ description = "Exact analytical scanline zonal statistics, band statistics, hist
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }

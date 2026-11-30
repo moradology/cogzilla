@@ -235,7 +235,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     }
 
     let raw: Vec<u8> = [-1.0f32, 123.6, 70000.0, f32::NAN].into_iter().flat_map(f32::to_le_bytes).collect();
-    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true, cogzilla_kernel::geotiff::GeoTiffWriteOptions::default());
+    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true, cogzilla_tiff::geotiff::GeoTiffWriteOptions::default());
     assert_eq!((&png[..8], png[24], png[25]), (&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..], 16, 4));
     let (mut idat, mut pos) = (Vec::new(), 8usize);
     while pos + 12 <= png.len() {
@@ -602,6 +602,13 @@ fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
             sample_type: cogzilla_raster::SampleType::Uint8, samples_per_pixel: 1, planar_config: cogzilla_tiff::PlanarConfig::Chunky,
             compression: cogzilla_tiff::Compression::None, predictor: cogzilla_tiff::Predictor::None, photometric: 1,
             extra_samples: Vec::new(), jpeg_tables: None, mask_ifd: None, is_stripped: false,
+            layout: cogzilla_tiff::BlockLayout {
+                tile_width: 256, tile_height: 256, sample_type: cogzilla_raster::SampleType::Uint8,
+                samples_per_pixel: 1, planar_config: cogzilla_tiff::PlanarConfig::Chunky,
+                compression: cogzilla_tiff::Compression::None, predictor: cogzilla_tiff::Predictor::None,
+                byte_order: cogzilla_tiff::ByteOrder::Little, photometric: 1,
+                extra_samples: Vec::new(), jpeg_tables: None, is_stripped: false,
+            },
             pixel_to_crs: p2c, crs_to_pixel: p2c.invert().unwrap(), gcp_poly: None,
             tile_offsets: Box::default(), tile_byte_counts: Box::default(),
         }
@@ -881,7 +888,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
     let pid = std::process::id();
     let write_f32_cog = |name: &str, w: u32, h: u32, raw: &[u8], bbox: [f64; 4]| {
         let p = std::env::temp_dir().join(format!("cogzilla_focal_{name}_{pid}.tif"));
-        std::fs::write(&p, cogzilla_kernel::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false)).unwrap();
+        std::fs::write(&p, cogzilla_tiff::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false)).unwrap();
         p
     };
 

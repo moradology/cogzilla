@@ -45,94 +45,10 @@ pub enum TileLocation {
     Sparse,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ByteOrder {
-    Little,
-    Big,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Compression {
-    None,
-    Lzw,
-    Jpeg,
-    Deflate,
-    PackBits,
-    Zstd,
-    Webp,
-    Jxl,
-    Lerc,
-    LercDeflate,
-    LercZstd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Predictor {
-    None,
-    HorizontalInt,
-    FloatingPoint,
-}
-
-use cogzilla_raster::{Affine2D, SampleType};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PlanarConfig {
-    /// Pixel-interleaved: `[b0, b1, b2, ...]` per pixel (TIFF value 1).
-    Chunky,
-    /// Band-separate: separate tile plane per band (TIFF value 2).
-    Planar,
-}
-
-/// Raw GeoTIFF GeoKeys extracted from IFD 0 for closed-form CRS construction.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct GeoKeys {
-    pub model_type: Option<u16>,
-    pub raster_type: Option<u16>,
-    pub geographic_type: Option<u16>,
-    pub projected_cs_type: Option<u16>,
-    pub proj_coord_trans: Option<u16>,
-    pub proj_linear_units: Option<u16>,
-    pub semi_major_axis: Option<f64>,
-    /// GeogSemiMinorAxisGeoKey (2058).
-    pub semi_minor_axis: Option<f64>,
-    pub inv_flattening: Option<f64>,
-    pub std_parallel_1: Option<f64>,
-    pub std_parallel_2: Option<f64>,
-    pub nat_origin_long: Option<f64>,
-    pub nat_origin_lat: Option<f64>,
-    pub false_easting: Option<f64>,
-    pub false_northing: Option<f64>,
-    pub center_long: Option<f64>,
-    pub center_lat: Option<f64>,
-    pub scale_at_nat_origin: Option<f64>,
-    /// GeogGeodeticDatumGeoKey (2050).
-    pub geodetic_datum: Option<u16>,
-    /// GeogPrimeMeridianGeoKey (2051); 8901 is Greenwich.
-    pub prime_meridian: Option<u16>,
-    /// GeogPrimeMeridianLongGeoKey (2061); 0.0 is Greenwich.
-    pub prime_meridian_long: Option<f64>,
-    /// GeogAngularUnitsGeoKey (2054); 9102 is degrees.
-    pub geog_angular_units: Option<u16>,
-    /// GeogEllipsoidGeoKey (2056); 7019 is GRS80, 7030 is WGS84.
-    pub ellipsoid: Option<u16>,
-    /// ProjFalseOriginLongGeoKey (3084) and ProjFalseOriginLatGeoKey (3085).
-    pub false_origin_long: Option<f64>,
-    pub false_origin_lat: Option<f64>,
-    /// ProjFalseOriginEastingGeoKey (3086) and ProjFalseOriginNorthingGeoKey (3087).
-    pub false_origin_easting: Option<f64>,
-    pub false_origin_northing: Option<f64>,
-    /// ProjCenterEastingGeoKey (3090) and ProjCenterNorthingGeoKey (3091).
-    pub center_easting: Option<f64>,
-    pub center_northing: Option<f64>,
-    /// ProjScaleAtCenterGeoKey (3093).
-    pub scale_at_center: Option<f64>,
-    /// ProjAzimuthAngleGeoKey (3094).
-    pub azimuth_angle: Option<f64>,
-    /// ProjStraightVertPoleLongGeoKey (3095): the central meridian of a polar stereographic.
-    pub straight_vert_pole_long: Option<f64>,
-    /// ProjRectifiedGridAngleGeoKey (3096).
-    pub rectified_grid_angle: Option<f64>,
-}
+pub use cogzilla_codec::{
+    BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
+};
+pub use cogzilla_raster::{Affine2D, GcpPoly, GeoKeys, RpcCoeffs, SampleType};
 
 /// Compact metadata for an internal transparency mask IFD (`NewSubfileType & 4 != 0`),
 /// e.g. GDAL's 1-bit or 8-bit `GDAL_TIFF_INTERNAL_MASK` paired with JPEG/YCbCr COGs.
@@ -148,6 +64,8 @@ pub struct MaskIfdMeta {
     pub compression: Compression,
     pub predictor: Predictor,
     pub is_stripped: bool,
+    /// Prebuilt codec layout borrowed by `cogzilla_codec::decode_mask_tile*` with zero per-block copy.
+    pub layout: MaskBlockLayout,
     pub tile_offsets: Box<[u64]>,
     pub tile_byte_counts: Box<[u32]>,
 }
@@ -198,11 +116,13 @@ pub struct IfdMeta {
     pub mask_ifd: Option<Box<MaskIfdMeta>>,
     /// True if this IFD is strip-organized (`StripOffsets`/`RowsPerStrip`) rather than tiled.
     pub is_stripped: bool,
+    /// Prebuilt codec layout borrowed by `cogzilla_codec::decode_tile*` with zero per-block copy.
+    pub layout: BlockLayout,
     pub pixel_to_crs: Affine2D,
     pub crs_to_pixel: Affine2D,
     /// Optional order 2–3 polynomial warp for nonlinear GCP-georeferenced files.
     /// Always `None` on normal geotransform COGs and affine-exact GCP files (zero hot-path overhead).
-    pub gcp_poly: Option<Box<crate::gcp::GcpPoly>>,
+    pub gcp_poly: Option<Box<GcpPoly>>,
     /// Flat array of tile byte offsets.
     /// For Chunky: length = `tiles_across * tiles_down`.
     /// For Planar: length = `samples_per_pixel * tiles_across * tiles_down`.
@@ -412,7 +332,7 @@ impl CogIndex {
     /// Attach or override `RpcCoeffs` (e.g. from STAC `rpc:*` metadata or a `.RPB` sidecar).
     /// When the TIFF has no GeoTransform/GCPs, promotes `is_georeferenced = true` and populates
     /// nominal degrees-per-pixel tangent transforms across IFDs so `select_ifd` picks overviews accurately.
-    pub fn attach_rpc(&mut self, rpc: crate::rpc::RpcCoeffs) {
+    pub fn attach_rpc(&mut self, rpc: RpcCoeffs) {
         if !rpc.is_valid() {
             return;
         }
@@ -482,6 +402,20 @@ mod tests {
             jpeg_tables: None,
             mask_ifd: None,
             is_stripped: false,
+            layout: BlockLayout {
+                tile_width: 256,
+                tile_height: 256,
+                sample_type: SampleType::Float32,
+                samples_per_pixel,
+                planar_config,
+                compression: Compression::Deflate,
+                predictor: Predictor::None,
+                byte_order: ByteOrder::Little,
+                photometric: 1,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                is_stripped: false,
+            },
             pixel_to_crs: identity,
             crs_to_pixel: identity,
             gcp_poly: None,

@@ -205,7 +205,7 @@ pub async fn open_stac_cog_asset(
             cog = store.with_rpc(&cog, rpc);
         } else if let Some(rpb_href) = sidecar_href
             && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
-            && let Some(rpc) = cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
+            && let Some(rpc) = cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
         {
             cog = store.with_rpc(&cog, rpc);
         }

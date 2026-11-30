@@ -13,8 +13,8 @@ use cogzilla_catalog::{
 };
 use cogzilla_io::zones::ZoneFeature;
 use cogzilla_io::{ByteStore, CogStore};
-use cogzilla_kernel::geotiff::{
-    BigTiffMode, GeoTiffCompression, GeoTiffLayout, GeoTiffPhotometric, GeoTiffPredictor,
+use cogzilla_tiler::geotiff::{
+    BigTiffMode, GeoTiffLayout, GeoTiffPhotometric,
     GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, write_geotiff_tiled_with_options,
     write_geotiff_typed_f32_chw_with_options,
 };
@@ -1033,7 +1033,7 @@ fn encode_modality_geotiff(
     })?;
     let bounds = patch.native_bounds();
     let opts = GeoTiffWriteOptions {
-        compression: GeoTiffCompression::Deflate,
+        compression: cogzilla_tiler::Compression::Deflate,
         tile_size: Some(256),
         overviews: false,
         ..Default::default()
@@ -1066,8 +1066,8 @@ fn encode_label_geotiff(
     let bounds = patch.native_bounds();
     let ts: u32 = 256;
     let opts = GeoTiffWriteOptions {
-        compression: GeoTiffCompression::Deflate,
-        predictor: GeoTiffPredictor::Auto,
+        compression: cogzilla_tiler::Compression::Deflate,
+        predictor: None,
         tile_size: Some(ts),
         overviews: false,
         zstd_level: 3,

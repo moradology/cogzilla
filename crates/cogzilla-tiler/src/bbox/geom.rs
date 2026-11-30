@@ -192,7 +192,7 @@ pub(super) fn project_dst_to_ifd_uv(
     let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, x_coord, y_coord);
     if sx.is_finite() && sy.is_finite() {
         let (col, row) = match gcp_poly {
-            Some(poly) => poly.crs_to_pixel(sx, sy),
+            Some(poly) => cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy),
             None => crs_to_pixel.forward(sx, sy),
         };
         (col - 0.5, row - 0.5)

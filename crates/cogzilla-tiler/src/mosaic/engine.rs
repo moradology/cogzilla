@@ -826,7 +826,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 mod tests {
     use super::*;
     use cogzilla_io::{IoError, MemoryByteStore};
-    use cogzilla_kernel::geotiff::{
+    use cogzilla_tiff::geotiff::{
         GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
         write_geotiff, write_geotiff_typed_f32_chw_with_options,
     };

@@ -1,5 +1,5 @@
 use cogzilla_raster::{Affine2D, Bounds, Crs};
-use cogzilla_tiff::GeoKeys;
+use cogzilla_raster::{GcpPoly, GeoKeys};
 use thiserror::Error;
 
 use crate::ellipsoid::{
@@ -1404,7 +1404,7 @@ impl CrsModel {
     pub fn wgs84_bounds(
         &self,
         pixel_to_crs: &Affine2D,
-        gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
+        gcp_poly: Option<&GcpPoly>,
         width: u32,
         height: u32,
     ) -> [f64; 4] {

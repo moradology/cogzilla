@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
+use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiler::{Compression, Predictor};
 use cogzilla_tiler::{
     BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage, RenderPlan, RenderStyle,
     TilerOutputFormat, encode_raster_buffer,
@@ -239,9 +240,9 @@ impl PyRasterArray {
         overviews: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let comp = match compression.to_ascii_lowercase().as_str() {
-            "none" | "uncompressed" => GeoTiffCompression::None,
-            "deflate" | "zlib" => GeoTiffCompression::Deflate,
-            "zstd" => GeoTiffCompression::Zstd,
+            "none" | "uncompressed" => Compression::None,
+            "deflate" | "zlib" => Compression::Deflate,
+            "zstd" => Compression::Zstd,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported COG compression '{other}' (expected 'none', 'deflate', or 'zstd')"
@@ -249,10 +250,10 @@ impl PyRasterArray {
             }
         };
         let pred = match predictor {
-            1 => GeoTiffPredictor::None,
-            2 => GeoTiffPredictor::Horizontal,
-            3 => GeoTiffPredictor::FloatingPoint,
-            0 => GeoTiffPredictor::Auto,
+            1 => Some(Predictor::None),
+            2 => Some(Predictor::HorizontalInt),
+            3 => Some(Predictor::FloatingPoint),
+            0 => None,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported TIFF predictor {other} (expected 0/auto, 1, 2, or 3)"

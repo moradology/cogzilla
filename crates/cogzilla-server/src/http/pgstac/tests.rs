@@ -641,7 +641,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(without_search_options("algorithm=hillshade&algorithm_params={}"), "algorithm=hillshade&algorithm_params={}");
 }
 #[test] fn an_array_asked_for_as_a_geotiff_is_one() {
-    let opts = cogzilla_kernel::geotiff::GeoTiffWriteOptions::default();
+    let opts = cogzilla_tiff::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
     let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!((kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])), (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15));

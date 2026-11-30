@@ -13,16 +13,15 @@
 
 pub mod gcp;
 mod gdal_meta;
+pub mod geotiff;
 pub mod parser;
 pub mod rpc;
 pub mod tags;
 pub mod types;
 
-pub use cogzilla_raster::{Affine2D, SampleType};
-pub use gcp::{GcpFit, GcpPoly, fit_gcps};
-pub use parser::{parse_cog, parse_cog_sparse};
-pub use rpc::RpcCoeffs;
-pub use types::{
-    ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor,
-    TiffError, TileLocation,
+pub use cogzilla_codec::{
+    BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
 };
+pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
+pub use parser::{parse_cog, parse_cog_sparse};
+pub use types::{CogIndex, IfdMeta, MaskIfdMeta, TiffError, TileLocation};

@@ -12,7 +12,7 @@ use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
 };
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::{Affine2D, SampleType};
@@ -58,6 +58,20 @@ fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryB
         planar_config: PlanarConfig::Chunky,
         photometric: 6, // YCbCr JPEG
         is_stripped: false,
+        layout: cogzilla_tiff::BlockLayout {
+            tile_width: tile_px,
+            tile_height: tile_px,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 3,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Jpeg,
+            predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
+            photometric: 6,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            is_stripped: false,
+        },
         extra_samples: Vec::new(),
         pixel_to_crs,
         crs_to_pixel,

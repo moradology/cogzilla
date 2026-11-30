@@ -343,7 +343,7 @@ fn parse_stac_rpc_from_maps(
         samp_den_coeff: c20(&["rpc:samp_den_coeff", "samp_den_coeff"])?,
         pixel_is_area,
     };
-    rpc.is_valid().then_some(rpc)
+    cogzilla_tiff::rpc::rpc_is_valid(&rpc).then_some(rpc)
 }
 
 /// Parse a [`StacItem`] from a JSON value, resolving relative asset HREFs against `item_uri`.

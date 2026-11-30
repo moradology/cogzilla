@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use cogzilla_kernel::{CustomColormap, OutputFormat};
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
 use crate::http::query::ParsedQuery;

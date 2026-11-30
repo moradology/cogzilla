@@ -2032,7 +2032,7 @@ async fn audit77_shown_npy_multiband_palette_and_invalid_formula() {
     let tmp = TempDir::new("audit77");
     let two_band = tmp.path("two_band.tif");
     write_synthetic_u16_2band_4326_geotiff(&two_band, 16, 16, [-122.5, 37.7, -122.3, 37.9], 50, 100, None);
-    let rgb_path = tmp.write("rgb3.tif", cogzilla_kernel::geotiff::encode_geotiff_rgba(16, 16, &vec![100u8; 16 * 16 * 4], [-122.5, 37.7, -122.3, 37.9], 4326, false));
+    let rgb_path = tmp.write("rgb3.tif", cogzilla_tiff::geotiff::encode_geotiff_rgba(16, 16, &vec![100u8; 16 * 16 * 4], [-122.5, 37.7, -122.3, 37.9], 4326, false));
 
     let mut cmap = vec![0u16; 256 * 3];
     (cmap[1], cmap[257], cmap[513]) = (10u16 << 8, 20u16 << 8, 30u16 << 8);
@@ -2058,14 +2058,14 @@ async fn sweeps_34_to_37_kk1_ii1_jj1_hh1_self_contained() {
     // 1. Float32 EPSG:3857 GeoTIFF covering WebMercator tile 10/164/395 for KK1
     let tile_b = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 10, x: 164, y: 395 });
     let f32_raw: Vec<u8> = (0..32 * 32u32).flat_map(|i| (100.0f32 + (i % 32) as f32).to_le_bytes()).collect();
-    let f32_path = tmp.write("kk1_f32.tif", cogzilla_kernel::geotiff::encode_geotiff_f32(32, 32, &f32_raw, tile_b.into(), 3857, false));
+    let f32_path = tmp.write("kk1_f32.tif", cogzilla_tiff::geotiff::encode_geotiff_f32(32, 32, &f32_raw, tile_b.into(), 3857, false));
     let f32_stac = tmp.write_json("kk1_stac.json", &stac_item("kk1-f32", [-122.4, 37.7, -122.0, 38.0], json!({"data":{"href":f32_path.to_string_lossy()}})));
     let qk_sf = cogzilla_server::tile_to_quadkey(10, 164, 395);
     let f32_mj = tmp.write_json("kk1_mosaic.json", &json!({"mosaicjson":"0.0.3","minzoom":10,"maxzoom":10,"bounds":[-122.7,37.4,-121.9,38.1],"quadkey_zoom":10,"tiles":{qk_sf:[f32_path.to_string_lossy()]}}));
 
     // 2. EPSG:32701 antimeridian GeoTIFF for II1 & JJ1
     let am_raw: Vec<u8> = (0..64u32).flat_map(|_| (0..64u32).flat_map(|c| ((c as f32) * 10.0 + 1.0).to_le_bytes())).collect();
-    let am_path = tmp.write("am32701.tif", cogzilla_kernel::geotiff::encode_geotiff_f32(64, 64, &am_raw, [74_300.0, 8_009_000.0, 606_500.0, 8_231_000.0], 32701, false));
+    let am_path = tmp.write("am32701.tif", cogzilla_tiff::geotiff::encode_geotiff_f32(64, 64, &am_raw, [74_300.0, 8_009_000.0, 606_500.0, 8_231_000.0], 32701, false));
     let am_stac = tmp.write_json("am_stac.json", &stac_item("am32701", [-180.0, -18.0, 180.0, -16.0], json!({"data":{"href":am_path.to_string_lossy()}})));
     let am_mj = tmp.write_json("am_mosaic.json", &json!({"mosaicjson":"0.0.3","minzoom":0,"maxzoom":12,"bounds":[-180.0,-18.0,180.0,-16.0],"quadkey_zoom":0,"tiles":{"":[am_path.to_string_lossy()]}}));
 
@@ -2257,7 +2257,7 @@ async fn sweep43_oo1_exact_wide_dtype_roundtrip() {
     assert_eq!(parsed.full_res().sample_type, cogzilla_raster::SampleType::Uint32);
     let dec = cogzilla_codec::decode_tile(
         &tif[parsed.full_res().tile_offsets[0] as usize..parsed.full_res().tile_offsets[0] as usize + parsed.full_res().tile_byte_counts[0] as usize],
-        parsed.full_res(), parsed.byte_order, None,
+        &parsed.full_res().layout, None,
     ).unwrap();
     assert_eq!((dec.bands[0].data.get_f64(0), dec.bands[0].data.get_f64(1), dec.bands[0].data.get_f64(2)), (16_777_217.0, 2_147_483_647.0, 4_294_967_295.0));
 
@@ -2370,7 +2370,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
     let u32_path = tmp.path("uint32_nodata.tif");
     std::fs::write(
         &u32_path,
-        cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+        cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &u32_vals, 1, w, h, cogzilla_raster::SampleType::Uint32, bounds, 4326, false,
         ),
     ).unwrap();
@@ -2385,7 +2385,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
     let i32_path = tmp.path("int32_nodata.tif");
     std::fs::write(
         &i32_path,
-        cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+        cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &i32_vals, 1, w, h, cogzilla_raster::SampleType::Int32, bounds, 4326, false,
         ),
     ).unwrap();
@@ -2449,7 +2449,7 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
             true,
             Some(fill_f64),
             None,
-            cogzilla_kernel::geotiff::GeoTiffWriteOptions::default(),
+            cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
         );
         let parsed = NpyArray::parse(&retyped);
         assert_eq!(&parsed.data[..4], &expected_le, "exact nodata fill for {kind:?}");

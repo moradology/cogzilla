@@ -87,8 +87,7 @@ fn decode_first_block_values(bytes: &[u8]) -> (cogzilla_tiff::CogIndex, Vec<f64>
     let tile_h = ifd.block_height(0);
     let decoded = cogzilla_codec::decode_tile_rows_exact_unmasked(
         slice,
-        ifd,
-        idx.byte_order,
+        &ifd.layout,
         None,
         tile_h,
     )

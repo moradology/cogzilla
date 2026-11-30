@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::geotiff::{
+use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
 };
 use cogzilla_kernel::{OutputFormat, ResampleMode};
@@ -321,7 +321,7 @@ pub fn wrap_geotiff_fmt(
                 .iter()
                 .map(|&c| f64::from_le_bytes(c))
                 .collect();
-            cogzilla_kernel::geotiff::write_geotiff_typed_f64_with_options(
+            cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
                 &vals,
                 n_bands,
                 w,
@@ -333,7 +333,7 @@ pub fn wrap_geotiff_fmt(
                 tiff_options,
             )
         } else if matches!(fmt, OutputFormat::Npy) {
-            if let Some(tif) = cogzilla_kernel::geotiff::encode_geotiff_from_f32_npy_with_options(
+            if let Some(tif) = cogzilla_tiff::geotiff::encode_geotiff_from_f32_npy_with_options(
                 &data,
                 bbox,
                 epsg,
@@ -438,7 +438,7 @@ pub fn array_in_its_type_rounded(
         None => v,
     };
     let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
-        cogzilla_kernel::geotiff::retype_f32_geotiff_with_options(&data, kind, mask, nodata_fill, prepare, tiff_options)
+        cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(&data, kind, mask, nodata_fill, prepare, tiff_options)
     } else {
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
     };

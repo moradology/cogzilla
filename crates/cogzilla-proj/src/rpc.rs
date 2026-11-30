@@ -1,7 +1,27 @@
 //! Pure-Rust RPC00B rational polynomial camera model (`#![forbid(unsafe_code)]`)
 //! with analytic 2×2 Jacobian, damped Gauss-Newton inverse, and DEM elevation sampling hook.
 
-use cogzilla_tiff::RpcCoeffs;
+use cogzilla_raster::{Affine2D, RpcCoeffs};
+
+/// Validate that all RPC00B coefficients and offsets are finite, all five scales are non-zero,
+/// neither denominator polynomial is identically zero, and the nominal tangent affine is invertible.
+#[inline]
+pub fn rpc_is_valid(rpc: &RpcCoeffs) -> bool {
+    rpc.is_valid()
+}
+
+/// Compute a 1st-order tangent [`Affine2D`] mapping IFD-0 pixel-corner `(col, row)` -> `(lon, lat)`
+/// around `(LONG_OFF, LAT_OFF, HEIGHT_OFF)` for overview GSD estimation.
+#[inline]
+pub fn rpc_nominal_tangent_affine(rpc: &RpcCoeffs) -> Option<Affine2D> {
+    rpc.nominal_tangent_affine()
+}
+
+/// Nominal full-resolution ground sample distance `(rx_deg, ry_deg)` in degrees/pixel.
+#[inline]
+pub fn rpc_nominal_deg_per_px(rpc: &RpcCoeffs) -> Option<(f64, f64)> {
+    rpc.nominal_deg_per_px()
+}
 
 use crate::zoom::{
     CELL0_CRS84, CELL0_MERC, MAX_Z_CRS84, MAX_Z_MERC, walk_edge_bounds, warped_diagonal_res,
@@ -167,7 +187,7 @@ pub struct RpcModel {
 impl RpcModel {
     /// Construct a validated `RpcModel` from `RpcCoeffs`.
     pub fn new(coeffs: RpcCoeffs) -> Option<Self> {
-        coeffs.is_valid().then_some(Self { coeffs })
+        rpc_is_valid(&coeffs).then_some(Self { coeffs })
     }
 
     #[inline(always)]
@@ -487,9 +507,7 @@ impl RpcModel {
 
     /// Nominal full-resolution ground sample distance `(rx_deg, ry_deg)` in degrees/pixel.
     pub fn nominal_deg_per_px(&self) -> (f64, f64) {
-        self.coeffs
-            .nominal_deg_per_px()
-            .unwrap_or((1e-5, 1e-5))
+        rpc_nominal_deg_per_px(&self.coeffs).unwrap_or((1e-5, 1e-5))
     }
 }
 

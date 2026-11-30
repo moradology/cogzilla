@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::ExprProgram;
-use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;

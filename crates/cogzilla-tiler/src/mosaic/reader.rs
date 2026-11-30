@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
-use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
@@ -1997,7 +1997,7 @@ mod tests {
         bounds: [f64; 4],
         nodata: f32,
     ) -> Vec<u8> {
-        use cogzilla_kernel::geotiff::{
+        use cogzilla_tiff::geotiff::{
             GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
         };
         let nodata_str = format!("{nodata}");

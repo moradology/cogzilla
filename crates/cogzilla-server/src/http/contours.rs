@@ -442,7 +442,7 @@ mod tests {
             }
         }
         let bbox = [0.0, 0.0, 4.0, 4.0];
-        let tiff_bytes = cogzilla_kernel::geotiff::write_geotiff_typed_f64(
+        let tiff_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &grid_vals,
             1,
             w,

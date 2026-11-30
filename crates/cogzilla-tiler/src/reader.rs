@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
 use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
@@ -322,7 +322,7 @@ mod tests {
     use super::*;
     use cogzilla_codec::AlignedF32Slab;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
     use cogzilla_kernel::{ColormapName, ResampleMode};
     use cogzilla_proj::CrsModel;
 

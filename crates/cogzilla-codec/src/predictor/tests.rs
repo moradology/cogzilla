@@ -1,4 +1,4 @@
-use cogzilla_tiff::ByteOrder;
+use crate::ByteOrder;
 
 use super::*;
 use crate::CodecError;
@@ -187,7 +187,7 @@ fn reconstruct_f16_supports_none_horizontal_and_floating_point_predictors() {
         2,
         1,
         ByteOrder::Little,
-        cogzilla_tiff::Predictor::FloatingPoint,
+        crate::Predictor::FloatingPoint,
         Some(-4.0),
     )
     .unwrap();
@@ -210,7 +210,7 @@ fn reconstruct_f16_supports_none_horizontal_and_floating_point_predictors() {
         2,
         1,
         ByteOrder::Big,
-        cogzilla_tiff::Predictor::HorizontalInt,
+        crate::Predictor::HorizontalInt,
         Some(-4.0),
     )
     .unwrap();
@@ -257,7 +257,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         1,
         false,
         ByteOrder::Little,
-        cogzilla_tiff::Predictor::FloatingPoint,
+        crate::Predictor::FloatingPoint,
         None,
     )
     .unwrap();
@@ -322,7 +322,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         1,
         true,
         ByteOrder::Little,
-        cogzilla_tiff::Predictor::FloatingPoint,
+        crate::Predictor::FloatingPoint,
         None,
     )
     .unwrap();
@@ -473,7 +473,7 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
                 h,
                 bands,
                 ByteOrder::Little,
-                cogzilla_tiff::Predictor::FloatingPoint,
+                crate::Predictor::FloatingPoint,
                 None,
             )
             .unwrap();
@@ -510,7 +510,7 @@ fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
                 h,
                 bands,
                 ByteOrder::Little,
-                cogzilla_tiff::Predictor::FloatingPoint,
+                crate::Predictor::FloatingPoint,
                 None,
             )
             .unwrap();
@@ -594,9 +594,9 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
             Err(CodecError::SizeMismatch { expected: 8, got }) if got == buf_len
         ));
         for pred in [
-            cogzilla_tiff::Predictor::None,
-            cogzilla_tiff::Predictor::HorizontalInt,
-            cogzilla_tiff::Predictor::FloatingPoint,
+            crate::Predictor::None,
+            crate::Predictor::HorizontalInt,
+            crate::Predictor::FloatingPoint,
         ] {
             assert!(matches!(
                 reconstruct_f16(&mut mut_buf, 2, 2, 1, ByteOrder::Little, pred, None),
@@ -620,7 +620,7 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
                 1,
                 false,
                 ByteOrder::Little,
-                cogzilla_tiff::Predictor::None,
+                crate::Predictor::None,
                 None,
             ),
             Err(CodecError::SizeMismatch { expected: 32, got }) if got == buf_len
@@ -634,7 +634,7 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
                 1,
                 true,
                 ByteOrder::Little,
-                cogzilla_tiff::Predictor::FloatingPoint,
+                crate::Predictor::FloatingPoint,
                 None,
             ),
             Err(CodecError::SizeMismatch { expected: 64, got }) if got == buf_len
@@ -665,7 +665,7 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
             1,
             false,
             ByteOrder::Little,
-            cogzilla_tiff::Predictor::FloatingPoint,
+            crate::Predictor::FloatingPoint,
             None,
         ),
         Err(CodecError::Unsupported(_))
@@ -679,7 +679,7 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
         1,
         1,
         ByteOrder::Little,
-        cogzilla_tiff::Predictor::None,
+        crate::Predictor::None,
         None,
     )
     .unwrap();
@@ -750,7 +750,7 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
             big_h,
             big_b,
             ByteOrder::Little,
-            cogzilla_tiff::Predictor::FloatingPoint,
+            crate::Predictor::FloatingPoint,
             None,
         ),
         Err(CodecError::SizeMismatch { .. })
@@ -766,7 +766,7 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
             big_h,
             big_b,
             ByteOrder::Little,
-            cogzilla_tiff::Predictor::HorizontalInt,
+            crate::Predictor::HorizontalInt,
             None,
         ),
         Err(CodecError::SizeMismatch { .. })
@@ -780,7 +780,7 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
             big_b,
             true,
             ByteOrder::Little,
-            cogzilla_tiff::Predictor::None,
+            crate::Predictor::None,
             None,
         ),
         Err(CodecError::SizeMismatch { .. })
@@ -1241,7 +1241,7 @@ fn reconstruct_predictor3_f32_and_f64_match_scalar_across_odd_widths_and_bands()
                     h,
                     bands,
                     ByteOrder::Little,
-                    cogzilla_tiff::Predictor::FloatingPoint,
+                    crate::Predictor::FloatingPoint,
                     nodata,
                 )
                 .unwrap();
@@ -1345,7 +1345,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
                         h,
                         bands,
                         ByteOrder::Little,
-                        cogzilla_tiff::Predictor::FloatingPoint,
+                        crate::Predictor::FloatingPoint,
                         None,
                     ),
                     Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc

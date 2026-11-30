@@ -3,14 +3,13 @@
 #![forbid(unsafe_code)]
 
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::IfdMeta;
 use jxl_oxide::image::{BitDepth, ExtraChannelType};
 use jxl_oxide::{AllocTracker, InitializeResult, JxlImage, JxlThreadPool};
 use jxl_render::ImageBuffer;
 
 use crate::predictor::{finalize_stats, f16_to_f32, quantize_f16_nodata};
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
-use crate::{CodecError, MAX_DECODED_TILE_BYTES};
+use crate::{BlockLayout, CodecError, MAX_DECODED_TILE_BYTES};
 
 /// Map a `jxl-oxide` error to `CodecError::Unsupported` (501) for unsupported profiles/CMS
 /// gaps or `CodecError::Jxl` (502) for truncated or corrupt bitstreams.
@@ -101,7 +100,7 @@ fn decode_jxl_float_sample(raw: i32, bits_per_sample: u32, exp_bits: u32) -> f32
 /// compact planar [`DecodedBand`]s, bypassing TIFF byte-stream predictors and sub-byte unpacking.
 pub(crate) fn decode_jxl_tile(
     compressed: &[u8],
-    ifd: &IfdMeta,
+    ifd: &BlockLayout,
     tile_h: u32,
     bands_in_tile: usize,
     nodata: Option<f32>,
@@ -518,8 +517,10 @@ fn extract_band(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{decode_tile, decode_tile_rows_exact_unmasked};
-    use cogzilla_tiff::{Compression, PlanarConfig, Predictor};
+    use crate::{
+        ByteOrder, Compression, PlanarConfig, Predictor, decode_tile,
+        decode_tile_rows_exact_unmasked,
+    };
 
     struct BitWriter {
         bytes: Vec<u8>,
@@ -827,37 +828,20 @@ mod tests {
         st: SampleType,
         planar: PlanarConfig,
         extra_samples: Vec<u16>,
-    ) -> IfdMeta {
-        let p2c = cogzilla_raster::Affine2D {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: -1.0,
-            f: 0.0,
-        };
-        IfdMeta {
-            width: w,
-            height: h,
+    ) -> BlockLayout {
+        BlockLayout {
             tile_width: w,
             tile_height: h,
-            tiles_across: 1,
-            tiles_down: 1,
             samples_per_pixel: spp,
             sample_type: st,
             compression: Compression::Jxl,
             predictor: Predictor::HorizontalInt, // intentionally non-None to prove JXL bypasses it
             planar_config: planar,
+            byte_order: ByteOrder::Little,
             photometric: if spp >= 3 { 2 } else { 1 },
             extra_samples,
             jpeg_tables: None,
-            mask_ifd: None,
             is_stripped: false,
-            pixel_to_crs: p2c,
-            crs_to_pixel: p2c.invert().unwrap(),
-            gcp_poly: None,
-            tile_offsets: vec![0].into_boxed_slice(),
-            tile_byte_counts: vec![0].into_boxed_slice(),
         }
     }
 
@@ -869,7 +853,7 @@ mod tests {
         let b8 = [5, 99, 150, 200];
         let cs8 = encode_modular_jxl(2, 2, 3, JxlTestBitDepth::Uint(8), &[], &[&r8, &g8, &b8]);
         let ifd8 = test_ifd(2, 2, 3, SampleType::Uint8, PlanarConfig::Chunky, vec![]);
-        let t8 = decode_tile(&cs8, &ifd8, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let t8 = decode_tile(&cs8, &ifd8, None).unwrap();
         assert_eq!(t8.bands.len(), 3);
         match &t8.bands[0].data {
             BandData::U8 { data, .. } => assert_eq!(data.as_ref(), &[0, 17, 128, 255]),
@@ -880,7 +864,7 @@ mod tests {
         let p12 = [0, 123, 2048, 4095];
         let cs12 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Uint(12), &[], &[&p12]);
         let ifd12 = test_ifd(2, 2, 1, SampleType::Uint12, PlanarConfig::Chunky, vec![]);
-        let t12 = decode_tile(&cs12, &ifd12, cogzilla_tiff::ByteOrder::Little, Some(0.0)).unwrap();
+        let t12 = decode_tile(&cs12, &ifd12, Some(0.0)).unwrap();
         match &t12.bands[0].data {
             BandData::U16 { data, nodata } => {
                 assert_eq!(data.as_ref(), &[0, 123, 2048, 4095]);
@@ -900,7 +884,7 @@ mod tests {
             &[&p16],
         ));
         let ifd16 = test_ifd(2, 2, 1, SampleType::Uint16, PlanarConfig::Chunky, vec![]);
-        let t16 = decode_tile(&cs16, &ifd16, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let t16 = decode_tile(&cs16, &ifd16, None).unwrap();
         match &t16.bands[0].data {
             BandData::U16 { data, .. } => assert_eq!(data.as_ref(), &[0, 1, 32768, 65535]),
             _ => panic!("expected BandData::U16"),
@@ -913,7 +897,7 @@ mod tests {
         let f16_raw_bits = [0x0000i32, 0xC100, 0x5140, 0x0001]; // 0.0, -2.5, 42.0, 2^-24
         let cs16 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Float16, &[], &[&f16_raw_bits]);
         let ifd16 = test_ifd(2, 2, 1, SampleType::Float16, PlanarConfig::Chunky, vec![]);
-        let t16 = decode_tile(&cs16, &ifd16, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let t16 = decode_tile(&cs16, &ifd16, None).unwrap();
         let s16 = t16.bands[0].data.as_f32_slice().unwrap();
         assert_eq!(s16[0].to_bits(), 0.0f32.to_bits());
         assert_eq!(s16[1], -2.5);
@@ -925,8 +909,7 @@ mod tests {
         let f32_bits: [i32; 4] = f32_vals.map(|v| v.to_bits() as i32);
         let cs32 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Float32, &[], &[&f32_bits]);
         let ifd32 = test_ifd(2, 2, 1, SampleType::Float32, PlanarConfig::Chunky, vec![]);
-        let t32 =
-            decode_tile(&cs32, &ifd32, cogzilla_tiff::ByteOrder::Little, Some(-9999.0)).unwrap();
+        let t32 = decode_tile(&cs32, &ifd32, Some(-9999.0)).unwrap();
         let s32 = t32.bands[0].data.as_f32_slice().unwrap();
         assert_eq!(s32[0].to_bits(), (-500.25f32).to_bits());
         assert_eq!(s32[1].to_bits(), 0.0f32.to_bits());
@@ -951,7 +934,7 @@ mod tests {
             &[&r, &g, &b, &extra],
         );
         let ifd_rgbn = test_ifd(2, 2, 4, SampleType::Uint8, PlanarConfig::Chunky, vec![]);
-        let rgbn = decode_tile(&cs_rgbn, &ifd_rgbn, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let rgbn = decode_tile(&cs_rgbn, &ifd_rgbn, None).unwrap();
         assert_eq!(rgbn.bands.len(), 4);
         assert_eq!(rgbn.bands[0].data.get_f32(1), 20.0);
         assert_eq!(rgbn.bands[3].data.get_f32(1), 0.0);
@@ -966,22 +949,15 @@ mod tests {
             &[&r, &g, &b, &extra],
         );
         let ifd_rgba = test_ifd(2, 2, 4, SampleType::Uint8, PlanarConfig::Chunky, vec![2]);
-        let rgba_masked =
-            decode_tile(&cs_rgba, &ifd_rgba, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let rgba_masked = decode_tile(&cs_rgba, &ifd_rgba, None).unwrap();
         assert!(rgba_masked.bands[0].data.get_f32(1).is_nan());
         assert_eq!(rgba_masked.bands[0].data.get_f32(0), 10.0);
-        let rgba_unmasked = decode_tile_rows_exact_unmasked(
-            &cs_rgba,
-            &ifd_rgba,
-            cogzilla_tiff::ByteOrder::Little,
-            None,
-            2,
-        )
-        .unwrap();
+        let rgba_unmasked =
+            decode_tile_rows_exact_unmasked(&cs_rgba, &ifd_rgba, None, 2).unwrap();
         assert_eq!(rgba_unmasked.bands[0].data.get_f32(1), 20.0);
 
         // Truncated/corrupt JXL -> CodecError::Jxl (maps to 502)
-        let err_bad = match decode_tile(&cs_rgba[..8], &ifd_rgba, cogzilla_tiff::ByteOrder::Little, None) {
+        let err_bad = match decode_tile(&cs_rgba[..8], &ifd_rgba, None) {
             Err(e) => e,
             Ok(_) => panic!("expected error on truncated JXL"),
         };
@@ -989,7 +965,7 @@ mod tests {
 
         // Unsupported sample type -> CodecError::Unsupported (maps to 501)
         let ifd_f64 = test_ifd(2, 2, 1, SampleType::Float64, PlanarConfig::Chunky, vec![]);
-        let err_unsup = match decode_tile(&cs_rgba, &ifd_f64, cogzilla_tiff::ByteOrder::Little, None) {
+        let err_unsup = match decode_tile(&cs_rgba, &ifd_f64, None) {
             Err(e) => e,
             Ok(_) => panic!("expected error on Float64 JXL"),
         };
@@ -1004,8 +980,8 @@ mod tests {
         let cs_p0 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Uint(16), &[], &[&p_b0]);
         let cs_p1 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Uint(16), &[], &[&p_b1]);
         let ifd_planar = test_ifd(2, 2, 2, SampleType::Uint16, PlanarConfig::Planar, vec![]);
-        let tp0 = decode_tile(&cs_p0, &ifd_planar, cogzilla_tiff::ByteOrder::Little, None).unwrap();
-        let tp1 = decode_tile(&cs_p1, &ifd_planar, cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let tp0 = decode_tile(&cs_p0, &ifd_planar, None).unwrap();
+        let tp1 = decode_tile(&cs_p1, &ifd_planar, None).unwrap();
         assert_eq!(tp0.bands.len(), 1);
         assert_eq!(tp1.bands.len(), 1);
         assert_eq!(tp0.bands[0].data.get_f32(3), 400.0);
@@ -1014,7 +990,12 @@ mod tests {
         // Partial strip row count (JXL frame 2x1 decoded into 2x2 padded IFD)
         let p_row = [12i32, 34];
         let cs_edge = encode_modular_jxl(2, 1, 1, JxlTestBitDepth::Uint(8), &[], &[&p_row]);
-        let t_edge = decode_tile(&cs_edge, &test_ifd(2, 2, 1, SampleType::Uint8, PlanarConfig::Chunky, vec![]), cogzilla_tiff::ByteOrder::Little, None).unwrap();
+        let t_edge = decode_tile(
+            &cs_edge,
+            &test_ifd(2, 2, 1, SampleType::Uint8, PlanarConfig::Chunky, vec![]),
+            None,
+        )
+        .unwrap();
         assert_eq!(t_edge.bands[0].data.get_f32(0), 12.0);
         assert_eq!(t_edge.bands[0].data.get_f32(1), 34.0);
         assert_eq!(t_edge.bands[0].data.get_f32(2), 0.0);

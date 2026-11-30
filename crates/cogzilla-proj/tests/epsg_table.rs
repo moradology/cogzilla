@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use cogzilla_proj::{CrsModel, epsg::unit_metres, epsg_table::EPSG_TABLE, lookup_epsg};
-use cogzilla_tiff::GeoKeys;
+use cogzilla_proj::GeoKeys;
 
 const REFERENCE: &str = include_str!("data/epsg_reference.csv");
 

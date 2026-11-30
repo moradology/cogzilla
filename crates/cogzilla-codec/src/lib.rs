@@ -5,9 +5,8 @@
 //! LZW, JPEG, PNG, WebP, LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
 //!
 //! Use [`CompressionCodec`] for a unified compress/decompress API with consistent argument order
-//! and [`CodecError`] reporting, or [`decode_tile`] to decode compressed GeoTIFF tiles.
-//! [`ByteOrder`] and [`IfdMeta`] are re-exported from `cogzilla-tiff` so callers can invoke
-//! [`decode_tile`] without adding a direct dependency on `cogzilla-tiff`.
+//! and [`CodecError`] reporting, or [`decode_tile`] with a [`BlockLayout`] to decode compressed
+//! raster tiles/strips without depending on a container parser.
 //!
 //! # Example
 //!
@@ -28,6 +27,7 @@
 //! ```
 
 pub mod jxl;
+pub mod layout;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
@@ -37,10 +37,11 @@ pub mod varint;
 use std::cell::RefCell;
 
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::{Compression, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
-pub use cogzilla_tiff::{ByteOrder, IfdMeta};
+pub use layout::{
+    BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
+};
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
@@ -1523,29 +1524,26 @@ pub const fn decoded_bytes_per_sample(st: SampleType) -> usize {
 /// with precomputed `BlockStats`, reusing thread-local codec contexts and scratch memory.
 pub fn decode_tile(
     compressed: &[u8],
-    ifd: &IfdMeta,
-    byte_order: ByteOrder,
+    layout: &BlockLayout,
     nodata: Option<f32>,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows(compressed, ifd, byte_order, nodata, ifd.tile_height)
+    decode_tile_rows(compressed, layout, nodata, layout.tile_height)
 }
 
 /// Decompress and reconstruct a single TIFF tile or strip with an explicit row count `actual_rows`
-/// (which is `< ifd.tile_height` for the final partial strip of a stripped TIFF).
+/// (which is `< layout.tile_height` for the final partial strip of a stripped TIFF).
 ///
 /// Decoding only `actual_rows` avoids trailing zero-padding in `BlockStats`, prevents false
 /// `alpha == 0` detection on stripped RGBA rasters, and eliminates stale scratch bytes on WebP strips.
 pub fn decode_tile_rows(
     compressed: &[u8],
-    ifd: &IfdMeta,
-    byte_order: ByteOrder,
+    layout: &BlockLayout,
     nodata: Option<f32>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
     decode_tile_rows_exact(
         compressed,
-        ifd,
-        byte_order,
+        layout,
         nodata.map(|v| v as f64),
         actual_rows,
     )
@@ -1555,34 +1553,32 @@ pub fn decode_tile_rows(
 /// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`).
 pub fn decode_tile_rows_exact(
     compressed: &[u8],
-    ifd: &IfdMeta,
-    byte_order: ByteOrder,
+    layout: &BlockLayout,
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, ifd, byte_order, nodata_f64, actual_rows, true)
+    decode_tile_rows_exact_impl(compressed, layout, nodata_f64, actual_rows, true)
 }
 
 /// Like [`decode_tile_rows_exact`], but preserves underlying color samples behind `alpha == 0`
 /// (and skips LERC internal validity-mask zeroing) for `return_mask=false` requests (#620).
 pub fn decode_tile_rows_exact_unmasked(
     compressed: &[u8],
-    ifd: &IfdMeta,
-    byte_order: ByteOrder,
+    layout: &BlockLayout,
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, ifd, byte_order, nodata_f64, actual_rows, false)
+    decode_tile_rows_exact_impl(compressed, layout, nodata_f64, actual_rows, false)
 }
 
 fn decode_tile_rows_exact_impl(
     compressed: &[u8],
-    ifd: &IfdMeta,
-    byte_order: ByteOrder,
+    ifd: &BlockLayout,
     nodata_f64: Option<f64>,
     actual_rows: u32,
     apply_mask: bool,
 ) -> Result<DecodedTile, CodecError> {
+    let byte_order = ifd.byte_order;
     let nodata: Option<f32> = nodata_f64.map(|v| v as f32);
     let tile_h = actual_rows.min(ifd.tile_height).max(1);
     let bands_in_tile = match ifd.planar_config {
@@ -2149,7 +2145,7 @@ fn parse_lerc_header_dims(blob: &[u8]) -> Option<(usize, usize, usize)> {
 
 fn apply_rgba_alpha_if_present(
     bands: &mut [DecodedBand],
-    ifd: &IfdMeta,
+    ifd: &BlockLayout,
     deferred_color_nodata: Option<f64>,
     apply_alpha_mask: bool,
 ) {
@@ -2266,7 +2262,7 @@ impl RawTileBuf<'_> {
 #[allow(clippy::too_many_arguments)]
 fn reconstruct_bands(
     raw: RawTileBuf<'_>,
-    ifd: &IfdMeta,
+    ifd: &BlockLayout,
     tile_h: u32,
     bands_in_tile: usize,
     byte_order: ByteOrder,
@@ -2664,7 +2660,7 @@ fn apply_alpha_data_to_band(b: &mut DecodedBand, alpha: &BandData) {
 
 /// Decompress a 1-bit (packed MSB-first per row) or 8-bit internal transparency mask tile
 /// (`NewSubfileType & 4 != 0`) into a `tile_width * tile_height` byte mask (`0` = transparent, `255` = opaque).
-pub fn decode_mask_tile(compressed: &[u8], mask: &MaskIfdMeta) -> Result<Vec<u8>, CodecError> {
+pub fn decode_mask_tile(compressed: &[u8], mask: &MaskBlockLayout) -> Result<Vec<u8>, CodecError> {
     decode_mask_tile_rows(compressed, mask, mask.tile_height)
 }
 
@@ -2672,7 +2668,7 @@ pub fn decode_mask_tile(compressed: &[u8], mask: &MaskIfdMeta) -> Result<Vec<u8>
 /// `actual_rows` (which is `< mask.tile_height` for the final partial strip of a stripped mask IFD).
 pub fn decode_mask_tile_rows(
     compressed: &[u8],
-    mask: &MaskIfdMeta,
+    mask: &MaskBlockLayout,
     actual_rows: u32,
 ) -> Result<Vec<u8>, CodecError> {
     let w = mask.tile_width as usize;
@@ -2828,44 +2824,26 @@ pub fn apply_mask_to_tile(tile: &mut DecodedTile, mask: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_raster::Affine2D;
 
     #[test]
     fn hostile_tile_dimension_overflow_is_rejected_without_allocation() {
         // 2_147_418_113 * 2_147_549_185 * 1 * 4 wraps mod 2^64 to 4 bytes in release mode!
-        let ident = Affine2D {
-            a: 1.0,
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: 1.0,
-            f: 0.0,
-        };
-        let ifd = IfdMeta {
-            width: 2_147_418_113,
-            height: 2_147_549_185,
+        let layout = BlockLayout {
             tile_width: 2_147_418_113,
             tile_height: 2_147_549_185,
-            tiles_across: 1,
-            tiles_down: 1,
             samples_per_pixel: 1,
             sample_type: SampleType::Float32,
             compression: Compression::None,
             predictor: Predictor::None,
             planar_config: PlanarConfig::Chunky,
+            byte_order: ByteOrder::Little,
             photometric: 1,
             extra_samples: Vec::new(),
             is_stripped: false,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([4]),
             jpeg_tables: None,
-            mask_ifd: None,
-            pixel_to_crs: ident,
-            crs_to_pixel: ident,
-            gcp_poly: None,
         };
         assert!(matches!(
-            decode_tile(&[0u8; 4], &ifd, ByteOrder::Little, None),
+            decode_tile(&[0u8; 4], &layout, None),
             Err(CodecError::SizeMismatch { .. })
         ));
     }
@@ -2915,19 +2893,12 @@ mod tests {
     #[test]
     fn decode_mask_tile_undoes_horizontal_predictor_on_8bit_mask_and_gray_alpha_index() {
         // Horizontal-differenced opaque 4x2 8-bit mask: [255, 0, 0, 0] per row -> [255, 255, 255, 255]
-        let mask_meta = MaskIfdMeta {
-            width: 4,
-            height: 2,
+        let mask_meta = MaskBlockLayout {
             tile_width: 4,
             tile_height: 2,
-            tiles_across: 1,
-            tiles_down: 1,
             bits_per_sample: 8,
             compression: Compression::None,
             predictor: Predictor::HorizontalInt,
-            is_stripped: false,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([8]),
         };
         let raw_diff = [255u8, 0, 0, 0, 0, 255, 0, 1];
         let decoded = decode_mask_tile(&raw_diff, &mask_meta).unwrap();
@@ -2944,55 +2915,23 @@ mod tests {
         // 2x5 stripped RGBA image with tile_height=4: final strip has actual_rows=1 (2 pixels = 8 bytes).
         // All alpha values in that 1 row are 255 (opaque), so stats must stay no_nodata=true
         // and min=100.0 (not polluted by zero-padded rows 1..4!).
-        let ifd = IfdMeta {
-            width: 2,
-            height: 5,
+        let layout = BlockLayout {
             tile_width: 2,
             tile_height: 4,
-            tiles_across: 1,
-            tiles_down: 2,
             samples_per_pixel: 4,
             sample_type: SampleType::Uint8,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,
             predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
             photometric: 2,
             extra_samples: vec![2],
             jpeg_tables: None,
-            mask_ifd: None,
             is_stripped: true,
-            pixel_to_crs: cogzilla_raster::Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            },
-            crs_to_pixel: cogzilla_raster::Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            },
-            gcp_poly: None,
-            tile_offsets: Box::new([0, 32]),
-            tile_byte_counts: Box::new([32, 8]),
         };
-        assert_eq!(ifd.block_height(0), 4);
-        assert_eq!(ifd.block_height(1), 1);
 
         let raw_last_strip = [100u8, 120, 140, 255, 200, 210, 220, 255];
-        let tile = decode_tile_rows(
-            &raw_last_strip,
-            &ifd,
-            ByteOrder::Little,
-            None,
-            ifd.block_height(1),
-        )
-        .unwrap();
+        let tile = decode_tile_rows(&raw_last_strip, &layout, None, 1).unwrap();
         assert_eq!(tile.bands[0].height, 1);
         assert_eq!(tile.bands[0].data.len(), 2);
         assert!(tile.bands[0].stats.no_nodata);
@@ -3003,19 +2942,12 @@ mod tests {
 
     #[test]
     fn one_bit_mask_enforces_unpacked_byte_limit_and_recomputes_stats() {
-        let huge_mask = MaskIfdMeta {
-            width: 32768,
-            height: 32768,
+        let huge_mask = MaskBlockLayout {
             tile_width: 32768,
             tile_height: 32768,
-            tiles_across: 1,
-            tiles_down: 1,
             bits_per_sample: 1,
             compression: Compression::None,
             predictor: Predictor::None,
-            is_stripped: false,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([1]),
         };
         assert!(
             matches!(decode_mask_tile(&[0u8], &huge_mask), Err(CodecError::SizeMismatch { .. })),
@@ -3051,47 +2983,24 @@ mod tests {
 
     #[test]
     fn chunky_rgba_and_gray_alpha_ignore_gdal_nodata_on_alpha_channel() {
-        let mut ifd_u8 = IfdMeta {
-            width: 2,
-            height: 1,
+        let mut layout = BlockLayout {
             tile_width: 2,
             tile_height: 1,
-            tiles_across: 1,
-            tiles_down: 1,
             samples_per_pixel: 4,
             sample_type: SampleType::Uint8,
             planar_config: PlanarConfig::Chunky,
             compression: Compression::None,
             predictor: Predictor::None,
+            byte_order: ByteOrder::Little,
             photometric: 2,
             extra_samples: vec![2],
             jpeg_tables: None,
-            mask_ifd: None,
             is_stripped: false,
-            pixel_to_crs: cogzilla_raster::Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            },
-            crs_to_pixel: cogzilla_raster::Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            },
-            gcp_poly: None,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([8]),
         };
         // Pixel 0: opaque (R=10, G=20, B=30, A=255), Pixel 1: transparent (R=40, G=50, B=60, A=0)
         // With GDAL_NODATA = 255, opaque alpha=255 MUST NOT become NaN and blank pixel 0!
         let raw_u8 = [10u8, 20, 30, 255, 40, 50, 60, 0];
-        let tile_u8 = decode_tile(&raw_u8, &ifd_u8, ByteOrder::Little, Some(255.0)).unwrap();
+        let tile_u8 = decode_tile(&raw_u8, &layout, Some(255.0)).unwrap();
         assert_eq!(tile_u8.bands[0].data.get_f32(0), 10.0);
         assert_eq!(tile_u8.bands[1].data.get_f32(0), 20.0);
         assert_eq!(tile_u8.bands[2].data.get_f32(0), 30.0);
@@ -3099,14 +3008,14 @@ mod tests {
 
         // Float32 Gray+Alpha with GDAL_NODATA = 1.0: opaque alpha=1.0 must stay opaque,
         // while color value 1.0 is masked to NaN.
-        ifd_u8.samples_per_pixel = 2;
-        ifd_u8.sample_type = SampleType::Float32;
-        ifd_u8.photometric = 1;
+        layout.samples_per_pixel = 2;
+        layout.sample_type = SampleType::Float32;
+        layout.photometric = 1;
         let mut raw_f32 = Vec::new();
         for v in [42.0f32, 1.0f32, 1.0f32, 1.0f32] {
             raw_f32.extend_from_slice(&v.to_le_bytes());
         }
-        let tile_f32 = decode_tile(&raw_f32, &ifd_u8, ByteOrder::Little, Some(1.0)).unwrap();
+        let tile_f32 = decode_tile(&raw_f32, &layout, Some(1.0)).unwrap();
         assert_eq!(tile_f32.bands[0].data.get_f32(0), 42.0);
         assert!(tile_f32.bands[0].data.get_f32(1).is_nan());
     }

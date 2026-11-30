@@ -31,7 +31,7 @@ futures-util.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 tokio.workspace = true
 
 [lints]

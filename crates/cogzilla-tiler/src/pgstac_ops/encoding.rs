@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::Selected;
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
@@ -192,7 +192,7 @@ pub fn npy_as_geotiff(
     mask: bool,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
-    cogzilla_kernel::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
+    cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
 /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for.

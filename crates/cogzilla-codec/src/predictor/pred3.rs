@@ -1,7 +1,7 @@
 //! Predictor 3 (TIFF Technical Note 3 floating-point byte-unshuffle) decoders, SIMD kernels,
 //! and forward encoders.
 
-use cogzilla_tiff::ByteOrder;
+use crate::ByteOrder;
 
 use super::pred1::{f16_to_f32, quantize_f16_nodata, reconstruct_f16_uncompressed};
 use super::{
@@ -1012,11 +1012,11 @@ pub fn reconstruct_f16(
     tile_h: u32,
     bands_in_tile: usize,
     byte_order: ByteOrder,
-    predictor: cogzilla_tiff::Predictor,
+    predictor: crate::Predictor,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let is_floating_point = match predictor {
-        cogzilla_tiff::Predictor::None => {
+        crate::Predictor::None => {
             return reconstruct_f16_uncompressed(
                 raw,
                 tile_w,
@@ -1026,8 +1026,8 @@ pub fn reconstruct_f16(
                 nodata,
             );
         }
-        cogzilla_tiff::Predictor::FloatingPoint => true,
-        cogzilla_tiff::Predictor::HorizontalInt => false,
+        crate::Predictor::FloatingPoint => true,
+        crate::Predictor::HorizontalInt => false,
     };
 
     let (pixels, samples_per_row, row_bytes) =
@@ -1120,7 +1120,7 @@ pub fn reconstruct_f64(
     tile_h: u32,
     bands_in_tile: usize,
     byte_order: ByteOrder,
-    predictor: cogzilla_tiff::Predictor,
+    predictor: crate::Predictor,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let (pixels, samples_per_row, row_bytes) =
@@ -1137,7 +1137,7 @@ pub fn reconstruct_f64(
     let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
 
     match predictor {
-        cogzilla_tiff::Predictor::FloatingPoint => {
+        crate::Predictor::FloatingPoint => {
             for y in 0..h {
                 let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
                 prefix_sum_scalar(row, bands_in_tile);
@@ -1174,7 +1174,7 @@ pub fn reconstruct_f64(
                 }
             }
         }
-        cogzilla_tiff::Predictor::HorizontalInt => {
+        crate::Predictor::HorizontalInt => {
             let (chunks, _) = raw.as_chunks::<8>();
             let mut acc = vec![0u64; bands_in_tile];
             for y in 0..h {
@@ -1206,7 +1206,7 @@ pub fn reconstruct_f64(
                 }
             }
         }
-        cogzilla_tiff::Predictor::None => {
+        crate::Predictor::None => {
             let (chunks, _) = raw.as_chunks::<8>();
             for i in 0..pixels {
                 for b in 0..bands_in_tile {
@@ -1262,12 +1262,12 @@ pub fn reconstruct_complex_float(
     bands_in_tile: usize,
     is_f64: bool,
     byte_order: ByteOrder,
-    predictor: cogzilla_tiff::Predictor,
+    predictor: crate::Predictor,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let bytes_per_complex = if is_f64 { 16 } else { 8 };
     let (buf_mut, active_len) = match predictor {
-        cogzilla_tiff::Predictor::FloatingPoint => {
+        crate::Predictor::FloatingPoint => {
             let b = raw_mut.ok_or_else(|| {
                 CodecError::Unsupported(
                     "Predictor::FloatingPoint requires a mutable buffer".into(),
@@ -1276,7 +1276,7 @@ pub fn reconstruct_complex_float(
             let len = b.len();
             (Some(b), len)
         }
-        cogzilla_tiff::Predictor::HorizontalInt | cogzilla_tiff::Predictor::None => {
+        crate::Predictor::HorizontalInt | crate::Predictor::None => {
             (None, raw.len())
         }
     };
@@ -1311,7 +1311,7 @@ pub fn reconstruct_complex_float(
         let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
 
         match predictor {
-            cogzilla_tiff::Predictor::FloatingPoint => {
+            crate::Predictor::FloatingPoint => {
                 let Some(buf) = buf_mut else {
                     return Err(CodecError::Unsupported(
                         "Predictor::FloatingPoint requires a mutable buffer".into(),
@@ -1350,7 +1350,7 @@ pub fn reconstruct_complex_float(
                     }
                 }
             }
-            cogzilla_tiff::Predictor::HorizontalInt => {
+            crate::Predictor::HorizontalInt => {
                 let (chunks, _) = raw.as_chunks::<4>();
                 let mut acc = vec![0u32; comp_stride];
                 for y in 0..h {
@@ -1388,7 +1388,7 @@ pub fn reconstruct_complex_float(
                     }
                 }
             }
-            cogzilla_tiff::Predictor::None => {
+            crate::Predictor::None => {
                 let (chunks, _) = raw.as_chunks::<4>();
                 for i in 0..pixels {
                     for b in 0..bands_in_tile {
@@ -1442,7 +1442,7 @@ pub fn reconstruct_complex_float(
     let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
 
     match predictor {
-        cogzilla_tiff::Predictor::FloatingPoint => {
+        crate::Predictor::FloatingPoint => {
             let Some(buf) = buf_mut else {
                 return Err(CodecError::Unsupported(
                     "Predictor::FloatingPoint requires a mutable buffer".into(),
@@ -1491,7 +1491,7 @@ pub fn reconstruct_complex_float(
                 }
             }
         }
-        cogzilla_tiff::Predictor::HorizontalInt => {
+        crate::Predictor::HorizontalInt => {
             let (chunks, _) = raw.as_chunks::<8>();
             let mut acc = vec![0u64; comp_stride];
             for y in 0..h {
@@ -1529,7 +1529,7 @@ pub fn reconstruct_complex_float(
                 }
             }
         }
-        cogzilla_tiff::Predictor::None => {
+        crate::Predictor::None => {
             let (chunks, _) = raw.as_chunks::<8>();
             for i in 0..pixels {
                 for b in 0..bands_in_tile {

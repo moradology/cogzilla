@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_kernel::{
     ColormapName, DemAlgorithm, ExprProgram, OpennessKind, OutputFormat, ResampleMode,
     SpeckleAlgorithm,

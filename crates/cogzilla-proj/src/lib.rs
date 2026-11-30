@@ -24,6 +24,7 @@ pub mod ellipsoid;
 pub mod epsg;
 mod epsg_def;
 pub mod epsg_table;
+pub mod gcp;
 pub mod geodesic;
 pub mod mercator;
 pub mod parse;
@@ -31,9 +32,9 @@ pub mod plan;
 pub mod rpc;
 mod zoom;
 
-pub use cogzilla_raster::{Affine2D, Bounds, Crs, Size, ValueRange};
-pub use cogzilla_tiff::GcpPoly;
+pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Size, ValueRange};
 pub use crs::{CrsModel, LonDomain, ProjError};
+pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,

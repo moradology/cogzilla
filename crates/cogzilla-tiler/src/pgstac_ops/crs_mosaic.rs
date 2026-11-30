@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::{CogStore, OpenedCog};
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -298,7 +298,7 @@ where
         (encode_rgba_output_colour(width, height, &canvas, fmt, p.return_mask), ct)
     };
     if made.1 == GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-        let body = cogzilla_kernel::geotiff::encode_geotiff_rgba_with_options(
+        let body = cogzilla_tiff::geotiff::encode_geotiff_rgba_with_options(
             width as u32, height as u32, &made.0, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts,
         );
         return Ok((body, made.1));

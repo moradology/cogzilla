@@ -4,7 +4,7 @@ pub mod dims;
 pub mod tile;
 
 use bytes::Bytes;
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm, ExprProgram,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,

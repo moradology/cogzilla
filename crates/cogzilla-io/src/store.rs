@@ -28,14 +28,14 @@ pub fn ifd_has_alpha_or_mask(ifd: &IfdMeta) -> bool {
 fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     compressed: &[u8],
     ifd: &IfdMeta,
-    byte_order: cogzilla_tiff::ByteOrder,
+    _byte_order: cogzilla_tiff::ByteOrder,
     nodata_f64: Option<f64>,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
     if APPLY_MASK {
-        decode_tile_rows(compressed, ifd, byte_order, nodata_f64, actual_rows)
+        decode_tile_rows(compressed, &ifd.layout, nodata_f64, actual_rows)
     } else {
-        decode_tile_rows_unmasked(compressed, ifd, byte_order, nodata_f64, actual_rows)
+        decode_tile_rows_unmasked(compressed, &ifd.layout, nodata_f64, actual_rows)
     }
 }
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -130,6 +130,7 @@ fn clone_for_decode(ifd: &IfdMeta) -> IfdMeta {
         jpeg_tables: ifd.jpeg_tables.clone(),
         mask_ifd: None,
         is_stripped: ifd.is_stripped,
+        layout: ifd.layout.clone(),
         pixel_to_crs: ifd.pixel_to_crs,
         crs_to_pixel: ifd.crs_to_pixel,
         gcp_poly: None,
@@ -267,11 +268,12 @@ fn apply_sidecar_bytes_to_tile(
                 mask_ifd.block_height((tidx as usize) % per_plane)
             })
             .unwrap_or(mask_ifd.tile_height);
-        let mask = decode_mask_tile_rows(mbytes, mask_ifd, mask_rows)?;
+        let mask = decode_mask_tile_rows(mbytes, &mask_ifd.layout, mask_rows)?;
         apply_mask_to_tile(tile, &mask);
     }
     if let Some(abytes) = sidecar.alpha {
-        let alpha_tile = decode_tile_rows_unmasked(abytes, ifd, byte_order, None, rows)?;
+        let _ = byte_order;
+        let alpha_tile = decode_tile_rows_unmasked(abytes, &ifd.layout, None, rows)?;
         if let Some(ab) = alpha_tile.bands.first() {
             apply_alpha_band_to_tile(tile, ab);
         }
@@ -1827,7 +1829,7 @@ impl CogStore {
         cog: &Arc<OpenedCog>,
         rpc: cogzilla_tiff::RpcCoeffs,
     ) -> Arc<OpenedCog> {
-        if !rpc.is_valid() {
+        if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
             return cog.clone();
         }
         if cog.index.rpc.as_deref() == Some(&rpc) {
@@ -2334,8 +2336,7 @@ impl CogStore {
                     let decode_res: Result<DecodedTile, IoError> = (|| {
                         let mut decoded = decode_tile_rows(
                             slice,
-                            ifd,
-                            cog.index.byte_order,
+                            &ifd.layout,
                             cog.index.nodata_f64,
                             rows,
                         )?;
