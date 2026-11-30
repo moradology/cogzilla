@@ -27,8 +27,12 @@ pub const DISK_CACHE_MB_ENV: &str = "COGZILLA_DISK_CACHE_MB";
 pub const DISK_CACHE_DIR_ENV: &str = "COGZILLA_DISK_CACHE_DIR";
 pub const MOSAIC_ENV: &str = "COGZILLA_MOSAIC";
 
-/// Default decoded block cache size in MiB when booting from environment variables.
+/// Default decoded block cache size in MiB (tier 1, RAM).
 pub const DEFAULT_CACHE_MB: usize = 256;
+/// Default encoded-tile micro-cache size in MiB (`0` = singleflight dedup only).
+pub const DEFAULT_TILE_CACHE_MB: usize = 0;
+/// Default compressed-block disk cache size in MiB (`0` = tier-2 disk cache disabled).
+pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -68,6 +72,64 @@ impl fmt::Display for ConfigWarning {
     }
 }
 
+/// Where an effective configuration value originated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigSource {
+    Default,
+    Env,
+    Flag,
+}
+
+impl ConfigSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Env => "env",
+            Self::Flag => "flag",
+        }
+    }
+}
+
+impl fmt::Display for ConfigSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Optional CLI flag overrides applied on top of environment/default configuration.
+///
+/// Precedence is strictly: CLI flag > environment variable > default constant.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub cache_mb: Option<usize>,
+    pub tile_cache_mb: Option<usize>,
+    pub disk_cache_mb: Option<u64>,
+    pub disk_cache_dir: Option<std::path::PathBuf>,
+    pub mosaics: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConfigSources {
+    cache_control_max_age: ConfigSource,
+    zarr_cache_control_max_age: ConfigSource,
+    max_statistics_features: ConfigSource,
+    max_zones_bytes: ConfigSource,
+    max_batch_points: ConfigSource,
+    max_batch_blocks: ConfigSource,
+    body_timeout_secs: ConfigSource,
+    shutdown_timeout_secs: ConfigSource,
+    aimd_enabled: ConfigSource,
+    aimd_target_ms: ConfigSource,
+    aimd_min_limit: ConfigSource,
+    aimd_max_limit: ConfigSource,
+    max_tilesize: ConfigSource,
+    cache_mb: ConfigSource,
+    tile_cache_mb: ConfigSource,
+    disk_cache_mb: ConfigSource,
+    disk_cache_dir: ConfigSource,
+    mosaics: ConfigSource,
+}
+
 /// Effective server configuration, parsed once at startup.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -91,6 +153,7 @@ pub struct Config {
     pub mosaics: Vec<String>,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
+    sources: ConfigSources,
 }
 
 fn format_cache_control(secs: u64) -> HeaderValue {
@@ -107,23 +170,23 @@ fn parse_u64(
     var: &'static str,
     default: u64,
     warnings: &mut Vec<ConfigWarning>,
-) -> u64 {
+) -> (u64, ConfigSource) {
     let Some(raw) = get(var) else {
-        return default;
+        return (default, ConfigSource::Default);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return default;
+        return (default, ConfigSource::Default);
     }
     match trimmed.parse::<u64>() {
-        Ok(v) => v,
+        Ok(v) => (v, ConfigSource::Env),
         Err(_) => {
             warnings.push(ConfigWarning {
                 var,
                 raw,
                 reason: format!("expected non-negative integer; using default {default}"),
             });
-            default
+            (default, ConfigSource::Default)
         }
     }
 }
@@ -133,23 +196,23 @@ fn parse_usize(
     var: &'static str,
     default: usize,
     warnings: &mut Vec<ConfigWarning>,
-) -> usize {
+) -> (usize, ConfigSource) {
     let Some(raw) = get(var) else {
-        return default;
+        return (default, ConfigSource::Default);
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return default;
+        return (default, ConfigSource::Default);
     }
     match trimmed.parse::<usize>() {
-        Ok(v) => v,
+        Ok(v) => (v, ConfigSource::Env),
         Err(_) => {
             warnings.push(ConfigWarning {
                 var,
                 raw,
                 reason: format!("expected non-negative integer; using default {default}"),
             });
-            default
+            (default, ConfigSource::Default)
         }
     }
 }
@@ -158,21 +221,23 @@ fn parse_optional_usize(
     get: &dyn Fn(&str) -> Option<String>,
     var: &'static str,
     warnings: &mut Vec<ConfigWarning>,
-) -> Option<usize> {
-    let raw = get(var)?;
+) -> (Option<usize>, ConfigSource) {
+    let Some(raw) = get(var) else {
+        return (None, ConfigSource::Default);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return (None, ConfigSource::Default);
     }
     match trimmed.parse::<usize>() {
-        Ok(v) => Some(v),
+        Ok(v) => (Some(v), ConfigSource::Env),
         Err(_) => {
             warnings.push(ConfigWarning {
                 var,
                 raw,
                 reason: "expected non-negative integer; using dynamic default".into(),
             });
-            None
+            (None, ConfigSource::Default)
         }
     }
 }
@@ -182,24 +247,24 @@ fn parse_bool_enabled(
     var: &'static str,
     default: bool,
     warnings: &mut Vec<ConfigWarning>,
-) -> bool {
+) -> (bool, ConfigSource) {
     let Some(raw) = get(var) else {
-        return default;
+        return (default, ConfigSource::Default);
     };
     let s = raw.trim().to_ascii_lowercase();
     if s.is_empty() {
-        return default;
+        return (default, ConfigSource::Default);
     }
     match s.as_str() {
-        "1" | "on" | "true" | "yes" | "enabled" => true,
-        "0" | "off" | "false" | "no" | "disabled" | "none" => false,
+        "1" | "on" | "true" | "yes" | "enabled" => (true, ConfigSource::Env),
+        "0" | "off" | "false" | "no" | "disabled" | "none" => (false, ConfigSource::Env),
         _ => {
             warnings.push(ConfigWarning {
                 var,
                 raw,
                 reason: format!("expected on/off or true/false; using default {default}"),
             });
-            default
+            (default, ConfigSource::Default)
         }
     }
 }
@@ -214,7 +279,7 @@ impl Config {
     /// Parse server configuration from an arbitrary key lookup (used by unit tests).
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> (Self, Vec<ConfigWarning>) {
         let mut warnings = Vec::new();
-        let cache_control_max_age_secs = parse_u64(
+        let (cache_control_max_age_secs, cache_control_max_age_src) = parse_u64(
             get,
             CACHE_CONTROL_MAX_AGE_ENV,
             DEFAULT_CACHE_CONTROL_MAX_AGE_SECS,
@@ -225,7 +290,7 @@ impl Config {
         const LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE";
         let has_new_zarr = get(ZARR_CACHE_CONTROL_MAX_AGE_ENV).is_some_and(|v| !v.trim().is_empty());
         let has_legacy_zarr = get(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV).is_some_and(|v| !v.trim().is_empty());
-        let zarr_cache_control_max_age_secs = if has_new_zarr {
+        let (zarr_cache_control_max_age_secs, zarr_cache_control_max_age_src) = if has_new_zarr {
             if has_legacy_zarr {
                 warnings.push(ConfigWarning {
                     var: LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV,
@@ -240,7 +305,7 @@ impl Config {
                 &mut warnings,
             )
         } else if has_legacy_zarr {
-            let val = parse_u64(
+            let (val, src) = parse_u64(
                 get,
                 LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV,
                 cache_control_max_age_secs,
@@ -251,64 +316,65 @@ impl Config {
                 raw: get(LEGACY_ZARR_CACHE_CONTROL_MAX_AGE_ENV).unwrap_or_default(),
                 reason: format!("deprecated; migrate to COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR (using {val})"),
             });
-            val
+            (val, src)
         } else {
-            cache_control_max_age_secs
+            (cache_control_max_age_secs, ConfigSource::Default)
         };
-        let max_statistics_features = parse_usize(
+        let (max_statistics_features, max_statistics_features_src) = parse_usize(
             get,
             MAX_STATISTICS_FEATURES_ENV,
             DEFAULT_MAX_STATISTICS_FEATURES,
             &mut warnings,
         );
-        let max_zones_bytes = parse_usize(
+        let (max_zones_bytes, max_zones_bytes_src) = parse_usize(
             get,
             MAX_ZONES_BYTES_ENV,
             DEFAULT_MAX_ZONES_BYTES,
             &mut warnings,
         );
-        let max_batch_points = parse_usize(
+        let (max_batch_points, max_batch_points_src) = parse_usize(
             get,
             MAX_BATCH_POINTS_ENV,
             DEFAULT_MAX_BATCH_POINTS,
             &mut warnings,
         );
-        let max_batch_blocks = parse_usize(
+        let (max_batch_blocks, max_batch_blocks_src) = parse_usize(
             get,
             MAX_BATCH_BLOCKS_ENV,
             DEFAULT_MAX_BATCH_BLOCKS,
             &mut warnings,
         );
-        let body_timeout_secs = parse_u64(
+        let (body_timeout_secs, body_timeout_secs_src) = parse_u64(
             get,
             BODY_TIMEOUT_SECS_ENV,
             DEFAULT_BODY_TIMEOUT_SECS,
             &mut warnings,
         );
-        let shutdown_timeout_secs = parse_u64(
+        let (shutdown_timeout_secs, shutdown_timeout_secs_src) = parse_u64(
             get,
             SHUTDOWN_TIMEOUT_SECS_ENV,
             DEFAULT_SHUTDOWN_TIMEOUT_SECS,
             &mut warnings,
         );
-        let aimd_enabled = parse_bool_enabled(get, AIMD_ENV, true, &mut warnings);
-        let aimd_target_ms = parse_u64(
+        let (aimd_enabled, aimd_enabled_src) = parse_bool_enabled(get, AIMD_ENV, true, &mut warnings);
+        let (raw_aimd_target_ms, aimd_target_ms_src) = parse_u64(
             get,
             AIMD_TARGET_MS_ENV,
             DEFAULT_AIMD_TARGET_MS,
             &mut warnings,
-        )
-        .max(10);
-        let aimd_min_limit =
-            parse_optional_usize(get, AIMD_MIN_LIMIT_ENV, &mut warnings).map(|v| v.max(1));
-        let aimd_max_limit = parse_usize(
+        );
+        let aimd_target_ms = raw_aimd_target_ms.max(10);
+        let (raw_aimd_min_limit, aimd_min_limit_src) =
+            parse_optional_usize(get, AIMD_MIN_LIMIT_ENV, &mut warnings);
+        let aimd_min_limit = raw_aimd_min_limit.map(|v| v.max(1));
+        let (raw_aimd_max_limit, aimd_max_limit_src) = parse_usize(
             get,
             AIMD_MAX_LIMIT_ENV,
             DEFAULT_AIMD_MAX_LIMIT,
             &mut warnings,
-        )
-        .max(aimd_min_limit.unwrap_or(1));
-        let raw_max_tilesize = parse_usize(
+        );
+        let aimd_max_limit = raw_aimd_max_limit.max(aimd_min_limit.unwrap_or(1));
+        let (raw_max_tilesize, max_tilesize_src) = parse_usize(
             get,
             MAX_TILESIZE_ENV,
             DEFAULT_MAX_TILESIZE as usize,
@@ -328,14 +394,21 @@ impl Config {
             clamped
         };
 
-        let cache_mb = parse_usize(get, CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut warnings);
-        let tile_cache_mb = parse_usize(get, TILE_CACHE_MB_ENV, 0, &mut warnings);
-        let disk_cache_mb = parse_u64(get, DISK_CACHE_MB_ENV, 0, &mut warnings);
+        let (cache_mb, cache_mb_src) = parse_usize(get, CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut warnings);
+        let (tile_cache_mb, tile_cache_mb_src) =
+            parse_usize(get, TILE_CACHE_MB_ENV, DEFAULT_TILE_CACHE_MB, &mut warnings);
+        let (disk_cache_mb, disk_cache_mb_src) =
+            parse_u64(get, DISK_CACHE_MB_ENV, DEFAULT_DISK_CACHE_MB, &mut warnings);
         let disk_cache_dir = get(DISK_CACHE_DIR_ENV)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let mosaics = get(MOSAIC_ENV)
+        let disk_cache_dir_src = if disk_cache_dir.is_some() {
+            ConfigSource::Env
+        } else {
+            ConfigSource::Default
+        };
+        let mosaics: Vec<String> = get(MOSAIC_ENV)
             .map(|s| {
                 s.split(',')
                     .map(str::trim)
@@ -344,6 +417,11 @@ impl Config {
                     .collect()
             })
             .unwrap_or_default();
+        let mosaics_src = if mosaics.is_empty() {
+            ConfigSource::Default
+        } else {
+            ConfigSource::Env
+        };
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -366,8 +444,71 @@ impl Config {
             mosaics,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
+            sources: ConfigSources {
+                cache_control_max_age: cache_control_max_age_src,
+                zarr_cache_control_max_age: zarr_cache_control_max_age_src,
+                max_statistics_features: max_statistics_features_src,
+                max_zones_bytes: max_zones_bytes_src,
+                max_batch_points: max_batch_points_src,
+                max_batch_blocks: max_batch_blocks_src,
+                body_timeout_secs: body_timeout_secs_src,
+                shutdown_timeout_secs: shutdown_timeout_secs_src,
+                aimd_enabled: aimd_enabled_src,
+                aimd_target_ms: aimd_target_ms_src,
+                aimd_min_limit: aimd_min_limit_src,
+                aimd_max_limit: aimd_max_limit_src,
+                max_tilesize: max_tilesize_src,
+                cache_mb: cache_mb_src,
+                tile_cache_mb: tile_cache_mb_src,
+                disk_cache_mb: disk_cache_mb_src,
+                disk_cache_dir: disk_cache_dir_src,
+                mosaics: mosaics_src,
+            },
         };
         (cfg, warnings)
+    }
+
+    /// Return a new [`Config`] with any explicitly provided CLI flags applied on top of
+    /// environment/default values, updating each overridden field's [`ConfigSource`] to `Flag`.
+    pub fn with_cli_overrides(&self, overrides: &CliOverrides) -> Self {
+        let mut cfg = self.clone();
+        if let Some(cache_mb) = overrides.cache_mb {
+            cfg.cache_mb = cache_mb;
+            cfg.sources.cache_mb = ConfigSource::Flag;
+        }
+        if let Some(tile_cache_mb) = overrides.tile_cache_mb {
+            cfg.tile_cache_mb = tile_cache_mb;
+            cfg.sources.tile_cache_mb = ConfigSource::Flag;
+        }
+        if let Some(disk_cache_mb) = overrides.disk_cache_mb {
+            cfg.disk_cache_mb = disk_cache_mb;
+            cfg.sources.disk_cache_mb = ConfigSource::Flag;
+        }
+        if let Some(ref disk_cache_dir) = overrides.disk_cache_dir {
+            cfg.disk_cache_dir = Some(disk_cache_dir.clone());
+            cfg.sources.disk_cache_dir = ConfigSource::Flag;
+        }
+        if !overrides.mosaics.is_empty() {
+            cfg.mosaics = overrides.mosaics.clone();
+            cfg.sources.mosaics = ConfigSource::Flag;
+        }
+        cfg
+    }
+
+    /// Returns a human-readable warning if a disk cache directory is configured while
+    /// `disk_cache_mb == 0` (which leaves tier-2 disk caching disabled).
+    pub fn disk_cache_noop_warning(&self) -> Option<String> {
+        if self.disk_cache_mb == 0
+            && let Some(ref dir) = self.disk_cache_dir
+        {
+            Some(format!(
+                "disk cache directory '{}' is set, but disk cache size is 0 MiB \
+                 (tier-2 disk cache is disabled; set --disk-cache-mb or {DISK_CACHE_MB_ENV} > 0 to enable)",
+                dir.display()
+            ))
+        } else {
+            None
+        }
     }
 
     /// Process-wide configuration parsed once from the environment, logging any [`ConfigWarning`]s.
@@ -402,36 +543,99 @@ impl Config {
         }
     }
 
-    /// Enumerable list of `(ENV_VAR, effective_value)` pairs for `--print-config` and diagnostics.
+    /// Enumerable list of `(ENV_VAR, effective_value)` pairs for diagnostics.
     pub fn effective_entries(&self) -> Vec<(&'static str, String)> {
+        self.effective_entries_with_sources()
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
+            .collect()
+    }
+
+    /// Enumerable list of `(ENV_VAR, effective_value, source)` triples for `--print-config`
+    /// and diagnostics.
+    pub fn effective_entries_with_sources(&self) -> Vec<(&'static str, String, ConfigSource)> {
         vec![
-            (CACHE_CONTROL_MAX_AGE_ENV, self.cache_control_max_age_secs.to_string()),
-            (ZARR_CACHE_CONTROL_MAX_AGE_ENV, self.zarr_cache_control_max_age_secs.to_string()),
-            (MAX_STATISTICS_FEATURES_ENV, self.max_statistics_features.to_string()),
-            (MAX_ZONES_BYTES_ENV, self.max_zones_bytes.to_string()),
-            (MAX_BATCH_POINTS_ENV, self.max_batch_points.to_string()),
-            (MAX_BATCH_BLOCKS_ENV, self.max_batch_blocks.to_string()),
-            (BODY_TIMEOUT_SECS_ENV, self.body_timeout_secs.to_string()),
-            (SHUTDOWN_TIMEOUT_SECS_ENV, self.shutdown_timeout_secs.to_string()),
-            (AIMD_ENV, self.aimd_enabled.to_string()),
-            (AIMD_TARGET_MS_ENV, self.aimd_target_ms.to_string()),
+            (
+                CACHE_CONTROL_MAX_AGE_ENV,
+                self.cache_control_max_age_secs.to_string(),
+                self.sources.cache_control_max_age,
+            ),
+            (
+                ZARR_CACHE_CONTROL_MAX_AGE_ENV,
+                self.zarr_cache_control_max_age_secs.to_string(),
+                self.sources.zarr_cache_control_max_age,
+            ),
+            (
+                MAX_STATISTICS_FEATURES_ENV,
+                self.max_statistics_features.to_string(),
+                self.sources.max_statistics_features,
+            ),
+            (
+                MAX_ZONES_BYTES_ENV,
+                self.max_zones_bytes.to_string(),
+                self.sources.max_zones_bytes,
+            ),
+            (
+                MAX_BATCH_POINTS_ENV,
+                self.max_batch_points.to_string(),
+                self.sources.max_batch_points,
+            ),
+            (
+                MAX_BATCH_BLOCKS_ENV,
+                self.max_batch_blocks.to_string(),
+                self.sources.max_batch_blocks,
+            ),
+            (
+                BODY_TIMEOUT_SECS_ENV,
+                self.body_timeout_secs.to_string(),
+                self.sources.body_timeout_secs,
+            ),
+            (
+                SHUTDOWN_TIMEOUT_SECS_ENV,
+                self.shutdown_timeout_secs.to_string(),
+                self.sources.shutdown_timeout_secs,
+            ),
+            (AIMD_ENV, self.aimd_enabled.to_string(), self.sources.aimd_enabled),
+            (
+                AIMD_TARGET_MS_ENV,
+                self.aimd_target_ms.to_string(),
+                self.sources.aimd_target_ms,
+            ),
             (
                 AIMD_MIN_LIMIT_ENV,
                 self.aimd_min_limit
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "auto".into()),
+                self.sources.aimd_min_limit,
             ),
-            (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string()),
-            (MAX_TILESIZE_ENV, self.max_tilesize.to_string()),
-            (CACHE_MB_ENV, self.cache_mb.to_string()),
-            (TILE_CACHE_MB_ENV, self.tile_cache_mb.to_string()),
-            (DISK_CACHE_MB_ENV, self.disk_cache_mb.to_string()),
+            (
+                AIMD_MAX_LIMIT_ENV,
+                self.aimd_max_limit.to_string(),
+                self.sources.aimd_max_limit,
+            ),
+            (
+                MAX_TILESIZE_ENV,
+                self.max_tilesize.to_string(),
+                self.sources.max_tilesize,
+            ),
+            (CACHE_MB_ENV, self.cache_mb.to_string(), self.sources.cache_mb),
+            (
+                TILE_CACHE_MB_ENV,
+                self.tile_cache_mb.to_string(),
+                self.sources.tile_cache_mb,
+            ),
+            (
+                DISK_CACHE_MB_ENV,
+                self.disk_cache_mb.to_string(),
+                self.sources.disk_cache_mb,
+            ),
             (
                 DISK_CACHE_DIR_ENV,
                 self.disk_cache_dir
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "none".into()),
+                self.sources.disk_cache_dir,
             ),
             (
                 MOSAIC_ENV,
@@ -440,6 +644,7 @@ impl Config {
                 } else {
                     self.mosaics.join(",")
                 },
+                self.sources.mosaics,
             ),
         ]
     }
@@ -680,5 +885,73 @@ mod tests {
         let (cfg_lo, w3) = Config::from_lookup(&|k| (k == MAX_TILESIZE_ENV).then(|| "16".into()));
         assert_eq!(cfg_lo.max_tilesize, 64);
         assert!(w3.iter().any(|w| w.var == MAX_TILESIZE_ENV));
+    }
+
+    #[test]
+    fn cli_overrides_precedence_sources_and_disk_cache_warning() {
+        let (env_cfg, warnings) = lookup(&[
+            (CACHE_MB_ENV, "512"),
+            (TILE_CACHE_MB_ENV, "64"),
+            (DISK_CACHE_DIR_ENV, "/var/cache/cogzilla"),
+            (MOSAIC_ENV, "a=/a.json,b=/b.json"),
+        ]);
+        assert!(warnings.is_empty());
+
+        let env_map: HashMap<&str, (String, ConfigSource)> = env_cfg
+            .effective_entries_with_sources()
+            .into_iter()
+            .map(|(k, v, s)| (k, (v, s)))
+            .collect();
+        assert_eq!(env_map[CACHE_MB_ENV], ("512".into(), ConfigSource::Env));
+        assert_eq!(env_map[TILE_CACHE_MB_ENV], ("64".into(), ConfigSource::Env));
+        assert_eq!(env_map[DISK_CACHE_MB_ENV], ("0".into(), ConfigSource::Default));
+        assert_eq!(
+            env_map[DISK_CACHE_DIR_ENV],
+            ("/var/cache/cogzilla".into(), ConfigSource::Env)
+        );
+        assert_eq!(
+            env_map[MOSAIC_ENV],
+            ("a=/a.json,b=/b.json".into(), ConfigSource::Env)
+        );
+        assert!(
+            env_cfg.disk_cache_noop_warning().is_some(),
+            "disk_cache_dir without disk_cache_mb > 0 must warn"
+        );
+
+        let effective = env_cfg.with_cli_overrides(&CliOverrides {
+            cache_mb: Some(1024),
+            tile_cache_mb: None,
+            disk_cache_mb: Some(256),
+            disk_cache_dir: None,
+            mosaics: vec!["c=/c.json".into()],
+        });
+        let eff_map: HashMap<&str, (String, ConfigSource)> = effective
+            .effective_entries_with_sources()
+            .into_iter()
+            .map(|(k, v, s)| (k, (v, s)))
+            .collect();
+        assert_eq!(eff_map[CACHE_MB_ENV], ("1024".into(), ConfigSource::Flag));
+        assert_eq!(eff_map[TILE_CACHE_MB_ENV], ("64".into(), ConfigSource::Env));
+        assert_eq!(eff_map[DISK_CACHE_MB_ENV], ("256".into(), ConfigSource::Flag));
+        assert_eq!(
+            eff_map[DISK_CACHE_DIR_ENV],
+            ("/var/cache/cogzilla".into(), ConfigSource::Env)
+        );
+        assert_eq!(eff_map[MOSAIC_ENV], ("c=/c.json".into(), ConfigSource::Flag));
+        assert!(
+            effective.disk_cache_noop_warning().is_none(),
+            "disk_cache_mb > 0 clears the no-op warning"
+        );
+
+        // Unparseable env var falls back to default and reports ConfigSource::Default.
+        let (bad_cfg, bad_warnings) = lookup(&[(CACHE_MB_ENV, "not_a_number")]);
+        assert_eq!(bad_warnings.len(), 1);
+        let bad_entry = bad_cfg
+            .effective_entries_with_sources()
+            .into_iter()
+            .find(|(k, _, _)| *k == CACHE_MB_ENV)
+            .unwrap();
+        assert_eq!(bad_entry.1, DEFAULT_CACHE_MB.to_string());
+        assert_eq!(bad_entry.2, ConfigSource::Default);
     }
 }
