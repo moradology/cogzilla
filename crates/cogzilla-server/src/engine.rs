@@ -1,12 +1,10 @@
-//! Transitional `TileEngine` facade wrapping `Arc<cogzilla_tiler::TilerContext<CogStore>>`
-//! and `TileCache` so `stac.rs`, `mosaic.rs`, `zonal.rs`, `pgstac.rs`, `cogzilla-lambda`, and
-//! `benches/cogmark` continue compiling cleanly until Wave 2b/2c land (#854).
+//! Server-side `TileEngine` wrapping `Arc<cogzilla_tiler::TilerContext<CogStore>>`,
+//! the HTTP `TileCache`, and server-scoped scene/catalog registries.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_proj::{CrsModel, ProjError};
 use cogzilla_tiler::TilerContext;
@@ -147,7 +145,7 @@ pub struct EngineBootConfig {
     pub disk_cache_dir: Option<std::path::PathBuf>,
 }
 
-/// Transitional server engine facade wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
+/// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
 pub struct TileEngine {
     pub tiler: Arc<TilerContext<CogStore>>,
     pub store: Arc<CogStore>,
@@ -344,47 +342,5 @@ impl TileEngine {
 
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
         self.tiler.get_or_build_crs(cog).map_err(Into::into)
-    }
-
-    /// Render a single XYZ tile for an already-opened COG.
-    pub async fn render_tile(
-        &self,
-        cog: &OpenedCog,
-        req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
-        Box::pin(self.tiler.render_tile(cog, req))
-            .await
-            .map_err(Into::into)
-    }
-
-    pub async fn render_mosaic_scenes(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
-        Box::pin(self.tiler.render_mosaic_scenes(scenes, req))
-            .await
-            .map_err(Into::into)
-    }
-
-    pub async fn render_mosaic_scenes_ahead(
-        &self,
-        scenes: &[Vec<String>],
-        req: &TileRequest,
-        ahead: usize,
-    ) -> Result<Bytes, EngineError> {
-        Box::pin(self.tiler.render_mosaic_scenes_ahead(scenes, req, ahead))
-            .await
-            .map_err(Into::into)
-    }
-
-    pub async fn render_multi_cog_tile(
-        &self,
-        cogs: &[Arc<OpenedCog>],
-        req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
-        Box::pin(self.tiler.render_multi_cog_tile(cogs, req))
-            .await
-            .map_err(Into::into)
     }
 }

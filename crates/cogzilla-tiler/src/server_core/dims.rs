@@ -95,30 +95,6 @@ pub fn capped_native_bbox_dims<S: CogBlockStore>(
 
 /// Resolve output `(width, height)` for a `/bbox`, `/feature`, or `/preview?dst_crs=` request.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_bbox_query_dims<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    cog: &cogzilla_io::OpenedCog,
-    dst_crs: &cogzilla_proj::CrsModel,
-    wgs_bbox: [f64; 4],
-    dst_bbox: [f64; 4],
-    max_dim: u32,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-) -> (u32, u32) {
-    resolve_bbox_query_dims_with_ortho(
-        tiler,
-        cog,
-        dst_crs,
-        wgs_bbox,
-        dst_bbox,
-        max_dim,
-        q_w,
-        q_h,
-        &OrthoOptions::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_bbox_query_dims_with_ortho<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     cog: &cogzilla_io::OpenedCog,

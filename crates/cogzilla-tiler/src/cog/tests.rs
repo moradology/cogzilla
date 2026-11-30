@@ -212,7 +212,10 @@ async fn zero_decode_passthrough_streams_exact_bytes_without_decoding() {
         format: OutputFormat::Jpeg { quality: 85 },
         unscale: false,
     };
-    let out = engine.render_tile(&cog, &req).await.unwrap();
+    let out = engine
+        .render_tile_with_ortho(&cog, &req, &crate::ortho::OrthoOptions::default())
+        .await
+        .unwrap();
     let _ = std::fs::remove_file(&tmp_path);
 
     assert_eq!(out.as_ref(), payload);

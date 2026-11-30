@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
-use crate::bbox::render_crs_bbox;
+use crate::bbox::render_crs_bbox_with_ortho;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
@@ -120,9 +120,10 @@ pub async fn composite_windows_raster(
                     apply_unscale(&mut band_req, &single);
                 }
                 scene_integer &= reads_whole(&band_req, st);
-                let raw = match render_crs_bbox(
+                let raw = match render_crs_bbox_with_ortho(
                     tiler, &single, p.bbox, p.dst_crs, out_w, out_h, p.poly_mask,
                     &band_req, resample, OutputFormat::RawF32, p.nodata, None, None, true, p.unscale,
+                    &OrthoOptions::default(),
                 )
                 .await
                 {

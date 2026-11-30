@@ -212,8 +212,7 @@ use crate::stac::{
 };
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::bbox::{
-    render_crs_bbox_with_ortho, render_mercator_bbox,
-    render_mercator_bbox_with_ortho, render_native_preview,
+    render_crs_bbox_with_ortho, render_mercator_bbox_with_ortho, render_native_preview,
     render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 use cogzilla_tiler::metadata::{

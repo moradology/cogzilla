@@ -238,9 +238,9 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
     assert_eq!(ctx.block_cache.hits.load(Ordering::Relaxed), 0);
     assert_eq!(ctx.block_cache.misses.load(Ordering::Relaxed), 0);
 
-    // Byte-identical to TilerContext::render_tile
+    // Byte-identical to TilerContext::render_tile_with_ortho
     let direct = ctx
-        .render_tile(
+        .render_tile_with_ortho(
             &cog,
             &TileRequest {
                 tile,
@@ -254,6 +254,7 @@ async fn cog_reader_takes_passthrough_and_matches_render_tile_byte_for_byte() {
                 format: OutputFormat::Jpeg { quality: 85 },
                 unscale: false,
             },
+            &cogzilla_tiler::OrthoOptions::default(),
         )
         .await
         .unwrap();
@@ -283,7 +284,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     let sb_out = reader.render(&geobox, &sb_plan).await.unwrap();
     assert!(matches!(sb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
     let sb_direct = ctx
-        .render_tile(
+        .render_tile_with_ortho(
             &reader.cog,
             &TileRequest {
                 tile,
@@ -297,6 +298,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
                 format: OutputFormat::Png,
                 unscale: false,
             },
+            &cogzilla_tiler::OrthoOptions::default(),
         )
         .await
         .unwrap();
@@ -314,7 +316,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     let rgb_out = reader.render(&geobox, &rgb_plan).await.unwrap();
     assert!(matches!(rgb_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
     let rgb_direct = ctx
-        .render_tile(
+        .render_tile_with_ortho(
             &reader.cog,
             &TileRequest {
                 tile,
@@ -328,6 +330,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
                 format: OutputFormat::Png,
                 unscale: false,
             },
+            &cogzilla_tiler::OrthoOptions::default(),
         )
         .await
         .unwrap();
@@ -346,7 +349,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     let expr_out = reader.render(&geobox, &expr_plan).await.unwrap();
     assert!(matches!(expr_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
     let expr_direct = ctx
-        .render_tile(
+        .render_tile_with_ortho(
             &reader.cog,
             &TileRequest {
                 tile,
@@ -360,6 +363,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
                 format: OutputFormat::Png,
                 unscale: false,
             },
+            &cogzilla_tiler::OrthoOptions::default(),
         )
         .await
         .unwrap();
@@ -384,7 +388,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
     let dem_out = reader.render(&geobox, &dem_plan).await.unwrap();
     assert!(matches!(dem_out.path, RenderPath::FusedCpu | RenderPath::Gpu));
     let dem_direct = ctx
-        .render_tile(
+        .render_tile_with_ortho(
             &reader.cog,
             &TileRequest {
                 tile,
@@ -400,6 +404,7 @@ async fn cog_reader_styled_tiles_never_generic_and_byte_identical_to_render_tile
                 format: OutputFormat::Png,
                 unscale: false,
             },
+            &cogzilla_tiler::OrthoOptions::default(),
         )
         .await
         .unwrap();

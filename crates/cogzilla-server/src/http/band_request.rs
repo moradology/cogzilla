@@ -61,29 +61,6 @@ pub(super) fn to_band_query(pq: &ParsedQuery) -> core_band::BandQuery {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_bbox_query_dims(
-    engine: &TileEngine,
-    cog: &cogzilla_io::OpenedCog,
-    dst_crs: &cogzilla_proj::CrsModel,
-    wgs_bbox: [f64; 4],
-    dst_bbox: [f64; 4],
-    max_dim: u32,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-) -> (u32, u32) {
-    core_dims::resolve_bbox_query_dims(
-        &engine.tiler,
-        cog,
-        dst_crs,
-        wgs_bbox,
-        dst_bbox,
-        max_dim,
-        q_w,
-        q_h,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_bbox_query_dims_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,

@@ -7,7 +7,8 @@ use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, mercator_to_lonlat_deg};
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::{render_mercator_bbox, render_wgs84_bbox};
+use crate::bbox::{render_mercator_bbox_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 
@@ -221,10 +222,11 @@ pub async fn resampled_planes(
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         };
+        let ortho = OrthoOptions::default();
         let raw = if mercator {
-            render_mercator_bbox(tiler, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale).await?
+            render_mercator_bbox_with_ortho(tiler, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale, &ortho).await?
         } else {
-            render_wgs84_bbox(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale).await?
+            render_wgs84_bbox_with_ortho(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale, &ortho).await?
         };
         if raw.len() != width * height * 4 {
             return Err(TilerError::BadRequest("unexpected array size from the renderer".into()));

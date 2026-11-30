@@ -70,45 +70,8 @@ pub async fn render_native_preview<S: CogBlockStore>(
 }
 
 /// Arbitrary-dimensions WGS84 bounding-box renderer backing `/cog/bbox`,
-/// `POST /cog/feature`, and `WorldCRS84Quad` tiles.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_wgs84_bbox<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4], // [min_lon, min_lat, max_lon, max_lat]
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-) -> Result<Bytes, TilerError> {
-    render_wgs84_bbox_with_ortho(
-        engine,
-        cogs,
-        bbox,
-        width,
-        height,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-/// [`render_wgs84_bbox`] with explicit RPC00B height / DEM orthorectification options.
+/// `POST /cog/feature`, and `WorldCRS84Quad` tiles, with explicit RPC00B height / DEM
+/// orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -149,47 +112,8 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     .await
 }
 
-/// Arbitrary-CRS bounding-box renderer backing `?dst_crs=` and all 13 OGC TileMatrixSets.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_crs_bbox<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-) -> Result<Bytes, TilerError> {
-    render_crs_bbox_with_ortho(
-        engine,
-        cogs,
-        bbox,
-        dst_crs,
-        width,
-        height,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-/// [`render_crs_bbox`] with explicit RPC00B height / DEM orthorectification options.
+/// Arbitrary-CRS bounding-box renderer backing `?dst_crs=` and all 13 OGC TileMatrixSets,
+/// with explicit RPC00B height / DEM orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_crs_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -274,43 +198,8 @@ pub(crate) async fn render_crs_bbox_with_ortho_and_path<S: CogBlockStore>(
 }
 
 /// Arbitrary-dimensions EPSG:3857 Web Mercator bounding-box renderer backing `WebMercatorQuad`
-/// tiles with `?nodata=`, `?buffer=`, or custom JSON `?colormap=` in true Web Mercator meters.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_mercator_bbox<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox_3857: [f64; 4],
-    width: u32,
-    height: u32,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-) -> Result<Bytes, TilerError> {
-    render_mercator_bbox_with_ortho(
-        engine,
-        cogs,
-        bbox_3857,
-        width,
-        height,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-/// [`render_mercator_bbox`] with explicit RPC00B height / DEM orthorectification options.
+/// tiles with `?nodata=`, `?buffer=`, or custom JSON `?colormap=` in true Web Mercator meters,
+/// with explicit RPC00B height / DEM orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_mercator_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -446,41 +335,8 @@ pub async fn render_native_preview_stats<S: CogBlockStore>(
     .await
 }
 
-/// 1-pass fused GPU (with seamless CPU/2-pass fallback) WGS84 bbox / polygon-masked statistics.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_wgs84_bbox_stats<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    unscale: bool,
-    description: &str,
-    stats_opts: &StatsOptions,
-) -> Result<serde_json::Value, TilerError> {
-    render_wgs84_bbox_stats_with_ortho(
-        engine,
-        cogs,
-        bbox,
-        width,
-        height,
-        poly_mask,
-        bands,
-        resample,
-        nodata_override,
-        unscale,
-        description,
-        stats_opts,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-/// [`render_wgs84_bbox_stats`] with explicit RPC00B height / DEM orthorectification options.
+/// 1-pass fused GPU (with seamless CPU/2-pass fallback) WGS84 bbox / polygon-masked statistics,
+/// with explicit RPC00B height / DEM orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,

@@ -294,7 +294,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 rescale: (0.0, 255.0),
                 colormap: ColormapName::Grayscale,
             };
-            let values = self.render_tile(&cog, &one).await?;
+            let values = self
+                .render_tile_with_ortho(&cog, &one, &crate::ortho::OrthoOptions::default())
+                .await?;
             if values.len() != pixels * 4 {
                 return Err(TilerError::BadRequest(
                     "unexpected plane size from the renderer".into(),

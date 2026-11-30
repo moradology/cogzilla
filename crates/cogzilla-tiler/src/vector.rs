@@ -579,7 +579,7 @@ pub fn extract_vector_mvt(
     Ok(bytes)
 }
 
-/// Compute expanded `render_crs_bbox` rectangle `(bbox', n + 1)` so GDAL `(col + 0.5, row + 0.5)`
+/// Compute expanded `render_crs_bbox_with_ortho` rectangle `(bbox', n + 1)` so GDAL `(col + 0.5, row + 0.5)`
 /// sample centers land exactly on the tile's outer corners `[minx, maxx] x [miny, maxy]` (#734).
 pub fn expanded_corner_bbox(tile_bounds: [f64; 4], n_cells: u32) -> ([f64; 4], u32) {
     let n = n_cells.max(2);

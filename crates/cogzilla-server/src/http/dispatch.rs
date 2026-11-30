@@ -157,9 +157,10 @@ async fn handle_registered_tile(
             let cf = pq.parse_color_formula()?;
             let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
             let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
-            let data = render_mercator_bbox(
+            let data = render_mercator_bbox_with_ortho(
                 &engine.tiler, &cogs, bbox_3857, out_dim, out_dim, &treq.bands,
                 treq.resample, treq.format, pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                &cogzilla_tiler::ortho::OrthoOptions::default(),
             ).await?;
             (data, treq.format, out_dim, bbox_3857)
         } else if (pq.color_formula.is_some() || !pq.return_mask)

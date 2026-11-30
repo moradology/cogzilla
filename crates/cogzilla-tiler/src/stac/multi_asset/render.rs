@@ -1,6 +1,5 @@
-//! Multi-asset bbox rendering orchestration: `render_multi_asset_bbox`,
-//! `render_multi_asset_bbox_with_ortho`, `render_mixed_grid_bbox_with_ortho`, and
-//! `render_mixed_raster_bbox_with_ortho`.
+//! Multi-asset bbox rendering orchestration: `render_multi_asset_bbox_with_ortho`,
+//! `render_mixed_grid_bbox_with_ortho`, and `render_mixed_raster_bbox_with_ortho`.
 
 use std::sync::Arc;
 
@@ -28,35 +27,8 @@ use super::{
 };
 
 /// Render a multi-asset request where each slot in `cogs` selects a specific 1-based band
-/// from `asset_bands` (for multi-asset STAC `?asset_bidx=a|2&asset_bidx=b|1`).
-#[allow(clippy::too_many_arguments)]
-pub async fn render_multi_asset_bbox<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    asset_bands: &[u16],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-) -> Result<Bytes, TilerError> {
-    render_multi_asset_bbox_with_ortho(
-        ctx, cogs, asset_bands, bbox, dst_crs, native_preview, width, height, poly_mask, bands,
-        resample, format, nodata_override, custom_lut, color_formula, return_mask, unscale,
-        &OrthoOptions::default(),
-    )
-    .await
-}
-
+/// from `asset_bands` (for multi-asset STAC `?asset_bidx=a|2&asset_bidx=b|1`), with explicit
+/// RPC00B height / DEM orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
