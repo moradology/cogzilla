@@ -1162,13 +1162,20 @@ enum OpenSlot {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct CogStoreInner {
+    store_id: u64,
     next_id: AtomicU64,
     datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
     nodata_views: DashMap<(u64, u32), Arc<OpenedCog>, ahash::RandomState>,
     uri_budget: crate::budget::ByteBudget,
+    dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
+    gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
+    azure_token_cache: Arc<crate::cloud::AzureTokenCache>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1419,6 +1426,30 @@ impl CogStore {
         Self::with_limits(cache_max_bytes, max_open_uris, Arc::new(AimdLimiter::from_env()))
     }
 
+    /// Process-unique monotonic identifier for this store instance (preserved across `Clone`).
+    ///
+    /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
+    /// distinct `CogStore` / `TilerContext` instances never share HTTP clients, credentials,
+    /// limiters, or cached private payloads.
+    pub fn store_id(&self) -> u64 {
+        self.inner.store_id
+    }
+
+    /// Store-scoped AWS dynamic credential cache (ECS / web identity / IMDSv2).
+    pub fn dynamic_creds_cache(&self) -> &Arc<crate::s3::DynamicCredsCache> {
+        &self.inner.dynamic_creds
+    }
+
+    /// Store-scoped GCS OAuth2 bearer token cache.
+    pub fn gcs_token_cache(&self) -> &Arc<crate::cloud::GcsTokenCache> {
+        &self.inner.gcs_token_cache
+    }
+
+    /// Store-scoped Azure Managed Identity bearer token cache.
+    pub fn azure_token_cache(&self) -> &Arc<crate::cloud::AzureTokenCache> {
+        &self.inner.azure_token_cache
+    }
+
     /// Configured maximum number of cached open URIs (`COGZILLA_MAX_OPEN_URIS`, default 4096).
     pub fn max_open_uris(&self) -> usize {
         self.inner.uri_budget.max_bytes() as usize
@@ -1494,11 +1525,15 @@ impl CogStore {
         let raw_cache = Arc::new(crate::cache::RawBlockCache::new(cache_max_bytes / 2));
         Self {
             inner: Arc::new(CogStoreInner {
+                store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
                 next_id: AtomicU64::new(1),
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
                 datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
                 nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
                 uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
+                dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
+                gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
+                azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
             }),
             cache: Arc::new(SingleflightBlockCache::new_with_peer(
                 cache_max_bytes,
@@ -1840,11 +1875,8 @@ impl CogStore {
         Ok(())
     }
 
-    /// Open a ranged [`CogSource`] for any allowed local, HTTP(S), S3, GCS, or Azure URI using
-    /// this store's configured HTTP clients, credentials cache, metrics, and AIMD limiter.
-    pub fn open_source(&self, uri: &str) -> Result<CogSource, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
-        CogSource::open_remote_limited(
+    fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
+        CogSource::open_remote_with_caches(
             uri,
             if is_cloud_scheme(uri) {
                 self.cloud_client.clone()
@@ -1854,7 +1886,17 @@ impl CogStore {
             self.s3_cfg.clone(),
             self.metrics.clone(),
             self.upstream_limiter.clone(),
+            self.inner.dynamic_creds.clone(),
+            self.inner.gcs_token_cache.clone(),
+            self.inner.azure_token_cache.clone(),
         )
+    }
+
+    /// Open a ranged [`CogSource`] for any allowed local, HTTP(S), S3, GCS, or Azure URI using
+    /// this store's configured HTTP clients, credentials cache, metrics, and AIMD limiter.
+    pub fn open_source(&self, uri: &str) -> Result<CogSource, IoError> {
+        crate::allowlist::check_uri_allowed(uri)?;
+        self.open_source_unchecked(uri)
     }
 
     /// Open (or fetch from metadata cache) any local path, `file://`, `http(s)://`, or `s3://` COG.
@@ -1959,17 +2001,7 @@ impl CogStore {
             };
 
             let open_res: Result<Arc<OpenedCog>, IoError> = async {
-                let source = CogSource::open_remote_limited(
-                    uri,
-                    if is_cloud_scheme(uri) {
-                        self.cloud_client.clone()
-                    } else {
-                        self.client.clone()
-                    },
-                    self.s3_cfg.clone(),
-                    self.metrics.clone(),
-                    self.upstream_limiter.clone(),
-                )?;
+                let source = self.open_source_unchecked(uri)?;
 
                 let (index, freshness) = match &source {
                     CogSource::LocalMmap { mmap } => {
@@ -3660,13 +3692,12 @@ impl CogStore {
                 .s3_cfg
                 .clone()
                 .unwrap_or_else(crate::s3::S3Config::from_env_full);
-            let dyn_creds = crate::backend::shared_dynamic_creds();
             return crate::s3::fetch_s3_object_capped(
                 &self.cloud_client,
                 bucket,
                 key,
                 &cfg,
-                Some(&dyn_creds),
+                Some(&self.inner.dynamic_creds),
                 None,
                 max_bytes,
                 Some(&self.upstream_limiter),
@@ -3680,13 +3711,12 @@ impl CogStore {
 
         if let Some((bucket, key)) = crate::cloud::parse_gcs_uri(uri) {
             let cfg = crate::cloud::GcsConfig::from_env();
-            let tc = crate::backend::shared_gcs_token_cache();
             return crate::cloud::fetch_gcs_object_capped(
                 &self.cloud_client,
                 bucket,
                 key,
                 &cfg,
-                &tc,
+                &self.inner.gcs_token_cache,
                 max_bytes,
                 &self.metrics,
                 &self.upstream_limiter,
@@ -3699,10 +3729,11 @@ impl CogStore {
 
         if let Some(target) = crate::cloud::parse_azure_uri(uri, None) {
             let az_cfg = crate::cloud::AzureConfig::from_env();
-            return crate::cloud::fetch_azure_object_capped(
+            return crate::cloud::fetch_azure_object_capped_with_cache(
                 &self.cloud_client,
                 &target,
                 &az_cfg,
+                &self.inner.azure_token_cache,
                 max_bytes,
                 &self.metrics,
                 &self.upstream_limiter,
@@ -3785,17 +3816,7 @@ impl CogStore {
         end: u64,
     ) -> Result<bytes::Bytes, IoError> {
         crate::allowlist::check_uri_allowed(uri)?;
-        let source = CogSource::open_remote_limited(
-            uri,
-            if is_cloud_scheme(uri) {
-                self.cloud_client.clone()
-            } else {
-                self.client.clone()
-            },
-            self.s3_cfg.clone(),
-            self.metrics.clone(),
-            self.upstream_limiter.clone(),
-        )?;
+        let source = self.open_source_unchecked(uri)?;
         let len = end.saturating_sub(start);
         if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
             // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
@@ -3840,17 +3861,7 @@ impl CogStore {
             return Ok(Vec::new());
         }
 
-        let source = CogSource::open_remote_limited(
-            uri,
-            if is_cloud_scheme(uri) {
-                self.cloud_client.clone()
-            } else {
-                self.client.clone()
-            },
-            self.s3_cfg.clone(),
-            self.metrics.clone(),
-            self.upstream_limiter.clone(),
-        )?;
+        let source = self.open_source_unchecked(uri)?;
 
         if ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = ranges[0];
@@ -3974,17 +3985,7 @@ impl CogStore {
         suffix_bytes: u64,
     ) -> Result<Option<(bytes::Bytes, u64)>, IoError> {
         crate::allowlist::check_uri_allowed(uri)?;
-        let source = CogSource::open_remote_limited(
-            uri,
-            if is_cloud_scheme(uri) {
-                self.cloud_client.clone()
-            } else {
-                self.client.clone()
-            },
-            self.s3_cfg.clone(),
-            self.metrics.clone(),
-            self.upstream_limiter.clone(),
-        )?;
+        let source = self.open_source_unchecked(uri)?;
         source.fetch_suffix_with_size(suffix_bytes).await
     }
 
@@ -4058,13 +4059,7 @@ impl CogStore {
             return Ok(Some(len));
         }
         if is_cloud_scheme(uri) {
-            let source = CogSource::open_remote_limited(
-                uri,
-                self.cloud_client.clone(),
-                self.s3_cfg.clone(),
-                self.metrics.clone(),
-                self.upstream_limiter.clone(),
-            )?;
+            let source = self.open_source_unchecked(uri)?;
             return source.fetch_size().await;
         }
         let local = crate::backend::resolve_local_or_reject_scheme(uri)?;
@@ -4132,7 +4127,7 @@ impl CogStore {
                 bucket,
                 &prefix,
                 &cfg,
-                Some(&crate::backend::shared_dynamic_creds()),
+                Some(&self.inner.dynamic_creds),
                 capped,
                 Some(&self.upstream_limiter),
                 Some(&self.metrics),
@@ -4151,7 +4146,7 @@ impl CogStore {
                 bucket,
                 &prefix,
                 &crate::cloud::GcsConfig::from_env(),
-                &crate::backend::shared_gcs_token_cache(),
+                &self.inner.gcs_token_cache,
                 capped,
                 &self.metrics,
                 &self.upstream_limiter,
@@ -4166,10 +4161,11 @@ impl CogStore {
         if let Some(mut target) = crate::cloud::parse_azure_uri(&probe, None) {
             let prefix = strip_probe(&target.blob);
             target.blob = prefix.clone();
-            let keys = crate::cloud::list_azure_prefix(
+            let keys = crate::cloud::list_azure_prefix_with_cache(
                 &self.cloud_client,
                 &target,
                 &crate::cloud::AzureConfig::from_env(),
+                &self.inner.azure_token_cache,
                 capped,
                 &self.metrics,
                 &self.upstream_limiter,
@@ -4441,5 +4437,101 @@ mod tests {
             .await
             .is_ok()
         );
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[test]
+    fn cog_store_instances_have_distinct_ids_and_isolated_credential_caches() {
+        let store_a = CogStore::new(1024 * 1024);
+        let store_b = CogStore::new(1024 * 1024);
+        let store_a_clone = store_a.clone();
+
+        assert_ne!(store_a.store_id(), store_b.store_id());
+        assert_eq!(store_a.store_id(), store_a_clone.store_id());
+
+        assert!(!Arc::ptr_eq(
+            store_a.dynamic_creds_cache(),
+            store_b.dynamic_creds_cache()
+        ));
+        assert!(!Arc::ptr_eq(
+            store_a.gcs_token_cache(),
+            store_b.gcs_token_cache()
+        ));
+        assert!(!Arc::ptr_eq(
+            store_a.azure_token_cache(),
+            store_b.azure_token_cache()
+        ));
+        assert!(Arc::ptr_eq(
+            store_a.dynamic_creds_cache(),
+            store_a_clone.dynamic_creds_cache()
+        ));
+        assert!(Arc::ptr_eq(
+            store_a.gcs_token_cache(),
+            store_a_clone.gcs_token_cache()
+        ));
+        assert!(Arc::ptr_eq(
+            store_a.azure_token_cache(),
+            store_a_clone.azure_token_cache()
+        ));
+
+        let s3_a = store_a.open_source("s3://bucket-a/key.tif").expect("s3 a");
+        let s3_b = store_b.open_source("s3://bucket-a/key.tif").expect("s3 b");
+        match (&s3_a, &s3_b) {
+            (
+                CogSource::RemoteS3 {
+                    dynamic_creds: dc_a,
+                    ..
+                },
+                CogSource::RemoteS3 {
+                    dynamic_creds: dc_b,
+                    ..
+                },
+            ) => {
+                assert!(Arc::ptr_eq(dc_a, store_a.dynamic_creds_cache()));
+                assert!(Arc::ptr_eq(dc_b, store_b.dynamic_creds_cache()));
+                assert!(!Arc::ptr_eq(dc_a, dc_b));
+            }
+            _ => panic!("expected RemoteS3 sources"),
+        }
+
+        let gs_a = store_a.open_source("gs://bucket-a/key.tif").expect("gs a");
+        let gs_b = store_b.open_source("gs://bucket-a/key.tif").expect("gs b");
+        match (&gs_a, &gs_b) {
+            (
+                CogSource::RemoteGcs {
+                    token_cache: tc_a, ..
+                },
+                CogSource::RemoteGcs {
+                    token_cache: tc_b, ..
+                },
+            ) => {
+                assert!(Arc::ptr_eq(tc_a, store_a.gcs_token_cache()));
+                assert!(Arc::ptr_eq(tc_b, store_b.gcs_token_cache()));
+                assert!(!Arc::ptr_eq(tc_a, tc_b));
+            }
+            _ => panic!("expected RemoteGcs sources"),
+        }
+
+        let az_a = store_a
+            .open_source("az://acct/container/key.tif")
+            .expect("az a");
+        let az_b = store_b
+            .open_source("az://acct/container/key.tif")
+            .expect("az b");
+        match (&az_a, &az_b) {
+            (
+                CogSource::RemoteAzure {
+                    token_cache: tc_a, ..
+                },
+                CogSource::RemoteAzure {
+                    token_cache: tc_b, ..
+                },
+            ) => {
+                assert!(Arc::ptr_eq(tc_a, store_a.azure_token_cache()));
+                assert!(Arc::ptr_eq(tc_b, store_b.azure_token_cache()));
+                assert!(!Arc::ptr_eq(tc_a, tc_b));
+            }
+            _ => panic!("expected RemoteAzure sources"),
+        }
     }
 }

@@ -434,11 +434,20 @@ impl GcsTokenCache {
             }
         }
 
-        *self.cached.lock() =
-            Some(CachedGcsToken::Unavailable(Instant::now() + Duration::from_secs(60)));
+        eprintln!(
+            "cogzilla-io: warning: GCS bearer token lookup failed; backing off for {}s",
+            CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+        );
+        *self.cached.lock() = Some(CachedGcsToken::Unavailable(
+            Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+        ));
         None
     }
 }
+
+/// Short per-store backoff after a failed cloud metadata/credential lookup so transient timeouts
+/// recover quickly without hammering metadata endpoints in a tight burst loop.
+const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
 
 enum CachedAzureToken {
     Token(String, Instant),
@@ -452,8 +461,6 @@ pub struct AzureTokenCache {
     cached: Mutex<Option<CachedAzureToken>>,
     refresh_lock: tokio::sync::Mutex<()>,
 }
-
-static GLOBAL_AZURE_TOKEN_CACHE: std::sync::OnceLock<AzureTokenCache> = std::sync::OnceLock::new();
 
 pub async fn fetch_azure_imds_token_from(
     client: &reqwest::Client,
@@ -614,8 +621,12 @@ impl AzureTokenCache {
                 Some(tok)
             }
             None => {
+                eprintln!(
+                    "cogzilla-io: warning: Azure Managed Identity token lookup failed; backing off for {}s",
+                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+                );
                 *self.cached.lock() = Some(CachedAzureToken::Unavailable(
-                    Instant::now() + Duration::from_secs(60),
+                    Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
                 ));
                 None
             }
@@ -861,6 +872,21 @@ pub async fn list_azure_prefix(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
+    let token_cache = AzureTokenCache::default();
+    list_azure_prefix_with_cache(client, target, cfg, &token_cache, max_keys, metrics, limiter)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_azure_prefix_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    max_keys: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Vec<String>, IoError> {
     let capped = max_keys.clamp(1, 1000);
     let base = cfg
         .endpoint_override
@@ -882,10 +908,7 @@ pub async fn list_azure_prefix(
         && cfg.bearer_token.is_none()
         && cfg.access_key.is_none()
     {
-        GLOBAL_AZURE_TOKEN_CACHE
-            .get_or_init(AzureTokenCache::default)
-            .get_bearer(client)
-            .await
+        token_cache.get_bearer(client).await
     } else {
         None
     };
@@ -1200,7 +1223,42 @@ pub async fn fetch_azure_range(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(client, target, cfg, Some((start, end)), None, metrics, limiter).await
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_range_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        start,
+        end,
+        metrics,
+        limiter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_range_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    start: u64,
+    end: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Bytes, IoError> {
+    fetch_azure_inner(
+        client,
+        target,
+        cfg,
+        token_cache,
+        Some((start, end)),
+        None,
+        metrics,
+        limiter,
+    )
+    .await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1213,11 +1271,35 @@ pub async fn fetch_azure_suffix_with_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_suffix_with_size_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        suffix_bytes,
+        metrics,
+        limiter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_suffix_with_size_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    suffix_bytes: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<(Bytes, Option<u64>), IoError> {
     let range_hdr = format!("bytes=-{suffix_bytes}");
     let resp = fetch_azure_inner_with_header(
         client,
         target,
         cfg,
+        token_cache,
         None,
         Some(&range_hdr),
         Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
@@ -1242,10 +1324,23 @@ pub async fn fetch_azure_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_size_with_cache(client, target, cfg, &token_cache, metrics, limiter).await
+}
+
+pub async fn fetch_azure_size_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Option<u64>, IoError> {
     match fetch_azure_inner_with_header(
         client,
         target,
         cfg,
+        token_cache,
         Some((0, 1)),
         None,
         Some(1),
@@ -1270,20 +1365,63 @@ pub async fn fetch_azure_object_capped(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(client, target, cfg, None, Some(max_bytes), metrics, limiter).await
+    let token_cache = AzureTokenCache::default();
+    fetch_azure_object_capped_with_cache(
+        client,
+        target,
+        cfg,
+        &token_cache,
+        max_bytes,
+        metrics,
+        limiter,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_azure_object_capped_with_cache(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    max_bytes: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Bytes, IoError> {
+    fetch_azure_inner(
+        client,
+        target,
+        cfg,
+        token_cache,
+        None,
+        Some(max_bytes),
+        metrics,
+        limiter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_azure_inner(
     client: &reqwest::Client,
     target: &AzureTarget,
     cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
     Ok(fetch_azure_inner_with_header(
-        client, target, cfg, range, None, max_bytes, metrics, limiter,
+        client,
+        target,
+        cfg,
+        token_cache,
+        range,
+        None,
+        max_bytes,
+        metrics,
+        limiter,
     )
     .await?
     .bytes)
@@ -1294,6 +1432,7 @@ async fn fetch_azure_inner_with_header(
     client: &reqwest::Client,
     target: &AzureTarget,
     cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
@@ -1319,10 +1458,7 @@ async fn fetch_azure_inner_with_header(
         && cfg.bearer_token.is_none()
         && cfg.access_key.is_none()
     {
-        GLOBAL_AZURE_TOKEN_CACHE
-            .get_or_init(AzureTokenCache::default)
-            .get_bearer(client)
-            .await
+        token_cache.get_bearer(client).await
     } else {
         None
     };

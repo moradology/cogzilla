@@ -18,8 +18,9 @@ use cogzilla_pmtiles::{
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 
 use super::cache::{
-    CachedDecodedTile, OpenedPmTiles, PmTilesFreshness, file_inode, is_cached_archive_fresh,
-    pmtiles_archive_cache, pmtiles_decoded_tile_cache, pmtiles_leaf_dir_cache,
+    CachedDecodedTile, OpenedPmTiles, PmTilesFreshness, archive_cache_key, file_inode,
+    is_cached_archive_fresh, pmtiles_archive_cache, pmtiles_decoded_tile_cache,
+    pmtiles_leaf_dir_cache,
 };
 use super::{
     MAX_PMTILES_TILE_BYTES, PMTILES_METRICS, ensure_supported_archive_header, is_source_changed,
@@ -37,8 +38,9 @@ pub async fn open_pmtiles(
             "missing required query parameter 'url'".into(),
         ));
     }
+    let store_id = io.store_id();
     let cache = pmtiles_archive_cache();
-    if let Some(existing) = cache.map.get(url).map(|e| Arc::clone(e.value()))
+    if let Some(existing) = cache.get_entry(store_id, url)
         && is_cached_archive_fresh(io, &existing).await?
     {
         cache.touch(&existing);
@@ -46,14 +48,14 @@ pub async fn open_pmtiles(
         return Ok(existing);
     }
 
-    let lock = cache.acquire_lock(url);
+    let lock = cache.acquire_lock(store_id, url);
     let _guard = lock.lock().await;
-    if let Some(existing) = cache.map.get(url).map(|e| Arc::clone(e.value()))
+    if let Some(existing) = cache.get_entry(store_id, url)
         && is_cached_archive_fresh(io, &existing).await?
     {
         cache.touch(&existing);
         drop(_guard);
-        cache.release_lock(url, &lock);
+        cache.release_lock(store_id, url, &lock);
         ensure_supported_archive_header(&existing.header)?;
         return Ok(existing);
     }
@@ -111,6 +113,7 @@ pub async fn open_pmtiles(
                     inode: file_inode(&meta),
                 };
                 Ok(Arc::new(OpenedPmTiles {
+                    store_id,
                     url: url.to_string(),
                     source,
                     header,
@@ -207,6 +210,7 @@ pub async fn open_pmtiles(
                     PmTilesFreshness::Cloud
                 };
                 Ok(Arc::new(OpenedPmTiles {
+                    store_id,
                     url: url.to_string(),
                     source,
                     header,
@@ -227,14 +231,18 @@ pub async fn open_pmtiles(
             PMTILES_METRICS
                 .archives_opened
                 .fetch_add(1, Ordering::Relaxed);
-            cache.insert_and_evict(url.to_string(), Arc::clone(&arc), io.max_open_uris());
+            cache.insert_and_evict(
+                archive_cache_key(store_id, url),
+                Arc::clone(&arc),
+                io.max_open_uris(),
+            );
             drop(_guard);
-            cache.release_lock(url, &lock);
+            cache.release_lock(store_id, url, &lock);
             Ok(arc)
         }
         Err(e) => {
             drop(_guard);
-            cache.release_lock(url, &lock);
+            cache.release_lock(store_id, url, &lock);
             Err(e)
         }
     }
@@ -276,7 +284,10 @@ pub async fn lookup_tile_byte_range(
                         "PMTiles leaf directory length {length} exceeds limit"
                     )));
                 }
-                let cache_key = format!("{}#{}@{offset}:{length}", archive.url, archive.validator);
+                let cache_key = format!(
+                    "s{}:{}#{}@{offset}:{length}",
+                    archive.store_id, archive.url, archive.validator
+                );
                 let leaf = pmtiles_leaf_dir_cache()
                     .get_or_fetch(&cache_key, || async {
                         let start = archive
@@ -369,7 +380,7 @@ pub async fn fetch_passthrough_tile_with_retry(
     let range = match lookup_tile_byte_range(archive, z, x, y).await {
         Ok(r) => r,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().map.remove(url.trim());
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
             let fresh = open_pmtiles(io, url)
                 .await
                 .map_err(|re| TilerError::BadGateway(re.to_string()))?;
@@ -386,7 +397,7 @@ pub async fn fetch_passthrough_tile_with_retry(
     let bytes = match fetch_uncompressed_tile_payload(archive, off, len).await {
         Ok(b) => b,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().map.remove(url.trim());
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
             let fresh = open_pmtiles(io, url)
                 .await
                 .map_err(|re| TilerError::BadGateway(re.to_string()))?;
@@ -420,8 +431,8 @@ pub async fn fetch_and_decode_elevation(
     let hint = tile_type_image_hint(archive.header.tile_type)?;
     let enc_lbl = terrain_encoding_name(encoding);
     let cache_key = format!(
-        "elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
-        archive.url, archive.validator
+        "s{}:elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
+        archive.store_id, archive.url, archive.validator
     );
     let cached = pmtiles_decoded_tile_cache()
         .get_or_decode(&cache_key, || async {
@@ -456,8 +467,8 @@ pub async fn fetch_and_decode_raster(
     let hint = tile_type_image_hint(archive.header.tile_type)?;
     let mask_tag = u8::from(apply_alpha_mask);
     let cache_key = format!(
-        "rast:{mask_tag}:{}#{}:{z}/{x}/{y}",
-        archive.url, archive.validator
+        "s{}:rast:{mask_tag}:{}#{}:{z}/{x}/{y}",
+        archive.store_id, archive.url, archive.validator
     );
     let cached = pmtiles_decoded_tile_cache()
         .get_or_decode(&cache_key, || async {
@@ -539,7 +550,7 @@ pub async fn sample_pmtiles_point_elevation(
     let band = match fetch_and_decode_elevation(&archive, z, tx, ty, encoding).await {
         Ok(b) => b,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().map.remove(url.trim());
+            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
             let fresh = open_pmtiles(io, url).await?;
             fetch_and_decode_elevation(&fresh, z, tx, ty, encoding).await?
         }
@@ -566,4 +577,80 @@ pub async fn sample_pmtiles_point_elevation(
         elevation: elev,
         zoom: z,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_pmtiles::PMTILES_HEADER_LEN;
+
+    #[tokio::test]
+    async fn pmtiles_open_isolates_distinct_cog_stores() {
+        let header = PmTilesHeader {
+            root_dir_offset: PMTILES_HEADER_LEN as u64,
+            root_dir_bytes: 1,
+            json_metadata_offset: 0,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: (PMTILES_HEADER_LEN + 1) as u64,
+            tile_data_bytes: 0,
+            addressed_tiles_count: 0,
+            tile_entries_count: 0,
+            tile_contents_count: 0,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+        let mut bytes = header.encode().to_vec();
+        bytes.push(0); // empty root directory (num_entries = 0)
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cogzilla_pmtiles_iso_{}_{}.pmtiles",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&tmp, &bytes).expect("write temp pmtiles");
+        let path_str = tmp.to_string_lossy().into_owned();
+
+        let store_a = cogzilla_io::CogStore::new(1024 * 1024);
+        let store_b = cogzilla_io::CogStore::new(1024 * 1024);
+        assert_ne!(store_a.store_id(), store_b.store_id());
+
+        let arch_a1 = open_pmtiles(&store_a, &path_str)
+            .await
+            .expect("open archive with store_a");
+        let arch_a2 = open_pmtiles(&store_a, &path_str)
+            .await
+            .expect("re-open archive with store_a");
+        let arch_b = open_pmtiles(&store_b, &path_str)
+            .await
+            .expect("open archive with store_b");
+
+        assert_eq!(arch_a1.store_id, store_a.store_id());
+        assert_eq!(arch_b.store_id, store_b.store_id());
+        assert!(
+            Arc::ptr_eq(&arch_a1, &arch_a2),
+            "same CogStore should reuse its cached OpenedPmTiles"
+        );
+        assert!(
+            !Arc::ptr_eq(&arch_a1, &arch_b),
+            "distinct CogStore instances must not share cached OpenedPmTiles"
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
