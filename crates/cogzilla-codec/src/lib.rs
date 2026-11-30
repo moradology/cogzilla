@@ -291,6 +291,7 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CodecError {
     #[error("deflate decompression failed: {0}")]
     Deflate(String),

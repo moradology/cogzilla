@@ -119,6 +119,7 @@ impl WasmError {
             TilerError::RequestTimeout(_) | TilerError::BadGateway(_) => Self::IO_ERROR,
             TilerError::Io(io) => Self::classify_io(io),
             TilerError::Zarr(z) => Self::classify_zarr(z),
+            _ => Self::INTERNAL,
         }
     }
 }

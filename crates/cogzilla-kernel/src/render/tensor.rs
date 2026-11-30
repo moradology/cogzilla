@@ -20,6 +20,7 @@ pub const USTAR_MAX_NAME_LEN: usize = 99;
 
 /// Error returned by SafeTensors or UStar/PAX tar encoding/decoding.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TensorError {
     #[error("invalid tensor specification: {0}")]
     InvalidSpec(String),

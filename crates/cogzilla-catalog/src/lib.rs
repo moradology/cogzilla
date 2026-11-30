@@ -14,6 +14,7 @@ pub mod geoparquet;
 
 /// Error returned by catalog loading, CQL2 parsing, and GeoParquet querying.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum CatalogError {
     #[error("invalid JSON: {0}")]
     InvalidJson(String),

@@ -14,6 +14,8 @@ pub mod render;
 pub mod source;
 pub mod webp_fast;
 
+pub use bytes::Bytes;
+
 pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};

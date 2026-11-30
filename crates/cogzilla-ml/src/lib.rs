@@ -17,6 +17,7 @@ pub mod zones_loader;
 
 /// Top-level error type for `cogzilla-ml` subcommands and library entrypoints.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MlError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

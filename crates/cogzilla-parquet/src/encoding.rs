@@ -661,6 +661,7 @@ fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
         cogzilla_codec::VarintError::Overflow => {
             ParquetError::Format("RLE varint overflows u32".into())
         }
+        other => ParquetError::Format(format!("invalid RLE varint: {other:?}")),
     })?;
     *src = &src[pos..];
     Ok(out)

@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TiffError {
     #[error("truncated or need more bytes: required offset {required} exceeds available {available}")]
     NeedMoreBytes { required: u64, available: u64 },

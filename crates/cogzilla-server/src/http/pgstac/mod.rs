@@ -124,6 +124,7 @@ fn param_error(err: ParamError) -> Resp {
         ParamError::BadRequest(msg) => detail(StatusCode::BAD_REQUEST, msg),
         ParamError::NotFound => detail(StatusCode::NOT_FOUND, "Not Found"),
         ParamError::NotFoundMsg(msg) => detail(StatusCode::NOT_FOUND, msg),
+        other => detail(StatusCode::BAD_REQUEST, other.to_string()),
     }
 }
 

@@ -101,6 +101,7 @@ impl<'a> CompactReader<'a> {
             cogzilla_codec::VarintError::Overflow => {
                 ParquetError::Thrift("varint overflows u64".into())
             }
+            other => ParquetError::Thrift(format!("invalid varint at offset {}: {other:?}", self.pos)),
         })
     }
 

@@ -8,6 +8,7 @@ use crate::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ParamError {
     #[error("missing required parameter '{0}'")]
     Missing(&'static str),

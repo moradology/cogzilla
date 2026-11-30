@@ -154,6 +154,7 @@ pub fn zonal_err(err: ZonalError) -> PyErr {
         ZonalError::UnsupportedGeometry { .. } => UnsupportedError::new_err(err.to_string()),
         ZonalError::AllocationLimitExceeded { .. } => LimitError::new_err(err.to_string()),
         ZonalError::Io(io) => io_err(io),
+        other => CogzillaError::new_err(other.to_string()),
     }
 }
 

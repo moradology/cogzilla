@@ -29,6 +29,7 @@ pub use writer::PmTilesBuilder;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PmTilesError {
     #[error("invalid PMTiles header: {0}")]
     InvalidHeader(String),

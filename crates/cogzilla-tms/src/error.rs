@@ -3,6 +3,7 @@ use thiserror::Error;
 
 /// Errors returned by OGC TileMatrixSet lookups, `GeoBox` construction, and UTM zone selection.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TmsError {
     #[error("unknown TileMatrixSet '{0}'")]
     UnknownTileMatrixSet(String),
