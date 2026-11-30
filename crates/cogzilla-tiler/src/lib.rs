@@ -22,6 +22,21 @@
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
 //! - `gpu` — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
 //!
+//! ## Runtime
+//!
+//! On native targets with `native-io` enabled, `cogzilla-tiler` expects a Tokio runtime with the
+//! `rt-multi-thread`, `time`, and `io` drivers enabled (for example `#[tokio::main]` or
+//! `tokio::runtime::Builder::new_multi_thread().enable_all()`). Heavy CPU work in
+//! `TilerContext::run_heavy_cpu` offloads via `tokio::task::block_in_place` on multi-threaded
+//! worker threads and safely falls back to inline execution inside a `tokio::task::LocalSet`
+//! or current-thread runtime.
+//!
+//! For `wasm32` builds, disable default features (`default-features = false`) to omit native
+//! Tokio I/O, C codecs, and native GPU backends.
+//!
+//! If your store attaches a `cogzilla_io::DiskBlockCache`, call `DiskBlockCache::flush()` on
+//! shutdown to drain queued background writes to disk before exiting.
+//!
 //! # Quick Start
 //!
 //! ```no_run
