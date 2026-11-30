@@ -410,7 +410,7 @@ pub async fn resolve_zarr_rescale(
                                 Some(AlgorithmId::Ceil) => final_v.ceil(),
                                 Some(AlgorithmId::Floor) => final_v.floor(),
                                 Some(AlgorithmId::Bitonal) => {
-                                    if final_v >= f64::from(threshold) {
+                                    if final_v > f64::from(threshold) {
                                         255.0
                                     } else {
                                         0.0

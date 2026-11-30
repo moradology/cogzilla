@@ -4,7 +4,18 @@ use cogzilla_kernel::{PansharpenMethod, PansharpenParams, SpeckleAlgorithm};
 use cogzilla_raster::{CurvatureKind, OpennessKind};
 use serde_json::Value;
 
-use crate::algorithms::{AlgorithmDef, AlgorithmId, lookup_algorithm};
+use crate::algorithms::{
+    AlgorithmDef, AlgorithmId, DEFAULT_ALTITUDE_DEG, DEFAULT_AMBIENT_SVF, DEFAULT_AZIMUTH_DEG,
+    DEFAULT_BITONAL_THRESHOLD, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS,
+    DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ,
+    DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER, DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS,
+    DEFAULT_HORIZON_RADIUS, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
+    DEFAULT_PENUMBRA_DEG, DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ,
+    DEFAULT_SHADOW_RADIUS, DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS,
+    DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL,
+    DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR,
+    lookup_algorithm,
+};
 
 /// One of rio-tiler's algorithms (`titiler.core.algorithm`) applied to a mosaic's bands
 /// for statistics, a pixel without a value being NaN in every band.
@@ -19,6 +30,7 @@ pub enum BandAlgorithm {
     Var,
     Grayscale,
     Bitonal,
+    BitonalThreshold { threshold: f64 },
     Cast,
     Ceil,
     Floor,
@@ -44,8 +56,11 @@ pub enum BandAlgorithm {
     Aspect { buffer: usize, z: f64 },
     Curvature { kind: CurvatureKind, buffer: usize, z: f64 },
     Tri,
+    TriNormalized,
     Roughness,
+    RoughnessNormalized,
     Tpi { radius: usize },
+    TpiScaled { radius: usize, radius_m: Option<f32>, normalize: bool },
     Svf { radius: usize, directions: usize, z: f64 },
     Openness { kind: OpennessKind, radius: usize, directions: usize, z: f64 },
     Shadows { azimuth: f64, altitude: f64, radius: usize, z: f64, penumbra_deg: f64 },
@@ -130,8 +145,8 @@ impl BandAlgorithm {
         params: &serde_json::Map<String, Value>,
     ) -> Result<Option<Self>, String> {
         let num = |key: &str, default: f64| lax_number(params, key).unwrap_or(default);
-        let buf = || num("buffer", 3.0) as usize;
-        let z = || num("z_exaggeration", 1.0);
+        let buf = || num("buffer", f64::from(DEFAULT_DEM_BUFFER)) as usize;
+        let z = || num("z_exaggeration", DEFAULT_Z_FACTOR);
         Ok(Some(match def.id {
             AlgorithmId::Min => Self::Min,
             AlgorithmId::Max => Self::Max,
@@ -141,36 +156,48 @@ impl BandAlgorithm {
             AlgorithmId::Std => Self::Std,
             AlgorithmId::Var => Self::Var,
             AlgorithmId::Grayscale => Self::Grayscale,
-            AlgorithmId::Bitonal => Self::Bitonal,
+            AlgorithmId::Bitonal => {
+                let threshold = num("threshold", DEFAULT_BITONAL_THRESHOLD);
+                if (threshold - DEFAULT_BITONAL_THRESHOLD).abs() == 0.0 {
+                    Self::Bitonal
+                } else {
+                    Self::BitonalThreshold { threshold }
+                }
+            }
             AlgorithmId::Cast => Self::Cast,
             AlgorithmId::Ceil => Self::Ceil,
             AlgorithmId::Floor => Self::Floor,
             AlgorithmId::Terrarium => Self::Terrarium,
-            AlgorithmId::TerrainRgb => Self::TerrainRgb { interval: num("interval", 0.1), baseval: num("baseval", -10000.0) },
+            AlgorithmId::TerrainRgb => Self::TerrainRgb {
+                interval: num("interval", DEFAULT_TERRAINRGB_INTERVAL),
+                baseval: num("baseval", DEFAULT_TERRAINRGB_BASEVAL),
+            },
             AlgorithmId::Hillshade => Self::Hillshade {
-                azimuth: num("azimuth", 45.0),
-                altitude: num("angle_altitude", 45.0),
+                azimuth: num("azimuth", DEFAULT_TITILER_AZIMUTH_DEG as f64),
+                altitude: num("angle_altitude", DEFAULT_ALTITUDE_DEG),
                 buffer: buf(),
                 z: z(),
             },
             AlgorithmId::MultidirectionalHillshade => Self::MultidirectionalHillshade {
-                altitude: num("altitude", 30.0).clamp(0.0, 90.0),
+                altitude: num("altitude", DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG).clamp(0.0, 90.0),
                 buffer: buf(),
                 z: z(),
             },
             AlgorithmId::ShadedRelief => Self::ShadedRelief {
-                azimuth: num("azimuth", 45.0),
-                altitude: num("angle_altitude", 45.0).clamp(-90.0, 90.0),
+                azimuth: num("azimuth", DEFAULT_TITILER_AZIMUTH_DEG as f64),
+                altitude: num("angle_altitude", DEFAULT_ALTITUDE_DEG).clamp(-90.0, 90.0),
                 buffer: buf(),
                 z: z(),
-                blend_intensity: num("blend_intensity", 0.6).clamp(0.0, 1.0),
-                multidirectional: lax_bool(params, "multidirectional").unwrap_or(false),
-                minz: num("minz", 0.0),
-                maxz: num("maxz", 4000.0),
-                cast_shadows: lax_bool(params, "cast_shadows").unwrap_or(false),
-                ambient_svf: num("ambient_svf", 0.0).clamp(0.0, 1.0),
-                shadow_radius: (num("shadow_radius", 32.0) as usize).clamp(8, 64),
-                penumbra_deg: num("penumbra_deg", 0.53).clamp(0.0, 10.0),
+                blend_intensity: num("blend_intensity", DEFAULT_BLEND_INTENSITY).clamp(0.0, 1.0),
+                multidirectional: lax_bool(params, "multidirectional")
+                    .unwrap_or(DEFAULT_MULTIDIRECTIONAL),
+                minz: num("minz", DEFAULT_SHADED_RELIEF_MINZ),
+                maxz: num("maxz", DEFAULT_SHADED_RELIEF_MAXZ),
+                cast_shadows: lax_bool(params, "cast_shadows").unwrap_or(DEFAULT_CAST_SHADOWS),
+                ambient_svf: num("ambient_svf", DEFAULT_AMBIENT_SVF).clamp(0.0, 1.0),
+                shadow_radius: (num("shadow_radius", f64::from(DEFAULT_SHADOW_RADIUS)) as usize)
+                    .clamp(8, 64),
+                penumbra_deg: num("penumbra_deg", DEFAULT_PENUMBRA_DEG).clamp(0.0, 10.0),
             },
             AlgorithmId::Slope => Self::Slope { buffer: buf(), z: z() },
             AlgorithmId::Aspect => Self::Aspect { buffer: buf(), z: z() },
@@ -180,12 +207,36 @@ impl BandAlgorithm {
                     .ok_or_else(|| format!("unknown curvature kind '{kind_str}'"))?;
                 Self::Curvature { kind, buffer: buf(), z: z() }
             }
-            AlgorithmId::Tri => Self::Tri,
-            AlgorithmId::Roughness => Self::Roughness,
-            AlgorithmId::Tpi => Self::Tpi { radius: (num("radius", 1.0) as usize).clamp(1, 32) },
+            AlgorithmId::Tri => {
+                if lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
+                    Self::TriNormalized
+                } else {
+                    Self::Tri
+                }
+            }
+            AlgorithmId::Roughness => {
+                if lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
+                    Self::RoughnessNormalized
+                } else {
+                    Self::Roughness
+                }
+            }
+            AlgorithmId::Tpi => {
+                let radius = (num("radius", f64::from(DEFAULT_TPI_RADIUS)) as usize).clamp(1, 32);
+                let radius_m = lax_number(params, "radius_m")
+                    .filter(|rm| rm.is_finite() && (1.0..=100_000.0).contains(rm))
+                    .map(|rm| rm as f32);
+                let normalize = lax_bool(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE);
+                if normalize || radius_m.is_some() {
+                    Self::TpiScaled { radius, radius_m, normalize }
+                } else {
+                    Self::Tpi { radius }
+                }
+            }
             AlgorithmId::Svf => Self::Svf {
-                radius: (num("radius", 32.0) as usize).clamp(8, 64),
-                directions: (num("directions", 8.0) as usize).clamp(4, 32),
+                radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize).clamp(8, 64),
+                directions: (num("directions", f64::from(DEFAULT_DIRECTIONS)) as usize)
+                    .clamp(4, 32),
                 z: z(),
             },
             AlgorithmId::Openness => {
@@ -194,26 +245,28 @@ impl BandAlgorithm {
                     .ok_or_else(|| format!("unknown openness kind '{kind_str}'"))?;
                 Self::Openness {
                     kind,
-                    radius: (num("radius", 32.0) as usize).clamp(8, 64),
-                    directions: (num("directions", 8.0) as usize).clamp(4, 32),
+                    radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize)
+                        .clamp(8, 64),
+                    directions: (num("directions", f64::from(DEFAULT_DIRECTIONS)) as usize)
+                        .clamp(4, 32),
                     z: z(),
                 }
             }
             AlgorithmId::Shadows => Self::Shadows {
-                azimuth: num("azimuth", 315.0),
+                azimuth: num("azimuth", DEFAULT_AZIMUTH_DEG),
                 altitude: lax_number(params, "altitude")
                     .or_else(|| lax_number(params, "angle_altitude"))
-                    .unwrap_or(25.0)
+                    .unwrap_or(DEFAULT_SHADOWS_ALTITUDE_DEG)
                     .clamp(0.0, 90.0),
-                radius: (num("radius", 32.0) as usize).clamp(8, 64),
+                radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize).clamp(8, 64),
                 z: z(),
-                penumbra_deg: num("penumbra_deg", 0.53).clamp(0.0, 10.0),
+                penumbra_deg: num("penumbra_deg", DEFAULT_PENUMBRA_DEG).clamp(0.0, 10.0),
             },
             AlgorithmId::Contours => {
-                let increment = num("increment", 35.0);
-                let thickness = num("thickness", 1.0);
-                let minz = num("minz", -12000.0);
-                let maxz = num("maxz", 8000.0);
+                let increment = num("increment", DEFAULT_CONTOUR_INCREMENT);
+                let thickness = num("thickness", f64::from(DEFAULT_CONTOUR_THICKNESS));
+                let minz = num("minz", DEFAULT_CONTOUR_MINZ);
+                let maxz = num("maxz", DEFAULT_CONTOUR_MAXZ);
                 if !increment.is_finite() || increment < 0.0 {
                     return Err(format!("invalid contour increment '{increment}': must be finite and >= 0"));
                 }
@@ -247,9 +300,9 @@ impl BandAlgorithm {
             }
             AlgorithmId::NormalizedIndex => return Ok(None),
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                let window = num("window", 7.0).clamp(3.0, 15.0) as u8;
-                let looks = num("looks", 1.0).max(0.25) as f32;
-                let to_db = lax_bool(params, "to_db").unwrap_or(false);
+                let window = num("window", f64::from(DEFAULT_SPECKLE_WINDOW)).clamp(3.0, 15.0) as u8;
+                let looks = num("looks", DEFAULT_SPECKLE_LOOKS).max(0.25) as f32;
+                let to_db = lax_bool(params, "to_db").unwrap_or(DEFAULT_SPECKLE_TO_DB);
                 let alg = def
                     .id
                     .to_speckle_algorithm(window, looks, to_db)
@@ -289,7 +342,9 @@ impl BandAlgorithm {
             self,
             Self::Hillshade { .. } | Self::MultidirectionalHillshade { .. } | Self::ShadedRelief { .. }
                 | Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. }
-                | Self::Tri | Self::Roughness | Self::Tpi { .. }
+                | Self::Tri | Self::TriNormalized
+                | Self::Roughness | Self::RoughnessNormalized
+                | Self::Tpi { .. } | Self::TpiScaled { .. }
                 | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. }
                 | Self::Speckle(_) | Self::Pansharpen { method: PansharpenMethod::Hpm, .. }
         )
@@ -297,8 +352,16 @@ impl BandAlgorithm {
 
     /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
     pub fn uses_ground_meters(&self) -> bool {
-        matches!(self, Self::Curvature { .. } | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. })
-            || matches!(self, Self::ShadedRelief { cast_shadows, ambient_svf, .. } if *cast_shadows || *ambient_svf > 0.0)
+        matches!(
+            self,
+            Self::Curvature { .. }
+                | Self::TriNormalized
+                | Self::RoughnessNormalized
+                | Self::TpiScaled { .. }
+                | Self::Svf { .. }
+                | Self::Openness { .. }
+                | Self::Shadows { .. }
+        ) || matches!(self, Self::ShadedRelief { cast_shadows, ambient_svf, .. } if *cast_shadows || *ambient_svf > 0.0)
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
@@ -306,7 +369,9 @@ impl BandAlgorithm {
         matches!(
             self,
             Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. }
-                | Self::Tri | Self::Roughness | Self::Tpi { .. }
+                | Self::Tri | Self::TriNormalized
+                | Self::Roughness | Self::RoughnessNormalized
+                | Self::Tpi { .. } | Self::TpiScaled { .. }
                 | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } | Self::Speckle(_)
         )
     }

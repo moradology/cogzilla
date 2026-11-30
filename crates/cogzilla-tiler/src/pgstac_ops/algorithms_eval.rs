@@ -64,13 +64,23 @@ impl BandAlgorithm {
                 }
                 one((0..len).map(|i| if whole { luma(i).trunc() } else { luma(i) }).collect(), "grayscale")
             }
-            Self::Bitonal => {
+            Self::Bitonal | Self::BitonalThreshold { .. } => {
+                let threshold = match self {
+                    Self::BitonalThreshold { threshold } => *threshold,
+                    _ => crate::algorithms::DEFAULT_BITONAL_THRESHOLD,
+                };
                 let source: Vec<f64> = match n {
-                    3 => (0..len).map(luma).collect(),
                     1 => bands[0].clone(),
+                    3.. => (0..len).map(luma).collect(),
                     _ => return Err(format!("Cannot apply `bitonal` algorithm on image with {n} bands.")),
                 };
-                one(source.into_iter().map(|v| if v.is_nan() { v } else if v > 127.0 { 255.0 } else { 0.0 }).collect(), "bitonal")
+                one(
+                    source
+                        .into_iter()
+                        .map(|v| if v.is_nan() { v } else if v > threshold { 255.0 } else { 0.0 })
+                        .collect(),
+                    "bitonal",
+                )
             }
             Self::Cast | Self::Ceil | Self::Floor => {
                 let round = |v: f64| match self {
@@ -87,7 +97,7 @@ impl BandAlgorithm {
                     data.iter().map(|d| byte(d % 256.0)).collect(),
                     data.iter().map(|d| byte((d * 256.0) % 256.0)).collect(),
                 ];
-                Ok((planes, rgb_names("terranium_r", "terranium_g", "terranium_b")))
+                Ok((planes, rgb_names("terrarium_r", "terrarium_g", "terrarium_b")))
             }
             Self::TerrainRgb { interval, baseval } => {
                 let data: Vec<f64> = bands[0].iter().map(|v| ((v - baseval) / interval).round_ties_even()).collect();
@@ -204,7 +214,7 @@ impl BandAlgorithm {
                 let slope = down
                     .iter()
                     .zip(&across)
-                    .map(|(x, y)| {
+                    .map(|(y, x)| {
                         let (dx, dy) = (x * z / pixel.0, y * z / pixel.1);
                         f64::from((dx * dx + dy * dy).sqrt().atan().to_degrees() as f32)
                     })
@@ -233,17 +243,51 @@ impl BandAlgorithm {
                 let alg = cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 };
                 one(crop(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, alg), width, height, *buffer), "curvature")
             }
-            Self::Tri | Self::Roughness | Self::Tpi { radius: 1 } => {
+            Self::Tri | Self::TriNormalized | Self::Roughness | Self::RoughnessNormalized => {
+                let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
+                let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
                 let (alg, label) = match self {
                     Self::Tri => (cogzilla_raster::DemAlgorithm::Tri { normalize: false }, "tri"),
+                    Self::TriNormalized => (cogzilla_raster::DemAlgorithm::Tri { normalize: true }, "tri"),
                     Self::Roughness => (cogzilla_raster::DemAlgorithm::Roughness { normalize: false }, "roughness"),
-                    _ => (cogzilla_raster::DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, "tpi"),
+                    Self::RoughnessNormalized => {
+                        (cogzilla_raster::DemAlgorithm::Roughness { normalize: true }, "roughness")
+                    }
+                    _ => unreachable!(),
                 };
-                one(eval_dem_3x3_f64(&bands[0], width, height, 1.0, 1.0, alg), label)
+                one(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, alg), label)
             }
-            Self::Tpi { radius } => {
-                let padded = pad_f64_to_f32(&bands[0], width, height, *radius);
-                one(f32_plane_to_f64(cogzilla_kernel::eval_tpi_windowed(&padded, width, height, *radius)), "tpi")
+            Self::Tpi { radius } | Self::TpiScaled { radius, .. } => {
+                let (radius_m, normalize) = match self {
+                    Self::TpiScaled { radius_m, normalize, .. } => (*radius_m, *normalize),
+                    _ => (None, false),
+                };
+                let px_size = 0.5 * (pixel.0.abs() + pixel.1.abs());
+                let resolved = cogzilla_raster::DemAlgorithm::Tpi {
+                    radius: (*radius).clamp(1, 32) as u8,
+                    radius_m,
+                    normalize,
+                }
+                .resolve_for_pixel_size(px_size);
+                let resolved_r = match resolved {
+                    cogzilla_raster::DemAlgorithm::Tpi { radius, .. } => usize::from(radius),
+                    _ => 1,
+                };
+                if resolved_r <= 1 {
+                    let inv_dx = (1.0 / pixel.0.abs().max(1e-9)) as f32;
+                    let inv_dy = (1.0 / pixel.1.abs().max(1e-9)) as f32;
+                    one(eval_dem_3x3_f64(&bands[0], width, height, inv_dx, inv_dy, resolved), "tpi")
+                } else {
+                    let padded = pad_f64_to_f32(&bands[0], width, height, resolved_r);
+                    let mut plane = cogzilla_kernel::eval_tpi_windowed(&padded, width, height, resolved_r);
+                    if normalize {
+                        let inv_r = 1.0 / ((resolved_r as f32) * (px_size.max(1e-9) as f32));
+                        for v in &mut plane {
+                            *v *= inv_r;
+                        }
+                    }
+                    one(f32_plane_to_f64(plane), "tpi")
+                }
             }
             Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } => {
                 let (r, alg, label) = match self {
@@ -479,5 +523,127 @@ mod tests {
         assert!(BandAlgorithm::from_checked_params(def, inv.as_object().unwrap()).is_err());
         let nan = serde_json::json!({"minz": "NaN", "maxz": 100});
         assert!(BandAlgorithm::from_checked_params(def, nan.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn slope_and_aspect_pair_non_square_pixel_axes_correctly_919() {
+        // Pure X-ramp (dz/dcol = 10, dz/drow = 0) with non-square pixel (dx = 2.0, dy = 10.0).
+        // True dz/dx = 10 / 2 = 5.0 -> slope = atan(5.0) ~= 78.69 deg, aspect = 270 deg (West).
+        let x_ramp = vec![
+            0.0, 10.0, 20.0,
+            0.0, 10.0, 20.0,
+            0.0, 10.0, 20.0,
+        ];
+        let (sx, _) = BandAlgorithm::Slope { buffer: 0, z: 1.0 }
+            .apply(vec![x_ramp.clone()], false, 3, (2.0, 10.0))
+            .unwrap();
+        let (ax, _) = BandAlgorithm::Aspect { buffer: 0, z: 1.0 }
+            .apply(vec![x_ramp], false, 3, (2.0, 10.0))
+            .unwrap();
+        let kernel_sx = cogzilla_kernel::eval_dem_stencil(
+            cogzilla_kernel::DemStencil3x3::cross(10.0, 0.0, 10.0, 20.0, 10.0),
+            0.5,
+            0.1,
+            cogzilla_kernel::DemAlgorithm::Slope { z_factor: 1.0 },
+        );
+        assert!(
+            (sx[0][4] - f64::from(kernel_sx)).abs() < 1e-4,
+            "X-ramp non-square slope mismatch: got {}, expected {}",
+            sx[0][4],
+            kernel_sx
+        );
+        assert!((ax[0][4] - 270.0).abs() < 1e-4, "X-ramp aspect got {}", ax[0][4]);
+
+        // Pure Y-ramp (dz/dcol = 0, dz/drow = 10) with non-square pixel (dx = 2.0, dy = 10.0).
+        // True dz/dy = 10 / 10 = 1.0 -> slope = atan(1.0) = 45.0 deg, aspect = 0 deg (North).
+        let y_ramp = vec![
+            0.0, 0.0, 0.0,
+            10.0, 10.0, 10.0,
+            20.0, 20.0, 20.0,
+        ];
+        let (sy, _) = BandAlgorithm::Slope { buffer: 0, z: 1.0 }
+            .apply(vec![y_ramp.clone()], false, 3, (2.0, 10.0))
+            .unwrap();
+        let (ay, _) = BandAlgorithm::Aspect { buffer: 0, z: 1.0 }
+            .apply(vec![y_ramp], false, 3, (2.0, 10.0))
+            .unwrap();
+        assert!((sy[0][4] - 45.0).abs() < 1e-4, "Y-ramp non-square slope got {}", sy[0][4]);
+        assert!(ay[0][4].abs() < 1e-4, "Y-ramp aspect got {}", ay[0][4]);
+    }
+
+    #[test]
+    fn bitonal_honors_custom_threshold_and_first_3_of_n_bands_919() {
+        let def = crate::algorithms::lookup_algorithm("bitonal").unwrap();
+        let custom = serde_json::json!({"threshold": 10.0});
+        let alg = BandAlgorithm::from_checked_params(def, custom.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(alg, BandAlgorithm::BitonalThreshold { threshold: 10.0 });
+
+        // 1 band with custom threshold (strict >)
+        let (out, names) = alg.apply(vec![vec![9.9, 10.0, 10.1, f64::NAN]], false, 4, (1.0, 1.0)).unwrap();
+        assert_eq!(names, ["bitonal"]);
+        assert_eq!(out[0][..3], [0.0, 0.0, 255.0]);
+        assert!(out[0][3].is_nan());
+
+        // 4 bands (RGBA) -> uses first 3 bands luma, ignoring band 4
+        let (out4, _) = alg
+            .apply(
+                vec![vec![5.0, 20.0], vec![5.0, 20.0], vec![5.0, 20.0], vec![999.0, 0.0]],
+                false,
+                2,
+                (1.0, 1.0),
+            )
+            .unwrap();
+        assert_eq!(out4[0], [0.0, 255.0]);
+
+        // 2 bands -> error
+        assert!(alg.apply(vec![vec![1.0], vec![2.0]], false, 1, (1.0, 1.0)).is_err());
+    }
+
+    #[test]
+    fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
+        let spike = vec![10.0, 12.0, 14.0, 8.0, 25.0, 11.0, 6.0, 9.0, 15.0];
+        let pixel = (10.0, 10.0);
+
+        let tri_def = crate::algorithms::lookup_algorithm("tri").unwrap();
+        let norm_json = serde_json::json!({"normalize": true});
+        let tri_norm = BandAlgorithm::from_checked_params(tri_def, norm_json.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        let (tri_raw, _) = BandAlgorithm::Tri.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+        let (tri_n, _) = tri_norm.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+        assert!((tri_n[0][4] - tri_raw[0][4] / 10.0).abs() < 1e-5);
+
+        let rough_def = crate::algorithms::lookup_algorithm("roughness").unwrap();
+        let rough_norm = BandAlgorithm::from_checked_params(rough_def, norm_json.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        let (r_raw, _) = BandAlgorithm::Roughness.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+        let (r_n, _) = rough_norm.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+        assert!((r_n[0][4] - r_raw[0][4] / 10.0).abs() < 1e-5);
+
+        let tpi_def = crate::algorithms::lookup_algorithm("tpi").unwrap();
+        let tpi_norm = BandAlgorithm::from_checked_params(tpi_def, norm_json.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        let (t_raw, _) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+        let (t_n, _) = tpi_norm.apply(vec![spike], false, 3, pixel).unwrap();
+        assert!((t_n[0][4] - t_raw[0][4] / 10.0).abs() < 1e-5);
+
+        // Multi-scale TPI with radius_m and normalize
+        let grid_5x5: Vec<f64> = (0..25).map(|i| if i == 12 { 50.0 } else { 10.0 }).collect();
+        let tpi_rm_json = serde_json::json!({"radius_m": 20.0, "normalize": true});
+        let tpi_rm = BandAlgorithm::from_checked_params(tpi_def, tpi_rm_json.as_object().unwrap())
+            .unwrap()
+            .unwrap();
+        let (t_ms_raw, _) = BandAlgorithm::Tpi { radius: 2 }.apply(vec![grid_5x5.clone()], false, 5, pixel).unwrap();
+        let (t_ms_norm, _) = tpi_rm.apply(vec![grid_5x5], false, 5, pixel).unwrap();
+        // radius_m = 20m at dx = 10m -> resolved radius = 2, normalized by (2 * 10) = 20.0
+        assert!((t_ms_norm[0][12] - t_ms_raw[0][12] / 20.0).abs() < 1e-5);
+
+        // Terrarium band descriptions spelling fix
+        let (_, terr_names) = BandAlgorithm::Terrarium.apply(vec![vec![100.0]], false, 1, (1.0, 1.0)).unwrap();
+        assert_eq!(terr_names, ["terrarium_r", "terrarium_g", "terrarium_b"]);
     }
 }

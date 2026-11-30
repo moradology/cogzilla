@@ -58,6 +58,7 @@ fn parse_u8_range(v: &str, lo: i64, hi: i64, err: &str, bad: &mut impl FnMut(&st
 }
 
 fn new_parsed_query() -> ParsedQuery {
+    let dem = cogzilla_tiler::algorithms::DemParams::default();
     ParsedQuery {
         urls: vec![], assets: vec![], asset_bidx: vec![], asset_exprs: vec![],
         asset_entries: vec![], asset_bidx_by_name: vec![], asset_math_stages: None,
@@ -73,14 +74,19 @@ fn new_parsed_query() -> ParsedQuery {
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,
         bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, minzoom: None,
-        maxzoom: None, tile_format: None, tile_scale: None, algorithm: None, azimuth: 315.0,
-        azimuth_param: None, altitude: None, z_factor: 1.0, blend_intensity: 0.6,
-        multidirectional: false, curvature_kind: cogzilla_raster::CurvatureKind::Mean,
-        openness_kind: cogzilla_raster::OpennessKind::Positive, radius: None, tpi_radius_m: None,
-        dem_normalize: false, directions: 8, penumbra_deg: 0.53, cast_shadows: false,
-        ambient_svf: 0.0, shadow_radius: 32, threshold: 127.0, contour_increment: 35.0,
-        contour_thickness: 1, contour_minz: -12000.0, contour_maxz: 8000.0, minz_opt: None,
-        maxz_opt: None, speckle_window: 7, speckle_looks: 1.0, speckle_to_db: false,
+        maxzoom: None, tile_format: None, tile_scale: None, algorithm: None, azimuth: dem.azimuth,
+        azimuth_param: dem.azimuth_param, altitude: dem.altitude, z_factor: dem.z_factor,
+        blend_intensity: dem.blend_intensity, multidirectional: dem.multidirectional,
+        curvature_kind: dem.curvature_kind, openness_kind: dem.openness_kind, radius: dem.radius,
+        tpi_radius_m: dem.tpi_radius_m, dem_normalize: dem.dem_normalize,
+        directions: dem.directions, penumbra_deg: dem.penumbra_deg, cast_shadows: dem.cast_shadows,
+        ambient_svf: dem.ambient_svf, shadow_radius: dem.shadow_radius,
+        threshold: cogzilla_tiler::algorithms::DEFAULT_BITONAL_THRESHOLD as f32,
+        contour_increment: dem.contour_increment, contour_thickness: dem.contour_thickness,
+        contour_minz: dem.contour_minz, contour_maxz: dem.contour_maxz, minz_opt: dem.minz_opt,
+        maxz_opt: dem.maxz_opt, speckle_window: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_WINDOW,
+        speckle_looks: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_LOOKS as f32,
+        speckle_to_db: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_TO_DB,
         complex_mode: None, complex_mode_error: None, contour_increment_f64: None,
         contour_minz_f64: None, contour_maxz_f64: None, cast_dtype: None, algorithm_params: None,
         algorithm_error: None, algorithm_params_unread: None, colormap_explicit: false,
