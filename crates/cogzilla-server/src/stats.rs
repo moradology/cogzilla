@@ -1,7 +1,6 @@
 //! Server stats entrypoints & re-exports delegating to [`cogzilla_tiler`] and [`cogzilla_zonal`].
 
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::ResampleMode;
 
 pub use cogzilla_tiler::algorithms::{
     SUPPORTED_ALGORITHMS, get_algorithm_json, is_supported_algorithm, list_algorithms_json,
@@ -23,7 +22,7 @@ use crate::engine::{EngineError, TileEngine};
 pub mod auto_rescale;
 pub use self::auto_rescale::AutoRescaleCache;
 
-/// TiTiler-compatible `/cog/point/{lon},{lat}` exact point query (delegates to shared Morton-ordered `cogzilla_tiler::point_batch`).
+/// TiTiler-compatible `/cog/point/{lon},{lat}` exact point query.
 pub async fn query_point(
     engine: &TileEngine,
     cog: &OpenedCog,
@@ -32,16 +31,16 @@ pub async fn query_point(
     unscale: bool,
     nodata_override: Option<f32>,
 ) -> Result<serde_json::Value, EngineError> {
-    query_point_with_ortho(
-        engine,
+    cogzilla_tiler::server_core::point::query_point(
+        &engine.tiler,
         cog,
         lon,
         lat,
         unscale,
         nodata_override,
-        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
+    .map_err(Into::into)
 }
 
 /// [`query_point`] with explicit RPC00B height / DEM orthorectification options.
@@ -54,38 +53,15 @@ pub async fn query_point_with_ortho(
     nodata_override: Option<f32>,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
-    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-        return Err(EngineError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    };
-    let sampled = cogzilla_tiler::point_batch::sample_cog_points_at_ifd_with_ortho(
+    cogzilla_tiler::server_core::point::query_point_with_ortho(
         &engine.tiler,
         cog,
-        0,
-        &[(norm_lon, lat)],
-        None,
-        ResampleMode::Nearest,
+        lon,
+        lat,
         unscale,
         nodata_override,
-        0,
         ortho,
     )
-    .await?;
-    if sampled.blocks_fetched == 0 {
-        return Err(EngineError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    }
-    let values = sampled
-        .values_as_json_rows()
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    Ok(serde_json::json!({
-        "coordinates": [lon, lat],
-        "values": values,
-        "band_names": sampled.band_names,
-        "band_descriptions": sampled.band_descriptions,
-    }))
+    .await
+    .map_err(Into::into)
 }

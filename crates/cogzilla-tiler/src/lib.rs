@@ -40,6 +40,7 @@ pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
 pub mod reader;
+pub mod server_core;
 pub mod stac;
 pub mod statistics;
 pub mod sync_map;

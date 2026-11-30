@@ -3,7 +3,6 @@
 use cogzilla_kernel::ResampleMode;
 
 pub(super) use cogzilla_tiler::array_type::ArrayRule;
-pub(crate) use cogzilla_tiler::array_type::{astype, cast_type, wider_type};
 
 use super::ParsedQuery;
 

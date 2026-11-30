@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat,
-    ResampleMode, SpectralExpr,
+    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
 };
 #[cfg(test)]
 use cogzilla_kernel::DemAlgorithm;
@@ -18,7 +17,6 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 
-pub(crate) mod algorithm_math;
 mod analytics;
 mod cog;
 mod contours;
@@ -54,7 +52,7 @@ mod statistics;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(feature = "pgstac")]
-mod zonal;
+use cogzilla_tiler::zonal_grid as zonal;
 
 use query::{ParsedQuery, RescaleSpec, parse_bool_encoded as parse_bool_param};
 #[cfg(test)]
@@ -191,12 +189,11 @@ pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub(crate) use self::geo::parse_coord_crs_with_epsg;
 use self::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
-    dataset_native_crs_and_bounds_with_ortho, native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64,
-    normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
-    wgs84_bboxes_intersect,
+    dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
+    tile_intersects_cog_with_ortho, wgs84_bboxes_intersect,
 };
 #[cfg(test)]
-use self::geo::cog_standard_epsg;
+use self::geo::{cog_standard_epsg, native_bbox_dims_in_crs};
 use self::wms::handle_cog_wms;
 #[cfg(test)]
 use self::wms::{build_wms_capabilities, parse_wms_format};
@@ -210,9 +207,7 @@ use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
     list_colormaps_json, list_tms_json,
 };
-use cogzilla_kernel::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-};
+use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use cogzilla_tiler::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 use cogzilla_tiler::bbox::{
     render_crs_bbox, render_crs_bbox_with_ortho, render_mercator_bbox,
@@ -262,7 +257,7 @@ pub(crate) use self::responses::HttpErrorClass;
 use self::responses::*;
 pub(crate) use self::parsing::query_key;
 pub(crate) use self::format::target_grid_cog;
-pub(crate) use self::band_request::{algorithm_over_expression, default_rescale_for_dtype};
+pub(crate) use self::band_request::to_auto_channel_query;
 
 #[cfg(test)]
 mod tests;
