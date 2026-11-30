@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use cogzilla_io::zones::{ZoneFeature, ZoneGeometry, ZoneValue};
+use cogzilla_io::zones::{
+    ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features,
+};
 use cogzilla_io::{ByteStore, wkb_to_zone_geometry};
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::{
@@ -224,153 +226,11 @@ impl PyTable {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GeoJSON -> ZoneFeature conversion
-// ---------------------------------------------------------------------------
-
-fn json_to_zone_value(val: &serde_json::Value) -> ZoneValue {
-    match val {
-        serde_json::Value::Null => ZoneValue::Null,
-        serde_json::Value::Bool(b) => ZoneValue::Bool(*b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ZoneValue::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                ZoneValue::UInt(u)
-            } else if let Some(f) = n.as_f64() {
-                ZoneValue::Float(f)
-            } else {
-                ZoneValue::Null
-            }
-        }
-        serde_json::Value::String(s) => ZoneValue::String(s.clone()),
-        other => ZoneValue::String(other.to_string()),
-    }
-}
-
-fn parse_xy_pair(v: &serde_json::Value) -> Option<[f64; 2]> {
-    let arr = v.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-    Some([arr[0].as_f64()?, arr[1].as_f64()?])
-}
-
-fn parse_ring(v: &serde_json::Value) -> Vec<[f64; 2]> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(parse_xy_pair).collect())
-        .unwrap_or_default()
-}
-
-fn parse_polygon_rings(v: &serde_json::Value) -> Vec<Vec<[f64; 2]>> {
-    v.as_array()
-        .map(|a| a.iter().map(parse_ring).collect())
-        .unwrap_or_default()
-}
-
-fn json_to_zone_geometry(geom: &serde_json::Value) -> ZoneGeometry {
-    let Some(obj) = geom.as_object() else {
-        return ZoneGeometry::Null;
-    };
-    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let coords = obj.get("coordinates");
-    match gtype {
-        "Point" => coords
-            .and_then(parse_xy_pair)
-            .map(ZoneGeometry::Point)
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPoint" => coords
-            .map(|c| ZoneGeometry::MultiPoint(parse_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "LineString" => coords
-            .map(|c| ZoneGeometry::LineString(parse_ring(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiLineString" => coords
-            .map(|c| ZoneGeometry::MultiLineString(parse_polygon_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "Polygon" => coords
-            .map(|c| ZoneGeometry::Polygon(parse_polygon_rings(c)))
-            .unwrap_or(ZoneGeometry::Null),
-        "MultiPolygon" => coords
-            .and_then(|c| c.as_array())
-            .map(|polys| {
-                ZoneGeometry::MultiPolygon(polys.iter().map(parse_polygon_rings).collect())
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        "GeometryCollection" => obj
-            .get("geometries")
-            .and_then(|g| g.as_array())
-            .map(|geoms| {
-                ZoneGeometry::GeometryCollection(geoms.iter().map(json_to_zone_geometry).collect())
-            })
-            .unwrap_or(ZoneGeometry::Null),
-        _ => ZoneGeometry::Null,
-    }
-}
-
-fn geojson_value_to_zone_features(
+fn geojson_value_to_zone_features_with_crs(
     val: &serde_json::Value,
 ) -> Result<(Vec<ZoneFeature>, Option<CrsModel>), String> {
     let crs = extract_geojson_crs(val).map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    match val.get("type").and_then(|v| v.as_str()) {
-        Some("FeatureCollection") => {
-            let feats = val
-                .get("features")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| "FeatureCollection missing 'features' array".to_string())?;
-            for (idx, f) in feats.iter().enumerate() {
-                let geom = f
-                    .get("geometry")
-                    .map(json_to_zone_geometry)
-                    .unwrap_or(ZoneGeometry::Null);
-                let mut props = BTreeMap::new();
-                if let Some(map) = f.get("properties").and_then(|p| p.as_object()) {
-                    for (k, v) in map {
-                        props.insert(k.clone(), json_to_zone_value(v));
-                    }
-                }
-                let id = f
-                    .get("id")
-                    .map(json_to_zone_value)
-                    .or(Some(ZoneValue::UInt(idx as u64)));
-                out.push(ZoneFeature {
-                    id,
-                    geometry: geom,
-                    properties: props,
-                    srid: None,
-                });
-            }
-        }
-        Some("Feature") => {
-            let geom = val
-                .get("geometry")
-                .map(json_to_zone_geometry)
-                .unwrap_or(ZoneGeometry::Null);
-            let mut props = BTreeMap::new();
-            if let Some(map) = val.get("properties").and_then(|p| p.as_object()) {
-                for (k, v) in map {
-                    props.insert(k.clone(), json_to_zone_value(v));
-                }
-            }
-            let id = val.get("id").map(json_to_zone_value);
-            out.push(ZoneFeature {
-                id,
-                geometry: geom,
-                properties: props,
-                srid: None,
-            });
-        }
-        Some(_) => {
-            out.push(ZoneFeature {
-                id: None,
-                geometry: json_to_zone_geometry(val),
-                properties: BTreeMap::new(),
-                srid: None,
-            });
-        }
-        None => return Err("GeoJSON object missing 'type' field".to_string()),
-    }
+    let out = geojson_value_to_zone_features(val).map_err(|e| e.to_string())?;
     Ok((out, crs))
 }
 
@@ -440,7 +300,7 @@ pub fn burn_zones(
             if trimmed.starts_with('{') {
                 let val: serde_json::Value = serde_json::from_str(trimmed)
                     .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON string: {e}")))?;
-                geojson_value_to_zone_features(&val).map_err(PyValueError::new_err)?
+                geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
             } else {
                 let context = resolve_context(ctx)?;
                 let tiler = context.tiler().map_err(PyValueError::new_err)?;
@@ -455,7 +315,7 @@ pub fn burn_zones(
                     )?;
                     let val: serde_json::Value = serde_json::from_slice(&raw)
                         .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON file: {e}")))?;
-                    geojson_value_to_zone_features(&val).map_err(PyValueError::new_err)?
+                    geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
                 } else {
                     let uri = trimmed.to_string();
                     let cols = attribute.clone().map(|a| vec![a]);
@@ -485,10 +345,10 @@ pub fn burn_zones(
         } else if let Ok(raw_bytes) = zones.extract::<Vec<u8>>() {
             let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
                 .map_err(|e| PyValueError::new_err(format!("invalid GeoJSON bytes: {e}")))?;
-            geojson_value_to_zone_features(&val).map_err(PyValueError::new_err)?
+            geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
         } else {
             let val = py_to_json(py, zones)?;
-            geojson_value_to_zone_features(&val).map_err(PyValueError::new_err)?
+            geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
         };
 
     let src_crs = explicit_crs
