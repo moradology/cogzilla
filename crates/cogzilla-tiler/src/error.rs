@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
+use cogzilla_zarr::ZarrError;
 use thiserror::Error;
 
 /// Unified error type for `cogzilla-tiler` dataset reads, tile renders, and analytics.
@@ -12,6 +15,8 @@ pub enum TilerError {
     Proj(#[from] ProjError),
     #[error("TMS / GeoBox error: {0}")]
     Tms(#[from] TmsError),
+    #[error("Zarr error: {0}")]
+    Zarr(#[from] ZarrError),
     #[error("invalid request: {0}")]
     BadRequest(String),
     #[error("payload too large: {0}")]
@@ -28,6 +33,22 @@ pub enum TilerError {
     NoContent,
     #[error("method not allowed")]
     MethodNotAllowed(&'static str),
+    #[error("{0}")]
+    Shared(Arc<TilerError>),
+}
+
+impl From<cogzilla_catalog::CatalogError> for TilerError {
+    fn from(err: cogzilla_catalog::CatalogError) -> Self {
+        match err {
+            cogzilla_catalog::CatalogError::Io(e) => Self::Io(e),
+            cogzilla_catalog::CatalogError::NotFound(msg) => Self::NotFound(msg),
+            cogzilla_catalog::CatalogError::BadRequest(msg)
+            | cogzilla_catalog::CatalogError::InvalidJson(msg)
+            | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
+            cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
+            cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
+        }
+    }
 }
 
 impl From<cogzilla_zonal::ZonalError> for TilerError {
@@ -46,7 +67,12 @@ impl TilerError {
     /// True when this error must never be swallowed by a per-asset fallback
     /// (e.g. an allowlist / SSRF refusal).
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Io(io) if io.is_fatal())
+        match self {
+            Self::Io(io) => io.is_fatal(),
+            Self::Zarr(ZarrError::UpstreamRefused { .. }) => true,
+            Self::Shared(inner) => inner.is_fatal(),
+            _ => false,
+        }
     }
 }
 

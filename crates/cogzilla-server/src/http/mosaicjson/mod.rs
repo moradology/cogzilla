@@ -61,11 +61,11 @@ impl MosaicEndpoint {
 }
 
 async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_raster::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
-    tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await.map_err(Into::into)
+    tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await
 }
 
 async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_raster::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
-    tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await.map_err(Into::into)
+    tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 
 pub(super) async fn dispatch_geojson_stats<F, Fut>(
@@ -219,5 +219,5 @@ pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_catalog::g
 }
 
 pub(super) async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, EngineError> {
-    resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await.map_err(Into::into)
+    resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }

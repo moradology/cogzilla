@@ -511,7 +511,7 @@ where
     if method == Method::GET && segs.first() == Some(&"algorithms") {
         let res = match segs.as_slice() {
             ["algorithms"] => Ok((Bytes::from(list_algorithms_json(&host).to_string()), "application/json")),
-            ["algorithms", id] => get_algorithm_json(id).map_err(EngineError::from).map(|v| (Bytes::from(v.to_string()), "application/json")),
+            ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
             _ => Err(EngineError::NotFound(path.clone())),
         };
         return Ok(to_http_response(&engine, res, if_none_match.as_deref()));

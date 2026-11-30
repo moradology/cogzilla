@@ -93,7 +93,7 @@ pub(super) async fn render_stac_bbox_opt_with_ortho(
     custom_lut: Option<&CustomColormap>, cf: Option<&ColorFormula>,
     return_mask: bool, unscale: bool, ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
-    tile_helpers::render_stac_bbox_opt_with_ortho(&engine.tiler, cogs, slot_bands, bbox, dst_crs, native_preview, out_w, out_h, poly_mask, bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho).await.map_err(Into::into)
+    tile_helpers::render_stac_bbox_opt_with_ortho(&engine.tiler, cogs, slot_bands, bbox, dst_crs, native_preview, out_w, out_h, poly_mask, bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho).await
 }
 
 pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_proj::CrsModel, u16)> {

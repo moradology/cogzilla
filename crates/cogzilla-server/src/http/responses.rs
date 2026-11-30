@@ -262,6 +262,11 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
         EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        EngineError::Tms(e @ cogzilla_tms::TmsError::UnknownTileMatrixSet(_)) => {
+            json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
+        }
+        EngineError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        EngineError::Zarr(e) => super::zarr::zarr_error_to_response(e),
         EngineError::Io(io_e) => {
             let class = classify_io_error(io_e);
             let status = class.status();

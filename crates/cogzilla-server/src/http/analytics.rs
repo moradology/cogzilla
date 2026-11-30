@@ -27,18 +27,12 @@ use crate::engine::{EngineError, TileEngine};
 use super::mosaicjson::catalog_query_from_pq;
 use super::{ParsedQuery, open_query_urls, prepare_mosaic_pq, stac_entry_options};
 
-pub(super) use cogzilla_tiler::analytics::build_points_response_json;
+pub(super) use cogzilla_tiler::analytics::{
+    apply_batch_expression, build_points_response_json, build_profile_response_json,
+};
 
 pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), EngineError> {
-    tiler_analytics::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points).map_err(Into::into)
-}
-
-pub(super) fn apply_batch_expression(matrix: SampledPointMatrix, expr_raw: Option<&str>) -> Result<SampledPointMatrix, EngineError> {
-    tiler_analytics::apply_batch_expression(matrix, expr_raw).map_err(Into::into)
-}
-
-pub(super) fn build_profile_response_json(prof: &DiscretizedProfile, matrix: &SampledPointMatrix) -> Result<serde_json::Value, EngineError> {
-    tiler_analytics::build_profile_response_json(prof, matrix).map_err(Into::into)
+    tiler_analytics::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
 }
 
 #[inline]
@@ -318,16 +312,6 @@ pub(super) async fn handle_mosaic_catalog_profile(
     json_ok(build_profile_response_json(&prof, &matrix)?)
 }
 
-fn zarr_err_to_tiler_err(err: cogzilla_zarr::ZarrError) -> cogzilla_tiler::TilerError {
-    match super::zarr::zarr_err_to_engine_err(err) {
-        EngineError::Io(e) => cogzilla_tiler::TilerError::Io(e),
-        EngineError::NotFound(m) => cogzilla_tiler::TilerError::NotFound(m),
-        EngineError::NotImplemented(m) => cogzilla_tiler::TilerError::NotImplemented(m),
-        EngineError::BadGateway(m) => cogzilla_tiler::TilerError::BadGateway(m),
-        other => cogzilla_tiler::TilerError::BadRequest(other.to_string()),
-    }
-}
-
 /// Shared Zarr batch point sampler invoked from `zarr::stats` (`POST /zarr/points`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_zarr_points_from_parts(
@@ -339,19 +323,11 @@ pub(super) async fn handle_zarr_points_from_parts(
     sample_zarr_points_json(
         store, array_prefix, meta, x_axis, y_axis, geo, band_idx, coord_crs, resample,
         unscale, nodata, expression, body_bytes, cfg.max_batch_points, cfg.max_batch_blocks,
-        zarr_err_to_tiler_err,
-    ).await.map_err(Into::into)
+        EngineError::from,
+    ).await
 }
 
-/// Discretize Zarr profile query + body and optionally pick multiscale resolution via `avg_step_m`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_zarr_profile(
-    raw_query: &str, parsed_resample: ResampleMode, resample_explicit: bool, coord_crs: Option<&CrsModel>,
-    base_geo: &ZarrGeo, base_w: u32, base_h: u32, body_bytes: &[u8],
-) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), EngineError> {
-    tiler_analytics::prepare_zarr_profile(raw_query, parsed_resample, resample_explicit, coord_crs, base_geo, base_w, base_h, body_bytes)
-        .map_err(Into::into)
-}
+pub(super) use tiler_analytics::prepare_zarr_profile;
 
 /// Complete Zarr profile sampling after `zarr::stats` resolves any multiscale array level.
 #[allow(clippy::too_many_arguments)]
@@ -362,6 +338,6 @@ pub(super) async fn finish_zarr_profile(
 ) -> Result<serde_json::Value, EngineError> {
     finish_zarr_profile_json(
         store, array_prefix, meta, x_axis, y_axis, geo, band_idx, prof, resample, unscale,
-        nodata, expression, crate::config::Config::global().max_batch_blocks, zarr_err_to_tiler_err,
-    ).await.map_err(Into::into)
+        nodata, expression, crate::config::Config::global().max_batch_blocks, EngineError::from,
+    ).await
 }

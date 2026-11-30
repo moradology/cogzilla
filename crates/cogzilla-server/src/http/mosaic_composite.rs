@@ -21,17 +21,17 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
-        |db, st| build_band_request_for_output(pq, db, st, fmt, ct).map_err(crate::stac::engine_err_to_tiler),
+        |db, st| build_band_request_for_output(pq, db, st, fmt, ct),
         |cog, bands, st| geotiff_render_format(fmt, ct, pq, Some(cog), bands, st, false),
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
-        |cog, bands| resolve_custom_lut(pq, cog, bands).map_err(crate::stac::engine_err_to_tiler),
+        |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),
-        |sel, px, bands, lut| paint_selected(sel, px, bands, pq, lut).map_err(crate::stac::engine_err_to_tiler),
+        |sel, px, bands, lut| paint_selected(sel, px, bands, pq, lut),
         |data, f, staged| {
             let gt_opts = if staged { geotiff_stage_options(pq, f, ct, typed) } else { pq.geotiff_write_options() };
             wrap_geotiff_fmt(data, ct, f, out_w.clamp(1, 4096), out_h.clamp(1, 4096), bbox, epsg, pq.return_mask, gt_opts)
         },
-    ).await.map_err(Into::into)
+    ).await
 }
 
 pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
@@ -48,7 +48,7 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     };
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
-        |db, st| build_band_request_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream").map_err(crate::stac::engine_err_to_tiler),
+        |db, st| build_band_request_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
         |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
-    ).await.map_err(Into::into)
+    ).await
 }

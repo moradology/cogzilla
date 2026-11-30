@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::TilerError;
 use cogzilla_tiler::server_core::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -14,14 +13,9 @@ use crate::stats::PolygonMask;
 
 use super::{Resp, RespBody, StreamBody, fc_worker_count};
 
-pub(super) use core_stats::wants_ndjson;
-
-pub(super) fn reject_zones_url_with_body(
-    zones_url: Option<&str>,
-    body: &[u8],
-) -> Result<(), EngineError> {
-    core_stats::reject_zones_url_with_body(zones_url, body).map_err(Into::into)
-}
+pub(super) use core_stats::{
+    intersect_dataset_and_query_bbox, reject_zones_url_with_body, wants_ndjson,
+};
 
 pub(super) fn format_statistics_response(
     geojson: serde_json::Value,
@@ -40,31 +34,6 @@ pub(super) fn format_statistics_response(
         super::attach_x_assets(&mut resp, assets);
     }
     resp
-}
-
-pub(super) fn intersect_dataset_and_query_bbox(
-    dataset_wgs84_bounds: Option<[f64; 4]>,
-    bbox_param: Option<[f64; 4]>,
-    bbox_crs: Option<&CrsModel>,
-) -> Result<Option<[f64; 4]>, EngineError> {
-    core_stats::intersect_dataset_and_query_bbox(dataset_wgs84_bounds, bbox_param, bbox_crs)
-        .map_err(Into::into)
-}
-
-fn engine_err_to_tiler(err: EngineError) -> TilerError {
-    match err {
-        EngineError::Io(e) => TilerError::Io(e),
-        EngineError::Proj(e) => TilerError::Proj(e),
-        EngineError::BadRequest(m) => TilerError::BadRequest(m),
-        EngineError::PayloadTooLarge(m) => TilerError::PayloadTooLarge(m),
-        EngineError::RequestTimeout(m) => TilerError::RequestTimeout(m),
-        EngineError::NotFound(m) => TilerError::NotFound(m),
-        EngineError::NotImplemented(m) => TilerError::NotImplemented(m),
-        EngineError::BadGateway(m) => TilerError::BadGateway(m),
-        EngineError::NoContent => TilerError::NoContent,
-        EngineError::MethodNotAllowed(m) => TilerError::MethodNotAllowed(m),
-        EngineError::Shared(inner) => TilerError::BadGateway(inner.to_string()),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -101,21 +70,15 @@ where
         max_features: super::max_statistics_features(),
         max_workers,
     };
-    let compute = Arc::new(compute);
-    let wrapped_compute = Arc::new(move |mask: Arc<PolygonMask>, bbox: [f64; 4]| {
-        let compute = Arc::clone(&compute);
-        async move { compute(mask, bbox).await.map_err(engine_err_to_tiler) }
-    });
 
     match core_stats::execute_zones_statistics_core(
         source,
         zones_url,
         &stream_opts,
         ndjson,
-        wrapped_compute,
+        Arc::new(compute),
     )
-    .await
-    .map_err(EngineError::from)?
+    .await?
     {
         core_stats::ZonesStatsOutput::NdjsonStream { stream, x_assets } => {
             let mut resp = Response::builder()

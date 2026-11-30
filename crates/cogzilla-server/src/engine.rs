@@ -5,16 +5,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::{CogStore, IoError, OpenedCog};
-use cogzilla_proj::{CrsModel, ProjError};
+use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_proj::CrsModel;
 use cogzilla_tiler::TilerContext;
 use dashmap::DashMap;
-use thiserror::Error;
 
 pub use cogzilla_tiler::cog::{
     BandRequest, EngineStats, TileRequest, block_in_place_if_multithread, draws_one_grey_band,
     format_float_tile, needs_source_unscale, resample_fetch_margin, run_cpu_render,
 };
+pub use cogzilla_tiler::{asset_fetch_error, tolerate_asset_failure};
 
 use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
@@ -24,117 +24,8 @@ pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
 pub(crate) use cogzilla_tiler::multi_cog::cogs_share_base_grid;
 
-#[derive(Debug, Error)]
-pub enum EngineError {
-    #[error("I/O error: {0}")]
-    Io(#[from] IoError),
-    #[error("projection error: {0}")]
-    Proj(#[from] ProjError),
-    #[error("invalid request: {0}")]
-    BadRequest(String),
-    #[error("payload too large: {0}")]
-    PayloadTooLarge(String),
-    #[error("request timeout: {0}")]
-    RequestTimeout(String),
-    #[error("dataset not found: {0}")]
-    NotFound(String),
-    #[error("not implemented: {0}")]
-    NotImplemented(String),
-    #[error("upstream error: {0}")]
-    BadGateway(String),
-    #[error("no content")]
-    NoContent,
-    #[error("method not allowed")]
-    MethodNotAllowed(&'static str),
-    #[error("{0}")]
-    Shared(Arc<EngineError>),
-}
-
-impl From<cogzilla_tiler::TilerError> for EngineError {
-    fn from(err: cogzilla_tiler::TilerError) -> Self {
-        match err {
-            cogzilla_tiler::TilerError::Io(e) => Self::Io(e),
-            cogzilla_tiler::TilerError::Proj(e) => Self::Proj(e),
-            cogzilla_tiler::TilerError::Tms(e) => Self::BadRequest(e.to_string()),
-            cogzilla_tiler::TilerError::BadRequest(m) => Self::BadRequest(m),
-            cogzilla_tiler::TilerError::PayloadTooLarge(m) => Self::PayloadTooLarge(m),
-            cogzilla_tiler::TilerError::RequestTimeout(m) => Self::RequestTimeout(m),
-            cogzilla_tiler::TilerError::NotFound(m) => Self::NotFound(m),
-            cogzilla_tiler::TilerError::NotImplemented(m) => Self::NotImplemented(m),
-            cogzilla_tiler::TilerError::BadGateway(m) => Self::BadGateway(m),
-            cogzilla_tiler::TilerError::NoContent => Self::NoContent,
-            cogzilla_tiler::TilerError::MethodNotAllowed(m) => Self::MethodNotAllowed(m),
-        }
-    }
-}
-
-impl From<cogzilla_catalog::CatalogError> for EngineError {
-    fn from(err: cogzilla_catalog::CatalogError) -> Self {
-        match err {
-            cogzilla_catalog::CatalogError::Io(e) => Self::Io(e),
-            cogzilla_catalog::CatalogError::NotFound(msg) => Self::NotFound(msg),
-            cogzilla_catalog::CatalogError::BadRequest(msg)
-            | cogzilla_catalog::CatalogError::InvalidJson(msg)
-            | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
-            cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
-            cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
-        }
-    }
-}
-
-impl From<cogzilla_zonal::ZonalError> for EngineError {
-    fn from(err: cogzilla_zonal::ZonalError) -> Self {
-        match err {
-            cogzilla_zonal::ZonalError::Io(e) => EngineError::Io(e),
-            cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
-                EngineError::PayloadTooLarge(err.to_string())
-            }
-            other => EngineError::BadRequest(other.to_string()),
-        }
-    }
-}
-
-impl From<cogzilla_tms::TmsError> for EngineError {
-    fn from(err: cogzilla_tms::TmsError) -> Self {
-        match err {
-            cogzilla_tms::TmsError::UnknownTileMatrixSet(id) => {
-                EngineError::NotFound(format!("unknown TileMatrixSet '{id}'"))
-            }
-            cogzilla_tms::TmsError::UnsupportedCrs { epsg, source } => {
-                EngineError::BadRequest(format!("unsupported TMS CRS EPSG:{epsg}: {source}"))
-            }
-            other => EngineError::BadRequest(other.to_string()),
-        }
-    }
-}
-
-/// Map a fetch/I/O error on an asset referenced by a STAC item or MosaicJSON document to
-/// `502 Bad Gateway` naming the asset.
-pub fn asset_fetch_error(asset_uri: &str, err: IoError) -> EngineError {
-    cogzilla_tiler::asset_fetch_error(asset_uri, err).into()
-}
-
-impl EngineError {
-    /// True when this error must never be swallowed by a per-asset fallback
-    /// (e.g. an allowlist / SSRF refusal).
-    pub fn is_fatal(&self) -> bool {
-        match self {
-            Self::Io(io) => io.is_fatal(),
-            Self::Shared(inner) => inner.is_fatal(),
-            _ => false,
-        }
-    }
-}
-
-/// Absorb non-fatal per-asset errors as `Ok(None)` while always propagating fatal errors
-/// (such as [`IoError::Forbidden`] allowlist refusals).
-pub fn tolerate_asset_failure<T>(result: Result<T, EngineError>) -> Result<Option<T>, EngineError> {
-    match result {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_fatal() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
+/// Unified server error type (alias of [`cogzilla_tiler::TilerError`]).
+pub type EngineError = cogzilla_tiler::TilerError;
 
 /// Shared startup configuration for `cogzilla-server` and `cogzilla-lambda`.
 #[derive(Debug, Clone)]
@@ -341,6 +232,6 @@ impl TileEngine {
     }
 
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
-        self.tiler.get_or_build_crs(cog).map_err(Into::into)
+        self.tiler.get_or_build_crs(cog)
     }
 }

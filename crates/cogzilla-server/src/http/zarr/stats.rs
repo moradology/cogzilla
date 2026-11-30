@@ -24,7 +24,7 @@ use super::query::{
 };
 use super::render::{render_zarr_coords_to_bytes, resolve_zarr_auto_rescale};
 use super::routes::json_ok;
-use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches, zarr_err_to_engine_err};
+use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches};
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
     code.map(|c| {
@@ -34,13 +34,6 @@ fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError>
         })
     })
     .transpose()
-}
-
-fn map_analytics_err(e: EngineError) -> ZarrError {
-    match e {
-        EngineError::NotFound(k) => ZarrError::NotFound { key: k },
-        other => ZarrError::InvalidSelection { detail: other.to_string() },
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -76,11 +69,10 @@ struct ZarrMaskRunner {
 impl ZarrMaskRunner {
     async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, EngineError> {
         let sv = self.var.as_selected();
-        compute_zarr_mask_stats(
+        Ok(compute_zarr_mask_stats(
             &self.engine, &self.store, &sv, &self.geo, &self.sel, &mask, &self.q, true,
         )
-        .await
-        .map_err(zarr_err_to_engine_err)
+        .await?)
     }
 }
 
@@ -94,20 +86,13 @@ pub(super) async fn handle_statistics(
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
     super::super::statistics::reject_zones_url_with_body(q.common.zones_url.as_deref(), &body_bytes)?;
 
-    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
         &hierarchy, q.zp.group.as_deref(), q.zp.variable.as_deref(),
     );
-    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.zp.variable.as_deref())
-        .map_err(zarr_err_to_engine_err)?;
-    let group = hierarchy.group(eff_group.as_deref()).map_err(zarr_err_to_engine_err)?;
-    let selection = Arc::new(
-        resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q)
-            .await
-            .map_err(zarr_err_to_engine_err)?,
-    );
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.zp.variable.as_deref())?;
+    let group = hierarchy.group(eff_group.as_deref())?;
+    let selection = Arc::new(resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?);
     let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.clone()))?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
@@ -115,17 +100,15 @@ pub(super) async fn handle_statistics(
             engine.gpu.as_deref(), Some(&engine.stats), server_zarr_caches(), q.url().unwrap_or(""),
             &validator, &store, &sel_var, &selection, q.common.unscale, q.common.nodata, opts,
         )
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+        .await?;
         return Ok(super::super::plain_resp(StatusCode::OK, Bytes::from(body.to_string()), "application/json"));
     }
 
     let geo = resolve_geo_cached(
         q.url(), &validator, &store, &group, eff_group.as_deref(), &sel_var.name, sel_var.meta,
     )
-    .await
-    .map_err(zarr_err_to_engine_err)?;
-    let coord_crs_model = parse_coord_crs_opt(q.coord_crs).map_err(zarr_err_to_engine_err)?;
+    .await?;
+    let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
     if let Some(zones_url) = q.common.zones_url.as_deref() {
         let ds_bounds = geo.wgs84_bounds();
@@ -169,9 +152,7 @@ pub(super) async fn handle_statistics(
     }
 
     let (mask, _) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
-    let stats = compute_zarr_mask_stats(engine, &store, &sel_var, &geo, &selection, &mask, q, false)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let stats = compute_zarr_mask_stats(engine, &store, &sel_var, &geo, &selection, &mask, q, false).await?;
     Ok(super::super::statistics::format_statistics_response(
         wrap_feature_statistics(geojson, stats), q.common.return_geometry, ndjson, None,
     ))
@@ -181,7 +162,7 @@ pub(super) async fn handle_post_points(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
     body: Bytes,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<super::super::Resp, EngineError> {
     let ctx = open_zarr_ctx(io, q, true).await?;
     let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
     let band_idx = match resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, q).await?
@@ -190,7 +171,8 @@ pub(super) async fn handle_post_points(
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/points".into(),
-            });
+            }
+            .into());
         }
     };
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
@@ -199,9 +181,8 @@ pub(super) async fn handle_post_points(
         &ctx.geo, band_idx, coord_crs_model.as_ref(), q.zp.resample, q.common.unscale,
         q.common.nodata, q.common.expr_raw.as_deref(), &body,
     )
-    .await
-    .map_err(map_analytics_err)?;
-    Ok(json_ok(&doc, "application/json"))
+    .await?;
+    Ok(json_ok(&doc, "application/json").map(super::super::RespBody::Full))
 }
 
 pub(super) async fn handle_post_profile(
@@ -209,7 +190,7 @@ pub(super) async fn handle_post_profile(
     q: &ZarrQuery,
     raw_query: &str,
     body: Bytes,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<super::super::Resp, EngineError> {
     let ctx = open_zarr_ctx(io, q, true).await?;
     let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
     let band_idx = match resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, q).await?
@@ -218,7 +199,8 @@ pub(super) async fn handle_post_profile(
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/profile".into(),
-            });
+            }
+            .into());
         }
     };
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
@@ -227,8 +209,7 @@ pub(super) async fn handle_post_profile(
         sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32,
         sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32,
         &body,
-    )
-    .map_err(map_analytics_err)?;
+    )?;
     let target = resolve_zarr_profile_target(
         server_zarr_caches(), q.url(), &ctx.validator, &ctx.store, &ctx.hierarchy,
         q.zp.group.as_deref(), &sel_var, Arc::clone(&ctx.geo), band_idx, &q.zp.sel, q.zp.bidx,
@@ -241,9 +222,8 @@ pub(super) async fn handle_post_profile(
         target.band_idx, &prof, resample, q.common.unscale, q.common.nodata,
         q.common.expr_raw.as_deref(),
     )
-    .await
-    .map_err(map_analytics_err)?;
-    Ok(json_ok(&doc, "application/json"))
+    .await?;
+    Ok(json_ok(&doc, "application/json").map(super::super::RespBody::Full))
 }
 
 pub(super) async fn handle_post_feature(

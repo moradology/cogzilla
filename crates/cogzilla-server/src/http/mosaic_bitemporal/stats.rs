@@ -31,7 +31,7 @@ where
                     &eng.tiler, cat_c.as_ref(), &wins_c, &r_opts, &mask, bbox, pq_c.max_size, pq_c.width, pq_c.height, &opts,
                     |cog| resolve_resample(Some(&eng), &pq_c, Some(cog), 4326),
                     |b, cogs| apply_unscale_cogs(b, cogs, None),
-                ).await.map_err(Into::into)
+                ).await
             }
         })
     };

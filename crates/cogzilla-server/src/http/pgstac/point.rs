@@ -95,7 +95,7 @@ async fn point_values_inner(
         POINT_ITEMS_IN_FLIGHT,
     )
     .await
-    .map_err(|e| engine_error(&e.into()))?;
+    .map_err(|e| engine_error(&e))?;
     if assets.is_empty() {
         return Ok(no_content());
     }

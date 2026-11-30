@@ -10,8 +10,7 @@ pub(super) async fn run_crs_mosaic(
             let full = cog.index.full_res();
             let default_bands = if n_cogs > 1 { n_cogs as u16 } else { full.samples_per_pixel };
             if pq_bands.rescale.len() > 1 && pq_bands.rescale.len() != 3 { pq_bands.rescale.truncate(1); }
-            let bands = build_band_request(&pq_bands, default_bands, full.sample_type)
-                .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
+            let bands = build_band_request(&pq_bands, default_bands, full.sample_type)?;
             Ok((bands.clone(), crate::http::has_embedded_palette(&pq_bands, cog, &bands), crate::http::reads_whole_numbers(pq_bands.unscale, &bands, full.sample_type)))
         },
         apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| apply_unscale_cogs(bands, cogs, None),
@@ -22,7 +21,7 @@ pub(super) async fn run_crs_mosaic(
             _ => ArrayRule::of(pq).and_then(|r| r.kind(raw_reads, expr_override)).unwrap_or(SampleType::Float32),
         },
     };
-    render_crs_bbox_mosaic(&engine.tiler, params, cb).await.map_err(EngineError::from)
+    render_crs_bbox_mosaic(&engine.tiler, params, cb).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -130,7 +129,7 @@ pub(super) async fn part_image_of(
                     asked: format.map(|(f, ct)| (f, if explicit.as_deref() == Some("jpg") { "image/jpg" } else { ct })),
                     jpeg_quality: pq.jpeg_quality, return_mask: pq.return_mask,
                 };
-                return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, resolve_planes_kind(&job)).await.map_err(EngineError::from);
+                return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, resolve_planes_kind(&job)).await;
             }
             let params = CrsMosaicParams {
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,

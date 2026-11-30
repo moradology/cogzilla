@@ -128,12 +128,11 @@ pub(super) async fn tile(
                 planes_wanted, planes_can, planes_preferred, index, geotiff_opts: pq.geotiff_write_options(),
             };
             let cb = WebMercatorTileCallbacks {
-                parse_format: |e: &str| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality).map_err(|err| cogzilla_tiler::TilerError::BadRequest(err.to_string())),
-                numeric_rescales: || pq.numeric_rescales().map_err(|err| cogzilla_tiler::TilerError::BadRequest(err.to_string())),
-                first_numeric_rescale: || pq_ref.first_numeric_rescale().map_err(|err| cogzilla_tiler::TilerError::BadRequest(err.to_string())),
+                parse_format: |e: &str| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality),
+                numeric_rescales: || pq.numeric_rescales(),
+                first_numeric_rescale: || pq_ref.first_numeric_rescale(),
                 build_tile_request: |default_bands, st, first: &Arc<cogzilla_io::OpenedCog>| {
                     build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))
-                        .map_err(|err| cogzilla_tiler::TilerError::BadRequest(err.to_string()))
                 },
                 has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::has_embedded_palette(pq_ref, first, bands),
                 reads_whole_numbers: |bands: &BandRequest, st| crate::http::reads_whole_numbers(pq_ref.unscale, bands, st),
@@ -145,7 +144,7 @@ pub(super) async fn tile(
                 },
                 resolve_planes_kind: |job: &PlanesTile, widest, math| resolve_planes_kind(job)(widest, math),
             };
-            render_web_mercator_mosaic_tile(&engine.tiler, &params, cb).await.map_err(EngineError::from)
+            render_web_mercator_mosaic_tile(&engine.tiler, &params, cb).await
         }).await.map_err(|e| engine_error(&e))?;
         let (west, south, east, north) = tile_bounds_3857(tile);
         Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))

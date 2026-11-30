@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
-
 use crate::engine::EngineError;
 
 use super::server_zarr_caches;
@@ -28,13 +26,6 @@ pub(crate) async fn open_zarr_asset(
         decode_times, cube_vars_hint, require_pinned,
     ))
     .await
-    .map_err(Into::into)
 }
 
-pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
-    cogzilla_tiler::zarr::build_zarr_asset_info_value(z)
-}
-
-pub(crate) fn zarr_zoom_range(tms: &cogzilla_tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
-    cogzilla_tiler::zarr::zarr_zoom_range(tms, z)
-}
+pub(crate) use cogzilla_tiler::zarr::{build_zarr_asset_info_value, zarr_zoom_range};

@@ -27,7 +27,7 @@ use super::query::{
     resolve_zarr_selection, zarr_contour_spec, zarr_render_spec_from_query,
 };
 use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag, json_ok};
-use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches, zarr_err_to_engine_err};
+use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_zarr_auto_rescale(
@@ -190,14 +190,13 @@ pub(super) async fn handle_tile(
         let rendered = engine
             .tile_cache
             .get_or_render(cache_key, || async {
-                let render_spec = zarr_render_spec_from_query(q).map_err(zarr_err_to_engine_err)?;
+                let render_spec = zarr_render_spec_from_query(q)?;
                 let (plane, render_spec, _) = cogzilla_tiler::zarr::render_zarr_rect_scalar_plane(
                     &store, server_zarr_caches(), &sel_var, &geo, &selection, &dst_crs,
                     plan.render_bbox, plan.sample_w, plan.sample_h, &q.to_render_opts(),
                     render_spec, Some(plan.resample), gpu,
                 )
-                .await
-                .map_err(zarr_err_to_engine_err)?;
+                .await?;
                 let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
                 super::super::contours::encode_vector_tile_bytes(&plan, vals, &dst_crs, &out_crs, vfmt)
             })
@@ -216,18 +215,16 @@ pub(super) async fn handle_tile(
             let (q_res, auto_etag) = resolve_zarr_auto_rescale(
                 engine, &store, &hierarchy, &sel_var, &selection, q, &validator,
             )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
+            .await?;
             let opts = q_res.to_render_opts();
-            let spec = zarr_render_spec_from_query(&q_res).map_err(zarr_err_to_engine_err)?;
+            let spec = zarr_render_spec_from_query(&q_res)?;
             let body = render_zarr_tile_raster_bytes(
                 engine.gpu.as_deref(), Some(&engine.stats), server_zarr_caches(),
                 q_res.url().unwrap_or(""), &validator, &store, &sel_var, &geo, &selection,
                 tms_id, tms.epsg, TileCoord { z, x, y }, &dst_crs, tile_bounds, tile_size,
                 out_dim, q_res.common.buffer, &opts, &spec, fmt,
             )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
+            .await?;
             Ok((body, content_type, auto_etag))
         })
         .await;
