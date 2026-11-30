@@ -242,7 +242,7 @@ async fn render_stac_scalar_grid(
             None,
             &[phys_band],
             resample,
-            stac.pq.nodata,
+            None,
             stac.pq.unscale,
             cogzilla_raster::SampleType::Float64,
             false,
