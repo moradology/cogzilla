@@ -10,7 +10,7 @@ use super::rgb::{
     CleanRgbNearestPlan, bilinear_rgb_single_block_row, sample_rgb_bilinear_row_clean,
     sample_rgb_nearest_row_clean,
 };
-use super::single_band::render_single_specialized;
+use super::single_band::{render_single_generic, render_single_specialized};
 use super::*;
 use crate::colormap::nodata_index;
 
@@ -1203,4 +1203,207 @@ mod npy_typed_tests {
         // separable_axes overflow
         assert!(separable_axes(&short_f32, &short_f32, usize::MAX, 2).is_none());
     }
+}
+
+#[test]
+fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
+    // 2x2 grid of 32x32 blocks (stride 32) on a 60x60 IFD (exercising full interior blocks,
+    // cross-block horizontal & vertical seams, and partial right/bottom edge blocks).
+    let (tw, th) = (32u32, 32u32);
+    let (ifd_w, ifd_h) = (60u32, 60u32);
+    let blk_dims = [(32u32, 32u32), (28, 32), (32, 28), (28, 28)];
+
+    let mk_u8 = |nd: Option<u8>| -> [DecodedBand; 4] {
+        std::array::from_fn(|bi| {
+            let (bw, bh) = blk_dims[bi];
+            let mut data = vec![0u8; (tw * th) as usize];
+            for r in 0..bh {
+                for c in 0..bw {
+                    let v = ((bi * 53 + r as usize * 7 + c as usize * 11 + 3) % 256) as u8;
+                    data[(r * tw + c) as usize] = v;
+                }
+            }
+            DecodedBand {
+                width: bw,
+                height: bh,
+                data: BandData::U8 { data: data.into_boxed_slice(), nodata: nd },
+                stats: BlockStats { all_nodata: false, no_nodata: nd.is_none(), min: 0.0, max: 255.0 },
+            }
+        })
+    };
+
+    let mk_u16 = |nd: Option<u16>| -> [DecodedBand; 4] {
+        std::array::from_fn(|bi| {
+            let (bw, bh) = blk_dims[bi];
+            let mut data = vec![0u16; (tw * th) as usize];
+            for r in 0..bh {
+                for c in 0..bw {
+                    let v = ((bi * 997 + r as usize * 37 + c as usize * 71 + 17) % 10000) as u16;
+                    data[(r * tw + c) as usize] = v;
+                }
+            }
+            DecodedBand {
+                width: bw,
+                height: bh,
+                data: BandData::U16 { data: data.into_boxed_slice(), nodata: nd },
+                stats: BlockStats { all_nodata: false, no_nodata: nd.is_none(), min: 0.0, max: 10000.0 },
+            }
+        })
+    };
+
+    // Int16 decoded into BandData::F32 (signed values with optional NaN nodata).
+    let mk_i16 = |with_nan: bool| -> [DecodedBand; 4] {
+        std::array::from_fn(|bi| {
+            let (bw, bh) = blk_dims[bi];
+            let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+            let dst = slab.as_mut_slice();
+            for r in 0..bh {
+                for c in 0..bw {
+                    let raw = (((bi as i32 * 401 + r as i32 * 29 + c as i32 * 43) % 4000) - 2000) as i16;
+                    let v = if with_nan && (r + c + bi as u32).is_multiple_of(19) { f32::NAN } else { raw as f32 };
+                    dst[(r * tw + c) as usize] = v;
+                }
+            }
+            DecodedBand {
+                width: bw,
+                height: bh,
+                data: BandData::F32(slab),
+                stats: BlockStats { all_nodata: false, no_nodata: !with_nan, min: -2000.0, max: 2000.0 },
+            }
+        })
+    };
+
+    let mk_f32 = |with_nan: bool| -> [DecodedBand; 4] {
+        std::array::from_fn(|bi| {
+            let (bw, bh) = blk_dims[bi];
+            let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+            let dst = slab.as_mut_slice();
+            for r in 0..bh {
+                for c in 0..bw {
+                    let v = if with_nan && (r * 3 + c + bi as u32).is_multiple_of(17) {
+                        f32::NAN
+                    } else {
+                        ((bi as f32) * 12.5 + (r as f32) * 0.73 - (c as f32) * 0.41) * 1.25
+                    };
+                    dst[(r * tw + c) as usize] = v;
+                }
+            }
+            DecodedBand {
+                width: bw,
+                height: bh,
+                data: BandData::F32(slab),
+                stats: BlockStats { all_nodata: false, no_nodata: !with_nan, min: -50.0, max: 100.0 },
+            }
+        })
+    };
+
+    // Plan 1: strictly in-bounds across all 4 blocks (including seams at x=31.x and y=31.x).
+    let plan_in = sep_plan::<64>(0.25, 57.5 / 63.0, 0.35, 57.4 / 63.0, 0, 58, 0, 58);
+    // Plan 2: partially out-of-bounds on all 4 edges + reversed U direction.
+    let plan_oob = CoordPlan::<64>::Separable1D {
+        u: Box::new(std::array::from_fn(|i| 62.0 - (i as f32) * (66.0 / 63.0))),
+        v: Box::new(std::array::from_fn(|i| -2.25 + (i as f32) * (65.0 / 63.0))),
+        src_min_col: -4,
+        src_max_col: 62,
+        src_min_row: -3,
+        src_max_row: 63,
+        all_in_bounds: false,
+    };
+
+    let check_all = |label: &str, src: &BandSource<'_>, plan: &CoordPlan<64>, min: f32, max: f32| {
+        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            for colormap in [ColormapName::Grayscale, ColormapName::Viridis] {
+                for format in [OutputFormat::RawF32, OutputFormat::Png, OutputFormat::RawRgba] {
+                    let style = SingleBandStyle { rescale_min: min, rescale_max: max, colormap, resample, format };
+                    let (fast, reference) = match (resample, clean) {
+                        (ResampleMode::Nearest, true) => (
+                            render_single_specialized::<64, false, true>(plan, src, &style),
+                            render_single_generic::<64, false, true>(plan, src, &style),
+                        ),
+                        (ResampleMode::Nearest, false) => (
+                            render_single_specialized::<64, false, false>(plan, src, &style),
+                            render_single_generic::<64, false, false>(plan, src, &style),
+                        ),
+                        (ResampleMode::Bilinear, true) => (
+                            render_single_specialized::<64, true, true>(plan, src, &style),
+                            render_single_generic::<64, true, true>(plan, src, &style),
+                        ),
+                        (ResampleMode::Bilinear, false) => (
+                            render_single_specialized::<64, true, false>(plan, src, &style),
+                            render_single_generic::<64, true, false>(plan, src, &style),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        fast.as_ref(),
+                        reference.as_ref(),
+                        "mismatch for {label} clean={clean} resample={resample:?} cmap={colormap:?} fmt={format:?}"
+                    );
+                }
+            }
+        }
+    };
+
+    // 1. Clean 2x2 blocks across U8, U16, I16 (F32), F32
+    let u8_clean = mk_u8(None);
+    let u8_clean_refs = [Some(&u8_clean[0]), Some(&u8_clean[1]), Some(&u8_clean[2]), Some(&u8_clean[3])];
+    let src_u8_clean = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &u8_clean_refs);
+    check_all("U8 clean", &src_u8_clean, &plan_in, 0.0, 255.0);
+    check_all("U8 clean oob", &src_u8_clean, &plan_oob, 0.0, 255.0);
+
+    let u16_clean = mk_u16(None);
+    let u16_clean_refs = [Some(&u16_clean[0]), Some(&u16_clean[1]), Some(&u16_clean[2]), Some(&u16_clean[3])];
+    let src_u16_clean = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &u16_clean_refs);
+    check_all("U16 clean", &src_u16_clean, &plan_in, 0.0, 10000.0);
+
+    let i16_clean = mk_i16(false);
+    let i16_clean_refs = [Some(&i16_clean[0]), Some(&i16_clean[1]), Some(&i16_clean[2]), Some(&i16_clean[3])];
+    let src_i16_clean = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &i16_clean_refs);
+    check_all("I16 clean", &src_i16_clean, &plan_in, -2000.0, 2000.0);
+
+    let f32_clean = mk_f32(false);
+    let f32_clean_refs = [Some(&f32_clean[0]), Some(&f32_clean[1]), Some(&f32_clean[2]), Some(&f32_clean[3])];
+    let src_f32_clean = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &f32_clean_refs);
+    check_all("F32 clean", &src_f32_clean, &plan_in, -50.0, 100.0);
+
+    // 2. With native nodata, sparse None block, nodata_override, and scale_offset
+    let u8_nd = mk_u8(Some(3));
+    let u8_nd_refs = [Some(&u8_nd[0]), None, Some(&u8_nd[2]), Some(&u8_nd[3])];
+    let src_u8_nd = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &u8_nd_refs)
+        .with_nodata_override(Some(17.0))
+        .with_scale_offset(0.5, -10.0);
+    check_all("U8 nodata+scale+sparse", &src_u8_nd, &plan_in, -20.0, 120.0);
+    check_all("U8 nodata+scale+sparse oob", &src_u8_nd, &plan_oob, -20.0, 120.0);
+
+    let u16_nd = mk_u16(Some(17));
+    let u16_nd_refs = [Some(&u16_nd[0]), Some(&u16_nd[1]), None, Some(&u16_nd[3])];
+    let src_u16_nd = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &u16_nd_refs)
+        .with_nodata_override(Some(100.0))
+        .with_scale_offset(0.01, 5.0);
+    check_all("U16 nodata+scale+sparse", &src_u16_nd, &plan_in, 0.0, 120.0);
+
+    let i16_nd = mk_i16(true);
+    let i16_nd_refs = [Some(&i16_nd[0]), Some(&i16_nd[1]), Some(&i16_nd[2]), None];
+    let src_i16_nd = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &i16_nd_refs)
+        .with_nodata_override(Some(0.0))
+        .with_scale_offset(0.1, 25.0);
+    check_all("I16 nodata+scale+sparse", &src_i16_nd, &plan_in, -200.0, 250.0);
+
+    let f32_nd = mk_f32(true);
+    let f32_nd_refs = [None, Some(&f32_nd[1]), Some(&f32_nd[2]), Some(&f32_nd[3])];
+    let src_f32_nd = BandSource::new(ifd_w, ifd_h, tw, th, 0, 0, 2, 2, &f32_nd_refs)
+        .with_scale_offset(2.0, 1.5);
+    check_all("F32 nodata+scale+sparse", &src_f32_nd, &plan_in, -100.0, 200.0);
+    check_all("F32 nodata+scale+sparse oob", &src_f32_nd, &plan_oob, -100.0, 200.0);
+
+    // 3. Non-power-of-two tile dimensions (24x24) with non-zero (tx0, ty0) = (1, 1)
+    let npot_blocks: [DecodedBand; 4] = std::array::from_fn(|bi| {
+        u16_band(24, 24, |i| ((bi * 313 + i * 19 + 5) % 4096) as u16)
+    });
+    let npot_refs = [Some(&npot_blocks[0]), Some(&npot_blocks[1]), Some(&npot_blocks[2]), Some(&npot_blocks[3])];
+    let src_npot = BandSource::new(72, 72, 24, 24, 1, 1, 2, 2, &npot_refs);
+    let plan_npot = sep_plan::<64>(24.5, 45.0 / 63.0, 24.5, 45.0 / 63.0, 24, 70, 24, 70);
+    check_all("U16 non-pot tx0=1 ty0=1", &src_npot, &plan_npot, 0.0, 4096.0);
 }

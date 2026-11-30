@@ -1,67 +1,91 @@
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 use libdeflater::{CompressionLvl, Compressor};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
-struct ThreadPngEncoder {
-    #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
-    compressor: Compressor,
-    zlib_buf: Vec<u8>,
-}
-
-impl ThreadPngEncoder {
-    fn new() -> Self {
-        Self {
-            #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
-            compressor: Compressor::new(CompressionLvl::new(1).expect("valid level 1")),
-            zlib_buf: Vec::with_capacity(512 * 512 * 4 + 1024),
-        }
-    }
-
-    fn compress_zlib(&mut self, input: &[u8]) -> usize {
-        #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
-        {
-            let bound = self.compressor.zlib_compress_bound(input.len());
-            if self.zlib_buf.len() < bound {
-                self.zlib_buf.resize(bound, 0);
-            }
-            self.compressor
-                .zlib_compress(input, &mut self.zlib_buf[..bound])
-                .expect("libdeflate zlib compress")
-        }
-        #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
-        {
-            use std::io::Write;
-            self.zlib_buf.clear();
-            let mut enc = flate2::write::ZlibEncoder::new(
-                &mut self.zlib_buf,
-                flate2::Compression::fast(),
-            );
-            enc.write_all(input).expect("flate2 zlib write");
-            enc.finish().expect("flate2 zlib finish");
-            self.zlib_buf.len()
-        }
-    }
-}
-
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 thread_local! {
-    static PNG_ENC: RefCell<ThreadPngEncoder> = RefCell::new(ThreadPngEncoder::new());
+    static PNG_COMPRESSOR: RefCell<Compressor> = RefCell::new(
+        Compressor::new(CompressionLvl::new(1).expect("valid level 1")),
+    );
 }
 
 #[inline(always)]
-fn write_chunk(out: &mut BytesMut, chunk_type: [u8; 4], data: &[u8]) {
-    out.put_u32(data.len() as u32);
-    out.put_slice(&chunk_type);
-    out.put_slice(data);
+fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&chunk_type);
     hasher.update(data);
-    out.put_u32(hasher.finalize());
+    out.extend_from_slice(&hasher.finalize().to_be_bytes());
+}
+
+/// Reserve an output PNG buffer, write the header chunks via `write_headers`, then compress
+/// `filtered` directly into the `IDAT` payload in place and append CRC + `IEND` with zero
+/// intermediate copy.
+#[inline]
+fn encode_png_direct(
+    header_len: usize,
+    filtered: &[u8],
+    write_headers: impl FnOnce(&mut Vec<u8>),
+) -> Bytes {
+    #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+    {
+        PNG_COMPRESSOR.with(|cell| {
+            let mut compressor = cell.borrow_mut();
+            let bound = compressor.zlib_compress_bound(filtered.len());
+            let mut out = Vec::with_capacity(header_len + 8 + bound + 4 + PNG_IEND.len());
+            out.extend_from_slice(&PNG_SIG);
+            write_headers(&mut out);
+
+            let idat_hdr = out.len();
+            out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+            let data_start = out.len();
+            out.resize(data_start + bound, 0);
+
+            let written = compressor
+                .zlib_compress(filtered, &mut out[data_start..data_start + bound])
+                .expect("libdeflate zlib compress");
+            out.truncate(data_start + written);
+
+            out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+            let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+            out.extend_from_slice(&crc.to_be_bytes());
+            out.extend_from_slice(&PNG_IEND);
+            Bytes::from(out)
+        })
+    }
+    #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+    {
+        use std::io::Write;
+        let mut out = Vec::with_capacity(header_len + 8 + filtered.len() + 64 + 4 + PNG_IEND.len());
+        out.extend_from_slice(&PNG_SIG);
+        write_headers(&mut out);
+
+        let idat_hdr = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+        let data_start = out.len();
+        {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
+            enc.write_all(filtered).expect("flate2 zlib write");
+            enc.finish().expect("flate2 zlib finish");
+        }
+        let written = out.len() - data_start;
+
+        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&PNG_IEND);
+        Bytes::from(out)
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -169,29 +193,16 @@ pub fn encode_filtered_png(width: u32, height: u32, color_type: u8, filtered: &[
 /// [`encode_filtered_png`] for samples of `bit_depth` bits: 8, or 16 with each sample
 /// big-endian as PNG has them. The scanlines are filtered already, a filter byte before each.
 pub fn encode_filtered_png_depth(width: u32, height: u32, color_type: u8, bit_depth: u8, filtered: &[u8]) -> Bytes {
-    PNG_ENC.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let enc = &mut *guard;
-        let written = enc.compress_zlib(filtered);
-
-        let mut out = BytesMut::with_capacity(8 + 25 + 12 + written + 12);
-        out.put_slice(&PNG_SIG);
-
-        let mut ihdr = [0u8; 13];
-        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-        ihdr[8] = bit_depth;
-        ihdr[9] = color_type;
-        ihdr[10] = 0;
-        ihdr[11] = 0;
-        ihdr[12] = 0;
-        write_chunk(&mut out, *b"IHDR", &ihdr);
-        write_chunk(&mut out, *b"IDAT", &enc.zlib_buf[..written]);
-        out.put_slice(&PNG_IEND);
-        if enc.zlib_buf.capacity() > 4 * 1024 * 1024 {
-            enc.zlib_buf = Vec::with_capacity(512 * 1024);
-        }
-        out.freeze()
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    encode_png_direct(PNG_SIG.len() + 25, filtered, |out| {
+        write_chunk(out, *b"IHDR", &ihdr);
     })
 }
 
@@ -205,34 +216,21 @@ pub fn encode_indexed_png(
     trns: Option<&[u8]>,
     filtered: &[u8],
 ) -> Bytes {
-    PNG_ENC.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let enc = &mut *guard;
-        let written = enc.compress_zlib(filtered);
-
-        let extra = 12 + plte.len() + trns.map(|t| 12 + t.len()).unwrap_or(0);
-        let mut out = BytesMut::with_capacity(8 + 25 + extra + 12 + written + 12);
-        out.put_slice(&PNG_SIG);
-
-        let mut ihdr = [0u8; 13];
-        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-        ihdr[8] = 8; // 8-bit palette index
-        ihdr[9] = 3; // color_type = 3 (Indexed-color)
-        ihdr[10] = 0;
-        ihdr[11] = 0;
-        ihdr[12] = 0;
-        write_chunk(&mut out, *b"IHDR", &ihdr);
-        write_chunk(&mut out, *b"PLTE", plte);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit palette index
+    ihdr[9] = 3; // color_type = 3 (Indexed-color)
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    let extra = 12 + plte.len() + trns.map(|t| 12 + t.len()).unwrap_or(0);
+    encode_png_direct(PNG_SIG.len() + 25 + extra, filtered, |out| {
+        write_chunk(out, *b"IHDR", &ihdr);
+        write_chunk(out, *b"PLTE", plte);
         if let Some(t) = trns {
-            write_chunk(&mut out, *b"tRNS", t);
+            write_chunk(out, *b"tRNS", t);
         }
-        write_chunk(&mut out, *b"IDAT", &enc.zlib_buf[..written]);
-        out.put_slice(&PNG_IEND);
-        if enc.zlib_buf.capacity() > 4 * 1024 * 1024 {
-            enc.zlib_buf = Vec::new();
-        }
-        out.freeze()
     })
 }
 
@@ -307,5 +305,71 @@ mod depth_tests {
         )
         .expect("a zlib stream");
         assert_eq!(&out[..n], &rows);
+    }
+
+    #[test]
+    fn direct_png_encoding_is_byte_identical_to_two_buffer_reference() {
+        let mut filtered = Vec::with_capacity(16 * 17);
+        for y in 0..16u8 {
+            filtered.push(1);
+            for x in 0..16u8 {
+                filtered.push(y.wrapping_mul(13).wrapping_add(x.wrapping_mul(7)));
+            }
+        }
+        let mut plte = vec![0u8; 256 * 3];
+        for i in 0..256 {
+            plte[i * 3] = i as u8;
+            plte[i * 3 + 1] = (255 - i) as u8;
+            plte[i * 3 + 2] = ((i * 3) & 0xFF) as u8;
+        }
+
+        let reference_zlib = |input: &[u8]| -> Vec<u8> {
+            #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+            {
+                let mut c = Compressor::new(CompressionLvl::new(1).unwrap());
+                let bound = c.zlib_compress_bound(input.len());
+                let mut z = vec![0u8; bound];
+                let n = c.zlib_compress(input, &mut z).unwrap();
+                z.truncate(n);
+                z
+            }
+            #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+            {
+                use std::io::Write;
+                let mut z = Vec::new();
+                let mut enc = flate2::write::ZlibEncoder::new(&mut z, flate2::Compression::fast());
+                enc.write_all(input).unwrap();
+                enc.finish().unwrap();
+                z
+            }
+        };
+
+        let zlib = reference_zlib(&filtered);
+
+        // 1. Gray8 filtered PNG
+        let got_gray = encode_filtered_png(16, 16, 0, &filtered);
+        let mut exp_gray = Vec::new();
+        exp_gray.extend_from_slice(&PNG_SIG);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&16u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&16u32.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = 0;
+        write_chunk(&mut exp_gray, *b"IHDR", &ihdr);
+        write_chunk(&mut exp_gray, *b"IDAT", &zlib);
+        exp_gray.extend_from_slice(&PNG_IEND);
+        assert_eq!(got_gray.as_ref(), exp_gray.as_slice());
+
+        // 2. Indexed PNG with tRNS
+        let got_idx = encode_indexed_png(16, 16, &plte, Some(&[0u8]), &filtered);
+        let mut exp_idx = Vec::new();
+        exp_idx.extend_from_slice(&PNG_SIG);
+        ihdr[9] = 3;
+        write_chunk(&mut exp_idx, *b"IHDR", &ihdr);
+        write_chunk(&mut exp_idx, *b"PLTE", &plte);
+        write_chunk(&mut exp_idx, *b"tRNS", &[0u8]);
+        write_chunk(&mut exp_idx, *b"IDAT", &zlib);
+        exp_idx.extend_from_slice(&PNG_IEND);
+        assert_eq!(got_idx.as_ref(), exp_idx.as_slice());
     }
 }
