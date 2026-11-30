@@ -66,8 +66,8 @@ fn for_each_strided_idx(
 }
 
 /// Validate once up front that `data` has at least `required` readable pixels (and valid RGB channel).
-fn validate_band_len(data: &cogzilla_codec::BandData, required: usize) -> Result<(), ZonalError> {
-    use cogzilla_codec::BandData;
+fn validate_band_len(data: &cogzilla_raster::BandData, required: usize) -> Result<(), ZonalError> {
+    use cogzilla_raster::BandData;
     if required == 0 {
         return Ok(());
     }
@@ -95,7 +95,7 @@ fn validate_band_len(data: &cogzilla_codec::BandData, required: usize) -> Result
 /// Validate once up front that the rectangle `[0..x_max) x [0..y_max)` with row stride `tw`
 /// fits within `data` without overflow.
 fn validate_tile_rect(
-    data: &cogzilla_codec::BandData,
+    data: &cogzilla_raster::BandData,
     tw: usize,
     x_max: usize,
     y_max: usize,
@@ -174,7 +174,7 @@ impl BandStatsAcc {
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_unmasked(
         &mut self,
-        data: &cogzilla_codec::BandData,
+        data: &cogzilla_raster::BandData,
         tw: usize,
         x_max: usize,
         y_max: usize,
@@ -183,7 +183,7 @@ impl BandStatsAcc {
         offset: f32,
         nodata_override: Option<f32>,
     ) -> Result<(), ZonalError> {
-        use cogzilla_codec::BandData;
+        use cogzilla_raster::BandData;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -342,7 +342,7 @@ impl BandStatsAcc {
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_masked(
         &mut self,
-        data: &cogzilla_codec::BandData,
+        data: &cogzilla_raster::BandData,
         tw: usize,
         x_max: usize,
         y_max: usize,
@@ -352,7 +352,7 @@ impl BandStatsAcc {
         offset: f32,
         nodata_override: Option<f32>,
     ) -> Result<(), ZonalError> {
-        use cogzilla_codec::BandData;
+        use cogzilla_raster::BandData;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -519,7 +519,7 @@ impl BandStatsAcc {
     /// strided grid).
     pub fn push_tile_strided_with(
         &mut self,
-        data: &cogzilla_codec::BandData,
+        data: &cogzilla_raster::BandData,
         window: TileStrideWindow,
         mask_bits: Option<&[u8]>,
         params: TileTransformParams,
@@ -587,7 +587,7 @@ impl BandStatsAcc {
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_strided(
         &mut self,
-        data: &cogzilla_codec::BandData,
+        data: &cogzilla_raster::BandData,
         tw: usize,
         x_max: usize,
         y_max: usize,
@@ -623,7 +623,7 @@ impl BandStatsAcc {
     #[allow(clippy::too_many_arguments)]
     pub fn push_tile_coords(
         &mut self,
-        data: &cogzilla_codec::BandData,
+        data: &cogzilla_raster::BandData,
         tw: usize,
         xs: &[usize],
         ys: &[usize],
@@ -1747,7 +1747,7 @@ mod quantile_rank_tests {
     #[test]
     fn push_tile_methods_guard_short_buffers_bad_coords_and_mismatched_variants() {
         use std::sync::Arc;
-        use cogzilla_codec::{AlignedF32Slab, BandData};
+        use cogzilla_raster::{AlignedF32Slab, BandData};
         use super::BandStatsAcc;
 
         let short_u8 = BandData::U8 {

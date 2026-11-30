@@ -74,7 +74,7 @@ pub enum ZonalGeomKind {
 
 /// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
 #[inline]
-fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
+pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
     let phi = lat_deg.clamp(-89.9999, 89.9999).to_radians();
     let s = phi.sin();
     let denom = 1.0 - WGS84_E2 * s * s;
@@ -167,38 +167,6 @@ fn wgs84_projected_pixel_area_m2(crs: &CrsModel, p2c: &Affine2D, col: f64, row: 
     let det = (dlo_dc * dla_dr - dlo_dr * dla_dc).abs();
     let (rm, rn, cos_phi) = wgs84_radii_and_cos(lac);
     det * rm * rn * cos_phi
-}
-
-/// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`cogzilla_zarr::ZarrGeo`]
-/// by projecting the 4 pixel corners to `(lon, lat)` (with local antimeridian unwrapping) and
-/// integrating the planar `(lon_rad, lat_rad)` quad times the local WGS84 metric factor `R_M * R_N * cos(phi)`.
-fn wgs84_zarr_quad_area_m2(geo: &cogzilla_zarr::ZarrGeo, col: f64, row: f64) -> f64 {
-    let corners = [(col, row), (col + 1.0, row), (col + 1.0, row + 1.0), (col, row + 1.0)];
-    let mut pts = [(0.0_f64, 0.0_f64); 4];
-    for (i, &(c, r)) in corners.iter().enumerate() {
-        let (sx, sy) = geo.pixel_to_crs(c, r);
-        if !sx.is_finite() || !sy.is_finite() {
-            return 0.0;
-        }
-        let (lon, lat) = geo.crs.model.to_lonlat_deg(sx, sy);
-        if !lon.is_finite() || !lat.is_finite() {
-            return 0.0;
-        }
-        pts[i] = (lon, lat);
-    }
-    let ref_lon = pts[0].0;
-    for pt in &mut pts[1..] {
-        pt.0 = cogzilla_proj::unwrap_lon_near(pt.0, ref_lon);
-    }
-    let mean_lat = 0.25 * (pts[0].1 + pts[1].1 + pts[2].1 + pts[3].1);
-    let mut twice_area_deg2 = 0.0_f64;
-    for i in 0..4 {
-        let j = (i + 1) & 3;
-        twice_area_deg2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
-    }
-    let area_rad2 = 0.5 * twice_area_deg2.abs() * (std::f64::consts::PI / 180.0).powi(2);
-    let (rm, rn, cos_phi) = wgs84_radii_and_cos(mean_lat);
-    area_rad2 * rm * rn * cos_phi
 }
 
 /// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
@@ -331,58 +299,6 @@ impl PixelAreaModel {
         }
     }
 
-    /// Build a pixel area model for any [`cogzilla_zarr::ZarrGeo`] grid over `[c0..c0+win_w, r0..r0+win_h)`.
-    pub fn build_zarr(
-        geo: &cogzilla_zarr::ZarrGeo,
-        c0: usize,
-        r0: usize,
-        win_w: usize,
-        win_h: usize,
-    ) -> Self {
-        if win_w == 0 || win_h == 0 {
-            return Self::Constant(0.0);
-        }
-        match &geo.grid {
-            cogzilla_zarr::ZarrGrid::Regular(aff) => {
-                Self::build(&geo.crs.model, aff, c0, r0, win_w, win_h)
-            }
-            cogzilla_zarr::ZarrGrid::Rectilinear1D(rect) => {
-                if geo.crs.model.is_geographic() {
-                    let mut col_widths = Vec::with_capacity(win_w);
-                    let mut min_w = f64::INFINITY;
-                    let mut max_w = 0.0_f64;
-                    for dx in 0..win_w {
-                        let w = (rect.x.edge(c0 + dx + 1) - rect.x.edge(c0 + dx)).abs();
-                        min_w = min_w.min(w);
-                        max_w = max_w.max(w);
-                        col_widths.push(w);
-                    }
-                    let mut row_factors = Vec::with_capacity(win_h);
-                    let mut min_f = f64::INFINITY;
-                    let mut max_f = 0.0_f64;
-                    for dy in 0..win_h {
-                        let lat0 = rect.y.edge(r0 + dy);
-                        let lat1 = rect.y.edge(r0 + dy + 1);
-                        let f = wgs84_geographic_cell_area_m2(0.0, 1.0, lat0, lat1);
-                        min_f = min_f.min(f);
-                        max_f = max_f.max(f);
-                        row_factors.push(f);
-                    }
-                    let min_a = min_w * min_f;
-                    let max_a = max_w * max_f;
-                    if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-                        return Self::Constant(0.5 * (min_a + max_a));
-                    }
-                    return Self::Separable { col_widths, row_factors };
-                }
-                Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
-            }
-            cogzilla_zarr::ZarrGrid::Curvilinear2D(_) => {
-                Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
-            }
-        }
-    }
-
     fn build_per_row(win_h: usize, mut row_area: impl FnMut(usize) -> f64) -> Self {
         let mut rows = Vec::with_capacity(win_h);
         let mut min_a = f64::INFINITY;
@@ -397,42 +313,6 @@ impl PixelAreaModel {
             return Self::Constant(0.5 * (min_a + max_a));
         }
         Self::PerRow(rows)
-    }
-
-    fn build_zarr_per_cell(
-        geo: &cogzilla_zarr::ZarrGeo,
-        c0: usize,
-        r0: usize,
-        win_w: usize,
-        win_h: usize,
-    ) -> Self {
-        let mut vals = Vec::with_capacity(win_w * win_h);
-        let mut min_a = f64::INFINITY;
-        let mut max_a = 0.0_f64;
-        let mut sum_a = 0.0_f64;
-        let mut valid = 0usize;
-        for dy in 0..win_h {
-            let r = (r0 + dy) as f64;
-            for dx in 0..win_w {
-                let c = (c0 + dx) as f64;
-                let a = wgs84_zarr_quad_area_m2(geo, c, r);
-                if a > 0.0 {
-                    min_a = min_a.min(a);
-                    max_a = max_a.max(a);
-                    sum_a += a;
-                    valid += 1;
-                }
-                vals.push(a);
-            }
-        }
-        if valid == 0 {
-            return Self::Constant(0.0);
-        }
-        let mean_a = sum_a / (valid as f64);
-        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-            return Self::Constant(mean_a);
-        }
-        Self::PerCell { vals, win_w }
     }
 
     #[inline(always)]
@@ -532,15 +412,6 @@ pub fn geo_ring_lon_shifts(
     ring_lon_shifts(ring, (a, b))
 }
 
-/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a ring against a
-/// [`cogzilla_zarr::ZarrGeo`] grid without tearing rings that cross `0°` or `±180°`.
-pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &cogzilla_zarr::ZarrGeo) -> Vec<f64> {
-    let Some(x_span) = geo.native_x_span() else {
-        return vec![0.0];
-    };
-    ring_lon_shifts(ring, x_span)
-}
-
 /// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
 /// native `[x_lo, x_hi]` span.
 pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
@@ -562,7 +433,7 @@ pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_datase
 /// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
 /// `lon_shift_deg` across datum-shifted geographic CRSs (e.g. NAD27/OSGB36/Amersfoort/CH1903).
 #[inline]
-fn lonlat_to_dataset_crs(
+pub fn lonlat_to_dataset_crs(
     crs: &CrsModel,
     is_geo_dataset: bool,
     is_wgs84_geo: bool,
@@ -649,48 +520,6 @@ pub fn densify_ring_lonlat_to_pixel(
         } else {
             crs_to_pixel.forward(sx, sy)
         })
-    })
-}
-
-/// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
-/// [`cogzilla_zarr::ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
-pub fn densify_ring_lonlat_to_pixel_for_zarr(
-    ring: &[(f64, f64)],
-    geo: &cogzilla_zarr::ZarrGeo,
-    lon_shift_deg: f64,
-    total_vertices_hint: usize,
-) -> Vec<(f64, f64)> {
-    let is_geo_dataset = geo.crs.model.is_geographic();
-    if let Some(aff) = geo.regular_affine()
-        && let Some(c2p) = aff.invert()
-    {
-        return densify_ring_lonlat_to_pixel(
-            ring,
-            &geo.crs.model,
-            &c2p,
-            None,
-            is_geo_dataset,
-            !is_geo_dataset,
-            lon_shift_deg,
-            total_vertices_hint,
-        );
-    }
-    let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
-    let use_unwrapped = geo.native_x_span().is_some();
-    densify_ring_lonlat_with(ring, true, total_vertices_hint, |lon, lat| {
-        let (sx, sy) = lonlat_to_dataset_crs(
-            &geo.crs.model,
-            is_geo_dataset,
-            is_wgs84_geo,
-            lon_shift_deg,
-            lon,
-            lat,
-        );
-        if use_unwrapped {
-            geo.crs_to_pixel_unwrapped(sx, sy)
-        } else {
-            geo.crs_to_pixel(sx, sy)
-        }
     })
 }
 
@@ -1687,7 +1516,6 @@ pub(crate) fn traverse_segment_dda(
 mod tests {
     use super::*;
     use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor, SampleType};
-    use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs, ZarrGeo, ZarrGrid};
 
     fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {
         IfdMeta {
@@ -1729,26 +1557,8 @@ mod tests {
         }
     }
 
-    fn test_zarr_geo(crs: CrsModel, grid: ZarrGrid, width: u32, height: u32, bounds: [f64; 4]) -> ZarrGeo {
-        ZarrGeo {
-            crs: ZarrCrs {
-                model: crs,
-                epsg: None,
-                description: "test".to_string(),
-            },
-            grid,
-            width,
-            height,
-            bounds,
-            x_dim: "x".to_string(),
-            y_dim: "y".to_string(),
-            lon_0_360: false,
-            lon_wrap_shift: 0,
-        }
-    }
-
     #[test]
-    fn ring_lon_shifts_matches_cog_and_zarr_grids() {
+    fn ring_lon_shifts_matches_cog_grids() {
         // 0..360 geographic raster (1° pixels)
         let p2c_0_360 = Affine2D {
             a: 1.0,
@@ -1759,23 +1569,14 @@ mod tests {
             f: 90.0,
         };
         let ifd_0_360 = test_ifd(360, 180, p2c_0_360);
-        let zarr_0_360 = test_zarr_geo(
-            CrsModel::Geographic,
-            ZarrGrid::Regular(p2c_0_360),
-            360,
-            180,
-            [0.0, -90.0, 360.0, 90.0],
-        );
 
         let west_ring = [(-120.0, 30.0), (-110.0, 30.0), (-110.0, 40.0), (-120.0, 40.0), (-120.0, 30.0)];
         assert_eq!(ring_lon_shifts(&west_ring, (0.0, 360.0)), vec![360.0]);
         assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_0_360, true), vec![360.0]);
-        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_0_360), vec![360.0]);
 
         let prime_meridian_ring = [(-10.0, 10.0), (10.0, 10.0), (10.0, 20.0), (-10.0, 20.0), (-10.0, 10.0)];
         assert_eq!(ring_lon_shifts(&prime_meridian_ring, (0.0, 360.0)), vec![0.0, 360.0]);
         assert_eq!(geo_ring_lon_shifts(&prime_meridian_ring, &ifd_0_360, true), vec![0.0, 360.0]);
-        assert_eq!(zarr_ring_lon_shifts(&prime_meridian_ring, &zarr_0_360), vec![0.0, 360.0]);
 
         // Projected CRS (EPSG:3857) always returns [0.0]
         let p2c_merc = Affine2D {
@@ -1787,19 +1588,11 @@ mod tests {
             f: 100_000.0,
         };
         let ifd_merc = test_ifd(200, 200, p2c_merc);
-        let zarr_merc = test_zarr_geo(
-            CrsModel::Epsg3857,
-            ZarrGrid::Regular(p2c_merc),
-            200,
-            200,
-            [-100_000.0, -100_000.0, 100_000.0, 100_000.0],
-        );
         assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_merc, false), vec![0.0]);
-        assert_eq!(zarr_ring_lon_shifts(&west_ring, &zarr_merc), vec![0.0]);
     }
 
     #[test]
-    fn densify_ring_lonlat_with_matches_cog_and_zarr_grids() {
+    fn densify_ring_lonlat_with_matches_cog_grids() {
         // 1. Projected Web Mercator grid (densify_lonlat = true)
         let p2c_merc = Affine2D {
             a: 1000.0,
@@ -1811,13 +1604,6 @@ mod tests {
         };
         let c2p_merc = p2c_merc.invert().unwrap();
         let ring_merc = [(0.5, 45.0), (1.0, 45.0), (1.0, 45.5), (0.5, 45.5), (0.5, 45.0)];
-        let zarr_reg_merc = test_zarr_geo(
-            CrsModel::Epsg3857,
-            ZarrGrid::Regular(p2c_merc),
-            200,
-            200,
-            [0.0, 5_800_000.0, 200_000.0, 6_000_000.0],
-        );
         let cog_pts = densify_ring_lonlat_to_pixel(
             &ring_merc,
             &CrsModel::Epsg3857,
@@ -1828,56 +1614,14 @@ mod tests {
             0.0,
             ring_merc.len(),
         );
-        let zarr_reg_pts = densify_ring_lonlat_to_pixel_for_zarr(&ring_merc, &zarr_reg_merc, 0.0, ring_merc.len());
         let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
             let (sx, sy) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
             Some(c2p_merc.forward(sx, sy))
         });
         assert!(cog_pts.len() > ring_merc.len(), "projected ring should be densified");
-        assert_eq!(cog_pts, zarr_reg_pts);
         assert_eq!(cog_pts, closure_pts);
 
-        // 2. Uniform Rectilinear1D geographic Zarr grid vs identical COG Affine2D (with +360° shift)
-        let xs: Vec<f64> = (0..10).map(|i| 240.5 + i as f64).collect();
-        let ys: Vec<f64> = (0..10).map(|i| 49.5 - i as f64).collect();
-        let rect = RectilinearGrid {
-            x: RectilinearAxis::from_centers("lon", &xs).unwrap(),
-            y: RectilinearAxis::from_centers("lat", &ys).unwrap(),
-        };
-        let p2c_geo = Affine2D {
-            a: 1.0,
-            b: 0.0,
-            c: 240.0,
-            d: 0.0,
-            e: -1.0,
-            f: 50.0,
-        };
-        let c2p_geo = p2c_geo.invert().unwrap();
-        let zarr_rect = test_zarr_geo(
-            CrsModel::Geographic,
-            ZarrGrid::Rectilinear1D(rect),
-            10,
-            10,
-            [240.0, 40.0, 250.0, 50.0],
-        );
-        let geo_ring = [(-118.0, 48.0), (-115.0, 48.0), (-115.0, 44.0), (-118.0, 44.0), (-118.0, 48.0)];
-        let cog_geo_pts = densify_ring_lonlat_to_pixel(
-            &geo_ring,
-            &CrsModel::Geographic,
-            &c2p_geo,
-            None,
-            true,
-            true,
-            360.0,
-            geo_ring.len(),
-        );
-        let zarr_rect_pts = densify_ring_lonlat_to_pixel_for_zarr(&geo_ring, &zarr_rect, 360.0, geo_ring.len());
-        assert_eq!(cog_geo_pts.len(), zarr_rect_pts.len());
-        for (a, b) in cog_geo_pts.iter().zip(zarr_rect_pts.iter()) {
-            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "mismatch: {a:?} vs {b:?}");
-        }
-
-        // 3. Returning None from project_lonlat emits (NaN, NaN)
+        // 2. Returning None from project_lonlat emits (NaN, NaN)
         let out_none = densify_ring_lonlat_with(&[(0.0, 0.0), (1.0, 0.0)], false, 2, |lon, _| {
             if lon > 0.5 { None } else { Some((1.0 + 1e-9, 2.0 - 1e-9)) }
         });

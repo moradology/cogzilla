@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use cogzilla_codec::DecodedTile;
+use cogzilla_raster::DecodedTile;
 use cogzilla_io::{
     ByteStore, CoarseBlockSample, CogStore, IoError, MaybeSend, MemoryByteStore, OpenedCog,
     RangeResponse, RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,

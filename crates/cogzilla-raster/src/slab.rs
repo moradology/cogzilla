@@ -643,46 +643,6 @@ pub struct DecodedTile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::predictor::{reconstruct_u16, reconstruct_u8};
-    use crate::ByteOrder;
-
-    #[test]
-    fn u16_and_u8_slabs_store_compact_bytes_with_exact_nodata() {
-        // 16x2 u16 tile with Predictor 2 (horizontal diff): row 0 = [0, 10, 20, ...], nodata = 0
-        let w = 16u32;
-        let h = 2u32;
-        let mut raw_u16 = Vec::new();
-        for y in 0..h {
-            let mut prev = 0u16;
-            for x in 0..w {
-                let val = if x == 0 && y == 0 { 0u16 } else { (y * 100 + x * 10) as u16 };
-                let diff = val.wrapping_sub(prev);
-                raw_u16.extend_from_slice(&diff.to_le_bytes());
-                prev = val;
-            }
-        }
-        let bands = reconstruct_u16(&raw_u16, w, h, 1, ByteOrder::Little, true, Some(0.0)).unwrap();
-        assert_eq!(bands.len(), 1);
-        assert!(matches!(bands[0].data, BandData::U16 { .. }));
-        assert_eq!(bands[0].data.byte_len(), (w * h * 2) as usize); // 2 B/px (2x less than f32)
-        assert!(bands[0].data.get_f32(0).is_nan());
-        assert_eq!(bands[0].data.get_f32(1), 10.0);
-        assert_eq!(bands[0].data.get_f32(16), 100.0);
-        assert!(!bands[0].stats.no_nodata);
-        assert_eq!(bands[0].stats.min, 10.0);
-        assert_eq!(bands[0].stats.max, 250.0);
-
-        // 16x2 u8 tile with nodata = 255
-        let mut raw_u8 = vec![42u8; (w * h) as usize];
-        raw_u8[0] = 255;
-        let bands8 = reconstruct_u8(&raw_u8, w, h, 1, false, Some(255.0)).unwrap();
-        assert!(matches!(bands8[0].data, BandData::U8 { .. }));
-        assert_eq!(bands8[0].data.byte_len(), (w * h) as usize); // 1 B/px (4x less than f32)
-        assert!(bands8[0].data.get_f32(0).is_nan());
-        assert_eq!(bands8[0].data.get_f32(1), 42.0);
-        assert_eq!(bands8[0].stats.min, 42.0);
-        assert_eq!(bands8[0].stats.max, 42.0);
-    }
 
     #[test]
     fn slab_arena_recycles_standard_block_allocations() {
@@ -692,40 +652,6 @@ mod tests {
         let s2 = AlignedF32Slab::new_uninit(256 * 256);
         let p2 = s2.as_slice().as_ptr();
         assert_eq!(p1, p2, "expected 256x256 slab pointer to be recycled from free-list");
-    }
-
-    #[test]
-    fn chunky_3band_u8_uses_shared_interleaved_rgb_slab() {
-        let raw: Vec<u8> = (0..24u8).collect();
-        let bands = crate::predictor::reconstruct_u8(&raw, 4, 2, 3, false, None).unwrap();
-        assert_eq!(bands.len(), 3);
-        let ptrs: Vec<*const u8> = bands
-            .iter()
-            .enumerate()
-            .map(|(ch, b)| match &b.data {
-                BandData::RgbU8Channel { rgb, channel, .. } => {
-                    assert_eq!(*channel as usize, ch);
-                    assert_eq!(b.data.byte_len(), 8);
-                    rgb.as_ptr()
-                }
-                _ => panic!("expected BandData::RgbU8Channel"),
-            })
-            .collect();
-        assert_eq!(ptrs[0], ptrs[1]);
-        assert_eq!(ptrs[1], ptrs[2]);
-        assert_eq!(bands[0].data.get_f32(3), 9.0);
-        assert_eq!(bands[1].data.get_f32(3), 10.0);
-        assert_eq!(bands[2].data.get_f32(3), 11.0);
-
-        let p2 = vec![
-            10, 20, 30, 1, 2, 3, 1, 2, 3, 1, 2, 3,
-            5, 6, 7, 5, 6, 7, 5, 6, 7, 5, 6, 7,
-        ];
-        let b_p2 = crate::predictor::reconstruct_u8(&p2, 4, 2, 3, true, None).unwrap();
-        assert_eq!(b_p2[0].data.get_f32(3), 13.0);
-        assert_eq!(b_p2[1].data.get_f32(3), 26.0);
-        assert_eq!(b_p2[2].data.get_f32(3), 39.0);
-        assert_eq!(b_p2[0].data.get_f32(5), 10.0);
     }
 
     #[test]

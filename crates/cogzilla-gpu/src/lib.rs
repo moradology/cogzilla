@@ -56,4 +56,3 @@ pub use cogzilla_raster::{
 };
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
-pub use wgpu;

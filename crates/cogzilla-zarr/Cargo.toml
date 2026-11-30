@@ -10,12 +10,11 @@ description = "Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, and co
 
 [features]
 default = ["c-codecs", "native-io"]
-c-codecs = ["cogzilla-codec/c-codecs", "cogzilla-kernel/c-codecs"]
+c-codecs = ["cogzilla-codec/c-codecs"]
 native-io = ["dep:tokio"]
 
 [dependencies]
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
-cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -31,6 +30,7 @@ futures-util.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 tokio.workspace = true
 

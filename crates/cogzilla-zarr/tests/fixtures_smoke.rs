@@ -17,6 +17,27 @@ fn fixtures_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+fn as_band_source<'a>(
+    wb: &'a cogzilla_zarr::ZarrWindowBlocks,
+    block_refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+) -> cogzilla_kernel::BandSource<'a> {
+    let mut src = cogzilla_kernel::BandSource::new(
+        wb.window.ifd_w,
+        wb.window.ifd_h,
+        wb.window.tile_w,
+        wb.window.tile_h,
+        wb.window.tx0,
+        wb.window.ty0,
+        wb.window.grid_w,
+        wb.window.grid_h,
+        block_refs,
+    );
+    if let Some((scale, offset)) = wb.scale_offset {
+        src = src.with_scale_offset(scale, offset);
+    }
+    src
+}
+
 #[test]
 fn zarr_fixtures_parse_with_array_meta() {
     let Some(dir) = fixtures_dir() else {
@@ -256,7 +277,7 @@ async fn sparse_holes_fixture_maps_missing_chunks_to_none() {
     assert_eq!(none_count, 6, "expected 6 unwritten chunks as None holes");
 
     let refs = wb.block_refs();
-    let src = wb.as_band_source(&refs);
+    let src = as_band_source(&wb, &refs);
     // Chunk (0, 0) has data; chunk (0, 1) is an unwritten hole -> NaN
     assert!(src.sample_checked(10, 10).is_finite());
     assert!(src.sample_checked(80, 10).is_nan());
@@ -307,7 +328,20 @@ async fn keystone_zarr_tile_is_byte_identical_to_geotiff_twin() {
         .await
         .unwrap();
     let zarr_refs = zarr_wb.block_refs();
-    let zarr_src = zarr_wb.as_band_source(&zarr_refs);
+    let mut zarr_src = BandSource::new(
+        zarr_wb.window.ifd_w,
+        zarr_wb.window.ifd_h,
+        zarr_wb.window.tile_w,
+        zarr_wb.window.tile_h,
+        zarr_wb.window.tx0,
+        zarr_wb.window.ty0,
+        zarr_wb.window.grid_w,
+        zarr_wb.window.grid_h,
+        &zarr_refs,
+    );
+    if let Some((scale, offset)) = zarr_wb.scale_offset {
+        zarr_src = zarr_src.with_scale_offset(scale, offset);
+    }
 
     // Build two 256x256 pixel plans:
     // (a) chunk-aligned window [0..256, 0..256] (includes the 16x16 NaN nodata corner!)
@@ -375,7 +409,7 @@ async fn v3_sharded_reads_identically_to_unsharded_via_ranged_reads() {
         .await
         .unwrap();
     let u_refs = u_wb.block_refs();
-    let u_src = u_wb.as_band_source(&u_refs);
+    let u_src = as_band_source(&u_wb, &u_refs);
 
     // Load v3_sharded.zarr into MemoryStore to assert exact ranged-read count & bytes!
     let s_dir = dir.join("v3_sharded.zarr");
@@ -409,7 +443,7 @@ async fn v3_sharded_reads_identically_to_unsharded_via_ranged_reads() {
         .await
         .unwrap();
     let s_refs = s_wb.block_refs();
-    let s_src = s_wb.as_band_source(&s_refs);
+    let s_src = as_band_source(&s_wb, &s_refs);
     for row in 0..128 {
         for col in 0..128 {
             assert_eq!(
@@ -549,7 +583,7 @@ async fn time_3d_noleap_fixture_round_trips_sel_and_reads_slices() {
         .unwrap();
     let r0 = wb0.block_refs();
     let r5 = wb5.block_refs();
-    let v0 = wb0.as_band_source(&r0).sample_checked(10, 10);
-    let v5 = wb5.as_band_source(&r5).sample_checked(10, 10);
+    let v0 = as_band_source(&wb0, &r0).sample_checked(10, 10);
+    let v5 = as_band_source(&wb5, &r5).sample_checked(10, 10);
     assert!(v0.is_finite() && v5.is_finite() && (v5 - v0).abs() > 1.0);
 }

@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -28,6 +28,8 @@
 pub mod dem;
 pub mod georef;
 pub mod pansharpen;
+#[allow(unsafe_code)]
+pub mod slab;
 pub mod speckle;
 pub mod temporal;
 pub mod text;
@@ -37,6 +39,7 @@ pub use georef::{
     GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
 };
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
+pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{Bounds, Crs, Size, ValueRange};

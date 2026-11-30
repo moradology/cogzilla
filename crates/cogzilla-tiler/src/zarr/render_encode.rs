@@ -79,6 +79,28 @@ pub fn encode_zarr_f64_plane(
     }
 }
 
+/// Construct a [`BandSource`] pointing at decoded Zarr window blocks.
+pub fn window_blocks_as_band_source<'a>(
+    wb: &'a ZarrWindowBlocks,
+    block_refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+) -> BandSource<'a> {
+    let mut src = BandSource::new(
+        wb.window.ifd_w,
+        wb.window.ifd_h,
+        wb.window.tile_w,
+        wb.window.tile_h,
+        wb.window.tx0,
+        wb.window.ty0,
+        wb.window.grid_w,
+        wb.window.grid_h,
+        block_refs,
+    );
+    if let Some((scale, offset)) = wb.scale_offset {
+        src = src.with_scale_offset(scale, offset);
+    }
+    src
+}
+
 pub fn configure_band_source<'a>(
     wb: &'a ZarrWindowBlocks,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
@@ -87,7 +109,7 @@ pub fn configure_band_source<'a>(
     nodata: Option<f64>,
     selection: &ZarrBandSelection,
 ) -> BandSource<'a> {
-    let mut src = wb.as_band_source(refs);
+    let mut src = window_blocks_as_band_source(wb, refs);
     if !selection.is_temporal() {
         if !unscale {
             src = src.without_scale_offset();

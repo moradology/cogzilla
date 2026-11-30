@@ -432,7 +432,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     .map_err(zarr_err_to_tiler_err)?;
     z.caches.record_window_metrics(&wb);
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
+    let mut src = super::render_encode::window_blocks_as_band_source(&wb, &refs);
     if !unscale {
         src = src.without_scale_offset();
     }
@@ -505,7 +505,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     .map_err(zarr_err_to_tiler_err)?;
     z.caches.record_window_metrics(&wb);
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
+    let mut src = super::render_encode::window_blocks_as_band_source(&wb, &refs);
     if !unscale {
         src = src.without_scale_offset();
     }
@@ -637,7 +637,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
         unscale: bool,
         eff_nodata: Option<f32>,
     ) -> cogzilla_kernel::BandSource<'a> {
-        let mut src = wb.as_band_source(refs);
+        let mut src = super::render_encode::window_blocks_as_band_source(wb, refs);
         if !unscale {
             src = src.without_scale_offset();
         }
