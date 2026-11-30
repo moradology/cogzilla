@@ -330,3 +330,65 @@ fn zarr_render_spec_applies_algorithms_expr_colormap_and_color_formula() {
     assert_eq!(&npy_ter[hdr_t..], &[128, 128, 100, 200, 0, 128, 255, 255]);
     assert_eq!(&render("url=/tmp/a.zarr&algorithm=terrarium", &[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, OutputFormat::RawF32)[..2], b"II");
 }
+
+#[tokio::test]
+async fn zarr_error_to_response_redacts_signed_urls_and_credentials() {
+    use http_body_util::BodyExt;
+
+    let signed = "https://user:secret@example.com/store.zarr?X-Amz-Signature=TOPSECRET#frag";
+    let expected_clean = "https://example.com/store.zarr";
+
+    let cases = vec![
+        ZarrError::UpstreamRefused {
+            key: signed.into(),
+            status: 403,
+        },
+        ZarrError::UpstreamError {
+            key: signed.into(),
+            detail: format!("failed fetching {signed}"),
+        },
+        ZarrError::UpstreamTimeout {
+            key: signed.into(),
+            detail: format!("timeout on {signed}"),
+        },
+        ZarrError::NotFound {
+            key: signed.into(),
+        },
+        ZarrError::Io {
+            key: signed.into(),
+            message: format!("io error reading {signed}"),
+        },
+        ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: signed.into(),
+            detail: "overflow".into(),
+        },
+        ZarrError::InvalidSelection {
+            detail: format!("cannot open —{signed}"),
+        },
+    ];
+
+    for err in cases {
+        let resp = zarr_error_to_response(&err);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body_str = std::str::from_utf8(&body_bytes).unwrap();
+        assert!(
+            !body_str.contains("TOPSECRET"),
+            "HTTP JSON body leaked signature for {err:?}: {body_str}"
+        );
+        assert!(
+            !body_str.contains("secret"),
+            "HTTP JSON body leaked password for {err:?}: {body_str}"
+        );
+        assert!(
+            !body_str.contains("X-Amz-Signature"),
+            "HTTP JSON body leaked query param for {err:?}: {body_str}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        let detail = parsed["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(expected_clean),
+            "HTTP JSON detail should preserve clean URL {expected_clean:?}: {detail:?}"
+        );
+    }
+}

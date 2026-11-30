@@ -75,10 +75,9 @@ async fn open_byte_store_hierarchy<S: ZarrByteStore>(
         {
             Ok(b) => b,
             Err(err) => {
-                let _ = map_io_err::<()>(base_uri.to_string(), err)?;
-                return Err(ZarrError::NotFound {
-                    key: base_uri.to_string(),
-                });
+                let redacted = cogzilla_io::redact_http_url(base_uri);
+                let _ = map_io_err::<()>(redacted.clone(), err)?;
+                return Err(ZarrError::NotFound { key: redacted });
             }
         };
         let kstore =
