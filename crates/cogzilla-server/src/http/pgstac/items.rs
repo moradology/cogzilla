@@ -1,147 +1,51 @@
 use super::*;
+use cogzilla_pgstac::item_meta::{
+    check_item_asset_options, filter_item_search_query, fixup_item_json_doc, item_mosaic_item,
+    item_renders_list_doc, item_self_href, parse_preview_zero_dims, parse_respelled_headers,
+    validate_item_readable_assets,
+};
 
-/// Each asset's own band indexes, as the shared query holds them.
 pub(in crate::http) type AssetBidx = Vec<(String, Vec<u16>)>;
 
-/// The asset options of an item request, as the `/stac` handlers take them. The shared
-/// parser adds every asset's `|bidx=` to one list, which is right for one asset and reads
-/// the wrong bands for several; here each asset keeps its own. Band math on one asset is
-/// not something those handlers do. A tile or a box with it never gets here: the search
-/// routes draw those (`item_picture_by_asset`). A point reads every band of such an asset
-/// and works it out afterwards (`item_fixup`); a preview is not planned here, but stacked
-/// entry by entry as rio-tiler stacks an item (`expand_stac_asset_bidx`); the statistics read it as one
-/// expression over the stacked bands (`item_asset_math`). On what is left, an image over a
-/// posted shape or the info, it is refused, not left out.
-///
-/// Returns each asset's bands and the request's own `bidx`, or `None` when no asset has
-/// options. Only the info, statistics and point handlers read bands asset by asset; on
-/// the others several assets with bands of their own are refused too.
 pub(in crate::http) fn item_asset_options(rest: &[&str], raw_query: &str) -> Result<Option<(AssetBidx, Vec<u16>)>, Resp> {
-    // A preview and the statistics read each entry's own options as the shared parser
-    // records them, and stack the assets (`expand_stac_asset_bidx`).
-    if item_preview_route(rest) || matches!(rest, ["statistics"]) {
-        return Ok(None);
-    }
-    let pairs = query_pairs(raw_query);
-    let mut specs = parse_assets(&pairs)?;
-    // Bands chosen on an asset with band math, which the shared parser has kept: dropped
-    // here, so the options are given back even when no other asset chooses any.
-    let mut dropped = false;
-    if let Some(spec) = specs.iter().find(|s| s.expression.is_some()) {
-        if !matches!(rest, ["point", _]) {
-            return Err(detail(
-                StatusCode::BAD_REQUEST,
-                format!("assets={}|expression= is not supported on this item route yet; use `expression`", spec.name),
-            ));
-        }
-        // An asset's band math is over all of its bands, and wins over its `bidx`.
-        for spec in specs.iter_mut().filter(|s| s.expression.is_some()) {
-            dropped |= spec.indexes.take().is_some();
-        }
-    }
-    if !dropped && specs.iter().all(|s| s.indexes.is_none()) {
-        return Ok(None);
-    }
-    let by_asset = matches!(rest, ["info" | "info.geojson" | "asset_statistics"] | ["point", _]);
-    if specs.len() > 1 && !by_asset {
-        return Err(detail(
-            StatusCode::BAD_REQUEST,
-            "`|bidx=` on several assets is not supported on this item route yet",
-        ));
-    }
-    let own: Vec<u16> = pairs
-        .iter()
-        .filter(|(k, _)| k == "bidx")
-        .flat_map(|(_, v)| v.split(','))
-        .filter_map(|b| b.trim().parse().ok())
-        .collect();
-    Ok(Some((specs.into_iter().filter_map(|s| s.indexes.map(|i| (s.name, i))).collect(), own)))
+    check_item_asset_options(rest, &query_pairs(raw_query)).map_err(param_error)
 }
 
 pub(super) fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
     cogzilla_pgstac::item_meta::item_route_reads(*method == Method::POST, rest, name)
 }
 
-/// Whether an item's route passes over the parameter `name`, one the shared parser checks
-/// (or `algorithm` and its parameters) but the route does not read: the request goes on
-/// without it, as in titiler-pgstac.
 pub(in crate::http) fn item_passes_over(method: &Method, rest: &[&str], name: &str) -> bool {
     (CHECKED.contains(&name) || matches!(name, "algorithm" | "algorithm_params")) && !item_route_reads(method, rest, name)
 }
 
-/// Whether the shared parser's complaint `e` is about a parameter [`item_passes_over`].
 pub(in crate::http) fn item_passes_over_error(method: &Method, rest: &[&str], e: &str) -> bool {
     error_parameter(e).is_some_and(|name| item_passes_over(method, rest, name))
 }
 
-/// What the router does with `/collections/{c}/items/{i}/...`.
 pub(in crate::http) enum ItemRoute {
-    /// Run the `/stac` handlers over this item, then pass the answer through [`item_fixup`].
     Stac(Arc<StacItem>, Option<ItemExtent>),
-    /// Already answered.
     Done(Resp),
 }
 
-/// Where an item lies and the zooms it is worth tiling at, as rio-tiler's STAC reader
-/// derives them: from the projection extension when the item has it, else from its bbox.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::http) struct ItemExtent {
     pub(super) wgs84: [f64; 4],
-    /// The same extent in Web Mercator, when every edge can be placed there.
     pub(super) mercator: Option<[f64; 4]>,
     pub(super) minzoom: i64,
     pub(super) maxzoom: i64,
 }
 
-/// Extent and zoom range of a grid, following rio-tiler: bounds from twenty-one points per
-/// edge, zooms from the size the grid would have once warped to Web Mercator.
 pub(super) fn grid_extent(crs: &CrsModel, grid: ProjGrid) -> ItemExtent {
-    let lonlat: Vec<(f64, f64)> =
-        edge_points(grid.bounds).iter().map(|&(x, y)| crs.to_lonlat_deg(x, y)).collect();
-    let span = |pts: &[(f64, f64)]| -> Option<[f64; 4]> {
-        if pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
-            return None;
-        }
-        Some(pts.iter().fold(
-            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-            |a, p| [a[0].min(p.0), a[1].min(p.1), a[2].max(p.0), a[3].max(p.1)],
-        ))
-    };
-    let wgs84 = span(&lonlat).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-    let merc_pts: Vec<(f64, f64)> = if matches!(crs, CrsModel::Epsg3857) {
-        edge_points(grid.bounds)
-    } else {
-        lonlat.iter().map(|&(lon, lat)| lonlat_deg_to_mercator(lon, lat)).collect()
-    };
-    let mercator = span(&merc_pts);
-    // The same rule `/cog` and `/stac` TileJSON use, on the item's grid.
-    let pixel_to_crs = cogzilla_raster::Affine2D {
-        a: (grid.bounds[2] - grid.bounds[0]) / grid.width,
-        b: 0.0,
-        c: grid.bounds[0],
-        d: 0.0,
-        e: -(grid.bounds[3] - grid.bounds[1]) / grid.height,
-        f: grid.bounds[3],
-    };
-    let (minzoom, maxzoom) =
-        crs.web_mercator_zoom_range(&pixel_to_crs, grid.width as u32, grid.height as u32, 1.0);
-    ItemExtent { wgs84, mercator, minzoom: i64::from(minzoom), maxzoom: i64::from(maxzoom) }
+    let pts = edge_points(grid.bounds);
+    let (wgs84, mercator, minzoom, maxzoom) = grid_extent_wgs84_mercator(crs, grid.bounds, grid.width, grid.height, &pts);
+    ItemExtent { wgs84, mercator, minzoom, maxzoom }
 }
 
-/// The extent of an item. The coordinate system comes from one of its rasters: the first
-/// asset asked for, or the first that can be read.
-pub(super) async fn item_extent(
-    ctx: &Ctx<'_>,
-    doc: &Value,
-    item: &StacItem,
-    readable: &[String],
-    pq: &ParsedQuery,
-) -> Result<ItemExtent, Resp> {
+pub(super) async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, readable: &[String], pq: &ParsedQuery) -> Result<ItemExtent, Resp> {
     let Some(grid) = item_proj_grid(doc, readable) else {
-        // No projection metadata: rio-tiler falls back to the item's bbox and every zoom.
         let b = item.bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-        let (x0, y0) = lonlat_deg_to_mercator(b[0], b[1]);
-        let (x1, y1) = lonlat_deg_to_mercator(b[2], b[3]);
+        let ((x0, y0), (x1, y1)) = (lonlat_deg_to_mercator(b[0], b[1]), lonlat_deg_to_mercator(b[2], b[3]));
         let mercator = [x0, y0, x1, y1].iter().all(|v| v.is_finite()).then_some([x0, y0, x1, y1]);
         return Ok(ItemExtent { wgs84: b, mercator, minzoom: 0, maxzoom: 24 });
     };
@@ -149,150 +53,62 @@ pub(super) async fn item_extent(
     let href = match &wanted {
         Some(name) => item.asset_href(name),
         None => readable.iter().find_map(|name| item.asset_href(name)),
-    };
-    let Some(href) = href else {
-        return Err(detail(StatusCode::NOT_FOUND, "the item has no readable raster asset"));
-    };
+    }.ok_or_else(|| detail(StatusCode::NOT_FOUND, "the item has no readable raster asset"))?;
     let crs = async {
         let cog = ctx.engine.store.open_uri(href).await?;
         ctx.engine.get_or_build_crs(&cog)
-    }
-    .await
-    .map_err(|e| engine_error(&e))?;
+    }.await.map_err(|e| engine_error(&e))?;
     Ok(grid_extent(&crs, grid))
 }
 
-/// An item tile asked for without an extension: a JPEG when every pixel is valid and a
-/// PNG when some are not, as TiTiler chooses.
 pub(in crate::http) async fn item_tile_auto_format(
-    engine: &TileEngine,
-    cogs: &[Arc<cogzilla_io::OpenedCog>],
-    mut treq: crate::engine::TileRequest,
-    pq: &ParsedQuery,
+    engine: &TileEngine, cogs: &[Arc<cogzilla_io::OpenedCog>], treq: crate::engine::TileRequest, pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let formula = pq
-        .color_formula
-        .as_deref()
-        .map(cogzilla_kernel::ColorFormula::parse)
-        .transpose()
-        .map_err(EngineError::BadRequest)?;
-    treq.format = OutputFormat::RawRgba;
-    let mut rgba = engine.tiler.render_multi_cog_tile(cogs, &treq).await?.to_vec();
-    if let Some(formula) = formula {
-        formula.apply_buffer_in_place(&mut rgba, 4);
-    }
     let dim = treq.tile_size as usize;
-    let opaque = rgba.len() == dim * dim * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
-    let (format, content_type) =
-        parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?;
+    let (rgba, opaque) = render_item_tile_auto_rgba(&engine.tiler, cogs, treq, pq.color_formula.as_deref()).await?;
+    let (format, content_type) = parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?;
     Ok((encode_rgba_output_colour(dim, dim, &rgba, format, pq.return_mask), content_type))
 }
 
-/// The place a tile already says it lies, written as titiler-pgstac writes it: degrees
-/// are `EPSG/0/4326` (the shared routes say `OGC/0/CRS84`), and a number is a Python float.
 pub(super) fn respelled(resp: Resp) -> Resp {
     let read = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let (Some(bbox), Some(crs)) = (read("content-bbox"), read("content-crs")) else {
-        return resp;
-    };
-    let epsg = if crs.contains("OGC/0/CRS84") || crs.contains("EPSG/0/4326") {
-        4326
-    } else if let Some(rest) = crs.split("EPSG/0/").nth(1) {
-        let digits = rest.trim_end_matches(['>', ' ']);
-        match digits.parse::<u16>() {
-            Ok(code) => code,
-            Err(_) => return resp,
-        }
-    } else {
-        return resp;
-    };
-    let numbers: Vec<f64> = bbox.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-    match numbers[..] {
-        [west, south, east, north] => placed(resp, [west, south, east, north], epsg),
-        _ => resp,
+    let (Some(bbox), Some(crs)) = (read("content-bbox"), read("content-crs")) else { return resp };
+    match parse_respelled_headers(&bbox, &crs) {
+        Some((bounds, epsg)) => placed(resp, bounds, epsg),
+        None => resp,
     }
 }
 
-/// An item's tile or `bbox` picture with where it lies, as titiler-pgstac's item routes
-/// say it: the tile's bounds in Web Mercator, or the box in the system it was drawn in
-/// (for any supported CRS). A preview or a posted shape is placed by [`item_drawn_placed`].
 pub(in crate::http) fn item_placed(resp: Resp, sub: &[&str], raw_query: &str) -> Resp {
-    if resp.status() != StatusCode::OK {
-        return resp;
-    }
-    // A parameter as the handlers that drew the picture read it: by its key, percent-decoded
-    // as Starlette decodes it, and the last one given.
+    if resp.status() != StatusCode::OK { return resp; }
     let asked = |key: &str| {
-        raw_query
-            .split('&')
-            .rev()
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(k, _)| crate::http::query_key(k) == key)
-            .map(|(_, v)| crate::http::percent_decode(v))
+        raw_query.split('&').rev().filter_map(|p| p.split_once('='))
+            .find(|(k, _)| crate::http::query_key(k) == key).map(|(_, v)| crate::http::percent_decode(v))
     };
     match sub {
         ["tiles", "WebMercatorQuad", z, x, y] => {
-            let (Ok(z), Ok(x), Some((y, _, _))) = (z.parse::<u8>(), x.parse::<u32>(), crate::http::parse_y_scale_ext(y)) else {
-                return resp;
-            };
-            if z > 30 || u64::from(x.max(y)) >= 1u64 << z {
-                return resp;
-            }
-            // A buffered tile reaches past its bounds by an amount that depends on its
-            // size: it goes without the headers sooner than with the wrong ones.
-            if asked("buffer").is_some_and(|b| b.parse::<f64>() != Ok(0.0)) {
-                return respelled(resp);
-            }
-            let (west, south, east, north) = tile_bounds_3857(TileCoord { z, x, y });
-            placed(resp, [west, south, east, north], 3857)
+            let (Ok(z), Ok(x), Some((y, _, _))) = (z.parse::<u8>(), x.parse::<u32>(), crate::http::parse_y_scale_ext(y)) else { return resp };
+            if z > 30 || u64::from(x.max(y)) >= 1u64 << z { return resp; }
+            if asked("buffer").is_some_and(|b| b.parse::<f64>() != Ok(0.0)) { return respelled(resp); }
+            let (w, s, e, n) = tile_bounds_3857(TileCoord { z, x, y });
+            placed(resp, [w, s, e, n], 3857)
         }
         ["tiles", ..] => respelled(resp),
         ["bbox", seg] | ["bbox", seg, _] => {
-            let Some((bbox, _)) = crate::http::parse_bbox4(seg) else {
-                return resp;
-            };
-            let parse_sys = |key: &str, default: (CrsModel, u16)| match asked(key)
-                .as_deref()
-                .map(crate::http::parse_coord_crs_with_epsg)
-            {
-                None => Some(default),
-                Some(Ok(pair)) => Some(pair),
-                Some(Err(_)) => None,
-            };
-            let Some((given_crs, given_epsg)) = parse_sys("coord_crs", (CrsModel::Geographic, 4326)) else {
-                return resp;
-            };
-            let Some((drawn_crs, drawn_epsg)) = parse_sys("dst_crs", (given_crs.clone(), given_epsg)) else {
-                return resp;
-            };
-            let bounds = if given_epsg == drawn_epsg {
-                bbox
-            } else {
-                let Ok(wgs_bbox) = crate::http::bbox_to_wgs84(bbox, Some(&given_crs)) else {
-                    return resp;
-                };
-                if drawn_epsg == 4326 {
-                    wgs_bbox
-                } else {
-                    let Ok(reproj) = crate::http::reproject_wgs84_bounds(wgs_bbox, &drawn_crs) else {
-                        return resp;
-                    };
-                    reproj
-                }
-            };
-            if bounds.iter().any(|c| !c.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
-                return resp;
-            }
-            let spelled = asked("dst_crs").or_else(|| asked("coord_crs"));
-            placed_as(resp, bounds, drawn_epsg, spelled.as_deref())
+            let Some((bbox, _)) = crate::http::parse_bbox4(seg) else { return resp };
+            let (coord_raw, dst_raw) = (asked("coord_crs"), asked("dst_crs"));
+            let Some((bounds, drawn_epsg)) = resolve_item_bbox_placed(
+                bbox, coord_raw.as_deref(), dst_raw.as_deref(),
+                |s| crate::http::parse_coord_crs_with_epsg(s).ok(),
+                |b, c| crate::http::bbox_to_wgs84(b, Some(c)).ok(),
+                |b, c| crate::http::reproject_wgs84_bounds(b, c).ok(),
+            ) else { return resp };
+            placed_as(resp, bounds, drawn_epsg, dst_raw.as_deref().or(coord_raw.as_deref()))
         }
         _ => resp,
     }
 }
 
-/// An item's preview or posted `feature` picture with where it lies, from what the `/stac`
-/// handler that drew it worked out (the raster's own system for a preview): the place
-/// [`item_placed`] cannot tell from the path, in titiler-pgstac's spelling.
 pub(in crate::http) fn item_drawn_placed(resp: Resp, sub: &[&str], drawn: Option<([f64; 4], Option<u16>, bool)>) -> Resp {
     let picture = match sub {
         ["preview", ..] | ["feature", ..] => true,
@@ -307,208 +123,67 @@ pub(in crate::http) fn item_drawn_placed(resp: Resp, sub: &[&str], drawn: Option
     }
 }
 
-/// Band math on an item's statistics, as titiler-pgstac reads it: `b1..bn` over the bands
-/// of the assets stacked in order, and never an asset's name (`Invalid band/asset name`).
-/// Which bands there are is the stack's to say (`expand_stac_asset_bidx`).
 pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<(), EngineError> {
     Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(EngineError::BadRequest)
 }
 
-/// Make a `/stac` answer read the way titiler-pgstac's item routes do.
 pub(in crate::http) fn item_fixup(
-    sub: &[&str],
-    extent: Option<&ItemExtent>,
-    raw_query: &str,
-    body: Bytes,
-    content_type: &'static str,
+    sub: &[&str], extent: Option<&ItemExtent>, raw_query: &str, body: Bytes, content_type: &'static str,
 ) -> Result<(Bytes, &'static str), Resp> {
-    // TiTiler names the media type after the extension that was asked for.
-    if let ["tiles", .., last] = sub
-        && last.ends_with(".jpg")
-        && content_type == "image/jpeg"
-    {
+    if let ["tiles", .., last] = sub && last.ends_with(".jpg") && content_type == "image/jpeg" {
         return Ok((body, "image/jpg"));
     }
-    let wants_json = matches!(sub, ["info" | "info.geojson"] | ["point", _] | [_, "tilejson.json"]);
-    if !wants_json {
+    if !matches!(sub, ["info" | "info.geojson"] | ["point", _] | [_, "tilejson.json"]) {
         return Ok((body, content_type));
     }
-    let Ok(mut doc) = serde_json::from_slice::<Value>(&body) else {
-        return Ok((body, content_type));
-    };
-    // Per-asset fields the `/stac` routes add and titiler-pgstac does not have.
-    let strip = |assets: Option<&mut serde_json::Map<String, Value>>| {
-        for info in assets.into_iter().flat_map(|m| m.values_mut()) {
-            if let Some(info) = info.as_object_mut() {
-                for key in ["minzoom", "maxzoom", "wgs84_bounds"] {
-                    info.remove(key);
-                }
-            }
-        }
-    };
-    match sub {
-        ["info"] => strip(doc.as_object_mut()),
-        ["info.geojson"] => {
-            strip(doc.get_mut("properties").and_then(Value::as_object_mut));
-            // The feature is the item's extent, not its footprint.
-            if let Some(e) = extent {
-                let [w, s, e_, n] = e.wgs84;
-                doc["bbox"] = json!([w, s, e_, n]);
-                doc["geometry"] = json!({
-                    "type": "Polygon",
-                    "coordinates": [[[w, s], [e_, s], [e_, n], [w, n], [w, s]]]
-                });
-            }
-        }
-        ["point", _] => {
-            if let Some(names) = doc.get_mut("band_names").and_then(Value::as_array_mut) {
-                for (i, name) in names.iter_mut().enumerate() {
-                    *name = json!(format!("b{}", i + 1));
-                }
-            }
-            // The `/stac` handler returns the bands as they are; band math is applied here,
-            // each asset's own first.
-            let pairs = query_pairs(raw_query);
-            if let Err(message) = point_asset_math(&mut doc, &pairs) {
-                return Err(detail(StatusCode::BAD_REQUEST, message));
-            }
-            if let Some(expression) = request_expression(&pairs) {
-                let values = doc["values"].as_array().cloned().unwrap_or_default();
-                let descriptions: Vec<String> = doc["band_descriptions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d.as_str().map(str::to_string))
-                    .collect();
-                match point_expression(expression, &values, &descriptions) {
-                    Ok((values, names, described)) => {
-                        doc["values"] = json!(values);
-                        doc["band_names"] = json!(names);
-                        doc["band_descriptions"] = json!(described);
-                    }
-                    Err(message) => return Err(detail(StatusCode::BAD_REQUEST, message)),
-                }
-            }
-        }
-        [_, "tilejson.json"] => {
-            if let Some(e) = extent {
-                let pairs = query_pairs(raw_query);
-                doc["bounds"] = json!(e.wgs84);
-                if query_value(&pairs, "minzoom").is_none() {
-                    doc["minzoom"] = json!(e.minzoom);
-                }
-                if query_value(&pairs, "maxzoom").is_none() {
-                    doc["maxzoom"] = json!(e.maxzoom);
-                }
-                let minzoom = doc["minzoom"].clone();
-                doc["center"] =
-                    json!([(e.wgs84[0] + e.wgs84[2]) / 2.0, (e.wgs84[1] + e.wgs84[3]) / 2.0, minzoom]);
-            }
-        }
-        _ => {}
-    }
+    let Ok(mut doc) = serde_json::from_slice::<Value>(&body) else { return Ok((body, content_type)); };
+    let pairs = query_pairs(raw_query);
+    let ext_tuple = extent.map(|e| (e.wgs84, e.minzoom, e.maxzoom));
+    fixup_item_json_doc(sub, ext_tuple, &pairs, &mut doc, point_asset_math, point_expression)
+        .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))?;
     Ok((Bytes::from(doc.to_string()), content_type))
 }
 
-/// An item's `preview/{width}x{height}.{format}` with a side of zero, as the
-/// `preview.{format}` it stands for: a zero is a side left to follow the other, or
-/// `max_size` when both are, as TiTiler has it. The side that is given goes into the query,
-/// where it outranks `max_size` as it does in rio-tiler. Any other path is left alone.
 pub(in crate::http) fn item_preview_by_query(rest: &[&str], pq: &mut ParsedQuery) -> Option<String> {
-    let ["preview", dims] = rest else { return None };
-    let (sides, ext) = dims.split_once('.')?;
-    let (w, h) = sides.split_once('x')?;
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-    if (w != 0 && h != 0) || w > MAX_PART_SIDE || h > MAX_PART_SIDE {
-        return None;
-    }
-    pq.width = (w != 0).then_some(w);
-    pq.height = (h != 0).then_some(h);
-    Some(format!("preview.{ext}"))
+    let (w, h, route) = parse_preview_zero_dims(rest, MAX_PART_SIDE)?;
+    (pq.width, pq.height) = (w, h);
+    Some(route)
 }
 
-/// Resolve the item behind `/collections/{collection}/items/{item_id}/...` and answer what
-/// is specific to titiler-pgstac. Everything else goes to the `/stac` handlers.
 pub(in crate::http) async fn item_route(
-    ctx: &Ctx<'_>,
-    method: &Method,
-    collection: &str,
-    item_id: &str,
-    rest: &[&str],
-    pq: &ParsedQuery,
-    body: Option<Bytes>,
+    ctx: &Ctx<'_>, method: &Method, collection: &str, item_id: &str,
+    rest: &[&str], pq: &ParsedQuery, body: Option<Bytes>,
 ) -> ItemRoute {
     use ItemRoute::Done;
     let Some(pg) = ctx.engine.pgstac() else {
-        return Done(detail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables",
-        ));
+        return Done(detail(StatusCode::SERVICE_UNAVAILABLE, "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables"));
     };
-    // What FastAPI answers before the item is looked for: the method, then the path.
     let pairs = query_pairs(ctx.raw_query);
-    if let Some(resp) = item_path_error(method, rest, pq, &pairs) {
-        return Done(resp);
-    }
+    if let Some(resp) = item_path_error(method, rest, pq, &pairs) { return Done(resp); }
     let base = format!("/collections/{collection}/items/{item_id}");
     let (collection, item_id) = (percent_decode(collection), percent_decode(item_id));
     let doc = match pg.get_item_cached(&collection, &item_id).await {
         Ok(Some(doc)) => doc,
-        Ok(None) => {
-            return Done(detail(
-                StatusCode::NOT_FOUND,
-                format!("No item '{item_id}' found in '{collection}' collection"),
-            ));
-        }
+        Ok(None) => return Done(detail(StatusCode::NOT_FOUND, format!("No item '{item_id}' found in '{collection}' collection"))),
         Err(e) => return Done(db_error(&e)),
     };
-    let readable = readable_assets(&doc);
-    let self_href = doc
-        .get("links")
-        .and_then(Value::as_array)
-        .and_then(|links| links.iter().find(|l| l["rel"] == "self"))
-        .and_then(|l| l["href"].as_str())
-        .unwrap_or("");
+    let (readable, self_href) = (readable_assets(&doc), item_self_href(&doc));
     let mut item = stac_item_from_json(&doc, self_href);
-    // `/stac` goes by an href's extension where an asset has no media type. Here every
-    // asset `/assets` lists can be read, whatever its href looks like.
     for name in &readable {
         if !item.assets.contains_key(name)
             && let Some(href) = doc["assets"][name]["href"].as_str().filter(|h| !h.is_empty())
         {
-            item.assets.insert(
-                name.clone(),
-                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href)),
-            );
+            item.assets.insert(name.clone(), crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href)));
         }
     }
-    // With no `self` link a relative href is relative to nothing: such an asset is not
-    // read from wherever the server happens to run.
     if self_href.is_empty() {
-        item.assets.retain(|name, _| {
-            doc["assets"][name]["href"].as_str().is_some_and(|h| h.contains("://") || h.starts_with('/'))
-        });
+        item.assets.retain(|name, _| doc["assets"][name]["href"].as_str().is_some_and(|h| h.contains("://") || h.starts_with('/')));
     }
-    let item = Arc::new(item);
-    let get = *method == Method::GET;
+    let (item, get) = (Arc::new(item), *method == Method::GET);
 
     match rest {
         ["assets"] if get => return Done(json_resp(StatusCode::OK, &json!(readable))),
-        ["renders"] if get => {
-            let renders: serde_json::Map<String, Value> = item_renders(&doc)
-                .iter()
-                .map(|r| (r.name.clone(), item_render_json(ctx.host, &base, &item_id, r)))
-                .collect();
-            return Done(json_resp(
-                StatusCode::OK,
-                &json!({ "renders": renders, "links": [{
-                    "href": format!("{}{base}/renders", ctx.host),
-                    "rel": "self",
-                    "type": "application/json",
-                    "title": "List STAC Renders metadata"
-                }]}),
-            ));
-        }
+        ["renders"] if get => return Done(json_resp(StatusCode::OK, &item_renders_list_doc(ctx.host, &base, &item_id, &doc))),
         ["renders", render_id] if get => {
             let wanted = percent_decode(render_id);
             return Done(match item_renders(&doc).iter().find(|r| r.name == wanted) {
@@ -517,40 +192,18 @@ pub(in crate::http) async fn item_route(
             });
         }
         ["WMTSCapabilities.xml"] if get => {
-            let extent = match item_extent(ctx, &doc, &item, &readable, pq).await {
-                Ok(e) => e,
-                Err(r) => return Done(r),
-            };
+            let extent = match item_extent(ctx, &doc, &item, &readable, pq).await { Ok(e) => e, Err(r) => return Done(r) };
             let source = WmtsSource {
-                title: "TiTiler",
-                bounds: extent.wgs84,
-                minzoom: extent.minzoom,
-                maxzoom: extent.maxzoom,
-                // Each render that can make a tile is a layer.
-                default_layers: item_renders(&doc)
-                    .into_iter()
-                    .filter(|r| r.valid)
-                    .map(|r| (r.name, urlencode_doseq(&r.params)))
-                    .collect(),
+                title: "TiTiler", bounds: extent.wgs84, minzoom: extent.minzoom, maxzoom: extent.maxzoom,
+                default_layers: item_renders(&doc).into_iter().filter(|r| r.valid).map(|r| (r.name, urlencode_doseq(&r.params))).collect(),
             };
             return Done(wmts(ctx, &base, source, &pairs));
         }
         ["tiles"] | ["tiles", _] if get => {
-            if let ["tiles", tms] = rest
-                && let Err(r) = check_tms(tms)
-            {
-                return Done(r);
-            }
-            if let Some(r) = tileset_format_error(&pairs) {
-                return Done(r);
-            }
-            let extent = match item_extent(ctx, &doc, &item, &readable, pq).await {
-                Ok(e) => e,
-                Err(r) => return Done(r),
-            };
-            let metadata = json!({
-                "bounds": extent.wgs84, "minzoom": extent.minzoom, "maxzoom": extent.maxzoom
-            });
+            if let ["tiles", tms] = rest && let Err(r) = check_tms(tms) { return Done(r); }
+            if let Some(r) = tileset_format_error(&pairs) { return Done(r); }
+            let extent = match item_extent(ctx, &doc, &item, &readable, pq).await { Ok(e) => e, Err(r) => return Done(r) };
+            let metadata = json!({ "bounds": extent.wgs84, "minzoom": extent.minzoom, "maxzoom": extent.maxzoom });
             return Done(match rest {
                 ["tiles", tms] => tileset(ctx, &base, &metadata, tms, &pairs),
                 _ => tilesets(ctx, &base, &metadata, &pairs),
@@ -559,154 +212,51 @@ pub(in crate::http) async fn item_route(
         _ => {}
     }
 
-    if let (["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"], Some(resp)) = (rest, tile_bounds_error(&pairs)) {
-        return Done(resp);
-    }
-    if let (["point", _], Some(resp)) = (rest, point_query_error(&pairs)) {
-        return Done(resp);
-    }
-    if item_route_needs_assets(rest) {
-        if pq.assets.is_empty() {
-            return Done(missing_query_param("assets"));
-        }
-        for asset in &pq.assets {
-            let name = asset.split('|').next().unwrap_or(asset);
-            if !readable.iter().any(|r| r == name) {
-                let known: Vec<String> = readable.iter().map(|r| format!("'{r}'")).collect();
-                return Done(detail(
-                    StatusCode::NOT_FOUND,
-                    format!("'{name}' is not valid, should be one of [{}]", known.join(", ")),
-                ));
-            }
-        }
-    }
-    // The routes whose answer depends on where the item lies.
-    let needs_extent = matches!(rest, ["info.geojson"] | ["tiles", _, _, _, _] | [_, "tilejson.json"]);
-    let extent = if needs_extent {
-        match item_extent(ctx, &doc, &item, &readable, pq).await {
-            Ok(e) => Some(e),
-            Err(r) => return Done(r),
-        }
-    } else {
-        None
-    };
-    // A tile that does not touch the item is a 404, as in rio-tiler's `tile_exists`.
-    if let (["tiles", "WebMercatorQuad", zs, xs, ys], Some(m)) =
-        (rest, extent.as_ref().and_then(|e| e.mercator))
+    if let (["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"], Some(resp)) = (rest, tile_bounds_error(&pairs)) { return Done(resp); }
+    if let (["point", _], Some(resp)) = (rest, point_query_error(&pairs)) { return Done(resp); }
+    if item_route_needs_assets(rest) && let Err(e) = validate_item_readable_assets(&pq.assets, &readable) { return Done(param_error(e)); }
+    let extent = if matches!(rest, ["info.geojson"] | ["tiles", _, _, _, _] | [_, "tilejson.json"]) {
+        match item_extent(ctx, &doc, &item, &readable, pq).await { Ok(e) => Some(e), Err(r) => return Done(r) }
+    } else { None };
+    if let (["tiles", "WebMercatorQuad", zs, xs, ys], Some(m)) = (rest, extent.as_ref().and_then(|e| e.mercator))
         && let Some((y, _, _)) = parse_y_scale_ext(ys)
         && let Ok(Some(tile)) = parse_zxy(zs, xs, y)
     {
-        let TileCoord { z, x, y } = tile;
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let touches = min_x < m[2] && max_x > m[0] && max_y > m[1] && min_y < m[3];
-        if !touches {
-            return Done(detail(
-                StatusCode::NOT_FOUND,
-                format!("Tile(x={x}, y={y}, z={z}) is outside bounds"),
-            ));
+        if !(min_x < m[2] && max_x > m[0] && max_y > m[1] && min_y < m[3]) {
+            return Done(detail(StatusCode::NOT_FOUND, format!("Tile(x={}, y={}, z={}) is outside bounds", tile.x, tile.y, tile.z)));
         }
     }
-    // Band math on one asset, and bands chosen on each of several, are things the search
-    // routes draw and the `/stac` ones do not: a tile or a box of this item with either
-    // is drawn by the search routes, from this item alone. So are the statistics of a
-    // posted feature, which titiler-pgstac works out for an item as for a mosaic of it.
-    let posted_statistics = *method == Method::POST && rest == ["statistics"];
-    if (get && item_picture_by_asset(rest, &pairs)) || posted_statistics {
-        let assets: std::collections::BTreeMap<String, Value> = doc["assets"]
-            .as_object()
-            .map(|a| a.iter().filter(|(name, _)| readable.contains(name)).map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default();
-        let bbox = doc["bbox"].as_array().and_then(|b| match b.len() {
-            4 => Some([b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?]),
-            6 => Some([b[0].as_f64()?, b[1].as_f64()?, b[3].as_f64()?, b[4].as_f64()?]),
-            _ => None,
-        });
-        // What is drawn is cached under the item and where its assets are read from.
-        let identity = source_identity(&(&collection, &item_id, &item.assets));
-        let only = Arc::new(vec![MosaicItem {
-            id: item_id.clone(),
-            collection: Some(collection.clone()),
-            bbox,
-            assets,
-            self_href: (!self_href.is_empty()).then(|| self_href.to_string()),
-        }]);
-        let rec = SearchRecord {
-            hash: format!("item-{identity:016x}"),
-            search: Value::Null,
-            where_clause: None,
-            orderby: None,
-            lastused: None,
-            usecount: None,
-            metadata: Value::Null,
-        };
-        let ctx = Ctx {
-            engine: ctx.engine,
-            host: ctx.host,
-            forwarded_prefix: ctx.forwarded_prefix,
-            path: ctx.path,
-            raw_query: ctx.raw_query,
-            if_none_match: ctx.if_none_match,
-            only: Some(&only),
-        };
-        // A tile the grid does not have is outside the item like any other.
+    if (get && item_picture_by_asset(rest, &pairs)) || (*method == Method::POST && rest == ["statistics"]) {
         if let ["tiles", _, zs, xs, ys] = rest
             && let (Ok(z), Ok(x), Some((y, _, _))) = (zs.parse::<u32>(), xs.parse::<u64>(), crate::http::parse_y_scale_ext(ys))
             && (z > 30 || x >= (1u64 << z) || u64::from(y) >= (1u64 << z))
         {
             return Done(detail(StatusCode::NOT_FOUND, format!("Tile(x={x}, y={y}, z={z}) is outside bounds")));
         }
-        // What only a search reads means nothing to an item, and titiler-pgstac passes it
-        // over there: the search routes are not shown it.
-        let query = without_search_options(ctx.raw_query);
-        // Nor what the item's route passes over, which the search routes would check.
-        let query: String = query
-            .split('&')
-            .filter(|part| {
-                let name = crate::http::query_key(part.split('=').next().unwrap_or(part));
-                let name = name.as_ref();
-                !CHECKED.contains(&name) || item_route_reads(method, rest, name)
-            })
-            .collect::<Vec<_>>()
-            .join("&");
+        let identity = source_identity(&(&collection, &item_id, &item.assets));
+        let only = Arc::new(vec![item_mosaic_item(&collection, &item_id, &doc, &readable, self_href)]);
+        let rec = SearchRecord {
+            hash: format!("item-{identity:016x}"), search: Value::Null,
+            where_clause: None, orderby: None, lastused: None, usecount: None, metadata: Value::Null,
+        };
+        let ctx = Ctx { only: Some(&only), ..*ctx };
+        let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest, |k| crate::http::query_key(k).into_owned());
         let (own, pairs) = (crate::http::query::parse_searches_request(&query).common, query_pairs(&query));
         return Done(Box::pin(mosaic_route(&ctx, pg, &base, &rec, rest, body.as_ref(), own, &pairs)).await);
     }
     ItemRoute::Stac(item, extent)
 }
 
-/// A query string without the parameters only a search's routes read.
+#[cfg(test)]
 pub(super) fn without_search_options(raw_query: &str) -> String {
     cogzilla_pgstac::item_meta::without_search_options(raw_query, |k| crate::http::query_key(k).into_owned())
 }
 
-/// Whether an item request is one the search routes draw: a tile or a box whose assets
-/// carry band math, or bands of their own on more than one of them, or one asked for as an
-/// array. A box is one with a format in its path, as titiler-pgstac's item routes have it.
 pub(super) fn item_picture_by_asset(rest: &[&str], pairs: &[(String, String)]) -> bool {
-    let picture = match rest {
-        ["tiles", "WebMercatorQuad", _, _, _] => true,
-        ["bbox", seg] => matches!(crate::http::parse_bbox4(seg), Some((_, Some(_)))),
-        // A side of zero follows the other, or the data's own resolution: a size the
-        // search routes work out and the `/stac` ones refuse.
-        ["bbox", _, dims] if matches!(path_size(dims, pairs), Ok((PartSize::Query { .. }, Some(_)))) => return true,
-        ["bbox", _, dims] => matches!(crate::http::parse_wxh_ext(dims), Ok((_, _, Some(_)))),
-        _ => false,
-    };
-    if !picture {
-        return false;
-    }
-    // An array, as `.npy` or as a GeoTIFF, is written by the search routes in the data's
-    // own type, as titiler-pgstac writes it; the `/stac` routes write float32.
-    let format = rest
-        .last()
-        .and_then(|last| last.rsplit_once('.'))
-        .map(|(_, ext)| ext)
-        .filter(|ext| !ext.contains(','))
-        .or_else(|| query_value(pairs, "format").or_else(|| query_value(pairs, "f")));
-    if matches!(format, Some("npy" | "tif" | "tiff")) {
-        return true;
-    }
-    let Ok(specs) = parse_assets(pairs) else { return false };
-    specs.iter().any(|s| s.expression.is_some()) || (specs.len() > 1 && specs.iter().any(|s| s.indexes.is_some()))
+    cogzilla_pgstac::item_meta::is_item_picture_by_asset(
+        rest, pairs,
+        |seg| matches!(crate::http::parse_bbox4(seg), Some((_, Some(_)))),
+        |dims| matches!(crate::http::parse_wxh_ext(dims), Ok((_, _, Some(_)))),
+    )
 }
-

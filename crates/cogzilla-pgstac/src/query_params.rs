@@ -1,19 +1,30 @@
 //! Pure titiler-pgstac query parameter parsing and validation helpers.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{Lookup, SearchLimits};
+use crate::item_meta::CHECKED_PARAMS;
+use crate::search_meta::{list_item_links, quote_plus, search_json};
+use crate::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParamError {
+    Missing(&'static str),
     Invalid {
         loc: &'static str,
         name: &'static str,
         msg: String,
     },
+    Literal {
+        loc: &'static str,
+        name: &'static str,
+        msg: String,
+        input: String,
+        expected: Option<&'static str>,
+    },
     BadRequest(String),
     NotFound,
+    NotFoundMsg(String),
 }
 
 impl ParamError {
@@ -388,4 +399,340 @@ pub fn sample_grid_for_part(
         _ => return None,
     };
     crate::SampleGrid::for_image(w, h, false)
+}
+
+/// Validate `f` for tileset / tilesets endpoints (`html` or `json`).
+pub fn validate_tileset_format(pairs: &[(String, String)]) -> Option<ParamError> {
+    let f = query_value(pairs, "f").filter(|f| !matches!(*f, "html" | "json"))?;
+    Some(ParamError::Literal {
+        loc: "query",
+        name: "f",
+        msg: "Input should be 'html' or 'json'".into(),
+        input: f.to_string(),
+        expected: Some("'html' or 'json'"),
+    })
+}
+
+/// Validate `colormap_name` (lowercase and known).
+pub fn validate_colormap_name(
+    pairs: &[(String, String)],
+    is_known: impl Fn(&str) -> bool,
+) -> Option<ParamError> {
+    let name = query_value(pairs, "colormap_name")?;
+    (!is_known(name) || name.chars().any(char::is_uppercase)).then(|| ParamError::Literal {
+        loc: "query",
+        name: "colormap_name",
+        msg: "Input should be the name of a colour map (see /colorMaps)".into(),
+        input: name.to_string(),
+        expected: None,
+    })
+}
+
+/// Validate FastAPI picture query parameters before rendering or describing a mosaic.
+pub fn validate_render_query(
+    pairs: &[(String, String)],
+    is_valid_resample: impl Fn(&str, &str) -> bool,
+    is_valid_selection: impl Fn(&str) -> bool,
+    is_valid_formula: impl Fn(&str) -> bool,
+    is_valid_algorithm: impl Fn(&str) -> bool,
+    is_valid_colormap: impl Fn(&str) -> bool,
+) -> Option<ParamError> {
+    if let Some(err) = tile_bounds_error(pairs) {
+        return Some(err);
+    }
+    if let Some(map) = query_value(pairs, "colormap")
+        && !map.is_empty()
+        && !matches!(map.trim(), "NaN" | "Infinity" | "-Infinity")
+        && serde_json::from_str::<Value>(map).map_or(true, |v| v.is_string())
+    {
+        return Some(ParamError::BadRequest("Could not parse the colormap value.".into()));
+    }
+    if let Some(err) = validate_colormap_name(pairs, is_valid_colormap) {
+        return Some(err);
+    }
+    for (key, value) in pairs {
+        let wrong = match key.as_str() {
+            "rescale" => {
+                let pair = |v: &Value| {
+                    v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
+                };
+                let good = if value.trim_start().starts_with('[') {
+                    serde_json::from_str::<Value>(value).is_ok_and(|v| {
+                        pair(&v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(pair))
+                    })
+                } else {
+                    let parts: Vec<&str> = value.split(',').collect();
+                    parts.len() == 2 && parts.iter().all(|p| py_number(p).is_some())
+                };
+                (!good).then_some(("rescale", "Input should be a range, as min,max"))
+            }
+            "resampling" => (!is_valid_resample("resampling", value))
+                .then_some(("resampling", "Input should be a resampling method")),
+            "reproject" => (!is_valid_resample("reproject", value))
+                .then_some(("reproject", "Input should be a resampling method")),
+            "pixel_selection" => (!is_valid_selection(value))
+                .then_some(("pixel_selection", "Input should be a pixel selection method")),
+            "color_formula" => (value.is_empty()
+                || value.starts_with(char::is_whitespace)
+                || (!is_valid_formula(value)
+                    && !value.split_whitespace().next().is_some_and(|op| {
+                        matches!(op.to_ascii_lowercase().as_str(), "gamma" | "sigmoidal" | "saturation")
+                    })))
+            .then_some(("color_formula", "Input should be a colour formula")),
+            "nodata" => py_number(value).is_none().then_some(("nodata", "Input should be a valid number")),
+            "unscale" => parse_bool_strict(value).is_none().then_some(("unscale", "Input should be a valid boolean")),
+            "return_mask" => parse_bool_strict(value).is_none().then_some(("return_mask", "Input should be a valid boolean")),
+            "asset_as_band" => parse_bool_strict(value).is_none().then_some(("asset_as_band", "Input should be a valid boolean")),
+            "exitwhenfull" => parse_bool_strict(value).is_none().then_some(("exitwhenfull", "Input should be a valid boolean")),
+            "skipcovered" => parse_bool_strict(value).is_none().then_some(("skipcovered", "Input should be a valid boolean")),
+            "items_limit" => (!py_whole(value)).then_some(("items_limit", "Input should be a valid integer")),
+            "time_limit" => (!py_whole(value)).then_some(("time_limit", "Input should be a valid integer")),
+            "scan_limit" => (!py_whole(value)).then_some(("scan_limit", "Input should be a valid integer")),
+            "algorithm" => (!is_valid_algorithm(value))
+                .then_some(("algorithm", "Input should be the name of an algorithm")),
+            "algorithm_params" => serde_json::from_str::<Value>(value)
+                .is_err()
+                .then_some(("algorithm_params", "Input should be valid JSON")),
+            _ => None,
+        };
+        if let Some((name, msg)) = wrong {
+            return Some(ParamError::invalid("query", name, msg));
+        }
+    }
+    None
+}
+
+/// Map a shared-parser complaint to 422 (for FastAPI-checked params) or 400.
+pub fn classify_parse_error(e: &str) -> ParamError {
+    match error_parameter(e) {
+        Some(name) if e.starts_with("invalid ") && CHECKED_PARAMS.contains(&name) => {
+            let static_name = CHECKED_PARAMS.iter().copied().find(|&c| c == name).unwrap_or("query");
+            let msg = if static_name.ends_with("crs") {
+                "Value error, invalid CRS format"
+            } else {
+                "Input should be a valid value"
+            };
+            ParamError::invalid("query", static_name, msg)
+        }
+        _ => ParamError::BadRequest(e.to_string()),
+    }
+}
+
+/// Reject band math expressions referencing asset names (`b1..bn` only).
+pub fn check_expression_names(expr_raw: Option<&str>, names: &[String]) -> Result<(), ParamError> {
+    if let Some(expression) = expr_raw {
+        let words = expression.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if let Some(name) = words.filter(|w| !w.is_empty()).find(|w| names.iter().any(|n| n == w)) {
+            return Err(ParamError::BadRequest(format!("Invalid band/asset name '{name}'")));
+        }
+    }
+    Ok(())
+}
+
+/// Parse WebMercator `(z, x, y)` path segments; `Ok(None)` means out-of-grid (204).
+pub fn parse_zxy_raw(zs: &str, xs: &str, y: u32) -> Result<Option<(u8, u32, u32)>, ParamError> {
+    let bad = |name: &'static str| ParamError::invalid("path", name, "Input should be a valid integer");
+    let z = zs.parse::<u32>().map_err(|_| bad("z"))?;
+    let x = xs.parse::<u32>().map_err(|_| bad("x"))?;
+    if z > 30 || (x as u64) >= (1u64 << z) || (y as u64) >= (1u64 << z) {
+        return Ok(None);
+    }
+    Ok(Some((z as u8, x, y)))
+}
+
+/// Validate a path format extension (returns 422 `ParamError` when unknown).
+pub fn validate_format_ext(ext: Option<&str>) -> Option<ParamError> {
+    ext.filter(|e| !e.is_empty() && !is_known_format(e)).map(|_| {
+        ParamError::invalid(
+            "path",
+            "format",
+            "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'",
+        )
+    })
+}
+
+/// Parsed raw statistics query parameters before constructing `cogzilla_zonal::StatsOptions`.
+#[derive(Debug, Clone)]
+pub struct RawStatsParams {
+    pub categorical: bool,
+    pub categories: Vec<f64>,
+    pub percentiles: Vec<i64>,
+    pub histogram_bins_raw: Option<String>,
+    pub histogram_range_raw: Option<String>,
+    pub cover_scale: usize,
+}
+
+/// Parse TiTiler's statistics query parameters (`categorical`, `c`, `p`, `histogram_bins`, `histogram_range`, `cover_scale`).
+pub fn parse_raw_stats_params(pairs: &[(String, String)]) -> Result<RawStatsParams, ParamError> {
+    let categorical = match query_value(pairs, "categorical") {
+        None => false,
+        Some(v) => parse_bool_strict(v)
+            .ok_or_else(|| ParamError::invalid("query", "categorical", "Input should be a valid boolean"))?,
+    };
+    let all = |name: &'static str| pairs.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str());
+    let mut categories = Vec::new();
+    for v in all("c") {
+        let c = v
+            .parse::<f64>()
+            .ok()
+            .filter(|c| c.is_finite())
+            .ok_or_else(|| ParamError::invalid("query", "c", "Input should be a valid number"))?;
+        categories.push(c);
+    }
+    let percentiles: Result<Vec<i64>, ParamError> = all("p")
+        .map(|v| {
+            v.parse::<i64>()
+                .ok()
+                .filter(|p| (0..=100).contains(p))
+                .ok_or_else(|| ParamError::invalid("query", "p", "Input should be a valid integer"))
+        })
+        .collect();
+    let percentiles = percentiles?;
+    let histogram_bins_raw = if let Some(v) = query_value(pairs, "histogram_bins") {
+        if !v.split(',').all(|p| p.parse::<u32>().is_ok()) {
+            return Err(ParamError::invalid(
+                "query",
+                "histogram_bins",
+                r"String should match pattern '^\d+(,\d+)*$'",
+            ));
+        }
+        Some(v.to_string())
+    } else {
+        None
+    };
+    let histogram_range_raw = query_value(pairs, "histogram_range").map(str::to_string);
+    let cover_scale = match query_value(pairs, "cover_scale") {
+        None => 10,
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or_else(|| {
+                ParamError::invalid("query", "cover_scale", "Input should be an integer from 1 to 1000")
+            })?,
+    };
+    Ok(RawStatsParams {
+        categorical,
+        categories,
+        percentiles,
+        histogram_bins_raw,
+        histogram_range_raw,
+        cover_scale,
+    })
+}
+
+/// Parse `GET /searches/list` query parameters (`limit`, `offset`, `sortby`, and metadata filters).
+pub fn parse_list_searches_query(
+    pairs: &[(String, String)],
+) -> Result<(i64, i64, Vec<SearchOrder>, Vec<(String, String)>), ParamError> {
+    let limit = match query_value(pairs, "limit").map(str::parse::<i64>) {
+        None => 10,
+        Some(Ok(n)) if (1..=1000).contains(&n) => n,
+        Some(_) => {
+            return Err(ParamError::invalid(
+                "query",
+                "limit",
+                "Input should be between 1 and 1000",
+            ));
+        }
+    };
+    let offset = match query_value(pairs, "offset").map(str::parse::<i64>) {
+        None => 0,
+        Some(Ok(n)) if n >= 0 => n,
+        Some(_) => {
+            return Err(ParamError::invalid(
+                "query",
+                "offset",
+                "Input should be greater than or equal to 0",
+            ));
+        }
+    };
+    let mut order = Vec::new();
+    for spec in query_value(pairs, "sortby")
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim_start)
+        .filter(|s| !s.is_empty())
+    {
+        let (descending, field) = match spec.as_bytes()[0] {
+            b'-' => (true, &spec[1..]),
+            b'+' => (false, &spec[1..]),
+            _ => (false, spec),
+        };
+        let field = match field {
+            "lastused" => SearchField::LastUsed,
+            "usecount" => SearchField::UseCount,
+            other => SearchField::Metadata(other.to_string()),
+        };
+        order.push(SearchOrder { field, descending });
+    }
+    if order.len() > 64 {
+        return Err(ParamError::invalid(
+            "query",
+            "sortby",
+            "sortby takes at most 64 fields",
+        ));
+    }
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for (k, v) in pairs {
+        if matches!(
+            k.to_ascii_lowercase().as_str(),
+            "limit" | "offset" | "properties" | "sortby"
+        ) {
+            continue;
+        }
+        match wanted.iter_mut().find(|(seen, _)| seen == k) {
+            Some(slot) => slot.1 = v.clone(),
+            None => wanted.push((k.clone(), v.clone())),
+        }
+    }
+    Ok((limit, offset, order, wanted))
+}
+
+/// Build the JSON body for `GET /searches/list`.
+pub fn build_list_searches_response(
+    host: &str,
+    pairs: &[(String, String)],
+    limit: i64,
+    offset: i64,
+    searches: &[SearchRecord],
+    matched: i64,
+) -> Value {
+    let page_url = |off: i64| {
+        let mut params: Vec<(String, String)> = Vec::with_capacity(pairs.len() + 2);
+        for (k, v) in pairs {
+            match params.iter_mut().find(|(seen, _)| seen == k) {
+                Some(slot) => slot.1 = v.clone(),
+                None => params.push((k.clone(), v.clone())),
+            }
+        }
+        for (k, v) in [("limit", limit.to_string()), ("offset", off.to_string())] {
+            match params.iter_mut().find(|(seen, _)| seen == k) {
+                Some(slot) => slot.1 = v,
+                None => params.push((k.to_string(), v)),
+            }
+        }
+        let query: Vec<String> = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
+            .collect();
+        format!("{host}/searches/list?{}", query.join("&"))
+    };
+    let returned = searches.len() as i64;
+    let mut links = vec![json!({ "href": page_url(offset), "rel": "self" })];
+    if returned < matched {
+        links.push(json!({ "href": page_url(offset + returned), "rel": "next" }));
+    }
+    if offset > 0 {
+        links.push(json!({ "href": page_url((offset - limit).max(0)), "rel": "prev" }));
+    }
+    let entries: Vec<Value> = searches
+        .iter()
+        .map(|rec| json!({ "search": search_json(rec), "links": list_item_links(host, &rec.hash) }))
+        .collect();
+    json!({
+        "searches": entries,
+        "links": links,
+        "context": { "returned": searches.len(), "limit": limit, "matched": matched }
+    })
 }

@@ -293,3 +293,64 @@ where
         made
     })
 }
+
+/// Open the COGs of the first scene with `nodata` applied, and report whether any has an alpha
+/// band or a single-asset non-1/3 band count that the renderer should handle.
+pub async fn open_first_scene_cogs(
+    tiler: &TilerContext<CogStore>,
+    hrefs: &[String],
+    nodata: Option<f32>,
+) -> Result<(Vec<Arc<OpenedCog>>, bool), TilerError> {
+    let mut first = Vec::with_capacity(hrefs.len());
+    for href in hrefs {
+        first.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?);
+    }
+    let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())
+        || (first.len() == 1 && !matches!(first[0].index.full_res().samples_per_pixel, 1 | 3));
+    Ok((first, alpha))
+}
+
+/// Compute output dimensions for a planes-rendered part image from the finest resolution of `first`.
+pub fn compute_part_planes_dims(
+    tiler: &TilerContext<CogStore>,
+    first: &[Arc<OpenedCog>],
+    mercator: bool,
+    size: PartSize,
+    bbox: [f64; 4],
+) -> Result<(u64, u64), TilerError> {
+    let mut res = f64::INFINITY;
+    for cog in first {
+        let crs = tiler.get_or_build_crs(cog)?;
+        let own = super::warp_math::warped_resolution(&crs, cog, mercator);
+        res = res.min(own.ok_or_else(|| TilerError::BadRequest("cannot place the first item in WGS84".into()))?);
+    }
+    let (w, h) = super::warp_math::part_dims(size, bbox, res);
+    if w > u64::from(super::warp_math::MAX_PART_SIDE) || h > u64::from(super::warp_math::MAX_PART_SIDE) {
+        return Err(TilerError::BadRequest(format!(
+            "the image would be {w}x{h} pixels; the limit is {} per side (pass max_size, or width and height)",
+            super::warp_math::MAX_PART_SIDE
+        )));
+    }
+    Ok((w, h))
+}
+
+/// Render a multi-COG item tile to RGBA with optional `color_formula`, returning `(rgba, opaque)`.
+pub async fn render_item_tile_auto_rgba(
+    tiler: &TilerContext<CogStore>,
+    cogs: &[Arc<OpenedCog>],
+    mut treq: crate::cog::TileRequest,
+    color_formula: Option<&str>,
+) -> Result<(Vec<u8>, bool), TilerError> {
+    let formula = color_formula
+        .map(cogzilla_kernel::ColorFormula::parse)
+        .transpose()
+        .map_err(TilerError::BadRequest)?;
+    treq.format = OutputFormat::RawRgba;
+    let mut rgba = tiler.render_multi_cog_tile(cogs, &treq).await?.to_vec();
+    if let Some(formula) = formula {
+        formula.apply_buffer_in_place(&mut rgba, 4);
+    }
+    let dim = treq.tile_size as usize;
+    let opaque = rgba.len() == dim * dim * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
+    Ok((rgba, opaque))
+}

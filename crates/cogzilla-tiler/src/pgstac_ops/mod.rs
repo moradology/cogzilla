@@ -14,6 +14,7 @@ pub mod point_ops;
 pub mod stats_ops;
 #[cfg(feature = "native-io")]
 pub mod tile_ops;
+pub mod tms_ops;
 #[cfg(feature = "native-io")]
 pub mod warp_io;
 pub mod warp_math;
@@ -22,10 +23,15 @@ pub use self::algorithms::BandAlgorithm;
 pub use self::algorithms_eval::{crop, gradient};
 #[cfg(feature = "native-io")]
 pub use self::bitemporal_ops::{
-    TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
+    TemporalRasterParams, TemporalTileGeom, TemporalWindowScenes, composite_windows_point,
+    composite_windows_raster, compute_temporal_feature_stats, encode_raw_f32_or_npy,
+    resolve_temporal_part_dims, resolve_temporal_tile_geom, temporal_window_cache_sig,
 };
 #[cfg(feature = "native-io")]
-pub use self::crs_mosaic::{CrsMosaicCallbacks, CrsMosaicParams, render_crs_bbox_mosaic};
+pub use self::crs_mosaic::{
+    CrsMosaicCallbacks, CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs,
+    render_crs_bbox_mosaic, render_item_tile_auto_rgba,
+};
 pub use self::encoding::{
     GEOTIFF_CONTENT_TYPE, MAX_COLORMAP_INTERVALS, MapAfterFormula, MosaicColormap, as_geotiff,
     encode_picture, formula_levels, grey_png, npy_array, npy_as_geotiff, one_grey_band,
@@ -47,6 +53,15 @@ pub use self::stats_ops::{
 #[cfg(feature = "native-io")]
 pub use self::tile_ops::{
     WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile,
+};
+pub use self::tms_ops::{
+    bbox_3857_to_wgs84_polygon, burn_polygon_counts, burn_polygon_mask,
+    compute_band_statistics_from_planes, coords_in_degrees, float32_bins,
+    grid_extent_wgs84_mercator, mosaic_item_assets_to_catalog_scene, pad_degenerate_wgs84_bbox,
+    parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs,
+    resolve_item_bbox_placed, resolve_part_bboxes, rings_on_grid, tile_polygon_wgs84,
+    tms_tile_limits, tms_tile_polygon_wgs84, tms_tilejson_extent, validate_renderer_assets,
+    wants_planes_mosaic,
 };
 #[cfg(feature = "native-io")]
 pub use self::warp_io::{resampled_planes, warp_nearest};
