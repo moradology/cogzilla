@@ -63,8 +63,15 @@ impl<'a> WkbReader<'a> {
     }
 
     #[inline]
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], IoError> {
+        self.take(N)?
+            .try_into()
+            .map_err(|_| IoError::InvalidZone("truncated WKB geometry payload".into()))
+    }
+
+    #[inline]
     fn u32(&mut self, little: bool) -> Result<u32, IoError> {
-        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        let b = self.take_array::<4>()?;
         Ok(if little {
             u32::from_le_bytes(b)
         } else {
@@ -74,7 +81,7 @@ impl<'a> WkbReader<'a> {
 
     #[inline]
     fn f64(&mut self, little: bool) -> Result<f64, IoError> {
-        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        let b = self.take_array::<8>()?;
         Ok(if little {
             f64::from_le_bytes(b)
         } else {

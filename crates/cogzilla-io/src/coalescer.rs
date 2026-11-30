@@ -282,12 +282,13 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
     };
 
     if spans.len() == 1 {
-        let span = spans.into_iter().next().unwrap();
-        let res = source
-            .fetch_range_with_meta(span.start, span.end, validator.as_ref())
-            .await
-            .map(|r| r.bytes);
-        deliver_span(span, res, &mut senders, gap_stash.as_ref());
+        if let Some(span) = spans.into_iter().next() {
+            let res = source
+                .fetch_range_with_meta(span.start, span.end, validator.as_ref())
+                .await
+                .map(|r| r.bytes);
+            deliver_span(span, res, &mut senders, gap_stash.as_ref());
+        }
         return;
     }
 
