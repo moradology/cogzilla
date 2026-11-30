@@ -6735,7 +6735,8 @@ def run_wave29_http_protocol_checks(
                 gets = srv_state["sf_gets"]
                 # Singleflight must coalesce 16 concurrent callers to a handful of Range GETs (<< 16*2)
                 ok = all_200 and all_same and 1 <= gets <= 12
-                rec(lb, ok, f"all_200={all_200} all_same={all_same} upstream_gets={gets}/16_callers", p)
+                st_info = "" if all_200 else f" statuses={sorted(set(r.status_code for r in resps))}"
+                rec(lb, ok, f"all_200={all_200} all_same={all_same} upstream_gets={gets}/16_callers{st_info}", p)
 
             lb = "W103 HTTP remote striped non-COG TIFF over Range"
             if wanted(lb):
@@ -7008,7 +7009,8 @@ def run_wave29_http_protocol_checks(
                 all_same = all_200 and all(r.content == resps[0].content for r in resps)
                 gets = z106_state["sf_chunk_gets"]
                 ok = all_200 and all_same and 1 <= gets <= 2
-                rec(lb, ok, f"all_200={all_200} all_same={all_same} chunk_gets={gets}/16_callers", p)
+                st_info = "" if all_200 else f" statuses={sorted(set(r.status_code for r in resps))}"
+                rec(lb, ok, f"all_200={all_200} all_same={all_same} chunk_gets={gets}/16_callers{st_info}", p)
         finally:
             zsrv.shutdown()
             zt.join(timeout=5)
@@ -9529,7 +9531,7 @@ def run_wave111_blind_spot_checks(
         "W111 ZARR POST /zarr/statistics Point geometry",
         "W111 ZARR POST /zarr/statistics LineString geometry",
         "W111 ZARR POST /zarr/statistics MultiPolygon with hole",
-        "W111 ZARR 4D variable (time x depth x y x x) -> 400",
+        "W111 ZARR 4D variable (time x depth x lat x lon) /info & sel= + 1D -> 400",
         "W111 CATALOG populated /mosaic/demo/tiles (.png, .npy, X-Assets)",
     ]
     if not any(wanted(l) for l in labels):
@@ -9706,6 +9708,27 @@ def run_wave111_blind_spot_checks(
             z4d = w111_dir / "w111_zarr_4d.zarr"
             z4d.mkdir(parents=True, exist_ok=True)
             (z4d / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}))
+            lons16 = np.linspace(-122.5 + 0.5 / 32, -122.0 - 0.5 / 32, 16, dtype=np.float64)
+            lats16 = np.linspace(38.0 - 0.5 / 32, 37.5 + 0.5 / 32, 16, dtype=np.float64)
+            for cname, carr, dt in [
+                ("lon", lons16, "float64"),
+                ("lat", lats16, "float64"),
+                ("time", np.array([0, 1], dtype=np.int64), "int64"),
+                ("depth", np.array([10.0, 20.0], dtype=np.float64), "float64"),
+            ]:
+                cd = z4d / cname
+                cd.mkdir(parents=True, exist_ok=True)
+                (cd / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array", "shape": [len(carr)], "data_type": dt,
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [len(carr)]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": 0 if dt == "int64" else "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": [cname],
+                    "attributes": {"_ARRAY_DIMENSIONS": [cname]},
+                }))
+                (cd / "c").mkdir(exist_ok=True)
+                (cd / "c" / "0").write_bytes(carr.tobytes())
             v4 = z4d / "temp4d"
             v4.mkdir(parents=True, exist_ok=True)
             (v4 / "zarr.json").write_text(json.dumps({
@@ -9717,10 +9740,40 @@ def run_wave111_blind_spot_checks(
                 "dimension_names": ["time", "depth", "lat", "lon"],
                 "attributes": {"_ARRAY_DIMENSIONS": ["time", "depth", "lat", "lon"]},
             }))
+            for ti in range(2):
+                for di in range(2):
+                    cdir = v4 / "c" / str(ti) / str(di) / "0"
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    val4 = np.full((16, 16), float(100 * ti + 10 * di + 5), dtype=np.float32)
+                    (cdir / "0").write_bytes(val4.tobytes())
+            # 1D array must still be refused with 400 (rank < 2)
+            v1 = z4d / "dim1d"
+            v1.mkdir(parents=True, exist_ok=True)
+            (v1 / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [16], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["lon"],
+                "attributes": {"_ARRAY_DIMENSIONS": ["lon"]},
+            }))
             p4 = f"/zarr/info?url={q(z4d)}&variable=temp4d"
             r4 = client.get(cw_base + p4)
-            ok4 = r4.status_code == 400 and ("4" in r4.text or "rank" in r4.text.lower())
-            rec(lb, ok4, f"status={r4.status_code} body={r4.text[:60]}", p4)
+            p4_pt = f"/zarr/point/-122.25,37.75?url={q(z4d)}&variable=temp4d&sel=time=1&sel=depth=20.0"
+            r4_pt = client.get(cw_base + p4_pt)
+            p1 = f"/zarr/info?url={q(z4d)}&variable=dim1d"
+            r1 = client.get(cw_base + p1)
+            pt_val = r4_pt.json().get("values", [None])[0] if r4_pt.status_code == 200 else None
+            ok4 = (
+                r4.status_code == 200
+                and r4_pt.status_code == 200
+                and pt_val is not None
+                and abs(float(pt_val) - 115.0) < 1e-3
+                and r1.status_code == 400
+                and ("1" in r1.text and ("dimension" in r1.text.lower() or "rank" in r1.text.lower()))
+            )
+            rec(lb, ok4, f"4d_info={r4.status_code} 4d_pt={r4_pt.status_code}({pt_val}) 1d={r1.status_code} body={r1.text[:60]}", p4)
 
     # 4. Populated indexed spatial catalog (/mosaic/demo/tiles)
     lb = labels[8]

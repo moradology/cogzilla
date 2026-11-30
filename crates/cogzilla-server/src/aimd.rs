@@ -30,6 +30,7 @@ pub struct AimdLimiter {
     enabled: bool,
     in_flight: AtomicUsize,
     limit: AtomicUsize,
+    initial_limit: usize,
     min_limit: usize,
     max_limit: usize,
     target_us: u64,
@@ -138,6 +139,7 @@ impl AimdLimiter {
             enabled,
             in_flight: AtomicUsize::new(0),
             limit: AtomicUsize::new(init),
+            initial_limit: init,
             min_limit,
             max_limit,
             target_us: target_ms.max(1) * 1000,
@@ -195,10 +197,19 @@ impl AimdLimiter {
         }
         let rtt_us = rtt.as_micros() as u64;
         if rtt_us > self.target_us {
-            self.decrease_limit();
+            // Only treat elevated latency as concurrency contention when multiple requests
+            // were concurrently in flight. A single uncontended slow request (e.g. cold
+            // remote I/O or a heavy single-tile render) cannot be sped up by shrinking the
+            // concurrency limit, and decreasing on `prev_in_flight == 1` would ratchet
+            // `limit` down to `min_limit` under sequential traffic.
+            if prev_in_flight > 1 {
+                self.decrease_limit();
+            }
         } else {
             let lim = self.limit.load(Ordering::Relaxed);
-            if prev_in_flight >= lim / 2 && lim < self.max_limit {
+            let recovering_baseline = lim < self.initial_limit;
+            let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
+            if recovering_baseline || probing_under_load {
                 let now_ms = self.epoch.elapsed().as_millis() as i64;
                 // Do not increase immediately after a recent multiplicative decrease.
                 let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
@@ -210,8 +221,15 @@ impl AimdLimiter {
                         .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
                         .is_ok()
                 {
-                    // True additive increase (+2 per 50 ms window under >=50% load).
-                    let next = (lim + 2).min(self.max_limit);
+                    // True additive increase (+2 per 50 ms window): recovers back up to
+                    // `initial_limit` once overload subsides, or probes up to `max_limit`
+                    // under >=50% load.
+                    let cap = if probing_under_load {
+                        self.max_limit
+                    } else {
+                        self.initial_limit
+                    };
+                    let next = (lim + 2).min(cap);
                     self.limit.store(next, Ordering::Relaxed);
                 }
             }
@@ -315,6 +333,53 @@ mod tests {
         assert!(
             lim.current_limit() < after_inc,
             "fast increase must not starve multiplicative decrease"
+        );
+    }
+
+    #[test]
+    fn aimd_single_slow_request_does_not_decrease_limit() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 10);
+        let p = lim.try_acquire().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        drop(p);
+        assert_eq!(
+            lim.current_limit(),
+            16,
+            "a single uncontended slow request must not ratchet down concurrency limit"
+        );
+    }
+
+    #[test]
+    fn aimd_concurrent_slow_requests_decrease_limit() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 10);
+        let p1 = lim.try_acquire().unwrap();
+        let p2 = lim.try_acquire().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        drop((p1, p2));
+        assert!(
+            lim.current_limit() < 16,
+            "concurrent slow requests must trigger multiplicative decrease"
+        );
+    }
+
+    #[test]
+    fn aimd_recovers_to_initial_limit_after_overload_subsides() {
+        let lim = AimdLimiter::new(true, 16, 4, 64, 50);
+        lim.record_overload();
+        let decreased = lim.current_limit();
+        assert!(decreased < 16, "expected decrease below 16, got {decreased}");
+
+        // Wait past the 100ms post-decrease cooldown, then complete fast sequential requests.
+        std::thread::sleep(Duration::from_millis(105));
+        for _ in 0..4 {
+            let p = lim.try_acquire().unwrap();
+            drop(p);
+            std::thread::sleep(Duration::from_millis(55));
+        }
+        assert_eq!(
+            lim.current_limit(),
+            16,
+            "fast sequential requests should recover limit back to initial_limit (16) without exceeding it"
         );
     }
 }
