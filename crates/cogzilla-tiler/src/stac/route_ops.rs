@@ -19,7 +19,8 @@ use crate::ortho::{OrthoOptions, resolve_cog_rpc};
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
-    aspect_preserving_dims, merge_per_asset_stats, reproject_wgs84_bounds, resolve_query_dims,
+    aspect_preserving_dims, expression_parts, merge_per_asset_stats, reproject_wgs84_bounds,
+    resolve_query_dims, substitute_band_tokens,
 };
 use crate::stac::server_ops::{
     check_epochs_intersect_tile_native, eval_post_dem_polygon_stats_native,
@@ -40,6 +41,25 @@ pub struct StacPreviewPlan {
     pub out_h: u32,
     pub use_primary_resample: bool,
     pub use_default_ortho: bool,
+}
+
+impl StacPreviewPlan {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        render_bbox: [f64; 4],
+        out_bbox: [f64; 4],
+        dst_crs: CrsModel,
+        out_epsg: u16,
+        native_preview: bool,
+        (out_w, out_h): (u32, u32),
+        use_primary_resample: bool,
+        use_default_ortho: bool,
+    ) -> Self {
+        Self {
+            render_bbox, out_bbox, dst_crs, out_epsg, native_preview, out_w, out_h,
+            use_primary_resample, use_default_ortho,
+        }
+    }
 }
 
 /// Choose the CRS, bounding boxes, dimensions, and native-preview mode for `/stac/preview`.
@@ -76,46 +96,24 @@ pub fn choose_stac_preview_plan(
 
     if let Some((dst_crs, dst_epsg)) = dst_crs_opt {
         let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| resolve_dst_dims(dst_crs, dst_bbox));
-        return Ok(StacPreviewPlan {
-            render_bbox: dst_bbox,
-            out_bbox: dst_bbox,
-            dst_crs: dst_crs.clone(),
-            out_epsg: *dst_epsg,
-            native_preview: false,
-            out_w,
-            out_h,
-            use_primary_resample: true,
-            use_default_ortho: false,
-        });
+        let dims = explicit_dims.unwrap_or_else(|| resolve_dst_dims(dst_crs, dst_bbox));
+        return Ok(StacPreviewPlan::new(dst_bbox, dst_bbox, dst_crs.clone(), *dst_epsg, false, dims, true, false));
     }
     if multi_epoch && (!all_same_cog_grid || footprint_mode == EpochFootprintMode::Union) {
-        let (eval_crs, eval_epsg) =
-            if nat_epsg.is_some() && !matches!(crs, CrsModel::Geographic) {
-                (crs, nat_epsg.unwrap_or(4326))
-            } else {
-                (CrsModel::Geographic, 4326)
-            };
+        let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::Geographic) {
+            (crs, nat_epsg.unwrap_or(4326))
+        } else {
+            (CrsModel::Geographic, 4326)
+        };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
-        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
+        let dims = explicit_dims.unwrap_or_else(|| {
             let (dw, dh) = aspect_preserving_dims(eval_bbox, max_size);
             resolve_query_dims(dw, dh, req_w, req_h)
         });
-        return Ok(StacPreviewPlan {
-            render_bbox: eval_bbox,
-            out_bbox: eval_bbox,
-            dst_crs: eval_crs,
-            out_epsg: eval_epsg,
-            native_preview: false,
-            out_w,
-            out_h,
-            use_primary_resample: true,
-            use_default_ortho: true,
-        });
+        return Ok(StacPreviewPlan::new(eval_bbox, eval_bbox, eval_crs, eval_epsg, false, dims, true, true));
     }
 
-    let (out_w, out_h) =
-        explicit_dims.unwrap_or_else(|| preview_scaled_dims(full_w, full_h, max_size, req_w, req_h));
+    let dims = explicit_dims.unwrap_or_else(|| preview_scaled_dims(full_w, full_h, max_size, req_w, req_h));
     let north_up_aligned = first_cog.is_none_or(|c| {
         let f = c.index.full_res();
         f.pixel_to_crs.is_axis_aligned() && f.pixel_to_crs.a > 0.0 && f.pixel_to_crs.e < 0.0
@@ -126,41 +124,11 @@ pub fn choose_stac_preview_plan(
     if (style_ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active))
         || (rpc_active && ortho.is_explicitly_requested())
     {
-        Ok(StacPreviewPlan {
-            render_bbox: bbox,
-            out_bbox: bbox,
-            dst_crs: CrsModel::Geographic,
-            out_epsg: 4326,
-            native_preview: false,
-            out_w,
-            out_h,
-            use_primary_resample: true,
-            use_default_ortho: false,
-        })
+        Ok(StacPreviewPlan::new(bbox, bbox, CrsModel::Geographic, 4326, false, dims, true, false))
     } else if style_ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
-        Ok(StacPreviewPlan {
-            render_bbox: nat_bbox,
-            out_bbox: nat_bbox,
-            dst_crs: crs,
-            out_epsg: nat_epsg.unwrap_or(4326),
-            native_preview: false,
-            out_w,
-            out_h,
-            use_primary_resample: false,
-            use_default_ortho: false,
-        })
+        Ok(StacPreviewPlan::new(nat_bbox, nat_bbox, crs, nat_epsg.unwrap_or(4326), false, dims, false, false))
     } else {
-        Ok(StacPreviewPlan {
-            render_bbox: bbox,
-            out_bbox: nat_bbox,
-            dst_crs: CrsModel::Geographic,
-            out_epsg: nat_epsg.unwrap_or(4326),
-            native_preview: true,
-            out_w,
-            out_h,
-            use_primary_resample: false,
-            use_default_ortho: false,
-        })
+        Ok(StacPreviewPlan::new(bbox, nat_bbox, CrsModel::Geographic, nat_epsg.unwrap_or(4326), true, dims, false, false))
     }
 }
 
@@ -182,8 +150,7 @@ pub fn check_stac_tile_bounds_native(
 ) -> Result<(), TilerError> {
     let tms_def = cogzilla_tms::lookup_tms(tms);
     let tile_bbox_chk = if !all_cog {
-        let td = tms_def
-            .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+        let td = tms_def.ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
         td.tile_bounds(coord.z, coord.x, coord.y, buffer, tile_size)
             .ok_or_else(|| {
                 TilerError::NotFound(format!(
@@ -200,18 +167,8 @@ pub fn check_stac_tile_bounds_native(
         .and_then(|d| d.crs_model().ok())
         .unwrap_or(CrsModel::Epsg3857);
     if !check_epochs_intersect_tile_native(
-        tiler,
-        assets,
-        slot_epochs,
-        referenced_epochs,
-        footprint_mode,
-        tms,
-        coord,
-        buffer,
-        tile_size,
-        &tile_crs_chk,
-        tile_bbox_chk,
-        ortho,
+        tiler, assets, slot_epochs, referenced_epochs, footprint_mode, tms, coord, buffer,
+        tile_size, &tile_crs_chk, tile_bbox_chk, ortho,
     )? {
         let b = assets[0]
             .wgs84_bounds_with_ortho(tiler, ortho)
@@ -225,8 +182,6 @@ pub fn check_stac_tile_bounds_native(
 }
 
 /// Fast-path multi-COG tile render with optional color-formula / `return_mask=false` RGBA pass.
-/// Returns `Ok(Some((bytes, content_type)))` if already encoded as auto-image, or
-/// `Ok(None)`-style raw bytes + bbox + `needs_finalize` flag.
 #[allow(clippy::too_many_arguments)]
 pub async fn render_fast_stac_tile_native(
     tiler: &TilerContext<CogStore>,
@@ -260,8 +215,7 @@ pub async fn render_fast_stac_tile_native(
             let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, jpeg_quality, return_mask);
             return Ok((out_bytes, bbox, orig_format, Some(out_ct)));
         }
-        let data = encode_rgba_output(dim, dim, &buf, orig_format, return_mask);
-        return Ok((data, bbox, orig_format, None));
+        return Ok((encode_rgba_output(dim, dim, &buf, orig_format, return_mask), bbox, orig_format, None));
     }
     let orig_format = treq.format;
     let data = tiler.render_multi_cog_tile_with_ortho(cogs, &treq, ortho).await?;
@@ -346,12 +300,10 @@ pub fn describe_multi_epoch_expr_parts(
     rewritten_expr: &str,
     stack_names: &[String],
 ) -> Vec<(String, String)> {
-    crate::stac::tile_helpers::expression_parts(rewritten_expr)
+    expression_parts(rewritten_expr)
         .map(|part| {
             (
-                crate::stac::tile_helpers::substitute_band_tokens(part, |k| {
-                    stack_names.get(k.wrapping_sub(1)).cloned()
-                }),
+                substitute_band_tokens(part, |k| stack_names.get(k.wrapping_sub(1)).cloned()),
                 part.to_string(),
             )
         })
@@ -384,7 +336,17 @@ pub struct ResolvedStacExpanded {
     pub rewritten_expr: Option<String>,
 }
 
+fn collect_cached_items(
+    stac_cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    urls: &[String],
+) -> Vec<Arc<crate::stac::StacItem>> {
+    urls.iter()
+        .filter_map(|u| stac_cache.get(u).map(|it| it.value().clone()))
+        .collect()
+}
+
 /// Resolve `X-Assets` header names for a `/stac/*` response from cached STAC items.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_stac_header_assets(
     stac_cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
     pgstac_item: Option<&Arc<crate::stac::StacItem>>,
@@ -398,27 +360,19 @@ pub fn resolve_stac_header_assets(
     if let Some(item) = pgstac_item {
         return crate::stac::select_stac_asset_names(item, req_assets, req_expr).ok();
     }
+    let items = collect_cached_items(stac_cache, urls);
     if urls.len() > 1 {
-        let items: Vec<_> = urls
-            .iter()
-            .filter_map(|u| stac_cache.get(u).map(|it| it.value().clone()))
-            .collect();
-        if items.len() == urls.len() {
-            return crate::stac::plan_multi_epoch_stac(
-                &items,
-                req_specs,
-                req_bidx_by_name,
-                req_expr,
-                req_bidx,
-            )
-            .ok()
-            .map(|p| p.qualified_names);
-        }
-        return None;
+        return (items.len() == urls.len())
+            .then(|| {
+                crate::stac::plan_multi_epoch_stac(&items, req_specs, req_bidx_by_name, req_expr, req_bidx)
+                    .ok()
+                    .map(|p| p.qualified_names)
+            })
+            .flatten();
     }
-    urls.first()
-        .and_then(|u| stac_cache.get(u).map(|it| it.value().clone()))
-        .and_then(|item| crate::stac::select_stac_asset_names(&item, req_assets, req_expr).ok())
+    items
+        .first()
+        .and_then(|item| crate::stac::select_stac_asset_names(item, req_assets, req_expr).ok())
 }
 
 /// Compute `(tms_id, minzoom, maxzoom)` entries for all registered TMS definitions.
@@ -429,14 +383,14 @@ pub fn stac_all_tms_zoom_entries(
     req_minzoom: Option<u8>,
     req_maxzoom: Option<u8>,
 ) -> Result<Vec<(&'static str, u8, u8)>, TilerError> {
-    let mut entries = Vec::with_capacity(cogzilla_tms::ALL_TMS.len());
-    for t in cogzilla_tms::ALL_TMS {
-        let (dmin, dmax) = asset.zoom_range(tiler, t, ortho)?;
-        let z0 = req_minzoom.unwrap_or(dmin);
-        let z1 = req_maxzoom.unwrap_or(dmax).max(z0);
-        entries.push((t.id, z0, z1));
-    }
-    Ok(entries)
+    cogzilla_tms::ALL_TMS
+        .iter()
+        .map(|t| {
+            let (dmin, dmax) = asset.zoom_range(tiler, t, ortho)?;
+            let z0 = req_minzoom.unwrap_or(dmin);
+            Ok((t.id, z0, req_maxzoom.unwrap_or(dmax).max(z0)))
+        })
+        .collect()
 }
 
 /// Collect cached Zarr URLs and all asset URLs for STAC tile cache invalidation/freshness.
@@ -446,18 +400,11 @@ pub fn collect_cached_stac_urls(
     urls: &[String],
 ) -> (Vec<String>, Vec<String>) {
     if let Some(it) = item {
-        let zarr = crate::stac::server_render::collect_zarr_asset_urls(std::iter::once(it));
-        return (zarr, Vec::new());
+        return (crate::stac::server_render::collect_zarr_asset_urls(std::iter::once(it)), Vec::new());
     }
-    let items: Vec<_> = urls
-        .iter()
-        .filter_map(|u| stac_cache.get(u).map(|it| it.value().clone()))
-        .collect();
+    let items = collect_cached_items(stac_cache, urls);
     let zarr = crate::stac::server_render::collect_zarr_asset_urls(items.iter().map(|i| i.as_ref()));
-    let all = items
-        .iter()
-        .flat_map(|i| i.assets.values().map(|a| a.href.clone()))
-        .collect();
+    let all = items.iter().flat_map(|i| i.assets.values().map(|a| a.href.clone())).collect();
     (zarr, all)
 }
 
@@ -478,8 +425,7 @@ pub async fn load_stac_urls_cached(
         )));
     }
     futures_util::future::try_join_all(
-        urls.iter()
-            .map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
+        urls.iter().map(|u| crate::stac::native_assets::load_stac_item_cached(cache, store, u)),
     )
     .await
 }
@@ -526,16 +472,13 @@ pub fn build_stac_info_geojson(
     props: serde_json::Map<String, Value>,
     multi_epoch_bounds: Option<[f64; 4]>,
 ) -> Value {
+    let fallback = |b: Option<[f64; 4]>| {
+        crate::stac::server_helpers::bounds_polygon(b.unwrap_or([-180.0, -90.0, 180.0, 90.0]))
+    };
     let geom = if items.len() == 1 {
-        items[0].geometry.clone().unwrap_or_else(|| {
-            crate::stac::server_helpers::bounds_polygon(
-                items[0].bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]),
-            )
-        })
+        items[0].geometry.clone().unwrap_or_else(|| fallback(items[0].bbox))
     } else {
-        crate::stac::server_helpers::bounds_polygon(
-            multi_epoch_bounds.unwrap_or([-180.0, -90.0, 180.0, 90.0]),
-        )
+        fallback(multi_epoch_bounds)
     };
     serde_json::json!({ "type": "Feature", "geometry": geom, "properties": props })
 }
@@ -558,11 +501,7 @@ pub fn finalize_multi_epoch_render(
     let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &tiler_assets, asset_as_band);
     let (assets, slot_bands, rewritten_expr, slot_descriptions) =
         crate::stac::native_assets::finalize_multi_epoch_expr_native(
-            &raw.items,
-            &plan,
-            pre_assets,
-            expr_orig,
-            asset_as_band,
+            &raw.items, &plan, pre_assets, expr_orig, asset_as_band,
         )?;
     let clear_bidx = rewritten_expr.is_some()
         || plan.selections.iter().any(|s| s.explicit_bidx.is_some());

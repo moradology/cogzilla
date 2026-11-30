@@ -16,6 +16,15 @@ use crate::error::TilerError;
 use crate::stac::item::{
     EpochFootprintMode, StacItem, rewrite_stac_expr_to, rewrite_stac_expr_with,
 };
+use crate::stac::multi_asset::le_bytes_to_f32_vec;
+
+pub(crate) fn normalize_http_origin(host: &str) -> String {
+    if host.starts_with("http://") || host.starts_with("https://") {
+        host.to_string()
+    } else {
+        format!("http://{host}")
+    }
+}
 
 pub fn wgs84_boxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
@@ -69,10 +78,8 @@ pub fn reproject_wgs84_bounds(
     }
     let [w, s, e, n] = wgs;
     let steps = 8usize;
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut sample = |lon: f64, lat: f64| {
         let (x, y) = dst_crs.from_lonlat_deg(lon, lat);
         if x.is_finite() && y.is_finite() {
@@ -89,7 +96,7 @@ pub fn reproject_wgs84_bounds(
         sample(w, s + t * (n - s));
         sample(e, s + t * (n - s));
     }
-    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+    if ![min_x, min_y, max_x, max_y].iter().all(|v| v.is_finite()) {
         return Err(TilerError::BadRequest(
             "failed to reproject WGS84 bounds to target CRS".into(),
         ));
@@ -108,11 +115,7 @@ pub fn combined_item_id(items: &[Arc<StacItem>]) -> String {
     if items.len() == 1 {
         items[0].id.clone()
     } else {
-        items
-            .iter()
-            .map(|it| it.id.as_str())
-            .collect::<Vec<_>>()
-            .join("+")
+        items.iter().map(|it| it.id.as_str()).collect::<Vec<_>>().join("+")
     }
 }
 
@@ -123,10 +126,7 @@ pub fn list_item_asset_keys(items: &[Arc<StacItem>]) -> Vec<String> {
         items
             .iter()
             .enumerate()
-            .flat_map(|(idx, item)| {
-                let e = idx + 1;
-                item.assets.keys().map(move |k| format!("t{e}:{k}"))
-            })
+            .flat_map(|(idx, item)| item.assets.keys().map(move |k| format!("t{}:{k}", idx + 1)))
             .collect()
     }
 }
@@ -136,39 +136,17 @@ pub fn combine_epoch_bboxes(
     mode: EpochFootprintMode,
 ) -> Result<[f64; 4], TilerError> {
     let mut acc = match mode {
-        EpochFootprintMode::Intersection => [
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            f64::INFINITY,
-        ],
-        EpochFootprintMode::Union => [
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ],
+        EpochFootprintMode::Intersection => [f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY],
+        EpochFootprintMode::Union => [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
     };
     for b in per_epoch {
-        match mode {
-            EpochFootprintMode::Intersection => {
-                acc[0] = acc[0].max(b[0]);
-                acc[1] = acc[1].max(b[1]);
-                acc[2] = acc[2].min(b[2]);
-                acc[3] = acc[3].min(b[3]);
-            }
-            EpochFootprintMode::Union => {
-                acc[0] = acc[0].min(b[0]);
-                acc[1] = acc[1].min(b[1]);
-                acc[2] = acc[2].max(b[2]);
-                acc[3] = acc[3].max(b[3]);
-            }
-        }
+        acc = match mode {
+            EpochFootprintMode::Intersection => [acc[0].max(b[0]), acc[1].max(b[1]), acc[2].min(b[2]), acc[3].min(b[3])],
+            EpochFootprintMode::Union => [acc[0].min(b[0]), acc[1].min(b[1]), acc[2].max(b[2]), acc[3].max(b[3])],
+        };
     }
     if !acc.iter().all(|v| v.is_finite()) || acc[0] >= acc[2] || acc[1] >= acc[3] {
-        return Err(TilerError::NotFound(
-            "multi-epoch STAC items have no spatial overlap".into(),
-        ));
+        return Err(TilerError::NotFound("multi-epoch STAC items have no spatial overlap".into()));
     }
     Ok(acc)
 }
@@ -205,6 +183,7 @@ pub fn check_epoch_bounds_overlap(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_zarr_tilejson(
     item_id: &str,
     host: &str,
@@ -215,16 +194,8 @@ pub fn build_zarr_tilejson(
     maxz: u8,
     wgs: [f64; 4],
 ) -> Value {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
-    let qs = if raw_query.is_empty() {
-        String::new()
-    } else {
-        format!("?{raw_query}")
-    };
+    let origin = normalize_http_origin(host);
+    let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
     json!({
         "tilejson": "3.0.0",
         "name": item_id,
@@ -279,39 +250,27 @@ pub fn raw_f32_planes_to_stats_map<S: CogBlockStore>(
     for b in 0..nb {
         let start = b * n_px * 4;
         let end = (start + n_px * 4).min(raw.len());
-        let plane: Vec<f32> = raw[start..end]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let desc = if nb == 1 {
-            alg_name.to_string()
-        } else {
-            format!("{alg_name}_b{}", b + 1)
-        };
-        map.insert(
-            format!("b{}", b + 1),
-            compute_f32_band_stats_with_context(ctx, &plane, &desc, stats_opts),
-        );
+        let plane = le_bytes_to_f32_vec(&raw[start..end], (end - start) / 4);
+        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
+        map.insert(format!("b{}", b + 1), compute_f32_band_stats_with_context(ctx, &plane, &desc, stats_opts));
     }
     Value::Object(map)
 }
 
+fn empty_band_stats_entry(desc: &str, stats_opts: &StatsOptions) -> Value {
+    let mut empty = compute_f32_band_stats(&[], desc, stats_opts);
+    if let Some(o) = empty.as_object_mut() {
+        o.insert("area".into(), Value::Null);
+    }
+    empty
+}
+
 pub fn empty_alg_stats_map(alg_name: &str, stats_opts: &StatsOptions) -> Value {
-    let nb = lookup_algorithm(alg_name)
-        .and_then(|d| d.out_bands)
-        .unwrap_or(1) as usize;
+    let nb = lookup_algorithm(alg_name).and_then(|d| d.out_bands).unwrap_or(1) as usize;
     let mut map = Map::new();
     for b in 0..nb {
-        let desc = if nb == 1 {
-            alg_name.to_string()
-        } else {
-            format!("{alg_name}_b{}", b + 1)
-        };
-        let mut empty = compute_f32_band_stats(&[], &desc, stats_opts);
-        if let Some(o) = empty.as_object_mut() {
-            o.insert("area".into(), Value::Null);
-        }
-        map.insert(format!("b{}", b + 1), empty);
+        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
+        map.insert(format!("b{}", b + 1), empty_band_stats_entry(&desc, stats_opts));
     }
     Value::Object(map)
 }
@@ -322,11 +281,7 @@ pub fn empty_expr_stats_map(
 ) -> Value {
     let mut map = Map::new();
     for (idx, (desc, _)) in compiled.iter().enumerate() {
-        let mut empty = compute_f32_band_stats(&[], desc, stats_opts);
-        if let Some(o) = empty.as_object_mut() {
-            o.insert("area".into(), Value::Null);
-        }
-        map.insert(format!("b{}", idx + 1), empty);
+        map.insert(format!("b{}", idx + 1), empty_band_stats_entry(desc, stats_opts));
     }
     Value::Object(map)
 }
@@ -349,9 +304,7 @@ pub fn merge_per_asset_stats(
             match sel.as_deref() {
                 Some(sel) => sel.iter().map(|&b| b as usize).collect(),
                 None if asset_as_band => vec![1],
-                None if !fallback_bidx.is_empty() => {
-                    fallback_bidx.iter().map(|&b| b as usize).collect()
-                }
+                None if !fallback_bidx.is_empty() => fallback_bidx.iter().map(|&b| b as usize).collect(),
                 None => (1..=nb).collect(),
             }
         };
@@ -359,11 +312,7 @@ pub fn merge_per_asset_stats(
             if let Some(v) = obj.get(&format!("b{i}")) {
                 let mut band_val = v.clone();
                 if let Some(bobj) = band_val.as_object_mut() {
-                    let desc = if asset_as_band {
-                        name.clone()
-                    } else {
-                        format!("{name}_b{i}")
-                    };
+                    let desc = if asset_as_band { name.clone() } else { format!("{name}_b{i}") };
                     bobj.insert("description".to_string(), json!(desc));
                 }
                 map.insert(format!("b{band_idx}"), band_val);
@@ -398,11 +347,7 @@ pub fn compile_expr_or_preset(
         && let Some(ops) = preset.to_ops()
     {
         let n = preset.required_bands();
-        let used_bands = if bidx.len() >= n {
-            bidx[..n].to_vec()
-        } else {
-            (1..=n as u16).collect()
-        };
+        let used_bands = if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
         return Ok(ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands, 8));
     }
     ExprProgram::compile_with_limit(text, max_ops).map_err(TilerError::BadRequest)
@@ -447,6 +392,28 @@ pub fn names_in_expression(expr: &str, names: &[String]) -> bool {
     found.get()
 }
 
+fn eval_point_expr_prog(
+    prog: &ExprProgram,
+    vs: &[Value],
+    out_of_range_msg: impl FnOnce(u16) -> String,
+) -> Result<Value, TilerError> {
+    if prog.halo_pixels() > 0 {
+        return Err(TilerError::BadRequest(format!(
+            "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+            prog.first_spatial_op_name().unwrap_or("focal")
+        )));
+    }
+    let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
+    for &b in &prog.used_bands {
+        if b == 0 || (b as usize) > vs.len() {
+            return Err(TilerError::BadRequest(out_of_range_msg(b)));
+        }
+        slot_vals.push(vs[(b - 1) as usize].as_f64().map_or(f32::NAN, |v| v as f32));
+    }
+    let r = prog.eval(&slot_vals);
+    Ok(if r.is_finite() { json!(r) } else { Value::Null })
+}
+
 /// Apply `?expression=` or `?bidx=` filtering to a point JSON object (`values`, `band_names`,
 /// `band_descriptions`).
 pub fn apply_point_filters(
@@ -457,11 +424,7 @@ pub fn apply_point_filters(
     let Some(vals) = pt.get("values").and_then(|v| v.as_array()).cloned() else {
         return Ok(());
     };
-    let names: Vec<Value> = pt
-        .get("band_names")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let names: Vec<Value> = pt.get("band_names").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let descs: Vec<Value> = pt
         .get("band_descriptions")
         .and_then(|v| v.as_array())
@@ -483,28 +446,9 @@ pub fn apply_point_filters(
         let mut out_names = Vec::with_capacity(parts.len());
         for expr in parts {
             let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
-            if prog.halo_pixels() > 0 {
-                return Err(TilerError::BadRequest(format!(
-                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
-                    prog.first_spatial_op_name().unwrap_or("focal")
-                )));
-            }
-            let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
-            for &b in &prog.used_bands {
-                if b == 0 || (b as usize) > n_bands {
-                    return Err(TilerError::BadRequest(format!(
-                        "expression references b{b} but point query only has {n_bands} bands"
-                    )));
-                }
-                slot_vals.push(
-                    vals[(b - 1) as usize]
-                        .as_f64()
-                        .map(|x| x as f32)
-                        .unwrap_or(f32::NAN),
-                );
-            }
-            let res = prog.eval(&slot_vals);
-            out_vals.push(if res.is_finite() { json!(res) } else { Value::Null });
+            out_vals.push(eval_point_expr_prog(&prog, &vals, |b| {
+                format!("expression references b{b} but point query only has {n_bands} bands")
+            })?);
             out_names.push(json!(expr));
         }
         let band_names: Vec<Value> = (1..=out_vals.len()).map(|i| json!(format!("b{i}"))).collect();
@@ -516,9 +460,8 @@ pub fn apply_point_filters(
 
     if !bidx.is_empty() {
         let n_bands = vals.len();
-        let mut f_vals = Vec::with_capacity(bidx.len());
-        let mut f_names = Vec::with_capacity(bidx.len());
-        let mut f_descs = Vec::with_capacity(bidx.len());
+        let (mut f_vals, mut f_names, mut f_descs) =
+            (Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()), Vec::with_capacity(bidx.len()));
         for &b in bidx {
             if b == 0 || (b as usize) > n_bands {
                 return Err(TilerError::BadRequest(format!(
@@ -593,29 +536,10 @@ pub fn assemble_single_epoch_stac_point(
             {
                 for expr in expression_parts(expr_str) {
                     let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
-                    if prog.halo_pixels() > 0 {
-                        return Err(TilerError::BadRequest(format!(
-                            "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
-                            prog.first_spatial_op_name().unwrap_or("focal")
-                        )));
-                    }
-                    let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
-                    for &b in &prog.used_bands {
-                        if b == 0 || (b as usize) > vs.len() {
-                            return Err(TilerError::BadRequest(format!(
-                                "expression references b{b} out of range for asset '{name}' (dataset has {} bands)",
-                                vs.len()
-                            )));
-                        }
-                        slot_vals.push(
-                            vs[(b - 1) as usize]
-                                .as_f64()
-                                .map(|v| v as f32)
-                                .unwrap_or(f32::NAN),
-                        );
-                    }
-                    let r = prog.eval(&slot_vals);
-                    all_vals.push(if r.is_finite() { json!(r) } else { Value::Null });
+                    let val = eval_point_expr_prog(&prog, vs, |b| {
+                        format!("expression references b{b} out of range for asset '{name}' (dataset has {} bands)", vs.len())
+                    })?;
+                    all_vals.push(val);
                     all_names.push(format!("{name}_{expr}"));
                     on_stack.push(0);
                 }
@@ -632,11 +556,7 @@ pub fn assemble_single_epoch_stac_point(
                         )));
                     }
                     all_vals.push(vs[(b as usize) - 1].clone());
-                    all_names.push(if asset_as_band {
-                        name.clone()
-                    } else {
-                        format!("{name}_b{b}")
-                    });
+                    all_names.push(if asset_as_band { name.clone() } else { format!("{name}_b{b}") });
                     on_stack.push(b);
                 }
             } else if asset_as_band && single_pick.is_none() {
@@ -648,11 +568,7 @@ pub fn assemble_single_epoch_stac_point(
             } else {
                 for (i, v) in vs.iter().enumerate() {
                     all_vals.push(v.clone());
-                    all_names.push(if asset_as_band {
-                        name.clone()
-                    } else {
-                        format!("{name}_b{}", i + 1)
-                    });
+                    all_names.push(if asset_as_band { name.clone() } else { format!("{name}_b{}", i + 1) });
                     on_stack.push((i + 1) as u16);
                 }
             }
@@ -663,24 +579,14 @@ pub fn assemble_single_epoch_stac_point(
     let rewritten_expr = match expr_raw {
         Some(expr) if named => {
             let mut at = 0usize;
-            let offsets: Vec<usize> = stacked
-                .iter()
-                .map(|bands| {
-                    let first = at;
-                    at += bands.len();
-                    first
-                })
-                .collect();
+            let offsets: Vec<usize> = stacked.iter().map(|b| { let f = at; at += b.len(); f }).collect();
             Some(rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
                 let place = match band {
                     None => Some(0),
                     Some(k) => stacked[asset - 1].iter().position(|&b| usize::from(b) == k),
                 };
                 place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
-                    TilerError::BadRequest(format!(
-                        "band {} of asset '{name}' is not read",
-                        band.unwrap_or(0)
-                    ))
+                    TilerError::BadRequest(format!("band {} of asset '{name}' is not read", band.unwrap_or(0)))
                 })
             })?)
         }
@@ -695,8 +601,7 @@ pub fn assemble_single_epoch_stac_point(
                     Some(&b) => Ok(Some(usize::from(b))),
                     None => Err(TilerError::BadRequest(format!(
                         "band {k} out of range for asset '{}' ({} bands chosen)",
-                        asset_names[0],
-                        sel.len()
+                        asset_names[0], sel.len()
                     ))),
                 },
             )?)
@@ -712,12 +617,7 @@ pub fn assemble_single_epoch_stac_point(
     });
     let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() { &[] } else { bidx };
     apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
-    let describe = if single_pick.is_some() {
-        rewritten_expr.as_deref()
-    } else {
-        expr_raw
-    };
-    if let Some(request) = describe {
+    if let Some(request) = if single_pick.is_some() { rewritten_expr.as_deref() } else { expr_raw } {
         let described: Vec<Value> = expression_parts(request)
             .map(|part| {
                 json!(substitute_band_tokens(part, |k| {
@@ -748,10 +648,7 @@ pub fn assemble_multi_epoch_stac_point(
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::with_capacity(slot_descriptions.len());
     for (idx, (explicit_bidx, pt_opt)) in explicit_bidxs.iter().zip(ordered).enumerate() {
-        let vs_opt = pt_opt
-            .as_ref()
-            .and_then(|p| p.get("values"))
-            .and_then(|v| v.as_array());
+        let vs_opt = pt_opt.as_ref().and_then(|p| p.get("values")).and_then(|v| v.as_array());
         let nb = band_counts[idx].max(1);
         let picked: Vec<u16> = match explicit_bidx {
             Some(b) => b.clone(),
@@ -759,11 +656,9 @@ pub fn assemble_multi_epoch_stac_point(
             None => (1..=nb as u16).collect(),
         };
         for b in picked {
-            let val = vs_opt
-                .and_then(|vs| vs.get((b - 1) as usize))
-                .cloned()
-                .unwrap_or(Value::Null);
-            all_vals.push(val);
+            all_vals.push(
+                vs_opt.and_then(|vs| vs.get((b - 1) as usize)).cloned().unwrap_or(Value::Null),
+            );
         }
     }
     let band_names: Vec<String> = (1..=all_vals.len()).map(|i| format!("b{i}")).collect();
@@ -777,9 +672,7 @@ pub fn assemble_multi_epoch_stac_point(
     if let Some(rw) = rewritten_expr {
         let described: Vec<Value> = expression_parts(rw)
             .map(|part| {
-                json!(substitute_band_tokens(part, |k| {
-                    slot_descriptions.get(k.wrapping_sub(1)).cloned()
-                }))
+                json!(substitute_band_tokens(part, |k| slot_descriptions.get(k.wrapping_sub(1)).cloned()))
             })
             .collect();
         pt_json["band_descriptions"] = Value::Array(described);

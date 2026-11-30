@@ -11,7 +11,7 @@ use crate::cog::{BandRequest, TileRequest};
 use crate::error::TilerError;
 use crate::multi_cog::cogs_share_base_grid;
 use crate::stac::item::{AssetFormat, StacItem};
-use crate::stac::server_helpers::reproject_wgs84_bounds;
+use crate::stac::server_helpers::{normalize_http_origin, reproject_wgs84_bounds};
 
 /// Collect Zarr asset hrefs from one or more STAC items.
 pub fn collect_zarr_asset_urls<'a>(items: impl Iterator<Item = &'a StacItem>) -> Vec<String> {
@@ -183,11 +183,7 @@ pub fn build_renders_collection_json(
     } else {
         ""
     };
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        format!("{host}{suffix}")
-    } else {
-        format!("http://{host}{suffix}")
-    };
+    let origin = format!("{}{suffix}", normalize_http_origin(host));
     json!({
         "renders": Value::Object(renders_map),
         "links": [{

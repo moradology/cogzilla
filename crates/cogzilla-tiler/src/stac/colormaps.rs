@@ -13,11 +13,7 @@ pub const AVAILABLE_COLORMAPS: &[&str] = &[
 ];
 
 pub fn list_colormaps_json(host: &str) -> serde_json::Value {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
+    let origin = crate::stac::server_helpers::normalize_http_origin(host);
     let items: Vec<serde_json::Value> = cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES
         .iter()
         .map(|id| {

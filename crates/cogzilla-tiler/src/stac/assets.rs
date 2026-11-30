@@ -12,16 +12,13 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho};
 use crate::stac::item::{
-    AssetFormat, EpochToken, MAX_STAC_EXPR_SLOTS, MultiEpochPlan, StacAssetMeta, StacItem,
-    StacZarrSlotOpts, rewrite_stac_expr, scan_and_rewrite_multi_epoch_expr,
-    select_stac_asset_names,
+    AssetFormat, EpochAssetSelection, EpochToken, MAX_STAC_EXPR_SLOTS, MultiEpochPlan,
+    StacAssetMeta, StacItem, StacZarrSlotOpts, rewrite_stac_expr,
+    scan_and_rewrite_multi_epoch_expr, select_stac_asset_names,
 };
 use crate::zarr_seam::ZarrAssetHandle;
 
 /// Format-polymorphic raster handle resolved for STAC items (#715, #856).
-///
-/// Uses [`ZarrAssetHandle`] from [`crate::zarr_seam`] so `cogzilla-tiler::stac` has zero
-/// compile-time dependency on `cogzilla-tiler::zarr`.
 #[derive(Clone)]
 pub enum StacRasterAsset {
     Cog(Arc<OpenedCog>),
@@ -90,6 +87,21 @@ pub enum ResolvedAssets {
 }
 
 impl ResolvedAssets {
+    pub(crate) fn from_vec(vec: Vec<StacRasterAsset>) -> Self {
+        if vec.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+            Self::AllCog(
+                vec.into_iter()
+                    .filter_map(|a| match a {
+                        StacRasterAsset::Cog(c) => Some(c),
+                        StacRasterAsset::Zarr(_) => None,
+                    })
+                    .collect(),
+            )
+        } else {
+            Self::Mixed(vec)
+        }
+    }
+
     pub fn as_polymorphic(&self) -> Vec<StacRasterAsset> {
         match self {
             Self::AllCog(v) => v.iter().cloned().map(StacRasterAsset::Cog).collect(),
@@ -119,12 +131,9 @@ impl ResolvedAssets {
 async fn open_one_asset<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     meta: &StacAssetMeta,
-    _item_rpc: Option<&cogzilla_tiff::RpcCoeffs>,
-    _rpc_sidecar_href: Option<&str>,
     slot_opt: &StacZarrSlotOpts,
     top_variable: Option<&str>,
     top_group: Option<&str>,
-    _nodata: Option<f32>,
 ) -> Result<StacRasterAsset, TilerError> {
     match meta.format {
         AssetFormat::Cog => {
@@ -141,22 +150,14 @@ async fn open_one_asset<S: CogBlockStore>(
                         .into(),
                 )
             })?;
-            let kw_var = meta
-                .open_kwargs
-                .as_ref()
-                .and_then(|kw| kw.get("variable"))
-                .and_then(|v| v.as_str());
-            let kw_grp = meta
-                .open_kwargs
-                .as_ref()
-                .and_then(|kw| kw.get("group"))
-                .and_then(|v| v.as_str());
-            let var_hint = slot_opt
-                .variable
-                .as_deref()
-                .or(kw_var)
-                .or(top_variable);
-            let grp_hint = slot_opt.group.as_deref().or(kw_grp).or(top_group);
+            let kw_str = |key: &str| {
+                meta.open_kwargs
+                    .as_ref()
+                    .and_then(|kw| kw.get(key))
+                    .and_then(|v| v.as_str())
+            };
+            let var_hint = slot_opt.variable.as_deref().or_else(|| kw_str("variable")).or(top_variable);
+            let grp_hint = slot_opt.group.as_deref().or_else(|| kw_str("group")).or(top_group);
             let handle = opener
                 .open_zarr_asset(&ctx.store, &meta.href, var_hint, grp_hint)
                 .await?;
@@ -176,58 +177,28 @@ pub async fn open_stac_assets<S: CogBlockStore>(
     top_variable: Option<&str>,
     top_group: Option<&str>,
     expr_raw: Option<&str>,
-    nodata: Option<f32>,
+    _nodata: Option<f32>,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), TilerError> {
     let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
+    let default_slot = StacZarrSlotOpts::default();
     let mut metas = Vec::with_capacity(names.len());
-    for name in &names {
+    for (idx, name) in names.iter().enumerate() {
         let meta = item.assets.get(name).ok_or_else(|| {
             TilerError::NotFound(format!(
                 "STAC asset '{name}' not found (available: {:?})",
                 item.assets.keys().collect::<Vec<_>>()
             ))
         })?;
-        metas.push(meta);
+        metas.push((meta, slot_zarr_opts.get(idx).unwrap_or(&default_slot)));
     }
-
-    let default_slot = StacZarrSlotOpts::default();
-    let futs = metas.into_iter().enumerate().map(|(idx, meta)| {
-        let slot_opt = slot_zarr_opts.get(idx).unwrap_or(&default_slot);
-        open_one_asset(
-            ctx,
-            meta,
-            item.item_rpc.as_ref(),
-            item.rpc_sidecar_href.as_deref(),
-            slot_opt,
-            top_variable,
-            top_group,
-            nodata,
-        )
-    });
-    let resolved_vec = try_join_all(futs).await?;
-
-    let resolved = if resolved_vec
-        .iter()
-        .all(|a| matches!(a, StacRasterAsset::Cog(_)))
-    {
-        ResolvedAssets::AllCog(
-            resolved_vec
-                .into_iter()
-                .map(|a| match a {
-                    StacRasterAsset::Cog(c) => c,
-                    StacRasterAsset::Zarr(_) => unreachable!(),
-                })
-                .collect(),
-        )
-    } else {
-        ResolvedAssets::Mixed(resolved_vec)
-    };
-
-    let rewritten_expr = expr_raw
-        .map(|expr| rewrite_stac_expr(expr, &names))
-        .transpose()?;
-
-    Ok((names, resolved, rewritten_expr))
+    let resolved_vec = try_join_all(
+        metas
+            .into_iter()
+            .map(|(meta, slot_opt)| open_one_asset(ctx, meta, slot_opt, top_variable, top_group)),
+    )
+    .await?;
+    let rewritten_expr = expr_raw.map(|expr| rewrite_stac_expr(expr, &names)).transpose()?;
+    Ok((names, ResolvedAssets::from_vec(resolved_vec), rewritten_expr))
 }
 
 /// Concurrently open all selected COG/Zarr assets across `1..=4` epochs via `try_join_all`.
@@ -237,7 +208,7 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore>(
     plan: &MultiEpochPlan,
     top_variable: Option<&str>,
     top_group: Option<&str>,
-    nodata: Option<f32>,
+    _nodata: Option<f32>,
 ) -> Result<ResolvedAssets, TilerError> {
     let mut metas = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {
@@ -248,38 +219,27 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore>(
                 sel.asset_name, sel.epoch_1based
             ))
         })?;
-        metas.push((item, meta, &sel.zarr_opts));
+        metas.push((meta, &sel.zarr_opts));
     }
+    let resolved_vec = try_join_all(
+        metas
+            .into_iter()
+            .map(|(meta, slot_opt)| open_one_asset(ctx, meta, slot_opt, top_variable, top_group)),
+    )
+    .await?;
+    Ok(ResolvedAssets::from_vec(resolved_vec))
+}
 
-    let futs = metas.into_iter().map(|(item, meta, slot_opt)| {
-        open_one_asset(
-            ctx,
-            meta,
-            item.item_rpc.as_ref(),
-            item.rpc_sidecar_href.as_deref(),
-            slot_opt,
-            top_variable,
-            top_group,
-            nodata,
-        )
-    });
-    let resolved_vec = try_join_all(futs).await?;
-
-    if resolved_vec
-        .iter()
-        .all(|a| matches!(a, StacRasterAsset::Cog(_)))
-    {
-        Ok(ResolvedAssets::AllCog(
-            resolved_vec
-                .into_iter()
-                .map(|a| match a {
-                    StacRasterAsset::Cog(c) => c,
-                    StacRasterAsset::Zarr(_) => unreachable!(),
-                })
-                .collect(),
-        ))
-    } else {
-        Ok(ResolvedAssets::Mixed(resolved_vec))
+#[inline]
+pub(crate) fn selection_slot_count(
+    sel: &EpochAssetSelection,
+    band_count: u16,
+    asset_as_band: bool,
+) -> usize {
+    match &sel.explicit_bidx {
+        Some(b) => b.len(),
+        None if asset_as_band => 1,
+        None => band_count.max(1) as usize,
     }
 }
 
@@ -289,27 +249,10 @@ pub fn multi_epoch_slot_epochs(
     pre_expansion_assets: &[StacRasterAsset],
     asset_as_band: bool,
 ) -> Vec<usize> {
-    let all_single_band = plan
-        .selections
-        .iter()
-        .zip(pre_expansion_assets)
-        .all(|(sel, asset)| match &sel.explicit_bidx {
-            Some(b) => b.as_slice() == [1],
-            None => asset_as_band || asset.band_count() <= 1,
-        });
-    if all_single_band {
-        return plan.selections.iter().map(|s| s.epoch_1based).collect();
-    }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(plan.selections.len());
     for (sel, asset) in plan.selections.iter().zip(pre_expansion_assets) {
-        let count = match &sel.explicit_bidx {
-            Some(b) => b.len(),
-            None if asset_as_band => 1,
-            None => asset.band_count().max(1) as usize,
-        };
-        for _ in 0..count {
-            out.push(sel.epoch_1based);
-        }
+        let count = selection_slot_count(sel, asset.band_count(), asset_as_band);
+        out.extend(std::iter::repeat_n(sel.epoch_1based, count));
     }
     out
 }
@@ -324,9 +267,7 @@ pub fn finalize_multi_epoch_expr(
     asset_as_band: bool,
 ) -> Result<(Vec<StacRasterAsset>, Option<Vec<u16>>, Option<String>, Vec<String>), TilerError> {
     if assets.len() != plan.selections.len() {
-        return Err(TilerError::BadRequest(
-            "multi-epoch asset count mismatch".into(),
-        ));
+        return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
     }
     let mut picked: Vec<Vec<u16>> = Vec::with_capacity(assets.len());
     for (sel, asset) in plan.selections.iter().zip(&assets) {
@@ -367,12 +308,15 @@ pub fn finalize_multi_epoch_expr(
         )));
     }
 
-    let mut offsets = Vec::with_capacity(picked.len());
     let mut at = 0usize;
-    for b in &picked {
-        offsets.push(at);
-        at += b.len();
-    }
+    let offsets: Vec<usize> = picked
+        .iter()
+        .map(|b| {
+            let off = at;
+            at += b.len();
+            off
+        })
+        .collect();
 
     let mut slot_descriptions = Vec::with_capacity(total_slots);
     for (sel, bands) in plan.selections.iter().zip(&picked) {
@@ -393,9 +337,7 @@ pub fn finalize_multi_epoch_expr(
                     .iter()
                     .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
                     .ok_or_else(|| {
-                        TilerError::BadRequest(format!(
-                            "asset 't{epoch}_{asset}' not in selections"
-                        ))
+                        TilerError::BadRequest(format!("asset 't{epoch}_{asset}' not in selections"))
                     })?;
                 let k = band.unwrap_or(1);
                 let pos = picked[idx]
@@ -441,10 +383,5 @@ pub fn finalize_multi_epoch_expr(
             slot_bands.push(b);
         }
     }
-    Ok((
-        expanded_assets,
-        Some(slot_bands),
-        rewritten_expr,
-        slot_descriptions,
-    ))
+    Ok((expanded_assets, Some(slot_bands), rewritten_expr, slot_descriptions))
 }
