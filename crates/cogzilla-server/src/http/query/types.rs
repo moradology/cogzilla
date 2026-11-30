@@ -183,6 +183,13 @@ const PERCENTILE_RESCALE_ERR: &str =
     "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max";
 
 impl ParsedQuery {
+    #[inline]
+    pub(in crate::http) fn has_explicit_tile_size(&self) -> bool {
+        self.keys
+            .iter()
+            .any(|k| matches!(k.as_str(), "tile_size" | "tilesize" | "size" | "scale"))
+    }
+
     #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
     pub(in crate::http) fn forget_asset_entries(&mut self) {
         self.asset_entries.clear();

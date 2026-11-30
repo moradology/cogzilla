@@ -72,8 +72,7 @@ pub(super) struct TileGeoOpts {
 
 impl TileGeoOpts {
     pub(super) fn from_pq(pq: &ParsedQuery) -> Self {
-        let has_explicit_ts = pq.keys.iter().any(|k| matches!(k.as_str(), "tile_size" | "tilesize" | "size" | "scale"));
-        Self { buffer: pq.buffer, tile_size: pq.tile_size, has_explicit_ts }
+        Self { buffer: pq.buffer, tile_size: pq.tile_size, has_explicit_ts: pq.has_explicit_tile_size() }
     }
 }
 

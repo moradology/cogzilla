@@ -107,6 +107,42 @@ fn scalar_band_request_for_contours(
     }
 }
 
+fn resolve_vector_tile_size(
+    pq: &ParsedQuery,
+    tms: &str,
+    tms_def: &cogzilla_tms::TmsDef,
+    z: u8,
+    scale_opt: Option<u32>,
+) -> Result<u32, EngineError> {
+    let base_tile_size = if tms == "WebMercatorQuad" {
+        256
+    } else {
+        tms_def
+            .matrix(z)
+            .map(|m| m.tile_width.clamp(64, 4096))
+            .unwrap_or(256)
+    };
+    match scale_opt {
+        Some(sc) if (1..=4).contains(&sc) => {
+            let sz = sc.saturating_mul(base_tile_size);
+            if sz > 4096 {
+                return Err(EngineError::BadRequest(format!(
+                    "scaled tile size {sz} exceeds maximum (4096) for {tms}"
+                )));
+            }
+            Ok(sz)
+        }
+        Some(other) => Err(EngineError::BadRequest(format!(
+            "invalid tile scale @{other}x (expected 1..=4)"
+        ))),
+        None => Ok(if pq.has_explicit_tile_size() {
+            pq.tile_size
+        } else {
+            base_tile_size
+        }),
+    }
+}
+
 fn plan_vector_tile_from_query(
     pq: &ParsedQuery,
     tms: &str,
@@ -118,11 +154,7 @@ fn plan_vector_tile_from_query(
     let spec = contour_spec_from_query(pq)?;
     let tms_def = cogzilla_tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
-    let base_ts = if pq.keys.iter().any(|k| matches!(k.as_str(), "tilesize" | "tile_size")) {
-        pq.tile_size
-    } else {
-        256 * scale_opt.unwrap_or(1).clamp(1, 4)
-    };
+    let base_ts = resolve_vector_tile_size(pq, tms, tms_def, coord.z, scale_opt)?;
     let plan = build_vector_tile_plan(
         tms_def, tms, coord, base_ts, pq.algorithm.as_deref(), spec,
         vector_resample(pq, mode), pq.keys.iter().any(|k| k == "buffer"), pq.buffer, fmt,
@@ -275,4 +307,78 @@ pub(super) async fn handle_stac_vector_tile(
     }
     let values = render_stac_scalar_f32(engine, &stac, plan.render_bbox, &tms_crs, plan.sample_w, plan.sample_h, plan.resample, &ortho, "STAC scalar vector tile").await?;
     encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::parse_query;
+
+    #[test]
+    fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
+        let coord = TileCoord { z: 8, x: 41, y: 90 };
+
+        // All four tile-size query aliases (`tilesize`, `tile_size`, `size`, `scale`) must be honored.
+        for (qs, expected_ts) in [
+            ("algorithm=contours", 256),
+            ("algorithm=contours&tilesize=128", 128),
+            ("algorithm=contours&tile_size=128", 128),
+            ("algorithm=contours&size=128", 128),
+            ("algorithm=contours&scale=2", 512),
+        ] {
+            let pq = parse_query(Some(qs));
+            let (plan, _, _) = plan_vector_tile_from_query(
+                &pq,
+                "WebMercatorQuad",
+                coord,
+                None,
+                VectorTileFormat::Mvt,
+            )
+            .unwrap();
+            assert_eq!(plan.base_ts, expected_ts, "query: {qs}");
+        }
+
+        // Path scale suffix (`@2x`) takes precedence over default and matches raster tile resolution.
+        let pq_default = parse_query(Some("algorithm=contours"));
+        let (plan_2x, _, _) = plan_vector_tile_from_query(
+            &pq_default,
+            "WebMercatorQuad",
+            coord,
+            Some(2),
+            VectorTileFormat::Mvt,
+        )
+        .unwrap();
+        assert_eq!(plan_2x.base_ts, 512);
+
+        // Invalid path scale suffix (`@5x`) returns 400 BadRequest, matching raster tiles.
+        let err_scale = plan_vector_tile_from_query(
+            &pq_default,
+            "WebMercatorQuad",
+            coord,
+            Some(5),
+            VectorTileFormat::Mvt,
+        )
+        .unwrap_err();
+        assert!(matches!(err_scale, EngineError::BadRequest(_)));
+
+        // `size=1&buffer=256` and `tile_size=1&buffer=256` must both be rejected with 400.
+        for qs in [
+            "algorithm=contours&tile_size=1&buffer=256",
+            "algorithm=contours&size=1&buffer=256",
+        ] {
+            let pq = parse_query(Some(qs));
+            let err = plan_vector_tile_from_query(
+                &pq,
+                "WebMercatorQuad",
+                coord,
+                None,
+                VectorTileFormat::Mvt,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, EngineError::BadRequest(_)),
+                "expected BadRequest for {qs}, got {err:?}"
+            );
+        }
+    }
 }
