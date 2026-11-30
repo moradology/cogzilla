@@ -4,12 +4,12 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
+    ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
 };
 #[cfg(test)]
-use cogzilla_kernel::DemAlgorithm;
+use cogzilla_kernel::{ColormapName, DemAlgorithm};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
@@ -54,7 +54,9 @@ pub(crate) mod zarr;
 #[cfg(feature = "pgstac")]
 use cogzilla_tiler::zonal_grid as zonal;
 
-use query::{ParsedQuery, RescaleSpec, parse_bool_encoded as parse_bool_param};
+use query::{ParsedQuery, parse_bool_encoded as parse_bool_param};
+#[cfg(any(feature = "pgstac", test))]
+use query::RescaleSpec;
 #[cfg(test)]
 use query::parse_query;
 
@@ -190,41 +192,39 @@ pub(crate) use self::geo::parse_coord_crs_with_epsg;
 use self::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
     dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
-    tile_intersects_cog_with_ortho, wgs84_bboxes_intersect,
+    tile_intersects_cog_with_ortho,
 };
 #[cfg(test)]
-use self::geo::{cog_standard_epsg, native_bbox_dims_in_crs};
+use self::geo::{cog_standard_epsg, native_bbox_dims_in_crs, wgs84_bboxes_intersect};
 use self::wms::handle_cog_wms;
 #[cfg(test)]
 use self::wms::{build_wms_capabilities, parse_wms_format};
 
-use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog, load_catalog_json_str};
+use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::engine::{BandRequest, EngineError, TileEngine, TileRequest};
 use self::paint::Paint;
-use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_tiler::mosaic::FoldGpuExt as _;
+#[cfg(test)]
+use cogzilla_catalog::pixel_selection::Fold;
+use cogzilla_catalog::pixel_selection::{Selected, Selection};
 use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
     list_colormaps_json, list_tms_json,
 };
 use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
-use cogzilla_tiler::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 use cogzilla_tiler::bbox::{
-    render_crs_bbox, render_crs_bbox_with_ortho, render_mercator_bbox,
-    render_mercator_bbox_with_ortho, render_native_preview, render_native_preview_stats,
+    render_crs_bbox_with_ortho, render_mercator_bbox,
+    render_mercator_bbox_with_ortho, render_native_preview,
     render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 use cogzilla_tiler::metadata::{
     build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
     build_tilejson_with_ortho,
 };
-use cogzilla_tiler::statistics::{
-    compute_statistics_with_options, compute_statistics_with_options_and_ortho,
-};
+use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
 use crate::stats::{
     PolygonMask, StatsOptions, build_map_html, build_wmts_capabilities,
     build_wmts_capabilities_multi, compute_f32_band_stats, encode_auto_image, encode_rgba_output,
-    get_algorithm_json, list_algorithms_json, query_point,
+    get_algorithm_json, list_algorithms_json,
 };
 
 

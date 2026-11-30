@@ -76,4 +76,4 @@ pub(super) fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) { at
 pub(super) fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) { attach_redacted(resp, "x-failed-assets", failed); }
 fn attach_redacted<B>(resp: &mut Response<B>, name: &'static str, items: &[String]) { if resp.status().is_success() && let Some(j) = tiler_ar::format_redacted_asset_header(items) && let Ok(hv) = hyper::header::HeaderValue::from_str(&j) { resp.headers_mut().insert(name, hv); } }
 pub(super) fn parse_ext_format(ext: &str, webp_quality: Option<f32>, jpeg_quality: u8) -> Result<(OutputFormat, &'static str), EngineError> { cogzilla_tiler::server_core::parsing::parse_ext_format(ext, webp_quality, jpeg_quality).map_err(Into::into) }
-const _: () = { let _ = (ColormapName::Grayscale, RescaleSpec::Numeric(0.0, 1.0), paint::rescale_byte, array_in_its_type, array_in_its_type_rounded); };
+

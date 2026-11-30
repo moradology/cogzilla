@@ -44,11 +44,6 @@ fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<
     }
 }
 
-/// TiTiler-compatible `/cog/info` JSON payload built directly from our `CogIndex`.
-pub fn build_cog_info<S: CogBlockStore>(engine: &TilerContext<S>, cog: &OpenedCog) -> Result<serde_json::Value, TilerError> {
-    build_cog_info_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
-}
-
 /// TiTiler-compatible `/cog/info` JSON payload honouring active RPC orthorectification options.
 pub fn build_cog_info_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -241,14 +236,6 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         info["colormap"] = serde_json::Value::Object(cmap);
     }
     Ok(info)
-}
-
-/// TiTiler-compatible `/cog/info.geojson` Feature wrapping the raster footprint polygon.
-pub fn build_cog_info_geojson<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cog: &OpenedCog,
-) -> Result<serde_json::Value, TilerError> {
-    build_cog_info_geojson_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
 }
 
 /// TiTiler-compatible `/cog/info.geojson` Feature honouring active RPC orthorectification options.
@@ -832,24 +819,6 @@ pub fn build_wmts_capabilities_multi(
     <ServiceMetadataURL xlink:href="{capabilities_url}"/>
 </Capabilities>
 "#
-    )
-}
-
-/// TiTiler-compatible TileJSON 3.0.0 (`/cog/{tms}/tilejson.json`).
-pub fn build_tilejson<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cog: &OpenedCog,
-    host: &str,
-    tms: &str,
-    raw_query: &str,
-) -> Result<serde_json::Value, TilerError> {
-    build_tilejson_with_ortho(
-        engine,
-        cog,
-        host,
-        tms,
-        raw_query,
-        &crate::ortho::OrthoOptions::default(),
     )
 }
 

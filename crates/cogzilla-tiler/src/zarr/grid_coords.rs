@@ -178,35 +178,6 @@ pub struct BuiltZarrRectCoords {
     pub lon_wrap_shift: bool,
 }
 
-pub fn pack_polygon_center_mask_bits(
-    pm: &PolygonMask,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    out_w: usize,
-    out_h: usize,
-) -> (Vec<u32>, usize) {
-    let n_px = out_w * out_h;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let mut words = vec![0u32; n_px.div_ceil(32)];
-    let mut covered = 0usize;
-    for py in 0..out_h {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * out_w;
-        for px in 0..out_w {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-            if lon.is_finite() && lat.is_finite() && pm.contains(lon, lat) {
-                let idx = row_off + px;
-                words[idx >> 5] |= 1u32 << (idx & 31);
-                covered += 1;
-            }
-        }
-    }
-    (words, covered)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_zarr_rect_coords(
     dst_crs: &CrsModel,

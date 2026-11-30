@@ -5,9 +5,11 @@ use cogzilla_proj::{CrsModel, TileCoord};
 use crate::engine::{EngineError, TileEngine};
 
 pub(crate) use cogzilla_tiler::geo::parse_coord_crs_with_epsg;
-pub(super) use cogzilla_tiler::geo::{cog_native_epsg_and_bounds, wgs84_bboxes_intersect};
+pub(super) use cogzilla_tiler::geo::cog_native_epsg_and_bounds;
 #[cfg(test)]
-pub(super) use cogzilla_tiler::geo::{cog_standard_epsg, native_bbox_dims_in_crs};
+pub(super) use cogzilla_tiler::geo::{
+    cog_standard_epsg, native_bbox_dims_in_crs, wgs84_bboxes_intersect,
+};
 
 pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,

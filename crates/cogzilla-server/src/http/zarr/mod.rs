@@ -27,11 +27,7 @@ mod tests_icechunk_crs;
 #[cfg(test)]
 mod tests_kerchunk;
 
-pub(crate) use self::bridge::{
-    build_zarr_asset_info_value, compute_zarr_asset_stats, compute_zarr_polygon_stats,
-    open_zarr_asset, query_zarr_point_value, sample_zarr_footprint, sample_zarr_plane,
-    zarr_asset_covers_bbox, zarr_zoom_range,
-};
+pub(crate) use self::bridge::{build_zarr_asset_info_value, open_zarr_asset, zarr_zoom_range};
 pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual

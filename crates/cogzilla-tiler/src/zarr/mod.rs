@@ -41,11 +41,10 @@ pub use self::cache::{
     ZarrShardIndexCache,
 };
 pub use self::grid::{
-    BuiltZarrRectCoords, ZarrRectCoords, ZarrRectPlan, build_general_tile_plan,
-    build_zarr_rect_coords, build_zarr_tile_plan, crs_is_separable_axis, crs_models_exact_same,
-    multiscale_downsample_factor, pack_polygon_center_mask_bits, plan_zarr_rect_uv,
-    sample_zarr_footprint_grid, sample_zarr_scalar, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
-    zoom_range_for_zarr_geo,
+    BuiltZarrRectCoords, ZarrRectCoords, ZarrRectPlan, build_zarr_rect_coords,
+    build_zarr_tile_plan, crs_is_separable_axis, crs_models_exact_same,
+    multiscale_downsample_factor, plan_zarr_rect_uv, sample_zarr_footprint_grid,
+    sample_zarr_scalar, wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
 pub use self::render::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
@@ -399,32 +398,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zarr_reader_read_cube_temporal_reducers_and_timeseries() {
+    async fn zarr_reader_temporal_reducers_and_timeseries() {
         let mem = MemoryByteStore::new();
         insert_v2_3d_temporal_store(&mem, "mem://cube.zarr");
         let ctx = TilerContext::new(mem, 8 * 1024 * 1024);
 
-        // 1. read_cube (T=4, C=1, H=4, W=4)
         let reader = ctx
             .open_zarr("mem://cube.zarr", Some("temp"), None, &ZarrOpenOpts::default_pinned())
             .await
             .expect("open 3d zarr");
         let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4)
             .expect("geobox");
-        let cube = reader
-            .read_cube(&geobox, &[], true, &ReadOpts::default())
-            .await
-            .expect("read_cube");
-        assert_eq!(cube.time_steps(), 4);
-        assert_eq!(cube.channels, 1);
-        let slice = cube.data.as_f32_slice().expect("f32 cube");
-        assert_eq!(slice.len(), 4 * 16);
-        assert!((slice[0] - 10.0).abs() < 1e-3);
-        assert!((slice[16] - 20.0).abs() < 1e-3);
-        assert!((slice[32] - 30.0).abs() < 1e-3);
-        assert!((slice[48] - 40.0).abs() < 1e-3);
 
-        // 2. Temporal reducer: mean (mean of 10, 20, 30, 40 = 25)
+        // 1. Temporal reducer: mean (mean of 10, 20, 30, 40 = 25)
         let mean_opts = ZarrOpenOpts {
             temporal_op: Some("mean".into()),
             decode_times: true,

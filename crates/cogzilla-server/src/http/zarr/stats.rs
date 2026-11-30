@@ -16,9 +16,7 @@ use hyper::{Method, Response, StatusCode};
 use serde_json::Value;
 
 use crate::engine::{EngineError, TileEngine};
-// Keep transitional `crate::stats` re-exports live without editing `src/stats.rs` outside owned paths.
-#[allow(unused_imports)]
-use crate::stats::{PolygonMask, compute_f64_band_stats as _, gpu_band_stats_to_json as _};
+use crate::stats::PolygonMask;
 
 use super::query::{
     ZarrQuery, open_store_and_hierarchy, open_zarr_ctx, parse_output_format,

@@ -921,51 +921,10 @@ pub fn retry_backoff_duration(attempt: u32, retry_after_secs: Option<u64>) -> Du
     Duration::from_millis((base_ms + jitter).min(4000))
 }
 
-/// Execute a robust GET request against an S3 object (optional `Range` header), handling:
-/// - Automatic bucket region discovery & caching on `301` / `400` with `x-amz-bucket-region`
-/// - Full SigV4 signing (including `x-amz-security-token` and `x-amz-request-payer`)
-/// - Unsigned public access (`AWS_NO_SIGN_REQUEST=YES` or no creds)
-/// - Transient `429`/`500`/`502`/`503`/`504` and transport-error retries with exponential backoff
-pub async fn fetch_s3_object(
-    client: &reqwest::Client,
-    bucket: &str,
-    key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
-    range_header: Option<&str>,
-) -> Result<bytes::Bytes, IoError> {
-    fetch_s3_object_limited(client, bucket, key, cfg, dynamic_creds, range_header, None).await
-}
-
-/// Same as [`fetch_s3_object`], gated per-attempt by an optional [`crate::limiter::AimdLimiter`]
-/// so retries release their concurrency permit before sleeping on backoff.
-pub async fn fetch_s3_object_limited(
-    client: &reqwest::Client,
-    bucket: &str,
-    key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
-    range_header: Option<&str>,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-) -> Result<bytes::Bytes, IoError> {
-    Ok(fetch_s3_inner(
-        client,
-        bucket,
-        key,
-        cfg,
-        dynamic_creds,
-        range_header,
-        None,
-        limiter,
-        None,
-    )
-    .await?
-    .0)
-}
-
-/// Same as [`fetch_s3_object_limited`], with a hard streaming byte cap (`max_bytes`) to prevent OOM
-/// and unified [`crate::backend::IoMetrics`] accounting (counting each upstream attempt uniformly
-/// with HTTP, GCS, and Azure).
+/// Execute a robust GET request against an S3 object (optional `Range` header), gated per-attempt
+/// by an optional [`crate::limiter::AimdLimiter`], with a hard streaming byte cap (`max_bytes`)
+/// to prevent OOM and unified [`crate::backend::IoMetrics`] accounting (counting each upstream
+/// attempt uniformly with HTTP, GCS, and Azure).
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_s3_object_capped(
     client: &reqwest::Client,

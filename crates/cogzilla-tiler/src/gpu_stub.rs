@@ -431,17 +431,4 @@ impl GpuBackend {
     pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
         None
     }
-
-    #[inline(always)]
-    pub fn try_reduce_temporal_cube(
-        &self,
-        _op: cogzilla_zarr::TemporalOp,
-        _slices: &[&[f32]],
-        _t_vals: &[f32],
-        _is_last: &[bool],
-        _width: u32,
-        _height: u32,
-    ) -> Option<Vec<f32>> {
-        None
-    }
 }

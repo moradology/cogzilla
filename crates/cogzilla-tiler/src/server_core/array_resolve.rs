@@ -40,12 +40,6 @@ pub enum ArrayAsked<Q> {
 }
 
 impl<Q> ArrayAsked<Q> {
-    pub fn query_ref(&self) -> &Q {
-        match self {
-            Self::Typed(_, _, _, _, _, _, pq) | Self::Shown(pq) => pq,
-        }
-    }
-
     pub fn remap_staged_if_needed(self, names: &[String]) -> Self {
         match self {
             Self::Typed(r, entries, e, m, Some((own, req)), nd, pq) if entries != names => {

@@ -21,16 +21,6 @@ pub use cogzilla_tiler::stac::{
 
 use crate::engine::{EngineError, TileEngine};
 
-// Retain references to `http::zarr::bridge` forwarding helpers owned by another module.
-#[allow(dead_code)]
-fn _retain_zarr_bridge_shims() {
-    let _ = (
-        crate::http::zarr::zarr_asset_covers_bbox, crate::http::zarr::sample_zarr_plane,
-        crate::http::zarr::sample_zarr_footprint, crate::http::zarr::query_zarr_point_value,
-        crate::http::zarr::compute_zarr_asset_stats, crate::http::zarr::compute_zarr_polygon_stats,
-    );
-}
-
 #[derive(Clone)]
 pub enum StacSource {
     Urls(Vec<String>),

@@ -66,27 +66,6 @@ impl From<cogzilla_tiler::TilerError> for EngineError {
             cogzilla_tiler::TilerError::BadGateway(m) => Self::BadGateway(m),
             cogzilla_tiler::TilerError::NoContent => Self::NoContent,
             cogzilla_tiler::TilerError::MethodNotAllowed(m) => Self::MethodNotAllowed(m),
-            cogzilla_tiler::TilerError::Shared(inner) => Self::Shared(Arc::new((*inner).clone_to_engine())),
-        }
-    }
-}
-
-trait CloneToEngine {
-    fn clone_to_engine(&self) -> EngineError;
-}
-
-impl CloneToEngine for cogzilla_tiler::TilerError {
-    fn clone_to_engine(&self) -> EngineError {
-        match self {
-            cogzilla_tiler::TilerError::BadRequest(m) => EngineError::BadRequest(m.clone()),
-            cogzilla_tiler::TilerError::PayloadTooLarge(m) => EngineError::PayloadTooLarge(m.clone()),
-            cogzilla_tiler::TilerError::RequestTimeout(m) => EngineError::RequestTimeout(m.clone()),
-            cogzilla_tiler::TilerError::NotFound(m) => EngineError::NotFound(m.clone()),
-            cogzilla_tiler::TilerError::NotImplemented(m) => EngineError::NotImplemented(m.clone()),
-            cogzilla_tiler::TilerError::BadGateway(m) => EngineError::BadGateway(m.clone()),
-            cogzilla_tiler::TilerError::NoContent => EngineError::NoContent,
-            cogzilla_tiler::TilerError::MethodNotAllowed(m) => EngineError::MethodNotAllowed(m),
-            other => EngineError::BadGateway(other.to_string()),
         }
     }
 }
@@ -376,32 +355,6 @@ impl TileEngine {
         Box::pin(self.tiler.render_tile(cog, req))
             .await
             .map_err(Into::into)
-    }
-
-    /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
-    pub async fn render_tile_with_ortho(
-        &self,
-        cog: &OpenedCog,
-        req: &TileRequest,
-        ortho: &cogzilla_tiler::ortho::OrthoOptions,
-    ) -> Result<Bytes, EngineError> {
-        Box::pin(self.tiler.render_tile_with_ortho(cog, req, ortho))
-            .await
-            .map_err(Into::into)
-    }
-
-    /// Render a batch of XYZ tiles against the same COG.
-    pub async fn render_tiles_batch(
-        &self,
-        cog: &OpenedCog,
-        reqs: &[TileRequest],
-    ) -> Vec<Result<Bytes, EngineError>> {
-        self.tiler
-            .render_tiles_batch(cog, reqs)
-            .await
-            .into_iter()
-            .map(|r| r.map_err(Into::into))
-            .collect()
     }
 
     pub async fn render_mosaic_scenes(

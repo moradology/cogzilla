@@ -10,15 +10,6 @@ use crate::search_meta::{
 };
 use crate::{MosaicItem, PgStac, PgStacError, SearchRecord};
 
-/// Parsed WMTS request ready to render as XML.
-#[derive(Debug, Clone)]
-pub struct WmtsParsed {
-    pub tile_format: String,
-    pub media_type: &'static str,
-    pub use_epsg: bool,
-    pub layers: Vec<(String, String, (i64, i64))>,
-}
-
 /// Validate and parse WMTS parameters and assemble the layer list, then render XML.
 #[allow(clippy::too_many_arguments)]
 pub fn build_wmts_xml(

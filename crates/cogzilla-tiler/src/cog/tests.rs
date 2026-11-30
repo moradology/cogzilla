@@ -346,8 +346,8 @@ fn tolerate_asset_failure_surfaces_fatal_and_absorbs_non_fatal() {
     assert!(forbidden.is_fatal());
     assert!(tolerate_asset_failure::<u32>(Err(forbidden)).is_err());
 
-    let shared_forbidden = TilerError::Shared(Arc::new(TilerError::Io(IoError::Shared(
-        Arc::new(IoError::Forbidden("https://blocked.example/b.tif".into())),
+    let shared_forbidden = TilerError::Io(IoError::Shared(Arc::new(IoError::Forbidden(
+        "https://blocked.example/b.tif".into(),
     ))));
     assert!(shared_forbidden.is_fatal());
     assert!(tolerate_asset_failure::<u32>(Err(shared_forbidden)).is_err());

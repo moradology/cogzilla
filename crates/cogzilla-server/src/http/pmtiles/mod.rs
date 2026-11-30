@@ -59,7 +59,6 @@ fn pmtiles_error_to_response(err: &TilerError) -> super::Resp {
         TilerError::Io(io_e) => super::error_to_http_response(&EngineError::Io(
             clone_io_error_for_engine(io_e),
         )),
-        TilerError::Shared(inner) => pmtiles_error_to_response(inner),
         other => json_error_resp(StatusCode::BAD_REQUEST, &other.to_string()),
     }
 }
