@@ -71,7 +71,8 @@ pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 pub use curvilinear::CurvilinearGrid2D;
 pub use geo::{
     RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d, read_coord_1d_values,
-    read_coord_2d, resolve_geo, resolve_geo_with_caps,
+    read_coord_1d_values_with_caps, read_coord_1d_with_caps, read_coord_2d, resolve_geo,
+    resolve_geo_with_caps,
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
