@@ -582,3 +582,167 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
+    use cogzilla_tiler::zarr::zarr_err_to_tiler_err;
+
+    let cases: Vec<(fn() -> ZarrError, StatusCode, &str)> = vec![
+        (
+            || ZarrError::UpstreamTimeout {
+                key: "https://example.com/zarr.json".into(),
+                detail: "timed out".into(),
+            },
+            StatusCode::GATEWAY_TIMEOUT,
+            "UpstreamTimeout",
+        ),
+        (
+            || ZarrError::UpstreamRefused {
+                key: "s3://private/store".into(),
+                status: 403,
+            },
+            StatusCode::FORBIDDEN,
+            "UpstreamRefused",
+        ),
+        (
+            || ZarrError::UnsupportedCodec {
+                codec: "mystery".into(),
+                chunk_key: "c/0/0".into(),
+                supported: SUPPORTED_CODECS,
+            },
+            StatusCode::NOT_IMPLEMENTED,
+            "UnsupportedCodec",
+        ),
+        (
+            || ZarrError::UnsupportedOperation {
+                detail: "branch lookup".into(),
+            },
+            StatusCode::NOT_IMPLEMENTED,
+            "UnsupportedOperation",
+        ),
+        (
+            || ZarrError::MissingChunk {
+                chunk_key: "temp/c/1/2".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "MissingChunk",
+        ),
+        (
+            || ZarrError::Codec {
+                codec: "zstd".into(),
+                chunk_key: "data/c/0/0".into(),
+                detail: "crc mismatch".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "Codec",
+        ),
+        (
+            || ZarrError::Io {
+                key: "data/c/0/0".into(),
+                message: "connection reset".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "Io",
+        ),
+        (
+            || ZarrError::UpstreamError {
+                key: "https://example.com/c/0/0".into(),
+                detail: "truncated".into(),
+            },
+            StatusCode::BAD_GATEWAY,
+            "UpstreamError",
+        ),
+        (
+            || ZarrError::NotFound {
+                key: "s3://bucket/missing.zarr".into(),
+            },
+            StatusCode::NOT_FOUND,
+            "NotFound",
+        ),
+        (
+            || ZarrError::CapExceeded {
+                kind: "covering chunk count",
+                computed: 512,
+                cap: 256,
+            },
+            StatusCode::BAD_REQUEST,
+            "CapExceeded",
+        ),
+        (
+            || ZarrError::ChunkTooLarge {
+                chunk_key: "c/0/0".into(),
+                bytes: 999,
+                cap: 100,
+            },
+            StatusCode::BAD_REQUEST,
+            "ChunkTooLarge",
+        ),
+        (
+            || ZarrError::GroupNotFound {
+                path: "missing".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "GroupNotFound",
+        ),
+        (
+            || ZarrError::VariableNotFound {
+                requested: "nope".into(),
+                available: vec!["temp".into()],
+            },
+            StatusCode::BAD_REQUEST,
+            "VariableNotFound",
+        ),
+        (
+            || ZarrError::InvalidSelection {
+                detail: "bad selection".into(),
+            },
+            StatusCode::BAD_REQUEST,
+            "InvalidSelection",
+        ),
+    ];
+
+    for (mk, expected, label) in cases {
+        let direct = classify_zarr_error(&mk()).status();
+        let via_tiler = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(mk())).status();
+        let roundtrip = classify_zarr_error(&super::render::tiler_err_to_zarr_err(zarr_err_to_tiler_err(mk()))).status();
+        assert_eq!(direct, expected, "{label}: classify_zarr_error mismatch");
+        assert_eq!(via_tiler, expected, "{label}: zarr_err_to_tiler_err -> error_to_http_response mismatch");
+        assert_eq!(roundtrip, expected, "{label}: tiler_err_to_zarr_err roundtrip mismatch");
+    }
+}
+
+#[test]
+fn issue_937_tiler_err_to_zarr_err_preserves_upstream_and_not_implemented_statuses() {
+    use cogzilla_io::IoError;
+    use cogzilla_tiler::TilerError;
+
+    let cases: Vec<(TilerError, StatusCode, &str)> = vec![
+        (TilerError::BadGateway("upstream 502".into()), StatusCode::BAD_GATEWAY, "BadGateway"),
+        (TilerError::RequestTimeout("upstream timed out".into()), StatusCode::GATEWAY_TIMEOUT, "RequestTimeout"),
+        (TilerError::NotImplemented("unsupported codec".into()), StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
+        (TilerError::NotFound("missing".into()), StatusCode::NOT_FOUND, "NotFound"),
+        (TilerError::Io(IoError::Forbidden("ssrf".into())), StatusCode::FORBIDDEN, "Io(Forbidden)"),
+        (
+            TilerError::Io(IoError::Fs(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            ))),
+            StatusCode::GATEWAY_TIMEOUT,
+            "Io(TimedOut)",
+        ),
+        (
+            TilerError::Shared(Arc::new(TilerError::BadGateway("shared 502".into()))),
+            StatusCode::BAD_GATEWAY,
+            "Shared(BadGateway)",
+        ),
+    ];
+
+    for (err, expected, label) in cases {
+        let zarr_err = super::render::tiler_err_to_zarr_err(err);
+        assert_eq!(
+            classify_zarr_error(&zarr_err).status(),
+            expected,
+            "{label}: tiler_err_to_zarr_err collapsed status into {zarr_err:?}"
+        );
+    }
+}

@@ -35,13 +35,102 @@ use crate::http::responses::json_full_ok as json_ok;
 use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
 use super::ServerZarrReader;
 
-fn tiler_err_to_zarr_err(err: TilerError) -> ZarrError {
+fn io_err_to_zarr_err(io_e: &cogzilla_io::IoError) -> ZarrError {
+    let msg = io_e.to_string();
+    match crate::http::responses::classify_io_error(io_e) {
+        crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
+        crate::http::HttpErrorClass::Forbidden => {
+            let status = match io_e.root() {
+                cogzilla_io::IoError::HttpStatus { status, .. } => *status,
+                _ => 403,
+            };
+            ZarrError::UpstreamRefused { key: msg, status }
+        }
+        crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
+            key: String::new(),
+            detail: msg,
+        },
+        crate::http::HttpErrorClass::NotImplemented => {
+            ZarrError::UnsupportedOperation { detail: msg }
+        }
+        crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
+            ZarrError::UpstreamError {
+                key: String::new(),
+                detail: msg,
+            }
+        }
+        crate::http::HttpErrorClass::ClientFault => ZarrError::InvalidSelection { detail: msg },
+    }
+}
+
+fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
     match err {
-        TilerError::Zarr(z) => z,
-        TilerError::NotFound(key) => ZarrError::NotFound { key },
+        TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
+        TilerError::Zarr(z) => match crate::http::zarr::classify_zarr_error(z) {
+            crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: z.to_string() },
+            crate::http::HttpErrorClass::Forbidden => ZarrError::UpstreamRefused {
+                key: z.to_string(),
+                status: 403,
+            },
+            crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
+                key: String::new(),
+                detail: z.to_string(),
+            },
+            crate::http::HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation {
+                detail: z.to_string(),
+            },
+            crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
+                ZarrError::UpstreamError {
+                    key: String::new(),
+                    detail: z.to_string(),
+                }
+            }
+            crate::http::HttpErrorClass::ClientFault => ZarrError::InvalidSelection {
+                detail: z.to_string(),
+            },
+        },
+        TilerError::NotFound(key) => ZarrError::NotFound { key: key.clone() },
+        TilerError::NotImplemented(detail) => ZarrError::UnsupportedOperation {
+            detail: detail.clone(),
+        },
+        TilerError::BadGateway(detail) => ZarrError::UpstreamError {
+            key: String::new(),
+            detail: detail.clone(),
+        },
+        TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
+            key: String::new(),
+            detail: detail.clone(),
+        },
+        TilerError::Io(io_e) => io_err_to_zarr_err(io_e),
+        TilerError::BadRequest(detail) | TilerError::PayloadTooLarge(detail) => {
+            ZarrError::InvalidSelection {
+                detail: detail.clone(),
+            }
+        }
+        TilerError::Proj(e) => ZarrError::UnsupportedCrs {
+            crs: String::new(),
+            detail: e.to_string(),
+        },
+        TilerError::Tms(e @ cogzilla_tms::TmsError::UnknownTileMatrixSet(_)) => ZarrError::NotFound {
+            key: e.to_string(),
+        },
+        TilerError::Tms(e) => ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        },
         other => ZarrError::InvalidSelection {
             detail: other.to_string(),
         },
+    }
+}
+
+pub(super) fn tiler_err_to_zarr_err(err: TilerError) -> ZarrError {
+    match err {
+        TilerError::Zarr(z) => z,
+        TilerError::Shared(inner) => match Arc::try_unwrap(inner) {
+            Ok(owned) => tiler_err_to_zarr_err(owned),
+            Err(shared) => tiler_err_to_zarr_err_ref(&shared),
+        },
+        other => tiler_err_to_zarr_err_ref(&other),
     }
 }
 

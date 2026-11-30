@@ -24,6 +24,7 @@ pub(crate) use cogzilla_tiler::pmtiles::{
 
 fn pmtiles_error_to_response(err: &TilerError) -> super::Resp {
     let mut r = match err {
+        TilerError::Shared(inner) => return pmtiles_error_to_response(inner),
         TilerError::RequestTimeout(msg) => {
             crate::http::responses::json_error_resp(StatusCode::GATEWAY_TIMEOUT, msg)
         }
@@ -105,6 +106,13 @@ mod tests {
             ),
             (
                 TilerError::RequestTimeout("request timed out".into()),
+                StatusCode::GATEWAY_TIMEOUT,
+                false,
+            ),
+            (
+                TilerError::Shared(std::sync::Arc::new(TilerError::RequestTimeout(
+                    "shared request timed out".into(),
+                ))),
                 StatusCode::GATEWAY_TIMEOUT,
                 false,
             ),

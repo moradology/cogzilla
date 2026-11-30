@@ -210,7 +210,7 @@ pub(super) async fn handle_post_feature(
     let geojson: Value = serde_json::from_slice(&body)?;
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())
-        .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+        .map_err(|e| super::render::tiler_err_to_zarr_err(e.into()))?;
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
