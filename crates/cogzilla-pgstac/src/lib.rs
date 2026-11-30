@@ -11,7 +11,10 @@
 
 mod config;
 mod coverage;
+pub mod item_meta;
 mod lean;
+pub mod query_params;
+pub mod search_meta;
 mod tls;
 
 use std::collections::BTreeMap;

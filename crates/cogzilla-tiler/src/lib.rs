@@ -30,6 +30,7 @@ pub mod metadata;
 pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
+pub mod pgstac_ops;
 pub mod plan;
 pub mod point_batch;
 pub mod profile;

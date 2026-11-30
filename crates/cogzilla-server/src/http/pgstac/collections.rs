@@ -6,121 +6,15 @@ pub(super) fn collection_search(
     collection: &Value,
     pairs: &[(String, String)],
 ) -> Result<(Value, Value), Resp> {
-    let mut search = serde_json::Map::new();
-    search.insert("collections".into(), json!([id]));
-    search.insert("filter-lang".into(), json!("cql2-json"));
-    let mut bbox: Option<Vec<f64>> = None;
-    if let Some(v) = query_value(pairs, "ids") {
-        search.insert("ids".into(), json!(v.split(',').collect::<Vec<_>>()));
-    }
-    if let Some(v) = query_value(pairs, "bbox") {
-        let nums: Option<Vec<f64>> = v.split(',').map(|n| n.trim().parse::<f64>().ok()).collect();
-        match nums {
-            Some(n) if n.len() == 4 || n.len() == 6 => {
-                search.insert("bbox".into(), json!(n));
-                bbox = Some(n);
-            }
-            _ => {
-                return Err(invalid_param(
-                    "query",
-                    "bbox",
-                    "Value error, Bounding box must have 4 or 6 numbers",
-                ));
-            }
-        }
-    }
-    if let Some(v) = query_value(pairs, "datetime") {
-        // A date pgSTAC cannot read is the request's fault, and is said so before it is asked.
-        // (Digits alone are a timestamp to the reference; pgSTAC is left to read those.)
-        let open = |part: &str| matches!(part, "" | "..");
-        let dated = |part: &str| looks_like_datetime(part) || (!part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()));
-        if !v.split('/').all(|part| open(part) || dated(part)) || v.split('/').all(open) || v.split('/').count() > 2 {
-            return Err(invalid_param("query", "datetime", "Input should be a valid datetime"));
-        }
-        search.insert("datetime".into(), json!(v));
-    }
-    if let Some(v) = query_value(pairs, "sortby") {
-        let fields: Vec<Value> = v
-            .split(',')
-            .filter(|f| !f.is_empty())
-            .map(|f| match f.as_bytes()[0] {
-                b'-' => json!({ "field": &f[1..], "direction": "desc" }),
-                b'+' => json!({ "field": &f[1..], "direction": "asc" }),
-                _ => json!({ "field": f, "direction": "asc" }),
-            })
-            .collect();
-        search.insert("sortby".into(), json!(fields));
-    }
-    if let Some(v) = query_value(pairs, "query") {
-        let parsed: Value = serde_json::from_str(v)
-            .map_err(|_| invalid_param("query", "query", "Input should be valid JSON"))?;
-        search.insert("query".into(), parsed);
-    }
-    // As in titiler-pgstac a filter is CQL2 text unless `filter-lang` says JSON, and text
-    // is turned into the JSON its converter gives, so the search has the same hash.
-    let filter_lang = query_value(pairs, "filter-lang").unwrap_or("cql2-text");
-    if !matches!(filter_lang, "cql2-text" | "cql2-json") {
-        return Err(invalid_param("query", "filter-lang", "Input should be 'cql2-text' or 'cql2-json'"));
-    }
-    if let Some(v) = query_value(pairs, "filter") {
-        let parsed: Value = if filter_lang == "cql2-json" {
-            serde_json::from_str(v)
-                .map_err(|_| invalid_param("query", "filter", "Input should be valid JSON"))?
-        } else if v.starts_with('{') {
-            // titiler-pgstac's converter reads CQL2 JSON too where it expects text, and
-            // writes it back as it writes text.
-            let given: Value = serde_json::from_str(v).map_err(|e| {
-                invalid_param("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
-            })?;
-            cogzilla_catalog::cql2::text::json_to_json(&given).map_err(|e| {
-                invalid_param("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
-            })?
-        } else {
-            cogzilla_catalog::cql2::text::to_json(v).map_err(|e| {
-                invalid_param("query", "filter", format!("invalid CQL2 text filter: {e}"))
-            })?
-        };
-        search.insert("filter".into(), parsed);
-    }
-
-    let mut metadata = serde_json::Map::new();
-    metadata.insert("type".into(), json!("mosaic"));
-    metadata.insert("name".into(), json!(format!("Mosaic for '{id}' Collection")));
-    let extent = collection
-        .pointer("/extent/spatial/bbox/0")
-        .and_then(Value::as_array)
-        .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>());
-    if let Some(bounds) = bbox.or(extent) {
-        metadata.insert("bounds".into(), json!(bounds));
-    }
-    if let Some(item_assets) = collection.get("item_assets").and_then(Value::as_object) {
-        // The list is hashed with the search, so it has to come out in Postgres' key order.
-        let mut keys: Vec<String> = item_assets.keys().cloned().collect();
-        jsonb_key_order(&mut keys);
-        metadata.insert("assets".into(), json!(keys));
-    }
-    // The STAC render extension: each render becomes a set of default tile parameters,
-    // minus the keys titiler-pgstac does not take.
-    if let Some(renders) = collection.get("renders").and_then(Value::as_object) {
-        let mut defaults = serde_json::Map::new();
-        for (name, render) in renders {
-            let Some(render) = render.as_object() else {
-                continue;
-            };
-            let mut render = render.clone();
-            render.remove("title");
-            render.remove("tilematrixsets");
-            if let Some(zooms) = render.remove("minmax_zoom")
-                && let Some([min, max]) = zooms.as_array().map(Vec::as_slice)
-            {
-                render.insert("minzoom".into(), min.clone());
-                render.insert("maxzoom".into(), max.clone());
-            }
-            defaults.insert(name.clone(), Value::Object(render));
-        }
-        metadata.insert("defaults".into(), Value::Object(defaults));
-    }
-    Ok((Value::Object(search), Value::Object(metadata)))
+    build_collection_search(
+        id,
+        collection,
+        pairs,
+        looks_like_datetime,
+        |s| cogzilla_catalog::cql2::text::to_json(s).map_err(|e| e.to_string()),
+        |v| cogzilla_catalog::cql2::text::json_to_json(v).map_err(|e| e.to_string()),
+    )
+    .map_err(param_error)
 }
 
 pub(super) async fn collection_mosaic(
@@ -154,54 +48,7 @@ pub(super) fn mosaic_extent(
     metadata: &Value,
     pairs: &[(String, String)],
 ) -> Result<(i64, i64, [f64; 4]), Resp> {
-    let zoom = |name: &str| -> Result<Option<i64>, Resp> {
-        match query_value(pairs, name) {
-            None => Ok(None),
-            Some(v) => py_number(v)
-                .filter(|_| py_whole(v))
-                .map(|n| Some(n as i64))
-                .ok_or_else(|| invalid_param("query", name, "Input should be a valid integer")),
-        }
-    };
-    let meta_i64 = |k: &str| metadata.get(k).and_then(Value::as_i64);
-    let minzoom = zoom("minzoom")?.or_else(|| meta_i64("minzoom")).unwrap_or(0);
-    let maxzoom = zoom("maxzoom")?.or_else(|| meta_i64("maxzoom")).unwrap_or(24);
-    let bounds: [f64; 4] = metadata
-        .get("bounds")
-        .and_then(Value::as_array)
-        .filter(|a| a.len() == 4)
-        .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
-        .unwrap_or([-180.0, -85.0511287798066, 180.0, 85.0511287798066]);
-    Ok((minzoom, maxzoom, bounds))
-}
-
-/// Rows and columns of Web Mercator tiles that touch `bounds` at zoom `z`.
-pub(super) fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
-    const EPS: f64 = 1e-11;
-    const MAX_LAT: f64 = 85.0511287798066;
-    let n = (1u64 << z) as f64;
-    let last = (1u64 << z) - 1;
-    let col = |lon: f64| (((lon + 180.0) / 360.0 * n).floor().max(0.0) as u64).min(last);
-    let row = |lat: f64| {
-        let lat = lat.clamp(-MAX_LAT, MAX_LAT).to_radians();
-        let y = (1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n;
-        (y.floor().max(0.0) as u64).min(last)
-    };
-    json!({
-        "tileMatrix": z.to_string(),
-        "minTileRow": row(bounds[3]),
-        "maxTileRow": row(bounds[1] + EPS),
-        "minTileCol": col(bounds[0]),
-        "maxTileCol": col(bounds[2] - EPS),
-    })
-}
-
-pub(super) fn bounding_box(bounds: [f64; 4]) -> Value {
-    json!({
-        "lowerLeft": [bounds[0], bounds[1]],
-        "upperRight": [bounds[2], bounds[3]],
-        "crs": "http://www.opengis.net/def/crs/EPSG/0/4326"
-    })
+    cogzilla_pgstac::search_meta::mosaic_extent(metadata, pairs).map_err(param_error)
 }
 
 /// `GET {base}/tiles/{tms}`: the OGC tileset description for one tile matrix set.
@@ -406,102 +253,17 @@ pub(super) fn wmts(ctx: &Ctx<'_>, base: &str, source: WmtsSource<'_>, pairs: &[(
         );
     }
 
-    let host = ctx.host;
-    let this_url = crate::stats::xml_escape(&if ctx.raw_query.is_empty() {
-        format!("{host}{base}/WMTSCapabilities.xml")
-    } else {
-        format!("{host}{base}/WMTSCapabilities.xml?{}", ctx.raw_query)
-    });
-    let operation = |name: &str| {
-        format!(
-            r#"        <ows:Operation name="{name}">
-            <ows:DCP>
-                <ows:HTTP>
-                    <ows:Get xlink:href="{this_url}">
-                        <ows:Constraint name="GetEncoding">
-                            <ows:AllowedValues>
-                                <ows:Value>RESTful</ows:Value>
-                            </ows:AllowedValues>
-                        </ows:Constraint>
-                    </ows:Get>
-                </ows:HTTP>
-            </ows:DCP>
-        </ows:Operation>
-"#
-        )
-    };
-    let mut xml = String::with_capacity(16 * 1024);
-    xml.push_str(r#"<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:gml="http://www.opengis.net/gml" xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd" version="1.0.0">
-    <ows:ServiceIdentification>
-        <ows:Title>Web Map Tile Service by TiTiler</ows:Title>
-        <ows:ServiceType>OGC WMTS</ows:ServiceType>
-        <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
-    </ows:ServiceIdentification>
-    <ows:ServiceProvider>
-        <ows:ProviderName>TiTiler</ows:ProviderName>
-        <ows:ProviderSite xlink:href="https://developmentseed.org/titiler/"/>
-        <ows:ServiceContact/>
-    </ows:ServiceProvider>
-    <ows:OperationsMetadata>
-"#);
-    xml.push_str(&operation("GetCapabilities"));
-    xml.push_str(&operation("GetTile"));
-    xml.push_str("    </ows:OperationsMetadata>\n    <Contents>\n");
-    let [w, s, e, n] = source.bounds;
-    for (name, qs, (minzoom, maxzoom)) in &layers {
-        let id = crate::stats::xml_escape(&format!("{}_{TMS}_{name}", source.title));
-        let template = crate::stats::xml_escape(&if qs.is_empty() {
-            format!("{host}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}")
-        } else {
-            format!("{host}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}?{qs}")
-        });
-        xml.push_str(&format!(
-            r#"        <Layer>
-            <ows:Title>{id}</ows:Title>
-            <ows:Identifier>{id}</ows:Identifier>
-            <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
-                <ows:LowerCorner>{} {}</ows:LowerCorner>
-                <ows:UpperCorner>{} {}</ows:UpperCorner>
-            </ows:WGS84BoundingBox>
-            <Style isDefault="true">
-                <ows:Title>{id}</ows:Title>
-                <ows:Identifier>{id}</ows:Identifier>
-            </Style>
-            <Format>{media_type}</Format>
-            <TileMatrixSetLink>
-                <TileMatrixSet>{TMS}</TileMatrixSet>
-                <TileMatrixSetLimits>
-"#,
-            python_float(w),
-            python_float(s),
-            python_float(e),
-            python_float(n)
-        ));
-        for z in (*minzoom).clamp(0, 30)..=(*maxzoom).clamp(0, 30) {
-            let l = tile_limits(z, source.bounds);
-            xml.push_str(&format!(
-                "                    <TileMatrixLimits>\n                        <TileMatrix>{z}</TileMatrix>\n                        <MinTileRow>{}</MinTileRow>\n                        <MaxTileRow>{}</MaxTileRow>\n                        <MinTileCol>{}</MinTileCol>\n                        <MaxTileCol>{}</MaxTileCol>\n                    </TileMatrixLimits>\n",
-                l["minTileRow"], l["maxTileRow"], l["minTileCol"], l["maxTileCol"]
-            ));
-        }
-        xml.push_str(&format!(
-            "                </TileMatrixSetLimits>\n            </TileMatrixSetLink>\n            <ResourceURL format=\"{media_type}\" resourceType=\"tile\" template=\"{template}\" />\n        </Layer>\n"
-        ));
-    }
-    let crs = if use_epsg { "EPSG:3857" } else { "http://www.opengis.net/def/crs/EPSG/0/3857" };
-    xml.push_str(&format!(
-        "        <TileMatrixSet>\n            <ows:Identifier>{TMS}</ows:Identifier>\n            <ows:SupportedCRS>{crs}</ows:SupportedCRS>\n"
-    ));
-    for z in 0..=24u32 {
-        let side = 1u64 << z;
-        xml.push_str(&format!(
-            "            <TileMatrix>\n                <ows:Identifier>{z}</ows:Identifier>\n                <ScaleDenominator>{}</ScaleDenominator>\n                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>\n                <TileWidth>256</TileWidth>\n                <TileHeight>256</TileHeight>\n                <MatrixWidth>{side}</MatrixWidth>\n                <MatrixHeight>{side}</MatrixHeight>\n            </TileMatrix>\n",
-            python_float(559_082_264.028_717_8 / side as f64)
-        ));
-    }
-    xml.push_str(&format!(
-        "        </TileMatrixSet>\n    </Contents>\n    <ServiceMetadataURL xlink:href=\"{this_url}\" />\n</Capabilities>"
-    ));
+    let xml = render_wmts_xml(
+        ctx.host,
+        base,
+        ctx.raw_query,
+        source.title,
+        source.bounds,
+        tile_format,
+        media_type,
+        use_epsg,
+        &layers,
+    );
     let mut resp = Response::new(crate::http::RespBody::Full(Full::new(Bytes::from(xml))));
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));

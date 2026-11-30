@@ -266,7 +266,7 @@ pub(super) async fn part_image_of(
                 reproject: query.reproject,
                 nodata: pq.nodata,
                 array,
-                window: Window::Part { bbox, mercator, width: w as u32, height: h as u32, size, mask: mask.map(|m| (Arc::new(m.clone()), tokio::sync::OnceCell::new())), unscale: pq.unscale },
+                window: Window::Part { bbox, mercator, width: w as u32, height: h as u32, size, mask: mask.map(|m| (Arc::new(m.clone()), tokio::sync::OnceCell::new())), burn_mask: burn_polygon_mask, unscale: pq.unscale },
                 pool: true,
                 index,
             };
@@ -281,248 +281,69 @@ pub(super) async fn part_image_of(
                 jpeg_quality: pq.jpeg_quality,
                 return_mask: pq.return_mask,
             };
-            let made = job.picture(engine, &scenes, w as usize, h as usize, &look).await?;
+            let made = job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, resolve_planes_kind(&job)).await?;
             return Ok(made);
         }
-        let mut canvas: Vec<u8> = Vec::new();
-        let (mut width, mut height) = (0usize, 0usize);
-        // With a pixel selection other than `first`, or raw `.npy` under `algorithm`: every scene's values,
-        // optional painter (not needed for raw `.npy`), and expected band count.
-        let mut selecting: Option<(Fold, Option<Paint>, usize)> = None;
-        let visual_array = pq.colormap_explicit || formula.is_some() || !pq.rescale.is_empty();
-        // Degrees, Web Mercator metres, or arbitrary projected CRS (`dst_crs`).
-        let drawn_in = drawn_crs.clone();
-        // One band under a colour map, with a colour formula: drawn grey, coloured at the end.
-        let mut map_after: Option<MapAfterFormula> = None;
-        let mut one_grey = false;
-        for (n, scene) in scenes.iter().enumerate() {
-            let mut cogs = Vec::with_capacity(scene.len());
-            for href in scene {
-                cogs.push(engine.store.open_uri(href).await.map(|c| engine.store.with_nodata(&c, pq.nodata))?);
-            }
-            let crs = engine.get_or_build_crs(&cogs[0])?;
-            let full = cogs[0].index.full_res();
-            if query.asset_as_band && full.samples_per_pixel > 1 {
-                return Err(EngineError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
-            }
-            if n == 0 {
-                // The first item sets the size; the others are drawn onto its grid.
-                let res = warped_resolution_crs(&crs, &cogs[0], &drawn_in).ok_or_else(|| {
-                    EngineError::BadRequest("cannot place the first item in the requested CRS".into())
-                })?;
-                let (w, h) = part_dims(size, bbox, res);
-                if w > u64::from(MAX_PART_SIDE) || h > u64::from(MAX_PART_SIDE) {
-                    return Err(EngineError::BadRequest(format!(
-                        "the image would be {w}x{h} pixels; the limit is {MAX_PART_SIDE} per side (pass max_size, or width and height)"
-                    )));
-                }
-                (width, height) = (w as usize, h as usize);
-                canvas = vec![0u8; width * height * 4];
-            }
-            let default_bands =
-                if cogs.len() > 1 { cogs.len() as u16 } else { full.samples_per_pixel };
-            // The renderer's bands are one or three: ranges that are not one each are the
-            // first for all, as TiTiler has it (the shared routes refuse two for one band).
-            if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
-                pq.rescale.truncate(1);
-            }
-            let mut bands = build_band_request(&pq, default_bands, full.sample_type)?;
-            // Every scene is drawn the same way, and the first says how the picture is finished.
-            let taken = match &formula {
-                Some(formula) if pq.colormap_explicit => MapAfterFormula::take(formula, &mut bands),
-                _ => None,
-            };
-            if n == 0 {
-                map_after = taken;
-                one_grey = !pq.colormap_explicit
-                    && (one_grey_band(&bands) || query.selection == Some(Selection::Count))
-                    && !crate::http::has_embedded_palette(&pq, &cogs[0], &bands);
-            }
-            // A formula on one band works on the band's byte, which is made here from the
-            // values: the first there is, as a mosaic is.
-            let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
-            // As on tiles: `resampling` for a source already in the output's projection,
-            // `reproject` for one that has to be warped into it.
-            let gk = &cogs[0].index.geo_keys;
-            let same_projection = match drawn_epsg {
-                4326 => matches!(crs, CrsModel::Geographic),
-                3857 => matches!(crs, CrsModel::Epsg3857),
-                epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
-            };
-            let resample = if same_projection { query.resampling } else { query.reproject };
-            let raw_npy = array
-                && !visual_array
-                && !matches!(bands, BandRequest::Terrain { .. })
-                && !matches!(bands, BandRequest::Dem { algorithm, .. } if algorithm.is_colorized_rgba());
-            if let Some(method) = query.selection.or((exact || raw_npy).then_some(Selection::First)) {
-                // The scene's values rather than its colours; only `first` stops early.
-                let count = TileEngine::value_bands(&bands);
-                if n == 0 {
-                    let paint = if raw_npy {
-                        None
-                    } else {
-                        Some(Paint::of(&bands).ok_or_else(|| {
-                            EngineError::BadRequest("pixel_selection other than 'first' cannot be used with a terrain encoding".into())
-                        })?)
-                    };
-                    let integer = crate::http::reads_whole_numbers(pq.unscale, &bands, full.sample_type);
-                    selecting = Some((
-                        fold_within_limits(
-                            method,
-                            query.quality_expr.as_deref(),
-                            scenes.len(),
-                            count,
-                            width * height,
-                            integer,
-                            false,
-                        )?,
-                        paint,
-                        count,
-                    ));
-                }
-                let values = render_crs_bbox(
-                    engine,
-                    &cogs,
-                    bbox,
-                    &drawn_in,
-                    width as u32,
-                    height as u32,
-                    mask,
-                    &bands,
-                    resample,
-                    OutputFormat::RawF32,
-                    None,
-                    None,
-                    None,
-                    true,
-                    pq.unscale,
-                )
-                .await?;
-                if let Some((fold, _, _)) = &mut selecting
-                    && values.len() == count * width * height * 4
-                {
-                    fold.add_le_bytes(&values);
-                    if fold.is_done() {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if pq.unscale {
-                apply_unscale_cogs(&mut bands, &cogs, None);
-            }
-            let rgba = render_crs_bbox(
-                engine,
-                &cogs,
-                bbox,
-                &drawn_in,
-                width as u32,
-                height as u32,
-                mask,
-                &bands,
-                resample,
-                OutputFormat::RawRgba,
-                None,
-                None,
-                None,
-                true,
-                pq.unscale,
-            )
-            .await?;
-            if rgba.len() != canvas.len() {
-                return Err(EngineError::BadRequest("unexpected image size from the renderer".into()));
-            }
-            let mut empty = 0usize;
-            for (dst, src) in canvas.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                if dst[3] == 0 {
-                    if src[3] != 0 {
-                        dst.copy_from_slice(src);
-                    } else {
-                        empty += 1;
-                    }
-                }
-            }
-            if empty == 0 {
-                break;
-            }
-        }
-        if let Some((fold, paint, count)) = selecting {
-            if let Some(selected) = fold.finish() {
-                if array && !visual_array {
-                    let raw_reads: Vec<SampleType> =
-                        first.iter().map(|c| c.index.full_res().sample_type).collect();
-                    let raw_st = match query.selection {
-                        Some(Selection::Count) => SampleType::Uint8,
-                        Some(s) if s.is_dispersion() => SampleType::Float64,
-                        _ => crate::http::array_type::ArrayRule::of(&pq)
-                            .and_then(|r| r.kind(&raw_reads, expression.as_deref()))
-                            .unwrap_or(SampleType::Float32),
-                    };
-                    let npy = npy_array(
-                        &selected.values,
-                        selected.bands,
-                        width,
-                        height,
-                        raw_st,
-                        pq.return_mask,
-                        None,
-                    );
-                    return Ok((npy, "application/x-binary"));
-                }
-                if let Some(paint) = paint {
-                    canvas = paint.rgba(&selected, width * height);
-                }
-            } else if array && !visual_array {
-                let empty = vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)];
-                return Ok((
-                    npy_array(&empty, count, width, height, SampleType::Float32, pq.return_mask, None),
-                    "application/x-binary",
-                ));
-            }
-        }
-        match (&map_after, formula) {
-            (Some(map_after), _) => map_after.colour(&mut canvas),
-            (None, Some(formula)) => {
-                // One band is the formula's red, and the picture is of that band alone.
-                let grey = one_grey && canvas.chunks_exact(4).all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
-                formula.apply_buffer_in_place(&mut canvas, 4);
-                if grey {
-                    canvas.chunks_exact_mut(4).for_each(|p| (p[1], p[2]) = (p[0], p[0]));
-                }
-            }
-            (None, None) => {}
-        }
-        // One band, or a count, is a grey picture as on tiles: one channel, or two with the mask.
-        let grey = one_grey && canvas.chunks_exact(4).all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
-        if array {
-            return Ok((rgba_to_npy_u8(&canvas, width, height, grey, pq.return_mask), "application/x-binary"));
-        }
-        let (format, content_type) = match format {
-            Some((f, ct)) => (f, if explicit.as_deref() == Some("jpg") { "image/jpg" } else { ct }),
-            None => {
-                let opaque = canvas.chunks_exact(4).all(|p| p[3] == 255);
-                parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?
-            }
+        let params = CrsMosaicParams {
+            scenes: &scenes,
+            bbox,
+            dst_crs: &drawn_crs,
+            dst_epsg: drawn_epsg,
+            fixed_dims: None,
+            size,
+            mask,
+            asset_as_band: query.asset_as_band,
+            resampling: query.resampling,
+            reproject: query.reproject,
+            selection: query.selection,
+            quality_expr: query.quality_expr.as_deref(),
+            nodata: pq.nodata,
+            unscale: pq.unscale,
+            colormap_explicit: pq.colormap_explicit,
+            custom_lut: None,
+            color_formula: pq.color_formula.as_deref(),
+            has_rescale: !pq.rescale.is_empty(),
+            want_array: array,
+            tiff,
+            has_algorithm: pq.algorithm.is_some(),
+            format,
+            explicit_jpg: explicit.as_deref() == Some("jpg"),
+            jpeg_quality: pq.jpeg_quality,
+            return_mask: pq.return_mask,
+            geotiff_opts: pq.geotiff_write_options(),
+            tiff_raw_values: false,
         };
-        let made = if grey {
-            encode_picture(canvas, width, height, None, Some((format, content_type)), pq.jpeg_quality, pq.return_mask, true)?
-        } else {
-            (encode_rgba_output_colour(width, height, &canvas, format, pq.return_mask), content_type)
+        let mut pq_bands = pq.clone();
+        let cb = CrsMosaicCallbacks {
+            build_bands: |cog: &cogzilla_io::OpenedCog, n_cogs: usize| {
+                let full = cog.index.full_res();
+                let default_bands = if n_cogs > 1 { n_cogs as u16 } else { full.samples_per_pixel };
+                if pq_bands.rescale.len() > 1 && pq_bands.rescale.len() != 3 {
+                    pq_bands.rescale.truncate(1);
+                }
+                let bands = build_band_request(&pq_bands, default_bands, full.sample_type)
+                    .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
+                let has_palette = crate::http::has_embedded_palette(&pq_bands, cog, &bands);
+                let whole = crate::http::reads_whole_numbers(pq_bands.unscale, &bands, full.sample_type);
+                Ok((bands, has_palette, whole))
+            },
+            apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| {
+                apply_unscale_cogs(bands, cogs, None);
+            },
+            paint_selected: |bands: &BandRequest, sel: &Selected, pixels: usize| {
+                Paint::of(bands).map(|p| p.rgba(sel, pixels))
+            },
+            resolve_raw_st: |raw_reads: &[SampleType]| match query.selection {
+                Some(Selection::Count) => SampleType::Uint8,
+                Some(s) if s.is_dispersion() => SampleType::Float64,
+                _ => crate::http::array_type::ArrayRule::of(&pq)
+                    .and_then(|r| r.kind(raw_reads, expression.as_deref()))
+                    .unwrap_or(SampleType::Float32),
+            },
         };
-        // The renderer's picture under `algorithm`, asked for as a GeoTIFF: its RGBA, placed.
-        if made.1 == crate::http::GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-            let body = cogzilla_kernel::geotiff::encode_geotiff_rgba_with_options(
-                width as u32,
-                height as u32,
-                &made.0,
-                bbox,
-                drawn_epsg,
-                pq.return_mask,
-                pq.geotiff_write_options(),
-            );
-            return Ok((body, made.1));
-        }
-        Ok(made)
+        render_crs_bbox_mosaic(&engine.tiler, &params, cb)
+            .await
+            .map_err(EngineError::from)
     }
     .await;
     match rendered {
@@ -547,39 +368,6 @@ pub(super) async fn part_image_of(
 }
 
 
-/// A feature whose geometry is a GeometryCollection of polygons alone, as the one
-/// MultiPolygon the mask reads: GDAL burns every member, which is their union. Read this
-/// way a collection is bounded by the mask's limits on rings and vertices, as any shape is,
-/// and not by its limits on members (64) and nesting (8), which titiler-pgstac has not got.
-/// Any other feature, a collection with a line or a point in it among them, is returned
-/// as it is for the mask's own parser.
-pub(super) fn polygons_of_collection(feature: &Value) -> std::borrow::Cow<'_, Value> {
-    fn gather<'a>(geometry: &'a Value, into: &mut Vec<&'a Value>, depth: usize) -> bool {
-        match geometry.get("type").and_then(Value::as_str) {
-            Some("Polygon") => {
-                into.push(&geometry["coordinates"]);
-                true
-            }
-            Some("MultiPolygon") => geometry["coordinates"].as_array().is_some_and(|polygons| {
-                into.extend(polygons);
-                true
-            }),
-            Some("GeometryCollection") if depth < 16 => geometry["geometries"]
-                .as_array()
-                .is_some_and(|members| members.iter().all(|member| gather(member, into, depth + 1))),
-            _ => false,
-        }
-    }
-    let geometry = &feature["geometry"];
-    let mut polygons = Vec::new();
-    if geometry.get("type").and_then(Value::as_str) == Some("GeometryCollection")
-        && gather(geometry, &mut polygons, 0)
-        && !polygons.is_empty()
-    {
-        return std::borrow::Cow::Owned(json!({ "type": "MultiPolygon", "coordinates": polygons }));
-    }
-    std::borrow::Cow::Borrowed(feature)
-}
 /// `POST {base}/feature[.{format}]` and `POST {base}/feature/{width}x{height}.{format}`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn feature_image(

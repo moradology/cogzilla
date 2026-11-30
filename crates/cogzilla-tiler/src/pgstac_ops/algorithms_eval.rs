@@ -1,341 +1,19 @@
-use super::*;
+//! Evaluation of [`BandAlgorithm`] over `f64` raster planes.
 
-/// What one feature's statistics need besides the feature.
-/// One of rio-tiler's algorithms (titiler's `titiler.core.algorithm`) as it is applied to a
-/// mosaic's bands for statistics, a pixel without a value being NaN in every band. Across the
-/// bands, as numpy's masked arrays work them: `min`, `max`, `sum`, `mean`, `median`, and
-/// `std` and `var` with one degree of freedom less, over the values a pixel has.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum BandAlgorithm {
-    Min,
-    Max,
-    Sum,
-    Mean,
-    Median,
-    Std,
-    Var,
-    /// ITU-R 601-2 luma of the first three bands, in the bands' own type.
-    Grayscale,
-    /// 255 where the luma (or the one band) is above 127, else 0; titiler takes no threshold.
-    Bitonal,
-    /// To bytes, the way numpy's `astype("uint8")` wraps: after `ceil` or `floor`, or as they are.
-    Cast,
-    Ceil,
-    Floor,
-    /// Mapzen's Terrarium encoding of the first band.
-    Terrarium,
-    /// Mapbox's Terrain-RGB encoding of the first band.
-    TerrainRgb { interval: f64, baseval: f64 },
-    /// titiler's hillshade of the first band: numpy's gradient in the grid's own pixels, as
-    /// bytes. It looks at a pixel's neighbours, so the grid is read `buffer` pixels larger
-    /// on every side and that border taken off after.
-    Hillshade { azimuth: f64, altitude: f64, buffer: usize, z: f64 },
-    /// 4-azimuth weighted multidirectional hillshade (`225°`, `270°`, `315°`, `360°`).
-    MultidirectionalHillshade { altitude: f64, buffer: usize, z: f64 },
-    /// Hypsometric terrain colormap fused with OKLab hillshade lightness modulation (3 RGB bands).
-    ShadedRelief {
-        azimuth: f64,
-        altitude: f64,
-        buffer: usize,
-        z: f64,
-        blend_intensity: f64,
-        multidirectional: bool,
-        minz: f64,
-        maxz: f64,
-        cast_shadows: bool,
-        ambient_svf: f64,
-        shadow_radius: usize,
-        penumbra_deg: f64,
-    },
-    /// Degrees of slope of the first band, the gradient over the grid's pixel size, as float32.
-    Slope { buffer: usize, z: f64 },
-    /// Compass aspect in degrees `[0, 360)` of the first band, as float32 (NaN where flat).
-    Aspect { buffer: usize, z: f64 },
-    /// Surface curvature (`mean`, `profile`, `planform`, `tangential`, `gaussian`) in `m^-1`.
-    Curvature {
-        kind: cogzilla_raster::CurvatureKind,
-        buffer: usize,
-        z: f64,
-    },
-    /// Terrain Ruggedness Index (Riley 1999 / gdaldem TRI).
-    Tri,
-    /// Terrain roughness (`max_9 - min_9`).
-    Roughness,
-    /// Multi-scale Topographic Position Index (`z_c - mean(neighbors)` over radius `1..=32`).
-    Tpi { radius: usize },
-    /// Zaksek et al. (2011) horizontal-plane Sky-View Factor in `[0, 1]`.
-    Svf { radius: usize, directions: usize, z: f64 },
-    /// Yokoyama et al. (2002) positive/negative topographic openness in `[0°, 180°]`.
-    Openness {
-        kind: cogzilla_raster::OpennessKind,
-        radius: usize,
-        directions: usize,
-        z: f64,
-    },
-    /// Ray-marched solar cast shadows in `[0, 1]` (`0=umbra, 1=sunlit`).
-    Shadows {
-        azimuth: f64,
-        altitude: f64,
-        radius: usize,
-        z: f64,
-        penumbra_deg: f64,
-    },
-    /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
-    /// where `height % increment < thickness`.
-    Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
-    /// Windowed SAR multiplicative speckle filter (`lee`, `gamma_map`) on buffered grid.
-    Speckle(cogzilla_kernel::SpeckleAlgorithm),
-    /// Lupton (2004) intensity-coupled `asinh` highlight-preserving 3-band RGB stretch.
-    LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
-    /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
-    Pansharpen {
-        method: cogzilla_kernel::PansharpenMethod,
-        weights: Option<Vec<f32>>,
-        hpm_ratio: Option<f32>,
-    },
-}
+use cogzilla_kernel::{ColormapName, PansharpenMethod, PansharpenParams};
+
+use super::algorithms::BandAlgorithm;
 
 impl BandAlgorithm {
-    /// The algorithm of that name with its `algorithm_params`, derived exhaustively from
-    /// [`cogzilla_tiler::algorithms::ALGORITHMS`]. Returns `Ok(None)` only for an unknown name or
-    /// `normalizedIndex` (handled as band math `(b2 - b1) / (b2 + b1)` by the caller), and an
-    /// error when a parameter is outside TiTiler's pydantic bounds.
-    pub(super) fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, String> {
-        use cogzilla_tiler::algorithms::AlgorithmId;
-        let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(name) else {
-            return Ok(None);
-        };
-        let params: Value = params.and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
-        let empty = serde_json::Map::new();
-        let params = params.as_object().unwrap_or(&empty);
-        // TiTiler's models' checks, shared with every route that applies an algorithm; what
-        // they take is then read as pydantic's lax mode reads it.
-        crate::http::algorithm_params::check(def.name, params)?;
-        let number = |key: &str, default: f64| crate::http::algorithm_params::number(params, key).unwrap_or(default);
-        Ok(Some(match def.id {
-            AlgorithmId::Min => Self::Min,
-            AlgorithmId::Max => Self::Max,
-            AlgorithmId::Sum => Self::Sum,
-            AlgorithmId::Mean => Self::Mean,
-            AlgorithmId::Median => Self::Median,
-            AlgorithmId::Std => Self::Std,
-            AlgorithmId::Var => Self::Var,
-            AlgorithmId::Grayscale => Self::Grayscale,
-            AlgorithmId::Bitonal => Self::Bitonal,
-            AlgorithmId::Cast => Self::Cast,
-            AlgorithmId::Ceil => Self::Ceil,
-            AlgorithmId::Floor => Self::Floor,
-            AlgorithmId::Terrarium => Self::Terrarium,
-            AlgorithmId::TerrainRgb => {
-                Self::TerrainRgb { interval: number("interval", 0.1), baseval: number("baseval", -10000.0) }
-            }
-            AlgorithmId::Hillshade => Self::Hillshade {
-                azimuth: number("azimuth", 45.0),
-                altitude: number("angle_altitude", 45.0),
-                buffer: number("buffer", 3.0) as usize,
-                z: number("z_exaggeration", 1.0),
-            },
-            AlgorithmId::MultidirectionalHillshade => Self::MultidirectionalHillshade {
-                altitude: number("altitude", 30.0).clamp(0.0, 90.0),
-                buffer: number("buffer", 3.0) as usize,
-                z: number("z_exaggeration", 1.0),
-            },
-            AlgorithmId::ShadedRelief => Self::ShadedRelief {
-                azimuth: number("azimuth", 45.0),
-                altitude: number("angle_altitude", 45.0).clamp(-90.0, 90.0),
-                buffer: number("buffer", 3.0) as usize,
-                z: number("z_exaggeration", 1.0),
-                blend_intensity: number("blend_intensity", 0.6).clamp(0.0, 1.0),
-                multidirectional: crate::http::algorithm_params::boolean(params, "multidirectional").unwrap_or(false),
-                minz: number("minz", 0.0),
-                maxz: number("maxz", 4000.0),
-                cast_shadows: crate::http::algorithm_params::boolean(params, "cast_shadows").unwrap_or(false),
-                ambient_svf: number("ambient_svf", 0.0).clamp(0.0, 1.0),
-                shadow_radius: (number("shadow_radius", 32.0) as usize).clamp(8, 64),
-                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
-            },
-            AlgorithmId::Slope => Self::Slope {
-                buffer: number("buffer", 3.0) as usize,
-                z: number("z_exaggeration", 1.0),
-            },
-            AlgorithmId::Aspect => Self::Aspect {
-                buffer: number("buffer", 3.0) as usize,
-                z: number("z_exaggeration", 1.0),
-            },
-            AlgorithmId::Curvature => {
-                let kind_str = crate::http::algorithm_params::string(params, "kind").unwrap_or("mean");
-                let kind = cogzilla_raster::CurvatureKind::from_str_opt(kind_str)
-                    .ok_or_else(|| format!("unknown curvature kind '{kind_str}'"))?;
-                Self::Curvature {
-                    kind,
-                    buffer: number("buffer", 3.0) as usize,
-                    z: number("z_exaggeration", 1.0),
-                }
-            }
-            AlgorithmId::Tri => Self::Tri,
-            AlgorithmId::Roughness => Self::Roughness,
-            AlgorithmId::Tpi => Self::Tpi {
-                radius: (number("radius", 1.0) as usize).clamp(1, 32),
-            },
-            AlgorithmId::Svf => Self::Svf {
-                radius: (number("radius", 32.0) as usize).clamp(8, 64),
-                directions: (number("directions", 8.0) as usize).clamp(4, 32),
-                z: number("z_exaggeration", 1.0),
-            },
-            AlgorithmId::Openness => {
-                let kind_str = crate::http::algorithm_params::string(params, "kind").unwrap_or("positive");
-                let kind = cogzilla_raster::OpennessKind::from_str_opt(kind_str)
-                    .ok_or_else(|| format!("unknown openness kind '{kind_str}'"))?;
-                Self::Openness {
-                    kind,
-                    radius: (number("radius", 32.0) as usize).clamp(8, 64),
-                    directions: (number("directions", 8.0) as usize).clamp(4, 32),
-                    z: number("z_exaggeration", 1.0),
-                }
-            }
-            AlgorithmId::Shadows => Self::Shadows {
-                azimuth: number("azimuth", 315.0),
-                altitude: crate::http::algorithm_params::number(params, "altitude")
-                    .or_else(|| crate::http::algorithm_params::number(params, "angle_altitude"))
-                    .unwrap_or(25.0)
-                    .clamp(0.0, 90.0),
-                radius: (number("radius", 32.0) as usize).clamp(8, 64),
-                z: number("z_exaggeration", 1.0),
-                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
-            },
-            AlgorithmId::Contours => Self::Contours {
-                increment: number("increment", 35.0),
-                thickness: number("thickness", 1.0),
-                minz: number("minz", -12000.0),
-                maxz: number("maxz", 8000.0),
-            },
-            AlgorithmId::LuptonRgb => {
-                let q = crate::http::algorithm_params::number(params, "q")
-                    .or_else(|| crate::http::algorithm_params::number(params, "Q"))
-                    .unwrap_or(8.0) as f32;
-                let stretch = number("stretch", 0.5) as f32;
-                let minimum = crate::http::algorithm_params::float3(params, "minimum")
-                    .or_else(|| crate::http::algorithm_params::float3(params, "min"))
-                    .unwrap_or([0.0; 3]);
-                Self::LuptonRgb { q, stretch, minimum }
-            }
-            AlgorithmId::Pansharpen => {
-                let method_str = crate::http::algorithm_params::string(params, "method").unwrap_or("brovey");
-                let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str)
-                    .ok_or_else(|| format!("unknown pansharpen method '{method_str}'"))?;
-                let weights = crate::http::algorithm_params::float_list(params, "weights");
-                let hpm_ratio = if let Some(r) = crate::http::algorithm_params::number(params, "ratio") {
-                    Some(r as f32)
-                } else if let Some(s) = crate::http::algorithm_params::number(params, "sigma") {
-                    let box_r = (1.732_050_8 * (s as f32) - 0.5).round().clamp(1.0, 16.0);
-                    Some((box_r * 2.0).clamp(1.0, 32.0))
-                } else {
-                    None
-                };
-                Self::Pansharpen { method, weights, hpm_ratio }
-            }
-            // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
-            AlgorithmId::NormalizedIndex => return Ok(None),
-            AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                let window = number("window", 7.0).clamp(3.0, 15.0) as u8;
-                let looks = number("looks", 1.0).max(0.25) as f32;
-                let to_db = crate::http::algorithm_params::boolean(params, "to_db").unwrap_or(false);
-                Self::Speckle(
-                    def.id
-                        .to_speckle_algorithm(window, looks, to_db)
-                        .expect("speckle AlgorithmId"),
-                )
-            }
-            AlgorithmId::Isobands | AlgorithmId::Polygonize => {
-                return Err(format!(
-                    "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
-                    def.name
-                ));
-            }
-        }))
-    }
-
-    /// The pixels read around the grid on every side, and taken off after.
-    pub(super) fn buffer(&self) -> usize {
-        match self {
-            Self::Hillshade { buffer, .. }
-            | Self::MultidirectionalHillshade { buffer, .. }
-            | Self::ShadedRelief { buffer, .. }
-            | Self::Slope { buffer, .. }
-            | Self::Aspect { buffer, .. }
-            | Self::Curvature { buffer, .. } => *buffer,
-            Self::Speckle(alg) => alg.halo_pixels(),
-            Self::Pansharpen { method: cogzilla_kernel::PansharpenMethod::Hpm, hpm_ratio, .. } => {
-                let p = cogzilla_kernel::PansharpenParams::default()
-                    .with_hpm_ratio(hpm_ratio.unwrap_or(2.0));
-                cogzilla_kernel::PansharpenParams {
-                    method: cogzilla_kernel::PansharpenMethod::Hpm,
-                    ..p
-                }
-                .hpm_halo()
-            }
-            _ => 0,
-        }
-    }
-
-    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `curvature`, `tri`, `roughness`, `tpi`, `lee`, `gamma_map`, ...).
-    pub(super) fn looks_around(&self) -> bool {
-        matches!(
-            self,
-            Self::Hillshade { .. }
-                | Self::MultidirectionalHillshade { .. }
-                | Self::ShadedRelief { .. }
-                | Self::Slope { .. }
-                | Self::Aspect { .. }
-                | Self::Curvature { .. }
-                | Self::Tri
-                | Self::Roughness
-                | Self::Tpi { .. }
-                | Self::Svf { .. }
-                | Self::Openness { .. }
-                | Self::Shadows { .. }
-                | Self::Speckle(_)
-                | Self::Pansharpen { method: cogzilla_kernel::PansharpenMethod::Hpm, .. }
-        )
-    }
-
-    /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
-    pub(super) fn uses_ground_meters(&self) -> bool {
-        match self {
-            Self::Curvature { .. }
-            | Self::Svf { .. }
-            | Self::Openness { .. }
-            | Self::Shadows { .. } => true,
-            Self::ShadedRelief {
-                cast_shadows,
-                ambient_svf,
-                ..
-            } => *cast_shadows || *ambient_svf > 0.0,
-            _ => false,
-        }
-    }
-
-    /// Whether the values are float32, as rio-tiler's statistics then count them.
-    pub(super) fn float32(&self) -> bool {
-        matches!(
-            self,
-            Self::Slope { .. }
-                | Self::Aspect { .. }
-                | Self::Curvature { .. }
-                | Self::Tri
-                | Self::Roughness
-                | Self::Tpi { .. }
-                | Self::Svf { .. }
-                | Self::Openness { .. }
-                | Self::Shadows { .. }
-                | Self::Speckle(_)
-        )
-    }
-
-    /// The bands after the algorithm, and their descriptions. `whole` says the bands hold
-    /// their rasters' whole numbers, which `grayscale` brings its result back to.
-    /// `width` is the grid's, and `pixel` the size of its pixels across and down.
-    pub(super) fn apply(&self, bands: Vec<Vec<f64>>, whole: bool, width: usize, pixel: (f64, f64)) -> Result<(Vec<Vec<f64>>, Vec<String>), String> {
+    /// Apply the algorithm to `bands` (`width` x `height` planes) and return the resulting
+    /// planes and their band descriptions.
+    pub fn apply(
+        &self,
+        bands: Vec<Vec<f64>>,
+        whole: bool,
+        width: usize,
+        pixel: (f64, f64),
+    ) -> Result<(Vec<Vec<f64>>, Vec<String>), String> {
         let n = bands.len();
         let len = bands.first().map_or(0, Vec::len);
         let height = len.checked_div(width).unwrap_or(0);
@@ -351,7 +29,6 @@ impl BandAlgorithm {
         };
         let one = |plane: Vec<f64>, name: &str| Ok((vec![plane], vec![name.to_string()]));
         let byte = |v: f64| if v.is_nan() { v } else { (v.trunc() as i64).rem_euclid(256) as f64 };
-        // numpy: `a[0] * 299 / 1000 + a[1] * 587 / 1000 + a[2] * 114 / 1000`.
         let luma = |i: usize| bands[0][i] * 299.0 / 1000.0 + bands[1][i] * 587.0 / 1000.0 + bands[2][i] * 114.0 / 1000.0;
         match self {
             Self::Min => one(across(&|v| v.iter().copied().fold(f64::INFINITY, f64::min)), "min"),
@@ -410,7 +87,6 @@ impl BandAlgorithm {
                 Ok((vec![r, g, b], ["terranium_r", "terranium_g", "terranium_b"].map(String::from).to_vec()))
             }
             Self::TerrainRgb { interval, baseval } => {
-                // numpy's `around` rounds half to even.
                 let data: Vec<f64> = bands[0].iter().map(|v| ((v - baseval) / interval).round_ties_even()).collect();
                 let (lo, hi) = data.iter().filter(|v| !v.is_nan()).fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
                 if hi - lo > 256f64.powi(3) {
@@ -511,18 +187,7 @@ impl BandAlgorithm {
                     let dx_m = pixel.0.abs().max(1e-9) as f32;
                     let dy_m = pixel.1.abs().max(1e-9) as f32;
                     let rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                        &padded,
-                        width,
-                        height,
-                        r,
-                        dx_m,
-                        dy_m,
-                        *minz as f32,
-                        inv,
-                        lut,
-                        None,
-                        alg,
-                        false,
+                        &padded, width, height, r, dx_m, dy_m, *minz as f32, inv, lut, None, alg, false,
                     );
                     for px in rgba {
                         if px[3] == 0 {
@@ -615,28 +280,15 @@ impl BandAlgorithm {
                     height,
                     inv_dx,
                     inv_dy,
-                    cogzilla_raster::DemAlgorithm::Curvature {
-                        kind: *kind,
-                        z_factor: *z as f32,
-                    },
+                    cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 },
                 );
                 one(crop(curv, width, height, *buffer), "curvature")
             }
             Self::Tri | Self::Roughness | Self::Tpi { radius: 1 } => {
                 let (alg, label) = match self {
                     Self::Tri => (cogzilla_raster::DemAlgorithm::Tri { normalize: false }, "tri"),
-                    Self::Roughness => (
-                        cogzilla_raster::DemAlgorithm::Roughness { normalize: false },
-                        "roughness",
-                    ),
-                    _ => (
-                        cogzilla_raster::DemAlgorithm::Tpi {
-                            radius: 1,
-                            radius_m: None,
-                            normalize: false,
-                        },
-                        "tpi",
-                    ),
+                    Self::Roughness => (cogzilla_raster::DemAlgorithm::Roughness { normalize: false }, "roughness"),
+                    _ => (cogzilla_raster::DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, "tpi"),
                 };
                 one(eval_dem_3x3_f64(&bands[0], width, height, 1.0, 1.0, alg), label)
             }
@@ -650,11 +302,7 @@ impl BandAlgorithm {
                 let r = (*radius).clamp(8, 64);
                 one(
                     eval_horizon_f64(
-                        &bands[0],
-                        width,
-                        height,
-                        r,
-                        pixel,
+                        &bands[0], width, height, r, pixel,
                         cogzilla_raster::DemAlgorithm::Svf {
                             radius: r as u8,
                             directions: (*directions).clamp(4, 32) as u8,
@@ -668,11 +316,7 @@ impl BandAlgorithm {
                 let r = (*radius).clamp(8, 64);
                 one(
                     eval_horizon_f64(
-                        &bands[0],
-                        width,
-                        height,
-                        r,
-                        pixel,
+                        &bands[0], width, height, r, pixel,
                         cogzilla_raster::DemAlgorithm::Openness {
                             kind: *kind,
                             radius: r as u8,
@@ -687,11 +331,7 @@ impl BandAlgorithm {
                 let r = (*radius).clamp(8, 64);
                 one(
                     eval_horizon_f64(
-                        &bands[0],
-                        width,
-                        height,
-                        r,
-                        pixel,
+                        &bands[0], width, height, r, pixel,
                         cogzilla_raster::DemAlgorithm::Shadows {
                             azimuth_deg: *azimuth as f32,
                             altitude_deg: *altitude as f32,
@@ -705,7 +345,6 @@ impl BandAlgorithm {
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
-                    // rio-tiler's `apply_cmap`.
                     return Err("Source data must be 1 band".into());
                 }
                 let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
@@ -716,7 +355,6 @@ impl BandAlgorithm {
                     } else if v.rem_euclid(*increment) < *thickness {
                         [0.0; 3]
                     } else {
-                        // rio-tiler's linear_rescale, then `astype("uint8")`.
                         let at = ((v.clamp(*minz, *maxz) - minz) / (maxz - minz) * 254.0 + 1.0).trunc();
                         let c = lut[(at as i64).rem_euclid(256) as usize];
                         c.map(f64::from)
@@ -731,11 +369,7 @@ impl BandAlgorithm {
                 let buf = alg.halo_pixels();
                 let out: Vec<Vec<f64>> = bands
                     .into_iter()
-                    .map(|band| {
-                        cogzilla_kernel::speckle_filter_plane_f64_cropped(
-                            &band, width, height, buf, *alg,
-                        )
-                    })
+                    .map(|band| cogzilla_kernel::speckle_filter_plane_f64_cropped(&band, width, height, buf, *alg))
                     .collect();
                 Ok((out, Vec::new()))
             }
@@ -743,11 +377,7 @@ impl BandAlgorithm {
                 if n < 3 {
                     return Err(format!("Cannot apply `lupton_rgb` algorithm on image with {n} bands (requires 3)."));
                 }
-                let p = cogzilla_kernel::LuptonParams {
-                    q: *q,
-                    stretch: *stretch,
-                    minimum: *minimum,
-                };
+                let p = cogzilla_kernel::LuptonParams { q: *q, stretch: *stretch, minimum: *minimum };
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
                 for i in 0..len {
                     let (r, g, b) = (bands[0][i], bands[1][i], bands[2][i]);
@@ -774,11 +404,11 @@ impl BandAlgorithm {
                     return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
                 }
                 let has_nir = n == 5;
-                let mut params = cogzilla_kernel::PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
+                let mut params = PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
                 if let Some(r) = *hpm_ratio {
                     params = params.with_hpm_ratio(r);
                 }
-                if *method == cogzilla_kernel::PansharpenMethod::Hpm {
+                if *method == PansharpenMethod::Hpm {
                     let halo = params.hpm_halo();
                     let out_w = width.saturating_sub(2 * halo);
                     let out_h = height.saturating_sub(2 * halo);
@@ -798,24 +428,10 @@ impl BandAlgorithm {
                     let nir_ms = has_nir.then(|| crop_f32(&bands[3]));
                     let pan_pad: Vec<f32> = bands[n - 1].iter().map(|&v| v as f32).collect();
                     let out_len = out_w * out_h;
-                    let (mut ro, mut go, mut bo) = (
-                        vec![f32::NAN; out_len],
-                        vec![f32::NAN; out_len],
-                        vec![f32::NAN; out_len],
-                    );
+                    let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_len], vec![f32::NAN; out_len], vec![f32::NAN; out_len]);
                     cogzilla_kernel::pansharpen_hpm_strip(
-                        &r_ms,
-                        &g_ms,
-                        &b_ms,
-                        nir_ms.as_deref(),
-                        &pan_pad,
-                        out_w,
-                        out_h,
-                        halo,
-                        &params,
-                        &mut ro,
-                        &mut go,
-                        &mut bo,
+                        &r_ms, &g_ms, &b_ms, nir_ms.as_deref(), &pan_pad,
+                        out_w, out_h, halo, &params, &mut ro, &mut go, &mut bo,
                     );
                     return Ok((
                         vec![
@@ -833,30 +449,20 @@ impl BandAlgorithm {
                     let nir = if has_nir { Some(bands[3][i] as f32) } else { None };
                     let pan = bands[n - 1][i] as f32;
                     let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
-                        bands[0][i] as f32,
-                        bands[1][i] as f32,
-                        bands[2][i] as f32,
-                        nir,
-                        pan,
-                        &params,
+                        bands[0][i] as f32, bands[1][i] as f32, bands[2][i] as f32, nir, pan, &params,
                     );
                     r_out[i] = f64::from(ro);
                     g_out[i] = f64::from(go);
                     b_out[i] = f64::from(bo);
                 }
-                Ok((
-                    vec![r_out, g_out, b_out],
-                    ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec(),
-                ))
+                Ok((vec![r_out, g_out, b_out], ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec()))
             }
         }
     }
 }
 
-/// numpy's `gradient` of a `width` x `height` plane, down the rows and then across the
-/// columns: half the difference of the two neighbours inside, the difference with the one
-/// neighbour on an edge. A neighbour without a value leaves none, as numpy's masked arrays do.
-pub(super) fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
+/// numpy's `gradient` of a `width` x `height` plane, down the rows and then across the columns.
+pub fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
     if width < 2 || height < 2 {
         return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
     }
@@ -881,7 +487,7 @@ pub(super) fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Ve
 }
 
 /// A plane with `buffer` pixels taken off every side.
-pub(super) fn crop(plane: Vec<f64>, width: usize, height: usize, buffer: usize) -> Vec<f64> {
+pub fn crop(plane: Vec<f64>, width: usize, height: usize, buffer: usize) -> Vec<f64> {
     if buffer == 0 {
         return plane;
     }
@@ -948,14 +554,10 @@ fn eval_horizon_f64(
 ) -> Vec<f64> {
     let padded = pad_f64_to_f32(src, width, height, r);
     let out_f32 = cogzilla_kernel::eval_horizon_plane(
-        &padded,
-        width,
-        height,
-        r,
+        &padded, width, height, r,
         pixel.0.abs().max(1e-9) as f32,
         pixel.1.abs().max(1e-9) as f32,
         alg,
     );
     f32_plane_to_f64(out_f32)
 }
-

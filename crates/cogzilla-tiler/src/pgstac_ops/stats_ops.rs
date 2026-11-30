@@ -1,0 +1,340 @@
+//! Feature zonal statistics plane assembly and algorithm post-processing for pgSTAC mosaics.
+
+use std::borrow::Cow;
+
+use cogzilla_catalog::pixel_selection::{Fold, Selection};
+use cogzilla_catalog::point_expr::{Kind, Program};
+use cogzilla_io::CogStore;
+use cogzilla_kernel::ResampleMode;
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_zonal::PolygonMask;
+use serde_json::{Value, json};
+
+use crate::cog::TilerContext;
+use crate::error::TilerError;
+
+use super::algorithms::BandAlgorithm;
+use super::warp_io::{resampled_planes, warp_nearest};
+use super::warp_math::{
+    AssetSpec, PartSize, WarpPath, asset_bands, fold_within_limits, in_raster_type, part_dims,
+    resize_nearest, warped_grid,
+};
+
+/// The most pixels one feature's statistics may read.
+pub const MAX_STATS_PIXELS: u64 = 8_388_608;
+/// The most values, bands times pixels, the statistics of one feature are worked out over.
+pub const MAX_STATS_VALUES: u64 = 4 * MAX_STATS_PIXELS;
+/// The finest grid the coverage of a feature is worked out on, per side.
+pub const MAX_COVER_SIDE: u64 = 65_536;
+
+/// Inputs for assembling mosaic statistics planes over one feature's bounding box.
+pub struct StatsPlanesParams<'a> {
+    pub assets: &'a [AssetSpec],
+    pub asset_as_band: bool,
+    pub resampling: ResampleMode,
+    pub reproject: ResampleMode,
+    pub selection: Option<Selection>,
+    pub quality_expr: Option<&'a str>,
+    pub size: PartSize,
+    pub bbox: [f64; 4],
+    pub mercator: bool,
+    pub expression: Option<&'a str>,
+    pub single: bool,
+    pub algorithm: Option<&'a BandAlgorithm>,
+    pub unscale: bool,
+    pub nodata: Option<f32>,
+    pub cover_scale: usize,
+}
+
+/// Assembled `f64` planes ready for zonal coverage statistics.
+pub struct StatsPlanes {
+    pub canvas: Vec<Vec<f64>>,
+    pub descriptions: Vec<String>,
+    pub width: usize,
+    pub height: usize,
+    pub bounds: [f64; 4],
+    pub used: Vec<String>,
+}
+
+/// A feature whose geometry is a GeometryCollection of polygons alone, rewritten as one MultiPolygon.
+pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
+    fn gather<'a>(geometry: &'a Value, into: &mut Vec<&'a Value>, depth: usize) -> bool {
+        match geometry.get("type").and_then(Value::as_str) {
+            Some("Polygon") => {
+                into.push(&geometry["coordinates"]);
+                true
+            }
+            Some("MultiPolygon") => geometry["coordinates"].as_array().is_some_and(|polygons| {
+                into.extend(polygons);
+                true
+            }),
+            Some("GeometryCollection") if depth < 16 => geometry["geometries"]
+                .as_array()
+                .is_some_and(|members| members.iter().all(|member| gather(member, into, depth + 1))),
+            _ => false,
+        }
+    }
+    let geometry = &feature["geometry"];
+    let mut polygons = Vec::new();
+    if geometry.get("type").and_then(Value::as_str) == Some("GeometryCollection")
+        && gather(geometry, &mut polygons, 0)
+        && !polygons.is_empty()
+    {
+        return Cow::Owned(json!({ "type": "MultiPolygon", "coordinates": polygons }));
+    }
+    Cow::Borrowed(feature)
+}
+
+/// Read, warp, composite, and post-process all scenes for a feature statistics query.
+pub async fn compute_feature_stats_planes(
+    tiler: &TilerContext<CogStore>,
+    scenes: Vec<(String, Vec<String>)>,
+    mask: &PolygonMask,
+    params: &StatsPlanesParams<'_>,
+    burn_counts: fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, String>,
+) -> Result<Option<StatsPlanes>, TilerError> {
+    let assets = params.assets;
+    let mercator = params.mercator;
+    let mut canvas: Vec<Vec<f64>> = Vec::new();
+    let mut descriptions: Vec<String> = Vec::new();
+    let mut program: Option<Program> = None;
+    let mut program_bands = 0;
+    let mut whole = false;
+    let mut used: Vec<String> = Vec::new();
+    let (mut width, mut height, mut bounds) = (0usize, 0usize, params.bbox);
+    let mut fold: Option<Fold<f64>> = None;
+    let scene_count = scenes.len();
+    let pad = params.algorithm.map_or(0, BandAlgorithm::buffer);
+
+    for (name, hrefs) in scenes {
+        let mut cogs = Vec::with_capacity(hrefs.len());
+        for href in &hrefs {
+            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata))?);
+        }
+        let mut planes: Vec<Vec<f64>> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut missing = false;
+        'assets: for (asset, cog) in assets.iter().zip(&cogs) {
+            let crs = tiler.get_or_build_crs(cog)?;
+            let grid = warped_grid(&crs, cog, mercator).ok_or_else(|| {
+                TilerError::BadRequest(format!("cannot place asset '{}' in WGS84", asset.name))
+            })?;
+            let own_bounds = grid.align(params.bbox);
+            let own = PartSize::Query { max_size: None, width: None, height: None };
+            let native = part_dims(own, own_bounds, grid.res);
+            let (w, h) = part_dims(params.size, own_bounds, grid.res);
+            let (own_bounds, native, w, h) = if pad > 0 {
+                let (span_x, span_y) = (own_bounds[2] - own_bounds[0], own_bounds[3] - own_bounds[1]);
+                let (grow_x, grow_y) = (pad as f64 * span_x / w as f64, pad as f64 * span_y / h as f64);
+                let grown = [own_bounds[0] - grow_x, own_bounds[1] - grow_y, own_bounds[2] + grow_x, own_bounds[3] + grow_y];
+                let more = |n: u64, grow: f64, span: f64| n + 2 * (grow / (span / n as f64)).round() as u64;
+                (grown, (more(native.0, grow_x, span_x), more(native.1, grow_y, span_y)), w + 2 * pad as u64, h + 2 * pad as u64)
+            } else {
+                (own_bounds, native, w, h)
+            };
+            if w * h > MAX_STATS_PIXELS || w.max(h) * params.cover_scale as u64 > MAX_COVER_SIDE {
+                return Err(TilerError::BadRequest(format!(
+                    "the feature would be read at {w}x{h} pixels with cover_scale {}; pass max_size, or width and height",
+                    params.cover_scale
+                )));
+            }
+            let size = (w as usize, h as usize);
+            if width == 0 {
+                (width, height, bounds) = (size.0, size.1, own_bounds);
+            }
+            let resample = match crs {
+                CrsModel::Geographic if !mercator => params.resampling,
+                CrsModel::Epsg3857 if mercator => params.resampling,
+                _ => params.reproject,
+            };
+            let all = usize::from(cog.index.full_res().samples_per_pixel);
+            let path = match &asset.indexes {
+                Some(indexes) if asset.expression.is_none() && indexes.len() != all => WarpPath::Blocks,
+                _ => WarpPath::Direct,
+            };
+            let read = if resample == ResampleMode::Nearest {
+                warp_nearest(tiler, cog, &crs, own_bounds, mercator, size, native, path, params.unscale, true, &[], false, params.nodata).await
+            } else {
+                let every: Vec<u16> = (1..=cog.index.full_res().samples_per_pixel).collect();
+                resampled_planes(tiler, cog, own_bounds, mercator, size, &every, None, resample, params.unscale, params.nodata)
+                    .await
+                    .map(|planes| in_raster_type(planes, cog.index.full_res().sample_type, params.unscale))
+            };
+            match read {
+                Ok(read) => {
+                    let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)
+                        .map_err(TilerError::BadRequest)?;
+                    let read: Vec<Vec<f32>> =
+                        read.into_iter().map(|p| resize_nearest(p, size, (width, height))).collect();
+                    planes.extend(plan.planes(&read));
+                    names.extend(described);
+                }
+                Err(TilerError::NotFound(_)) => {
+                    missing = true;
+                    break 'assets;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if missing {
+            continue;
+        }
+        if canvas.is_empty() {
+            if let Some(expression) = params.expression {
+                let parsed = Program::parse(expression, planes.len()).map_err(TilerError::BadRequest)?;
+                program_bands = planes.len();
+                descriptions = parsed.describe(&names);
+                program = Some(parsed);
+            } else {
+                descriptions = names;
+            }
+            let bands = planes.len().max(descriptions.len()) as u64;
+            if bands * (width * height) as u64 > MAX_STATS_VALUES {
+                return Err(TilerError::BadRequest(format!(
+                    "{bands} bands at {width}x{height} pixels are too many to hold; pass max_size, or width and height"
+                )));
+            }
+            canvas = vec![vec![f64::NAN; width * height]; descriptions.len()];
+            whole = !params.unscale
+                && assets.iter().all(|a| a.expression.is_none())
+                && !matches!(cogs[0].index.full_res().sample_type, SampleType::Float32 | SampleType::Float64);
+            if let Some(method) = params.selection {
+                if method.by_last_band() && canvas.len() < 2 {
+                    return Err(TilerError::BadRequest(
+                        "pixel_selection by the last band needs at least two bands".into(),
+                    ));
+                }
+                let integer = program.as_ref().is_none_or(|p| p.kind() == Kind::Whole)
+                    && !params.unscale
+                    && assets.iter().all(|a| a.expression.is_none())
+                    && !matches!(cogs[0].index.full_res().sample_type, SampleType::Float32 | SampleType::Float64);
+                let new = fold_within_limits::<f64>(
+                    method,
+                    params.quality_expr,
+                    scene_count,
+                    canvas.len(),
+                    width * height,
+                    integer,
+                    false,
+                )?;
+                fold = Some(new.absent_as(params.nodata.map_or(0.0, f64::from)));
+            }
+        }
+        if program.is_some() && planes.len() != program_bands {
+            return Err(TilerError::BadRequest(
+                "the items under the feature do not have the same number of bands".into(),
+            ));
+        }
+        let bands: Vec<Vec<f64>> = match &program {
+            Some(program) => {
+                let mut bands = if fold.is_some() {
+                    vec![vec![f64::NAN; width * height]; canvas.len()]
+                } else {
+                    canvas.clone()
+                };
+                let mut pixel = vec![0f64; planes.len()];
+                for i in 0..width * height {
+                    if bands.iter().all(|band| !band[i].is_nan()) {
+                        continue;
+                    }
+                    for (value, plane) in pixel.iter_mut().zip(&planes) {
+                        *value = plane[i];
+                    }
+                    for (part, band) in bands.iter_mut().enumerate() {
+                        if band[i].is_nan() {
+                            let v = program.eval(part, &pixel);
+                            if v.is_finite() {
+                                band[i] = if params.single {
+                                    f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
+                                } else {
+                                    v
+                                };
+                            }
+                        }
+                    }
+                }
+                bands
+            }
+            None => {
+                if planes.len() != canvas.len() {
+                    return Err(TilerError::BadRequest(
+                        "the items under the feature do not have the same number of bands".into(),
+                    ));
+                }
+                planes
+            }
+        };
+        if let Some(fold) = &mut fold {
+            fold.add(bands.iter().flatten().map(|v| if v.is_finite() { *v } else { f64::NAN }));
+            used.push(name);
+            continue;
+        }
+        for (band, plane) in canvas.iter_mut().zip(&bands) {
+            for (dst, src) in band.iter_mut().zip(plane) {
+                if dst.is_nan() && src.is_finite() {
+                    *dst = *src;
+                }
+            }
+        }
+        used.push(name);
+        if canvas.iter().all(|band| band.iter().all(|v| !v.is_nan())) {
+            break;
+        }
+    }
+    if canvas.is_empty() {
+        return Ok(None);
+    }
+    if let Some(selected) = fold.and_then(Fold::finish) {
+        let bools = program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
+        let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
+        canvas = selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect();
+        descriptions.truncate(selected.bands);
+    }
+    if let Some(algorithm) = params.algorithm {
+        let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
+        let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
+        if algorithm.uses_ground_meters() {
+            if !mercator {
+                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+                pixel = (pixel.0 * mx, pixel.1 * my);
+            } else {
+                let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
+                pixel = (pixel.0 * c, pixel.1 * c);
+            }
+        }
+        if algorithm.looks_around() && pad == 0 {
+            let inside = burn_counts(mask, bounds, (width, height), mercator).map_err(TilerError::BadRequest)?;
+            for band in &mut canvas {
+                for (v, hit) in band.iter_mut().zip(&inside) {
+                    if *hit == 0 {
+                        *v = f64::NAN;
+                    }
+                }
+            }
+        }
+        let (bands, described) = algorithm.apply(canvas, whole, width, pixel).map_err(TilerError::BadRequest)?;
+        canvas = bands;
+        if pad > 0 {
+            (width, height) = (width - 2 * pad, height - 2 * pad);
+            bounds = [
+                bounds[0] + pad as f64 * pixel.0,
+                bounds[1] + pad as f64 * pixel.1,
+                bounds[2] - pad as f64 * pixel.0,
+                bounds[3] - pad as f64 * pixel.1,
+            ];
+        }
+        if !described.is_empty() {
+            descriptions = described;
+        }
+    }
+
+    Ok(Some(StatsPlanes {
+        canvas,
+        descriptions,
+        width,
+        height,
+        bounds,
+        used,
+    }))
+}
