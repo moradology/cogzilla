@@ -1,10 +1,9 @@
 //! Statistics of the pixels under a polygon, the way rio-tiler computes them: a polygon
 //! burned onto the pixel grid by GDAL's all-touched rule, a coverage fraction per pixel
-//! from the same polygon burned on a finer grid, and coverage-weighted statistics.
+//! from the same polygon burned on a finer grid, and coverage-weighted statistics delegated
+//! to [`cogzilla_zonal::compute_weighted_step_band_stats`].
 
-use cogzilla_zonal::band_stats::{BandHistogram, BandStats, StatCount, StatScalar};
-use cogzilla_zonal::histogram::{AscendingBins, HistDtype, bin_edges};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// A ring in pixel coordinates: `x` to the right, `y` down, one unit per pixel.
 pub type Ring = Vec<(f64, f64)>;
@@ -288,146 +287,46 @@ impl Default for StatsOptions {
     }
 }
 
+impl StatsOptions {
+    /// Convert into the canonical [`cogzilla_zonal::StatsOptions`].
+    pub fn to_zonal_options(&self) -> cogzilla_zonal::StatsOptions {
+        let (histogram_bins, histogram_edges) = match &self.bins {
+            Bins::Count(n) => (*n, None),
+            Bins::Edges(e) => (10, Some(e.clone())),
+        };
+        cogzilla_zonal::StatsOptions {
+            categorical: self.categorical,
+            categories: (!self.categories.is_empty()).then(|| self.categories.clone()),
+            percentiles: self.percentiles.iter().map(|&p| p as f64).collect(),
+            histogram_bins,
+            histogram_edges,
+            histogram_range: self.range,
+            ..cogzilla_zonal::StatsOptions::default()
+        }
+    }
+}
+
+/// Compute rio-tiler-parity coverage-weighted band statistics via
+/// [`cogzilla_zonal::compute_weighted_step_band_stats`].
 pub fn band_statistics(
     values: &[f64],
     coverage: &[f32],
     description: &str,
     opts: &StatsOptions,
 ) -> Value {
-    let mut pairs: Vec<(f64, f32)> = values
-        .iter()
-        .zip(coverage)
-        .filter(|(v, _)| v.is_finite())
-        .map(|(&v, &w)| (v, w))
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let valid = pairs.len();
-    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
-    let valid_percent = if covered == 0 {
-        0.0
-    } else {
-        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
-    };
-
-    let mut keys: Vec<f64> = Vec::new();
-    let mut key_counts: Vec<u64> = Vec::new();
-    for &(v, _) in &pairs {
-        if keys.last() == Some(&v) {
-            *key_counts.last_mut().unwrap_or(&mut 0) += 1;
-        } else {
-            keys.push(v);
-            key_counts.push(1);
-        }
-    }
-
-    let histogram = if opts.categorical {
-        let integral = pairs.iter().all(|(v, _)| v.fract() == 0.0);
-        let wanted = if opts.categories.is_empty() { &keys } else { &opts.categories };
-        let counts: Vec<u64> = wanted
-            .iter()
-            .map(|c| keys.binary_search_by(|k| k.total_cmp(c)).map_or(0, |i| key_counts[i]))
-            .collect();
-        let labels: Vec<Value> = wanted
-            .iter()
-            .map(|&v| {
-                if integral && v.fract() == 0.0 && v.abs() < 9.0e15 {
-                    json!(v as i64)
-                } else {
-                    json!(v)
-                }
-            })
-            .collect();
-        BandHistogram::Categorical(json!([counts, labels]))
-    } else {
-        let edges = match &opts.bins {
-            Bins::Edges(e) => e.clone(),
-            Bins::Count(n) => {
-                let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
-                bin_edges(*n, None, opts.range, min_max, HistDtype::Float64)
-            }
-        };
-        let mut counts = vec![0u64; edges.len().saturating_sub(1)];
-        if !counts.is_empty() {
-            let mut binner = AscendingBins::new(&edges);
-            for &(v, _) in &pairs {
-                if let Some(bin) = binner.bin_of(v) {
-                    counts[bin] += 1;
-                }
-            }
-        }
-        BandHistogram::NumericInt(counts, edges)
-    };
-
-    let mut stats = BandStats {
-        min: None,
-        max: None,
-        mean: None,
-        count: StatCount::Float(0.0),
-        sum: 0.0,
-        std: None,
-        median: None,
-        majority: None,
-        minority: None,
-        unique: StatCount::Float(0.0),
-        valid_percent,
-        masked_pixels: StatCount::Float((values.len() - valid) as f64),
-        valid_pixels: StatCount::Float(valid as f64),
-        percentiles: opts.percentiles.iter().map(|&p| (p as f64, None)).collect(),
-        histogram,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: Some(description.to_string()),
-    };
-    if valid == 0 {
-        return stats.to_json();
-    }
-
-    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
-    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
-    let mean = sum / count;
-    let variance =
-        pairs.iter().map(|p| f64::from(p.1) * (p.0 - mean).powi(2)).sum::<f64>() / count;
-
-    let mut running = Vec::with_capacity(valid);
-    let mut acc = 0f32;
-    for p in &pairs {
-        acc += p.1;
-        running.push(acc);
-    }
-    let total = f64::from(acc);
-    let quantile = |q: f64| -> f64 {
-        let target = q * total;
-        let at = running.partition_point(|c| f64::from(*c) < target).min(valid - 1);
-        pairs[at].0
-    };
-
-    let most = key_counts.iter().copied().max().unwrap_or(0);
-    let least = key_counts.iter().copied().min().unwrap_or(0);
-    let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
-
-    stats.min = Some(StatScalar::F64(pairs[0].0));
-    stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
-    stats.mean = Some(mean);
-    stats.count = StatCount::Float(count);
-    stats.sum = sum;
-    stats.std = Some(variance.sqrt());
-    stats.median = Some(StatScalar::F64(quantile(0.5)));
-    stats.majority = Some(StatScalar::F64(first_with(most)));
-    stats.minority = Some(StatScalar::F64(first_with(least)));
-    stats.unique = StatCount::Float(keys.len() as f64);
-    stats.percentiles = opts
-        .percentiles
-        .iter()
-        .map(|&p| (p as f64, Some(StatScalar::F64(quantile(p as f64 / 100.0)))))
-        .collect();
-    stats.to_json()
+    cogzilla_zonal::compute_weighted_step_band_stats(
+        values,
+        coverage,
+        description,
+        &opts.to_zonal_options(),
+    )
+    .to_json()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn grid(counts: &[u32], width: usize) -> Vec<String> {
         counts

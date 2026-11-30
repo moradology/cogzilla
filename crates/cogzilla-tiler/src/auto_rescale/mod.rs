@@ -193,17 +193,10 @@ impl AutoRescaleCache {
 }
 
 /// Linear-interpolated quantile (`numpy.nanpercentile` / Hyndman-Fan type 7) on a sorted non-empty
-/// slice of finite values.
+/// slice of finite values, with percentile `p_pct` in `[0.0, 100.0]`.
+#[inline]
 pub fn quantile_from_sorted(sorted: &[f64], p_pct: f64) -> f64 {
-    debug_assert!(!sorted.is_empty());
-    if sorted.len() == 1 {
-        return sorted[0];
-    }
-    let pos = (p_pct.clamp(0.0, 100.0) / 100.0) * ((sorted.len() - 1) as f64);
-    let lo_idx = (pos.floor() as usize).min(sorted.len() - 1);
-    let hi_idx = (pos.ceil() as usize).min(sorted.len() - 1);
-    let frac = pos - (lo_idx as f64);
-    sorted[lo_idx] + frac * (sorted[hi_idx] - sorted[lo_idx])
+    cogzilla_zonal::quantile_linear_type7(sorted, p_pct / 100.0)
 }
 
 #[inline]
