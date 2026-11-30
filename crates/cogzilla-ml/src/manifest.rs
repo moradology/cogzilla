@@ -7,7 +7,7 @@ use cogzilla_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_parquet::{FooterParse, decode_column_chunk, parse_footer_from_tail};
+use cogzilla_parquet::{FooterParse, decode_row_group_leaves_from_slice, parse_footer_from_tail};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tms::GeoBox;
@@ -192,64 +192,82 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     let mut out = Vec::with_capacity(meta.num_rows.max(0) as usize);
     let leaf_pid = meta
         .leaf_by_path(&["patch_id"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'patch_id'".into()))?;
+        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'patch_id'".into()))?
+        .leaf_index;
     let leaf_epsg = meta
         .leaf_by_path(&["epsg"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'epsg'".into()))?;
+        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'epsg'".into()))?
+        .leaf_index;
     let leaf_affine = meta
         .leaf_by_path(&["affine"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'affine'".into()))?;
+        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'affine'".into()))?
+        .leaf_index;
     let leaf_w = meta
         .leaf_by_path(&["width"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'width'".into()))?;
+        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'width'".into()))?
+        .leaf_index;
     let leaf_h = meta
         .leaf_by_path(&["height"])
-        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'height'".into()))?;
-    let leaf_xmin = meta.leaf_by_path(&["bbox", "xmin"]);
-    let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]);
-    let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]);
-    let leaf_ymax = meta.leaf_by_path(&["bbox", "ymax"]);
-    let leaf_scenes = meta.leaf_by_path(&["scene_ids"]);
-    let leaf_ts = meta.leaf_by_path(&["timestamp"]);
+        .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'height'".into()))?
+        .leaf_index;
+    let leaf_xmin = meta.leaf_by_path(&["bbox", "xmin"]).map(|l| l.leaf_index);
+    let leaf_ymin = meta.leaf_by_path(&["bbox", "ymin"]).map(|l| l.leaf_index);
+    let leaf_xmax = meta.leaf_by_path(&["bbox", "xmax"]).map(|l| l.leaf_index);
+    let leaf_ymax = meta.leaf_by_path(&["bbox", "ymax"]).map(|l| l.leaf_index);
+    let leaf_scenes = meta.leaf_by_path(&["scene_ids"]).map(|l| l.leaf_index);
+    let leaf_ts = meta.leaf_by_path(&["timestamp"]).map(|l| l.leaf_index);
 
-    for rg in &meta.row_groups {
-        let decode_col = |leaf: &cogzilla_parquet::LeafColumn| -> Result<cogzilla_parquet::DecodedColumn, MlError> {
-            let cm = rg.columns[leaf.leaf_index]
-                .meta_data
-                .as_ref()
-                .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
-            let (s, e) = cm.byte_range(fsize)?;
-            Ok(decode_column_chunk(leaf, cm, &bytes[s as usize..e as usize])?)
+    let mut want_leaves = vec![leaf_pid, leaf_epsg, leaf_affine, leaf_w, leaf_h];
+    want_leaves.extend(
+        [
+            leaf_xmin,
+            leaf_ymin,
+            leaf_xmax,
+            leaf_ymax,
+            leaf_scenes,
+            leaf_ts,
+        ]
+        .into_iter()
+        .flatten(),
+    );
+
+    for rg_idx in 0..meta.row_groups.len() {
+        let mut cols = decode_row_group_leaves_from_slice(&meta, rg_idx, bytes, &want_leaves)?;
+        let take_req = |li: usize,
+                        map: &mut std::collections::HashMap<usize, cogzilla_parquet::DecodedColumn>|
+         -> Result<cogzilla_parquet::DecodedColumn, MlError> {
+            map.remove(&li)
+                .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))
         };
 
-        let pids = decode_col(leaf_pid)?.into_flat_strings()?;
-        let epsgs = decode_col(leaf_epsg)?.into_flat_i64()?;
-        let affines = decode_col(leaf_affine)?.into_flat_strings()?;
-        let widths = decode_col(leaf_w)?.into_flat_i64()?;
-        let heights = decode_col(leaf_h)?.into_flat_i64()?;
+        let pids = take_req(leaf_pid, &mut cols)?.into_flat_strings()?;
+        let epsgs = take_req(leaf_epsg, &mut cols)?.into_flat_i64()?;
+        let affines = take_req(leaf_affine, &mut cols)?.into_flat_strings()?;
+        let widths = take_req(leaf_w, &mut cols)?.into_flat_i64()?;
+        let heights = take_req(leaf_h, &mut cols)?.into_flat_i64()?;
 
-        let xmins = match leaf_xmin {
-            Some(l) => decode_col(l)?.into_flat_f64()?,
+        let xmins = match leaf_xmin.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_f64()?,
             None => vec![Some(0.0); pids.len()],
         };
-        let ymins = match leaf_ymin {
-            Some(l) => decode_col(l)?.into_flat_f64()?,
+        let ymins = match leaf_ymin.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_f64()?,
             None => vec![Some(0.0); pids.len()],
         };
-        let xmaxs = match leaf_xmax {
-            Some(l) => decode_col(l)?.into_flat_f64()?,
+        let xmaxs = match leaf_xmax.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_f64()?,
             None => vec![Some(0.0); pids.len()],
         };
-        let ymaxs = match leaf_ymax {
-            Some(l) => decode_col(l)?.into_flat_f64()?,
+        let ymaxs = match leaf_ymax.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_f64()?,
             None => vec![Some(0.0); pids.len()],
         };
-        let scenes = match leaf_scenes {
-            Some(l) => decode_col(l)?.into_flat_strings()?,
+        let scenes = match leaf_scenes.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_strings()?,
             None => vec![None; pids.len()],
         };
-        let timestamps = match leaf_ts {
-            Some(l) => decode_col(l)?.into_flat_strings()?,
+        let timestamps = match leaf_ts.and_then(|li| cols.remove(&li)) {
+            Some(dc) => dc.into_flat_strings()?,
             None => vec![None; pids.len()],
         };
 

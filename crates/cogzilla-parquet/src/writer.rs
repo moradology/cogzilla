@@ -13,22 +13,16 @@ use crate::ParquetError;
 use crate::compact::{CompactType, CompactWriter};
 use crate::metadata::{CompressionCodec, Encoding, LogicalType, PARQUET_MAGIC, PhysicalType, Repetition};
 
-/// Compression codec for [`ParquetWriterOptions`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WriteCompression {
-    Uncompressed,
-    /// Snappy (default — universal DuckDB / PyArrow / GeoPandas parity, zero C deps).
-    #[default]
-    Snappy,
-    /// Zstandard when `cogzilla-codec/c-codecs` is enabled; falls back cleanly to Snappy in
-    /// pure-Rust builds.
-    Zstd { level: i32 },
-}
-
 /// Options controlling Parquet file generation.
 #[derive(Debug, Clone)]
 pub struct ParquetWriterOptions {
-    pub compression: WriteCompression,
+    /// Page compression codec (defaults to [`CompressionCodec::Snappy`]).
+    ///
+    /// Codecs that require optional `cogzilla-codec` features return
+    /// [`ParquetError::Unsupported`] when those features are not enabled.
+    pub compression: CompressionCodec,
+    /// Zstandard compression level used when `compression == CompressionCodec::Zstd`.
+    pub zstd_level: i32,
     pub row_group_size: usize,
     pub key_value_metadata: BTreeMap<String, String>,
 }
@@ -36,7 +30,8 @@ pub struct ParquetWriterOptions {
 impl Default for ParquetWriterOptions {
     fn default() -> Self {
         Self {
-            compression: WriteCompression::Snappy,
+            compression: CompressionCodec::Snappy,
+            zstd_level: 3,
             row_group_size: 65_536,
             key_value_metadata: BTreeMap::new(),
         }
@@ -381,7 +376,7 @@ pub fn write_parquet(
                                 leaf_idx,
                                 &slice,
                                 false,
-                                options.compression,
+                                options,
                             )?;
                             rg_uncomp_bytes += chunk.total_uncompressed_size;
                             chunks.push(chunk);
@@ -395,7 +390,7 @@ pub fn write_parquet(
                             other,
                             start..end,
                             col.nullable,
-                            options.compression,
+                            options,
                         )?;
                         rg_uncomp_bytes += chunk.total_uncompressed_size;
                         chunks.push(chunk);
@@ -429,30 +424,68 @@ fn rep_of(nullable: bool) -> Repetition {
     }
 }
 
-fn compress_page(
+/// Compress a raw Parquet page payload with `codec`.
+///
+/// Returns [`ParquetError::Unsupported`] if the requested codec is not available in this build.
+pub fn compress_page(
     raw: &[u8],
-    requested: WriteCompression,
-) -> Result<(Vec<u8>, CompressionCodec), ParquetError> {
-    match requested {
-        WriteCompression::Uncompressed => Ok((raw.to_vec(), CompressionCodec::Uncompressed)),
-        WriteCompression::Snappy => {
-            let comp = snap::raw::Encoder::new()
-                .compress_vec(raw)
-                .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}")))?;
-            Ok((comp, CompressionCodec::Snappy))
-        }
-        WriteCompression::Zstd { level } => {
-            if let Ok(comp) = cogzilla_codec::compress_zstd(raw, level) {
-                Ok((comp, CompressionCodec::Zstd))
-            } else {
-                // Pure-Rust build without c-codecs: fall back cleanly to Snappy.
-                let comp = snap::raw::Encoder::new()
-                    .compress_vec(raw)
-                    .map_err(|e| ParquetError::Codec(format!("snappy fallback error: {e}")))?;
-                Ok((comp, CompressionCodec::Snappy))
-            }
-        }
+    codec: CompressionCodec,
+    zstd_level: i32,
+) -> Result<Vec<u8>, ParquetError> {
+    match codec {
+        CompressionCodec::Uncompressed => Ok(raw.to_vec()),
+        CompressionCodec::Snappy => snap::raw::Encoder::new()
+            .compress_vec(raw)
+            .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}"))),
+        CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw)
+            .map_err(|e| ParquetError::Unsupported(format!("gzip compress unavailable: {e}"))),
+        CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, zstd_level)
+            .map_err(|e| ParquetError::Unsupported(format!("zstd compress unavailable: {e}"))),
+        CompressionCodec::Brotli => cogzilla_codec::compress_brotli(raw)
+            .map_err(|e| ParquetError::Unsupported(format!("brotli compress unavailable: {e}"))),
     }
+}
+
+/// Encode a Parquet `DataPage` v1 header + compressed payload from already-compressed bytes.
+///
+/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`.
+pub fn wrap_data_page_v1(
+    uncompressed_len: usize,
+    compressed_payload: &[u8],
+    num_values: usize,
+    encoding: Encoding,
+) -> (Vec<u8>, usize, usize) {
+    let mut hdr = CompactWriter::new();
+    let mut last = 0i16;
+    hdr.write_i32_field(&mut last, 1, 0); // PageType::DATA_PAGE
+    hdr.write_i32_field(&mut last, 2, uncompressed_len as i32);
+    hdr.write_i32_field(&mut last, 3, compressed_payload.len() as i32);
+    hdr.write_field_hdr(&mut last, 5, CompactType::Struct); // data_page_header
+    let mut dh = 0i16;
+    hdr.write_i32_field(&mut dh, 1, num_values as i32);
+    hdr.write_i32_field(&mut dh, 2, encoding as i32);
+    hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+    hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+    hdr.write_stop();
+    hdr.write_stop();
+
+    let mut out = hdr.buf;
+    out.extend_from_slice(compressed_payload);
+    let total_len = out.len();
+    (out, uncompressed_len, total_len)
+}
+
+/// Compress `raw_values` with `codec` and wrap into a Parquet `DataPage` v1.
+///
+/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`.
+pub fn encode_data_page_v1(
+    raw_values: &[u8],
+    num_values: usize,
+    encoding: Encoding,
+    codec: CompressionCodec,
+) -> Result<(Vec<u8>, usize, usize), ParquetError> {
+    let comp = compress_page(raw_values, codec, 3)?;
+    Ok(wrap_data_page_v1(raw_values.len(), &comp, num_values, encoding))
 }
 
 /// Write RLE/bit-packed hybrid definition levels (`bit_width = 1`) prefixed by `u32_le` byte length.
@@ -466,18 +499,7 @@ fn encode_def_levels_bitwidth1(present: &[bool], out: &mut Vec<u8>) {
             run += 1;
         }
         // RLE run header: (run << 1) | 0, encoded as unsigned LEB128 varint, followed by 1-byte value.
-        let mut hdr = (run as u64) << 1;
-        loop {
-            let mut b = (hdr & 0x7f) as u8;
-            hdr >>= 7;
-            if hdr != 0 {
-                b |= 0x80;
-            }
-            rle.push(b);
-            if hdr == 0 {
-                break;
-            }
-        }
+        cogzilla_codec::encode_varint_u64((run as u64) << 1, &mut rle);
         rle.push(u8::from(val));
         i += run;
     }
@@ -490,38 +512,24 @@ fn emit_data_page(
     leaf: usize,
     num_values: usize,
     raw_page: &[u8],
-    compression: WriteCompression,
+    options: &ParquetWriterOptions,
     null_count: i64,
     min_value: Option<Vec<u8>>,
     max_value: Option<Vec<u8>>,
 ) -> Result<WrittenChunk, ParquetError> {
     let data_page_offset = file.len() as i64;
-    let (comp, codec) = compress_page(raw_page, compression)?;
-
-    let mut hdr = CompactWriter::new();
-    let mut last = 0i16;
-    hdr.write_i32_field(&mut last, 1, 0); // PageType::DATA_PAGE
-    hdr.write_i32_field(&mut last, 2, raw_page.len() as i32);
-    hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-    hdr.write_field_hdr(&mut last, 5, CompactType::Struct); // data_page_header
-    let mut dh = 0i16;
-    hdr.write_i32_field(&mut dh, 1, num_values as i32);
-    hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
-    hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-    hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-    hdr.write_stop();
-    hdr.write_stop();
-
-    let hdr_len = hdr.buf.len();
-    file.extend_from_slice(&hdr.buf);
-    file.extend_from_slice(&comp);
+    let codec = options.compression;
+    let comp = compress_page(raw_page, codec, options.zstd_level)?;
+    let (page, _, total_comp) = wrap_data_page_v1(raw_page.len(), &comp, num_values, Encoding::Plain);
+    let hdr_len = total_comp - comp.len();
+    file.extend_from_slice(&page);
 
     Ok(WrittenChunk {
         leaf,
         codec,
         num_values: num_values as i64,
         total_uncompressed_size: (hdr_len + raw_page.len()) as i64,
-        total_compressed_size: (hdr_len + comp.len()) as i64,
+        total_compressed_size: total_comp as i64,
         data_page_offset,
         null_count,
         min_value,
@@ -534,7 +542,7 @@ fn write_f64_chunk(
     leaf: usize,
     values: &[Option<f64>],
     nullable: bool,
-    compression: WriteCompression,
+    options: &ParquetWriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
     let mut raw = Vec::new();
     let mut null_count = 0i64;
@@ -575,7 +583,7 @@ fn write_f64_chunk(
             max_v.map(|v| v.to_le_bytes().to_vec()),
         )
     };
-    emit_data_page(file, leaf, values.len(), &raw, compression, null_count, min_b, max_b)
+    emit_data_page(file, leaf, values.len(), &raw, options, null_count, min_b, max_b)
 }
 
 fn write_scalar_chunk(
@@ -584,7 +592,7 @@ fn write_scalar_chunk(
     data: &WriteColumnData,
     range: std::ops::Range<usize>,
     nullable: bool,
-    compression: WriteCompression,
+    options: &ParquetWriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
     let n = range.len();
     let mut raw = Vec::new();
@@ -633,7 +641,7 @@ fn write_scalar_chunk(
                 leaf,
                 n,
                 &raw,
-                compression,
+                options,
                 null_count,
                 min_v.map(|b| vec![u8::from(b)]),
                 max_v.map(|b| vec![u8::from(b)]),
@@ -669,7 +677,7 @@ fn write_scalar_chunk(
                 leaf,
                 n,
                 &raw,
-                compression,
+                options,
                 null_count,
                 min_v.map(|v| v.to_le_bytes().to_vec()),
                 max_v.map(|v| v.to_le_bytes().to_vec()),
@@ -705,7 +713,7 @@ fn write_scalar_chunk(
                 leaf,
                 n,
                 &raw,
-                compression,
+                options,
                 null_count,
                 min_v.map(|v| v.to_le_bytes().to_vec()),
                 max_v.map(|v| v.to_le_bytes().to_vec()),
@@ -749,10 +757,10 @@ fn write_scalar_chunk(
                     max_v.map(|v| v.to_le_bytes().to_vec()),
                 )
             };
-            emit_data_page(file, leaf, n, &raw, compression, null_count, min_b, max_b)
+            emit_data_page(file, leaf, n, &raw, options, null_count, min_b, max_b)
         }
         WriteColumnData::Float64(vals) => {
-            write_f64_chunk(file, leaf, &vals[range], nullable, compression)
+            write_f64_chunk(file, leaf, &vals[range], nullable, options)
         }
         WriteColumnData::Utf8(vals) => {
             let slice = &vals[range];
@@ -786,7 +794,7 @@ fn write_scalar_chunk(
                 leaf,
                 n,
                 &raw,
-                compression,
+                options,
                 null_count,
                 min_v.map(|s| s.as_bytes().to_vec()),
                 max_v.map(|s| s.as_bytes().to_vec()),
@@ -823,7 +831,7 @@ fn write_scalar_chunk(
                 leaf,
                 n,
                 &raw,
-                compression,
+                options,
                 null_count,
                 min_v.map(|b| b.to_vec()),
                 max_v.map(|b| b.to_vec()),
@@ -1084,7 +1092,7 @@ mod tests {
         let (s, e) = cm_geom.byte_range(fsize).unwrap();
         let dc_geom =
             decode_column_chunk(leaf_geom, cm_geom, &bytes[s as usize..e as usize]).unwrap();
-        assert_eq!(dc_geom.into_flat_bytes().unwrap(), wkbs);
+        assert_eq!(dc_geom.take_flat_bytes().unwrap(), wkbs);
     }
 
     #[test]
@@ -1106,9 +1114,9 @@ mod tests {
             ),
         ];
         for comp in [
-            WriteCompression::Uncompressed,
-            WriteCompression::Snappy,
-            WriteCompression::Zstd { level: 3 },
+            CompressionCodec::Uncompressed,
+            CompressionCodec::Snappy,
+            CompressionCodec::Zstd,
         ] {
             let opts = ParquetWriterOptions {
                 compression: comp,

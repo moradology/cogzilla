@@ -155,10 +155,6 @@ impl DecodedColumn {
         Ok(out)
     }
 
-    pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
-        self.take_flat_bytes()
-    }
-
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
     pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
         let TypedValues::Boolean(vals) = self.values else {

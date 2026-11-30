@@ -20,10 +20,10 @@ use std::sync::{Arc, Mutex};
 
 use cogzilla_io::CogStore;
 use cogzilla_parquet::{
-    BboxCols, DecodedColumn, FileMetaData, FooterParse, PhysicalType, RowGroupBboxStat,
-    SPECULATIVE_FOOTER_BYTES, TypedValues, aggregate_rg_bounds, decode_column_chunk,
-    extract_rg_bbox_stat_with_meta, find_bbox_cols, parse_file_metadata, parse_footer_from_tail,
-    parse_geo_metadata,
+    BboxCols, DecodedColumn, FileMetaData, PhysicalType, RowGroupBboxStat,
+    SPECULATIVE_FOOTER_BYTES, TypedValues, aggregate_rg_bounds, decode_row_group_leaves,
+    extract_rg_bbox_stat_with_meta, find_bbox_cols, parse_footer_with_fetch, parse_geo_metadata,
+    plan_row_group_leaves,
 };
 pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_proj::mercator_to_lonlat_deg;
@@ -259,17 +259,17 @@ async fn open_parquet_partition(
         )));
     };
 
-    let meta = match parse_footer_from_tail(&tail, file_size)
-        .map_err(|e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")))?
-    {
-        FooterParse::Complete(m) => m,
-        FooterParse::NeedBytes { offset, length } => {
-            let extra = io.fetch_uri_range(uri, offset, offset + length).await?;
-            parse_file_metadata(&extra).map_err(|e| {
-                CatalogError::BadRequest(format!("invalid GeoParquet metadata: {e}"))
-            })?
-        }
-    };
+    let meta = parse_footer_with_fetch(
+        &tail,
+        file_size,
+        |offset, length| async move {
+            io.fetch_uri_range(uri, offset, offset + length)
+                .await
+                .map_err(CatalogError::from)
+        },
+        |e| CatalogError::BadRequest(format!("invalid GeoParquet footer: {e}")),
+    )
+    .await?;
 
     let geo_meta = parse_geo_metadata(&meta)
         .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
@@ -841,36 +841,16 @@ impl GeoparquetCatalog {
             leaf_indices.push(li);
         }
 
-        leaf_indices.sort_unstable();
-        leaf_indices.dedup();
-
-        let mut ranges = Vec::with_capacity(leaf_indices.len());
-        let mut valid_leaves = Vec::with_capacity(leaf_indices.len());
-        for li in leaf_indices {
-            if let Some(cm) = rg.columns.get(li).and_then(|c| c.meta_data.as_ref()) {
-                let (s, e) = cm
-                    .byte_range(part.file_size)
-                    .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
-                ranges.push((s, e.saturating_sub(s)));
-                valid_leaves.push(li);
-            }
-        }
-
+        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.file_size, &leaf_indices)
+            .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
         let fetched = if ranges.is_empty() {
             Vec::new()
         } else {
             self.io.fetch_uri_ranges(&part.uri, &ranges).await?
         };
-
-        let mut col_map: HashMap<usize, DecodedColumn> =
-            HashMap::with_capacity(valid_leaves.len());
-        for (&li, bytes) in valid_leaves.iter().zip(fetched.iter()) {
-            let leaf = &part.meta.leaves[li];
-            let cm = rg.columns[li].meta_data.as_ref().unwrap();
-            let decoded = decode_column_chunk(leaf, cm, bytes)
-                .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
-            col_map.insert(li, decoded);
-        }
+        let mut col_map = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)
+            .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
 
         let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
 
@@ -926,7 +906,7 @@ impl GeoparquetCatalog {
         };
 
         let wkbs = match part.geometry_leaf.and_then(|li| col_map.remove(&li)) {
-            Some(dc) => dc.into_flat_bytes().map_err(parse_err)?,
+            Some(dc) => dc.take_flat_bytes().map_err(parse_err)?,
             None => vec![None; n_rows],
         };
 
@@ -2438,23 +2418,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
-        let mut hdr = CompactWriter::new();
-        let mut last = 0;
-        hdr.write_i32_field(&mut last, 1, 0);
-        hdr.write_i32_field(&mut last, 2, raw.len() as i32);
-        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
-        let mut dh = 0;
-        hdr.write_i32_field(&mut dh, 1, num_values as i32);
-        hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
-        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-        hdr.write_stop();
-        hdr.write_stop();
-        let mut page = hdr.buf;
-        page.extend_from_slice(comp);
-        let clen = page.len();
-        (page, raw.len(), clen)
+        cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), comp, num_values, Encoding::Plain)
     }
 
     fn req_f64_page(vals: &[f64]) -> (Vec<u8>, usize, usize) {

@@ -12,21 +12,19 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 use cogzilla_parquet::{
-    BboxCols, DecodedColumn, FileMetaData, FooterParse, GeoCrs, GeoParquetMeta, LeafColumn,
-    LogicalType, PARQUET_MAGIC, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES,
-    aggregate_rg_bounds, decode_column_chunk, extract_rg_bbox_stat, find_bbox_cols,
-    parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
+    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoParquetMeta, LeafColumn, LogicalType,
+    PARQUET_MAGIC, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
+    decode_row_group_leaves, extract_rg_bbox_stat, find_bbox_cols, footer_tail_range,
+    parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::backend::CogSource;
-use crate::backend::{IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::backend::{IoError, RemoteValidator, TileByteReq};
 use crate::byte_store::ByteStore;
 use crate::zones::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
-const ROWGROUP_COALESCE_GAP: u64 = 64 * 1024;
-const ROWGROUP_COALESCE_MAX_SPAN: u64 = 16 * 1024 * 1024;
 const MAX_WKB_DEPTH: u8 = 8;
 
 use cogzilla_raster::bboxes_intersect;
@@ -334,7 +332,6 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     file_size: u64,
     tail: Bytes,
     tail_start: u64,
-    validator: Option<RemoteValidator>,
     meta: FileMetaData,
     geo_meta: Option<GeoParquetMeta>,
     primary_col: String,
@@ -425,8 +422,8 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                         "GeoParquet file too small ({fsize} bytes)"
                     )));
                 }
-                let tlen = SPECULATIVE_FOOTER_BYTES.min(fsize).min(remaining_cap);
-                let tstart = fsize - tlen;
+                let (tstart, tlen) =
+                    footer_tail_range(fsize, SPECULATIVE_FOOTER_BYTES.min(remaining_cap));
                 let rr = store
                     .get_range_validated(uri, tstart, tlen, validator.as_ref())
                     .await?;
@@ -490,7 +487,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         file_size: u64,
         tail: Bytes,
         tail_start: u64,
-        mut validator: Option<RemoteValidator>,
+        validator: Option<RemoteValidator>,
         max_zones_bytes: u64,
         mut bytes_read: u64,
         mut range_requests: usize,
@@ -500,37 +497,39 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 "GeoParquet zone file missing trailing PAR1 magic bytes".into(),
             ));
         }
-        let meta = match parse_footer_from_tail(&tail, file_size)
-            .map_err(|e| IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")))?
-        {
-            FooterParse::Complete(m) => m,
-            FooterParse::NeedBytes { offset, length } => {
-                if max_zones_bytes > 0 && bytes_read.saturating_add(length) > max_zones_bytes {
-                    return Err(IoError::InvalidZone(format!(
-                        "GeoParquet footer ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
-                        bytes_read.saturating_add(length)
-                    )));
+        let meta = parse_footer_with_fetch(
+            &tail,
+            file_size,
+            |offset, length| {
+                let store = &store;
+                let uri = &uri;
+                let validator_ref = validator.as_ref();
+                let bytes_read = &mut bytes_read;
+                let range_requests = &mut range_requests;
+                async move {
+                    if max_zones_bytes > 0 && bytes_read.saturating_add(length) > max_zones_bytes {
+                        return Err(IoError::InvalidZone(format!(
+                            "GeoParquet footer ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
+                            bytes_read.saturating_add(length)
+                        )));
+                    }
+                    let rr = store
+                        .get_range_validated(uri, offset, length, validator_ref)
+                        .await?;
+                    *bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
+                    *range_requests += 1;
+                    if max_zones_bytes > 0 && *bytes_read > max_zones_bytes {
+                        return Err(IoError::InvalidZone(format!(
+                            "zone file read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
+                            *bytes_read
+                        )));
+                    }
+                    Ok(rr.bytes)
                 }
-                let rr = store
-                    .get_range_validated(&uri, offset, length, validator.as_ref())
-                    .await?;
-                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
-                    validator = Some(RemoteValidator {
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                    });
-                }
-                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
-                range_requests += 1;
-                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
-                    return Err(IoError::InvalidZone(format!(
-                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
-                    )));
-                }
-                parse_file_metadata(&rr.bytes)
-                    .map_err(|e| IoError::InvalidZone(format!("invalid GeoParquet metadata: {e}")))?
-            }
-        };
+            },
+            |e| IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")),
+        )
+        .await?;
 
         let geo_meta = parse_geo_metadata(&meta)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?;
@@ -598,7 +597,6 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             file_size,
             tail,
             tail_start,
-            validator,
             meta,
             geo_meta,
             primary_col,
@@ -659,31 +657,65 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         })
     }
 
-    async fn read_range(&mut self, start: u64, end: u64) -> Result<Bytes, IoError> {
-        if start >= end {
-            return Ok(Bytes::new());
-        }
-        if start >= self.tail_start && end <= self.file_size {
-            let s = (start - self.tail_start) as usize;
-            let e = (end - self.tail_start) as usize;
-            if e <= self.tail.len() {
-                return Ok(self.tail.slice(s..e));
+    async fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Bytes>, IoError> {
+        let mut results: Vec<Bytes> = vec![Bytes::new(); ranges.len()];
+        let mut uncached_slots: Vec<usize> = Vec::new();
+        let mut uncached_reqs: Vec<TileByteReq> = Vec::new();
+        let mut need_bytes = 0u64;
+
+        for (slot, &(start, len)) in ranges.iter().enumerate() {
+            if len == 0 {
+                continue;
             }
+            let end = start.saturating_add(len);
+            if start >= self.tail_start && end <= self.file_size {
+                let s = (start - self.tail_start) as usize;
+                let e = (end - self.tail_start) as usize;
+                if e <= self.tail.len() {
+                    results[slot] = self.tail.slice(s..e);
+                    continue;
+                }
+            }
+            let len_u32 = u32::try_from(len).map_err(|_| {
+                IoError::InvalidZone("Parquet column chunk exceeds 4 GiB span".into())
+            })?;
+            need_bytes = need_bytes.saturating_add(len);
+            uncached_slots.push(slot);
+            uncached_reqs.push(TileByteReq {
+                slot,
+                offset: start,
+                len: len_u32,
+            });
         }
-        let need = end - start;
+
+        if uncached_reqs.is_empty() {
+            return Ok(results);
+        }
         if self.max_zones_bytes > 0
-            && self.metrics.bytes_read.saturating_add(need) > self.max_zones_bytes
+            && self.metrics.bytes_read.saturating_add(need_bytes) > self.max_zones_bytes
         {
             return Err(IoError::InvalidZone(format!(
                 "zone source read exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
                 self.max_zones_bytes
             )));
         }
-        let rr = self
-            .store
-            .get_range_validated(&self.uri, start, need, self.validator.as_ref())
-            .await?;
-        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
+
+        let fetched = self.store.get_ranges(&self.uri, &uncached_reqs, 4).await?;
+        let mut got_bytes = 0u64;
+        for ((slot, req), bytes) in uncached_slots
+            .into_iter()
+            .zip(uncached_reqs.iter())
+            .zip(fetched)
+        {
+            if bytes.len() < req.len as usize {
+                return Err(IoError::InvalidZone(
+                    "truncated GeoParquet column chunk bytes".into(),
+                ));
+            }
+            got_bytes = got_bytes.saturating_add(bytes.len() as u64);
+            results[slot] = bytes;
+        }
+        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(got_bytes);
         self.metrics.range_requests += 1;
         if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
             return Err(IoError::InvalidZone(format!(
@@ -691,7 +723,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
                 self.metrics.bytes_read, self.max_zones_bytes
             )));
         }
-        Ok(rr.bytes)
+        Ok(results)
     }
 
     /// Prepare a spatially pruned, column-projected streaming query over this GeoParquet source.
@@ -886,64 +918,20 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         if leaf_indices.is_empty() {
             return Ok(HashMap::new());
         }
-        let mut sorted = leaf_indices.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut reqs = Vec::with_capacity(sorted.len());
-        let mut valid_leaves = Vec::with_capacity(sorted.len());
-        {
-            let rg = &self.reader.meta.row_groups[rg_idx];
-            for li in sorted {
-                if let Some(cm) = rg.columns.get(li).and_then(|c| c.meta_data.as_ref()) {
-                    let (s, e) = cm
-                        .byte_range(self.reader.file_size)
-                        .map_err(|er| IoError::InvalidZone(er.to_string()))?;
-                    if e > s {
-                        let len = u32::try_from(e - s).map_err(|_| {
-                            IoError::InvalidZone("Parquet column chunk exceeds 4 GiB span".into())
-                        })?;
-                        reqs.push(TileByteReq {
-                            slot: li,
-                            offset: s,
-                            len,
-                        });
-                        valid_leaves.push(li);
-                    }
-                }
-            }
-        }
-        if reqs.is_empty() {
+        let planned = plan_row_group_leaves(
+            &self.reader.meta,
+            rg_idx,
+            self.reader.file_size,
+            leaf_indices,
+        )
+        .map_err(|e| IoError::InvalidZone(e.to_string()))?;
+        if planned.is_empty() {
             return Ok(HashMap::new());
         }
-
-        let spans = coalesce_ranges(reqs, ROWGROUP_COALESCE_GAP, ROWGROUP_COALESCE_MAX_SPAN);
-        let mut raw_chunks: HashMap<usize, Bytes> = HashMap::with_capacity(valid_leaves.len());
-        for span in spans {
-            let bytes = self.reader.read_range(span.start, span.end).await?;
-            for item in span.items {
-                let rel = (item.offset - span.start) as usize;
-                let end = rel + item.len as usize;
-                if end > bytes.len() {
-                    return Err(IoError::InvalidZone(
-                        "truncated GeoParquet column chunk bytes".into(),
-                    ));
-                }
-                raw_chunks.insert(item.slot, bytes.slice(rel..end));
-            }
-        }
-
-        let mut decoded = HashMap::with_capacity(valid_leaves.len());
-        let rg = &self.reader.meta.row_groups[rg_idx];
-        for li in valid_leaves {
-            if let Some(chunk_bytes) = raw_chunks.get(&li) {
-                let leaf = &self.reader.meta.leaves[li];
-                let cm = rg.columns[li].meta_data.as_ref().unwrap();
-                let dc = decode_column_chunk(leaf, cm, chunk_bytes)
-                    .map_err(|e| IoError::InvalidZone(format!("GeoParquet decode error: {e}")))?;
-                decoded.insert(li, dc);
-            }
-        }
-        Ok(decoded)
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
+        let raw_chunks = self.reader.read_ranges(&ranges).await?;
+        decode_row_group_leaves(&self.reader.meta, rg_idx, &planned, &raw_chunks)
+            .map_err(|e| IoError::InvalidZone(format!("GeoParquet decode error: {e}")))
     }
 
     async fn load_row_group(&mut self, rg_idx: usize) -> Result<(), IoError> {
@@ -1453,13 +1441,7 @@ pub mod test_parquet_builder {
     }
 
     fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
-        match codec {
-            CompressionCodec::Uncompressed => raw.to_vec(),
-            CompressionCodec::Snappy => cogzilla_parquet::compress_snappy_for_test(raw).unwrap(),
-            CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, 3).unwrap(),
-            CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw).unwrap(),
-            CompressionCodec::Brotli => unimplemented!(),
-        }
+        cogzilla_parquet::writer::compress_page(raw, codec, 3).unwrap()
     }
 
     fn write_data_page_v1(
@@ -1468,24 +1450,8 @@ pub mod test_parquet_builder {
         encoding: Encoding,
         codec: CompressionCodec,
     ) -> (Vec<u8>, usize, usize) {
-        let comp = compress_payload(raw_values, codec);
-        let mut hdr = CompactWriter::new();
-        let mut last = 0i16;
-        hdr.write_i32_field(&mut last, 1, 0); // DATA_PAGE
-        hdr.write_i32_field(&mut last, 2, raw_values.len() as i32);
-        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
-        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
-        let mut dh = 0i16;
-        hdr.write_i32_field(&mut dh, 1, num_values as i32);
-        hdr.write_i32_field(&mut dh, 2, encoding as i32);
-        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
-        hdr.write_stop();
-        hdr.write_stop();
-        let mut out = hdr.buf;
-        out.extend_from_slice(&comp);
-        let clen = out.len();
-        (out, raw_values.len(), clen)
+        cogzilla_parquet::writer::encode_data_page_v1(raw_values, num_values, encoding, codec)
+            .unwrap()
     }
 
     fn write_data_page_v2_uncompressed_rle_dict_bytes(
