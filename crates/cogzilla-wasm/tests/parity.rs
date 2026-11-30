@@ -17,9 +17,9 @@ use cogzilla_tiler::{
     ALGORITHMS, AlgorithmId, DemParams, RenderStyle, lookup_algorithm, resolve_dem_spec,
 };
 use cogzilla_wasm::{
-    RenderOptions, WasmByteStore, WasmEngine, ZarrRenderOptions, build_dem_params,
-    parse_pixel_selection, parse_resample, resolve_render_style, resolve_tile_geobox,
-    split_zarr_sel_shorthands,
+    RenderOptions, WasmByteStore, WasmEngine, WasmError, ZarrRenderOptions, build_dem_params,
+    parse_colormap, parse_pixel_selection, parse_resample, resolve_render_style,
+    resolve_tile_geobox, split_zarr_sel_shorthands,
 };
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -296,10 +296,23 @@ fn speckle_and_demo_options_parsing() {
     assert!(p.dem_normalize);
 
     // Pixel selection delegates to cogzilla_kernel::pixel_selection::Selection::parse.
-    assert_eq!(parse_pixel_selection(Some("p25")), Some(Selection::Percentile(25)));
-    assert_eq!(parse_pixel_selection(Some("medoid")), Some(Selection::Medoid));
-    assert_eq!(parse_pixel_selection(Some("lowest")), Some(Selection::Lowest));
-    assert_eq!(parse_resample(Some("lanczos")), ResampleMode::Lanczos);
+    assert_eq!(
+        parse_pixel_selection(Some("p25")).unwrap(),
+        Some(Selection::Percentile(25))
+    );
+    assert_eq!(
+        parse_pixel_selection(Some("medoid")).unwrap(),
+        Some(Selection::Medoid)
+    );
+    assert_eq!(
+        parse_pixel_selection(Some("lowest")).unwrap(),
+        Some(Selection::Lowest)
+    );
+    assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
+    assert_eq!(
+        parse_colormap(Some("viridis"), ColormapName::Grayscale).unwrap(),
+        ColormapName::Viridis
+    );
 
     // Zarr options & `latest`/`first` shorthands.
     let zopts: ZarrRenderOptions = serde_json::from_str(
@@ -605,4 +618,125 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
         .unwrap();
     assert!(png.starts_with(PNG_MAGIC));
     assert_eq!(engine.cache_stats().tiles_rendered, 1);
+}
+
+#[tokio::test]
+async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clear_caches() {
+    // 1. Unknown option keys are rejected rather than silently ignored (#971).
+    assert!(serde_json::from_str::<RenderOptions>(r#"{"bogus_key": 1}"#).is_err());
+    assert!(
+        serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","bogus_key": 1}"#).is_err()
+    );
+
+    // 2. Canonical aliases (`colormap`, `resample`) and legacy keys (`colormap_name`, `reproject`)
+    //    both deserialize cleanly.
+    let canonical: RenderOptions =
+        serde_json::from_str(r#"{"colormap":"viridis","resample":"cubic"}"#).unwrap();
+    assert_eq!(canonical.colormap_name.as_deref(), Some("viridis"));
+    assert_eq!(canonical.reproject.as_deref(), Some("cubic"));
+
+    let legacy: RenderOptions =
+        serde_json::from_str(r#"{"colormap_name":"viridis","reproject":"cubic"}"#).unwrap();
+    assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
+    assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
+
+    // 3. Unknown enum strings return structured BAD_REQUEST errors instead of silent fallbacks.
+    assert!(parse_resample(Some("not_a_filter")).is_err());
+    assert!(parse_colormap(Some("not_a_cmap"), ColormapName::Viridis).is_err());
+    assert!(parse_pixel_selection(Some("not_a_selector")).is_err());
+
+    let engine = WasmEngine::default();
+    engine.register_local_cog(
+        "local://test.tif".into(),
+        make_synthetic_geotiff(32, 32, 1, 50.0),
+    );
+
+    let err_resample = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                reproject: Some("bogus_resample".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_resample.code, WasmError::BAD_REQUEST);
+
+    let err_cmap = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                colormap_name: Some("bogus_cmap".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_cmap.code, WasmError::BAD_REQUEST);
+
+    let err_sel = engine
+        .render_tile(
+            "local://test.tif",
+            0,
+            0,
+            0,
+            &RenderOptions {
+                pixel_selection: Some("bogus_sel".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_sel.code, WasmError::BAD_REQUEST);
+
+    let err_zarr_cmap = engine
+        .render_zarr_tile(
+            "https://example.test/unused.zarr",
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                variable: "t2m".into(),
+                colormap_name: Some("bogus_cmap".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_zarr_cmap.code, WasmError::BAD_REQUEST);
+
+    let err_zarr_resample = engine
+        .render_zarr_tile(
+            "https://example.test/unused.zarr",
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                variable: "t2m".into(),
+                reproject: Some("bogus_resample".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_zarr_resample.code, WasmError::BAD_REQUEST);
+
+    // 4. Canonical alias options render a valid PNG, and clear_caches() evicts local + opened state.
+    let png = engine
+        .render_tile("local://test.tif", 0, 0, 0, &canonical)
+        .await
+        .unwrap();
+    assert!(png.starts_with(PNG_MAGIC));
+    assert_eq!(engine.cache_stats().opened_cogs, 1);
+
+    engine.clear_caches();
+    assert_eq!(engine.cache_stats().opened_cogs, 0);
+    assert!(engine.open_cog("local://test.tif").await.is_err());
 }

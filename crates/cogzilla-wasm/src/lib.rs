@@ -12,7 +12,7 @@ pub mod engine;
 pub mod options;
 pub mod store;
 
-pub use engine::WasmEngine;
+pub use engine::{WasmEngine, WasmError};
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
     build_dem_params, build_render_plan, parse_colormap, parse_pixel_selection, parse_resample,
@@ -22,19 +22,37 @@ pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 
 #[cfg(target_arch = "wasm32")]
 mod browser_bindings {
+    use std::cell::RefCell;
     use std::rc::Rc;
 
     use bytes::Bytes;
     use wasm_bindgen::prelude::*;
 
-    use crate::{RenderOptions, WasmEngine, ZarrRenderOptions};
+    use crate::{RenderOptions, WasmEngine, WasmError, ZarrRenderOptions};
 
     thread_local! {
-        static ENGINE: Rc<WasmEngine> = Rc::new(WasmEngine::default());
+        static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
     }
 
     fn engine() -> Rc<WasmEngine> {
-        ENGINE.with(Rc::clone)
+        ENGINE.with(|cell| Rc::clone(&cell.borrow()))
+    }
+
+    fn to_js_error(err: WasmError) -> JsValue {
+        let js_err = js_sys::Error::new(&err.message);
+        let _ = js_sys::Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("code"),
+            &JsValue::from_str(err.code),
+        );
+        js_err.into()
+    }
+
+    fn serialize_to_js<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
+        let json = serde_json::to_string(value)
+            .map_err(|e| to_js_error(WasmError::internal(e.to_string())))?;
+        js_sys::JSON::parse(&json)
+            .map_err(|_| to_js_error(WasmError::internal("failed to parse serialized JSON result")))
     }
 
     /// Register an in-memory GeoTIFF byte buffer under a virtual URL (e.g. `local://myfile.tif`)
@@ -44,16 +62,21 @@ mod browser_bindings {
         engine().register_local_cog(name, Bytes::copy_from_slice(bytes));
     }
 
+    /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
+    /// caches held by the WASM engine.
+    #[wasm_bindgen]
+    pub fn clear_caches() {
+        ENGINE.with(|cell| {
+            cell.borrow().clear_caches();
+            *cell.borrow_mut() = Rc::new(WasmEngine::default());
+        });
+    }
+
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
     #[wasm_bindgen]
     pub async fn open_cog(url: String) -> Result<JsValue, JsValue> {
-        let meta = engine()
-            .open_cog(&url)
-            .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        let json =
-            serde_json::to_string(&meta).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        js_sys::JSON::parse(&json)
+        let meta = engine().open_cog(&url).await.map_err(to_js_error)?;
+        serialize_to_js(&meta)
     }
 
     /// Render a 256×256 PNG tile directly in the browser (single-COG, multi-COG expression,
@@ -69,13 +92,14 @@ mod browser_bindings {
         let opts: RenderOptions = if options_json.trim().is_empty() {
             RenderOptions::default()
         } else {
-            serde_json::from_str(&options_json)
-                .map_err(|e| JsValue::from_str(&format!("invalid options_json: {e}")))?
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
         };
         let bytes = engine()
             .render_tile(&url, z, x, y, &opts)
             .await
-            .map_err(|e| JsValue::from_str(&e))?;
+            .map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
@@ -89,16 +113,15 @@ mod browser_bindings {
         let sel: Vec<String> = if sel_json.trim().is_empty() {
             Vec::new()
         } else {
-            serde_json::from_str(&sel_json)
-                .map_err(|e| JsValue::from_str(&format!("invalid sel_json: {e}")))?
+            serde_json::from_str(&sel_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid sel_json: {e}")))
+            })?
         };
         let meta = engine()
             .open_zarr(&url, &variable, &sel)
             .await
-            .map_err(|e| JsValue::from_str(&e))?;
-        let json =
-            serde_json::to_string(&meta).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        js_sys::JSON::parse(&json)
+            .map_err(to_js_error)?;
+        serialize_to_js(&meta)
     }
 
     /// Render a 256×256 PNG tile from a Zarr v2/v3 variable directly in the browser.
@@ -110,12 +133,17 @@ mod browser_bindings {
         y: u32,
         options_json: String,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let opts: ZarrRenderOptions = serde_json::from_str(&options_json)
-            .map_err(|e| JsValue::from_str(&format!("invalid options_json: {e}")))?;
+        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
+            ZarrRenderOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
         let bytes = engine()
             .render_zarr_tile(&url, z, x, y, &opts)
             .await
-            .map_err(|e| JsValue::from_str(&e))?;
+            .map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
@@ -123,13 +151,12 @@ mod browser_bindings {
     #[wasm_bindgen]
     pub fn cache_stats() -> Result<JsValue, JsValue> {
         let stats = engine().cache_stats();
-        let json =
-            serde_json::to_string(&stats).map_err(|e| JsValue::from_str(&e.to_string()))?;
-        js_sys::JSON::parse(&json)
+        serialize_to_js(&stats)
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
-    cache_stats, open_cog, open_zarr, register_local_cog, render_tile, render_zarr_tile,
+    cache_stats, clear_caches, open_cog, open_zarr, register_local_cog, render_tile,
+    render_zarr_tile,
 };
