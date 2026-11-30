@@ -3,6 +3,7 @@
 //! `pointOfOrigin`, `matrixWidth`, and `matrixHeight` matches TiTiler bit-for-bit.
 
 use cogzilla_proj::CrsModel;
+use cogzilla_proj::crs::walk_edge_bounds;
 use cogzilla_raster::Affine2D;
 
 use crate::TmsError;
@@ -492,33 +493,15 @@ impl TmsDef {
                 lat.clamp(-90.0, 90.0)
             }
         };
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        let steps = 8;
-        for i in 0..=steps {
-            let t = i as f64 / steps as f64;
-            let lon_t = wrap_lon(w_eff + t * (e_eff - w_eff));
-            let lat_t = clamp_lat(s + t * (n - s));
-            for &(lon, lat) in &[
-                (lon_t, clamp_lat(s)),
-                (lon_t, clamp_lat(n)),
-                (wrap_lon(w_eff), lat_t),
-                (wrap_lon(e_eff), lat_t),
-            ] {
-                let (x, y) = dst_crs.from_lonlat_deg(lon, lat);
-                if x.is_finite() && y.is_finite() {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        let acc = walk_edge_bounds(1.0, 1.0, 8, f64::INFINITY, |u, v| {
+            let lon = wrap_lon(w_eff + u * (e_eff - w_eff));
+            let lat = clamp_lat(s + v * (n - s));
+            Some(dst_crs.from_lonlat_deg(lon, lat))
+        });
+        if !acc.is_valid() {
             return (0, max_c, 0, max_r);
         }
+        let [min_x, min_y, max_x, max_y] = acc.bounds();
         let span_x = (m.cell_size * (m.tile_width as f64)).max(1e-12);
         let span_y = (m.cell_size * (m.tile_height as f64)).max(1e-12);
         let (c0, c1) = if crosses_am
@@ -571,18 +554,16 @@ impl TmsDef {
         let (dx1, dy1) = dst_crs.from_lonlat_deg(lo1, la1);
         let diag_src = ((width as f64).hypot(height as f64)).max(1.0);
         let diag_dst = (dx1 - dx0).hypot(dy1 - dy0);
-        let first_z = self
+        let (first_z, last_z) = self
             .matrices
             .iter()
             .filter_map(|m| m.id.parse::<u8>().ok())
-            .min()
-            .unwrap_or(0);
-        let last_z = self
-            .matrices
-            .iter()
-            .filter_map(|m| m.id.parse::<u8>().ok())
-            .max()
-            .unwrap_or(first_z);
+            .fold((u8::MAX, 0u8), |(lo, hi), z| (lo.min(z), hi.max(z)));
+        let (first_z, last_z) = if first_z <= last_z {
+            (first_z, last_z)
+        } else {
+            (0, 0)
+        };
         let res = if diag_dst.is_finite() && diag_dst > 0.0 {
             diag_dst / diag_src
         } else {

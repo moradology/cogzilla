@@ -11,6 +11,7 @@
 //!   same `16×16` patch remain queryable.
 //! - Multi-hit / bowtie overlaps evaluate all intersecting leaf candidates deterministically.
 
+use cogzilla_proj::crs::walk_edge_bounds;
 use cogzilla_proj::{CrsModel, geodesic_inverse, normalize_geographic_lon, unwrap_lon_near};
 
 use crate::ZarrError;
@@ -613,50 +614,24 @@ impl CurvilinearGrid2D {
         if crs.is_wgs84_degrees() {
             return self.bounds;
         }
-        let mut min_lon = f64::INFINITY;
-        let mut min_lat = f64::INFINITY;
-        let mut max_lon = f64::NEG_INFINITY;
-        let mut max_lat = f64::NEG_INFINITY;
-        let mut crosses_am = false;
-        let w = self.width as f64;
-        let h = self.height as f64;
-        let steps = 24usize;
-        for edge in 0..4 {
-            let mut prev_lon: Option<f64> = None;
-            for i in 0..=steps {
-                let t = i as f64 / steps as f64;
-                let (col, row) = match edge {
-                    0 => (t * w, 0.0),
-                    1 => (t * w, h),
-                    2 => (0.0, t * h),
-                    _ => (w, t * h),
-                };
+        let mut acc = walk_edge_bounds(
+            self.width as f64,
+            self.height as f64,
+            24,
+            180.0,
+            |col, row| {
                 let (sx, sy) = self.pixel_to_crs(col, row);
-                if sx.is_finite() && sy.is_finite() {
-                    let (lon, lat) = crs.to_lonlat_deg(sx, sy);
-                    if lon.is_finite() && lat.is_finite() {
-                        if let Some(pl) = prev_lon
-                            && (lon - pl).abs() > 180.0
-                        {
-                            crosses_am = true;
-                        }
-                        prev_lon = Some(lon);
-                        min_lon = min_lon.min(lon);
-                        max_lon = max_lon.max(lon);
-                        min_lat = min_lat.min(lat);
-                        max_lat = max_lat.max(lat);
-                    }
-                }
-            }
-        }
-        if !min_lon.is_finite() || !min_lat.is_finite() {
+                (sx.is_finite() && sy.is_finite()).then(|| crs.to_lonlat_deg(sx, sy))
+            },
+        );
+        if !acc.is_valid() {
             return [-180.0, -85.05112878, 180.0, 85.05112878];
         }
-        if crosses_am {
-            min_lon = -180.0;
-            max_lon = 180.0;
+        if acc.crosses_seam {
+            acc.min_x = -180.0;
+            acc.max_x = 180.0;
         }
-        [min_lon, min_lat, max_lon, max_lat]
+        acc.bounds()
     }
 
     /// Estimate ground resolution in metres per pixel at a valid central cell.
