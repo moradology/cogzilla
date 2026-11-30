@@ -9,8 +9,10 @@ use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 
+use crate::codec_primitives::crc32c;
 use crate::codecs::decode_chunk_with_shape;
-use crate::{ArrayMeta, CodecSpec, Endianness, ZarrError, ZarrStore};
+use crate::store::ZarrStore;
+use crate::{ArrayMeta, CodecSpec, Endianness, ZarrError};
 
 const EMPTY_SENTINEL: u64 = u64::MAX;
 
@@ -402,17 +404,4 @@ fn parse_codec_list(val: Option<&Value>, field: &'static str) -> Result<Vec<Code
         }
     }
     Ok(out)
-}
-
-/// Castagnoli CRC32C (polynomial `0x82F63B78`) used by Zarr v3 `crc32c` codecs.
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
 }

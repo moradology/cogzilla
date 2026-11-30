@@ -25,14 +25,15 @@ use crate::gpu::GpuBackend;
 use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
 
 use super::cache::ZarrCaches;
-use super::grid::{
-    build_zarr_rect_coords, plan_zarr_rect_uv, sample_zarr_footprint_grid, wgs84_bounds_for_geo,
-    zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
+use super::grid::plan_zarr_rect_uv;
+use super::grid_coords::build_zarr_rect_coords;
+use super::grid_plan::{
+    sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
+    zoom_range_for_zarr_geo,
 };
 use super::render::{effective_zarr_nodata, resolve_non_spatial_slices_parts};
-use super::store_adapter::{
-    ByteStoreZarrAdapter, ZarrByteStore, open_store_and_hierarchy_url, zarr_err_to_tiler_err,
-};
+use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_open::open_store_and_hierarchy_url;
 use super::zonal::compute_zarr_mask_stats_for_asset;
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].

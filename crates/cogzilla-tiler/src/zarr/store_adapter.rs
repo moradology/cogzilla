@@ -899,12 +899,6 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     }
 }
 
-
-pub use super::store_open::{
-    open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
-    zarr_validators_hash,
-};
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;

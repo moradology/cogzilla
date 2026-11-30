@@ -2,7 +2,7 @@
 //
 // Every entry is checked against PROJ in tests/epsg_table.rs.
 
-use crate::epsg::{EpsgDef, Method::*};
+use crate::epsg_def::{EpsgDef, Method::*};
 
 /// 3285 projected EPSG codes, sorted by code.
 #[rustfmt::skip]

@@ -4,7 +4,7 @@
 //! workspace's existing decoders (`cogzilla-codec` zstd/zlib, pure-Rust `lz4`, and pure-Rust
 //! `blosclz`), and applies the header's `shuffle` or `bitshuffle` inverse filter.
 
-use crate::codecs::{
+use crate::codec_primitives::{
     MAX_DECODED_CHUNK_BYTES, decompress_lz4_block, unbitshuffle_bytes, unshuffle_bytes,
 };
 use crate::ZarrError;

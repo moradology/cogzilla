@@ -7,7 +7,7 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, ResampleMode,
     SpeckleAlgorithm, SpectralExpr,
 };
-use cogzilla_raster::ComplexMode;
+use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, CfTimeUnits, CoordValues, GroupView, MAX_THEIL_SEN_SLICES,
     SelectedVariable, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
@@ -22,7 +22,16 @@ use serde_json::{Value, json};
 use crate::algorithms::{AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::zarr::cache::ZarrCaches;
 
-use super::render_encode::effective_zarr_nodata;
+#[inline]
+pub fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
+    nodata.map(|nd| {
+        if dtype == SampleType::Float16 && !nd.is_nan() {
+            cogzilla_codec::quantize_f16_nodata(nd)
+        } else {
+            nd
+        }
+    })
+}
 
 /// Resolved single-band Zarr algorithm.
 #[derive(Clone, Debug)]

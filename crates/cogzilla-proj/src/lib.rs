@@ -3,12 +3,14 @@
 pub mod crs;
 pub mod ellipsoid;
 pub mod epsg;
+mod epsg_def;
 pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
 pub mod parse;
 pub mod plan;
 pub mod rpc;
+mod zoom;
 
 pub use crs::{CrsModel, LonDomain, ProjError};
 pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};

@@ -24,12 +24,96 @@ use crate::vector::{
     extract_vector_geojson, extract_vector_mvt,
 };
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::grid::build_zarr_tile_plan;
+use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source, encode_zarr_npy,
-    encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window, render_zarr_rect_scalar_plane,
-    resolve_zarr_tif_dtype,
+    encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window, render_zarr_coords_to_bytes,
+    render_zarr_rect_scalar_plane, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
+
+/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
+/// and falling back to general rendering otherwise.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
+    gpu: Option<&GpuBackend>,
+    stats: Option<&EngineStats>,
+    caches: &ZarrCaches,
+    store_url: &str,
+    validator: &str,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    tms_id: &str,
+    tms_epsg: u16,
+    coord: TileCoord,
+    dst_crs: &CrsModel,
+    tile_bounds: [f64; 4],
+    tile_size: u32,
+    out_dim: u32,
+    buffer: f32,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Result<Bytes, ZarrError> {
+    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
+        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || opts.has_colormap_override
+            || opts.has_color_formula);
+    let needs_general = opts.has_algorithm
+        || opts.has_expression
+        || opts.has_color_formula
+        || opts.has_colormap_override
+        || buffer > 0.0
+        || !opts.return_mask;
+
+    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
+        render_zarr_tile_fast_256(
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            tms_id,
+            tms_epsg,
+            coord,
+            dst_crs,
+            tile_bounds,
+            opts,
+            fmt,
+        )
+        .await
+    } else {
+        render_zarr_coords_to_bytes(
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            dst_crs,
+            tile_bounds,
+            tms_epsg,
+            out_dim,
+            out_dim,
+            None,
+            opts,
+            spec,
+            fmt,
+        )
+        .await
+    }
+}
 
 /// Fast-path 256×256 Zarr tile renderer (CPU + optional GPU slab cache), returning encoded bytes
 /// for PNG/WebP/JPEG, GeoTIFF (`OutputFormat::RawF32`), or NumPy (`OutputFormat::Npy`).

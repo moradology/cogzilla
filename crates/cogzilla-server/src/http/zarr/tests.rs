@@ -6,7 +6,7 @@ use super::render::{encode_zarr_plane, reproject_bbox_between_crs};
 use super::*;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::zarr::grid::multiscale_downsample_factor;
+use cogzilla_tiler::zarr::multiscale_downsample_factor;
 use cogzilla_tiler::zarr::render::encode_zarr_npy;
 use cogzilla_zarr::SUPPORTED_CODECS;
 use http_body_util::BodyExt;

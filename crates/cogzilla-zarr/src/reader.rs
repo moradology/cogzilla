@@ -16,7 +16,8 @@ use futures_util::stream::{self, StreamExt};
 use crate::codecs::max_decoded_bytes_per_sample;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{
-    TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, decode_sample_f64,
+    TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
+    decode_sample_f64,
 };
 use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
 
@@ -1336,7 +1337,7 @@ pub fn stream_timeseries_chunks(
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 /// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
-pub trait TemporalGpuSession: crate::hierarchy::MaybeSend {
+pub trait TemporalGpuSession: crate::store::MaybeSend {
     #[allow(clippy::too_many_arguments)]
     fn push_slot_batch(
         &mut self,
@@ -1354,7 +1355,7 @@ pub trait TemporalGpuSession: crate::hierarchy::MaybeSend {
 }
 
 /// Optional GPU accelerator hook for streaming 3D `(T, Y, X)` temporal reductions.
-pub trait TemporalCubeGpu: crate::hierarchy::MaybeSync {
+pub trait TemporalCubeGpu: crate::store::MaybeSync {
     fn should_use_gpu(
         &self,
         op: TemporalOp,
@@ -2129,39 +2130,6 @@ fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> Block
             no_nodata,
             min,
             max,
-        }
-    }
-}
-
-pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
-    let mut all_nodata = true;
-    let mut no_nodata = true;
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for r in 0..vh {
-        let row = &data[r * stride..r * stride + vw];
-        for &v in row {
-            if v.is_nan() {
-                no_nodata = false;
-            } else {
-                all_nodata = false;
-                if v < min {
-                    min = v;
-                }
-                if v > max {
-                    max = v;
-                }
-            }
-        }
-    }
-    if all_nodata {
-        BlockStats::ALL_NODATA
-    } else {
-        BlockStats {
-            all_nodata,
-            no_nodata,
-            min: min as f32,
-            max: max as f32,
         }
     }
 }

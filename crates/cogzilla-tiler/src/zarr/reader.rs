@@ -30,15 +30,15 @@ use super::asset::{
     OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed, query_zarr_point_value,
 };
 use super::cache::ZarrCaches;
-use super::grid::{build_zarr_rect_coords, wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
+use super::grid_coords::build_zarr_rect_coords;
+use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     read_zarr_window, render_zarr_rect_scalar_plane,
     resolve_zarr_selection,
 };
-use super::store_adapter::{
-    ZarrByteStore, open_store_and_hierarchy_with_ref, zarr_err_to_tiler_err,
-};
+use super::store_adapter::{ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_open::open_store_and_hierarchy_with_ref;
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
     let alpha: Vec<u8> = vals

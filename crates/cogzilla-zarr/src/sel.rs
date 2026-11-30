@@ -4,7 +4,27 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{ArrayMeta, CoordValues, ZarrError};
+use crate::{ArrayMeta, ZarrError};
+
+/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoordValues {
+    Numeric(Vec<f64>),
+    String(Vec<String>),
+}
+
+impl CoordValues {
+    pub fn len(&self) -> usize {
+        match self {
+            CoordValues::Numeric(v) => v.len(),
+            CoordValues::String(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// Selection method matching `xarray.Dataset.sel(method=...)` and `titiler.xarray`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
