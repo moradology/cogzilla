@@ -18,11 +18,12 @@ use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::mosaic::engine::catalog_err_to_tiler;
+use crate::mosaic::engine::composite_rgba_first;
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, default_raw_band_count, open_scene_cogs, reads_whole_numbers,
-    render_scene_crs_bbox, scene_data_bands_and_dtype,
+    MAX_MEDIAN_BUFFER_BYTES, SceneRenderStep, classify_scene_render_result, default_raw_band_count,
+    push_raw_f32_scene_to_fold, reads_whole_numbers, render_scene_crs_bbox,
+    scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 
@@ -101,6 +102,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
     let mut acc_rgba: Option<Vec<u8>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
+    let mut filled = 0usize;
     let mut opaque_count = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<TilerError> = None;
@@ -110,13 +112,10 @@ pub async fn render_mosaic_scenes_bbox_composite(
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cogs = match open_scene_cogs(&tiler.store, scene, opts.nodata).await {
-            Ok(c) => c,
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
+        let Some(cogs) =
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+        else {
+            continue;
         };
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut bands = build_bands(data_bands, sample_type)?;
@@ -177,75 +176,51 @@ pub async fn render_mosaic_scenes_bbox_composite(
             return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
         }
         if is_f32_out || method != Selection::First {
-            let raw = match render_scene_crs_bbox(
-                tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                OutputFormat::RawF32, opts.nodata, None, None, opts.return_mask, opts.unscale,
-            ).await {
-                Ok(b) => b,
-                Err(TilerError::NotFound(_)) => continue,
-                Err(e) => return Err(e),
+            let raw = match classify_scene_render_result(
+                render_scene_crs_bbox(
+                    tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
+                    OutputFormat::RawF32, opts.nodata, None, None, opts.return_mask, opts.unscale,
+                ).await,
+                scene,
+                None,
+                &mut last_err,
+            )? {
+                SceneRenderStep::Rendered(b) => b,
+                SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
             };
             any_ok = true;
-            if total_px == 0 || raw.len() % (total_px * 4) != 0 {
-                continue;
-            }
-            let nb = raw.len() / (total_px * 4);
-            if nb == 0 {
-                continue;
-            }
-            let fold = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "pixel_selection by the last band needs at least two bands".into(),
-                        ));
-                    }
-                    Fold::<f32>::check_working_limit(
-                        method,
-                        nb,
-                        total_px,
-                        MAX_MEDIAN_BUFFER_BYTES,
-                        "width, height, or band count",
-                    )
-                    .map_err(catalog_err_to_tiler)?;
-                    let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-                    let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                    fold.insert(
-                        Fold::new(method, nb, total_px, integer)
-                            .absent_as(absent)
-                            .with_quality_expr(opts.quality_expr)
-                            .map_err(catalog_err_to_tiler)?,
-                    )
-                }
-            };
-            if fold.bands() != nb {
-                continue;
-            }
-            taken += 1;
-            Fold::<f32>::check_held_limit(
-                method,
-                taken,
-                nb,
+            let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
+            let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+            if !push_raw_f32_scene_to_fold(
+                &mut fold,
+                &mut taken,
+                &raw,
                 total_px,
-                MAX_MEDIAN_BUFFER_BYTES,
+                method,
+                integer,
+                absent,
+                opts.quality_expr,
                 "width, height, or band count",
-            )
-            .map_err(catalog_err_to_tiler)?;
-            fold.add_le_bytes(&raw);
+            )? {
+                continue;
+            }
             used_assets.extend(scene.iter().cloned());
-            if fold.is_done() {
+            if fold.as_ref().is_some_and(Fold::is_done) {
                 break;
             }
             continue;
         }
-        let raw = match render_scene_crs_bbox(
-            tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-            OutputFormat::RawRgba, opts.nodata, custom_lut.as_ref(), opts.color_formula, true, opts.unscale,
-        ).await {
-            Ok(b) => b,
-            Err(TilerError::NotFound(_)) => continue,
-            Err(e) => return Err(e),
+        let raw = match classify_scene_render_result(
+            render_scene_crs_bbox(
+                tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
+                OutputFormat::RawRgba, opts.nodata, custom_lut.as_ref(), opts.color_formula, true, opts.unscale,
+            ).await,
+            scene,
+            None,
+            &mut last_err,
+        )? {
+            SceneRenderStep::Rendered(b) => b,
+            SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
         };
         any_ok = true;
         used_assets.extend(scene.iter().cloned());
@@ -253,16 +228,8 @@ pub async fn render_mosaic_scenes_bbox_composite(
             continue;
         }
         let acc = acc_rgba.get_or_insert_with(|| vec![0u8; total_px * 4]);
-        for i in 0..total_px {
-            let off = i * 4;
-            if acc[off + 3] == 0 && raw[off + 3] > 0 {
-                acc[off..off + 4].copy_from_slice(&raw[off..off + 4]);
-                if raw[off + 3] == 255 {
-                    opaque_count += 1;
-                }
-            }
-        }
-        if opaque_count >= total_px {
+        composite_rgba_first(acc, &raw, &mut filled, &mut opaque_count);
+        if filled >= total_px {
             break;
         }
     }
@@ -446,13 +413,10 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cogs = match open_scene_cogs(&tiler.store, scene, opts.nodata).await {
-            Ok(c) => c,
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(e) => {
-                last_err = Some(e);
-                continue;
-            }
+        let Some(cogs) =
+            try_open_scene_cogs(&tiler.store, scene, opts.nodata, None, &mut last_err).await?
+        else {
+            continue;
         };
         let full = cogs[0].index.full_res();
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
@@ -600,64 +564,36 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
             .unwrap_or_else(|| RenderStyle::MultiBand {
                 bands_1based: selected_bidx.clone(),
             });
-        let raw = match render_scene_crs_bbox(
-            tiler, &cogs, eff_bbox, &dst_crs, out_w, out_h, None, &bands, opts.resample,
-            OutputFormat::RawF32, opts.nodata, None, None, true, opts.unscale,
-        ).await {
-            Ok(b) => b,
-            Err(TilerError::NotFound(_)) => continue,
-            Err(e) => return Err(e),
+        let raw = match classify_scene_render_result(
+            render_scene_crs_bbox(
+                tiler, &cogs, eff_bbox, &dst_crs, out_w, out_h, None, &bands, opts.resample,
+                OutputFormat::RawF32, opts.nodata, None, None, true, opts.unscale,
+            ).await,
+            scene,
+            None,
+            &mut last_err,
+        )? {
+            SceneRenderStep::Rendered(b) => b,
+            SceneRenderStep::OutOfBounds | SceneRenderStep::Skipped => continue,
         };
         any_ok = true;
-        if total_px == 0 || raw.len() % (total_px * 4) != 0 {
-            continue;
-        }
-        let nb = raw.len() / (total_px * 4);
-        if nb == 0 {
-            continue;
-        }
-        let fold = match &mut fold {
-            Some(f) => f,
-            None => {
-                if method.by_last_band() && nb < 2 {
-                    return Err(TilerError::BadRequest(
-                        "pixel_selection by the last band needs at least two bands".into(),
-                    ));
-                }
-                Fold::<f32>::check_working_limit(
-                    method,
-                    nb,
-                    total_px,
-                    MAX_MEDIAN_BUFFER_BYTES,
-                    "max_size, width, height, or band count",
-                )
-                .map_err(catalog_err_to_tiler)?;
-                let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
-                let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                fold.insert(
-                    Fold::new(method, nb, total_px, integer)
-                        .absent_as(absent)
-                        .with_quality_expr(opts.quality_expr)
-                        .map_err(catalog_err_to_tiler)?,
-                )
-            }
-        };
-        if fold.bands() != nb {
-            continue;
-        }
-        taken += 1;
-        Fold::<f32>::check_held_limit(
-            method,
-            taken,
-            nb,
+        let integer = reads_whole_numbers(opts.unscale, &bands, sample_type);
+        let absent = opts.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
+        if !push_raw_f32_scene_to_fold(
+            &mut fold,
+            &mut taken,
+            &raw,
             total_px,
-            MAX_MEDIAN_BUFFER_BYTES,
+            method,
+            integer,
+            absent,
+            opts.quality_expr,
             "max_size, width, height, or band count",
-        )
-        .map_err(catalog_err_to_tiler)?;
-        fold.add_le_bytes(&raw);
+        )? {
+            continue;
+        }
         used_assets.extend(scene.iter().cloned());
-        if fold.is_done() {
+        if fold.as_ref().is_some_and(Fold::is_done) {
             break;
         }
     }
