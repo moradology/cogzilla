@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::cog::TilerContext;
 use crate::error::TilerError;
-use crate::multi_cog::cogs_share_base_grid;
+use crate::bbox::grid::cogs_share_base_grid;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc};
 use crate::plan::RenderStyle;
 use crate::stac::item::EpochFootprintMode;

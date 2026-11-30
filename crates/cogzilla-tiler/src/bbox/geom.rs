@@ -15,7 +15,111 @@ use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 
 use super::coord_map::BboxCoordMap;
-use super::core::BboxGridGeom;
+
+pub(super) struct BboxGridGeom {
+    pub(super) coord_map: BboxCoordMap,
+    pub(super) footprint_sx: f32,
+    pub(super) footprint_sy: f32,
+    pub(super) widen_kernel: bool,
+    pub(super) tx0: u32,
+    pub(super) tx1: u32,
+    pub(super) ty0: u32,
+    pub(super) ty1: u32,
+    pub(super) grid_w: u32,
+    pub(super) grid_h: u32,
+}
+
+pub fn select_ifd_for_bbox<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    primary: &OpenedCog,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
+    let crs = if native_preview && !primary.index.is_georeferenced {
+        cogzilla_proj::CrsModel::Geographic
+    } else {
+        engine.get_or_build_crs(primary)?
+    };
+
+    let cx = 0.5 * (bbox[0] + bbox[2]);
+    let cy = 0.5 * (bbox[1] + bbox[3]);
+    let dlx = (bbox[2] - bbox[0]) / (w as f64);
+    let dly = (bbox[3] - bbox[1]) / (h as f64);
+
+    let (ifd_idx, target_rx, target_ry) = if native_preview {
+        let full = primary.index.full_res();
+        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
+        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
+        let target_rx = rx0 * (full.width as f64) / (w as f64);
+        let target_ry = ry0 * (full.height as f64) / (h as f64);
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    } else {
+        let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
+            match dst_crs {
+                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
+                cogzilla_proj::CrsModel::Geographic => {
+                    let lon = if x > 180.0 { x - 360.0 } else { x };
+                    crs.from_lonlat_deg(lon, y)
+                }
+                other => {
+                    let (lon, lat) = other.to_lonlat_deg(x, y);
+                    if lon.is_finite() && lat.is_finite() {
+                        crs.from_lonlat_deg(lon, lat)
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    }
+                }
+            }
+        };
+
+        // Estimate target CRS resolution to pick optimal overview IFD.
+        // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
+        // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
+        let probe_res = |px: f64, py: f64| -> (f64, f64) {
+            let (s0x, s0y) = to_src_crs(px, py);
+            let (s1x, s1y) = to_src_crs(px + dlx, py);
+            let (s2x, s2y) = to_src_crs(px, py + dly);
+            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
+            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
+            (rx, ry)
+        };
+        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
+        if !target_rx.is_finite() || !target_ry.is_finite() {
+            let full = primary.index.full_res();
+            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+            let (mut rcx_raw, rcy_raw) =
+                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
+            if dst_crs.is_geographic()
+                && rcx_raw < bbox[0]
+                && rcx_raw + 360.0 <= bbox[2]
+            {
+                rcx_raw += 360.0;
+            }
+            let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
+            let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
+            let probes = [
+                (rcx, rcy),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+            ];
+            for (px, py) in probes {
+                let (rx, ry) = probe_res(px, py);
+                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
+                    target_rx = rx;
+                    target_ry = ry;
+                    break;
+                }
+            }
+        }
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    };
+    Ok((crs, ifd_idx, dlx, dly, target_rx, target_ry))
+}
 
 fn is_separable_crs(crs: &CrsModel) -> bool {
     matches!(

@@ -9,12 +9,12 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::DemAlgorithm;
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::render_bbox_style_impl_with_ortho;
+use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::grid::cogs_share_base_grid;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
-use crate::multi_cog::cogs_share_base_grid;
 use crate::ortho::OrthoOptions;
 use crate::stac::assets::StacRasterAsset;
 
@@ -131,7 +131,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
             )
         }
     };
-    let bytes = Box::pin(render_bbox_style_impl_with_ortho(
+    let bytes = Box::pin(render_same_grid_bbox_with_ortho(
         ctx,
         &read_cogs,
         bbox,

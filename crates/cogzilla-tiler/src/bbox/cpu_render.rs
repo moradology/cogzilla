@@ -2,14 +2,71 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, OutputFormat, fast_db_from_power,
+    BandSource, ColorFormula, ColormapName, CustomColormap, OutputFormat, fast_db_from_power,
 };
 
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 
-use super::paint_rgb_band_math;
+use super::coord_map::BboxCoordMap;
 use super::sampler::BboxSampler;
+
+/// Three bands of band math painted as RGB: each channel's program evaluated a run of pixels
+/// at a time on the row VM (which works each value as the one-pixel VM does), each sampled at
+/// `(u_map, v_map)`, and rescaled by `rescale_min` and `inv`; a pixel with no place or a
+/// channel without a value is left as it is. Kept out of line, away from the other renders.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_rgb_band_math(
+    progs: &[cogzilla_kernel::ExprProgram; 3],
+    all_srcs: &[Vec<BandSource<'_>>],
+    sample: &impl Fn(&BandSource<'_>, f32, f32) -> f32,
+    coord_map: &BboxCoordMap,
+    w: usize,
+    h: usize,
+    rescale_min: [f32; 3],
+    inv: [f32; 3],
+    rgba: &mut [u8],
+) {
+    const RUN: usize = 64;
+    let npix = w * h;
+    let mut rows = vec![[0.0f32; RUN]; 16];
+    let mut scratch: Vec<[f32; RUN]> = Vec::new();
+    let mut rgb = [[0.0f32; RUN]; 3];
+    let mut u_run = [0.0f32; RUN];
+    let mut v_run = [0.0f32; RUN];
+    for start in (0..npix).step_by(RUN) {
+        let n = RUN.min(npix - start);
+        for t in 0..n {
+            let i = start + t;
+            let (u, v) = coord_map.uv(i % w, i / w, w, h);
+            u_run[t] = u;
+            v_run[t] = v;
+        }
+        for c in 0..3 {
+            let srcs = &all_srcs[c];
+            let nb = srcs.len().min(16);
+            for t in 0..n {
+                let (u, v) = (u_run[t], v_run[t]);
+                for k in 0..nb {
+                    rows[k][t] = if u.is_nan() { f32::NAN } else { sample(&srcs[k], u, v) };
+                }
+            }
+            progs[c].eval_row_with_scratch::<RUN>(&rows[..nb], &mut scratch, &mut rgb[c]);
+        }
+        for t in 0..n {
+            let i = start + t;
+            let px = [rgb[0][t], rgb[1][t], rgb[2][t]];
+            if u_run[t].is_nan() || px.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            for c in 0..3 {
+                rgba[i * 4 + c] = ((px[c] - rescale_min[c]) * inv[c]).clamp(0.0, 255.0) as u8;
+            }
+            rgba[i * 4 + 3] = 255;
+        }
+    }
+}
 
 fn write_f32_plane(out: &mut BytesMut, plane: &[f32]) {
     out.reserve(plane.len() * 4);

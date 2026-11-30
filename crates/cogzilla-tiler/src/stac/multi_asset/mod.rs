@@ -16,7 +16,7 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
-use crate::bbox::render_bbox_style_impl_with_ortho;
+use crate::bbox::core::render_same_grid_bbox_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TilerContext, block_in_place_if_multithread};
@@ -205,7 +205,7 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteSt
                     colormap: ColormapName::Grayscale,
                 },
             };
-            let raw = Box::pin(render_bbox_style_impl_with_ortho(
+            let raw = Box::pin(render_same_grid_bbox_with_ortho(
                 ctx, &single_cog, eff_bbox, eff_crs, native_preview, w as u32, h as u32, poly_mask,
                 &single_band, resample, OutputFormat::RawF32, nodata_override, None, None,
                 return_mask, sub_unscale, ortho,
@@ -264,7 +264,7 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
-            let raw = Box::pin(render_bbox_style_impl_with_ortho(
+            let raw = Box::pin(render_same_grid_bbox_with_ortho(
                 ctx, &single_cog, eff_bbox, eff_crs, false, w as u32, h as u32, poly_mask,
                 mask_band, ResampleMode::Nearest, OutputFormat::RawF32, None, None, None, false,
                 false, ortho,

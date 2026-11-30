@@ -7,7 +7,7 @@ use cogzilla_kernel::{ExprProgram, SpectralExpr};
 
 use super::{MAX_SKETCH_SAMPLES, apply_unscale_val};
 use crate::error::TilerError;
-use crate::multi_cog::{affines_match, geo_keys_match};
+use crate::bbox::grid::{affines_match, geo_keys_match};
 
 pub fn cog_validator_tag(cog: &OpenedCog) -> String {
     if let Some(v) = cog.remote_validator() {

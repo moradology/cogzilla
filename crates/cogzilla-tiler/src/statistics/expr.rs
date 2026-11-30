@@ -6,7 +6,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
-use super::cpu::StatsTiles;
+use super::tiles::StatsTiles;
 
 pub(super) fn build_stats_separable_coords(
     ifd: &cogzilla_tiff::IfdMeta,

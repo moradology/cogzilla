@@ -17,7 +17,7 @@ use futures_util::future::try_join_all;
 use crate::block_store::CogBlockStore;
 use crate::cog::{TilerContext, block_in_place_if_multithread};
 use crate::error::TilerError;
-use crate::multi_cog::validate_multi_cog_grid;
+use crate::bbox::grid::validate_multi_cog_grid;
 use crate::zonal_native::{
     ExactGeomContext, ExactWindowAdmission, ExactWindowCaps, MAX_EXACT_BLOCKS, TileWindow,
     admit_exact_window, band_description, empty_zonal_stats_json, needed_expr_bands, scale_offset,
