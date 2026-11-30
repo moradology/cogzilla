@@ -5,6 +5,23 @@
 //! Kept format-agnostic with zero dependencies so TIFF, Zarr, kernel, codec, projection,
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
+//!
+//! # Example
+//!
+//! ```
+//! use std::str::FromStr;
+//! use cogzilla_raster::{Affine2D, SampleType};
+//!
+//! let gt = [500_000.0, 10.0, 0.0, 4_500_000.0, 0.0, -10.0];
+//! let affine = Affine2D::from_gdal(gt);
+//! assert_eq!(affine.to_gdal(), gt);
+//! assert_eq!(affine.forward(0.5, 0.5), (500_005.0, 4_499_995.0));
+//!
+//! let dtype = SampleType::from_str("uint16")?;
+//! assert_eq!(dtype, SampleType::Uint16);
+//! assert_eq!(dtype.bytes_per_sample(), 2);
+//! # Ok::<(), cogzilla_raster::ParseEnumError>(())
+//! ```
 
 pub mod contours;
 pub mod coverage;

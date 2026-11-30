@@ -1,5 +1,19 @@
 #![forbid(unsafe_code)]
 
+//! OGC TileMatrixSet definitions, `GeoBox` target raster grids, and automatic UTM zone selection.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_tms::{GeoBox, lookup_tms_or_err};
+//!
+//! let tms = lookup_tms_or_err("WebMercatorQuad")?;
+//! let gbox = GeoBox::from_tms_tile(tms, 0, 0, 0, None)?;
+//! assert_eq!((gbox.width, gbox.height), (256, 256));
+//! assert_eq!(gbox.epsg, Some(3857));
+//! # Ok::<(), cogzilla_tms::TmsError>(())
+//! ```
+
 pub mod error;
 pub mod geobox;
 pub mod tms;

@@ -3,6 +3,19 @@
 //! STAC/Mosaic spatial catalog indexing, partitioned STAC-GeoParquet querying,
 //! OGC CQL2-Text/JSON parsing & row-group pruning, and unified proleptic-Gregorian
 //! datetime helpers.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_catalog::{InMemoryCatalog, SceneCatalog, SceneEntry};
+//!
+//! let catalog = InMemoryCatalog::new(vec![
+//!     SceneEntry { uri: "s3://bucket/a.tif".into(), bbox_3857: [0.0, 0.0, 100.0, 100.0], priority: 1 },
+//!     SceneEntry { uri: "s3://bucket/b.tif".into(), bbox_3857: [50.0, 50.0, 150.0, 150.0], priority: 2 },
+//! ]);
+//! let hits = catalog.query_bbox_3857(60.0, 60.0, 80.0, 80.0);
+//! assert_eq!(hits, vec!["s3://bucket/b.tif", "s3://bucket/a.tif"]);
+//! ```
 
 use thiserror::Error;
 

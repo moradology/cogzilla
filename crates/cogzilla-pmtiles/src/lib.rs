@@ -1,6 +1,34 @@
 #![forbid(unsafe_code)]
 
 //! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_pmtiles::{
+//!     Compression, PmTilesBuilder, PmTilesHeader, TileLookupStep, TileType,
+//!     lookup_tile_step, parse_directory, zxy_to_tile_id,
+//! };
+//!
+//! let mut builder = PmTilesBuilder::new(TileType::Png)
+//!     .with_internal_compression(Compression::None)
+//!     .with_tile_compression(Compression::None);
+//! builder.add_tile(0, 0, 0, b"tile-bytes".to_vec())?;
+//! let archive = builder.build()?;
+//!
+//! let hdr = PmTilesHeader::parse(&archive)?;
+//! let root = parse_directory(
+//!     &archive[hdr.root_dir_offset as usize..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize],
+//!     hdr.internal_compression,
+//! )?;
+//! let TileLookupStep::Tile { start, end } =
+//!     lookup_tile_step(&hdr, &root, zxy_to_tile_id(0, 0, 0)?)?
+//! else {
+//!     unreachable!("tile (0, 0, 0) is in the root directory");
+//! };
+//! assert_eq!(&archive[start as usize..end as usize], b"tile-bytes");
+//! # Ok::<(), cogzilla_pmtiles::PmTilesError>(())
+//! ```
 
 pub mod directory;
 pub mod header;
