@@ -274,7 +274,8 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
     assert_ne!(k_base, k_unscale);
     assert_ne!(k_nd, k_unscale);
 
-    let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &blocks);
+    let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
+    let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
     let k_huge = source_slab_key(42, 0, 0, &huge_grid).expect("grid >= 256 supported");
     assert_eq!(k_huge.grid_h, 256);
 
