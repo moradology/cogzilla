@@ -7,23 +7,19 @@ mod mosaic;
 mod speckle_rgb;
 mod stats;
 mod tile;
-mod types;
 #[cfg(test)]
 mod tests;
 
-pub use self::types::*;
+pub use crate::gpu_types::*;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-pub use cogzilla_gpu::{
-    GpuBandStats, GpuInstr, GpuPixelSelection, GpuWeightedBandStats, MultiBandSlabKey, SlabKey,
-};
 
 // Compile-time seam contract: pin that `GpuInstr` keeps the exact 4-field 16-byte layout
-// mirrored by `gpu_stub::GpuInstr` (the other three re-exports are shared directly from
-// `cogzilla-raster` so they cannot drift).
+// mirrored by `gpu_types::GpuInstr` in non-GPU builds (the other three re-exports are shared
+// directly from `cogzilla-raster` so they cannot drift).
 const _: () = {
     let _assert_size: [u8; 16] = [0; std::mem::size_of::<GpuInstr>()];
     let _check_fields = |ins: GpuInstr| -> (u32, u32, f32, u32) {

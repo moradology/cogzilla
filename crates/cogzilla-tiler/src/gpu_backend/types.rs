@@ -1,13 +1,45 @@
-//! Public request/result types, coordinate source wrappers, and band stitching helpers.
+//! Shared GPU request/result types, coordinate source wrappers, and (on GPU builds)
+//! band stitching helpers.
+//!
+//! Compiled unconditionally as `crate::gpu_types` in both `gpu` and non-`gpu` (`wasm32` /
+//! CPU-only) builds so request/result types can never drift between `gpu_backend` and `gpu_stub`.
 
 use bytes::Bytes;
-use cogzilla_gpu::{GpuBandStats, GpuPixelSelection, MultiBandSlabKey, SlabKey};
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, DemAlgorithm, ExprProgram,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
     SpeckleAlgorithm, SpectralExpr,
 };
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use cogzilla_proj::CoordPlan;
+
+/// Shared plain-data GPU types re-exported directly from `cogzilla-raster`
+/// (identical across GPU and CPU-only builds; cannot drift).
+pub use cogzilla_raster::{GpuBandStats, GpuPixelSelection, GpuWeightedBandStats};
+
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use cogzilla_gpu::{GpuInstr, MultiBandSlabKey, SlabKey};
+
+/// Stub matching `cogzilla_gpu::GpuInstr` (16-byte POD instruction; field layout pinned by
+/// a compile-time assertion in `gpu_backend/mod.rs`).
+#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug)]
+pub struct GpuInstr {
+    pub opcode: u32,
+    pub imm_u32: u32,
+    pub imm_f32: f32,
+    pub _pad: u32,
+}
+
+/// Stub re-export matching `cogzilla_gpu::SlabKey`.
+#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlabKey;
+
+/// Stub re-export matching `cogzilla_gpu::MultiBandSlabKey`.
+#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MultiBandSlabKey;
 
 /// Coordinate mapping passed from `stats::bbox` or `TileEngine` into `GpuBackend`.
 #[derive(Clone, Copy)]
@@ -44,8 +76,9 @@ pub enum BboxCoordSource<'a> {
     },
 }
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 impl<'a> BboxCoordSource<'a> {
-    pub(super) fn from_coord_plan<const N: usize>(plan: &'a CoordPlan<N>) -> Self {
+    pub(crate) fn from_coord_plan<const N: usize>(plan: &'a CoordPlan<N>) -> Self {
         match plan {
             CoordPlan::Separable1D { u, v, .. } => Self::Separable {
                 u: u.as_slice(),
@@ -67,7 +100,7 @@ impl<'a> BboxCoordSource<'a> {
     }
 
     /// Source pixels per output pixel, as `cogzilla_kernel::coord_plan_scale` estimates it.
-    pub(super) fn scale(&self) -> (f32, f32) {
+    pub(crate) fn scale(&self) -> (f32, f32) {
         match *self {
             Self::Separable { u, v } | Self::SeparableMasked { u, v, .. } => {
                 cogzilla_kernel::separable_coord_scale(u, v)
@@ -82,7 +115,7 @@ impl<'a> BboxCoordSource<'a> {
         }
     }
 
-    pub(super) fn dims_and_upload_bytes(&self) -> Option<(usize, usize, usize)> {
+    pub(crate) fn dims_and_upload_bytes(&self) -> Option<(usize, usize, usize)> {
         match *self {
             Self::Separable { u, v } => Some((u.len(), v.len(), 0)),
             Self::Grid2D { dst_w, dst_h, .. } => Some((dst_w, dst_h, 0)),
@@ -124,6 +157,7 @@ impl<'a> BboxCoordSource<'a> {
 
 
 /// Compute the stitched slab geometry `(base_col, base_row, width, height)` for a `BandSource`.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u32)> {
     let base_col = src.tx0.checked_mul(src.tile_w)?;
     let base_row = src.ty0.checked_mul(src.tile_h)?;
@@ -143,6 +177,7 @@ pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u
 /// Stitch any single- or multi-block `BandSource` (`F32`, `U16`, `U8`, `RgbU8Channel`,
 /// sparse blocks, nodata override, scale/offset) directly into a caller-provided `out` slice
 /// (e.g. a `mapped_at_creation` GPU buffer) using block-wise hoisted SIMD-friendly loops.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn stitch_band_source_into(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
     let w_us = w as usize;
     let h_us = h as usize;
@@ -163,6 +198,7 @@ pub fn stitch_band_source_into(src: &BandSource<'_>, w: u32, h: u32, out: &mut [
 /// Parallel block-row wrapper around `stitch_band_source_into`: when a single band spans
 /// multiple block rows (`grid_h >= 2`) and `w * h >= 524_288`, stitches disjoint horizontal
 /// block-row strips in parallel via `std::thread::scope` directly into `out`.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn stitch_band_source_into_parallel(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
     let w_us = w as usize;
     let h_us = h as usize;
@@ -185,6 +221,7 @@ pub fn stitch_band_source_into_parallel(src: &BandSource<'_>, w: u32, h: u32, ou
     }
 }
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &mut [f32]) {
     let tw = src.tile_w as usize;
     let th = src.tile_h as usize;
@@ -236,6 +273,7 @@ fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &m
 }
 
 /// Stitch any single- or multi-block `BandSource` into a newly allocated contiguous `Vec<f32>`.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u32, u32)> {
     let (base_col, base_row, w, h) = stitch_band_source_geom(src)?;
     let mut out = vec![0.0f32; (w as usize) * (h as usize)];
