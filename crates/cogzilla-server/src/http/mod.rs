@@ -214,7 +214,6 @@ use cogzilla_kernel::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
 };
 use cogzilla_tiler::stac::multi_asset::render_multi_asset_bbox_with_ortho;
-use cogzilla_tiler::band_stats::compute_f32_band_stats_with_context;
 use cogzilla_tiler::bbox::{
     render_crs_bbox, render_crs_bbox_with_ortho, render_mercator_bbox,
     render_mercator_bbox_with_ortho, render_native_preview, render_native_preview_stats,
@@ -230,7 +229,7 @@ use cogzilla_tiler::statistics::{
 use crate::stats::{
     PolygonMask, StatsOptions, build_map_html, build_wmts_capabilities,
     build_wmts_capabilities_multi, compute_f32_band_stats, encode_auto_image, encode_rgba_output,
-    get_algorithm_json, list_algorithms_json, query_point, query_point_with_ortho,
+    get_algorithm_json, list_algorithms_json, query_point,
 };
 
 

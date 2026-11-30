@@ -2,6 +2,12 @@
 //! ([`MosaicDiffReader`]), `MOSAIC_SCENES_AHEAD` short-circuiting, and GPU mosaic compositing
 //! ([`FoldGpuExt`]) (#856).
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod bitemporal;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod bitemporal_points;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod catalog_ops;
 pub mod engine;
 pub mod gpu;
 pub mod reader;

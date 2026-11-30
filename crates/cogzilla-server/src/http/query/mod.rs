@@ -317,7 +317,7 @@ mod parse;
 mod parse_ext;
 mod types;
 
-pub(crate) use self::types::{AssetEntry, EpochWindow, ParsedQuery, RescaleSpec};
+pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
 pub(super) use self::types::{
     HistogramBinsSpec, parse_bool, parse_bool_encoded, parse_histogram_bins_spec,
     parse_histogram_range_spec, parse_histogram_range_strict, parse_nodata_value,
