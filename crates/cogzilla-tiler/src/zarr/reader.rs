@@ -124,7 +124,11 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             )
             .await?;
 
-        let selection = if opts.temporal_op.is_some() || opts.require_pinned {
+        let selection = if opts.temporal_op.is_some()
+            || opts.require_pinned
+            || !opts.sel.is_empty()
+            || opts.bidx_0based.is_some()
+        {
             resolve_zarr_selection(
                 &adapter,
                 &hierarchy,
@@ -1037,6 +1041,109 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
                 .await
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use serde_json::json;
+
+    fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn insert_3d_time_store(mem: &MemoryByteStore, base: &str) {
+        let zmeta = json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                ".zattrs": {},
+                "time/.zarray": {
+                    "zarr_format": 2, "shape": [3], "chunks": [3],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
+                "x/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+                "y/.zarray": {
+                    "zarr_format": 2, "shape": [4], "chunks": [4],
+                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+                },
+                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+                "temp/.zarray": {
+                    "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
+                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+                },
+                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
+            }
+        });
+        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
+        mem.insert(format!("{base}/time/0"), f64_le_bytes(&[100.0, 200.0, 300.0]));
+        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
+        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
+        // Slice t=0 -> 10.0, t=1 -> 20.0, t=2 -> 30.0
+        let mut data = Vec::with_capacity(3 * 16);
+        for t in 0..3 {
+            data.extend(std::iter::repeat_n((t + 1) as f32 * 10.0, 16));
+        }
+        mem.insert(format!("{base}/temp/0.0.0"), f32_le_bytes(&data));
+    }
+
+    #[tokio::test]
+    async fn zarr_open_opts_sel_applies_without_default_pinned() {
+        let mem = MemoryByteStore::new();
+        insert_3d_time_store(&mem, "mem://sel.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+
+        // Caller uses `..ZarrOpenOpts::default()` (require_pinned == false) with `sel`.
+        let opts = ZarrOpenOpts {
+            sel: vec!["time=300".into()],
+            ..ZarrOpenOpts::default()
+        };
+        assert!(!opts.require_pinned);
+        let reader = ZarrReader::open(&mem, &caches, None, None, "mem://sel.zarr", Some("temp"), None, &opts)
+            .await
+            .expect("open zarr with sel");
+        assert_eq!(
+            reader.asset.pinned,
+            vec![(0, 2)],
+            "sel=['time=300'] must pin axis 0 to index 2 even when require_pinned is false"
+        );
+
+        let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 4, 4).unwrap();
+        let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+        let vals = buf.band_f32_slice(0).unwrap();
+        assert!(
+            (vals[0] - 30.0).abs() < 1e-3,
+            "expected slice t=2 value 30.0, got {}",
+            vals[0]
+        );
+
+        // `bidx_0based` without `require_pinned` must also be applied.
+        let bidx_opts = ZarrOpenOpts {
+            bidx_0based: Some(1),
+            ..ZarrOpenOpts::default()
+        };
+        let bidx_reader =
+            ZarrReader::open(&mem, &caches, None, None, "mem://sel.zarr", Some("temp"), None, &bidx_opts)
+                .await
+                .expect("open zarr with bidx_0based");
+        let bidx_buf = bidx_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+        let bidx_vals = bidx_buf.band_f32_slice(0).unwrap();
+        assert!(
+            (bidx_vals[0] - 20.0).abs() < 1e-3,
+            "expected slice t=1 value 20.0, got {}",
+            bidx_vals[0]
+        );
     }
 }
 

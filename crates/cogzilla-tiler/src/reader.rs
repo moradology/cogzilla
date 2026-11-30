@@ -124,7 +124,12 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
         RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
         RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
         RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
-        _ => BandSelection::All,
+        other => {
+            return Err(TilerError::NotImplemented(format!(
+                "render_via_read does not support style {}",
+                other.variant_name()
+            )));
+        }
     };
     let read_opts = ReadOpts {
         bands,
@@ -228,6 +233,11 @@ pub fn encode_raster_buffer(
                     rescale_min,
                     rescale_max,
                     ..
+                }
+                | RenderStyle::ExprRgb {
+                    rescale_min,
+                    rescale_max,
+                    ..
                 } if plane_refs.len() >= 3 => {
                     for i in 0..n {
                         for k in 0..3 {
@@ -267,7 +277,7 @@ pub fn encode_raster_buffer(
                         rgba[i * 4 + 3] = alpha[i];
                     }
                 }
-                _ => {
+                RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
                     for i in 0..n {
                         let v = (plane_refs[0][i].clamp(0.0, 255.0)).round() as u8;
                         rgba[i * 4] = v;
@@ -275,6 +285,12 @@ pub fn encode_raster_buffer(
                         rgba[i * 4 + 2] = v;
                         rgba[i * 4 + 3] = alpha[i];
                     }
+                }
+                other => {
+                    return Err(TilerError::NotImplemented(format!(
+                        "encode_raster_buffer does not support style {}",
+                        other.variant_name()
+                    )));
                 }
             }
             let fmt = match &plan.format {
@@ -451,6 +467,44 @@ mod tests {
         assert!(
             matches!(encode_err, Err(TilerError::BadRequest(_))),
             "expected BadRequest for untaggable CRS, got {encode_err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://sf.tif", make_sf_wgs84_cog_bytes());
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://sf.tif").await.unwrap();
+        let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::Geographic, 8, 8)
+            .unwrap();
+
+        let dem_plan = RenderPlan::new(
+            RenderStyle::Dem {
+                band_1based: 1,
+                algorithm: cogzilla_kernel::DemAlgorithm::Hillshade {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                },
+                rescale: (0.0, 255.0),
+                colormap: ColormapName::Grayscale,
+                math: None,
+            },
+            TilerOutputFormat::Raster(OutputFormat::Png),
+        );
+
+        let err = render_via_read(&reader, &geobox, &dem_plan).await;
+        assert!(
+            matches!(err, Err(TilerError::NotImplemented(_))),
+            "expected NotImplemented from render_via_read for Dem style, got {err:?}"
+        );
+
+        let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
+        let encode_err = encode_raster_buffer(&buf, &dem_plan);
+        assert!(
+            matches!(encode_err, Err(TilerError::NotImplemented(_))),
+            "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
         );
     }
 }
