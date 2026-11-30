@@ -93,7 +93,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         None => None,
         Some(e) => match parse_ext_format(e, pq.webp_quality, pq.jpeg_quality) {
             Ok(f) => Some(f),
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         },
     };
     if matches!(format, Some((OutputFormat::RawF32, _))) {

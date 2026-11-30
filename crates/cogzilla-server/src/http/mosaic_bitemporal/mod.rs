@@ -130,7 +130,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     }
     let windows = match parse_window_specs(pq) {
         Ok(w) => w,
-        Err(e) => return to_http_response(engine, Err(e.into()), if_none_match),
+        Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
     let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
         return to_http_response(engine, Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))), if_none_match);
@@ -147,7 +147,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     } else {
         match bbox_to_wgs84(buf_bbox, Some(&dst_crs)) {
             Ok(wgs) => wgs84_bbox_to_3857(wgs),
-            Err(e) => return to_http_response(engine, Err(e.into()), if_none_match),
+            Err(e) => return to_http_response(engine, Err(e), if_none_match),
         }
     };
     let grid = SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857);

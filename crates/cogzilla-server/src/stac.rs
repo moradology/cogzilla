@@ -252,14 +252,6 @@ pub(crate) fn inspect_temporal_window_expr(expr: &str, n_epochs: usize) -> Resul
     cogzilla_tiler::stac::inspect_temporal_window_expr(expr, n_epochs).map_err(Into::into)
 }
 
-pub(crate) fn rewrite_temporal_window_expr(
-    expr: &str,
-    window_bands: &[usize],
-    asset_names: Option<&[String]>,
-) -> Result<(String, EpochFootprintMode, Vec<usize>), EngineError> {
-    cogzilla_tiler::stac::rewrite_temporal_window_expr(expr, window_bands, asset_names).map_err(Into::into)
-}
-
 pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, EngineError> {
     cogzilla_tiler::stac::get_colormap_json(id).map_err(Into::into)
 }

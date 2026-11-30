@@ -400,7 +400,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
 
         let windows = match build_window_scenes(&plans, &per_win_items, &asset_names, false) {
             Ok(w) => w,
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         };
         let (out_vals, names, descs, used_assets) = match composite_windows_point(
             &ctx.engine.tiler,
@@ -693,7 +693,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
         let (fmt, ct) = match parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality) {
             Ok(v) => v,
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         };
         let (plans, expr_raw, mode, referenced_epochs, asset_names, query) =
             match resolve_pg_windows(pg, rec, &pq, pairs).await {
@@ -712,7 +712,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         } else {
             match reproject_wgs84_bounds(raw_bbox, &dst_crs) {
                 Ok(b) => b,
-                Err(e) => return engine_error(&e.into()),
+                Err(e) => return engine_error(&e),
             }
         };
         let grid = part_grid(size, raw_bbox);
@@ -773,7 +773,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         .await
         {
             Ok(v) => v,
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         };
         let eff_fmt = if ct == crate::http::GEOTIFF_CONTENT_TYPE {
             OutputFormat::RawF32
@@ -784,7 +784,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq,
         ) {
             Ok(v) => v,
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         };
         let mut resp = placed(
             crate::http::plain_resp(StatusCode::OK, bytes, ct),
@@ -826,7 +826,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         }
         let stats_opts = match build_stats_options(&pq, false) {
             Ok(so) => so,
-            Err(e) => return engine_error(&e.into()),
+            Err(e) => return engine_error(&e),
         };
         let (features, single) = match super::parse_feature_or_fc(body.map(Bytes::as_ref)) {
             Ok(v) => v,
@@ -890,7 +890,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             .await
             {
                 Ok(v) => v,
-                Err(e) => return engine_error(&e.into()),
+                Err(e) => return engine_error(&e),
             };
             let n_px = (out_w as usize).saturating_mul(out_h as usize);
             let keys: Vec<String> = (0..selected.bands).map(|b| format!("b{}", b + 1)).collect();
