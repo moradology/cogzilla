@@ -210,7 +210,7 @@ where
                 f: ymax,
             };
             let gbox = GeoBox::new(target_crs.clone(), affine, cfg.patch_size, cfg.patch_size)?;
-            let patch_wgs = geobox_wgs84_bbox(&gbox)?;
+            let patch_wgs = gbox.bounds_wgs84();
 
             // Filter by AOI polygon bboxes when AOI was supplied.
             if !aoi_bboxes.is_empty() && !aoi_bboxes.iter().any(|&ab| bboxes_intersect(ab, patch_wgs)) {
@@ -517,34 +517,6 @@ fn bbox_to_wgs84(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
     let mut ymax = f64::NEG_INFINITY;
     for (x, y) in pts {
         let (lon, lat) = crs.to_lonlat_deg(x, y);
-        xmin = xmin.min(lon);
-        ymin = ymin.min(lat);
-        xmax = xmax.max(lon);
-        ymax = ymax.max(lat);
-    }
-    Ok([xmin, ymin, xmax, ymax])
-}
-
-fn geobox_wgs84_bbox(gbox: &GeoBox) -> Result<[f64; 4], MlError> {
-    let a = gbox.affine;
-    let w = f64::from(gbox.width);
-    let h = f64::from(gbox.height);
-    let corners = [
-        (a.c, a.f),
-        (a.a * w + a.c, a.d * w + a.f),
-        (a.b * h + a.c, a.e * h + a.f),
-        (a.a * w + a.b * h + a.c, a.d * w + a.e * h + a.f),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (x, y) in corners {
-        let (lon, lat) = if gbox.crs.is_geographic() {
-            (x, y)
-        } else {
-            gbox.crs.to_lonlat_deg(x, y)
-        };
         xmin = xmin.min(lon);
         ymin = ymin.min(lat);
         xmax = xmax.max(lon);
