@@ -164,6 +164,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
         let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
         let wgs84_bounds = wgs84_bounds_for_geo(&geo, width, height);
+        let caps = opts.caps.unwrap_or_else(ZarrCaps::from_env);
 
         let asset = Arc::new(OpenedZarrAsset {
             store: adapter,
@@ -181,6 +182,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             dtype: sel_var.meta.dtype,
             geo,
             wgs84_bounds,
+            caps,
         });
 
         Ok(Arc::new(Self {
@@ -411,7 +413,6 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let caps = ZarrCaps::from_env();
         let nodata_f32 = opts.nodata_override.map(|v| v as f32);
         let wb = read_zarr_window(
             &self.asset.store,
@@ -423,7 +424,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             built.wx1,
             built.wy1,
             16,
-            &caps,
+            &self.asset.caps,
             nodata_f32,
             opts.unscale,
             self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
@@ -1154,6 +1155,70 @@ mod tests {
             (bidx_vals[0] - 20.0).abs() < 1e-3,
             "expected slice t=1 value 20.0, got {}",
             bidx_vals[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn zarr_open_opts_custom_caps_honoured_on_opened_asset() {
+        let mem = MemoryByteStore::new();
+        insert_3d_time_store(&mem, "mem://caps.zarr");
+        let caches = Arc::new(ZarrCaches::new());
+
+        let custom_caps = ZarrCaps {
+            max_chunks_per_request: 7,
+            max_decoded_window_bytes: 1,
+            max_curvilinear_coord_bytes: 1234,
+            max_timeseries_chunks: 9,
+        };
+        let opts = ZarrOpenOpts {
+            sel: vec!["time=100".into()],
+            caps: Some(custom_caps),
+            ..ZarrOpenOpts::default()
+        };
+
+        let reader =
+            ZarrReader::open(&mem, &caches, None, None, "mem://caps.zarr", Some("temp"), None, &opts)
+                .await
+                .expect("open zarr with custom caps");
+
+        assert_eq!(reader.asset.caps.max_chunks_per_request, 7);
+        assert_eq!(reader.asset.caps.max_decoded_window_bytes, 1);
+        assert_eq!(reader.asset.caps.max_curvilinear_coord_bytes, 1234);
+        assert_eq!(reader.asset.caps.max_timeseries_chunks, 9);
+
+        // Reads through both `sample_zarr_plane` and `ZarrReader::read` must enforce the
+        // asset-stored caps rather than re-reading defaults from env vars.
+        let plane_err = super::super::asset::sample_zarr_plane(
+            &reader.asset,
+            [0.0, 0.0, 4.0, 4.0],
+            &CrsModel::Geographic,
+            4,
+            4,
+            None,
+            ResampleMode::Nearest,
+            None,
+            true,
+            false,
+        )
+        .await;
+        assert!(
+            plane_err.is_err(),
+            "expected sample_zarr_plane to fail against custom max_decoded_window_bytes=1"
+        );
+
+        let point_err = super::super::asset::query_zarr_point_value(
+            &reader.asset,
+            0.5,
+            3.5,
+            0.5,
+            3.5,
+            true,
+            None,
+        )
+        .await;
+        assert!(
+            point_err.is_err(),
+            "expected query_zarr_point_value to fail against custom max_decoded_window_bytes=1"
         );
     }
 }

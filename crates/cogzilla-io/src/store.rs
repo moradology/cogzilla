@@ -151,6 +151,12 @@ use crate::limiter::AimdLimiter;
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+/// Maximum cumulative bytes fetched during incremental TIFF header/IFD discovery
+/// (`open_cog_with_store` and `CogStore` remote open).
+pub const MAX_HEADER_DISCOVERY_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum incremental range-fetch iterations permitted during TIFF header/IFD discovery
+/// (`open_cog_with_store` and `CogStore` remote open).
+pub const MAX_HEADER_DISCOVERY_ITERS: u32 = 64;
 /// Per-request source block and byte caps enforced by both `CogStore` and generic `ByteStore`
 /// pipelines so a hostile overview-less TIFF cannot force unbounded block decodes or transfers.
 const MAX_BLOCKS_PER_REQUEST: usize = 512;
@@ -746,8 +752,6 @@ pub async fn open_cog_with_store<S: ByteStore>(
     uri: &str,
     id: u64,
 ) -> Result<OpenedCog, IoError> {
-    const MAX_HEADER_FETCH_BYTES: u64 = 32 * 1024 * 1024;
-    const MAX_HEADER_FETCH_ITERS: u32 = 64;
     const MIN_SEEK_WINDOW: u64 = 32 * 1024;
 
     let first_resp = store.get_range(uri, 0, INITIAL_HEADER_FETCH_BYTES).await?;
@@ -770,13 +774,13 @@ pub async fn open_cog_with_store<S: ByteStore>(
             Ok(idx) => break idx,
             Err(TiffError::NeedRange { offset, end }) => {
                 let needed_len = end.saturating_sub(offset);
-                if needed_len > MAX_HEADER_FETCH_BYTES {
+                if needed_len > MAX_HEADER_DISCOVERY_BYTES {
                     return Err(IoError::Tiff(TiffError::Corrupt(
                         "TIFF header/IFD exceeds 32 MiB limit",
                     )));
                 }
                 header_fetches += 1;
-                if header_fetches > MAX_HEADER_FETCH_ITERS {
+                if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
                     return Err(IoError::Tiff(TiffError::Corrupt(
                         "TIFF header required too many incremental range fetches",
                     )));
@@ -798,7 +802,7 @@ pub async fn open_cog_with_store<S: ByteStore>(
                     (offset, want_end)
                 };
                 let fetch_len = fetch_end.saturating_sub(fetch_start);
-                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_FETCH_BYTES {
+                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_DISCOVERY_BYTES {
                     return Err(IoError::Tiff(TiffError::Corrupt(
                         "TIFF header/IFD exceeds 32 MiB limit",
                     )));
@@ -2052,8 +2056,6 @@ impl CogStore {
                         // array lies further in the file (e.g. non-COG GeoTIFFs with trailing IFDs),
                         // jump directly to its offset with a bounded range request instead of
                         // downloading the intervening pixel data.
-                        const MAX_HEADER_FETCH_BYTES: u64 = 32 * 1024 * 1024;
-                        const MAX_HEADER_FETCH_ITERS: u32 = 64;
                         const MIN_SEEK_WINDOW: u64 = 32 * 1024;
                         let first_resp = source
                             .fetch_range_with_meta(0, INITIAL_HEADER_FETCH_BYTES, None)
@@ -2071,13 +2073,13 @@ impl CogStore {
                                 Ok(idx) => break idx,
                                 Err(TiffError::NeedRange { offset, end }) => {
                                     let needed_len = end.saturating_sub(offset);
-                                    if needed_len > MAX_HEADER_FETCH_BYTES {
+                                    if needed_len > MAX_HEADER_DISCOVERY_BYTES {
                                         return Err(IoError::Tiff(TiffError::Corrupt(
                                             "TIFF header/IFD exceeds 32 MiB limit",
                                         )));
                                     }
                                     header_fetches += 1;
-                                    if header_fetches > MAX_HEADER_FETCH_ITERS {
+                                    if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
                                         return Err(IoError::Tiff(TiffError::Corrupt(
                                             "TIFF header required too many incremental range fetches",
                                         )));
@@ -2106,7 +2108,7 @@ impl CogStore {
                                     };
                                     let fetch_len = fetch_end.saturating_sub(fetch_start);
                                     if total_fetched.saturating_add(fetch_len)
-                                        > MAX_HEADER_FETCH_BYTES
+                                        > MAX_HEADER_DISCOVERY_BYTES
                                     {
                                         return Err(IoError::Tiff(TiffError::Corrupt(
                                             "TIFF header/IFD exceeds 32 MiB limit",

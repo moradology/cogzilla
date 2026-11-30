@@ -49,6 +49,9 @@ pub struct ZarrOpenOpts {
     pub cube_vars_hint: Option<Vec<String>>,
     pub require_pinned: bool,
     pub default_multiscale: bool,
+    /// Optional Zarr read safety caps resolved once when opening the asset.
+    /// When `None`, [`ZarrCaps::from_env`] is read once at open time.
+    pub caps: Option<ZarrCaps>,
 }
 
 impl Default for ZarrOpenOpts {
@@ -64,6 +67,7 @@ impl Default for ZarrOpenOpts {
             cube_vars_hint: None,
             require_pinned: false,
             default_multiscale: false,
+            caps: None,
         }
     }
 }
@@ -126,6 +130,7 @@ pub struct OpenedZarrAsset<S: ByteStore> {
     pub dtype: SampleType,
     pub geo: Arc<ZarrGeo>,
     pub wgs84_bounds: [f64; 4],
+    pub caps: ZarrCaps,
 }
 
 impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
@@ -138,6 +143,7 @@ impl<S: ByteStore> std::fmt::Debug for OpenedZarrAsset<S> {
             .field("variable", &self.variable)
             .field("dtype", &self.dtype)
             .field("wgs84_bounds", &self.wgs84_bounds)
+            .field("caps", &self.caps)
             .finish_non_exhaustive()
     }
 }
@@ -265,6 +271,7 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
         dtype: sel_var.meta.dtype,
         geo,
         wgs84_bounds,
+        caps: ZarrCaps::from_env(),
     }))
 }
 
@@ -356,7 +363,6 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     };
     let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
-    let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
         &z.store,
         &z.store_prefix,
@@ -368,7 +374,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
         wx1,
         wy1,
         16,
-        &caps,
+        &z.caps,
     )
     .await
     .map_err(zarr_err_to_tiler_err)?;
@@ -430,7 +436,6 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         )));
     }
 
-    let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
         &z.store,
         &z.store_prefix,
@@ -442,7 +447,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         (col as u32) + 1,
         (row as u32) + 1,
         1,
-        &caps,
+        &z.caps,
     )
     .await
     .map_err(zarr_err_to_tiler_err)?;
@@ -541,7 +546,6 @@ async fn read_asset_window<S: ZarrByteStore>(
     x1: u32,
     y1: u32,
 ) -> Result<cogzilla_zarr::ZarrWindowBlocks, TilerError> {
-    let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
         &z.store,
         &z.store_prefix,
@@ -553,7 +557,7 @@ async fn read_asset_window<S: ZarrByteStore>(
         x1,
         y1,
         16,
-        &caps,
+        &z.caps,
     )
     .await
     .map_err(zarr_err_to_tiler_err)?;
