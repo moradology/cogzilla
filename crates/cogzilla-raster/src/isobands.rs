@@ -54,11 +54,13 @@ struct DirSeg {
 ///
 /// `breaks` should be strictly increasing finite thresholds. Returns one [`IsobandLevel`] per
 /// non-empty band `[lo, hi)`, with exterior rings and nested holes cleanly grouped.
+/// Passing `max_vertices == 0` disables the vertex cap (unlimited).
 pub fn march_isobands(
     grid: &ContourGrid,
     breaks: &[f64],
     max_vertices: usize,
 ) -> Result<Vec<IsobandLevel>, String> {
+    grid.validate_backing_slice(2)?;
     if breaks.len() < 2 {
         return Ok(Vec::new());
     }

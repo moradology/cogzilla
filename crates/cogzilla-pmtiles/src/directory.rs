@@ -1,7 +1,7 @@
 //! PMTiles v3 varint-encoded directory parser, binary lookup, and bounded decompression.
 
 use crate::PmTilesError;
-use crate::header::Compression;
+use crate::header::{Compression, PmTilesHeader};
 
 /// Hard cap on decompressed directory payload size (16 MiB).
 pub const MAX_DECOMPRESSED_DIR_BYTES: usize = 16 * 1024 * 1024;
@@ -29,6 +29,21 @@ pub enum DirLookup {
     Missing,
 }
 
+/// Resolved archive-relative byte range (`start..end`) for one step of a PMTiles v3 tile lookup.
+///
+/// Unlike [`DirLookup`], whose offsets are relative to either `tile_data_offset` or
+/// `leaf_dirs_offset`, every range here is an absolute archive byte range ready for an HTTP
+/// `Range` request or slice index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileLookupStep {
+    /// Tile payload lives at `start..end` (`header.tile_data_offset + entry.offset`).
+    Tile { start: u64, end: u64 },
+    /// Leaf directory payload lives at `start..end` (`header.leaf_dirs_offset + entry.offset`).
+    Leaf { start: u64, end: u64 },
+    /// Tile is not present in the archive (or has zero length).
+    Missing,
+}
+
 #[inline]
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, PmTilesError> {
     cogzilla_codec::decode_varint_u64(buf, pos).map_err(|e| match e {
@@ -53,7 +68,8 @@ pub fn decompress_pmtiles_bytes(
     compression: Compression,
     max_out_bytes: usize,
 ) -> Result<Vec<u8>, PmTilesError> {
-    match compression {
+    let comp = compression.normalize();
+    match comp {
         Compression::None => {
             if src.len() > max_out_bytes {
                 return Err(PmTilesError::SizeCapExceeded {
@@ -70,7 +86,7 @@ pub fn decompress_pmtiles_bytes(
         Compression::Zstd => cogzilla_codec::decompress_zstd_limited(src, max_out_bytes)
             .map_err(|e| PmTilesError::Decompress(e.to_string())),
         Compression::Unknown | Compression::Other(_) => {
-            Err(PmTilesError::UnsupportedCompression(compression))
+            Err(PmTilesError::UnsupportedCompression(comp))
         }
     }
 }
@@ -80,7 +96,8 @@ pub fn compress_pmtiles_bytes(
     src: &[u8],
     compression: Compression,
 ) -> Result<Vec<u8>, PmTilesError> {
-    match compression {
+    let comp = compression.normalize();
+    match comp {
         Compression::None => Ok(src.to_vec()),
         Compression::Gzip => {
             cogzilla_codec::compress_gzip(src).map_err(PmTilesError::Decompress)
@@ -92,7 +109,7 @@ pub fn compress_pmtiles_bytes(
             cogzilla_codec::compress_zstd(src, 3).map_err(PmTilesError::Decompress)
         }
         Compression::Unknown | Compression::Other(_) => {
-            Err(PmTilesError::UnsupportedCompression(compression))
+            Err(PmTilesError::UnsupportedCompression(comp))
         }
     }
 }
@@ -244,4 +261,94 @@ pub fn lookup_entry(entries: &[DirEntry], tile_id: u64) -> DirLookup {
     } else {
         DirLookup::Missing
     }
+}
+
+/// Resolve a relative [`DirLookup`] result against `header` into an absolute archive byte range
+/// (`tile_data_offset + offset` for tiles vs `leaf_dirs_offset + offset` for leaf directories).
+///
+/// Rejects `u64` offset overflows and (when the corresponding header section length is non-zero)
+/// ranges that extend past the declared section bounds.
+pub fn resolve_dir_lookup(
+    header: &PmTilesHeader,
+    lookup: DirLookup,
+) -> Result<TileLookupStep, PmTilesError> {
+    match lookup {
+        DirLookup::Missing => Ok(TileLookupStep::Missing),
+        DirLookup::Tile { offset, length } => {
+            if length == 0 {
+                return Ok(TileLookupStep::Missing);
+            }
+            let rel_end = offset.checked_add(length).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("tile entry offset + length overflow".into())
+            })?;
+            if header.tile_data_bytes > 0 && rel_end > header.tile_data_bytes {
+                return Err(PmTilesError::InvalidDirectory(format!(
+                    "tile entry range {offset}..{rel_end} exceeds tile_data_bytes ({})",
+                    header.tile_data_bytes
+                )));
+            }
+            let start = header.tile_data_offset.checked_add(offset).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("tile_data_offset + entry.offset overflow".into())
+            })?;
+            let end = start.checked_add(length).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("tile byte range end overflow".into())
+            })?;
+            Ok(TileLookupStep::Tile { start, end })
+        }
+        DirLookup::Leaf { offset, length } => {
+            if length == 0 {
+                return Err(PmTilesError::InvalidDirectory(
+                    "leaf directory entry has zero length".into(),
+                ));
+            }
+            let rel_end = offset.checked_add(length).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("leaf entry offset + length overflow".into())
+            })?;
+            if header.leaf_dirs_bytes > 0 && rel_end > header.leaf_dirs_bytes {
+                return Err(PmTilesError::InvalidDirectory(format!(
+                    "leaf entry range {offset}..{rel_end} exceeds leaf_dirs_bytes ({})",
+                    header.leaf_dirs_bytes
+                )));
+            }
+            let start = header.leaf_dirs_offset.checked_add(offset).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("leaf_dirs_offset + entry.offset overflow".into())
+            })?;
+            let end = start.checked_add(length).ok_or_else(|| {
+                PmTilesError::InvalidDirectory("leaf byte range end overflow".into())
+            })?;
+            Ok(TileLookupStep::Leaf { start, end })
+        }
+    }
+}
+
+/// Compute the exact absolute archive byte range for a single [`DirEntry`] using `header`'s
+/// `tile_data_offset` (when `run_length > 0`) or `leaf_dirs_offset` (when `run_length == 0`).
+pub fn lookup_entry_byte_range(
+    header: &PmTilesHeader,
+    entry: &DirEntry,
+) -> Result<TileLookupStep, PmTilesError> {
+    let lookup = if entry.run_length == 0 {
+        DirLookup::Leaf {
+            offset: entry.offset,
+            length: entry.length,
+        }
+    } else if entry.length == 0 {
+        DirLookup::Missing
+    } else {
+        DirLookup::Tile {
+            offset: entry.offset,
+            length: entry.length,
+        }
+    };
+    resolve_dir_lookup(header, lookup)
+}
+
+/// Binary-search `entries` for `tile_id` and immediately resolve the resulting relative offset
+/// against `header` into an absolute archive byte range [`TileLookupStep`].
+pub fn lookup_tile_step(
+    header: &PmTilesHeader,
+    entries: &[DirEntry],
+    tile_id: u64,
+) -> Result<TileLookupStep, PmTilesError> {
+    resolve_dir_lookup(header, lookup_entry(entries, tile_id))
 }

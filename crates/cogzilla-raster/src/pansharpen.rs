@@ -84,13 +84,16 @@ pub struct PansharpenParams {
     pub hpm_ratio: f32,
 }
 
+/// Default MS-to-PAN GSD ratio used by [`PansharpenMethod::Hpm`].
+pub const DEFAULT_HPM_RATIO: f32 = 2.0;
+
 impl Default for PansharpenParams {
     fn default() -> Self {
         Self {
             method: PansharpenMethod::Brovey,
             weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0],
             has_nir: false,
-            hpm_ratio: 0.0,
+            hpm_ratio: DEFAULT_HPM_RATIO,
         }
     }
 }
@@ -135,14 +138,17 @@ impl PansharpenParams {
             method,
             weights: w,
             has_nir,
-            hpm_ratio: 0.0,
+            hpm_ratio: DEFAULT_HPM_RATIO,
         })
     }
 
     /// Override the MS-to-PAN GSD ratio (`1.0..=32.0`) used by [`PansharpenMethod::Hpm`].
+    ///
+    /// Any positive finite ratio is accepted and clamped to `1.0..=32.0`; non-positive or
+    /// non-finite values are ignored.
     #[inline]
     pub fn with_hpm_ratio(mut self, ratio: f32) -> Self {
-        if ratio.is_finite() && ratio >= 1.0 {
+        if ratio.is_finite() && ratio > 0.0 {
             self.hpm_ratio = ratio.clamp(1.0, 32.0);
         }
         self
@@ -172,5 +178,35 @@ impl PansharpenParams {
     #[inline]
     pub fn hpm_halo(self) -> usize {
         self.hpm_radius()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_weights_initializes_default_hpm_ratio_and_with_hpm_ratio_applies_positive_values() {
+        let p = PansharpenParams::from_weights(PansharpenMethod::Hpm, None, false).unwrap();
+        assert_eq!(p.hpm_ratio, 2.0);
+        assert_eq!(p.hpm_radius(), 1);
+        assert_eq!(PansharpenParams::default().hpm_ratio, 2.0);
+
+        // Positive finite ratios < 1.0 are applied and clamped to 1.0 instead of ignored.
+        let p_half = p.with_hpm_ratio(0.5);
+        assert_eq!(p_half.hpm_ratio, 1.0);
+        assert_eq!(p_half.hpm_radius(), 1);
+
+        // Standard ratios in 1.0..=32.0 are preserved; ratios > 32.0 clamp to 32.0.
+        let p4 = p.with_hpm_ratio(4.0);
+        assert_eq!(p4.hpm_ratio, 4.0);
+        assert_eq!(p4.hpm_radius(), 2);
+        assert_eq!(p.with_hpm_ratio(100.0).hpm_ratio, 32.0);
+
+        // Non-positive and non-finite ratios are ignored (preserving existing value).
+        assert_eq!(p4.with_hpm_ratio(0.0).hpm_ratio, 4.0);
+        assert_eq!(p4.with_hpm_ratio(-2.0).hpm_ratio, 4.0);
+        assert_eq!(p4.with_hpm_ratio(f32::NAN).hpm_ratio, 4.0);
+        assert_eq!(p4.with_hpm_ratio(f32::INFINITY).hpm_ratio, 4.0);
     }
 }

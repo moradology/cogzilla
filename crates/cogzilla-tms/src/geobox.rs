@@ -3,6 +3,12 @@ use cogzilla_raster::Affine2D;
 
 use crate::{TmsDef, TmsError, auto_utm_epsg};
 
+/// Default maximum pixel dimension per axis allowed by [`GeoBox::from_bbox_resolution`].
+///
+/// Prevents accidentally constructing multi-billion-pixel `GeoBox`es from mismatched CRS units
+/// or typo'd resolutions (call [`GeoBox::from_bbox_resolution_capped`] to override).
+pub const DEFAULT_MAX_GEOBOX_DIM: u32 = 65_536;
+
 /// Canonical TMS-independent target raster grid geometry: `(crs, affine, width, height)`.
 ///
 /// `affine` maps pixel coordinates `(col, row)` — where `(0, 0)` is the upper-left corner of
@@ -220,7 +226,8 @@ impl GeoBox {
     }
 
     /// Construct a north-up `GeoBox` covering `bbox = [min_x, min_y, max_x, max_y]` in `crs`
-    /// at pixel resolution `(res_x, res_y)`.
+    /// at pixel resolution `(res_x, res_y)`, rejecting dimensions exceeding
+    /// [`DEFAULT_MAX_GEOBOX_DIM`] (`65_536`) per axis.
     ///
     /// When `snap_origin` is `true`, aligns the upper-left corner to integer multiples of
     /// `(res_x, res_y)` so adjacent `GeoBox`es share an exact pixel grid.
@@ -231,6 +238,34 @@ impl GeoBox {
         res_y: f64,
         snap_origin: bool,
     ) -> Result<Self, TmsError> {
+        Self::from_bbox_resolution_capped(
+            bbox,
+            crs,
+            res_x,
+            res_y,
+            snap_origin,
+            DEFAULT_MAX_GEOBOX_DIM,
+        )
+    }
+
+    /// Construct a north-up `GeoBox` covering `bbox = [min_x, min_y, max_x, max_y]` in `crs`
+    /// at pixel resolution `(res_x, res_y)` with an explicit per-axis `max_dim` cap.
+    ///
+    /// Rejects non-finite or non-positive resolution, `max_dim == 0`, and computed dimensions
+    /// exceeding `max_dim` on either axis.
+    pub fn from_bbox_resolution_capped(
+        bbox: [f64; 4],
+        crs: CrsModel,
+        res_x: f64,
+        res_y: f64,
+        snap_origin: bool,
+        max_dim: u32,
+    ) -> Result<Self, TmsError> {
+        if max_dim == 0 {
+            return Err(TmsError::InvalidGeoBox(
+                "max_dim must be greater than zero".into(),
+            ));
+        }
         if !res_x.is_finite() || res_x <= 0.0 || !res_y.is_finite() || res_y <= 0.0 {
             return Err(TmsError::InvalidGeoBox(format!(
                 "resolution must be finite and positive (got {res_x}, {res_y})"
@@ -245,15 +280,20 @@ impl GeoBox {
         } else {
             (min_x, max_y)
         };
+        if !origin_x.is_finite() || !origin_y.is_finite() {
+            return Err(TmsError::InvalidGeoBox(format!(
+                "snapped origin is non-finite ({origin_x}, {origin_y})"
+            )));
+        }
         let w_f = ((max_x - origin_x) / res_x).ceil().max(1.0);
         let h_f = ((origin_y - min_y) / res_y).ceil().max(1.0);
         if !w_f.is_finite()
             || !h_f.is_finite()
-            || w_f > (u32::MAX as f64)
-            || h_f > (u32::MAX as f64)
+            || w_f > (max_dim as f64)
+            || h_f > (max_dim as f64)
         {
             return Err(TmsError::InvalidGeoBox(format!(
-                "computed dimensions exceed u32::MAX ({w_f}x{h_f})"
+                "computed dimensions exceed max_dim {max_dim} ({w_f}x{h_f})"
             )));
         }
         let width = w_f as u32;
@@ -617,7 +657,7 @@ mod tests {
         assert_eq!(col_offset, col_offset.round());
         assert_eq!(row_offset, row_offset.round());
 
-        // Overflow check
+        // Overflow / absurd dimension cap checks
         let huge = GeoBox::from_bbox_resolution(
             [0.0, 0.0, 1e12, 1e12],
             CrsModel::Epsg3857,
@@ -626,6 +666,43 @@ mod tests {
             false,
         );
         assert!(matches!(huge, Err(TmsError::InvalidGeoBox(_))));
+
+        // Exceeding DEFAULT_MAX_GEOBOX_DIM (65_536) is rejected by default...
+        let over_cap = GeoBox::from_bbox_resolution(
+            [0.0, 0.0, 70_000.0, 100.0],
+            crate::CrsModel::Epsg3857,
+            1.0,
+            1.0,
+            false,
+        );
+        assert!(matches!(over_cap, Err(TmsError::InvalidGeoBox(_))));
+
+        // ...while from_bbox_resolution_capped allows overriding the cap explicitly.
+        let allowed = GeoBox::from_bbox_resolution_capped(
+            [0.0, 0.0, 70_000.0, 100.0],
+            crate::CrsModel::Epsg3857,
+            1.0,
+            1.0,
+            false,
+            100_000,
+        )
+        .unwrap();
+        assert_eq!((allowed.width, allowed.height), (70_000, 100));
+        assert_eq!(allowed.affine, crate::Affine2D::from_gdal([0.0, 1.0, 0.0, 100.0, 0.0, -1.0]));
+
+        // Zero max_dim and non-positive / non-finite resolutions are rejected.
+        assert!(matches!(
+            GeoBox::from_bbox_resolution_capped([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, 1.0, 1.0, false, 0),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+        assert!(matches!(
+            GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, 0.0, 1.0, false),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
+        assert!(matches!(
+            GeoBox::from_bbox_resolution([0.0, 0.0, 10.0, 10.0], CrsModel::Epsg3857, f64::NAN, 1.0, false),
+            Err(TmsError::InvalidGeoBox(_))
+        ));
     }
 
     #[test]
