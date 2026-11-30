@@ -2066,6 +2066,7 @@ impl CogStore {
                 flight: my_flight.clone(),
                 done: false,
             };
+            let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
             let open_res: Result<Arc<OpenedCog>, IoError> = async {
                 let source = self.open_source_unchecked(uri)?;
@@ -2152,22 +2153,38 @@ impl CogStore {
             match open_res {
                 Ok(cog) => {
                     my_flight.set_outcome(Ok(cog.clone()));
-                    let prev = self.inner.datasets_by_uri.insert(
-                        uri.to_string(),
-                        OpenSlot::Ready {
-                            cog: cog.clone(),
-                            last_used: AtomicU64::new(self.uri_tick()),
-                        },
-                    );
-                    my_flight.notify.notify_waiters();
-                    if let Some(OpenSlot::InFlight(f)) = prev
-                        && !Arc::ptr_eq(&f, &my_flight)
-                    {
-                        f.set_outcome(Ok(cog.clone()));
-                        f.notify.notify_waiters();
-                    }
-                    if self.inner.datasets_by_uri.len() > self.max_open_uris() {
-                        self.inner.uri_budget.evict_to_budget(self);
+                    if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                        let prev = self.inner.datasets_by_uri.insert(
+                            uri.to_string(),
+                            OpenSlot::Ready {
+                                cog: cog.clone(),
+                                last_used: AtomicU64::new(self.uri_tick()),
+                            },
+                        );
+                        my_flight.notify.notify_waiters();
+                        if let Some(OpenSlot::InFlight(f)) = prev
+                            && !Arc::ptr_eq(&f, &my_flight)
+                        {
+                            f.set_outcome(Ok(cog.clone()));
+                            f.notify.notify_waiters();
+                        }
+                        if self.inner.datasets_by_uri.len() > self.max_open_uris() {
+                            self.inner.uri_budget.evict_to_budget(self);
+                        }
+                    } else {
+                        // `clear_open_uris()` or `invalidate_uri()` fired while this open was in
+                        // flight: wake any in-flight waiters with `cog`, remove our `InFlight`
+                        // slot, and do NOT insert the potentially stale `OpenedCog` into the cache.
+                        let removed = self.inner.datasets_by_uri.remove_if(uri, |_, v| {
+                            matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
+                        });
+                        my_flight.notify.notify_waiters();
+                        if let Some((_, OpenSlot::InFlight(f))) = removed
+                            && !Arc::ptr_eq(&f, &my_flight)
+                        {
+                            f.set_outcome(Ok(cog.clone()));
+                            f.notify.notify_waiters();
+                        }
                     }
                     return Ok(cog);
                 }
@@ -4732,5 +4749,81 @@ mod tests {
         assert!(az_dbg.contains("AzureConfig"));
         assert!(az_dbg.contains("has_access_key: true"));
         assert!(!az_dbg.contains("super-secret-az-key"));
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn clear_open_uris_during_inflight_open_does_not_poison_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tiff_bytes = Arc::new(build_sparse_tiled_tiff(256, 8, 1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_proceed = Arc::new(tokio::sync::Notify::new());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let srv_started = Arc::clone(&first_started);
+        let srv_proceed = Arc::clone(&first_proceed);
+        let srv_hits = Arc::clone(&hits);
+        let srv_bytes = Arc::clone(&tiff_bytes);
+
+        let server = tokio::spawn(async move {
+            for req_idx in 0..2usize {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await.unwrap();
+                let hit = srv_hits.fetch_add(1, Ordering::SeqCst);
+                if req_idx == 0 {
+                    srv_started.notify_one();
+                    srv_proceed.notified().await;
+                }
+                let etag = if hit == 0 { "\"v1\"" } else { "\"v2\"" };
+                let total = srv_bytes.len();
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\n\
+                     Content-Type: image/tiff\r\n\
+                     ETag: {etag}\r\n\
+                     Content-Range: bytes 0-{}/{total}\r\n\
+                     Content-Length: {total}\r\n\
+                     Connection: close\r\n\r\n",
+                    total - 1
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(&srv_bytes).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let store = Arc::new(CogStore::new(1024 * 1024));
+        let uri = format!("http://{addr}/scene.tif");
+
+        let s1 = Arc::clone(&store);
+        let u1 = uri.clone();
+        let h1 = tokio::spawn(async move { s1.open_uri(&u1).await.unwrap() });
+
+        first_started.notified().await;
+        // Clear open URIs while the first open is still in flight.
+        store.clear_open_uris();
+        first_proceed.notify_one();
+
+        let cog_v1 = h1.await.unwrap();
+        assert_eq!(
+            cog_v1.validator.as_ref().and_then(|v| v.etag.as_deref()),
+            Some("\"v1\"")
+        );
+
+        // Next open MUST miss the cache and re-fetch v2 rather than returning stale v1.
+        let cog_v2 = store.open_uri(&uri).await.unwrap();
+        assert_eq!(
+            cog_v2.validator.as_ref().and_then(|v| v.etag.as_deref()),
+            Some("\"v2\"")
+        );
+        assert_ne!(cog_v1.id, cog_v2.id);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        server.await.unwrap();
     }
 }

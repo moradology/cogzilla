@@ -33,6 +33,7 @@ use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numb
 use crate::http::query::ParsedQuery;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
 use crate::stats::{PolygonMask, extract_geojson_crs};
+use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 
 use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
@@ -250,21 +251,22 @@ async fn handle_temporal_tile(
         .collect();
     let cache_key = format!("pgstac_twin:{base}:{}?{}|[{}]", rest.join("/"), ctx.raw_query, temporal_window_cache_sig(&sig_entries));
     let auto_fmt = ext.is_empty() && pq.format_param.is_none();
-    let used_out = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let used_in = Arc::clone(&used_out);
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 
-    let cached = engine.tile_cache.get_or_render(cache_key, || async {
+    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
         let mut pq_fmt = pq_c.clone();
         (pq_fmt.expr_raw, pq_fmt.algorithm) = (None, None);
         let (treq, ct) = build_tile_request(Some(&engine), TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale, (!ext.is_empty()).then_some(ext), &pq_fmt, 1, SampleType::Float32, false, None)?;
         let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, tg.buf_bbox, &tg.dst_crs, tms_def.epsg, dim, dim, None).await?;
-        if let Ok(mut g) = used_in.lock() { *g = used; }
+        let mut extra_headers = Vec::new();
+        push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        encode_temporal_selected_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)
+        let (bytes, out_ct) = encode_temporal_selected_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)?;
+        Ok((bytes, out_ct, extra_headers))
     }).await;
 
+    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
     let mut resp = to_http_response_cached(ctx.engine, cached, ctx.if_none_match);
     if tms_def.id == "WebMercatorQuad" {
         attach_tile_geo_headers(&mut resp, tms, tg.z, tg.x, tg.y, scale, &pq);
@@ -273,8 +275,8 @@ async fn handle_temporal_tile(
     } else {
         resp = placed_as(resp, tg.buf_bbox, tms_def.epsg, None);
     }
-    if resp.status() == StatusCode::OK {
-        attach_x_assets(&mut resp, &used_out.lock().map(|g| g.clone()).unwrap_or_default());
+    if let Some(extra) = extra_headers {
+        attach_cached_headers(&mut resp, &extra);
     }
     Ok(resp)
 }

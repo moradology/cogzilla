@@ -11,7 +11,7 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
-use crate::http::array_resolve::{array_asked, attach_x_assets, attach_x_failed_assets, finalize_image_output, mosaic_array_in_its_type};
+use crate::http::array_resolve::{array_asked, finalize_image_output, mosaic_array_in_its_type};
 use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png};
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::render_mosaic_scenes_bbox_composite;
@@ -23,7 +23,8 @@ use crate::http::request_helpers::{open_first_mosaic_cog, read_limited_body, web
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
-use hyper::{Request, StatusCode};
+use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+use hyper::Request;
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
     build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
@@ -76,9 +77,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         }
     } else { engine.sync_tile_cache_epoch(); }
 
-    let failed_assets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let failed_inner = Arc::clone(&failed_assets);
-    let cached = engine.tile_cache.get_or_render(format!("{path}?{raw_query}"), || async {
+    let cached = engine.tile_cache.get_or_render_with_headers(format!("{path}?{raw_query}"), || async {
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
         let (db, st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
         let (mut treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, pq, db, st, false, Some(&first_cog))?;
@@ -96,18 +95,20 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let (out_dim, buf_bbox) = ((ts as f32 + 2.0 * pq.buffer).round() as u32, web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts));
         let mut failed = Vec::new();
         let b = render_mosaic_tile_styled(engine, &pq.urls, treq, pq, first_cog.index.color_map.is_some(), &mut failed).await?;
-        if !failed.is_empty() { *failed_inner.lock().unwrap_or_else(|e| e.into_inner()) = failed; }
+        let mut extra_headers = Vec::new();
+        push_redacted_asset_header(&mut extra_headers, "x-failed-assets", &failed);
+        let ok_assets: Vec<String> = pq.urls.iter().filter(|a| !failed.contains(a)).cloned().collect();
+        push_redacted_asset_header(&mut extra_headers, "x-assets", &ok_assets);
         let (data, out_ct) = finalize_image_output(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options());
-        Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, data).await, out_ct))
+        Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, data).await, out_ct, extra_headers))
     }).await;
 
+    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    let failed = failed_assets.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    attach_x_failed_assets(&mut resp, &failed);
-    attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
-    if resp.status() == StatusCode::OK {
-        attach_x_assets(&mut resp, &pq.urls.iter().filter(|a| !failed.contains(a)).cloned().collect::<Vec<_>>());
+    if let Some(extra) = extra_headers {
+        attach_cached_headers(&mut resp, &extra);
     }
+    attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
     resp
 }
 

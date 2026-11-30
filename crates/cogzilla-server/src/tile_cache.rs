@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{ByteBudget, EvictTarget};
 use dashmap::DashMap;
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::Notify;
 
 use crate::engine::EngineError;
@@ -41,11 +41,42 @@ pub fn compute_tile_etag(key: Option<&str>, bytes: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&s).expect("valid ASCII ETag")
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CachedTile {
     pub bytes: Bytes,
     pub content_type: &'static str,
     pub etag: Option<HeaderValue>,
+    /// Extra response metadata headers (e.g. `x-assets`, `x-failed-assets`) cached alongside
+    /// the encoded tile so singleflight waiters and warm cache hits receive identical headers.
+    pub extra_headers: Arc<[(HeaderName, HeaderValue)]>,
+}
+
+/// Format a redacted JSON asset list header (`x-assets` / `x-failed-assets`) and append it
+/// to `headers` if non-empty.
+pub fn push_redacted_asset_header(
+    headers: &mut Vec<(HeaderName, HeaderValue)>,
+    name: &'static str,
+    items: &[String],
+) {
+    if let Some(j) = cogzilla_tiler::server_core::array_resolve::format_redacted_asset_header(items)
+        && let Ok(hv) = HeaderValue::from_str(&j)
+    {
+        headers.push((HeaderName::from_static(name), hv));
+    }
+}
+
+/// Attach cached extra response headers (e.g. `x-assets`, `x-failed-assets`) onto a `2xx`
+/// HTTP response.
+pub fn attach_cached_headers<B>(
+    resp: &mut hyper::Response<B>,
+    extra: &[(HeaderName, HeaderValue)],
+) {
+    if resp.status().is_success() {
+        let map = resp.headers_mut();
+        for (name, value) in extra {
+            map.insert(name.clone(), value.clone());
+        }
+    }
 }
 
 struct ReadyEntry {
@@ -149,7 +180,12 @@ impl TileCache {
         if self.budget.max_bytes() == 0 {
             return;
         }
-        let byte_len = tile.bytes.len() + key.len() + 64;
+        let headers_bytes: usize = tile
+            .extra_headers
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.len() + 16)
+            .sum();
+        let byte_len = tile.bytes.len() + key.len() + headers_bytes + 64;
         if (byte_len as u64) > self.budget.max_bytes() {
             return;
         }
@@ -200,6 +236,7 @@ impl TileCache {
             bytes,
             content_type,
             etag: None,
+            extra_headers: Arc::from([]),
         };
         self.insert_ready(Arc::from(key), tile);
     }
@@ -214,9 +251,28 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_with_etag(key, || async move {
+        self.get_or_render_full(key, || async move {
             let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None))
+            Ok((bytes, ct, None, Vec::new()))
+        })
+        .await
+    }
+
+    /// Like [`Self::get_or_render`], but lets `render_fn` return extra response headers
+    /// (e.g. `x-assets`, `x-failed-assets`) that are cached and broadcast to all singleflight
+    /// waiters and warm cache hits.
+    pub async fn get_or_render_with_headers<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str, Vec<(HeaderName, HeaderValue)>), EngineError>>,
+    {
+        self.get_or_render_full(key, || async move {
+            let (bytes, ct, headers) = render_fn().await?;
+            Ok((bytes, ct, None, headers))
         })
         .await
     }
@@ -232,6 +288,27 @@ impl TileCache {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+    {
+        self.get_or_render_full(key, || async move {
+            let (bytes, ct, etag_extra) = render_fn().await?;
+            Ok((bytes, ct, etag_extra, Vec::new()))
+        })
+        .await
+    }
+
+    async fn get_or_render_full<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = Result<
+                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                EngineError,
+            >,
+        >,
     {
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
         if self.max_bytes() > 0
@@ -276,7 +353,7 @@ impl TileCache {
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                         let f = render_opt.take().expect("render_fn called once");
                         return match f().await {
-                            Ok((bytes, content_type, etag_extra)) => {
+                            Ok((bytes, content_type, etag_extra, extra_headers)) => {
                                 let etag = is_binary_content_type(content_type).then(|| match etag_extra {
                                     Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
                                     None => compute_tile_etag(Some(&key), &bytes),
@@ -285,6 +362,7 @@ impl TileCache {
                                     bytes,
                                     content_type,
                                     etag,
+                                    extra_headers: Arc::from(extra_headers),
                                 };
                                 // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
                                 guard.complete(Ok(tile.clone()));
@@ -538,5 +616,59 @@ mod tests {
             herd.current_bytes(),
             herd_cap
         );
+    }
+
+    #[tokio::test]
+    async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
+        let cache = Arc::new(TileCache::new(64 * 1024));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut expected_headers = Vec::new();
+        push_redacted_asset_header(
+            &mut expected_headers,
+            "x-assets",
+            &["scene_a.tif".to_string(), "scene_b.tif".to_string()],
+        );
+        push_redacted_asset_header(
+            &mut expected_headers,
+            "x-failed-assets",
+            &["scene_bad.tif".to_string()],
+        );
+        assert_eq!(expected_headers.len(), 2);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = cache.clone();
+            let n = calls.clone();
+            let hdrs = expected_headers.clone();
+            handles.push(tokio::spawn(async move {
+                c.get_or_render_with_headers("mosaic_tile_k".into(), || async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Ok((Bytes::from_static(b"PNG_TILE"), "image/png", hdrs))
+                })
+                .await
+                .unwrap()
+            }));
+        }
+
+        for h in handles {
+            let tile = h.await.unwrap();
+            assert_eq!(tile.bytes.as_ref(), b"PNG_TILE");
+            assert_eq!(tile.content_type, "image/png");
+            assert_eq!(tile.extra_headers.as_ref(), expected_headers.as_slice());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.coalesced.load(Ordering::Relaxed), 7);
+
+        // Warm cache hit must return the exact same extra headers without re-running render_fn.
+        let warm = cache
+            .get_or_render_with_headers("mosaic_tile_k".into(), || async move {
+                panic!("warm hit must not invoke render_fn");
+            })
+            .await
+            .unwrap();
+        assert_eq!(warm.bytes.as_ref(), b"PNG_TILE");
+        assert_eq!(warm.extra_headers.as_ref(), expected_headers.as_slice());
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 1);
     }
 }
