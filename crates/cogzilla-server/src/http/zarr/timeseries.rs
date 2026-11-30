@@ -1,18 +1,18 @@
-//! Chunk-amortized `GET /zarr/timeseries/{lon},{lat}` and `POST /zarr/timeseries` handlers (#797).
-//!
-//! Groups selected `(slice_idx, coord_val)` timesteps by physical temporal chunk `tz = slice_idx / T_c`
-//! and streams `tz` slabs monotonically so each unique `(tz, ty, tx)` chunk is fetched and decoded at
-//! most once, peak resident memory stays `O(T_c * active_spatial_chunks)`, and `?f=ndjson` /
-//! `Accept: application/x-ndjson` responses stream per `tz` chunk via `StreamBody::with_ignore_rtt()`.
+//! Thin HTTP handlers for chunk-amortized `GET /zarr/timeseries/{lon},{lat}` and
+//! `POST /zarr/timeseries` (#797), formatting JSON / GeoJSON / streaming NDJSON responses.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_proj::{CrsModel, normalize_geographic_lon};
+use cogzilla_proj::CrsModel;
+use cogzilla_tiler::zarr::timeseries::{
+    PreparedPointTimeseries, PreparedZonesTimeseries, build_timeseries_plan, eval_zone_slice_stats,
+    is_points_geojson, slice_time_label,
+};
 use cogzilla_zarr::{
-    SelectedVariable, TemporalChunkPlan, TrendUnit, ZarrCaps, ZarrError, ZarrGeo, ZarrStore,
-    normalize_temporal_slices, select_variable, stream_timeseries_chunks,
+    SelectedVariable, TemporalChunkPlan, ZarrCaps, ZarrGeo, ZarrStore, select_variable,
+    stream_timeseries_chunks,
 };
 use futures_util::StreamExt;
 use http_body_util::Full;
@@ -21,47 +21,13 @@ use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::point_batch::{PointResample, ZarrPointProjection, morton2d, normalize_batch_coords};
+use crate::stats::point_batch::{PointResample, normalize_batch_coords};
 use crate::zonal::StreamingZonalAcc;
 
-use cogzilla_tiler::zarr::timeseries::{
-    PreparedFeatureSlots, eval_zone_slice_stats, prepare_feature_slots, slice_time_label,
-};
-
-use super::stats::resolve_eff_group;
+use super::query::{ZarrQuery, open_store_and_hierarchy, resolve_temporal_axis_and_slices};
 use super::{
-    ServerZarrStore, ZarrQuery, open_store_and_hierarchy, record_timeseries_slab_metrics,
-    resolve_geo_cached, resolve_temporal_axis_and_slices, zarr_err_to_engine_err,
+    ServerZarrStore, record_timeseries_slab_metrics, resolve_geo_cached, zarr_err_to_engine_err,
 };
-
-#[inline]
-fn f64_to_json(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
-    }
-}
-
-fn build_timeseries_plan(
-    sel_var: &SelectedVariable<'_>,
-    q: &ZarrQuery,
-    time_axis: usize,
-    pinned: &[(usize, u64)],
-    raw_slices: &[(usize, f64)],
-) -> Result<Arc<TemporalChunkPlan>, ZarrError> {
-    let temporal_slices = normalize_temporal_slices(raw_slices, TrendUnit::Step, None)?;
-    let plan = TemporalChunkPlan::new(
-        sel_var.meta,
-        &sel_var.dims,
-        time_axis,
-        pinned,
-        &temporal_slices,
-        q.nodata.map(f64::from),
-        q.unscale,
-    )?;
-    Ok(Arc::new(plan))
-}
 
 fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), EngineError> {
     if q.temporal_op.is_some() {
@@ -132,7 +98,11 @@ pub(super) async fn handle_get_timeseries_point(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
-    let eff_group = resolve_eff_group(&hierarchy, q);
+    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
+        &hierarchy,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+    );
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -153,56 +123,17 @@ pub(super) async fn handle_get_timeseries_point(
         .await
         .map_err(zarr_err_to_engine_err)?;
 
-    let (norm_lon, lat) = if let Some(epsg) = q.coord_crs {
-        let src_crs = CrsModel::from_epsg(epsg).map_err(|e| {
-            EngineError::BadRequest(format!("unsupported coord_crs EPSG:{epsg}: {e}"))
-        })?;
-        let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-        (
-            normalize_geographic_lon(lon).ok_or_else(|| {
-                EngineError::NotFound(format!("longitude {px} out of range"))
-            })?,
-            lat,
-        )
-    } else {
-        (
-            normalize_geographic_lon(px).ok_or_else(|| {
-                EngineError::NotFound(format!("longitude {px} out of range"))
-            })?,
-            py,
-        )
-    };
-
-    let proj = ZarrPointProjection::new(sel_var.meta, sel_var.dims.x_axis, sel_var.dims.y_axis, &geo)
+    let prepared = Arc::new(PreparedPointTimeseries::prepare_single(
+        sel_var.meta,
+        &sel_var.dims,
+        &geo,
+        px,
+        py,
+        q.coord_crs,
+        mode,
+    )?);
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.nodata, q.unscale)
         .map_err(zarr_err_to_engine_err)?;
-    let Some((col_f, row_f)) = proj.project_lonlat(norm_lon, lat) else {
-        return Err(EngineError::NotFound(format!(
-            "point ({px}, {py}) outside Zarr dataset bounds"
-        )));
-    };
-    let mut touched_chunks = HashSet::new();
-    if !proj.collect_stencil(col_f, row_f, mode, &mut touched_chunks) {
-        return Err(EngineError::NotFound(format!(
-            "point ({px}, {py}) outside Zarr dataset bounds"
-        )));
-    }
-
-    let mut active_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
-    active_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
-    let chunk_to_slot: HashMap<(u32, u32), usize> = active_chunks
-        .iter()
-        .enumerate()
-        .map(|(i, &coord)| (coord, i))
-        .collect();
-
-    let plan = build_timeseries_plan(
-        &sel_var,
-        q,
-        resolved.time_axis,
-        &resolved.pinned,
-        &resolved.raw_slices,
-    )
-    .map_err(zarr_err_to_engine_err)?;
 
     let caps = ZarrCaps::from_env();
     let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
@@ -212,15 +143,13 @@ pub(super) async fn handle_get_timeseries_point(
         sel_var.store_prefix.clone(),
         meta_arc,
         Arc::clone(&plan),
-        active_chunks,
+        prepared.active_chunks.clone(),
         16,
         &caps,
     )
     .map_err(zarr_err_to_engine_err)?;
 
     let labels = Arc::new(resolved.time_labels);
-    let tw = proj.tile_w as i64;
-    let th = proj.tile_h as i64;
     let coord_pair = [px, py];
 
     if ndjson {
@@ -229,22 +158,11 @@ pub(super) async fn handle_get_timeseries_point(
             record_timeseries_slab_metrics(&slab);
             let mut out = String::new();
             for sl in &slab.slices {
-                let v = proj.eval_stencil_f64(col_f, row_f, mode, |gx, gy| {
-                    let tx = (gx / tw) as u32;
-                    let ty = (gy / th) as u32;
-                    let Some(&slot) = chunk_to_slot.get(&(tx, ty)) else {
-                        return f64::NAN;
-                    };
-                    let Some(bytes) = slab.chunks[slot].as_deref() else {
-                        return f64::NAN;
-                    };
-                    plan.decode_sample(bytes, sl.lz, (gy % th) as usize, (gx % tw) as usize)
-                });
                 let line = json!({
                     "index": sl.slice_idx,
                     "time": slice_time_label(&labels, sl.slice_idx),
                     "coordinates": coord_pair,
-                    "value": f64_to_json(v),
+                    "value": prepared.eval_single_json(&slab, &plan, sl.lz),
                 });
                 out.push_str(&line.to_string());
                 out.push('\n');
@@ -260,21 +178,10 @@ pub(super) async fn handle_get_timeseries_point(
         let slab = res.map_err(zarr_err_to_engine_err)?;
         record_timeseries_slab_metrics(&slab);
         for sl in &slab.slices {
-            let v = proj.eval_stencil_f64(col_f, row_f, mode, |gx, gy| {
-                let tx = (gx / tw) as u32;
-                let ty = (gy / th) as u32;
-                let Some(&slot) = chunk_to_slot.get(&(tx, ty)) else {
-                    return f64::NAN;
-                };
-                let Some(bytes) = slab.chunks[slot].as_deref() else {
-                    return f64::NAN;
-                };
-                plan.decode_sample(bytes, sl.lz, (gy % th) as usize, (gx % tw) as usize)
-            });
             series.push(json!({
                 "index": sl.slice_idx,
                 "time": slice_time_label(&labels, sl.slice_idx),
-                "value": f64_to_json(v),
+                "value": prepared.eval_single_json(&slab, &plan, sl.lz),
             }));
         }
     }
@@ -288,35 +195,6 @@ pub(super) async fn handle_get_timeseries_point(
         "series": series,
     });
     Ok(json_full_response(&body, "application/json"))
-}
-
-fn is_points_geojson(val: &Value) -> bool {
-    if val.get("coordinates").is_some() && val.get("type").is_none() {
-        return true;
-    }
-    match val.get("type").and_then(Value::as_str) {
-        Some("Point" | "MultiPoint") => true,
-        Some("Feature") => matches!(
-            val.get("geometry")
-                .and_then(|g| g.get("type"))
-                .and_then(Value::as_str),
-            Some("Point" | "MultiPoint")
-        ),
-        Some("FeatureCollection") => val
-            .get("features")
-            .and_then(Value::as_array)
-            .is_some_and(|feats| {
-                !feats.is_empty()
-                    && feats.iter().all(|f| {
-                        let g = f.get("geometry").unwrap_or(f);
-                        matches!(
-                            g.get("type").and_then(Value::as_str),
-                            Some("Point" | "MultiPoint")
-                        )
-                    })
-            }),
-        _ => false,
-    }
 }
 
 /// `POST /zarr/timeseries`
@@ -340,7 +218,11 @@ pub(super) async fn handle_post_timeseries(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
-    let eff_group = resolve_eff_group(&hierarchy, q);
+    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
+        &hierarchy,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+    );
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -368,14 +250,8 @@ pub(super) async fn handle_post_timeseries(
         None => None,
     };
 
-    let plan = build_timeseries_plan(
-        &sel_var,
-        q,
-        resolved.time_axis,
-        &resolved.pinned,
-        &resolved.raw_slices,
-    )
-    .map_err(zarr_err_to_engine_err)?;
+    let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.nodata, q.unscale)
+        .map_err(zarr_err_to_engine_err)?;
 
     if is_points_geojson(&body_json) {
         return handle_post_timeseries_points(
@@ -430,27 +306,13 @@ async fn handle_post_timeseries_points(
     let eff_crs = coord_crs_model.or(body_crs.as_ref());
     let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, cfg.max_batch_points)?;
 
-    let proj = ZarrPointProjection::new(sel_var.meta, sel_var.dims.x_axis, sel_var.dims.y_axis, geo)
-        .map_err(zarr_err_to_engine_err)?;
-    let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
-    let mut touched_chunks: HashSet<(u32, u32)> = HashSet::new();
-    for &(norm_lon, lat) in &lonlat_pts {
-        if let Some((col_f, row_f)) = proj.project_lonlat(norm_lon, lat)
-            && proj.collect_stencil(col_f, row_f, mode, &mut touched_chunks)
-        {
-            pixel_coords.push(Some((col_f, row_f)));
-        } else {
-            pixel_coords.push(None);
-        }
-    }
-
-    let mut active_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
-    active_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
-    let chunk_to_slot: HashMap<(u32, u32), usize> = active_chunks
-        .iter()
-        .enumerate()
-        .map(|(i, &coord)| (coord, i))
-        .collect();
+    let prepared = Arc::new(PreparedPointTimeseries::prepare_batch(
+        sel_var.meta,
+        &sel_var.dims,
+        geo,
+        &lonlat_pts,
+        mode,
+    )?);
 
     let caps = ZarrCaps::from_env();
     let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
@@ -460,17 +322,14 @@ async fn handle_post_timeseries_points(
         sel_var.store_prefix.clone(),
         meta_arc,
         Arc::clone(&plan),
-        active_chunks,
+        prepared.active_chunks.clone(),
         16,
         &caps,
     )
     .map_err(zarr_err_to_engine_err)?;
 
     let labels = Arc::new(time_labels);
-    let tw = proj.tile_w as i64;
-    let th = proj.tile_h as i64;
     let raw_coords = Arc::new(raw_coords);
-    let pixel_coords = Arc::new(pixel_coords);
 
     if ndjson {
         let byte_stream = slab_stream.map(move |res| {
@@ -478,24 +337,7 @@ async fn handle_post_timeseries_points(
             record_timeseries_slab_metrics(&slab);
             let mut out = String::new();
             for sl in &slab.slices {
-                let mut row_vals = Vec::with_capacity(pixel_coords.len());
-                for pc in pixel_coords.iter() {
-                    let v = match *pc {
-                        Some((col_f, row_f)) => proj.eval_stencil_f64(col_f, row_f, mode, |gx, gy| {
-                            let tx = (gx / tw) as u32;
-                            let ty = (gy / th) as u32;
-                            let Some(&slot) = chunk_to_slot.get(&(tx, ty)) else {
-                                return f64::NAN;
-                            };
-                            let Some(bytes) = slab.chunks[slot].as_deref() else {
-                                return f64::NAN;
-                            };
-                            plan.decode_sample(bytes, sl.lz, (gy % th) as usize, (gx % tw) as usize)
-                        }),
-                        None => f64::NAN,
-                    };
-                    row_vals.push(f64_to_json(v));
-                }
+                let row_vals = prepared.eval_batch_json(&slab, &plan, sl.lz);
                 let line = json!({
                     "index": sl.slice_idx,
                     "time": slice_time_label(&labels, sl.slice_idx),
@@ -516,24 +358,7 @@ async fn handle_post_timeseries_points(
         let slab = res.map_err(zarr_err_to_engine_err)?;
         record_timeseries_slab_metrics(&slab);
         for sl in &slab.slices {
-            let mut row_vals = Vec::with_capacity(pixel_coords.len());
-            for pc in pixel_coords.iter() {
-                let v = match *pc {
-                    Some((col_f, row_f)) => proj.eval_stencil_f64(col_f, row_f, mode, |gx, gy| {
-                        let tx = (gx / tw) as u32;
-                        let ty = (gy / th) as u32;
-                        let Some(&slot) = chunk_to_slot.get(&(tx, ty)) else {
-                            return f64::NAN;
-                        };
-                        let Some(bytes) = slab.chunks[slot].as_deref() else {
-                            return f64::NAN;
-                        };
-                        plan.decode_sample(bytes, sl.lz, (gy % th) as usize, (gx % tw) as usize)
-                    }),
-                    None => f64::NAN,
-                };
-                row_vals.push(f64_to_json(v));
-            }
+            let row_vals = prepared.eval_batch_json(&slab, &plan, sl.lz);
             series.push(json!({
                 "index": sl.slice_idx,
                 "time": slice_time_label(&labels, sl.slice_idx),
@@ -567,58 +392,15 @@ async fn handle_post_timeseries_zones(
     mut geojson: Value,
     ndjson: bool,
 ) -> Result<super::super::Resp, EngineError> {
-    let tile_w = (plan.effective_chunk_shape[sel_var.dims.x_axis] as usize).max(1);
-    let tile_h = (plan.effective_chunk_shape[sel_var.dims.y_axis] as usize).max(1);
-    let is_fc = geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection");
-
-    let mut active_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
-    let mut active_chunks: Vec<(u32, u32)> = Vec::new();
-    let mut features_slots: Vec<PreparedFeatureSlots> = Vec::new();
-    let mut fc_meta: Vec<(Option<Value>, Value)> = Vec::new();
-
-    if is_fc {
-        let feats = geojson
-            .get("features")
-            .and_then(Value::as_array)
-            .ok_or_else(|| EngineError::BadRequest("GeoJSON FeatureCollection missing 'features'".into()))?;
-        features_slots.reserve(feats.len());
-        fc_meta.reserve(feats.len());
-        for feat in feats {
-            let prepared = prepare_feature_slots(
-                sel_var.meta,
-                sel_var,
-                geo,
-                feat,
-                coord_crs_model,
-                q.area_weighted,
-                true,
-                tile_w,
-                tile_h,
-                &mut active_map,
-                &mut active_chunks,
-            )?;
-            features_slots.push(prepared);
-            fc_meta.push((
-                feat.get("id").cloned(),
-                feat.get("properties").cloned().unwrap_or_else(|| json!({})),
-            ));
-        }
-    } else {
-        let prepared = prepare_feature_slots(
-            sel_var.meta,
-            sel_var,
-            geo,
-            &geojson,
-            coord_crs_model,
-            q.area_weighted,
-            false,
-            tile_w,
-            tile_h,
-            &mut active_map,
-            &mut active_chunks,
-        )?;
-        features_slots.push(prepared);
-    }
+    let prepared = PreparedZonesTimeseries::prepare(
+        sel_var,
+        geo,
+        &plan,
+        &geojson,
+        coord_crs_model,
+        q.area_weighted,
+    )?;
+    let is_fc = prepared.is_fc;
 
     let caps = ZarrCaps::from_env();
     let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
@@ -628,7 +410,7 @@ async fn handle_post_timeseries_zones(
         sel_var.store_prefix.clone(),
         meta_arc,
         Arc::clone(&plan),
-        active_chunks,
+        prepared.active_chunks,
         16,
         &caps,
     )
@@ -636,8 +418,8 @@ async fn handle_post_timeseries_zones(
 
     let labels = Arc::new(time_labels);
     let var_name = sel_var.name.clone();
-    let features_slots = Arc::new(features_slots);
-    let fc_meta = Arc::new(fc_meta);
+    let features_slots = Arc::new(prepared.features_slots);
+    let fc_meta = Arc::new(prepared.fc_meta);
 
     if ndjson {
         let byte_stream = slab_stream.map(move |res| {
@@ -649,7 +431,8 @@ async fn handle_post_timeseries_zones(
                 let time_val = slice_time_label(&labels, sl.slice_idx);
                 if is_fc {
                     for (fi, feat) in features_slots.iter().enumerate() {
-                        let b1 = eval_zone_slice_stats(feat, &slab, &plan, sl.lz, &var_name, &mut acc);
+                        let b1 =
+                            eval_zone_slice_stats(feat, &slab, &plan, sl.lz, &var_name, &mut acc);
                         let (ref id_opt, ref props) = fc_meta[fi];
                         let mut obj = serde_json::Map::new();
                         obj.insert("index".into(), json!(sl.slice_idx));

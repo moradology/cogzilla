@@ -4,8 +4,10 @@
 
 pub mod cache;
 pub mod grid;
+pub mod metadata;
 pub mod render;
 pub mod store_adapter;
+pub mod tile;
 pub mod timeseries;
 pub mod zonal;
 
@@ -74,10 +76,20 @@ pub use self::store_adapter::{
     open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref, zarr_err_to_tiler_err,
     zarr_validators_hash,
 };
+pub use self::metadata::{
+    build_zarr_bounds_json, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
+    build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
+    resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+};
+pub use self::tile::{
+    compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
+    extract_zarr_contours_bytes, query_zarr_point_single, render_zarr_tile_fast_256,
+};
 pub use self::timeseries::{
-    PreparedFeatureSlots, TimeseriesPointSeries, TimeseriesPointsOutput, TimeseriesZonesOutput,
-    build_timeseries_plan, eval_zone_slice_stats, prepare_feature_slots, prepare_mask_slots,
-    slice_time_label, timeseries_at_points, timeseries_over_zones,
+    PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, TimeseriesPointSeries,
+    TimeseriesPointsOutput, TimeseriesZonesOutput, build_timeseries_plan, eval_zone_slice_stats,
+    f64_to_json, is_points_geojson, prepare_feature_slots, prepare_mask_slots, slice_time_label,
+    timeseries_at_points, timeseries_over_zones,
 };
 pub use self::zonal::{
     PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot, compute_zarr_mask_stats,
