@@ -1301,6 +1301,10 @@ pub struct CogStore {
     /// Separate client with redirects disabled for S3/GCS/Azure so 307 region redirects are
     /// handled explicitly (with SigV4 re-signing) instead of failing the HTTP allowlist redirect hook.
     pub cloud_client: reqwest::Client,
+    /// Store-scoped URL/path allowlist (defaults to [`crate::allowlist::UrlAllowlist::from_env`]).
+    pub allowlist: Arc<crate::allowlist::UrlAllowlist>,
+    http_connect_timeout: Duration,
+    http_read_timeout: Duration,
     pub s3_cfg: Option<S3Config>,
     pub metrics: Arc<IoMetrics>,
     /// Bounded TTL for remote source cache revalidation (`COGZILLA_CACHE_TTL_SECS`, default 5s).
@@ -1329,11 +1333,11 @@ impl std::fmt::Debug for CogStore {
 /// Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials can
 /// never be exfiltrated to arbitrary attacker-controlled origins via SSRF.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn build_gdal_http_headers() -> reqwest::header::HeaderMap {
+fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwest::header::HeaderMap {
     use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
     let mut headers = HeaderMap::new();
-    if !crate::allowlist::allowlist_enabled() {
+    if !allowlist.is_enabled() {
         return headers;
     }
     let mut push_line = |line: &str| {
@@ -1557,28 +1561,8 @@ impl CogStore {
         };
         let connect_timeout = Duration::from_secs(env_secs("GDAL_HTTP_CONNECTTIMEOUT", 10));
         let read_timeout = Duration::from_secs(env_secs("GDAL_HTTP_TIMEOUT", 30));
-        let gdal_headers = build_gdal_http_headers();
-        let mut client_builder = reqwest::Client::builder()
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many HTTP redirects");
-                }
-                if let Err(e) = crate::allowlist::check_uri_allowed(attempt.url().as_str()) {
-                    return attempt.error(e);
-                }
-                attempt.follow()
-            }));
-        if !gdal_headers.is_empty() {
-            client_builder = client_builder.default_headers(gdal_headers);
-        }
-        #[allow(clippy::expect_used)]
-        let client = client_builder
-            .build()
-            .expect("invariant: reqwest HTTP client builder with static TLS config");
+        let allowlist = Arc::new(crate::allowlist::UrlAllowlist::from_env());
+        let client = Self::build_http_client(&allowlist, connect_timeout, read_timeout);
         #[allow(clippy::expect_used)]
         let cloud_client = reqwest::Client::builder()
             .pool_max_idle_per_host(64)
@@ -1634,11 +1618,59 @@ impl CogStore {
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
             client,
             cloud_client,
+            allowlist,
+            http_connect_timeout: connect_timeout,
+            http_read_timeout: read_timeout,
             s3_cfg: Some(S3Config::from_env_full()),
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
             invalidation_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    fn build_http_client(
+        allowlist: &Arc<crate::allowlist::UrlAllowlist>,
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> reqwest::Client {
+        let gdal_headers = build_gdal_http_headers(allowlist);
+        let redirect_allowlist = Arc::clone(allowlist);
+        let mut client_builder = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
+            .tcp_nodelay(true)
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many HTTP redirects");
+                }
+                if let Err(e) = redirect_allowlist.check_url(attempt.url().as_str()) {
+                    return attempt.error(e);
+                }
+                attempt.follow()
+            }));
+        if !gdal_headers.is_empty() {
+            client_builder = client_builder.default_headers(gdal_headers);
+        }
+        #[allow(clippy::expect_used)]
+        client_builder
+            .build()
+            .expect("invariant: reqwest HTTP client builder with static TLS config")
+    }
+
+    /// Replace this store's URL/path allowlist and rebuild the outbound HTTP client's
+    /// redirect-policy hook so redirects enforce the new policy as well.
+    pub fn with_allowlist(mut self, allowlist: crate::allowlist::UrlAllowlist) -> Self {
+        let allowlist = Arc::new(allowlist);
+        self.client =
+            Self::build_http_client(&allowlist, self.http_connect_timeout, self.http_read_timeout);
+        self.allowlist = allowlist;
+        self
+    }
+
+    /// This store's configured URL/path allowlist.
+    pub fn allowlist(&self) -> &crate::allowlist::UrlAllowlist {
+        &self.allowlist
     }
 
     /// Disable cross-request remote range coalescing (useful in tests that assert exact per-block
@@ -1984,14 +2016,14 @@ impl CogStore {
     /// Open a ranged [`CogSource`] for any allowed local, HTTP(S), S3, GCS, or Azure URI using
     /// this store's configured HTTP clients, credentials cache, metrics, and AIMD limiter.
     pub fn open_source(&self, uri: &str) -> Result<CogSource, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         self.open_source_unchecked(uri)
     }
 
     /// Open (or fetch from metadata cache) any local path, `file://`, `http(s)://`, or `s3://` COG.
     /// Singleflight-deduplicated so a 32-tile cold burst against a new S3 COG issues only 1 header GET.
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         loop {
             let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
                 if let OpenSlot::Ready { cog, last_used } = existing.value() {
@@ -3759,7 +3791,7 @@ impl CogStore {
         uri: &str,
         max_bytes: usize,
     ) -> Result<bytes::Bytes, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
 
         if let Some((bucket, key)) = crate::s3::parse_s3_uri(uri) {
             let cfg = self
@@ -3889,7 +3921,7 @@ impl CogStore {
         start: u64,
         end: u64,
     ) -> Result<bytes::Bytes, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         let len = end.saturating_sub(start);
         if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
@@ -3930,7 +3962,7 @@ impl CogStore {
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
 
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
@@ -4058,7 +4090,7 @@ impl CogStore {
         uri: &str,
         suffix_bytes: u64,
     ) -> Result<Option<(bytes::Bytes, u64)>, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         let source = self.open_source_unchecked(uri)?;
         source.fetch_suffix_with_size(suffix_bytes).await
     }
@@ -4071,7 +4103,7 @@ impl CogStore {
         if !http_uri.starts_with("http://") && !http_uri.starts_with("https://") {
             return None;
         }
-        if crate::allowlist::check_uri_allowed(uri).is_err() {
+        if self.allowlist.check_url(uri).is_err() {
             return None;
         }
         let resp = self.client.head(http_uri).send().await.ok()?;
@@ -4099,7 +4131,7 @@ impl CogStore {
     /// Return the total byte size of a URI using the shared pooled client (`HEAD` for HTTP(S),
     /// `metadata` for local files), or `Ok(None)` on `404`.
     pub async fn fetch_uri_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
-        crate::allowlist::check_uri_allowed(uri)?;
+        self.allowlist.check_url(uri)?;
         let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
             let permit = self.upstream_limiter.acquire().await;
@@ -4154,7 +4186,7 @@ impl CogStore {
         uri_prefix: &str,
         max_keys: usize,
     ) -> Result<Vec<String>, IoError> {
-        crate::allowlist::check_uri_allowed(uri_prefix)?;
+        self.allowlist.check_url(uri_prefix)?;
         let capped = max_keys.clamp(1, 1000);
         let http_uri = uri_prefix.strip_prefix("/vsicurl/").unwrap_or(uri_prefix);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {

@@ -19,17 +19,17 @@ use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 
 use super::cache::{
     CachedDecodedTile, OpenedPmTiles, PmTilesFreshness, archive_cache_key, file_inode,
-    is_cached_archive_fresh, pmtiles_archive_cache, pmtiles_decoded_tile_cache,
-    pmtiles_leaf_dir_cache,
+    is_cached_archive_fresh,
 };
 use super::{
-    MAX_PMTILES_TILE_BYTES, PMTILES_METRICS, ensure_supported_archive_header, is_source_changed,
+    MAX_PMTILES_TILE_BYTES, PmTilesState, ensure_supported_archive_header, is_source_changed,
     map_codec_err, map_pmtiles_err, tile_type_image_hint,
 };
 use crate::error::TilerError;
 
 pub async fn open_pmtiles(
     io: &cogzilla_io::CogStore,
+    pmtiles: &PmTilesState,
     raw_url: &str,
 ) -> Result<Arc<OpenedPmTiles>, TilerError> {
     let url = raw_url.trim();
@@ -39,9 +39,9 @@ pub async fn open_pmtiles(
         ));
     }
     let store_id = io.store_id();
-    let cache = pmtiles_archive_cache();
+    let cache = &pmtiles.archive_cache;
     if let Some(existing) = cache.get_entry(store_id, url)
-        && is_cached_archive_fresh(io, &existing).await?
+        && is_cached_archive_fresh(io, pmtiles, &existing).await?
     {
         cache.touch(&existing);
         ensure_supported_archive_header(&existing.header)?;
@@ -51,7 +51,7 @@ pub async fn open_pmtiles(
     let lock = cache.acquire_lock(store_id, url);
     let _guard = lock.lock().await;
     if let Some(existing) = cache.get_entry(store_id, url)
-        && is_cached_archive_fresh(io, &existing).await?
+        && is_cached_archive_fresh(io, pmtiles, &existing).await?
     {
         cache.touch(&existing);
         drop(_guard);
@@ -185,7 +185,7 @@ pub async fn open_pmtiles(
                     let _ = cell.set(Arc::new(md));
                 }
 
-                let open_gen = PMTILES_METRICS.archives_opened.load(Ordering::Relaxed) + 1;
+                let open_gen = pmtiles.metrics.archives_opened.load(Ordering::Relaxed) + 1;
                 let validator = if rv.etag.is_some() || rv.last_modified.is_some() {
                     format!(
                         "http:{}:{}:{}",
@@ -228,7 +228,8 @@ pub async fn open_pmtiles(
 
     match opened_res {
         Ok(arc) => {
-            PMTILES_METRICS
+            pmtiles
+                .metrics
                 .archives_opened
                 .fetch_add(1, Ordering::Relaxed);
             cache.insert_and_evict(
@@ -249,6 +250,7 @@ pub async fn open_pmtiles(
 }
 
 pub async fn lookup_tile_byte_range(
+    pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
     z: u8,
     x: u32,
@@ -283,16 +285,18 @@ pub async fn lookup_tile_byte_range(
                     "s{}:{}#{}@{start}:{length}",
                     archive.store_id, archive.url, archive.validator
                 );
-                let leaf = pmtiles_leaf_dir_cache()
+                let leaf = pmtiles
+                    .leaf_dir_cache
                     .get_or_fetch(&cache_key, || async {
-                        let raw = archive.fetch_range(start, end).await?;
+                        let raw = archive.fetch_range(pmtiles, start, end).await?;
                         if (raw.len() as u64) < length {
                             return Err(TilerError::BadGateway(format!(
                                 "PMTiles leaf directory truncated: expected {length} bytes, got {}",
                                 raw.len()
                             )));
                         }
-                        PMTILES_METRICS
+                        pmtiles
+                            .metrics
                             .leaf_dir_fetches
                             .fetch_add(1, Ordering::Relaxed);
                         let parsed = parse_directory(
@@ -313,6 +317,7 @@ pub async fn lookup_tile_byte_range(
 }
 
 pub async fn fetch_raw_tile_payload(
+    pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
     abs_offset: u64,
     length: u64,
@@ -320,25 +325,27 @@ pub async fn fetch_raw_tile_payload(
     let end = abs_offset
         .checked_add(length)
         .ok_or_else(|| TilerError::BadRequest("PMTiles tile byte range overflow".into()))?;
-    let raw = archive.fetch_range(abs_offset, end).await?;
+    let raw = archive.fetch_range(pmtiles, abs_offset, end).await?;
     if (raw.len() as u64) < length {
         return Err(TilerError::BadGateway(format!(
             "PMTiles tile payload truncated: expected {length} bytes, got {}",
             raw.len()
         )));
     }
-    PMTILES_METRICS
+    pmtiles
+        .metrics
         .tiles_fetched
         .fetch_add(1, Ordering::Relaxed);
     Ok(raw.slice(..length as usize))
 }
 
 pub async fn fetch_uncompressed_tile_payload(
+    pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
     abs_offset: u64,
     length: u64,
 ) -> Result<Bytes, TilerError> {
-    let raw = fetch_raw_tile_payload(archive, abs_offset, length).await?;
+    let raw = fetch_raw_tile_payload(pmtiles, archive, abs_offset, length).await?;
     if archive.header.tile_compression == Compression::None {
         return Ok(raw);
     }
@@ -352,47 +359,52 @@ pub async fn fetch_uncompressed_tile_payload(
 }
 
 /// Fetch a zero-decode pass-through tile payload, retrying once if the remote archive changed.
+#[allow(clippy::too_many_arguments)]
 pub async fn fetch_passthrough_tile_with_retry(
     io: &cogzilla_io::CogStore,
+    pmtiles: &PmTilesState,
     url: &str,
     archive: &OpenedPmTiles,
     z: u8,
     x: u32,
     y: u32,
 ) -> Result<Bytes, TilerError> {
-    let range = match lookup_tile_byte_range(archive, z, x, y).await {
+    let range = match lookup_tile_byte_range(pmtiles, archive, z, x, y).await {
         Ok(r) => r,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, url).await?;
-            lookup_tile_byte_range(&fresh, z, x, y).await?
+            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, pmtiles, url).await?;
+            lookup_tile_byte_range(pmtiles, &fresh, z, x, y).await?
         }
         Err(e) => return Err(e),
     };
     let Some((off, len)) = range else {
-        PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+        pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
         return Err(TilerError::NoContent);
     };
-    let bytes = match fetch_uncompressed_tile_payload(archive, off, len).await {
+    let bytes = match fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await {
         Ok(b) => b,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, url).await?;
-            let Some((f_off, f_len)) = lookup_tile_byte_range(&fresh, z, x, y).await? else {
-                PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, pmtiles, url).await?;
+            let Some((f_off, f_len)) = lookup_tile_byte_range(pmtiles, &fresh, z, x, y).await?
+            else {
+                pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
                 return Err(TilerError::NoContent);
             };
-            fetch_uncompressed_tile_payload(&fresh, f_off, f_len).await?
+            fetch_uncompressed_tile_payload(pmtiles, &fresh, f_off, f_len).await?
         }
         Err(e) => return Err(e),
     };
-    PMTILES_METRICS
+    pmtiles
+        .metrics
         .passthrough_hits
         .fetch_add(1, Ordering::Relaxed);
     Ok(bytes)
 }
 
 pub async fn fetch_and_decode_elevation(
+    pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
     z: u8,
     x: u32,
@@ -408,15 +420,17 @@ pub async fn fetch_and_decode_elevation(
         "s{}:elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
         archive.store_id, archive.url, archive.validator
     );
-    let cached = pmtiles_decoded_tile_cache()
+    let cached = pmtiles
+        .decoded_tile_cache
         .get_or_decode(&cache_key, || async {
-            let Some((off, len)) = lookup_tile_byte_range(archive, z, x, y).await? else {
+            let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
                 return Ok(None);
             };
-            let bytes = fetch_uncompressed_tile_payload(archive, off, len).await?;
+            let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
             let (_, _, band) =
                 decode_terrain_tile(&bytes, hint, encoding).map_err(map_codec_err)?;
-            PMTILES_METRICS
+            pmtiles
+                .metrics
                 .bytes_decoded
                 .fetch_add(band.data.byte_len() as u64, Ordering::Relaxed);
             Ok(Some(CachedDecodedTile::Elevation(Arc::new(band))))
@@ -429,6 +443,7 @@ pub async fn fetch_and_decode_elevation(
 }
 
 pub async fn fetch_and_decode_raster(
+    pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
     z: u8,
     x: u32,
@@ -444,16 +459,18 @@ pub async fn fetch_and_decode_raster(
         "s{}:rast:{mask_tag}:{}#{}:{z}/{x}/{y}",
         archive.store_id, archive.url, archive.validator
     );
-    let cached = pmtiles_decoded_tile_cache()
+    let cached = pmtiles
+        .decoded_tile_cache
         .get_or_decode(&cache_key, || async {
-            let Some((off, len)) = lookup_tile_byte_range(archive, z, x, y).await? else {
+            let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
                 return Ok(None);
             };
-            let bytes = fetch_uncompressed_tile_payload(archive, off, len).await?;
+            let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
             let tile =
                 decode_raster_tile(&bytes, hint, apply_alpha_mask).map_err(map_codec_err)?;
             let byte_len: usize = tile.bands.iter().map(|b| b.data.byte_len()).sum();
-            PMTILES_METRICS
+            pmtiles
+                .metrics
                 .bytes_decoded
                 .fetch_add(byte_len as u64, Ordering::Relaxed);
             Ok(Some(CachedDecodedTile::Raster(Arc::new(tile))))
@@ -476,6 +493,7 @@ pub struct PmTilesPointSample {
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_pmtiles_point_elevation(
     io: &cogzilla_io::CogStore,
+    pmtiles: &PmTilesState,
     url: &str,
     orig_px: f64,
     orig_py: f64,
@@ -485,13 +503,13 @@ pub async fn sample_pmtiles_point_elevation(
     encoding_override: Option<TerrainEncoding>,
     nodata: Option<f32>,
 ) -> Result<PmTilesPointSample, TilerError> {
-    let archive = open_pmtiles(io, url).await?;
+    let archive = open_pmtiles(io, pmtiles, url).await?;
     if archive.header.tile_type == TileType::Mvt {
         return Err(TilerError::BadRequest(
             "PMTiles archive contains MVT vector tiles; /pmtiles/point is only supported on raster and terrain archives".into(),
         ));
     }
-    let meta = archive.metadata().await?;
+    let meta = archive.metadata(pmtiles).await?;
     let encoding = encoding_override.or(meta.terrain_encoding).ok_or_else(|| {
         TilerError::BadRequest(
             "PMTiles archive has no terrain encoding (metadata 'encoding' or ?terrain_encoding=terrarium|terrainrgb required for /pmtiles/point)".into(),
@@ -522,12 +540,12 @@ pub async fn sample_pmtiles_point_elevation(
     let tx = (fx.floor() as i64).clamp(0, (n as i64) - 1) as u32;
     let ty = (fy.floor() as i64).clamp(0, (n as i64) - 1) as u32;
 
-    let band = match fetch_and_decode_elevation(&archive, z, tx, ty, encoding).await {
+    let band = match fetch_and_decode_elevation(pmtiles, &archive, z, tx, ty, encoding).await {
         Ok(b) => b,
         Err(e) if is_source_changed(&e) => {
-            pmtiles_archive_cache().remove_entry(io.store_id(), url.trim());
-            let fresh = open_pmtiles(io, url).await?;
-            fetch_and_decode_elevation(&fresh, z, tx, ty, encoding).await?
+            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, pmtiles, url).await?;
+            fetch_and_decode_elevation(pmtiles, &fresh, z, tx, ty, encoding).await?
         }
         Err(e) => return Err(e),
     };
@@ -603,15 +621,16 @@ mod tests {
 
         let store_a = cogzilla_io::CogStore::new(1024 * 1024);
         let store_b = cogzilla_io::CogStore::new(1024 * 1024);
+        let pmtiles_shared = PmTilesState::new();
         assert_ne!(store_a.store_id(), store_b.store_id());
 
-        let arch_a1 = open_pmtiles(&store_a, &path_str)
+        let arch_a1 = open_pmtiles(&store_a, &pmtiles_shared, &path_str)
             .await
             .expect("open archive with store_a");
-        let arch_a2 = open_pmtiles(&store_a, &path_str)
+        let arch_a2 = open_pmtiles(&store_a, &pmtiles_shared, &path_str)
             .await
             .expect("re-open archive with store_a");
-        let arch_b = open_pmtiles(&store_b, &path_str)
+        let arch_b = open_pmtiles(&store_b, &pmtiles_shared, &path_str)
             .await
             .expect("open archive with store_b");
 
@@ -624,6 +643,32 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&arch_a1, &arch_b),
             "distinct CogStore instances must not share cached OpenedPmTiles"
+        );
+        assert_eq!(
+            pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+            2
+        );
+
+        // Two distinct PmTilesState instances (as owned by two TilerContexts) have completely
+        // independent caches and metrics even when using the same CogStore.
+        let pmtiles_other = PmTilesState::new();
+        assert_eq!(pmtiles_other.archive_cache.len(), 0);
+        assert_eq!(
+            pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+            0
+        );
+        let arch_other = open_pmtiles(&store_a, &pmtiles_other, &path_str)
+            .await
+            .expect("open archive with independent PmTilesState");
+        assert!(!Arc::ptr_eq(&arch_a1, &arch_other));
+        assert_eq!(pmtiles_other.archive_cache.len(), 1);
+        assert_eq!(
+            pmtiles_other.metrics.archives_opened.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            pmtiles_shared.metrics.archives_opened.load(Ordering::Relaxed),
+            2
         );
 
         let _ = std::fs::remove_file(&tmp);

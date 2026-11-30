@@ -14,7 +14,7 @@ use cogzilla_proj::tile_bounds_3857;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{
-    BandRequest, TileDispatch, TileRequest, TilerContext, format_float_tile, run_cpu_render,
+    BandRequest, TileDispatch, TileRequest, TilerContext, format_float_tile,
     tile_fetch_range_for_plan,
 };
 use crate::plan::RenderStyle;
@@ -351,7 +351,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_single_band::<N>(&plan, &src, &style)
                 }).await, RenderPath::FusedCpu))
             }
@@ -386,7 +386,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                         tx0, ty0, grid_w, grid_h, &refs,
                     );
-                    return Ok((run_cpu_render(N, req.resample, || {
+                    return Ok((self.run_cpu_render(N, req.resample, || {
                         render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
                     }).await, RenderPath::FusedCpu));
                 }
@@ -410,7 +410,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, req.resample, || {
+                Ok((self.run_cpu_render(N, req.resample, || {
                     render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
                 }).await, RenderPath::FusedCpu))
             }
@@ -460,7 +460,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                         tx0, ty0, grid_w, grid_h, &refs,
                     );
-                    return Ok((run_cpu_render(N, style.resample, || {
+                    return Ok((self.run_cpu_render(N, style.resample, || {
                         render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                     }).await, RenderPath::FusedCpu));
                 }
@@ -484,7 +484,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                 }).await, RenderPath::FusedCpu))
             }
@@ -526,7 +526,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_bandmath::<N>(&plan, &srcs, *expr, &style)
                 })
                 .await, RenderPath::FusedCpu))
@@ -559,7 +559,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, req.resample, || {
+                Ok((self.run_cpu_render(N, req.resample, || {
                     render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                 })
                 .await, RenderPath::FusedCpu))
@@ -586,7 +586,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_sar_rgb::<N>(&plan, &srcs, &style)
                 }).await, RenderPath::FusedCpu))
             }
@@ -616,7 +616,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_rgb_bands::<N>(&plan, &srcs, &style)
                 }).await, RenderPath::FusedCpu))
             }
@@ -653,7 +653,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok((run_cpu_render(N, style.resample, || {
+                Ok((self.run_cpu_render(N, style.resample, || {
                     render_expr_vm::<N>(&plan, &ordered, prog, &style, (ifd.width, ifd.height))
                 }).await, RenderPath::FusedCpu))
             }
@@ -701,7 +701,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                     return Ok((bytes, RenderPath::Gpu));
                 }
-                Ok((run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                Ok((self.run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
                         &plan,
                         &src_refs,
@@ -728,7 +728,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let mode = *mode;
-                Ok((run_cpu_render(N, req.resample, || {
+                Ok((self.run_cpu_render(N, req.resample, || {
                     cogzilla_kernel::render_complex_tile::<N>(&plan, &src, &style, mode)
                 })
                 .await, RenderPath::FusedCpu))
@@ -749,7 +749,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let window = *window;
-                Ok((run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                Ok((self.run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     cogzilla_kernel::render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                 })
                 .await, RenderPath::FusedCpu))

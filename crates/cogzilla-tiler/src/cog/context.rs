@@ -167,9 +167,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
+            pmtiles: Arc::new(crate::pmtiles::PmTilesState::new()),
             stats: Arc::new(EngineStats::default()),
             gpu,
             catalog_caches: Arc::new(CatalogCaches::new()),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(
+                super::default_cpu_render_permits(),
+            )),
         }
     }
 

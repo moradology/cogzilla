@@ -327,7 +327,7 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     let pgstac_val = serde_json::Value::Null;
     root.insert("pgstac".into(), pgstac_val);
     root.insert("zarr".into(), super::zarr::zarr_stats_json());
-    root.insert("pmtiles".into(), super::pmtiles::pmtiles_stats_json());
+    root.insert("pmtiles".into(), super::pmtiles::pmtiles_stats_json(&engine.tiler.pmtiles));
 
     serde_json::Value::Object(root).to_string()
 }
@@ -358,7 +358,7 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         write_prom_entries(&mut out, &pg_entries);
     }
     super::zarr::append_zarr_metrics(&mut out);
-    super::pmtiles::append_pmtiles_metrics(&mut out);
+    super::pmtiles::append_pmtiles_metrics(&engine.tiler.pmtiles, &mut out);
     out
 }
 

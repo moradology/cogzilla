@@ -1,8 +1,8 @@
 //! Opened PMTiles archive cache, leaf directory LRU, decoded tile LRU, and freshness validation.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -13,7 +13,7 @@ use cogzilla_io::{
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
 use dashmap::DashMap;
 
-use super::{MAX_DECODED_TILE_CACHE_BYTES, MAX_LEAF_DIR_CACHE_BYTES, map_pmtiles_err};
+use super::{PmTilesState, map_pmtiles_err};
 use crate::error::TilerError;
 
 #[cfg(unix)]
@@ -72,7 +72,12 @@ impl std::fmt::Debug for OpenedPmTiles {
 }
 
 impl OpenedPmTiles {
-    pub async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
+    pub async fn fetch_range(
+        &self,
+        pmtiles: &PmTilesState,
+        start: u64,
+        end: u64,
+    ) -> Result<Bytes, IoError> {
         match self
             .source
             .fetch_range_with_meta(start, end, self.remote_validator.as_ref())
@@ -81,14 +86,14 @@ impl OpenedPmTiles {
             Ok(resp) => Ok(resp.bytes),
             Err(e) => {
                 if matches!(e.root(), IoError::SourceChanged { .. }) {
-                    pmtiles_archive_cache().remove_entry(self.store_id, &self.url);
+                    pmtiles.archive_cache.remove_entry(self.store_id, &self.url);
                 }
                 Err(e)
             }
         }
     }
 
-    pub async fn metadata(&self) -> Result<Arc<PmTilesMetadata>, TilerError> {
+    pub async fn metadata(&self, pmtiles: &PmTilesState) -> Result<Arc<PmTilesMetadata>, TilerError> {
         let meta = self
             .metadata
             .get_or_try_init(|| async {
@@ -104,7 +109,7 @@ impl OpenedPmTiles {
                 }
                 let start = self.header.json_metadata_offset;
                 let end = start.saturating_add(len);
-                let raw = self.fetch_range(start, end).await?;
+                let raw = self.fetch_range(pmtiles, start, end).await?;
                 if (raw.len() as u64) < len {
                     return Err(TilerError::BadGateway(format!(
                         "PMTiles metadata truncated: expected {len} bytes, got {}",
@@ -174,7 +179,7 @@ impl PmTilesArchiveCache {
         self.map.get(&key).map(|e| Arc::clone(e.value()))
     }
 
-    pub(crate) fn remove_entry(&self, store_id: u64, url: &str) {
+    pub fn remove_entry(&self, store_id: u64, url: &str) {
         let key = archive_cache_key(store_id, url);
         self.map.remove(&key);
     }
@@ -242,11 +247,6 @@ impl EvictTarget for PmTilesArchiveCache {
     }
 }
 
-pub fn pmtiles_archive_cache() -> &'static PmTilesArchiveCache {
-    static CACHE: OnceLock<PmTilesArchiveCache> = OnceLock::new();
-    CACHE.get_or_init(PmTilesArchiveCache::new)
-}
-
 pub struct PmTilesLeafDirCache {
     inner: SingleflightLruCache<Arc<Vec<DirEntry>>>,
 }
@@ -302,11 +302,6 @@ impl PmTilesLeafDirCache {
     pub fn clear(&self) {
         self.inner.clear();
     }
-}
-
-pub fn pmtiles_leaf_dir_cache() -> &'static PmTilesLeafDirCache {
-    static CACHE: OnceLock<PmTilesLeafDirCache> = OnceLock::new();
-    CACHE.get_or_init(|| PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES))
 }
 
 #[derive(Debug, Clone)]
@@ -381,20 +376,9 @@ impl PmTilesDecodedTileCache {
     }
 }
 
-pub fn pmtiles_decoded_tile_cache() -> &'static PmTilesDecodedTileCache {
-    static CACHE: OnceLock<PmTilesDecodedTileCache> = OnceLock::new();
-    CACHE.get_or_init(|| PmTilesDecodedTileCache::new(MAX_DECODED_TILE_CACHE_BYTES))
-}
-
-/// Flush all cached PMTiles archives, leaf directories, and decoded tiles.
-pub fn clear_pmtiles_cache() {
-    pmtiles_archive_cache().clear();
-    pmtiles_leaf_dir_cache().clear();
-    pmtiles_decoded_tile_cache().clear();
-}
-
 pub async fn is_cached_archive_fresh(
     io: &cogzilla_io::CogStore,
+    pmtiles: &PmTilesState,
     entry: &OpenedPmTiles,
 ) -> Result<bool, TilerError> {
     match &entry.freshness {
@@ -407,7 +391,7 @@ pub async fn is_cached_archive_fresh(
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
+                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
                     return Err(TilerError::NotFound(entry.url.clone()));
                 }
                 Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
@@ -416,7 +400,7 @@ pub async fn is_cached_archive_fresh(
                 && meta.modified().ok() == *mtime
                 && file_inode(&meta) == *inode;
             if !unchanged {
-                pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
+                pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
             }
             Ok(unchanged)
         }
@@ -443,7 +427,7 @@ pub async fn is_cached_archive_fresh(
                 return Ok(true);
             }
             if validator.etag.is_none() && validator.last_modified.is_none() {
-                pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
+                pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
                 return Ok(false);
             }
             match entry.source.revalidate_remote(validator).await {
@@ -452,11 +436,11 @@ pub async fn is_cached_archive_fresh(
                     Ok(true)
                 }
                 Ok(false) => {
-                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
+                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
                     Ok(false)
                 }
                 Err(e) => {
-                    pmtiles_archive_cache().remove_entry(entry.store_id, &entry.url);
+                    pmtiles.archive_cache.remove_entry(entry.store_id, &entry.url);
                     Err(TilerError::Io(e))
                 }
             }

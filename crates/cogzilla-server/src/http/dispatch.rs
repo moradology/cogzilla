@@ -152,7 +152,7 @@ fn admin_clear_cache_response(engine: &TileEngine, headers: &hyper::HeaderMap, e
     crate::http::request_helpers::clear_mosaicjson_cache_meta();
     zarr::clear_zarr_cache();
     cogzilla_tiler::clear_zarr_caches(&engine.tiler);
-    pmtiles::clear_pmtiles_cache();
+    pmtiles::clear_pmtiles_cache(&engine.tiler.pmtiles);
     #[cfg(feature = "pgstac")]
     if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
     plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain")
