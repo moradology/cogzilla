@@ -248,7 +248,7 @@ async fn pmtiles_mvt_serving_compression_tilejson_and_error_status_table() {
     let srv = MockHttpRangeServer::start().await;
     let engine = test_engine();
 
-    let mut layer = cogzilla_raster::MvtLayer::new("roads", 4096);
+    let mut layer = cogzilla_kernel::vector::MvtLayer::new("roads", 4096);
     for i in 0..40 {
         let y = 100.0 + (i as f64) * 90.0;
         layer.add_lines_clipped(
@@ -256,12 +256,12 @@ async fn pmtiles_mvt_serving_compression_tilejson_and_error_status_table() {
             &[vec![[50.0, y], [1200.0, y + 30.0], [3500.0, y + 10.0]]],
             64,
             &[
-                ("class", cogzilla_raster::MvtValue::String("primary".into())),
-                ("lanes", cogzilla_raster::MvtValue::Int(2 + (i % 3))),
+                ("class", cogzilla_kernel::vector::MvtValue::String("primary".into())),
+                ("lanes", cogzilla_kernel::vector::MvtValue::Int(2 + (i % 3))),
             ],
         );
     }
-    let mvt_payload = cogzilla_raster::encode_mvt_tile(&[layer]);
+    let mvt_payload = cogzilla_kernel::vector::encode_mvt_tile(&[layer]);
     assert!(mvt_payload.len() >= 500);
     let vector_layers = json!([{"id": "roads", "fields": {"class": "String", "lanes": "Number"}, "minzoom": 0, "maxzoom": 2}]);
 

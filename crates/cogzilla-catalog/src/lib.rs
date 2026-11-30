@@ -22,6 +22,7 @@
 use thiserror::Error;
 
 pub mod catalog;
+pub mod coverage;
 pub mod cql2;
 pub mod datetime;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -61,6 +62,7 @@ pub use catalog::{
     load_catalog_json_str_for_uri, parse_iso_datetime_bounds_ns, tile_to_quadkey,
     wgs84_bbox_to_3857,
 };
+pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,

@@ -6,7 +6,7 @@ mod common;
 use common::{TempDir, get, get_hdrs, test_engine, write_f32_cog_4326, write_zarr_v3_f32_4326};
 
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
-use cogzilla_raster::mvt::{shoelace_2x_f64, shoelace_2x_i64};
+use cogzilla_kernel::vector::mvt::{shoelace_2x_f64, shoelace_2x_i64};
 use hyper::StatusCode;
 use serde_json::json;
 

@@ -644,7 +644,7 @@ pub async fn extract_zarr_contours_bytes<Z: ZarrStore>(
         plane.into_iter().map(f64::from).collect()
     };
 
-    let grid = cogzilla_raster::ContourGrid::from_pixel_centers(
+    let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
         dst_bounds,
         out_w as usize,
         out_h as usize,

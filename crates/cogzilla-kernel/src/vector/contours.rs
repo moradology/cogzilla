@@ -628,8 +628,8 @@ mod tests {
             values: vec![1.0, 2.0, 3.0],
         };
         assert!(march_contours(&short_values, &[1.5], 0).is_err());
-        assert!(crate::march_isobands(&short_values, &[0.0, 2.0], 0).is_err());
-        assert!(crate::polygonize_grid(&short_values, 0).is_err());
+        assert!(crate::vector::march_isobands(&short_values, &[0.0, 2.0], 0).is_err());
+        assert!(crate::vector::polygonize_grid(&short_values, 0).is_err());
 
         let tiny = ContourGrid {
             width: 1,
@@ -641,9 +641,9 @@ mod tests {
             values: vec![5.0],
         };
         assert!(march_contours(&tiny, &[5.0], 0).is_err());
-        assert!(crate::march_isobands(&tiny, &[0.0, 10.0], 0).is_err());
+        assert!(crate::vector::march_isobands(&tiny, &[0.0, 10.0], 0).is_err());
         // 1x1 grid is valid for discrete pixel polygonization.
-        assert_eq!(crate::polygonize_grid(&tiny, 0).unwrap().len(), 1);
+        assert_eq!(crate::vector::polygonize_grid(&tiny, 0).unwrap().len(), 1);
 
         let zero = ContourGrid {
             width: 0,
@@ -655,7 +655,7 @@ mod tests {
             values: Vec::new(),
         };
         assert!(march_contours(&zero, &[0.0], 0).is_err());
-        assert!(crate::march_isobands(&zero, &[0.0, 1.0], 0).is_err());
-        assert!(crate::polygonize_grid(&zero, 0).unwrap().is_empty());
+        assert!(crate::vector::march_isobands(&zero, &[0.0, 1.0], 0).is_err());
+        assert!(crate::vector::polygonize_grid(&zero, 0).unwrap().is_empty());
     }
 }

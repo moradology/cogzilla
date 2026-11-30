@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
-use cogzilla_raster::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
+use crate::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::CatalogError;
@@ -232,11 +232,11 @@ impl GeoparquetCatalog {
         }
 
         let tile_poly: Polygon = vec![vec![
-            (west, south),
-            (east, south),
-            (east, north),
-            (west, north),
-            (west, south),
+            [west, south],
+            [east, south],
+            [east, north],
+            [west, north],
+            [west, south],
         ]];
         let mut cover = Coverage::new(&[tile_poly], grid_spec);
         let use_early_exit = !eff_sort_by_datetime && cover.is_some();
@@ -730,11 +730,11 @@ impl GeoparquetCatalog {
             } else {
                 row_bbox.map(|[x0, y0, x1, y1]| {
                     vec![vec![vec![
-                        (x0, y0),
-                        (x1, y0),
-                        (x1, y1),
-                        (x0, y1),
-                        (x0, y0),
+                        [x0, y0],
+                        [x1, y0],
+                        [x1, y1],
+                        [x0, y1],
+                        [x0, y0],
                     ]]]
                 })
             };

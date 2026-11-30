@@ -116,7 +116,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
         let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
         let out_dim = (query_ts as f32 + 2.0 * pq.buffer).round() as u32;
-        let (_, scenes) = query_scenes_3857(&mosaic, buf_bbox, pq, cogzilla_raster::coverage::SampleGrid::for_image(out_dim, out_dim, true)).await?;
+        let (_, scenes) = query_scenes_3857(&mosaic, buf_bbox, pq, cogzilla_catalog::coverage::SampleGrid::for_image(out_dim, out_dim, true)).await?;
         if scenes.is_empty() {
             let (treq, ct) = build_tile_request(Some(engine), tile, sc, ext, pq, empty_default_bands(pq), cogzilla_raster::SampleType::Uint8, false, None)?;
             validate_mosaic_tile_params(pq, treq.tile_size)?;

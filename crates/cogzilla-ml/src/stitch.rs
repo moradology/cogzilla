@@ -22,7 +22,7 @@ use cogzilla_parquet::writer::{
     encode_wkb_polygon, write_geoparquet,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{ContourGrid, march_isobands, polygonize_grid};
+use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 use serde_json::{Value, json};
 
 use crate::MlError;

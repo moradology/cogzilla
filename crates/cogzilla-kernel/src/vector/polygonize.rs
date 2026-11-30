@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
 
-use crate::contours::ContourGrid;
-use crate::isobands::nest_rings;
-use crate::mvt::shoelace_2x_i64;
+use super::contours::ContourGrid;
+use super::isobands::nest_rings;
+use super::mvt::shoelace_2x_i64;
 
 /// Extracted polygon collection for a single discrete raster class value.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,7 +207,7 @@ pub fn polygonize_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mvt::shoelace_2x_f64;
+    use super::super::mvt::shoelace_2x_f64;
 
     #[test]
     fn polygonize_nested_islands_holes_and_nodata_on_pixel_corners() {

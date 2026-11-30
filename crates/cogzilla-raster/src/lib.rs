@@ -25,30 +25,14 @@
 //! # Ok::<(), cogzilla_raster::ParseEnumError>(())
 //! ```
 
-pub mod contours;
-pub mod coverage;
 pub mod dem;
-pub mod isobands;
-pub mod mvt;
 pub mod pansharpen;
-pub mod polygonize;
 pub mod speckle;
 pub mod temporal;
 pub mod text;
 pub mod vocab;
-pub use contours::{
-    ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
-};
-pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
-pub use isobands::{IsobandLevel, march_isobands};
-pub use mvt::{
-    DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT, GeomType, MvtFeature, MvtLayer, MvtValue, VarintError,
-    decode_varint_u32, decode_varint_u64, encode_lines_mvt, encode_mvt_tile, encode_polygons_mvt,
-    encode_varint_u32, encode_varint_u64, orient_ring_y_up, sutherland_hodgman_clip_ring,
-};
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
-pub use polygonize::{PolygonizedClass, polygonize_grid};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{Bounds, Crs, Size, ValueRange};
@@ -190,12 +174,6 @@ impl SampleType {
         }
     }
 
-    /// Alias for [`Self::numpy_name`] used by GeoTIFF/GDAL metadata builders.
-    #[inline(always)]
-    pub const fn gdal_name(self) -> &'static str {
-        self.numpy_name()
-    }
-
     /// Parse a canonical NumPy dtype name (`"uint8"`, `"float32"`, `"bool"`, `"float16"`, …).
     #[inline]
     pub fn from_numpy_name(s: &str) -> Option<Self> {
@@ -241,7 +219,7 @@ impl SampleType {
         }
     }
 
-    /// The `(min, max)` range of the dtype this type is *reported* as (`gdal_name`), for
+    /// The `(min, max)` range of the dtype this type is *reported* as ([`Self::numpy_name`]), for
     /// TiTiler's `dtype_ranges` default rescale. Packed types (`Uint1`, `Uint4`, `Uint12`)
     /// report their unpacked GDAL dtype's range (`0..255` / `0..65535`); floats and complex return `None`.
     #[inline(always)]
@@ -646,7 +624,6 @@ mod tests {
         ];
         for st in all {
             assert!(matches!(st.bytes_per_sample(), 1 | 2 | 4 | 8 | 16));
-            assert_eq!(st.gdal_name(), st.numpy_name());
             let parsed = SampleType::from_numpy_name(st.numpy_name()).unwrap();
             if matches!(st, SampleType::Uint1 | SampleType::Uint4) {
                 assert_eq!(parsed, SampleType::Uint8);

@@ -1,7 +1,7 @@
 //! GeoJSON & shared coverage helpers for `cogzilla-pgstac`.
 
-pub(crate) use cogzilla_raster::coverage::{Coverage, Polygon, Ring, polygons_from_wkb};
-pub use cogzilla_raster::coverage::SampleGrid;
+pub(crate) use cogzilla_catalog::coverage::{Coverage, Polygon, Ring, polygons_from_wkb};
+pub use cogzilla_catalog::coverage::SampleGrid;
 use serde_json::Value;
 
 /// The polygons of a GeoJSON `Polygon` or `MultiPolygon`. `None` for any other geometry:
@@ -10,7 +10,7 @@ pub(crate) fn polygons_from_geojson(geometry: &Value) -> Option<Vec<Polygon>> {
     let ring = |v: &Value| -> Option<Ring> {
         v.as_array()?
             .iter()
-            .map(|p| Some((p.get(0)?.as_f64()?, p.get(1)?.as_f64()?)))
+            .map(|p| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]))
             .collect()
     };
     let polygon = |v: &Value| -> Option<Polygon> { v.as_array()?.iter().map(ring).collect() };

@@ -10,7 +10,7 @@ use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_raster::coverage::SampleGrid;
+use cogzilla_catalog::coverage::SampleGrid;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
 

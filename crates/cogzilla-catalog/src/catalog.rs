@@ -142,7 +142,7 @@ impl CatalogScene {
 #[derive(Debug, Clone, Default)]
 pub struct CatalogQuery {
     pub bbox_3857: [f64; 4],
-    pub grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    pub grid: Option<crate::coverage::SampleGrid>,
     pub assets: Vec<String>,
     pub datetime: Option<String>,
     pub collections: Vec<String>,
@@ -171,7 +171,7 @@ pub trait SceneCatalog: Send + Sync {
         min_y: f64,
         max_x: f64,
         max_y: f64,
-        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+        _grid: Option<crate::coverage::SampleGrid>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
@@ -238,7 +238,7 @@ pub trait SceneCatalog: Send + Sync {
         _max_x: f64,
         _max_y: f64,
         _range: &'a DatetimeRange,
-        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+        _grid: Option<crate::coverage::SampleGrid>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>
@@ -636,7 +636,7 @@ impl SceneCatalog for InMemoryCatalog {
         max_x: f64,
         max_y: f64,
         range: &'a DatetimeRange,
-        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+        _grid: Option<crate::coverage::SampleGrid>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Result<Vec<String>, crate::CatalogError>>

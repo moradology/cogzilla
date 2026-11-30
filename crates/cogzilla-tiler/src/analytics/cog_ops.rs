@@ -120,7 +120,7 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
         let rb: Vec<serde_json::Value> = (0..count)
             .map(|i| {
                 let mut b = serde_json::Map::new();
-                b.insert("data_type".into(), serde_json::json!(full.sample_type.gdal_name()));
+                b.insert("data_type".into(), serde_json::json!(full.sample_type.numpy_name()));
                 b.insert(
                     "scale".into(),
                     serde_json::json!(cog.index.scales_f64.get(i).copied().unwrap_or(1.0)),
