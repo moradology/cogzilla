@@ -48,6 +48,7 @@ pub struct ZarrOpenOpts {
     pub threshold_explicit: Option<f64>,
     pub cube_vars_hint: Option<Vec<String>>,
     pub require_pinned: bool,
+    pub default_multiscale: bool,
 }
 
 impl Default for ZarrOpenOpts {
@@ -62,6 +63,7 @@ impl Default for ZarrOpenOpts {
             threshold_explicit: None,
             cube_vars_hint: None,
             require_pinned: false,
+            default_multiscale: false,
         }
     }
 }
@@ -455,7 +457,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     })
 }
 
-fn json_to_band_stats(v: &Value) -> BandStats {
+pub(super) fn json_to_band_stats(v: &Value) -> BandStats {
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
     let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
     let hist = v

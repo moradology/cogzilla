@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
 use crate::cog::EngineStats;
 use crate::gpu::{BboxCoordSource, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
+use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
 use crate::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
@@ -27,9 +28,94 @@ use crate::zarr::cache::ZarrCaches;
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source, encode_zarr_npy,
-    encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window, render_zarr_coords_to_bytes,
-    render_zarr_rect_scalar_plane, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
+    encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window,
+    render_zarr_coords_to_bytes_with_path, render_zarr_rect_scalar_plane, resolve_zarr_tif_dtype,
+    zarr_wide_f64_dtype,
 };
+
+/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
+/// and falling back to general rendering otherwise, returning both encoded bytes and [`RenderPath`].
+#[allow(clippy::too_many_arguments)]
+pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
+    gpu: Option<&GpuBackend>,
+    stats: Option<&EngineStats>,
+    caches: &ZarrCaches,
+    store_url: &str,
+    validator: &str,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    tms_id: &str,
+    tms_epsg: u16,
+    coord: TileCoord,
+    dst_crs: &CrsModel,
+    tile_bounds: [f64; 4],
+    tile_size: u32,
+    out_dim: u32,
+    buffer: f32,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Result<(Bytes, RenderPath), ZarrError> {
+    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
+        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || opts.has_colormap_override
+            || opts.has_color_formula);
+    let needs_general = opts.has_algorithm
+        || opts.has_expression
+        || opts.has_color_formula
+        || opts.has_colormap_override
+        || buffer > 0.0
+        || !opts.return_mask;
+
+    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
+        render_zarr_tile_fast_256_with_path(
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            tms_id,
+            tms_epsg,
+            coord,
+            dst_crs,
+            tile_bounds,
+            opts,
+            fmt,
+        )
+        .await
+    } else {
+        render_zarr_coords_to_bytes_with_path(
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            dst_crs,
+            tile_bounds,
+            tms_epsg,
+            out_dim,
+            out_dim,
+            None,
+            opts,
+            spec,
+            fmt,
+        )
+        .await
+    }
+}
 
 /// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
 /// and falling back to general rendering otherwise.
@@ -56,63 +142,30 @@ pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
-    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
-        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
-    let styled_tif = fmt == OutputFormat::RawF32
-        && (opts.rescale.is_some()
-            || opts.colormap_explicit
-            || opts.has_colormap_override
-            || opts.has_color_formula);
-    let needs_general = opts.has_algorithm
-        || opts.has_expression
-        || opts.has_color_formula
-        || opts.has_colormap_override
-        || buffer > 0.0
-        || !opts.return_mask;
-
-    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
-        render_zarr_tile_fast_256(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            tms_id,
-            tms_epsg,
-            coord,
-            dst_crs,
-            tile_bounds,
-            opts,
-            fmt,
-        )
-        .await
-    } else {
-        render_zarr_coords_to_bytes(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            dst_crs,
-            tile_bounds,
-            tms_epsg,
-            out_dim,
-            out_dim,
-            None,
-            opts,
-            spec,
-            fmt,
-        )
-        .await
-    }
+    render_zarr_tile_raster_bytes_with_path(
+        gpu,
+        stats,
+        caches,
+        store_url,
+        validator,
+        store,
+        sel_var,
+        geo,
+        selection,
+        tms_id,
+        tms_epsg,
+        coord,
+        dst_crs,
+        tile_bounds,
+        tile_size,
+        out_dim,
+        buffer,
+        opts,
+        spec,
+        fmt,
+    )
+    .await
+    .map(|(b, _)| b)
 }
 
 /// Fast-path 256×256 Zarr tile renderer (CPU + optional GPU slab cache), returning encoded bytes
@@ -136,6 +189,47 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
     opts: &ZarrRenderOpts,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
+    render_zarr_tile_fast_256_with_path(
+        gpu,
+        stats,
+        caches,
+        store_url,
+        validator,
+        store,
+        sel_var,
+        geo,
+        selection,
+        tms_id,
+        tms_epsg,
+        coord,
+        dst_crs,
+        tile_bounds,
+        opts,
+        fmt,
+    )
+    .await
+    .map(|(b, _)| b)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
+    gpu: Option<&GpuBackend>,
+    stats: Option<&EngineStats>,
+    caches: &ZarrCaches,
+    store_url: &str,
+    validator: &str,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    tms_id: &str,
+    tms_epsg: u16,
+    coord: TileCoord,
+    dst_crs: &CrsModel,
+    tile_bounds: [f64; 4],
+    opts: &ZarrRenderOpts,
+    fmt: OutputFormat,
+) -> Result<(Bytes, RenderPath), ZarrError> {
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let (rmin, rmax) = opts.rescale.unwrap_or((0.0, 255.0));
@@ -222,6 +316,7 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
         }
     };
 
+    let mut path = RenderPath::FusedCpu;
     let bytes = match fmt {
         OutputFormat::RawF32 => {
             let raw = if !src.is_complex()
@@ -233,6 +328,7 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
                 if let Some(st) = stats {
                     st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 }
+                path = RenderPath::Gpu;
                 gpu_raw
             } else {
                 render_256(
@@ -262,6 +358,7 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
                 if let Some(st) = stats {
                     st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 }
+                path = RenderPath::Gpu;
                 gpu_raw
             } else {
                 render_256(
@@ -289,19 +386,20 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
                 if let Some(st) = stats {
                     st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 }
+                path = RenderPath::Gpu;
                 gpu_bytes
             } else {
                 render_256(&plan, &src, &style)
             }
         }
     };
-    Ok(bytes)
+    Ok((bytes, path))
 }
 
 /// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
-/// returning `{ "coordinates": [px, py], "values": [val], "band_names": ["b1"] }`.
+/// returning a typed [`PointResult`].
 #[allow(clippy::too_many_arguments)]
-pub async fn query_zarr_point_single<Z: ZarrStore>(
+pub async fn query_zarr_point_result<Z: ZarrStore>(
     caches: &ZarrCaches,
     store: &Z,
     sel_var: &SelectedVariable<'_>,
@@ -313,7 +411,7 @@ pub async fn query_zarr_point_single<Z: ZarrStore>(
     unscale: bool,
     nodata: Option<f32>,
     complex_mode: Option<ComplexMode>,
-) -> Result<Value, ZarrError> {
+) -> Result<PointResult, ZarrError> {
     let (lon, lat) = if let Some(epsg) = coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
@@ -366,24 +464,57 @@ pub async fn query_zarr_point_single<Z: ZarrStore>(
     let refs = wb.block_refs();
     let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
 
-    let val_json = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
+    let val = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
         let cm = complex_mode.unwrap_or(ComplexMode::Amplitude);
         let (re, im) = src.sample_complex_checked(col, row);
         let v = cogzilla_kernel::project_complex(re, im, cm);
-        if v.is_finite() { json!(v) } else { Value::Null }
+        v.is_finite().then_some(f64::from(v))
     } else if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
         let v = src.sample_f64_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
+        (!v.is_nan()).then_some(v)
     } else {
         let v = src.sample_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
+        (!v.is_nan()).then_some(f64::from(v))
     };
 
-    Ok(json!({
-        "coordinates": [px, py],
-        "values": [val_json],
-        "band_names": ["b1"],
-    }))
+    Ok(PointResult {
+        coordinates: [px, py],
+        values: vec![val],
+        band_names: vec!["b1".into()],
+    })
+}
+
+/// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
+/// returning `{ "coordinates": [px, py], "values": [val], "band_names": ["b1"] }`.
+#[allow(clippy::too_many_arguments)]
+pub async fn query_zarr_point_single<Z: ZarrStore>(
+    caches: &ZarrCaches,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    px: f64,
+    py: f64,
+    coord_crs: Option<u16>,
+    unscale: bool,
+    nodata: Option<f32>,
+    complex_mode: Option<ComplexMode>,
+) -> Result<Value, ZarrError> {
+    let pt = query_zarr_point_result(
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        px,
+        py,
+        coord_crs,
+        unscale,
+        nodata,
+        complex_mode,
+    )
+    .await?;
+    Ok(json!(pt))
 }
 
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,

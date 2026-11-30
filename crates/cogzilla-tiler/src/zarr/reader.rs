@@ -1,15 +1,18 @@
 //! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ZarrByteStore`].
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{ByteStore, MaybeSend};
-use cogzilla_kernel::OutputFormat;
-use cogzilla_proj::CrsModel;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_raster::ComplexMode;
 use cogzilla_tms::GeoBox;
-use cogzilla_zarr::{ZarrCaps, ZarrHierarchy, select_variable};
+use cogzilla_zarr::{GroupView, ZarrCaps, ZarrError, ZarrHierarchy, select_variable};
+use cogzilla_zonal::{PolygonMask, StatsOptions};
+use serde_json::Value;
 
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::EngineStats;
@@ -27,18 +30,24 @@ use crate::vector::{
 };
 
 use super::asset::{
-    OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed, query_zarr_point_value,
+    OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed, json_to_band_stats,
 };
 use super::cache::ZarrCaches;
 use super::grid_coords::build_zarr_rect_coords;
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
+use super::metadata::{resolve_default_multiscale_group, resolve_multiscale_group_for_tile};
+use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
-    read_zarr_window, render_zarr_rect_scalar_plane,
+    read_zarr_window, render_zarr_coords_to_bytes_with_path, render_zarr_rect_scalar_plane,
     resolve_zarr_selection,
 };
-use super::store_adapter::{ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
+use super::tile::{
+    compute_zarr_whole_stats_json, query_zarr_point_result, render_zarr_tile_raster_bytes_with_path,
+};
+use super::zonal::compute_zarr_mask_stats;
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
     let alpha: Vec<u8> = vals
@@ -65,11 +74,11 @@ pub struct ZarrReader<S: ByteStore> {
 }
 
 impl<S: ZarrByteStore> ZarrReader<S> {
-    /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], optional [`GpuBackend`],
-    /// URI, optional variable/group, and [`ZarrOpenOpts`].
     #[allow(clippy::too_many_arguments)]
-    pub async fn open(
-        store: &S,
+    async fn from_store_and_hierarchy(
+        adapter: ByteStoreZarrAdapter<S>,
+        hierarchy: Arc<ZarrHierarchy>,
+        validator: String,
         caches: &Arc<ZarrCaches>,
         gpu: Option<Arc<GpuBackend>>,
         stats: Option<Arc<EngineStats>>,
@@ -77,12 +86,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         variable: Option<&str>,
         group: Option<&str>,
         opts: &ZarrOpenOpts,
-    ) -> Result<Arc<Self>, TilerError> {
-        let (adapter, hierarchy, validator) =
-            open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref)
-                .await
-                .map_err(zarr_err_to_tiler_err)?;
-        let grp = hierarchy.group(group).map_err(zarr_err_to_tiler_err)?;
+    ) -> Result<Arc<Self>, ZarrError> {
+        let grp = hierarchy.group(group)?;
 
         let effective_var = match variable {
             Some(v) => Some(v.to_string()),
@@ -106,8 +111,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         };
 
-        let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())
-            .map_err(zarr_err_to_tiler_err)?;
+        let sel_var = select_variable(&hierarchy, group, effective_var.as_deref())?;
         let geo = caches
             .resolve_geo_cached(
                 Some(uri),
@@ -118,8 +122,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 &sel_var.name,
                 sel_var.meta,
             )
-            .await
-            .map_err(zarr_err_to_tiler_err)?;
+            .await?;
 
         let selection = if opts.temporal_op.is_some() || opts.require_pinned {
             resolve_zarr_selection(
@@ -134,8 +137,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 opts.trend_unit.as_deref(),
                 opts.threshold_explicit,
             )
-            .await
-            .map_err(zarr_err_to_tiler_err)?
+            .await?
         } else {
             ZarrBandSelection::Single(Vec::new())
         };
@@ -173,6 +175,110 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             gpu,
             stats,
         }))
+    }
+
+    /// Open a [`ZarrReader<S>`] preserving exact [`ZarrError`] variants (e.g. for `/zarr/*` HTTP
+    /// status mapping). Respects `opts.default_multiscale` when resolving the active group.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_zarr(
+        store: &S,
+        caches: &Arc<ZarrCaches>,
+        gpu: Option<Arc<GpuBackend>>,
+        stats: Option<Arc<EngineStats>>,
+        uri: &str,
+        variable: Option<&str>,
+        group: Option<&str>,
+        opts: &ZarrOpenOpts,
+    ) -> Result<Arc<Self>, ZarrError> {
+        let (adapter, hierarchy, validator) =
+            open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
+        let eff_group = if opts.default_multiscale {
+            resolve_default_multiscale_group(&hierarchy, group, variable)
+        } else {
+            group.map(str::to_string)
+        };
+        Self::from_store_and_hierarchy(
+            adapter,
+            hierarchy,
+            validator,
+            caches,
+            gpu,
+            stats,
+            uri,
+            variable,
+            eff_group.as_deref(),
+            opts,
+        )
+        .await
+    }
+
+    /// Open a [`ZarrReader<S>`] selecting the optimal multiscale overview group for a tile's
+    /// target CRS, bounds, and output pixel dimension, preserving exact [`ZarrError`] variants.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_zarr_for_tile(
+        store: &S,
+        caches: &Arc<ZarrCaches>,
+        gpu: Option<Arc<GpuBackend>>,
+        stats: Option<Arc<EngineStats>>,
+        uri: &str,
+        variable: Option<&str>,
+        group: Option<&str>,
+        dst_crs: &CrsModel,
+        tile_bounds: [f64; 4],
+        out_dim: u32,
+        opts: &ZarrOpenOpts,
+    ) -> Result<Arc<Self>, ZarrError> {
+        let (adapter, hierarchy, validator) =
+            open_store_and_hierarchy_with_ref(store, caches, uri, &opts.icechunk_ref).await?;
+        let eff_group = resolve_multiscale_group_for_tile(
+            caches,
+            (!uri.is_empty()).then_some(uri),
+            &validator,
+            &adapter,
+            &hierarchy,
+            group,
+            variable,
+            dst_crs,
+            tile_bounds,
+            out_dim,
+        )
+        .await;
+        Self::from_store_and_hierarchy(
+            adapter,
+            hierarchy,
+            validator,
+            caches,
+            gpu,
+            stats,
+            uri,
+            variable,
+            eff_group.as_deref(),
+            opts,
+        )
+        .await
+    }
+
+    /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], optional [`GpuBackend`],
+    /// URI, optional variable/group, and [`ZarrOpenOpts`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open(
+        store: &S,
+        caches: &Arc<ZarrCaches>,
+        gpu: Option<Arc<GpuBackend>>,
+        stats: Option<Arc<EngineStats>>,
+        uri: &str,
+        variable: Option<&str>,
+        group: Option<&str>,
+        opts: &ZarrOpenOpts,
+    ) -> Result<Arc<Self>, TilerError> {
+        Self::open_zarr(store, caches, gpu, stats, uri, variable, group, opts)
+            .await
+            .map_err(zarr_err_to_tiler_err)
+    }
+
+    /// Active group view in the opened Zarr hierarchy.
+    pub fn group(&self) -> Result<GroupView<'_>, ZarrError> {
+        self.hierarchy.group(self.asset.group_path.as_deref())
     }
 
     /// Data variable names in the active group.
@@ -439,7 +545,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             };
             render_opts.has_expression = render_spec.expr.is_some();
             let sel_var = self.asset.selected_variable();
-            let (plane, _, _) = render_zarr_rect_scalar_plane(
+            let (plane, render_spec, _) = render_zarr_rect_scalar_plane(
                 &self.asset.store,
                 &self.asset.caches,
                 &sel_var,
@@ -455,8 +561,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
             )
             .await
-            .map_err(zarr_err_to_tiler_err)?;
-            let vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+            .map_err(TilerError::Zarr)?;
+            let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
             let grid = cogzilla_raster::ContourGrid::from_pixel_centers(
                 dst_bounds,
                 out_w as usize,
@@ -619,7 +725,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let (bytes, path) = super::render::render_zarr_coords_to_bytes_with_path(
+        let (bytes, path) = render_zarr_coords_to_bytes_with_path(
             self.gpu.as_deref(),
             self.stats.as_deref(),
             &self.asset.caches,
@@ -640,13 +746,222 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             fmt,
         )
         .await
-        .map_err(zarr_err_to_tiler_err)?;
+        .map_err(TilerError::Zarr)?;
 
         Ok(EncodedOutput {
             bytes,
             content_type,
             path,
         })
+    }
+
+    /// Render a raster tile using the 256×256 SIMD/GPU fast path when eligible and falling back
+    /// to fused coordinate rendering otherwise, returning [`EncodedOutput`] with exact [`ZarrError`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_tile_raster(
+        &self,
+        tms_id: &str,
+        tms_epsg: u16,
+        coord: TileCoord,
+        dst_crs: &CrsModel,
+        tile_bounds: [f64; 4],
+        tile_size: u32,
+        out_dim: u32,
+        buffer: f32,
+        opts: &ZarrRenderOpts,
+        spec: &ZarrRenderSpec,
+        fmt: OutputFormat,
+        content_type: &'static str,
+    ) -> Result<EncodedOutput, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        let (bytes, path) = render_zarr_tile_raster_bytes_with_path(
+            self.gpu.as_deref(),
+            self.stats.as_deref(),
+            &self.asset.caches,
+            &self.asset.store_url,
+            &self.asset.validator,
+            &self.asset.store,
+            &sel_var,
+            &self.asset.geo,
+            &self.selection,
+            tms_id,
+            tms_epsg,
+            coord,
+            dst_crs,
+            tile_bounds,
+            tile_size,
+            out_dim,
+            buffer,
+            opts,
+            spec,
+            fmt,
+        )
+        .await?;
+        Ok(EncodedOutput {
+            bytes,
+            content_type,
+            path,
+        })
+    }
+
+    /// Render an arbitrary rectangular target (bbox, preview, or polygon-masked feature) with
+    /// full [`ZarrRenderOpts`]/[`ZarrRenderSpec`] fidelity and exact [`ZarrError`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_rect(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        dst_epsg: u16,
+        out_w: u32,
+        out_h: u32,
+        poly_mask: Option<&PolygonMask>,
+        opts: &ZarrRenderOpts,
+        spec: &ZarrRenderSpec,
+        fmt: OutputFormat,
+        content_type: &'static str,
+    ) -> Result<EncodedOutput, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        let (bytes, path) = render_zarr_coords_to_bytes_with_path(
+            self.gpu.as_deref(),
+            self.stats.as_deref(),
+            &self.asset.caches,
+            &self.asset.store_url,
+            &self.asset.validator,
+            &self.asset.store,
+            &sel_var,
+            &self.asset.geo,
+            &self.selection,
+            dst_crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            poly_mask,
+            opts,
+            spec,
+            fmt,
+        )
+        .await?;
+        Ok(EncodedOutput {
+            bytes,
+            content_type,
+            path,
+        })
+    }
+
+    /// Sample a scalar `f32` plane over `dst_bounds` (used by vector tiles and contours).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_scalar_plane(
+        &self,
+        dst_crs: &CrsModel,
+        dst_bounds: [f64; 4],
+        out_w: u32,
+        out_h: u32,
+        opts: &ZarrRenderOpts,
+        spec: ZarrRenderSpec,
+        resample_override: Option<ResampleMode>,
+    ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        render_zarr_rect_scalar_plane(
+            &self.asset.store,
+            &self.asset.caches,
+            &sel_var,
+            &self.asset.geo,
+            &self.selection,
+            dst_crs,
+            dst_bounds,
+            out_w,
+            out_h,
+            opts,
+            spec,
+            resample_override,
+            self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+        )
+        .await
+    }
+
+    /// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) with full temporal reducer,
+    /// complex SAR mode, and custom CRS support.
+    pub async fn point_zarr(
+        &self,
+        px: f64,
+        py: f64,
+        coord_crs: Option<u16>,
+        unscale: bool,
+        nodata: Option<f32>,
+        complex_mode: Option<ComplexMode>,
+    ) -> Result<PointResult, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        query_zarr_point_result(
+            &self.asset.caches,
+            &self.asset.store,
+            &sel_var,
+            &self.asset.geo,
+            &self.selection,
+            px,
+            py,
+            coord_crs,
+            unscale,
+            nodata,
+            complex_mode,
+        )
+        .await
+    }
+
+    /// Compute whole-array TiTiler statistics JSON (`{ "b1": ... }`) using the GPU reducer when
+    /// available and supporting temporal reductions and wide `f64` dtypes.
+    pub async fn whole_statistics_json(
+        &self,
+        unscale: bool,
+        nodata: Option<f32>,
+        opts: &StatsOptions,
+    ) -> Result<Value, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        compute_zarr_whole_stats_json(
+            self.gpu.as_deref(),
+            self.stats.as_deref(),
+            &self.asset.caches,
+            &self.asset.store_url,
+            &self.asset.validator,
+            &self.asset.store,
+            &sel_var,
+            &self.selection,
+            unscale,
+            nodata,
+            opts,
+        )
+        .await
+    }
+
+    /// Compute zonal statistics JSON (`{ "b1": ... }`) over a polygon mask using this reader's
+    /// active variable, selection (including temporal reducers), and GPU backend.
+    pub async fn mask_statistics_json(
+        &self,
+        mask: &PolygonMask,
+        area_weighted: bool,
+        unscale: bool,
+        nodata: Option<f32>,
+        opts: &StatsOptions,
+        empty_if_outside: bool,
+    ) -> Result<Value, ZarrError> {
+        let sel_var = self.asset.selected_variable();
+        compute_zarr_mask_stats(
+            self.gpu.as_deref(),
+            self.stats.as_deref(),
+            &self.asset.caches,
+            &self.asset.store,
+            &sel_var,
+            &self.asset.geo,
+            &self.selection,
+            mask,
+            area_weighted,
+            unscale,
+            nodata,
+            opts,
+            empty_if_outside,
+            self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+        )
+        .await
     }
 }
 
@@ -683,22 +998,44 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
         lat: f64,
         opts: &PointOpts,
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let asset = Arc::clone(&self.asset);
+        let this = self.clone();
         let unscale = opts.unscale;
         let nodata = opts.nodata_override;
-        async move { query_zarr_point_value(&asset, lon, lat, lon, lat, unscale, nodata).await }
+        async move {
+            this.point_zarr(lon, lat, None, unscale, nodata, None)
+                .await
+                .map_err(TilerError::Zarr)
+        }
     }
 
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let asset = Arc::clone(&self.asset);
-        let gpu = self.gpu.clone();
-        let stats = self.stats.clone();
+        let this = self.clone();
         let opts = opts.clone();
         async move {
-            compute_zarr_asset_stats_typed(gpu.as_deref(), stats.as_deref(), &asset, &opts).await
+            if opts.max_size == 0 || this.selection.is_temporal() {
+                let val = this
+                    .whole_statistics_json(opts.unscale, opts.nodata_override, &opts.stats)
+                    .await
+                    .map_err(TilerError::Zarr)?;
+                let mut bands = BTreeMap::new();
+                if let Some(obj) = val.as_object() {
+                    for (k, v) in obj {
+                        bands.insert(k.clone(), json_to_band_stats(v));
+                    }
+                }
+                Ok(DatasetStatistics { bands })
+            } else {
+                compute_zarr_asset_stats_typed(
+                    this.gpu.as_deref(),
+                    this.stats.as_deref(),
+                    &this.asset,
+                    &opts,
+                )
+                .await
+            }
         }
     }
 }

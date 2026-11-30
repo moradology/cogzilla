@@ -1,15 +1,16 @@
 //! Thin HTTP handlers for `/zarr/statistics` (GET/POST), `/zarr/points`, `/zarr/profile`,
-//! and `/zarr/feature` (POST).
+//! and `/zarr/feature` (POST), backed by [`ZarrReader`](cogzilla_tiler::ZarrReader) (`DatasetReader`).
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_proj::CrsModel;
+use cogzilla_tiler::DatasetReader;
 use cogzilla_tiler::zarr::{
-    OwnedSelectedVariable, ZarrBandSelection, resolve_zarr_feature_bounds,
-    resolve_zarr_profile_target, wrap_feature_statistics,
+    ZarrBandSelection, resolve_zarr_feature_bounds, resolve_zarr_profile_target,
+    wrap_feature_statistics,
 };
-use cogzilla_zarr::{SelectedVariable, ZarrError, ZarrGeo, select_variable};
+use cogzilla_zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};
@@ -19,12 +20,11 @@ use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
 
 use super::query::{
-    ZarrQuery, open_store_and_hierarchy, open_zarr_ctx, parse_output_format,
-    resolve_zarr_selection, zarr_render_spec_from_query,
+    ZarrQuery, open_zarr_reader, parse_output_format, zarr_render_spec_from_query,
 };
-use super::render::{render_zarr_coords_to_bytes, resolve_zarr_auto_rescale};
+use super::render::{render_zarr_via_reader, resolve_zarr_auto_rescale};
 use super::routes::json_ok;
-use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches};
+use super::{ServerZarrReader, server_zarr_caches};
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
     code.map(|c| {
@@ -36,43 +36,30 @@ fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError>
     .transpose()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn compute_zarr_mask_stats(
-    engine: &TileEngine,
-    store: &ServerZarrStore,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    mask: &PolygonMask,
-    q: &ZarrQuery,
-    empty_if_outside: bool,
-) -> Result<Value, ZarrError> {
-    let opts = q.stats_opts.as_ref().map_err(|d| ZarrError::InvalidSelection { detail: d.clone() })?;
-    cogzilla_tiler::zarr::zonal::compute_zarr_mask_stats(
-        engine.gpu.as_deref(), Some(&engine.stats), server_zarr_caches(), store, sel_var, geo,
-        selection, mask, q.area_weighted, q.common.unscale, q.common.nodata, opts,
-        empty_if_outside, engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-    )
-    .await
-}
-
 #[derive(Clone)]
 struct ZarrMaskRunner {
-    engine: Arc<TileEngine>,
-    store: Arc<ServerZarrStore>,
-    var: Arc<OwnedSelectedVariable>,
-    geo: Arc<ZarrGeo>,
-    sel: Arc<ZarrBandSelection>,
+    reader: Arc<ServerZarrReader>,
     q: ZarrQuery,
 }
 
 impl ZarrMaskRunner {
     async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, EngineError> {
-        let sv = self.var.as_selected();
-        Ok(compute_zarr_mask_stats(
-            &self.engine, &self.store, &sv, &self.geo, &self.sel, &mask, &self.q, true,
-        )
-        .await?)
+        let opts = self
+            .q
+            .stats_opts
+            .as_ref()
+            .map_err(|d| ZarrError::InvalidSelection { detail: d.clone() })?;
+        Ok(self
+            .reader
+            .mask_statistics_json(
+                &mask,
+                self.q.area_weighted,
+                self.q.common.unscale,
+                self.q.common.nodata,
+                opts,
+                true,
+            )
+            .await?)
     }
 }
 
@@ -86,36 +73,23 @@ pub(super) async fn handle_statistics(
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
     super::super::statistics::reject_zones_url_with_body(q.common.zones_url.as_deref(), &body_bytes)?;
 
-    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
-    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
-        &hierarchy, q.zp.group.as_deref(), q.zp.variable.as_deref(),
-    );
-    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.zp.variable.as_deref())?;
-    let group = hierarchy.group(eff_group.as_deref())?;
-    let selection = Arc::new(resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?);
+    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, true).await?;
     let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.clone()))?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
-        let body = cogzilla_tiler::zarr::compute_zarr_whole_stats_json(
-            engine.gpu.as_deref(), Some(&engine.stats), server_zarr_caches(), q.url().unwrap_or(""),
-            &validator, &store, &sel_var, &selection, q.common.unscale, q.common.nodata, opts,
-        )
-        .await?;
+        let body = reader
+            .whole_statistics_json(q.common.unscale, q.common.nodata, opts)
+            .await?;
         return Ok(super::super::plain_resp(StatusCode::OK, Bytes::from(body.to_string()), "application/json"));
     }
 
-    let geo = resolve_geo_cached(
-        q.url(), &validator, &store, &group, eff_group.as_deref(), &sel_var.name, sel_var.meta,
-    )
-    .await?;
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
     if let Some(zones_url) = q.common.zones_url.as_deref() {
-        let ds_bounds = geo.wgs84_bounds();
+        let ds_bounds = reader.info().bounds_wgs84;
         let runner = ZarrMaskRunner {
-            engine: Arc::clone(engine), store: Arc::new(store),
-            var: Arc::new(OwnedSelectedVariable::from_selected(&sel_var)),
-            geo, sel: selection, q: q.clone(),
+            reader: Arc::clone(&reader),
+            q: q.clone(),
         };
         return super::super::statistics::execute_zones_statistics(
             engine, zones_url, q.common.id_field.as_deref(), q.common.columns.as_deref(),
@@ -133,9 +107,8 @@ pub(super) async fn handle_statistics(
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     if geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection") {
         let runner = ZarrMaskRunner {
-            engine: Arc::clone(engine), store: Arc::new(store),
-            var: Arc::new(OwnedSelectedVariable::from_selected(&sel_var)),
-            geo, sel: selection, q: q.clone(),
+            reader: Arc::clone(&reader),
+            q: q.clone(),
         };
         super::super::run_feature_collection_stats(
             &mut geojson,
@@ -152,7 +125,9 @@ pub(super) async fn handle_statistics(
     }
 
     let (mask, _) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
-    let stats = compute_zarr_mask_stats(engine, &store, &sel_var, &geo, &selection, &mask, q, false).await?;
+    let stats = reader
+        .mask_statistics_json(&mask, q.area_weighted, q.common.unscale, q.common.nodata, opts, false)
+        .await?;
     Ok(super::super::statistics::format_statistics_response(
         wrap_feature_statistics(geojson, stats), q.common.return_geometry, ndjson, None,
     ))
@@ -163,10 +138,8 @@ pub(super) async fn handle_post_points(
     q: &ZarrQuery,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
-    let ctx = open_zarr_ctx(io, q, true).await?;
-    let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
-    let band_idx = match resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, q).await?
-    {
+    let reader = open_zarr_reader(io, None, q, true, true).await?;
+    let band_idx = match &reader.selection {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
@@ -177,9 +150,10 @@ pub(super) async fn handle_post_points(
     };
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let doc = super::super::analytics::handle_zarr_points_from_parts(
-        &ctx.store, &sel_var.store_prefix, sel_var.meta, sel_var.dims.x_axis, sel_var.dims.y_axis,
-        &ctx.geo, band_idx, coord_crs_model.as_ref(), q.zp.resample, q.common.unscale,
-        q.common.nodata, q.common.expr_raw.as_deref(), &body,
+        &reader.asset.store, &reader.asset.store_prefix, &reader.asset.meta,
+        reader.asset.dims.x_axis, reader.asset.dims.y_axis, &reader.asset.geo, band_idx,
+        coord_crs_model.as_ref(), q.zp.resample, q.common.unscale, q.common.nodata,
+        q.common.expr_raw.as_deref(), &body,
     )
     .await?;
     Ok(json_ok(&doc, "application/json").map(super::super::RespBody::Full))
@@ -191,10 +165,8 @@ pub(super) async fn handle_post_profile(
     raw_query: &str,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
-    let ctx = open_zarr_ctx(io, q, true).await?;
-    let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
-    let band_idx = match resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, q).await?
-    {
+    let reader = open_zarr_reader(io, None, q, true, true).await?;
+    let band_idx = match &reader.selection {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
@@ -203,23 +175,25 @@ pub(super) async fn handle_post_profile(
             .into());
         }
     };
+    let sel_var = reader.asset.selected_variable();
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let (prof, resample, ds_m) = super::super::analytics::prepare_zarr_profile(
-        raw_query, q.zp.resample, q.resample_explicit(), coord_crs_model.as_ref(), &ctx.geo,
-        sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32,
-        sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32,
+        raw_query, q.zp.resample, q.resample_explicit(), coord_crs_model.as_ref(),
+        &reader.asset.geo,
+        reader.asset.meta.shape[reader.asset.dims.x_axis].min(u32::MAX as u64) as u32,
+        reader.asset.meta.shape[reader.asset.dims.y_axis].min(u32::MAX as u64) as u32,
         &body,
     )?;
     let target = resolve_zarr_profile_target(
-        server_zarr_caches(), q.url(), &ctx.validator, &ctx.store, &ctx.hierarchy,
-        q.zp.group.as_deref(), &sel_var, Arc::clone(&ctx.geo), band_idx, &q.zp.sel, q.zp.bidx,
-        q.zp.decode_times, q.zp.temporal_op.as_deref(), q.zp.trend_unit.as_deref(),
-        q.zp.threshold_explicit, ds_m,
+        server_zarr_caches(), q.url(), &reader.asset.validator, &reader.asset.store,
+        &reader.hierarchy, q.zp.group.as_deref(), &sel_var, Arc::clone(&reader.asset.geo),
+        band_idx, &q.zp.sel, q.zp.bidx, q.zp.decode_times, q.zp.temporal_op.as_deref(),
+        q.zp.trend_unit.as_deref(), q.zp.threshold_explicit, ds_m,
     )
     .await;
     let doc = super::super::analytics::finish_zarr_profile(
-        &ctx.store, &target.store_prefix, target.meta, target.x_axis, target.y_axis, &target.geo,
-        target.band_idx, &prof, resample, q.common.unscale, q.common.nodata,
+        &reader.asset.store, &target.store_prefix, target.meta, target.x_axis, target.y_axis,
+        &target.geo, target.band_idx, &prof, resample, q.common.unscale, q.common.nodata,
         q.common.expr_raw.as_deref(),
     )
     .await?;
@@ -238,21 +212,15 @@ pub(super) async fn handle_post_feature(
     let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
     let _spec = zarr_render_spec_from_query(q)?;
-    let ctx = open_zarr_ctx(&engine.store, q, false).await?;
-    let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
-    let selection = resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, q).await?;
-    let (q_res, _) = resolve_zarr_auto_rescale(
-        engine, &ctx.store, &ctx.hierarchy, &sel_var, &selection, q, &ctx.validator,
-    )
-    .await?;
+    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
+    let (q_res, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q_res.coord_crs, q_res.dst_crs)?;
     let (fmt, content_type) = parse_output_format(ext, q_res.common.format_param.as_deref());
-    let encoded = render_zarr_coords_to_bytes(
-        engine, q_res.url().unwrap_or(""), &ctx.validator, &ctx.store, &sel_var, &ctx.geo,
-        &selection, &dst_crs, dst_bounds, dst_epsg, out_w, out_h, q_res.shape_mask.then_some(&mask),
-        &q_res, fmt,
+    let encoded = render_zarr_via_reader(
+        &reader, &dst_crs, dst_bounds, dst_epsg, out_w, out_h, q_res.shape_mask.then_some(&mask),
+        &q_res, fmt, content_type,
     )
     .await?;
     let mut resp = Response::builder()

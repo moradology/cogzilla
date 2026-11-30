@@ -1,9 +1,10 @@
 //! Thin HTTP handlers for Zarr metadata, dataset inspection, OGC Tilesets, TileJSON, WMTS,
-//! and Map HTML routes.
+//! and Map HTML routes, backed by [`ZarrReader`](cogzilla_tiler::ZarrReader) (`DatasetReader`).
 
 use std::sync::Arc;
 
 use bytes::Bytes;
+use cogzilla_tiler::DatasetReader;
 use cogzilla_zarr::{ZarrError, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -13,7 +14,7 @@ use serde_json::json;
 use crate::stats::build_map_html;
 use cogzilla_tms::{TmsDef, lookup_tms};
 
-use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_ctx};
+use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_reader};
 use super::routes::json_ok;
 use super::server_zarr_caches;
 
@@ -37,11 +38,11 @@ pub(super) async fn handle_info(
     q: &ZarrQuery,
     as_geojson: bool,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let ctx = open_zarr_ctx(io, q, false).await?;
-    let (sel_var, group) = (ctx.select_var(q)?, ctx.group()?);
+    let reader = open_zarr_reader(io, None, q, false, false).await?;
+    let (sel_var, group) = (reader.asset.selected_variable(), reader.group()?);
     let (info, wgs84) = cogzilla_tiler::zarr::build_zarr_info_json(
-        &ctx.store, q.zp.group.as_deref(), &sel_var, &group, &ctx.geo, &q.zp.sel,
-        q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
+        &reader.asset.store, q.zp.group.as_deref(), &sel_var, &group, &reader.asset.geo,
+        &q.zp.sel, q.zp.temporal_op.as_deref(), q.zp.decode_times, q.zp.show_times,
     )
     .await?;
     if as_geojson {
@@ -55,8 +56,12 @@ pub(super) async fn handle_bounds(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let ctx = open_zarr_ctx(io, q, false).await?;
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_bounds_json(&ctx.geo), "application/json"))
+    let reader = open_zarr_reader(io, None, q, false, false).await?;
+    let bounds = reader.info().bounds_wgs84;
+    Ok(json_ok(
+        &json!({ "bounds": bounds, "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84" }),
+        "application/json",
+    ))
 }
 
 pub(super) async fn handle_validate(
@@ -119,8 +124,8 @@ pub(super) async fn handle_tileset_list(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let ctx = open_zarr_ctx(io, q, false).await?;
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_list_json(&ctx.geo, host, raw_query), "application/json"))
+    let reader = open_zarr_reader(io, None, q, false, false).await?;
+    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query), "application/json"))
 }
 
 pub(super) async fn handle_tileset(
@@ -130,8 +135,8 @@ pub(super) async fn handle_tileset(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, ctx) = (require_tms(tms_id)?, open_zarr_ctx(io, q, false).await?);
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_json(tms, &ctx.geo, host, raw_query), "application/json"))
+    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(io, None, q, false, false).await?);
+    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_json(tms, &reader.asset.geo, host, raw_query), "application/json"))
 }
 
 pub(super) async fn handle_tilejson(
@@ -141,9 +146,8 @@ pub(super) async fn handle_tilejson(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, ctx) = (require_tms(tms_id)?, open_zarr_ctx(io, q, false).await?);
-    let sel_var = ctx.select_var(q)?;
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tilejson(tms, &ctx.geo, &sel_var.name, host, raw_query), "application/json"))
+    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(io, None, q, false, false).await?);
+    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tilejson(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/json"))
 }
 
 pub(super) fn handle_map_html(
@@ -163,7 +167,6 @@ pub(super) async fn handle_wmts(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (tms, ctx) = (require_tms(tms_id)?, open_zarr_ctx(io, q, false).await?);
-    let sel_var = ctx.select_var(q)?;
-    Ok(text_ok(cogzilla_tiler::zarr::build_zarr_wmts_xml(tms, &ctx.geo, &sel_var.name, host, raw_query), "application/xml"))
+    let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(io, None, q, false, false).await?);
+    Ok(text_ok(cogzilla_tiler::zarr::build_zarr_wmts_xml(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/xml"))
 }

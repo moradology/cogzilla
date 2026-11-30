@@ -1,17 +1,20 @@
-//! Thin HTTP query adapter and store/selection openers for `/zarr/*`.
+//! Thin HTTP query adapter and [`ZarrReader`] openers for `/zarr/*`.
 
 use std::sync::Arc;
 
 use cogzilla_kernel::OutputFormat;
+use cogzilla_proj::CrsModel;
 use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
-    ResolvedTemporalAxis, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, ZarrRenderSpecParams,
-    build_zarr_render_spec, resolve_default_multiscale_group,
+    ResolvedTemporalAxis, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec, ZarrRenderSpecParams,
+    build_zarr_render_spec,
 };
-use cogzilla_zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, select_variable};
+use cogzilla_zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
+
+use crate::engine::TileEngine;
 
 use super::super::query::{RequestParams, RescaleSpec, ZarrParams};
-use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches};
+use super::{ServerZarrReader, ServerZarrStore, server_zarr_caches};
 
 #[derive(Clone)]
 pub(super) struct ZarrQuery {
@@ -73,6 +76,29 @@ impl ZarrQuery {
             has_colormap_override: c.custom_colormap_json.is_some(),
             has_color_formula: c.color_formula.is_some(),
         }
+    }
+    pub(super) fn to_open_opts(
+        &self,
+        require_pinned: bool,
+        default_multiscale: bool,
+    ) -> Result<ZarrOpenOpts, ZarrError> {
+        let icechunk_ref = IcechunkRef::from_parts(
+            self.zp.snapshot.as_deref(),
+            self.zp.branch.as_deref(),
+            self.zp.tag.as_deref(),
+        )?;
+        Ok(ZarrOpenOpts {
+            icechunk_ref,
+            sel: if require_pinned { self.zp.sel.clone() } else { Vec::new() },
+            bidx_0based: if require_pinned { self.zp.bidx } else { None },
+            decode_times: self.zp.decode_times,
+            temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
+            trend_unit: if require_pinned { self.zp.trend_unit.clone() } else { None },
+            threshold_explicit: if require_pinned { self.zp.threshold_explicit } else { None },
+            cube_vars_hint: None,
+            require_pinned,
+            default_multiscale,
+        })
     }
 }
 
@@ -149,42 +175,49 @@ pub(super) async fn open_store_and_hierarchy(
     .await
 }
 
-pub(super) struct OpenedZarrCtx {
-    pub(super) store: ServerZarrStore,
-    pub(super) hierarchy: Arc<ZarrHierarchy>,
-    pub(super) validator: String,
-    pub(super) group_path: Option<String>,
-    pub(super) geo: Arc<ZarrGeo>,
-}
-
-impl OpenedZarrCtx {
-    pub(super) fn group(&self) -> Result<cogzilla_zarr::GroupView<'_>, ZarrError> {
-        self.hierarchy.group(self.group_path.as_deref())
-    }
-
-    pub(super) fn select_var(&self, q: &ZarrQuery) -> Result<SelectedVariable<'_>, ZarrError> {
-        select_variable(&self.hierarchy, self.group_path.as_deref(), q.zp.variable.as_deref())
-    }
-}
-
-pub(super) async fn open_zarr_ctx(
+pub(super) async fn open_zarr_reader(
     io: &Arc<cogzilla_io::CogStore>,
+    engine: Option<&Arc<TileEngine>>,
     q: &ZarrQuery,
+    require_pinned: bool,
     default_multiscale: bool,
-) -> Result<OpenedZarrCtx, ZarrError> {
-    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
-    let group_path = if default_multiscale {
-        resolve_default_multiscale_group(&hierarchy, q.zp.group.as_deref(), q.zp.variable.as_deref())
-    } else {
-        q.zp.group.clone()
-    };
-    let sel_var = select_variable(&hierarchy, group_path.as_deref(), q.zp.variable.as_deref())?;
-    let group = hierarchy.group(group_path.as_deref())?;
-    let geo = resolve_geo_cached(
-        q.url(), &validator, &store, &group, group_path.as_deref(), &sel_var.name, sel_var.meta,
+) -> Result<Arc<ServerZarrReader>, ZarrError> {
+    let opts = q.to_open_opts(require_pinned, default_multiscale)?;
+    ServerZarrReader::open_zarr(
+        io,
+        server_zarr_caches(),
+        engine.and_then(|e| e.gpu.clone()),
+        engine.map(|e| Arc::clone(&e.stats)),
+        q.url().unwrap_or(""),
+        q.zp.variable.as_deref(),
+        q.zp.group.as_deref(),
+        &opts,
     )
-    .await?;
-    Ok(OpenedZarrCtx { store, hierarchy, validator, group_path, geo })
+    .await
+}
+
+pub(super) async fn open_zarr_reader_for_tile(
+    engine: &Arc<TileEngine>,
+    q: &ZarrQuery,
+    dst_crs: &CrsModel,
+    tile_bounds: [f64; 4],
+    out_dim: u32,
+) -> Result<Arc<ServerZarrReader>, ZarrError> {
+    let opts = q.to_open_opts(true, false)?;
+    ServerZarrReader::open_zarr_for_tile(
+        &engine.store,
+        server_zarr_caches(),
+        engine.gpu.clone(),
+        Some(Arc::clone(&engine.stats)),
+        q.url().unwrap_or(""),
+        q.zp.variable.as_deref(),
+        q.zp.group.as_deref(),
+        dst_crs,
+        tile_bounds,
+        out_dim,
+        &opts,
+    )
+    .await
 }
 
 pub(super) async fn resolve_temporal_axis_and_slices(
@@ -197,20 +230,6 @@ pub(super) async fn resolve_temporal_axis_and_slices(
 ) -> Result<ResolvedTemporalAxis, ZarrError> {
     cogzilla_tiler::zarr::resolve_temporal_axis_and_slices(
         store, hierarchy, group, sel_var, &q.zp.sel, q.zp.decode_times, require_numeric_time,
-    )
-    .await
-}
-
-pub(super) async fn resolve_zarr_selection(
-    store: &ServerZarrStore,
-    hierarchy: &ZarrHierarchy,
-    group: &cogzilla_zarr::GroupView<'_>,
-    sel_var: &SelectedVariable<'_>,
-    q: &ZarrQuery,
-) -> Result<ZarrBandSelection, ZarrError> {
-    cogzilla_tiler::zarr::resolve_zarr_selection(
-        store, hierarchy, group, sel_var, &q.zp.sel, q.zp.bidx, q.zp.decode_times,
-        q.zp.temporal_op.as_deref(), q.zp.trend_unit.as_deref(), q.zp.threshold_explicit,
     )
     .await
 }
