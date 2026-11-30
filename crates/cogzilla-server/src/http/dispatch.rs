@@ -34,8 +34,8 @@ fn extract_host_and_prefix<B>(req: &Request<B>) -> (String, String) {
         .map(str::trim)
         .filter(is_http)
         .or_else(|| req.uri().scheme_str().filter(is_http))
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| "http".to_string());
+        .map(|s| if s.eq_ignore_ascii_case("https") { "https" } else { "http" })
+        .unwrap_or("http");
     let valid_host = |s: &&str| !s.is_empty() && !s.contains('@') && s.parse::<hyper::http::uri::Authority>().is_ok();
     let host_raw = hdr("x-forwarded-host")
         .and_then(|s| s.split(',').next())
@@ -56,6 +56,34 @@ fn extract_host_and_prefix<B>(req: &Request<B>) -> (String, String) {
         .map(str::to_string)
         .unwrap_or_default();
     (format!("{proto}://{host_raw}{forwarded_prefix}"), forwarded_prefix)
+}
+
+/// Whether a route may read `host` or `forwarded_prefix` (e.g. TileJSON, WMTS, OGC tilesets,
+/// HTML viewers, landing/collection links). Hot raster/vector/data routes return `false` so
+/// `extract_host_and_prefix` is skipped completely on the hot path.
+fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
+    let norm = normalize_mosaic_segs(segs);
+    match norm.as_ref() {
+        ["cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles", "tiles", _, _, ..] => false,
+        [
+            "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr" | "pmtiles",
+            "bbox" | "point" | "points" | "profile" | "statistics" | "asset_statistics"
+            | "contours" | "info" | "info.geojson" | "bounds" | "validate" | "metadata"
+            | "assets" | "map" | "stac" | "variables",
+            ..,
+        ] => false,
+        ["cog" | "stac" | "mosaicjson" | "mosaic" | "zarr", first, ..]
+            if *first == "preview"
+                || first.starts_with("preview.")
+                || *first == "feature"
+                || first.starts_with("feature.") =>
+        {
+            false
+        }
+        ["tiles", _, _, _, _] => false,
+        ["colorMaps" | "tileMatrixSets" | "algorithms", _, ..] => false,
+        _ => true,
+    }
 }
 
 fn no_store_text(status: StatusCode, body: &'static [u8]) -> Resp {
@@ -230,18 +258,10 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let (host, forwarded_prefix) = extract_host_and_prefix(&req);
-    let if_none_match = req.headers().get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(str::to_string);
     let method = if is_head { Method::GET } else { req.method().clone() };
-    let if_none_match = if method == Method::POST { None } else { if_none_match };
-    let path = req.uri().path().to_string();
-    let raw_query = req.uri().query().unwrap_or("").to_string();
-    #[cfg(feature = "pgstac")]
-    let raw_query = if path.starts_with("/searches/") || path.starts_with("/collections/") {
-        pgstac::plain_numbers(&raw_query)
-    } else {
-        raw_query
-    };
+    let uri = req.uri().clone();
+    let path = uri.path();
+    let raw_query_orig = uri.query().unwrap_or("");
 
     if method == Method::OPTIONS {
         let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
@@ -251,7 +271,7 @@ where
     }
 
     if method == Method::GET {
-        match path.as_str() {
+        match path {
             "/healthz" => return Ok(plain_resp(StatusCode::OK, Bytes::from_static(b"ok"), "text/plain")),
             "/readyz" => {
                 #[cfg(feature = "pgstac")]
@@ -274,8 +294,9 @@ where
                 return Ok(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
             }
             "/" | "/index.html" => {
+                let (host, forwarded_prefix) = extract_host_and_prefix(&req);
                 let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
-                return Ok(render_landing_response(&path, &raw_query, &host, &forwarded_prefix, accept));
+                return Ok(render_landing_response(path, raw_query_orig, &host, &forwarded_prefix, accept));
             }
             "/openapi.json" | "/api" => {
                 let ct = if path == "/api" { "application/vnd.oai.openapi+json;version=3.1" } else { "application/json" };
@@ -291,6 +312,7 @@ where
                 return Ok(plain_resp(StatusCode::OK, body, ct));
             }
             "/docs" | "/api.html" => {
+                let (_, forwarded_prefix) = extract_host_and_prefix(&req);
                 let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
                 let html = format!(
                     "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
@@ -324,13 +346,34 @@ where
         return Ok(plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain"));
     }
 
+    #[cfg(feature = "pgstac")]
+    let raw_query_cow: std::borrow::Cow<'_, str> = if path.starts_with("/searches/") || path.starts_with("/collections/") {
+        std::borrow::Cow::Owned(pgstac::plain_numbers(raw_query_orig))
+    } else {
+        std::borrow::Cow::Borrowed(raw_query_orig)
+    };
+    #[cfg(feature = "pgstac")]
+    let raw_query: &str = raw_query_cow.as_ref();
+    #[cfg(not(feature = "pgstac"))]
+    let raw_query: &str = raw_query_orig;
+
+    let if_none_match_hv = (method != Method::POST)
+        .then(|| req.headers().get(IF_NONE_MATCH).cloned())
+        .flatten();
+    let if_none_match = if_none_match_hv.as_ref().and_then(|v| v.to_str().ok());
+
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| extract_host_and_prefix(&req));
+    let (host, forwarded_prefix) = match &host_and_prefix {
+        Some((h, p)) => (h.as_str(), p.as_str()),
+        None => ("", ""),
+    };
     #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
     let query::FamilyRequestParams { common: mut pq, family: req_family } =
-        query::parse_family_request(segs.first().copied(), &raw_query);
+        query::parse_family_request(segs.first().copied(), raw_query);
     let req_ctx = RequestCtx {
-        engine: &engine, path: &path, raw_query: &raw_query, host: &host,
-        forwarded_prefix: &forwarded_prefix, if_none_match: if_none_match.as_deref(),
+        engine: &engine, path, raw_query, host,
+        forwarded_prefix, if_none_match,
     };
 
     #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
@@ -338,7 +381,7 @@ where
     #[cfg(feature = "pgstac")]
     let mut pgstac_item_extent: Option<pgstac::ItemExtent> = None;
     #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
-    let mut stac_prefix = String::from("stac");
+    let mut stac_prefix: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed("stac");
     #[cfg(feature = "pgstac")]
     let item_preview: Option<String>;
     #[cfg(feature = "pgstac")]
@@ -366,7 +409,7 @@ where
                         (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
                     }
                     pq.pixel_selection = Selection::First;
-                    match pgstac::item_asset_options(rest, &raw_query) {
+                    match pgstac::item_asset_options(rest, raw_query) {
                         Err(resp) => return Ok(resp),
                         Ok(Some((per_asset, own))) => {
                             pq.bidx = own;
@@ -375,7 +418,7 @@ where
                         }
                         Ok(None) => {}
                     }
-                    let pairs = pgstac::query_pairs(&raw_query);
+                    let pairs = pgstac::query_pairs(raw_query);
                     let has_asset_math = pgstac::asset_math_asked(&pairs);
                     if (pgstac::item_preview_route(rest) || matches!(rest, ["statistics"]))
                         && pq.asset_entries.iter().any(|e| e.listed)
@@ -384,12 +427,12 @@ where
                         pq.assets = pq.asset_entries.iter().map(|e| e.name.clone()).collect();
                     }
                     if matches!(rest, ["point", _]) && has_asset_math {
-                        pgstac::point_asset_math_reads(&mut pq, &raw_query);
+                        pgstac::point_asset_math_reads(&mut pq, raw_query);
                     }
                     if matches!(rest, ["point", _]) && pq.expr_raw.take().is_some() {
                         pq.bidx.clear();
                     }
-                    stac_prefix = format!("collections/{c}/items/{i}");
+                    stac_prefix = std::borrow::Cow::Owned(format!("collections/{c}/items/{i}"));
                     let mut as_stac = vec!["stac"];
                     item_preview = pgstac::item_preview_by_query(rest, &mut pq);
                     match &item_preview {
@@ -494,12 +537,12 @@ where
     }
 
     if method == Method::GET && segs.first() == Some(&"tiles") && segs.len() == 5 {
-        return Ok(handle_registered_tile(&engine, &path, &raw_query, &segs, &pq, if_none_match.as_deref()).await);
+        return Ok(handle_registered_tile(&engine, path, raw_query, &segs, &pq, if_none_match).await);
     }
 
     if method == Method::GET && segs.first() == Some(&"colorMaps") {
         let res = match segs.as_slice() {
-            ["colorMaps"] => Ok((Bytes::from(list_colormaps_json(&host).to_string()), "application/json")),
+            ["colorMaps"] => Ok((Bytes::from(list_colormaps_json(host).to_string()), "application/json")),
             ["colorMaps", id] => {
                 let fmt = pq.format_param.as_deref().or_else(|| {
                     req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).and_then(html::negotiate_colormap_accept)
@@ -522,32 +565,32 @@ where
                     }),
                 }
             }
-            _ => Err(EngineError::NotFound(path.clone())),
+            _ => Err(EngineError::NotFound(path.to_string())),
         };
-        return Ok(to_http_response(&engine, res, if_none_match.as_deref()));
+        return Ok(to_http_response(&engine, res, if_none_match));
     }
 
     if method == Method::GET && segs.first() == Some(&"tileMatrixSets") {
         let res = match segs.as_slice() {
-            ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(&host).to_string()), "application/json")),
+            ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(host).to_string()), "application/json")),
             ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-            _ => Err(EngineError::NotFound(path.clone())),
+            _ => Err(EngineError::NotFound(path.to_string())),
         };
-        return Ok(to_http_response(&engine, res, if_none_match.as_deref()));
+        return Ok(to_http_response(&engine, res, if_none_match));
     }
 
     if method == Method::GET && segs.first() == Some(&"algorithms") {
         let res = match segs.as_slice() {
-            ["algorithms"] => Ok((Bytes::from(list_algorithms_json(&host).to_string()), "application/json")),
+            ["algorithms"] => Ok((Bytes::from(list_algorithms_json(host).to_string()), "application/json")),
             ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-            _ => Err(EngineError::NotFound(path.clone())),
+            _ => Err(EngineError::NotFound(path.to_string())),
         };
-        return Ok(to_http_response(&engine, res, if_none_match.as_deref()));
+        return Ok(to_http_response(&engine, res, if_none_match));
     }
 
     if segs.first() == Some(&"stac") {
         let stac_ctx = stac::StacContext {
-            prefix: &stac_prefix,
+            prefix: stac_prefix.as_ref(),
             pgstac_item,
             #[cfg(feature = "pgstac")]
             pgstac_item_extent,
@@ -565,7 +608,7 @@ where
     }
 
     if matches!(
-        path.as_str(),
+        path,
         "/" | "/index.html" | "/healthz" | "/readyz" | "/metrics" | "/conformance" | "/conformance/"
             | "/openapi.json" | "/api" | "/docs" | "/api.html"
     ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
@@ -581,5 +624,5 @@ where
         return Ok(method_not_allowed_resp(allow));
     }
 
-    Ok(json_error_resp(StatusCode::NOT_FOUND, &path))
+    Ok(json_error_resp(StatusCode::NOT_FOUND, path))
 }
