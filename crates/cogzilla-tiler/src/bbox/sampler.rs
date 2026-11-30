@@ -176,7 +176,7 @@ impl<'a> BboxSampler<'a> {
                     && yi >= 0
                     && xi < ifd_w_i
                     && yi < ifd_h_i
-                    && src.nodata_override.is_none()
+                    && src.nodata_override().is_none()
                 {
                     src.sample_inbounds(xi as u32, yi as u32)
                 } else {
@@ -203,7 +203,7 @@ impl<'a> BboxSampler<'a> {
                     && y0 >= 0
                     && (x0 + 1) < ifd_w_i
                     && (y0 + 1) < ifd_h_i
-                    && src.nodata_override.is_none()
+                    && src.nodata_override().is_none()
                 {
                     src.sample_quad_inbounds(x0 as u32, y0 as u32)
                 } else {
@@ -221,7 +221,7 @@ impl<'a> BboxSampler<'a> {
                     let bot = v01 * omx + v11 * fx;
                     return top * omy + bot * fy;
                 }
-                let (w_lim, h_lim) = (src.ifd_w, src.ifd_h);
+                let (w_lim, h_lim) = (src.ifd_w(), src.ifd_h());
                 let (mut sum, mut wsum, mut wtot) = (0.0f32, 0.0f32, 0.0f32);
                 for (rx, ry, val, wt) in [
                     (x0, y0, v00, omx * omy),

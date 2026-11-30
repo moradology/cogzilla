@@ -320,7 +320,7 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
                 } else {
                     HistDtype::for_sample_type(
                         var_meta.dtype,
-                        unscale && src.scale_offset.is_some(),
+                        unscale && src.scale_offset().is_some(),
                     )
                 })
             });

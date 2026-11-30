@@ -181,7 +181,7 @@ pub fn render_terrain_tile<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
-    if src.all_nodata {
+    if src.all_nodata() {
         return empty_tile_bytes(N as u32, format, 3);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
@@ -1530,7 +1530,7 @@ pub fn render_dem_algorithm<const N: usize>(
     pixel_size: f32,
     style: &SingleBandStyle,
 ) -> Bytes {
-    if src.all_nodata {
+    if src.all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let alg = alg.resolve_for_pixel_size(pixel_size as f64);

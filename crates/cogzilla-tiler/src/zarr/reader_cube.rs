@@ -113,7 +113,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             let refs = wb.block_refs();
             let mut src = wb.as_band_source(&refs);
             if !opts.unscale {
-                src.scale_offset = None;
+                src = src.without_scale_offset();
             }
             if let Some(nd) = opts.nodata_override {
                 src = src.with_nodata_override(Some(nd as f32));

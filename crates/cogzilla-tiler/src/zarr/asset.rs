@@ -345,7 +345,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     let refs = wb.block_refs();
     let mut src = wb.as_band_source(&refs);
     if !unscale {
-        src.scale_offset = None;
+        src = src.without_scale_offset();
     }
     if let Some(nd) = nodata_override {
         src = src.with_nodata_override(Some(nd));
@@ -419,7 +419,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     let refs = wb.block_refs();
     let mut src = wb.as_band_source(&refs);
     if !unscale {
-        src.scale_offset = None;
+        src = src.without_scale_offset();
     }
     if let Some(nd) = nodata_override {
         src = src.with_nodata_override(Some(nd));
@@ -552,7 +552,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
     ) -> cogzilla_kernel::BandSource<'a> {
         let mut src = wb.as_band_source(refs);
         if !unscale {
-            src.scale_offset = None;
+            src = src.without_scale_offset();
         }
         if let Some(nd) = eff_nodata {
             src = src.with_nodata_override(Some(nd));
