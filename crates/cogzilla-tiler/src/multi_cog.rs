@@ -162,8 +162,18 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
+        Ok(self.render_multi_cog_tile_with_ortho_and_path(cogs, req, ortho).await?.0)
+    }
+
+    pub(crate) async fn render_multi_cog_tile_with_ortho_and_path(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+        use crate::plan::RenderPath;
         if cogs.len() == 1 {
-            return self.render_tile_with_ortho(&cogs[0], req, ortho).await;
+            return self.render_tile_with_ortho_and_path(&cogs[0], req, ortho).await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -229,16 +239,19 @@ impl<S: CogBlockStore> TilerContext<S> {
                     for v in vals {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
-                    return Ok(out.freeze());
+                    return Ok((out.freeze(), RenderPath::FusedCpu));
                 }
-                return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    b1.len(),
-                    ts,
-                    ts,
-                    kind,
-                    None,
-                    true,
+                return Ok((
+                    cogzilla_kernel::encode_npy_typed_f64(
+                        &vals,
+                        b1.len(),
+                        ts,
+                        ts,
+                        kind,
+                        None,
+                        true,
+                    ),
+                    RenderPath::FusedCpu,
                 ));
             }
         }
@@ -248,7 +261,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         ) {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
-            let raw = match raw_req.tile_size {
+            let (raw, path) = match raw_req.tile_size {
                 256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, &raw_req, ortho).await?,
                 512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, &raw_req, ortho).await?,
                 other => {
@@ -258,7 +271,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
             };
             let nb = req.bands.output_bands();
-            return Ok(format_float_tile(raw, nb, req.tile_size, req.format));
+            return Ok((format_float_tile(raw, nb, req.tile_size, req.format), path));
         }
         match req.tile_size {
             256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
@@ -274,7 +287,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Bytes, TilerError> {
+    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+        use crate::plan::RenderPath;
         if cogs.is_empty() || cogs.len() > 16 {
             return Err(TilerError::BadRequest(format!(
                 "multi-COG compositing supports 1..=16 assets, got {}",
@@ -286,7 +300,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             self.build_tile_plan_with_ortho::<N>(primary, req.tile, ortho).await?
         else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), RenderPath::FusedCpu));
         };
         validate_multi_cog_grid(cogs, ifd_idx)?;
         let ifd = &primary.index.ifds[ifd_idx];
@@ -420,12 +434,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_single_band::<N>(&plan, &src, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Terrain {
                 band_1based,
@@ -448,7 +462,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
                     }
                     let blocks = eval_math_blocks(prog);
@@ -458,9 +472,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                         tx0, ty0, grid_w, grid_h, &refs,
                     );
-                    return Ok(run_cpu_render(N, req.resample, || {
+                    return Ok((run_cpu_render(N, req.resample, || {
                         render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
-                    }).await);
+                    }).await, RenderPath::FusedCpu));
                 }
                 let src = make_src(*band_1based)?;
                 if let Some(gpu) = self.gpu.as_ref() {
@@ -479,12 +493,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, req.resample, || {
+                Ok((run_cpu_render(N, req.resample, || {
                     render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Dem {
                 band_1based,
@@ -522,7 +536,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
                     }
                     let blocks = eval_math_blocks(prog);
@@ -532,9 +546,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                         ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                         tx0, ty0, grid_w, grid_h, &refs,
                     );
-                    return Ok(run_cpu_render(N, style.resample, || {
+                    return Ok((run_cpu_render(N, style.resample, || {
                         render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
-                    }).await);
+                    }).await, RenderPath::FusedCpu));
                 }
                 let src = make_src(*band_1based)?;
                 if let Some(gpu) = self.gpu.as_ref() {
@@ -553,12 +567,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Spectral {
                 expr,
@@ -595,13 +609,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_bandmath::<N>(&plan, &srcs, *expr, &style)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::LuptonRgb {
                 bands_1based,
@@ -628,13 +642,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, req.resample, || {
+                Ok((run_cpu_render(N, req.resample, || {
                     render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::SarRgb {
                 bands_1based,
@@ -655,12 +669,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_sar_rgb::<N>(&plan, &srcs, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Rgb {
                 bands_1based,
@@ -685,12 +699,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_rgb_bands::<N>(&plan, &srcs, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
@@ -721,12 +735,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
                 }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_expr_vm::<N>(&plan, &ordered, prog, &style, (ifd.width, ifd.height))
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Speckle {
                 bands_1based,
@@ -770,9 +784,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                 {
                     self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok(bytes);
+                    return Ok((bytes, RenderPath::Gpu));
                 }
-                Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                Ok((run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
                         &plan,
                         &src_refs,
@@ -782,7 +796,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         Some(&rgb_style),
                     )
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::Complex {
                 band_1based,
@@ -799,10 +813,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let mode = *mode;
-                Ok(run_cpu_render(N, req.resample, || {
+                Ok((run_cpu_render(N, req.resample, || {
                     cogzilla_kernel::render_complex_tile::<N>(&plan, &src, &style, mode)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::ComplexCoherence {
                 bands_1based,
@@ -820,10 +834,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let window = *window;
-                Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                Ok((run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     cogzilla_kernel::render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
         }
     }
@@ -1234,13 +1248,14 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 return Ok(crate::plan::EncodedOutput {
                     bytes: Bytes::from(bytes),
                     content_type: plan.format.content_type(),
+                    path: crate::plan::RenderPath::FusedCpu,
                 });
             }
 
             let band_req = crate::cog_reader::render_style_to_band_request(&plan.style)?;
 
             if let crate::plan::TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
-                let raw = crate::bbox::render_crs_bbox_with_ortho(
+                let (raw, path) = crate::bbox::render_crs_bbox_with_ortho_and_path(
                     &ctx,
                     &cogs,
                     geobox.bounds(),
@@ -1279,6 +1294,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 return Ok(crate::plan::EncodedOutput {
                     bytes: tif_bytes,
                     content_type: "image/tiff; application=geotiff",
+                    path,
                 });
             }
 
@@ -1291,12 +1307,19 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     ));
                 }
             };
+            let xyz_tile_band_supported = !matches!(
+                band_req,
+                BandRequest::CustomExprRgb { .. }
+                    | BandRequest::CustomExprMulti { .. }
+                    | BandRequest::Pansharpen { .. }
+                    | BandRequest::MultiBand { .. }
+            );
             if plan.buffer_px == 0
                 && plan.nodata_override.is_none()
                 && plan.custom_colormap.is_none()
                 && plan.color_formula.is_none()
                 && plan.return_mask
-                && !plan.ortho.is_explicitly_requested()
+                && xyz_tile_band_supported
                 && cogs_share_base_grid(&cogs)
                 && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&geobox)
             {
@@ -1308,14 +1331,17 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                     format: raster_fmt,
                     unscale: plan.unscale,
                 };
-                let bytes = ctx.render_multi_cog_tile(&cogs, &req).await?;
+                let (bytes, path) = ctx
+                    .render_multi_cog_tile_with_ortho_and_path(&cogs, &req, &plan.ortho)
+                    .await?;
                 return Ok(crate::plan::EncodedOutput {
                     bytes,
                     content_type: crate::encode::raster_content_type(raster_fmt),
+                    path,
                 });
             }
 
-            let bytes = crate::bbox::render_crs_bbox_with_ortho(
+            let (bytes, path) = crate::bbox::render_crs_bbox_with_ortho_and_path(
                 &ctx,
                 &cogs,
                 geobox.bounds(),
@@ -1337,6 +1363,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             Ok(crate::plan::EncodedOutput {
                 bytes,
                 content_type: crate::encode::raster_content_type(raster_fmt),
+                path,
             })
         }
     }

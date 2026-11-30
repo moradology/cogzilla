@@ -15,7 +15,7 @@ use cogzilla_raster::{ContourGrid, SampleType};
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::bbox::render_crs_bbox_with_ortho;
+use crate::bbox::{render_crs_bbox_with_ortho, render_crs_bbox_with_ortho_and_path};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{BandRequest, TileRequest, TilerContext};
@@ -26,7 +26,8 @@ use crate::ortho::{
 };
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat, VectorExtractMode,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+    VectorExtractMode,
 };
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::reader::DatasetReader;
@@ -832,6 +833,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 return Ok(EncodedOutput {
                     bytes: Bytes::from(bytes),
                     content_type: plan.format.content_type(),
+                    path: RenderPath::FusedCpu,
                 });
             }
 
@@ -839,7 +841,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
 
             // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
             if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
-                let raw = render_crs_bbox_with_ortho(
+                let (raw, path) = render_crs_bbox_with_ortho_and_path(
                     &ctx,
                     std::slice::from_ref(&cog),
                     geobox.bounds(),
@@ -878,6 +880,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 return Ok(EncodedOutput {
                     bytes: tif_bytes,
                     content_type: "image/tiff; application=geotiff",
+                    path,
                 });
             }
 
@@ -891,11 +894,19 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     ));
                 }
             };
+            let xyz_tile_band_supported = !matches!(
+                band_req,
+                BandRequest::CustomExprRgb { .. }
+                    | BandRequest::CustomExprMulti { .. }
+                    | BandRequest::Pansharpen { .. }
+                    | BandRequest::MultiBand { .. }
+            );
             if plan.buffer_px == 0
                 && plan.nodata_override.is_none()
                 && plan.custom_colormap.is_none()
                 && plan.color_formula.is_none()
                 && plan.return_mask
+                && xyz_tile_band_supported
                 && let Some(tile) = match_webmercator_xyz_tile(&geobox)
             {
                 let req = TileRequest {
@@ -906,15 +917,18 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     format: raster_fmt,
                     unscale: plan.unscale,
                 };
-                let bytes = ctx.render_tile_with_ortho(&cog, &req, &plan.ortho).await?;
+                let (bytes, path) = ctx
+                    .render_tile_with_ortho_and_path(&cog, &req, &plan.ortho)
+                    .await?;
                 return Ok(EncodedOutput {
                     bytes,
                     content_type: raster_content_type(raster_fmt),
+                    path,
                 });
             }
 
             // 4. General fused CRS bbox fast path (arbitrary CRS, non-square, buffered, rotated)
-            let bytes = render_crs_bbox_with_ortho(
+            let (bytes, path) = render_crs_bbox_with_ortho_and_path(
                 &ctx,
                 std::slice::from_ref(&cog),
                 geobox.bounds(),
@@ -936,6 +950,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             Ok(EncodedOutput {
                 bytes,
                 content_type: raster_content_type(raster_fmt),
+                path,
             })
         }
     }

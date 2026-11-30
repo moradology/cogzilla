@@ -371,33 +371,39 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     stats
                         .gpu_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return BboxRenderOutput::Bytes(if format == OutputFormat::Npy {
-                        cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                            raw,
-                            bands.output_bands(),
-                            h as u32,
-                            w as u32,
-                            continuous_alpha.as_deref(),
-                            return_mask,
-                        )
-                    } else {
-                        raw
-                    });
+                    return BboxRenderOutput::Bytes(
+                        if format == OutputFormat::Npy {
+                            cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+                                raw,
+                                bands.output_bands(),
+                                h as u32,
+                                w as u32,
+                                continuous_alpha.as_deref(),
+                                return_mask,
+                            )
+                        } else {
+                            raw
+                        },
+                        crate::plan::RenderPath::Gpu,
+                    );
                 }
             }
             let raw = render_cpu_raw_f32(&sampler, bands, custom_lut);
-            return BboxRenderOutput::Bytes(if format == OutputFormat::Npy {
-                cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                    raw,
-                    bands.output_bands(),
-                    h as u32,
-                    w as u32,
-                    continuous_alpha.as_deref(),
-                    return_mask,
-                )
-            } else {
-                raw
-            });
+            return BboxRenderOutput::Bytes(
+                if format == OutputFormat::Npy {
+                    cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+                        raw,
+                        bands.output_bands(),
+                        h as u32,
+                        w as u32,
+                        continuous_alpha.as_deref(),
+                        return_mask,
+                    )
+                } else {
+                    raw
+                },
+                crate::plan::RenderPath::FusedCpu,
+            );
         }
 
         if continuous_alpha.is_none()
@@ -427,19 +433,22 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 stats
                     .gpu_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return BboxRenderOutput::Bytes(bytes);
+                return BboxRenderOutput::Bytes(bytes, crate::plan::RenderPath::Gpu);
             }
         }
 
-        BboxRenderOutput::Bytes(render_cpu_rgba(
-            &sampler,
-            bands,
-            format,
-            return_mask,
-            custom_lut,
-            color_formula,
-            continuous_alpha.as_deref(),
-        ))
+        BboxRenderOutput::Bytes(
+            render_cpu_rgba(
+                &sampler,
+                bands,
+                format,
+                return_mask,
+                custom_lut,
+                color_formula,
+                continuous_alpha.as_deref(),
+            ),
+            crate::plan::RenderPath::FusedCpu,
+        )
     };
 
     if w * h > 512 * 512 {

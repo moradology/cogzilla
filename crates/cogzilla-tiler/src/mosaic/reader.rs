@@ -12,16 +12,16 @@ use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::{TilerContext, block_in_place_if_multithread};
+use crate::cog::{BandRequest, TileRequest, TilerContext, block_in_place_if_multithread};
 use crate::cog_reader::CogReader;
 use crate::error::TilerError;
 use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, catalog_err_to_tiler};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
-use crate::reader::{DatasetReader, encode_raster_buffer};
+use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
 use crate::stac::item::{
     EpochFootprintMode, MAX_STAC_EPOCHS, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
@@ -153,14 +153,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         Ok((flat, nb, st))
     }
 
-    async fn composite_geobox(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> Result<(RasterBuffer, usize), TilerError> {
-        let w = geobox.width as usize;
-        let h = geobox.height as usize;
-        let n_px = w * h;
+    async fn catalog_scene_hrefs(&self, geobox: &GeoBox) -> Result<Vec<Vec<String>>, TilerError> {
         let wgs = geobox.bounds_wgs84();
         let bbox_3857 = wgs84_bbox_to_3857(wgs);
         let grid = if self.query.pixel_selection == Selection::First {
@@ -185,11 +178,22 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .await
             .map_err(catalog_err_to_tiler)?;
 
-        let scene_hrefs: Vec<Vec<String>> = scenes
+        Ok(scenes
             .iter()
             .filter_map(|s| s.resolve_hrefs(&self.query.assets, true))
             .take(self.query.max_scenes.max(1))
-            .collect();
+            .collect())
+    }
+
+    async fn composite_geobox(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(RasterBuffer, usize, bool), TilerError> {
+        let w = geobox.width as usize;
+        let h = geobox.height as usize;
+        let n_px = w * h;
+        let scene_hrefs = self.catalog_scene_hrefs(geobox).await?;
 
         // Separate expression post-processing from per-scene band reading.
         let (scene_read_opts, post_exprs): (ReadOpts, Option<Vec<ExprProgram>>) = match &opts.bands
@@ -305,15 +309,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             }
         }
 
-        let selected: Option<Selected<f32>> = match fold {
+        let (selected, gpu_used): (Option<Selected<f32>>, bool) = match fold {
             Some(f) => {
                 if let Some(gpu_sel) = f.try_gpu_composite(&self.ctx, geobox.width, geobox.height) {
-                    Some(gpu_sel)
+                    (Some(gpu_sel), true)
                 } else {
-                    block_in_place_if_multithread(n_px >= 65_536, move || f.finish())
+                    (
+                        block_in_place_if_multithread(n_px >= 65_536, move || f.finish()),
+                        false,
+                    )
                 }
             }
-            None => None,
+            None => (None, false),
         };
 
         let (mut planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
@@ -385,6 +392,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 band_meta: metas,
             },
             scenes_evaluated,
+            gpu_used,
         ))
     }
 
@@ -395,7 +403,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         geobox: &GeoBox,
         opts: &ReadOpts,
     ) -> Result<(RasterBuffer, usize), TilerError> {
-        self.composite_geobox(geobox, opts).await
+        let (buf, count, _) = self.composite_geobox(geobox, opts).await?;
+        Ok((buf, count))
     }
 }
 
@@ -462,7 +471,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                     return_mask: true,
                     ortho: plan.ortho.clone(),
                 };
-                let (buf, _) = self.composite_geobox(&target_geobox, &read_opts).await?;
+                let (buf, _, _) = self.composite_geobox(&target_geobox, &read_opts).await?;
                 let plane = buf
                     .band_to_f32(0)
                     .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
@@ -508,6 +517,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                         Ok(EncodedOutput {
                             bytes: bytes::Bytes::from(bytes),
                             content_type: TilerOutputFormat::Mvt.content_type(),
+                            path: RenderPath::FusedCpu,
                         })
                     }
                     _ => {
@@ -521,11 +531,75 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                         Ok(EncodedOutput {
                             bytes: bytes::Bytes::from(bytes),
                             content_type: TilerOutputFormat::GeoJson.content_type(),
+                            path: RenderPath::FusedCpu,
                         })
                     }
                 };
             }
 
+            // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
+            // composites scenes directly in styled RGBA/f32/f64 and preserves 1-scene zero-decode
+            // JPEG/WebP passthrough and GPU/SIMD per-scene tile rendering.
+            let raster_fmt = match plan.format {
+                TilerOutputFormat::Raster(f) => Some(f),
+                TilerOutputFormat::Auto => Some(cogzilla_kernel::OutputFormat::Png),
+                _ => None,
+            };
+            if self.query.pixel_selection == Selection::First
+                && self.query.quality_expr.is_none()
+                && plan.buffer_px == 0
+                && plan.nodata_override.is_none()
+                && plan.custom_colormap.is_none()
+                && plan.color_formula.is_none()
+                && plan.return_mask
+                && !plan.ortho.is_explicitly_requested()
+                && let Some(fmt) = raster_fmt
+                && let Some(tile) = crate::cog_reader::match_webmercator_xyz_tile(&target_geobox)
+                && let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style)
+                && !matches!(
+                    band_req,
+                    BandRequest::CustomExprRgb { .. }
+                        | BandRequest::CustomExprMulti { .. }
+                        | BandRequest::Pansharpen { .. }
+                        | BandRequest::MultiBand { .. }
+                )
+            {
+                let scene_hrefs = self.catalog_scene_hrefs(&target_geobox).await?;
+                if scene_hrefs.is_empty() {
+                    return Ok(EncodedOutput {
+                        bytes: cogzilla_kernel::empty_tile_bytes(
+                            target_geobox.width,
+                            fmt,
+                            band_req.output_bands(),
+                        ),
+                        content_type: crate::encode::raster_content_type(fmt),
+                        path: RenderPath::FusedCpu,
+                    });
+                }
+                let req = TileRequest {
+                    tile,
+                    tile_size: target_geobox.width,
+                    bands: band_req,
+                    resample: plan.resample,
+                    format: fmt,
+                    unscale: plan.unscale,
+                };
+                let (bytes, path) = self
+                    .ctx
+                    .render_mosaic_scenes_with_path(
+                        &scene_hrefs,
+                        &req,
+                        self.query.tolerate_asset_failure,
+                    )
+                    .await?;
+                return Ok(EncodedOutput {
+                    bytes,
+                    content_type: crate::encode::raster_content_type(fmt),
+                    path,
+                });
+            }
+
+            // General pixel-selection / arbitrary-CRS mosaic fallback (uses GPU fold when active).
             let bands = match &plan.style {
                 RenderStyle::SingleBand { band_1based, .. } => {
                     BandSelection::Indices(vec![*band_1based])
@@ -549,8 +623,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 return_mask: plan.return_mask,
                 ortho: plan.ortho.clone(),
             };
-            let (buf, _) = self.composite_geobox(&target_geobox, &read_opts).await?;
-            encode_raster_buffer(&buf, &plan)
+            let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
+            let mut out = encode_raster_buffer(&buf, &plan)?;
+            if gpu_used {
+                out.path = RenderPath::Gpu;
+            }
+            Ok(out)
         }
     }
 
@@ -578,7 +656,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 return_mask: true,
                 ortho: opts.ortho.clone(),
             };
-            let (buf, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
             let alpha = buf.mask.to_alpha_vec(1);
             let mut values = Vec::with_capacity(buf.bands());
             let mut band_names = Vec::with_capacity(buf.bands());
@@ -624,7 +702,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ortho: opts.ortho.clone(),
                 ..Default::default()
             };
-            let (buf, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
             let n = buf.pixels();
             let alpha = buf.mask.to_alpha_vec(n);
             let mut stats = DatasetStatistics::new();
@@ -836,6 +914,20 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 band_meta: metas,
             })
         }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        // Multi-window (`2..=4` temporal windows) mosaic change detection evaluates `t1_`..`t4_`
+        // ExprVM expressions over per-window composited `f32` planes before encoding, so
+        // rendering delegates through `read` -> `encode_raster_buffer` (`RenderPath::Generic`).
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move { render_via_read(self, &geobox, &plan).await }
     }
 
     fn point(

@@ -15,6 +15,7 @@ use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
+use crate::plan::RenderPath;
 
 use super::context::band_scale_offset;
 use super::{
@@ -28,14 +29,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Bytes, TilerError> {
+    ) -> Result<(Bytes, RenderPath), TilerError> {
         let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
         let (ifd_idx, plan) = if rpc_active {
             let Some((_crs, ifd_idx, plan)) =
                 self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
             else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+                return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), RenderPath::FusedCpu));
             };
             (ifd_idx, plan)
         } else {
@@ -52,7 +53,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
                 .await?
             {
-                return Ok(bytes);
+                return Ok((bytes, RenderPath::Passthrough));
             }
 
             let Some(plan) = CoordPlan::<N>::build(
@@ -64,7 +65,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 req.tile,
             ) else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+                return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), RenderPath::FusedCpu));
             };
             (ifd_idx, plan)
         };
@@ -151,11 +152,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_single_band::<N>(&plan, &src, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Terrain {
                 band_1based,
@@ -220,7 +221,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
                     }
                     read.compute_math(cog, prog, req.unscale);
@@ -292,11 +293,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
-                Ok(run_cpu_render(N, req.resample, || {
+                Ok((run_cpu_render(N, req.resample, || {
                     render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Dem {
                 band_1based,
@@ -372,7 +373,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
                     }
                     read.compute_math(cog, prog, req.unscale);
@@ -457,11 +458,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                     {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                        return Ok((bytes, RenderPath::Gpu));
                     }
-                Ok(run_cpu_render(N, style.resample, || {
+                Ok((run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
             }
             BandRequest::Spectral {
                 expr,
@@ -537,12 +538,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                             render_bandmath::<N>(&plan, &srcs, *expr, &style)
                         })
-                        .await)
+                        .await, RenderPath::FusedCpu))
                     }
                     PlanarConfig::Planar => {
                         let mut indices = Vec::with_capacity(grid_len * nb);
@@ -588,12 +589,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                             render_bandmath::<N>(&plan, &srcs, *expr, &style)
                         })
-                        .await)
+                        .await, RenderPath::FusedCpu))
                     }
                 }
             }
@@ -660,12 +661,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
-                        Ok(run_cpu_render(N, req.resample, || {
+                        Ok((run_cpu_render(N, req.resample, || {
                             render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                         })
-                        .await)
+                        .await, RenderPath::FusedCpu))
                     }
                     PlanarConfig::Planar => {
                         let mut indices = Vec::with_capacity(grid_len * 3);
@@ -703,12 +704,12 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                         {
                             self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                            return Ok(bytes);
+                            return Ok((bytes, RenderPath::Gpu));
                         }
-                        Ok(run_cpu_render(N, req.resample, || {
+                        Ok((run_cpu_render(N, req.resample, || {
                             render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                         })
-                        .await)
+                        .await, RenderPath::FusedCpu))
                     }
                 }
             }
@@ -790,11 +791,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                     render_sar_rgb::<N>(&plan, &srcs, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
                     }
                     PlanarConfig::Planar => {
                         let mut indices = Vec::with_capacity(grid_len * 2);
@@ -841,11 +842,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                     render_sar_rgb::<N>(&plan, &srcs, &style)
-                }).await)
+                }).await, RenderPath::FusedCpu))
                     }
                 }
             }
@@ -940,11 +941,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                             render_rgb_bands::<N>(&plan, &srcs, &style)
-                        }).await)
+                        }).await, RenderPath::FusedCpu))
                     }
                     PlanarConfig::Planar => {
                         // Fetch all 3 planes in one coalesced call
@@ -1011,11 +1012,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                             render_rgb_bands::<N>(&plan, &srcs, &style)
-                        }).await)
+                        }).await, RenderPath::FusedCpu))
                     }
                 }
             }
@@ -1047,12 +1048,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                 }
                 if nb == 0 {
-                    return Ok(render_expr_vm::<N>(
-                        &plan,
-                        &[],
-                        prog,
-                        &style,
-                        (ifd.width, ifd.height),
+                    return Ok((
+                        render_expr_vm::<N>(&plan, &[], prog, &style, (ifd.width, ifd.height)),
+                        RenderPath::FusedCpu,
                     ));
                 }
                 match ifd.planar_config {
@@ -1101,11 +1099,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                     render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
-                }).await)
+                }).await, RenderPath::FusedCpu))
                     }
                     PlanarConfig::Planar => {
                         let mut indices = Vec::with_capacity(grid_len * nb);
@@ -1154,11 +1152,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                                 .await
                             {
                                 self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
+                                return Ok((bytes, RenderPath::Gpu));
                             }
-                        Ok(run_cpu_render(N, style.resample, || {
+                        Ok((run_cpu_render(N, style.resample, || {
                     render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
-                }).await)
+                }).await, RenderPath::FusedCpu))
                     }
                 }
             }
@@ -1280,10 +1278,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .await
                 {
                     self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok(bytes);
+                    return Ok((bytes, RenderPath::Gpu));
                 }
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-                Ok(run_cpu_render(N, ResampleMode::Cubic, || {
+                Ok((run_cpu_render(N, ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
                         &plan,
                         &src_refs,
@@ -1293,7 +1291,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         Some(&rgb_style),
                     )
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::Complex {
                 band_1based,
@@ -1342,10 +1340,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let mode = *mode;
-                Ok(run_cpu_render(N, req.resample, || {
+                Ok((run_cpu_render(N, req.resample, || {
                     render_complex_tile::<N>(&plan, &src, &style, mode)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
             BandRequest::ComplexCoherence {
                 bands_1based,
@@ -1433,10 +1431,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 let window = *window;
-                Ok(run_cpu_render(N, ResampleMode::Cubic, || {
+                Ok((run_cpu_render(N, ResampleMode::Cubic, || {
                     render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                 })
-                .await)
+                .await, RenderPath::FusedCpu))
             }
         }
     }

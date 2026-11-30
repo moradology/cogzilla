@@ -34,7 +34,7 @@ use super::cache::ZarrCaches;
 use super::grid::{build_zarr_rect_coords, wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
-    read_zarr_window, render_zarr_coords_to_bytes, render_zarr_rect_scalar_plane,
+    read_zarr_window, render_zarr_rect_scalar_plane,
     resolve_zarr_selection,
 };
 use super::store_adapter::{
@@ -487,6 +487,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     Ok(EncodedOutput {
                         bytes: bytes::Bytes::from(bytes),
                         content_type: "application/vnd.mapbox-vector-tile",
+                        path: crate::plan::RenderPath::FusedCpu,
                     })
                 }
                 TilerOutputFormat::GeoJson => {
@@ -500,6 +501,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     Ok(EncodedOutput {
                         bytes: bytes::Bytes::from(bytes),
                         content_type: "application/geo+json",
+                        path: crate::plan::RenderPath::FusedCpu,
                     })
                 }
                 _ => Err(TilerError::BadRequest(
@@ -618,7 +620,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         };
 
         let sel_var = self.asset.selected_variable();
-        let bytes = render_zarr_coords_to_bytes(
+        let (bytes, path) = super::render::render_zarr_coords_to_bytes_with_path(
             self.gpu.as_deref(),
             self.stats.as_deref(),
             &self.asset.caches,
@@ -644,6 +646,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         Ok(EncodedOutput {
             bytes,
             content_type,
+            path,
         })
     }
 }

@@ -270,6 +270,14 @@ mod tests {
             })
         }
 
+        async fn render(
+            &self,
+            geobox: &GeoBox,
+            plan: &RenderPlan,
+        ) -> Result<EncodedOutput, TilerError> {
+            crate::reader::render_via_read(self, geobox, plan).await
+        }
+
         async fn point(
             &self,
             lon: f64,
