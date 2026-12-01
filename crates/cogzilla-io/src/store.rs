@@ -475,6 +475,9 @@ pub enum SourceFreshness {
         mtime: Option<std::time::SystemTime>,
         inode: u64,
     },
+    /// Remote HTTP or cloud (`s3://`, `gs://`, `az://`, `abfs(s)://`) object store:
+    /// carries the object's `ETag` / `Last-Modified` validator for `If-Match` range reads,
+    /// TTL-bounded conditional revalidation, and validator-scoped disk-cache keys.
     Remote {
         validator: crate::backend::RemoteValidator,
         opened_at: std::time::Instant,
@@ -483,9 +486,6 @@ pub enum SourceFreshness {
         /// simultaneous `Range: bytes=0-0` GETs when the TTL ticks over.
         revalidate_lock: tokio::sync::Mutex<()>,
     },
-    /// Cloud object store (`s3://`, `gs://`, `az://`, `abfs(s)://`): cached without 5s TTL
-    /// thrashing (clearable via `CogStore::clear_open_uris` or LRU eviction).
-    Cloud,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -505,7 +505,6 @@ impl SourceFreshness {
                 last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
                 revalidate_lock: tokio::sync::Mutex::new(()),
             },
-            SourceFreshness::Cloud => SourceFreshness::Cloud,
         }
     }
 }
@@ -734,14 +733,13 @@ impl OpenedCog {
         self.source.as_ref()
     }
 
-    /// Key for tier-2 `DiskBlockCache`: incorporates the HTTP `ETag`/`Last-Modified` validator
-    /// when present so replaced remote objects never serve stale disk-cached blocks; returns
-    /// `None` for local files.
+    /// Key for tier-2 `DiskBlockCache`: incorporates the remote `ETag`/`Last-Modified` validator
+    /// when present (for HTTP, S3, GCS, and Azure sources) so replaced remote objects never serve
+    /// stale disk-cached blocks; returns `None` for local files.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self.freshness.as_ref()? {
             SourceFreshness::Local { .. } => None,
-            SourceFreshness::Cloud => Some(std::borrow::Cow::Borrowed(self.uri.as_str())),
             SourceFreshness::Remote { validator, .. } => {
                 match validator
                     .etag
@@ -2303,8 +2301,9 @@ impl CogStore {
     /// Validate a cached `OpenedCog` against its backing source.
     /// - Local files: one `stat()` checking `(len, mtime, inode)` (~1–2 µs); returns `Err(NotFound)`
     ///   if deleted or `Ok(false)` if modified.
-    /// - Remote HTTP files: zero network calls within `remote_cache_ttl`; once TTL elapses, sends
-    ///   conditional `If-None-Match` / `If-Modified-Since` (or expires if the origin sent no validator).
+    /// - Remote HTTP and cloud (`s3://`, `gs://`, `az://`, `abfs(s)://`) objects: zero network
+    ///   calls within `remote_cache_ttl`; once TTL elapses, sends conditional `If-None-Match` /
+    ///   `If-Modified-Since` (or expires if the origin sent no validator).
     async fn is_cached_cog_fresh(&self, uri: &str, cog: &Arc<OpenedCog>) -> Result<bool, IoError> {
         let Some(freshness) = cog.freshness.as_ref() else {
             return Ok(true);
@@ -2382,7 +2381,6 @@ impl CogStore {
                     Ok(false)
                 }
             }
-            SourceFreshness::Cloud => Ok(true),
         }
     }
 
@@ -2582,15 +2580,11 @@ impl CogStore {
                             },
                         )
                         .await?;
-                        let fresh = if matches!(source, CogSource::RemoteHttp { .. }) {
-                            SourceFreshness::Remote {
-                                validator,
-                                opened_at: std::time::Instant::now(),
-                                last_checked_ms: AtomicU64::new(0),
-                                revalidate_lock: tokio::sync::Mutex::new(()),
-                            }
-                        } else {
-                            SourceFreshness::Cloud
+                        let fresh = SourceFreshness::Remote {
+                            validator,
+                            opened_at: std::time::Instant::now(),
+                            last_checked_ms: AtomicU64::new(0),
+                            revalidate_lock: tokio::sync::Mutex::new(()),
                         };
                         (idx, fresh)
                     }
@@ -2600,7 +2594,7 @@ impl CogStore {
                 let sparse_fill = default_sparse_fill(&index);
                 let validator = match &freshness {
                     SourceFreshness::Remote { validator, .. } => Some(validator.clone()),
-                    SourceFreshness::Local { .. } | SourceFreshness::Cloud => None,
+                    SourceFreshness::Local { .. } => None,
                 };
                 Ok(Arc::new(OpenedCog {
                     id,
@@ -6051,5 +6045,231 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         );
 
         let _ = server.await;
+    }
+
+    fn build_two_tile_u8_tiff(tile_dim: u32, fill: u8) -> Vec<u8> {
+        let tile_bytes = tile_dim * tile_dim;
+        let ifd_end: u32 = 8 + 2 + 12 * 12 + 4;
+        let offsets_pos = ifd_end;
+        let counts_pos = offsets_pos + 8;
+        let tile0_off = counts_pos + 8;
+        let tile1_off = tile0_off + tile_bytes;
+        let entries: [(u16, u16, u32, u32); 12] = [
+            (256, 4, 1, tile_dim * 2), // ImageWidth
+            (257, 4, 1, tile_dim),     // ImageLength
+            (258, 3, 1, 8),            // BitsPerSample
+            (259, 3, 1, 1),            // Compression: none
+            (262, 3, 1, 1),            // MinIsBlack
+            (277, 3, 1, 1),            // SamplesPerPixel
+            (284, 3, 1, 1),            // PlanarConfiguration: chunky
+            (322, 4, 1, tile_dim),     // TileWidth
+            (323, 4, 1, tile_dim),     // TileLength
+            (324, 4, 2, offsets_pos),  // TileOffsets (2 tiles -> external)
+            (325, 4, 2, counts_pos),   // TileByteCounts (2 tiles -> external)
+            (339, 3, 1, 1),            // SampleFormat: uint
+        ];
+        let mut buf = Vec::with_capacity((tile1_off + tile_bytes) as usize);
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), offsets_pos as usize);
+        buf.extend_from_slice(&tile0_off.to_le_bytes());
+        buf.extend_from_slice(&tile1_off.to_le_bytes());
+        buf.extend_from_slice(&tile_bytes.to_le_bytes());
+        buf.extend_from_slice(&tile_bytes.to_le_bytes());
+        assert_eq!(buf.len(), tile0_off as usize);
+        buf.resize((tile1_off + tile_bytes) as usize, fill);
+        buf
+    }
+
+    #[tokio::test]
+    async fn s3_cog_revalidates_on_ttl_if_match_412_and_validator_scopes_disk_cache() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(std::sync::Mutex::new((
+            "\"s3-v1\"".to_string(),
+            build_two_tile_u8_tiff(16, 10),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_srv = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let st = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (mut if_match, mut if_none_match, mut range_spec) = (None, None, None);
+                    for line in req.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            match k.trim().to_ascii_lowercase().as_str() {
+                                "if-match" => if_match = Some(v.trim().to_string()),
+                                "if-none-match" => if_none_match = Some(v.trim().to_string()),
+                                "range" => range_spec = Some(v.trim().to_string()),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let (etag, data) = st.lock().unwrap().clone();
+                    if if_match.as_deref().is_some_and(|im| im != etag) {
+                        let resp = format!(
+                            "HTTP/1.1 412 Precondition Failed\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    if if_none_match.as_deref() == Some(etag.as_str()) {
+                        let resp = format!(
+                            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    let total = data.len();
+                    let (s, e) = range_spec
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|spec| spec.split_once('-'))
+                        .map(|(a, b)| {
+                            let s = a.parse::<usize>().unwrap_or(0);
+                            let e = b
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1);
+                            (s, e)
+                        })
+                        .unwrap_or((0, total - 1));
+                    let slice = &data[s..=e];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let disk_dir = std::env::temp_dir().join(format!(
+            "cogzilla_s3_reval_dc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let make_store = |ttl: Duration, dc_dir: &std::path::Path| {
+            let mut s = CogStore::builder()
+                .cache_mb(4)
+                .disk_cache(
+                    crate::disk_cache::DiskBlockCache::open(dc_dir, 4 * 1024 * 1024).unwrap(),
+                )
+                .build();
+            s.remote_cache_ttl = ttl;
+            s.s3_cfg = Some(crate::s3::S3Config {
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+                region: "us-east-1".into(),
+                endpoint_url: Some(format!("http://{addr}")),
+                no_sign_request: true,
+                requester_pays: false,
+                force_path_style: true,
+                max_retries: 0,
+            });
+            s
+        };
+
+        let uri = "s3://test-bucket/live.tif";
+        let store = make_store(Duration::from_secs(300), &disk_dir);
+        let cog1 = store.open_uri(uri).await.unwrap();
+        assert_eq!(
+            cog1.remote_validator().and_then(|v| v.etag.as_deref()),
+            Some("\"s3-v1\"")
+        );
+        assert_eq!(
+            cog1.disk_cache_uri().as_deref(),
+            Some("s3://test-bucket/live.tif#v=\"s3-v1\"")
+        );
+
+        let b0 = store.get_blocks(&cog1, 0, &[Some(0)]).await.unwrap();
+        let cogzilla_codec::BandData::U8 { data: ref px0, .. } =
+            b0[0].as_ref().unwrap().bands[0].data
+        else {
+            panic!("expected u8 band");
+        };
+        assert!(px0.iter().all(|&p| p == 10));
+        if let Some(dc) = &store.disk_cache {
+            dc.flush();
+        }
+
+        // Mid-TTL overwrite: unseen tile 1 must send If-Match -> 412 -> SourceChanged + epoch bump.
+        let ep_before = store.invalidation_epoch.load(Ordering::Acquire);
+        *state.lock().unwrap() = ("\"s3-v2\"".to_string(), build_two_tile_u8_tiff(16, 200));
+        let err = store.get_blocks(&cog1, 0, &[Some(1)]).await.unwrap_err();
+        assert!(
+            matches!(err.root(), IoError::SourceChanged { .. }),
+            "expected SourceChanged on mid-TTL 412, got {err:?}"
+        );
+        assert!(
+            store.invalidation_epoch.load(Ordering::Acquire) > ep_before,
+            "SourceChanged must bump invalidation_epoch"
+        );
+
+        // Reopen gets v2 with updated validator and disk_cache_uri.
+        let cog2 = store.open_uri(uri).await.unwrap();
+        assert_ne!(cog2.id, cog1.id);
+        assert_eq!(
+            cog2.disk_cache_uri().as_deref(),
+            Some("s3://test-bucket/live.tif#v=\"s3-v2\"")
+        );
+        let b_both = store.get_blocks(&cog2, 0, &[Some(0), Some(1)]).await.unwrap();
+        for tile in &b_both {
+            let cogzilla_codec::BandData::U8 { data: ref px, .. } =
+                tile.as_ref().unwrap().bands[0].data
+            else {
+                panic!("expected u8 band");
+            };
+            assert!(px.iter().all(|&p| p == 200));
+        }
+
+        // TTL=0 revalidates on every open_uri: 304 keeps same id, ETag change reopens.
+        let store_zero = make_store(Duration::ZERO, &disk_dir);
+        let z1 = store_zero.open_uri(uri).await.unwrap();
+        let z1_again = store_zero.open_uri(uri).await.unwrap();
+        assert_eq!(z1.id, z1_again.id, "304 Not Modified must keep cached OpenedCog");
+
+        let ep_z = store_zero.invalidation_epoch.load(Ordering::Acquire);
+        *state.lock().unwrap() = ("\"s3-v3\"".to_string(), build_two_tile_u8_tiff(16, 77));
+        let z2 = store_zero.open_uri(uri).await.unwrap();
+        assert_ne!(z2.id, z1.id, "TTL=0 must reopen after S3 overwrite");
+        assert!(store_zero.invalidation_epoch.load(Ordering::Acquire) > ep_z);
+
+        // Fresh CogStore sharing the same DiskBlockCache dir must never serve stale v1/v2 blocks.
+        let b_z2 = store_zero.get_blocks(&z2, 0, &[Some(0)]).await.unwrap();
+        let cogzilla_codec::BandData::U8 { data: ref px_z2, .. } =
+            b_z2[0].as_ref().unwrap().bands[0].data
+        else {
+            panic!("expected u8 band");
+        };
+        assert!(px_z2.iter().all(|&p| p == 77));
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&disk_dir);
     }
 }
