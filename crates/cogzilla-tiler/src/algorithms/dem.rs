@@ -91,6 +91,9 @@ pub struct DemParams {
     pub contour_thickness: u32,
     pub contour_minz: f32,
     pub contour_maxz: f32,
+    /// Elevation `terrarium` and `terrainrgb` write where the DEM has no sample
+    /// (TiTiler's `nodata_height`); see [`DemAlgorithm::nodata_height`].
+    pub nodata_height: Option<f32>,
 }
 
 impl Default for DemParams {
@@ -118,6 +121,7 @@ impl Default for DemParams {
             contour_thickness: DEFAULT_CONTOUR_THICKNESS,
             contour_minz: DEFAULT_CONTOUR_MINZ as f32,
             contour_maxz: DEFAULT_CONTOUR_MAXZ as f32,
+            nodata_height: None,
         }
     }
 }
@@ -194,8 +198,8 @@ pub fn resolve_dem_algorithm(id: AlgorithmId, p: &DemParams) -> Option<DemAlgori
             z_factor: p.z_factor,
             penumbra_deg: p.penumbra_deg,
         },
-        AlgorithmId::Terrarium => DemAlgorithm::Terrarium,
-        AlgorithmId::TerrainRgb => DemAlgorithm::TerrainRgb,
+        AlgorithmId::Terrarium => DemAlgorithm::Terrarium { nodata_height: p.nodata_height },
+        AlgorithmId::TerrainRgb => DemAlgorithm::TerrainRgb { nodata_height: p.nodata_height },
         AlgorithmId::Contours => DemAlgorithm::Contours {
             increment: p.contour_increment.max(1e-6),
             thickness: p.contour_thickness,
@@ -234,7 +238,7 @@ pub fn dem_defaults(alg: &DemAlgorithm, p: &DemParams) -> DemDefaults {
         ),
         DemAlgorithm::Svf { .. } | DemAlgorithm::Shadows { .. } => ((0.0, 1.0), None, false),
         DemAlgorithm::Openness { .. } => ((45.0, 135.0), None, false),
-        DemAlgorithm::Terrarium | DemAlgorithm::TerrainRgb | DemAlgorithm::Contours { .. } => {
+        DemAlgorithm::Terrarium { .. } | DemAlgorithm::TerrainRgb { .. } | DemAlgorithm::Contours { .. } => {
             ((0.0, 255.0), None, true)
         }
     };

@@ -12,6 +12,7 @@ use cogzilla_kernel::{ColorFormula, OutputFormat};
 use cogzilla_raster::SampleType;
 
 use crate::error::TilerError;
+use crate::plan::RenderStyle;
 
 /// Canonical HTTP `Content-Type` for a GeoTIFF output.
 pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
@@ -54,6 +55,41 @@ pub fn encode_rgba_output(w: usize, h: usize, rgba: &[u8], format: OutputFormat,
 /// its pixels hold.
 pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: OutputFormat, return_mask: bool) -> Bytes {
     encode_rgba_output_as(w, h, rgba, format, return_mask, false)
+}
+
+/// Give every clear pixel (alpha 0) of an RGBA picture the colour `fill`.
+///
+/// A mosaic draws each scene of a terrain encoding masked and then gives what no scene covered
+/// the `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) with this, so that one scene's
+/// fill cannot hide the next scene's data.
+pub fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
+    let fill = u32::from_ne_bytes(fill);
+    for p in rgba.chunks_exact_mut(4) {
+        // No branch on the store, so that it vectorises.
+        let word = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
+        p.copy_from_slice(&(if p[3] == 0 { fill } else { word }).to_ne_bytes());
+    }
+}
+
+/// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
+/// asked for a `nodata_height` has it written into the clear pixels first
+/// ([`fill_clear_pixels`]).
+pub(crate) fn encode_mosaic_rgba_output(
+    style: &RenderStyle,
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    match style.terrain_nodata_fill() {
+        Some(fill) => {
+            let mut filled = rgba[..w.saturating_mul(h) * 4].to_vec();
+            fill_clear_pixels(&mut filled, fill);
+            encode_rgba_output(w, h, &filled, format, return_mask)
+        }
+        None => encode_rgba_output(w, h, rgba, format, return_mask),
+    }
 }
 
 /// A grey PNG of an RGBA picture whose red is the grey: one channel, or two with `alpha`.
@@ -280,4 +316,38 @@ pub fn encode_npy_f32_planes(planes: &[&[f32]], width: usize, height: usize) -> 
         }
     }
     out.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_kernel::DemAlgorithm;
+
+    #[test]
+    fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
+        let data = [133u8, 20, 7, 255];
+        let mut half = data.repeat(16);
+        half[4..8].fill(0);
+        let style = |nodata_height| RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: DemAlgorithm::Terrarium { nodata_height },
+            math: None,
+        };
+
+        // Unasked: the picture is encoded as it stands, the clear pixel still clear.
+        assert_eq!(style(None).terrain_nodata_fill(), None);
+        let raw = encode_mosaic_rgba_output(&style(None), 4, 4, &half, OutputFormat::RawRgba, true);
+        assert_eq!(raw[..], half[..]);
+
+        // Asked: the clear pixel is that height, as data; data pixels are untouched.
+        assert_eq!(style(Some(250.0)).terrain_nodata_fill(), Some([128, 250, 0, 255]));
+        let raw = encode_mosaic_rgba_output(&style(Some(250.0)), 4, 4, &half, OutputFormat::RawRgba, true);
+        assert_eq!(raw[..8], [133, 20, 7, 255, 128, 250, 0, 255]);
+        assert!(raw.chunks_exact(4).skip(2).all(|p| p == data));
+
+        // Not an elevation encoding: nothing to fill.
+        let contours = DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 };
+        let contours = RenderStyle::Terrain { band_1based: 1, algorithm: contours, math: None };
+        assert_eq!(contours.terrain_nodata_fill(), None);
+    }
 }

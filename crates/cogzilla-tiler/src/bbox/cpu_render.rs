@@ -171,12 +171,13 @@ pub(super) fn render_cpu_raw_f32(
             let mut g_plane = Vec::with_capacity(npix * 4);
             let mut b_plane = Vec::with_capacity(npix * 4);
             out.reserve(npix * 8);
+            let [miss_r, miss_g, miss_b] = cogzilla_kernel::terrain_missing_planes(*algorithm);
             sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
                 let elev = sampler.sample(&src, u, v);
                 if elev.is_nan() {
-                    out.put_slice(&f32::NAN.to_le_bytes());
-                    g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
-                    b_plane.extend_from_slice(&f32::NAN.to_le_bytes());
+                    out.put_slice(&miss_r.to_le_bytes());
+                    g_plane.extend_from_slice(&miss_g.to_le_bytes());
+                    b_plane.extend_from_slice(&miss_b.to_le_bytes());
                 } else {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, elev);
                     out.put_slice(&(r as f32).to_le_bytes());
@@ -403,6 +404,10 @@ pub(super) fn render_cpu_rgba(
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
                 }
             });
+            // A `nodata_height` is written as data where there was no sample.
+            if let Some(fill) = bands.terrain_nodata_fill() {
+                crate::encode::fill_clear_pixels(&mut rgba, fill);
+            }
         }
         RenderStyle::Dem {
             band_1based,

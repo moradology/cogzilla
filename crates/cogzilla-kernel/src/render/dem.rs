@@ -108,8 +108,8 @@ impl DemStencil3x3 {
 #[inline(always)]
 pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
     match algorithm {
-        DemAlgorithm::Terrarium => encode_terrarium_rgb(elev_m),
-        DemAlgorithm::TerrainRgb => encode_terrain_rgb(elev_m),
+        DemAlgorithm::Terrarium { .. } => encode_terrarium_rgb(elev_m),
+        DemAlgorithm::TerrainRgb { .. } => encode_terrain_rgb(elev_m),
         DemAlgorithm::Contours {
             increment,
             thickness,
@@ -172,7 +172,57 @@ pub fn encode_terrain_rgb(elev_m: f32) -> [u8; 3] {
     ]
 }
 
+/// What a terrain encoding writes for a sample with no elevation, as `[r, g, b, a]`.
+///
+/// `Terrarium` and `TerrainRgb` write the encoding of [`DemAlgorithm::nodata_height`] at full
+/// alpha when one was asked for, as TiTiler does. Otherwise, and for every other algorithm, the
+/// pixel is transparent black: masked.
+#[inline]
+pub fn terrain_missing_rgba(algorithm: DemAlgorithm) -> [u8; 4] {
+    match algorithm.nodata_height().filter(|h| h.is_finite()) {
+        Some(height) => {
+            let [r, g, b] = encode_terrain_pixel(algorithm, height);
+            [r, g, b, 255]
+        }
+        None => [0, 0, 0, 0],
+    }
+}
+
+/// [`terrain_missing_rgba`] for an output of three `f32` planes: the encoded
+/// [`DemAlgorithm::nodata_height`] when one was asked for, otherwise `NaN` (masked).
+#[inline]
+pub fn terrain_missing_planes(algorithm: DemAlgorithm) -> [f32; 3] {
+    match terrain_missing_rgba(algorithm) {
+        [r, g, b, 255] => [f32::from(r), f32::from(g), f32::from(b)],
+        _ => [f32::NAN; 3],
+    }
+}
+
+/// A terrain tile in which no sample has an elevation and a `nodata_height` was asked for: every
+/// pixel is `missing`. The last one made is kept per thread, since a DEM's empty tiles all share
+/// one answer.
+fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Bytes {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(usize, [u8; 4], OutputFormat, Bytes)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|cell| {
+        let mut last = cell.borrow_mut();
+        if let Some((ln, lm, lf, bytes)) = last.as_ref()
+            && (*ln, *lm, *lf) == (n, missing, format)
+        {
+            return bytes.clone();
+        }
+        let bytes = encode_rgba_tile(&missing.repeat(n * n), n as u32, true, format);
+        *last = Some((n, missing, format, bytes.clone()));
+        bytes
+    })
+}
+
 /// Render a single-band DEM directly into a Terrarium or Mapbox Terrain-RGB tile in one fused pass.
+///
+/// A sample with no elevation is written as [`terrain_missing_rgba`] (image formats) or
+/// [`terrain_missing_planes`] (raw `f32` planes).
 pub fn render_terrain_tile<const N: usize>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -180,8 +230,19 @@ pub fn render_terrain_tile<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
+    let missing = terrain_missing_rgba(algorithm);
+    let missing_planes = terrain_missing_planes(algorithm);
     if src.all_nodata() {
-        return empty_tile_bytes(N as u32, format, 3);
+        if missing[3] == 0 {
+            return empty_tile_bytes(N as u32, format, 3);
+        }
+        if matches!(
+            format,
+            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+        ) {
+            return missing_terrain_tile(N, missing, format);
+        }
+        // Raw planes with a `nodata_height` are filled by the pass below.
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
@@ -280,10 +341,7 @@ pub fn render_terrain_tile<const N: usize>(
                         let elev = sample_px(u, v);
                         let off = px * 4;
                         if elev.is_nan() {
-                            row_rgba[off] = 0;
-                            row_rgba[off + 1] = 0;
-                            row_rgba[off + 2] = 0;
-                            row_rgba[off + 3] = 0;
+                            row_rgba[off..off + 4].copy_from_slice(&missing);
                         } else {
                             let [r, g, b] = encode_px(elev);
                             row_rgba[off] = r;
@@ -308,10 +366,10 @@ pub fn render_terrain_tile<const N: usize>(
                     let elev = sample_px(u, v);
                     let off = (row_off + px) * 4;
                     if elev.is_nan() {
-                        let nan_b = f32::NAN.to_le_bytes();
-                        r_plane[off..off + 4].copy_from_slice(&nan_b);
-                        g_plane[off..off + 4].copy_from_slice(&nan_b);
-                        b_plane[off..off + 4].copy_from_slice(&nan_b);
+                        let [r, g, b] = missing_planes;
+                        r_plane[off..off + 4].copy_from_slice(&r.to_le_bytes());
+                        g_plane[off..off + 4].copy_from_slice(&g.to_le_bytes());
+                        b_plane[off..off + 4].copy_from_slice(&b.to_le_bytes());
                     } else {
                         let [r, g, b] = encode_px(elev);
                         r_plane[off..off + 4].copy_from_slice(&(r as f32).to_le_bytes());
@@ -372,10 +430,7 @@ pub fn render_terrain_tile<const N: usize>(
                             let elev = sample_px(u, v);
                             let off = row_off + px * 4;
                             if elev.is_nan() {
-                                rgba[off] = 0;
-                                rgba[off + 1] = 0;
-                                rgba[off + 2] = 0;
-                                rgba[off + 3] = 0;
+                                rgba[off..off + 4].copy_from_slice(&missing);
                             } else {
                                 let [r, g, b] = encode_px(elev);
                                 rgba[off] = r;
@@ -386,7 +441,7 @@ pub fn render_terrain_tile<const N: usize>(
                         });
                     }
                 }
-                encode_rgba_tile(rgba, N as u32, clean, format)
+                encode_rgba_tile(rgba, N as u32, clean || missing[3] == 255, format)
             })
         }
     }
@@ -823,8 +878,8 @@ pub fn eval_dem_stencil(
                 (((z_c - minz) / safe_rescale_denom(minz, maxz)) * 255.0).clamp(1.0, 255.0)
             }
         }
-        DemAlgorithm::Terrarium
-        | DemAlgorithm::TerrainRgb
+        DemAlgorithm::Terrarium { .. }
+        | DemAlgorithm::TerrainRgb { .. }
         | DemAlgorithm::Svf { .. }
         | DemAlgorithm::Openness { .. }
         | DemAlgorithm::Shadows { .. } => z_c,

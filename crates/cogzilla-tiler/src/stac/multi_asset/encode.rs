@@ -122,9 +122,10 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
         }
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
             let p = ev.terrain_plane(*band_1based);
+            let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
             put_rgb_f32_iter(&mut out, npix, |i| {
                 if p[i].is_nan() {
-                    [f32::NAN; 3]
+                    missing
                 } else {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, p[i]);
                     [r as f32, g as f32, b as f32]
@@ -378,6 +379,10 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
                 }
+            }
+            // A `nodata_height` is written as data where there was no sample.
+            if let Some(fill) = bands.terrain_nodata_fill() {
+                crate::encode::fill_clear_pixels(&mut rgba, fill);
             }
         }
         RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {

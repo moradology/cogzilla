@@ -169,7 +169,7 @@ pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpe
             directions: c.directions, openness_kind: c.openness_kind, minz_opt: c.minz_opt,
             maxz_opt: c.maxz_opt, contour_increment: c.contour_increment,
             contour_thickness: c.contour_thickness, contour_minz: c.contour_minz,
-            contour_maxz: c.contour_maxz,
+            contour_maxz: c.contour_maxz, nodata_height: c.nodata_height,
         },
         threshold: c.threshold,
         speckle_window: c.speckle_window,
