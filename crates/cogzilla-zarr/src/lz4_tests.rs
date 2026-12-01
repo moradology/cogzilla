@@ -379,6 +379,25 @@ fn declared_size_lies() {
             "accepted a {EXPECTED}-byte block declaring {claimed} bytes"
         );
     }
+
+    // A small LZ4 frame decoded under the 128 MiB pcodec cap must not pre-allocate 128 MiB,
+    // and a truncated frame header must fail cleanly.
+    let small_frame = Stream::DefaultFrame.encode(&[42u8; 256]);
+    let small_out = Stream::DefaultFrame
+        .decode(&small_frame, crate::MAX_DECODED_CHUNK_BYTES)
+        .unwrap();
+    assert_eq!(small_out.len(), 256);
+    assert!(
+        small_out.capacity() <= 65_536,
+        "pre-allocated {} bytes for 256-byte frame",
+        small_out.capacity()
+    );
+    let truncated = [0x04u8, 0x22, 0x4D, 0x18, 0x64, 0x40];
+    assert!(
+        Stream::DefaultFrame
+            .decode(&truncated, crate::MAX_DECODED_CHUNK_BYTES)
+            .is_err()
+    );
 }
 
 /// With the decoded size unknown, callers pass `MAX_DECODED_CHUNK_BYTES` as the limit. The output

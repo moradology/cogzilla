@@ -990,6 +990,7 @@ fn decompress_lz4_frame(
             .map(|bytes| u32::from_le_bytes(*bytes))
             .ok_or_else(|| lz4_error(chunk_key, format!("truncated lz4 frame: missing {what}")))
     };
+
     // Magic(4) FLG(1) BD(1) [content size(8)] [dictionary id(4)] header checksum(1).
     if src.len() < 7 {
         return Err(error("truncated lz4 frame header"));
