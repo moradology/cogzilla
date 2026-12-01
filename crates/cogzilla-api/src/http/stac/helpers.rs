@@ -7,8 +7,9 @@ use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::geo::dataset_native_crs_and_bounds_with_ortho;
 use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
-use crate::http::parsing::{apply_info_bounds_crs, resolve_query_dims};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options, stac_zarr_slot_opts};
 use crate::stac::{StacItem, StacSource};
@@ -127,14 +128,25 @@ pub(super) async fn build_resolved_style_for_assets(
 pub(super) fn asset_info_json(
     engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
-    let (mut info, wgs84) = match asset {
-        StacRasterAsset::Cog(cog) => (
-            build_cog_info_with_ortho(&engine.tiler, cog, ortho)?,
-            CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog)).info_with_ortho(ortho)?.bounds_wgs84,
-        ),
-        StacRasterAsset::Zarr(z) => (crate::http::zarr::build_zarr_asset_info_value(z), z.wgs84_bounds),
+    let (mut info, wgs84, native) = match asset {
+        StacRasterAsset::Cog(cog) => {
+            let native = if bounds_crs.is_some() && cog.index.full_res().gcp_poly.is_none() {
+                Some(dataset_native_crs_and_bounds_with_ortho(engine, cog, ortho)?)
+            } else {
+                None
+            };
+            (
+                build_cog_info_with_ortho(&engine.tiler, cog, ortho)?,
+                CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog)).info_with_ortho(ortho)?.bounds_wgs84,
+                native,
+            )
+        }
+        StacRasterAsset::Zarr(z) => (crate::http::zarr::build_zarr_asset_info_value(z), z.wgs84_bounds, None),
     };
-    if bounds_crs.is_some() { apply_info_bounds_crs(&mut info, wgs84, bounds_crs)?; }
+    if bounds_crs.is_some() {
+        let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
+        apply_info_bounds_crs_with_native(&mut info, wgs84, native_ref, bounds_crs)?;
+    }
     Ok(info)
 }
 

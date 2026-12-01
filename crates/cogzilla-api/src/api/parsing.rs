@@ -631,19 +631,67 @@ pub fn apply_tilejson_overrides(
     }
 }
 
-pub fn apply_info_bounds_crs(
+/// Project dataset bounds into `dst_crs` (`dst_epsg`), starting from the dataset's native CRS and
+/// native bounds when available so that:
+/// - requesting the dataset's own CRS returns the exact native bounds unchanged,
+/// - requesting another projected CRS transforms the native footprint directly via
+///   [`cogzilla_tiler::deps::proj::CrsModel::transform_bbox`] instead of round-tripping through a
+///   WGS84 bounding box.
+///
+/// Falls back to [`cogzilla_tiler::geo::reproject_wgs84_bounds`] when native CRS/bounds are not
+/// available or when the dataset is natively WGS84 degrees (preserving global/antimeridian
+/// interior-lattice handling).
+pub fn project_bounds_to_crs(
+    wgs84_bounds: [f64; 4],
+    native: Option<(&cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>,
+    dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
+    dst_epsg: u16,
+) -> Result<[f64; 4], TilerError> {
+    if let Some((native_crs, native_epsg, native_bounds)) = native {
+        if native_epsg == Some(dst_epsg) || native_crs == dst_crs {
+            return Ok(native_bounds);
+        }
+        if !native_crs.is_wgs84_degrees() {
+            if dst_crs.is_wgs84_degrees() {
+                return Ok(wgs84_bounds);
+            }
+            return native_crs
+                .transform_bbox(dst_crs, native_bounds)
+                .filter(|b| b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3])
+                .ok_or_else(|| {
+                    TilerError::BadRequest(
+                        "bounds could not be projected to target CRS".into(),
+                    )
+                });
+        }
+    }
+    cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)
+}
+
+/// Apply an optional `crs=` override to an info JSON object (`bounds` + `crs` URI), starting from
+/// the dataset's native CRS and bounds when available.
+pub fn apply_info_bounds_crs_with_native(
     info: &mut serde_json::Value,
     wgs84_bounds: [f64; 4],
+    native: Option<(&cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>,
     bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>,
 ) -> Result<(), TilerError> {
     if let Some((dst_crs, dst_epsg)) = bounds_crs {
-        let proj_bounds = cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)?;
+        let proj_bounds = project_bounds_to_crs(wgs84_bounds, native, dst_crs, *dst_epsg)?;
         info["bounds"] = serde_json::json!(proj_bounds);
         info["crs"] = serde_json::json!(format!(
             "http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"
         ));
     }
     Ok(())
+}
+
+pub fn apply_info_bounds_crs(
+    info: &mut serde_json::Value,
+    wgs84_bounds: [f64; 4],
+    bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+) -> Result<(), TilerError> {
+    apply_info_bounds_crs_with_native(info, wgs84_bounds, None, bounds_crs)
 }
 
 /// Parse `samples=`, `step_m=`, `mode=`, and default `resampling=bilinear` for `POST /*/profile`.
@@ -797,6 +845,101 @@ mod profile_param_tests {
                 parse_pixel_selection(raw),
                 raw.parse::<Selection>().ok(),
                 "pixel_selection '{raw}'"
+            );
+        }
+    }
+
+    #[test]
+    fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflation() {
+        use cogzilla_tiler::deps::proj::CrsModel;
+
+        let cases: &[(u16, [f64; 4], u16)] = &[
+            // EPSG:3035 (ETRS89-LAEA Europe) -> also test reprojection to UTM 32N
+            (3035, [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0], 32632),
+            // EPSG:2193 (NZGD2000 / NZTM2000) -> also test reprojection to UTM 60S
+            (2193, [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0], 32760),
+            // EPSG:26711 (NAD27 / UTM zone 11N) -> also test reprojection to WGS84 UTM 11N
+            (26711, [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0], 32611),
+        ];
+
+        for &(native_epsg, native_bounds, other_epsg) in cases {
+            let native_crs = CrsModel::from_epsg(native_epsg).unwrap();
+            let wgs84_bounds = native_crs.wgs84_bounds_of_bbox(native_bounds).unwrap();
+
+            // 1. Requesting the dataset's native CRS returns exact native bounds (0.0 excess).
+            let exact = project_bounds_to_crs(
+                wgs84_bounds,
+                Some((&native_crs, Some(native_epsg), native_bounds)),
+                &native_crs,
+                native_epsg,
+            )
+            .unwrap();
+            assert_eq!(exact, native_bounds, "EPSG:{native_epsg} native bounds must be exact");
+
+            // Confirm the old WGS84-roundtrip path actually inflated the bounds.
+            let roundtrip =
+                cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, &native_crs).unwrap();
+            let roundtrip_excess = (roundtrip[2] - roundtrip[0]) - (native_bounds[2] - native_bounds[0]);
+            assert!(
+                roundtrip_excess > 1.0,
+                "expected WGS84 roundtrip to inflate EPSG:{native_epsg} width, got excess {roundtrip_excess}"
+            );
+
+            // 2. User-defined CRS (native_epsg == None) matching by CrsModel equality also returns exact bounds.
+            let exact_no_epsg = project_bounds_to_crs(
+                wgs84_bounds,
+                Some((&native_crs, None, native_bounds)),
+                &native_crs,
+                native_epsg,
+            )
+            .unwrap();
+            assert_eq!(exact_no_epsg, native_bounds);
+
+            // 3. Requesting another projected CRS transforms the native footprint directly.
+            let other_crs = CrsModel::from_epsg(other_epsg).unwrap();
+            let direct = project_bounds_to_crs(
+                wgs84_bounds,
+                Some((&native_crs, Some(native_epsg), native_bounds)),
+                &other_crs,
+                other_epsg,
+            )
+            .unwrap();
+            let expected = native_crs.transform_bbox(&other_crs, native_bounds).unwrap();
+            assert_eq!(direct, expected, "EPSG:{native_epsg} -> EPSG:{other_epsg} must match direct transform_bbox");
+
+            // WebMercator also transforms directly from native footprint.
+            let merc = project_bounds_to_crs(
+                wgs84_bounds,
+                Some((&native_crs, Some(native_epsg), native_bounds)),
+                &CrsModel::Epsg3857,
+                3857,
+            )
+            .unwrap();
+            assert_eq!(merc, native_crs.transform_bbox(&CrsModel::Epsg3857, native_bounds).unwrap());
+
+            // 4. Requesting WGS84 (EPSG:4326) returns the WGS84 bounds cleanly.
+            let as_wgs84 = project_bounds_to_crs(
+                wgs84_bounds,
+                Some((&native_crs, Some(native_epsg), native_bounds)),
+                &CrsModel::Geographic,
+                4326,
+            )
+            .unwrap();
+            assert_eq!(as_wgs84, wgs84_bounds);
+
+            // 5. apply_info_bounds_crs_with_native updates both `bounds` and `crs` URI.
+            let mut info = serde_json::json!({ "bounds": wgs84_bounds });
+            apply_info_bounds_crs_with_native(
+                &mut info,
+                wgs84_bounds,
+                Some((&native_crs, Some(native_epsg), native_bounds)),
+                Some(&(native_crs.clone(), native_epsg)),
+            )
+            .unwrap();
+            assert_eq!(info["bounds"], serde_json::json!(native_bounds));
+            assert_eq!(
+                info["crs"],
+                serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{native_epsg}"))
             );
         }
     }

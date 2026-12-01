@@ -17,7 +17,7 @@ use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preser
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
-use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
@@ -62,6 +62,17 @@ fn effective_nodata_override(
 
 fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
     Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
+}
+
+fn cog_native_crs_and_bounds_opt(
+    engine: &TileEngine,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    ortho: &cogzilla_tiler::OrthoOptions,
+) -> Result<Option<(cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>, EngineError> {
+    if cog.index.full_res().gcp_poly.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(dataset_native_crs_and_bounds_with_ortho(engine, cog, ortho)?))
 }
 
 async fn render_cogs_with_plan(
@@ -166,7 +177,14 @@ where
             let ortho = pq.ortho_options();
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
             let bounds = cog_bounds(&engine, &cogs[0], &ortho)?;
-            let bounds = match pq.bounds_crs { Some((ref dst, _)) => reproject_wgs84_bounds(bounds, dst)?, None => bounds };
+            let bounds = match pq.bounds_crs {
+                Some((ref dst, dst_epsg)) => {
+                    let native = cog_native_crs_and_bounds_opt(&engine, &cogs[0], &ortho)?;
+                    let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
+                    project_bounds_to_crs(bounds, native_ref, dst, dst_epsg)?
+                }
+                None => bounds,
+            };
             Ok((Bytes::from(serde_json::json!({ "bounds": bounds }).to_string()), "application/json"))
         }.await,
         (Method::GET, ["validate"]) => async {
@@ -268,11 +286,12 @@ async fn handle_cog_info(engine: &Arc<TileEngine>, pq: &ParsedQuery, as_geojson:
     } else {
         build_cog_info_with_ortho(&engine.tiler, &cogs[0], &ortho)?
     };
-    if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
-        let rep = reproject_wgs84_bounds(cog_bounds(engine, &cogs[0], &ortho)?, dst)?;
+    if pq.bounds_crs.is_some() {
+        let wgs84 = cog_bounds(engine, &cogs[0], &ortho)?;
+        let native = cog_native_crs_and_bounds_opt(engine, &cogs[0], &ortho)?;
+        let native_ref = native.as_ref().map(|(c, e, b)| (c, *e, *b));
         let target = if as_geojson { &mut json["properties"] } else { &mut json };
-        target["bounds"] = serde_json::json!(rep);
-        target["crs"] = serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"));
+        apply_info_bounds_crs_with_native(target, wgs84, native_ref, pq.bounds_crs.as_ref())?;
     }
     Ok((Bytes::from(json.to_string()), if as_geojson { "application/geo+json" } else { "application/json" }))
 }
@@ -897,5 +916,122 @@ where
             serde_json::json!({ "type": "Feature", "geometry": geojson, "properties": { "statistics": stats } })
         };
         Ok(super::statistics::format_statistics_response(feat, pq.return_geometry, ndjson, None))
+    }
+}
+
+#[cfg(test)]
+mod bounds_crs_tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use cogzilla_tiler::deps::proj::CrsModel;
+    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Method, Request, StatusCode};
+
+    use crate::engine::TileEngine;
+    use crate::http::handle_request;
+
+    async fn get_json(engine: &Arc<TileEngine>, uri: &str) -> serde_json::Value {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = handle_request(Arc::clone(engine), req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "GET {uri} failed");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn json_bounds(v: &serde_json::Value) -> [f64; 4] {
+        let arr = v.as_array().expect("bounds array");
+        assert_eq!(arr.len(), 4);
+        [
+            arr[0].as_f64().unwrap(),
+            arr[1].as_f64().unwrap(),
+            arr[2].as_f64().unwrap(),
+            arr[3].as_f64().unwrap(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn cog_bounds_and_info_return_exact_native_bounds_for_native_crs() {
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        let pid = std::process::id();
+
+        let cases: &[(u16, [f64; 4], u16)] = &[
+            (3035, [4_000_000.0, 2_800_000.0, 4_100_000.0, 2_900_000.0], 3857),
+            (2193, [1_700_000.0, 5_400_000.0, 1_800_000.0, 5_500_000.0], 3857),
+            (26711, [400_000.0, 3_700_000.0, 500_000.0, 3_800_000.0], 3857),
+        ];
+
+        for &(epsg, native_bounds, other_epsg) in cases {
+            let tmp = std::env::temp_dir().join(format!("cogzilla_issue1272_{epsg}_{pid}.tif"));
+            let tif = write_geotiff_typed_f64(
+                &[1.0f64; 16],
+                1,
+                4,
+                4,
+                SampleType::Uint8,
+                native_bounds,
+                epsg,
+                false,
+            );
+            std::fs::write(&tmp, tif.as_ref()).unwrap();
+            let url = tmp.to_string_lossy();
+
+            // 1. /cog/bounds?crs=EPSG:{epsg} returns exact native bounds (0.0 excess).
+            let b_native = get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:{epsg}")).await;
+            assert_eq!(
+                json_bounds(&b_native["bounds"]),
+                native_bounds,
+                "/cog/bounds?crs=EPSG:{epsg} must return exact native bounds"
+            );
+
+            // 2. /cog/info?crs=EPSG:{epsg} returns exact native bounds and CRS URI.
+            let info_native = get_json(&engine, &format!("/cog/info?url={url}&crs=EPSG:{epsg}")).await;
+            assert_eq!(
+                json_bounds(&info_native["bounds"]),
+                native_bounds,
+                "/cog/info?crs=EPSG:{epsg} must return exact native bounds"
+            );
+            assert_eq!(
+                info_native["crs"],
+                serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}"))
+            );
+
+            // 3. /cog/info.geojson?crs=EPSG:{epsg} returns exact native bounds in properties.
+            let gj_native =
+                get_json(&engine, &format!("/cog/info.geojson?url={url}&crs=EPSG:{epsg}")).await;
+            assert_eq!(
+                json_bounds(&gj_native["properties"]["bounds"]),
+                native_bounds,
+                "/cog/info.geojson?crs=EPSG:{epsg} must return exact native bounds"
+            );
+            assert_eq!(
+                gj_native["properties"]["crs"],
+                serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}"))
+            );
+
+            // 4. /cog/bounds?crs=EPSG:{other_epsg} transforms native footprint directly.
+            let b_other =
+                get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:{other_epsg}")).await;
+            let native_crs = CrsModel::from_epsg(epsg).unwrap();
+            let other_crs = CrsModel::from_epsg(other_epsg).unwrap();
+            assert_eq!(
+                json_bounds(&b_other["bounds"]),
+                native_crs.transform_bbox(&other_crs, native_bounds).unwrap(),
+                "/cog/bounds?crs=EPSG:{other_epsg} for EPSG:{epsg} must match direct transform_bbox"
+            );
+
+            // 5. /cog/bounds?crs=EPSG:4326 matches default /cog/bounds (WGS84).
+            let b_default = get_json(&engine, &format!("/cog/bounds?url={url}")).await;
+            let b_wgs84 = get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:4326")).await;
+            assert_eq!(json_bounds(&b_wgs84["bounds"]), json_bounds(&b_default["bounds"]));
+
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
