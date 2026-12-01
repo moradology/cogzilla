@@ -1,0 +1,98 @@
+name: Fuzz
+
+# On pull requests that touch a parser or the harnesses: build the targets and replay the seed
+# files, so the harnesses keep compiling and no fixed bug comes back. Real fuzzing is started by
+# hand from the Actions tab.
+
+on:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "crates/cogzilla-parquet/**"
+      - "crates/cogzilla-zarr/**"
+      - "crates/cogzilla-codec/**"
+      - "crates/cogzilla-tiff/**"
+      - "crates/cogzilla-proj/src/parse.rs"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Fuzz target
+        type: choice
+        options: [parquet_footer, parquet_column, zarr_chunk, strings, tiff_block, http_file]
+        default: tiff_block
+      seconds:
+        description: Seconds to fuzz
+        default: "600"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+  ASAN_OPTIONS: detect_odr_violation=0:detect_leaks=0
+
+jobs:
+  seeds:
+    name: Build targets and replay seeds
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Build
+        working-directory: fuzz
+        run: cargo fuzz build -O --target x86_64-unknown-linux-gnu
+      - name: Replay seeds
+        working-directory: fuzz
+        run: |
+          for target in parquet_footer parquet_column zarr_chunk strings tiff_block; do
+            cargo fuzz run -O --target x86_64-unknown-linux-gnu "$target" "seeds/$target" -- \
+              -runs=0 -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
+          done
+
+  fuzz:
+    name: Fuzz ${{ inputs.target }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      TARGET: ${{ inputs.target }}
+      SECONDS_TO_RUN: ${{ inputs.seconds }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          features=""
+          if [ "$TARGET" = "http_file" ]; then features="--features http"; fi
+          dict=""
+          if [ "$TARGET" = "tiff_block" ] || [ "$TARGET" = "http_file" ]; then dict="-dict=dict/tiff.dict"; fi
+          cargo fuzz run -O --target x86_64-unknown-linux-gnu $features "$TARGET" "seeds/$TARGET" -- \
+            $dict -max_total_time="$SECONDS_TO_RUN" -rss_limit_mb=2048 -malloc_limit_mb=1024 -timeout=20
+      - name: Upload findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ inputs.target }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore

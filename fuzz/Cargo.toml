@@ -1,0 +1,78 @@
+[package]
+name = "cogzilla-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Not a member of the cogzilla workspace: the targets need nightly and libFuzzer.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = { version = "1", optional = true }
+hyper = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+cogzilla-parquet = { path = "../crates/cogzilla-parquet" }
+cogzilla-zarr = { path = "../crates/cogzilla-zarr" }
+cogzilla-codec = { path = "../crates/cogzilla-codec" }
+cogzilla-tiff = { path = "../crates/cogzilla-tiff", features = ["c-codecs"] }
+cogzilla-api = { path = "../crates/cogzilla-api", default-features = false, optional = true }
+
+[features]
+# `http_file` drives the whole HTTP library and takes much longer to build than the rest,
+# so it is opt-in: `cargo fuzz run --features http http_file`.
+http = ["dep:cogzilla-api", "dep:hyper", "dep:tokio", "dep:bytes"]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "parquet_footer"
+path = "fuzz_targets/parquet_footer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_column"
+path = "fuzz_targets/parquet_column.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zarr_chunk"
+path = "fuzz_targets/zarr_chunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "strings"
+path = "fuzz_targets/strings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tiff_block"
+path = "fuzz_targets/tiff_block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_file"
+path = "fuzz_targets/http_file.rs"
+required-features = ["http"]
+test = false
+doc = false
+bench = false
