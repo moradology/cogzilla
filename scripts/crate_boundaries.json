@@ -62,15 +62,7 @@
       "cogzilla-api"
     ],
     "cogzilla-ml": [
-      "cogzilla-catalog",
-      "cogzilla-io",
-      "cogzilla-kernel",
-      "cogzilla-parquet",
-      "cogzilla-proj",
-      "cogzilla-raster",
-      "cogzilla-tiler",
-      "cogzilla-tms",
-      "cogzilla-zonal"
+      "cogzilla-tiler"
     ],
     "cogzilla-parquet": [
       "cogzilla-codec"
@@ -89,14 +81,7 @@
       "cogzilla-raster"
     ],
     "cogzilla-py": [
-      "cogzilla-catalog",
-      "cogzilla-io",
-      "cogzilla-kernel",
-      "cogzilla-proj",
-      "cogzilla-raster",
-      "cogzilla-tiler",
-      "cogzilla-tms",
-      "cogzilla-zonal"
+      "cogzilla-tiler"
     ],
     "cogzilla-raster": [],
     "cogzilla-server": [
@@ -126,13 +111,7 @@
       "cogzilla-raster"
     ],
     "cogzilla-wasm": [
-      "cogzilla-catalog",
-      "cogzilla-io",
-      "cogzilla-kernel",
-      "cogzilla-proj",
-      "cogzilla-tiler",
-      "cogzilla-tms",
-      "cogzilla-zarr"
+      "cogzilla-tiler"
     ],
     "cogzilla-zarr": [
       "cogzilla-codec",
@@ -151,6 +130,6 @@
   "ratchets": {
     "cogstore_in_non_io_signatures": 87,
     "url_vocab_in_lib_signatures": 34,
-    "frontend_direct_lower_crate_deps": 33
+    "frontend_direct_lower_crate_deps": 12
   }
 }
