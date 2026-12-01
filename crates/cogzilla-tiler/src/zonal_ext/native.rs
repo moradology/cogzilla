@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_io::zones::ZoneFeature;
 use cogzilla_proj::CrsModel;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_tms::GeoBox;
+use cogzilla_zonal::zones::ZoneFeature;
 use cogzilla_zonal::{
     BurnMode, BurnedLabels, HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
 };

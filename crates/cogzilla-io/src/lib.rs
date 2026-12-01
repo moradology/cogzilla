@@ -15,8 +15,6 @@
 //!   cross-request range coalescing, and L1/L2/disk caching.
 //! - [`open_cog_with_store`] and [`fetch_cog_blocks_with_store`] — target-portable COG header
 //!   parsing and block fetching over any [`ByteStore`].
-//! - [`ZoneSource`] — streaming vector zone reader trait for FlatGeobuf (`FgbZoneSource`) and
-//!   GeoParquet (`GeoparquetZoneSource`) zonal-statistics inputs.
 //! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
 //!
 //! ## Runtime
@@ -86,9 +84,6 @@ pub mod sync_map;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod xml;
-pub mod zone_types;
-pub mod zones;
-pub mod zones_parquet;
 
 pub use bytes::Bytes;
 
@@ -131,9 +126,3 @@ pub use store::{
     open_cog_with_store, pick_strided_coords,
 };
 pub use sync_map::SyncMap;
-pub use zones::{
-    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
-    ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
-    ZoneReadMetrics, ZoneSource, ZoneValue,
-};
-pub use zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource, wkb_to_zone_geometry};

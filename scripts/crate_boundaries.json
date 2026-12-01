@@ -19,20 +19,8 @@
       "cogzilla-tms"
     ],
     "cogzilla-api": [
-      "cogzilla-catalog",
-      "cogzilla-codec",
-      "cogzilla-gpu",
-      "cogzilla-io",
-      "cogzilla-kernel",
       "cogzilla-pgstac",
-      "cogzilla-pmtiles",
-      "cogzilla-proj",
-      "cogzilla-raster",
-      "cogzilla-tiff",
-      "cogzilla-tiler",
-      "cogzilla-tms",
-      "cogzilla-zarr",
-      "cogzilla-zonal"
+      "cogzilla-tiler"
     ],
     "cogzilla-catalog": [
       "cogzilla-codec",
@@ -49,7 +37,6 @@
     ],
     "cogzilla-io": [
       "cogzilla-codec",
-      "cogzilla-parquet",
       "cogzilla-raster",
       "cogzilla-tiff"
     ],
@@ -122,6 +109,7 @@
     "cogzilla-zonal": [
       "cogzilla-io",
       "cogzilla-kernel",
+      "cogzilla-parquet",
       "cogzilla-proj",
       "cogzilla-raster",
       "cogzilla-tiff"
@@ -130,6 +118,6 @@
   "ratchets": {
     "cogstore_in_non_io_signatures": 87,
     "url_vocab_in_lib_signatures": 34,
-    "frontend_direct_lower_crate_deps": 12
+    "frontend_direct_lower_crate_deps": 0
   }
 }

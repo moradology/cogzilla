@@ -6,18 +6,18 @@
 use std::collections::BTreeMap;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::backend::CogSource;
+use cogzilla_io::CogSource;
 
-/// Default [`crate::byte_store::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
+/// Default [`cogzilla_io::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
 /// `GeoparquetZoneSource`: [`CogSource`] on `native-io` and
-/// [`crate::byte_store::MemoryByteStore`] otherwise.
+/// [`cogzilla_io::MemoryByteStore`] otherwise.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub type DefaultZoneStore = CogSource;
-/// Default [`crate::byte_store::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
+/// Default [`cogzilla_io::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
 /// `GeoparquetZoneSource`: `CogSource` on `native-io` and
-/// [`crate::byte_store::MemoryByteStore`] otherwise.
+/// [`cogzilla_io::MemoryByteStore`] otherwise.
 #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub type DefaultZoneStore = crate::byte_store::MemoryByteStore;
+pub type DefaultZoneStore = cogzilla_io::MemoryByteStore;
 
 /// Typed scalar property value decoded from a FlatGeobuf/GeoParquet `Feature`.
 #[derive(Debug, Clone, PartialEq)]

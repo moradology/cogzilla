@@ -14,6 +14,7 @@ native = ["native-io", "c-codecs", "mozjpeg"]
 native-io = [
     "cogzilla-io/native-io",
     "cogzilla-catalog/native-io",
+    "cogzilla-zonal/native-io",
     "dep:tokio",
     "dep:dashmap",
     "dep:ahash",
@@ -41,7 +42,7 @@ cogzilla-io = { path = "../cogzilla-io", default-features = false }
 cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles", default-features = false }
-cogzilla-zonal = { path = "../cogzilla-zonal" }
+cogzilla-zonal = { path = "../cogzilla-zonal", default-features = false }
 cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
 bytes.workspace = true
 futures-util.workspace = true

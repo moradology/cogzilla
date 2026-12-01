@@ -10,9 +10,8 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::backend::CogSource;
-use crate::backend::{IoError, RemoteValidator, TileByteReq, coalesce_ranges};
-use crate::byte_store::ByteStore;
+use cogzilla_io::CogSource;
+use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
 pub use crate::zone_types::{
     DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue,
 };
@@ -1878,7 +1877,7 @@ pub fn geojson_str_to_zone_features(
 }
 
 /// Minimal in-memory FlatGeobuf v3 + packed Hilbert R-tree writer helper for tests (available to
-/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder` when the `test-util`
+/// downstream integration tests via `cogzilla_zonal::zones::test_fgb_builder` when the `test-util`
 /// feature is enabled).
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_fgb_builder {
@@ -2574,7 +2573,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
-        use crate::byte_store::MemoryByteStore;
+        use cogzilla_io::MemoryByteStore;
         use crate::zones_parquet::test_parquet_builder::{
             GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
         };

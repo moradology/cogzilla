@@ -12,8 +12,8 @@ use common::{
     TempDir, get_json, get_ok_json, post_json, spawn_range_server, test_engine,
     write_stripped_f32_geotiff, write_zarr_v3_f32_4326,
 };
-use cogzilla_io::zones::{ColumnType, ZoneGeometry, ZoneValue, test_fgb_builder::build_polygon_fgb};
-use cogzilla_io::zones_parquet::test_parquet_builder::{
+use cogzilla_zonal::zones::{ColumnType, ZoneGeometry, ZoneValue, test_fgb_builder::build_polygon_fgb};
+use cogzilla_zonal::zones_parquet::test_parquet_builder::{
     GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb, encode_wkb_opts,
 };
 use cogzilla_parquet::CompressionCodec;

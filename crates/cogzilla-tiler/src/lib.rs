@@ -185,8 +185,7 @@ pub use cogzilla_io::{CogStore, DiskBlockCache};
 pub use cogzilla_io::FetchByteStore;
 pub use cogzilla_io::{
     ByteStore, CoarseBlockSample, IoError, MaybeSend, MemoryByteStore, OpenedCog, RangeResponse,
-    RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq, wkb_to_zone_geometry,
-    zones,
+    RawBlockCache, RemoteValidator, SingleflightBlockCache, TileByteReq,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::Selection;
@@ -205,7 +204,8 @@ pub use cogzilla_tms::{
 pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, read_coord_1d_values};
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
-    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
+    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, wkb_to_zone_geometry,
+    zone_value_to_json, zones,
 };
 
 pub use crate::algorithms::{

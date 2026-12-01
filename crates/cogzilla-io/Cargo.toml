@@ -10,7 +10,6 @@ description = "Async range-read storage backends (HTTP, S3, GCS, Azure, local), 
 
 [features]
 default = ["native-io"]
-test-util = ["cogzilla-parquet/test-util"]
 native-io = [
     "dep:tokio",
     "dep:reqwest",
@@ -32,7 +31,6 @@ native-io = [
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
-cogzilla-parquet = { path = "../cogzilla-parquet" }
 serde_json.workspace = true
 thiserror.workspace = true
 bytes.workspace = true
@@ -59,9 +57,6 @@ wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
 web-sys.workspace = true
-
-[dev-dependencies]
-cogzilla-parquet = { path = "../cogzilla-parquet", features = ["test-util"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }

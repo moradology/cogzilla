@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_io::zones::ZoneFeatureStream;
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::polygon::PolygonMask;
+use cogzilla_zonal::zones::ZoneFeatureStream;
 use futures_util::stream::{self, Stream};
 
 use crate::error::TilerError;

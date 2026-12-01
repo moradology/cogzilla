@@ -8,14 +8,27 @@ repository.workspace = true
 homepage.workspace = true
 description = "Exact analytical scanline zonal statistics, band statistics, histograms, and GeoBox vector rasterization"
 
+[features]
+default = ["native-io"]
+native-io = ["cogzilla-io/native-io"]
+test-util = ["cogzilla-parquet/test-util"]
+
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
+bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+cogzilla-parquet = { path = "../cogzilla-parquet", features = ["test-util"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
 
 [lints]
 workspace = true
