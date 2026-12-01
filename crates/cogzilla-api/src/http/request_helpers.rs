@@ -82,33 +82,7 @@ pub(super) fn plain_resp(
 /// TTL for remote MosaicJSON documents before re-fetching to pick up upstream updates.
 const REMOTE_MOSAICJSON_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalFileStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DocCacheValidator {
-    Local(LocalFileStamp),
-    Remote { fetched_at: std::time::Instant },
-}
-
-#[derive(Debug, Clone, Copy)]
-struct MosaicJsonCacheMeta {
-    validator: DocCacheValidator,
-    content_hash: u64,
-}
-
-fn mosaicjson_cache_meta() -> &'static dashmap::DashMap<String, MosaicJsonCacheMeta, ahash::RandomState> {
-    static META: std::sync::OnceLock<dashmap::DashMap<String, MosaicJsonCacheMeta, ahash::RandomState>> =
-        std::sync::OnceLock::new();
-    META.get_or_init(|| dashmap::DashMap::with_hasher(ahash::RandomState::new()))
-}
-
-fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
+fn local_file_stamp(uri: &str) -> Option<crate::engine::LocalFileStamp> {
     if cogzilla_tiler::deps::io::is_remote_uri(uri) {
         return None;
     }
@@ -120,7 +94,7 @@ fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
     let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(LocalFileStamp {
+    Some(crate::engine::LocalFileStamp {
         modified: meta.modified().ok(),
         len: meta.len(),
         #[cfg(unix)]
@@ -138,30 +112,31 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 pub(super) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
-    mosaicjson_cache_meta().get(uri).map(|m| m.content_hash)
+    crate::engine::mosaicjson_source_hash(uri)
 }
 
-pub(super) fn clear_mosaicjson_cache_meta() {
-    mosaicjson_cache_meta().clear();
-}
+/// No-op compatibility shim retained for `POST /admin/clear-cache`: MosaicJSON freshness
+/// metadata now lives directly inside `engine.mosaicjson_cache` and is cleared alongside it.
+pub(super) fn clear_mosaicjson_cache_meta() {}
 
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
     cogzilla_tiler::deps::io::check_uri_allowed(uri)?;
-    let meta_map = mosaicjson_cache_meta();
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
-        let fresh = meta_map.get(uri).is_some_and(|meta| match meta.validator {
-            DocCacheValidator::Local(prev) => local_file_stamp(uri).is_some_and(|cur| cur == prev),
-            DocCacheValidator::Remote { fetched_at } => fetched_at.elapsed() < REMOTE_MOSAICJSON_TTL,
-        });
+        let fresh = match cached.validator {
+            crate::engine::MosaicJsonValidator::Local(prev) => {
+                local_file_stamp(uri).is_some_and(|cur| cur == prev)
+            }
+            crate::engine::MosaicJsonValidator::Remote { fetched_at } => {
+                fetched_at.elapsed() < REMOTE_MOSAICJSON_TTL
+            }
+        };
         if fresh {
-            return Ok(cached.clone());
+            return Ok(cached.catalog);
         }
-        drop(cached);
         engine.mosaicjson_cache.remove(uri);
-        meta_map.remove(uri);
     }
     let pre_stamp = local_file_stamp(uri);
     let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
@@ -174,6 +149,7 @@ pub(super) async fn load_mosaicjson(
         &bytes
     };
     let content_hash = fnv1a64(json_bytes);
+    let entry_bytes = (json_bytes.len().saturating_add(uri.len()).max(1)) as u64;
     let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
         .map_err(EngineError::BadRequest)?;
     cat.validate_for_parent_uri(uri).map_err(|e| match e {
@@ -181,16 +157,21 @@ pub(super) async fn load_mosaicjson(
         other => EngineError::BadRequest(other.to_string()),
     })?;
     let cat = Arc::new(cat);
-    if engine.mosaicjson_cache.len() >= 256 {
-        engine.mosaicjson_cache.clear();
-        meta_map.clear();
-    }
     let validator = match pre_stamp {
-        Some(stamp) => DocCacheValidator::Local(stamp),
-        None => DocCacheValidator::Remote { fetched_at: std::time::Instant::now() },
+        Some(stamp) => crate::engine::MosaicJsonValidator::Local(stamp),
+        None => crate::engine::MosaicJsonValidator::Remote {
+            fetched_at: std::time::Instant::now(),
+        },
     };
-    meta_map.insert(uri.to_string(), MosaicJsonCacheMeta { validator, content_hash });
-    engine.mosaicjson_cache.insert(uri.to_string(), cat.clone());
+    engine.mosaicjson_cache.insert(
+        uri.to_string(),
+        crate::engine::MosaicJsonCacheEntry {
+            catalog: Arc::clone(&cat),
+            validator,
+            content_hash,
+        },
+        entry_bytes,
+    );
     Ok(cat)
 }
 

@@ -2,10 +2,11 @@
 //! the HTTP `TileCache`, and server-scoped scene/catalog registries.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 
-use cogzilla_tiler::deps::io::{CogStore, OpenedCog};
+use cogzilla_tiler::deps::io::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::TilerContext;
 use dashmap::DashMap;
@@ -36,6 +37,191 @@ pub struct EngineBootConfig {
     pub disk_cache_dir: Option<std::path::PathBuf>,
 }
 
+/// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
+pub const DEFAULT_MOSAICJSON_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+struct DocCacheEntry<V> {
+    value: V,
+    bytes: u64,
+    last_used: AtomicU64,
+}
+
+/// Byte-budgeted concurrent LRU document cache backed by [`ByteBudget`] (#1022).
+///
+/// Replaces clear-everything-at-N `DashMap`s: hot hits update recency lock-free via
+/// [`ByteBudget::touch_hit`], and inserts past `max_bytes` evict only cold entries.
+pub struct BoundedDocCache<V> {
+    entries: DashMap<String, DocCacheEntry<V>, ahash::RandomState>,
+    budget: ByteBudget,
+}
+
+impl<V> std::fmt::Debug for BoundedDocCache<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedDocCache")
+            .field("entries", &self.entries.len())
+            .field("current_bytes", &self.budget.current_bytes())
+            .field("max_bytes", &self.budget.max_bytes())
+            .finish()
+    }
+}
+
+impl<V> BoundedDocCache<V> {
+    pub fn new(max_bytes: u64) -> Self {
+        Self {
+            entries: DashMap::with_hasher(ahash::RandomState::new()),
+            budget: ByteBudget::new(max_bytes),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        self.entries.get(key).map(|r| {
+            self.budget.touch_hit(&r.value().last_used);
+            r.value().value.clone()
+        })
+    }
+
+    pub fn insert(&self, key: String, value: V, bytes: u64) {
+        let bytes = bytes.max(1);
+        if bytes > self.budget.max_bytes() {
+            self.remove(&key);
+            return;
+        }
+        let mut now = self.budget.add(bytes);
+        let stamp = self.budget.touch();
+        if let Some(old) = self.entries.insert(
+            key,
+            DocCacheEntry {
+                value,
+                bytes,
+                last_used: AtomicU64::new(stamp),
+            },
+        ) {
+            now = self.budget.sub(old.bytes);
+        }
+        if now > self.budget.max_bytes() {
+            self.budget.evict_to_budget(self);
+        }
+    }
+
+    pub fn remove(&self, key: &str) -> Option<V> {
+        self.entries.remove(key).map(|(_, entry)| {
+            self.budget.sub(entry.bytes);
+            entry.value
+        })
+    }
+
+    pub fn clear(&self) {
+        let mut removed = 0u64;
+        self.entries.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn current_bytes(&self) -> u64 {
+        self.budget.current_bytes_acquire()
+    }
+
+    #[inline]
+    pub fn max_bytes(&self) -> u64 {
+        self.budget.max_bytes()
+    }
+}
+
+impl<V> EvictTarget for BoundedDocCache<V> {
+    type Key = String;
+
+    fn candidates(&self) -> Vec<(u64, String)> {
+        self.entries
+            .iter()
+            .map(|r| (r.value().last_used.load(Ordering::Relaxed), r.key().clone()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &String, expected_stamp: u64) -> Option<u64> {
+        self.entries
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| v.bytes)
+    }
+
+    fn remove_now(&self, key: &String) -> Option<u64> {
+        self.entries.remove(key).map(|(_, v)| v.bytes)
+    }
+}
+
+/// Local file stamp for in-place MosaicJSON revalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalFileStamp {
+    pub modified: Option<SystemTime>,
+    pub len: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+}
+
+/// Freshness validator stored alongside a cached [`MosaicJsonCatalog`].
+#[derive(Debug, Clone, Copy)]
+pub enum MosaicJsonValidator {
+    Local(LocalFileStamp),
+    Remote { fetched_at: Instant },
+}
+
+/// Unified MosaicJSON cache entry holding the parsed catalog, freshness validator, and content hash
+/// in a single per-engine [`BoundedDocCache`] (eliminating the separate static validator map).
+#[derive(Debug, Clone)]
+pub struct MosaicJsonCacheEntry {
+    pub catalog: Arc<MosaicJsonCatalog>,
+    pub validator: MosaicJsonValidator,
+    pub content_hash: u64,
+}
+
+type MosaicJsonCache = BoundedDocCache<MosaicJsonCacheEntry>;
+
+fn live_mosaicjson_caches() -> &'static DashMap<usize, Weak<MosaicJsonCache>, ahash::RandomState> {
+    static REGISTRY: OnceLock<DashMap<usize, Weak<MosaicJsonCache>, ahash::RandomState>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
+}
+
+/// Look up the cached content hash for a MosaicJSON URI across live [`TileEngine`] instances.
+pub(crate) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
+    let reg = live_mosaicjson_caches();
+    let mut found = None;
+    let mut dead_keys = Vec::new();
+    for entry in reg.iter() {
+        match entry.value().upgrade() {
+            Some(cache) => {
+                if let Some(hit) = cache.get(uri) {
+                    found = Some(hit.content_hash);
+                    break;
+                }
+            }
+            None => dead_keys.push(*entry.key()),
+        }
+    }
+    for k in dead_keys {
+        reg.remove(&k);
+    }
+    found
+}
+
 /// Server engine wrapping [`TilerContext<CogStore>`] + HTTP `TileCache`.
 pub struct TileEngine {
     pub tiler: Arc<TilerContext<CogStore>>,
@@ -43,7 +229,7 @@ pub struct TileEngine {
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
     pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
-    pub mosaicjson_cache: DashMap<String, Arc<MosaicJsonCatalog>, ahash::RandomState>,
+    pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache:
         DashMap<String, Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
     pub tile_cache: Arc<TileCache>,
@@ -54,6 +240,14 @@ pub struct TileEngine {
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
+}
+
+impl Drop for TileEngine {
+    fn drop(&mut self) {
+        let mj_key = Arc::as_ptr(&self.mosaicjson_cache) as usize;
+        live_mosaicjson_caches().remove(&mj_key);
+        crate::http::zarr::unregister_engine_zarr_caches(&self.store, &self.tiler.zarr_caches);
+    }
 }
 
 impl std::fmt::Debug for TileEngine {
@@ -83,6 +277,12 @@ impl TileEngine {
         let has_gpu = gpu.is_some();
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
+        let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
+        live_mosaicjson_caches().insert(
+            Arc::as_ptr(&mosaicjson_cache) as usize,
+            Arc::downgrade(&mosaicjson_cache),
+        );
+        crate::http::zarr::register_engine_zarr_caches(&store, &tiler.zarr_caches);
 
         Self {
             tiler,
@@ -90,7 +290,7 @@ impl TileEngine {
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
             stac_cache: DashMap::with_hasher(ahash::RandomState::new()),
-            mosaicjson_cache: DashMap::with_hasher(ahash::RandomState::new()),
+            mosaicjson_cache,
             geoparquet_cache: DashMap::with_hasher(ahash::RandomState::new()),
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
@@ -208,6 +408,32 @@ impl TileEngine {
         self.tiler.clear_gpu_caches();
     }
 
+    /// Clear every evictable cache owned by this [`TileEngine`] and its underlying
+    /// [`TilerContext`] (block caches, rendered tile cache, auto-rescale cache, COG handle cache,
+    /// GPU VRAM slabs, STAC/MosaicJSON/GeoParquet document caches, Zarr caches, PMTiles caches,
+    /// and pgSTAC TTL caches when enabled).
+    pub fn clear_caches(&self) {
+        self.store.clear_open_uris();
+        self.store.cache.clear();
+        self.store.raw_cache.clear();
+        self.tile_cache.clear();
+        self.auto_rescale_cache.clear();
+        self.tiler.clear_cog_cache();
+        self.clear_gpu_caches();
+        self.stac_cache.clear();
+        self.mosaicjson_cache.clear();
+        self.geoparquet_cache.clear();
+        self.tiler.catalog_caches.stac_cache.clear();
+        self.tiler.catalog_caches.mosaicjson_cache.clear();
+        self.tiler.catalog_caches.geoparquet_cache.clear();
+        cogzilla_tiler::clear_zarr_caches(&self.tiler);
+        cogzilla_tiler::pmtiles::clear_pmtiles_cache(&self.tiler.pmtiles);
+        #[cfg(feature = "pgstac")]
+        if let Some(pg) = self.pgstac() {
+            pg.clear_caches();
+        }
+    }
+
     /// Register a pluggable spatial catalog (`SceneCatalog`) for `/mosaic/{name}/tiles`.
     pub fn register_catalog(&self, name: impl Into<String>, catalog: Arc<dyn SceneCatalog>) {
         self.catalogs.insert(name.into(), catalog);
@@ -245,5 +471,169 @@ impl TileEngine {
 
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
         self.tiler.get_or_build_crs(cog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_stac_item() -> Arc<crate::stac::StacItem> {
+        let val = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "test-item",
+            "geometry": null,
+            "properties": {},
+            "assets": {}
+        });
+        Arc::new(crate::stac::stac_item_from_json(&val, "https://example.com/item.json"))
+    }
+
+    fn dummy_mosaicjson() -> Arc<MosaicJsonCatalog> {
+        Arc::new(
+            MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["a.tif"]}}"#,
+            )
+            .expect("valid dummy MosaicJSON"),
+        )
+    }
+
+    #[test]
+    fn bounded_doc_cache_evicts_cold_entries_without_wiping_hot_entries() {
+        let cache = BoundedDocCache::<u32>::new(400);
+
+        cache.insert("k1".into(), 1, 100);
+        cache.insert("k2".into(), 2, 100);
+        cache.insert("k3".into(), 3, 100);
+        cache.insert("k4".into(), 4, 100);
+        assert_eq!(cache.len(), 4);
+        assert_eq!(cache.current_bytes(), 400);
+
+        // Touch k1 so it is hotter than k2/k3/k4 before triggering eviction.
+        assert_eq!(cache.get("k1"), Some(1));
+
+        // Inserting k5 exceeds the 400-byte budget and must evict cold entries (not wipe all).
+        cache.insert("k5".into(), 5, 100);
+        assert!(
+            cache.current_bytes() <= cache.max_bytes(),
+            "cache exceeded budget: {} > {}",
+            cache.current_bytes(),
+            cache.max_bytes()
+        );
+        assert!(cache.len() >= 2, "eviction must not wipe the entire cache");
+        assert_eq!(cache.get("k1"), Some(1), "hot entry k1 should survive eviction");
+        assert_eq!(cache.get("k5"), Some(5), "newly inserted entry k5 should survive");
+        assert_eq!(cache.get("k2"), None, "coldest entry k2 should be evicted");
+
+        // Overwriting an existing key adjusts byte accounting cleanly.
+        let bytes_before = cache.current_bytes();
+        cache.insert("k1".into(), 11, 150);
+        assert_eq!(cache.get("k1"), Some(11));
+        assert!(cache.current_bytes() <= cache.max_bytes());
+        assert_ne!(bytes_before, 0);
+
+        // Inserting a single entry larger than max_bytes removes stale key and keeps accounting valid.
+        cache.insert("k1".into(), 99, 500);
+        assert_eq!(cache.get("k1"), None);
+        assert!(cache.current_bytes() <= cache.max_bytes());
+
+        // Clear resets length and byte accounting to zero.
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.current_bytes(), 0);
+    }
+
+    #[test]
+    fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounting() {
+        let engine = TileEngine::with_store_and_tile_cache(
+            Arc::new(CogStore::new(1024 * 1024)),
+            1024 * 1024,
+        );
+
+        let item = dummy_stac_item();
+        let mj = dummy_mosaicjson();
+        let mj_uri = "file:///tmp/test-clear-caches-mosaic.json";
+
+        engine.stac_cache.insert("stac-1".into(), Arc::clone(&item));
+        engine
+            .tiler
+            .catalog_caches
+            .stac_cache
+            .insert("tiler-stac-1".into(), Arc::clone(&item));
+        engine
+            .tiler
+            .catalog_caches
+            .mosaicjson_cache
+            .insert("tiler-mj-1".into(), Arc::clone(&mj));
+        engine.mosaicjson_cache.insert(
+            mj_uri.into(),
+            MosaicJsonCacheEntry {
+                catalog: Arc::clone(&mj),
+                validator: MosaicJsonValidator::Remote {
+                    fetched_at: Instant::now(),
+                },
+                content_hash: 0xdead_beef,
+            },
+            256,
+        );
+        engine
+            .tiler
+            .zarr_caches
+            .refs
+            .insert("ref-key".into(), "snap-1".into(), true);
+        engine
+            .tiler
+            .zarr_caches
+            .remote_chunks
+            .put(Arc::from("s3://bucket/chunk0"), bytes::Bytes::from_static(b"0123456789abcdef"));
+        engine.tiler.zarr_caches.shard_indexes.put(
+            Arc::from("s3://bucket/shard0"),
+            bytes::Bytes::from_static(b"shard-index-bytes"),
+            1024,
+        );
+
+        assert_eq!(engine.stac_cache.len(), 1);
+        assert_eq!(engine.mosaicjson_cache.len(), 1);
+        assert_eq!(engine.mosaicjson_cache.current_bytes(), 256);
+        assert_eq!(mosaicjson_source_hash(mj_uri), Some(0xdead_beef));
+        assert_eq!(engine.tiler.catalog_caches.stac_cache.len(), 1);
+        assert_eq!(engine.tiler.catalog_caches.mosaicjson_cache.len(), 1);
+        assert!(engine.tiler.zarr_caches.stats().remote_chunk_cache_bytes > 0);
+        assert!(engine.tiler.zarr_caches.stats().shard_index_cache_bytes > 0);
+
+        engine.clear_caches();
+
+        assert!(engine.stac_cache.is_empty());
+        assert!(engine.mosaicjson_cache.is_empty());
+        assert_eq!(engine.mosaicjson_cache.current_bytes(), 0);
+        assert_eq!(mosaicjson_source_hash(mj_uri), None);
+        assert!(engine.geoparquet_cache.is_empty());
+        assert!(engine.tiler.catalog_caches.stac_cache.is_empty());
+        assert!(engine.tiler.catalog_caches.mosaicjson_cache.is_empty());
+        assert!(engine.tiler.catalog_caches.geoparquet_cache.is_empty());
+        assert_eq!(engine.tile_cache.current_bytes(), 0);
+        let zstats = engine.tiler.zarr_caches.stats();
+        assert_eq!(zstats.hierarchy_cache_entries, 0);
+        assert_eq!(zstats.remote_chunk_cache_bytes, 0);
+        assert_eq!(zstats.shard_index_cache_bytes, 0);
+    }
+
+    #[test]
+    fn tile_engine_routes_http_zarr_bridge_to_tiler_zarr_caches() {
+        let store = Arc::new(CogStore::new(1024 * 1024));
+        let engine = TileEngine::with_store(Arc::clone(&store));
+        let resolved = crate::http::zarr::zarr_caches_for_store(&store);
+        assert!(
+            Arc::ptr_eq(&resolved, &engine.tiler.zarr_caches),
+            "HTTP Zarr bridge must share engine.tiler.zarr_caches instead of allocating a duplicate"
+        );
+        let old_ptr = Arc::as_ptr(&engine.tiler.zarr_caches);
+        drop(resolved);
+        drop(engine);
+
+        // After dropping TileEngine, the weak registry entry is cleaned up.
+        let after_drop = crate::http::zarr::zarr_caches_for_store(&store);
+        assert_ne!(Arc::as_ptr(&after_drop), old_ptr);
     }
 }

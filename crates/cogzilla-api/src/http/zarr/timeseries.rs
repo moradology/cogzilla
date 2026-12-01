@@ -19,7 +19,6 @@ use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::point_batch::{PointResample, normalize_batch_coords};
 
 use super::query::{ZarrQuery, open_zarr_reader, resolve_temporal_axis_and_slices};
-use super::server_zarr_caches;
 
 fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), EngineError> {
     if q.zp.temporal_op.is_some() {
@@ -66,7 +65,7 @@ pub(super) async fn handle_get_timeseries_point(
     let (px, py) = parse_lon_lat_pair(coords, "/zarr/timeseries/{lon},{lat}")?;
     let mode = PointResample::from_mode(q.zp.resample)?;
 
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, false, true).await?;
+    let reader = open_zarr_reader(engine, q, false, true).await?;
     let sel_var = reader.asset.selected_variable();
     let group = reader.group()?;
     let resolved = resolve_temporal_axis_and_slices(
@@ -76,7 +75,7 @@ pub(super) async fn handle_get_timeseries_point(
     let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)?;
     let store_arc: Arc<dyn ZarrStore> = Arc::new(reader.asset.store.clone());
     let out = run_point_timeseries(
-        Arc::clone(server_zarr_caches()), store_arc, &sel_var, &reader.asset.geo, plan,
+        Arc::clone(&engine.tiler.zarr_caches), store_arc, &sel_var, &reader.asset.geo, plan,
         resolved.time_dim_name, resolved.time_labels, resolved.raw_slices.len(),
         px, py, q.coord_crs, mode, ndjson,
     )
@@ -101,7 +100,7 @@ pub(super) async fn handle_post_timeseries(
     let body_json: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
 
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, false, true).await?;
+    let reader = open_zarr_reader(engine, q, false, true).await?;
     let sel_var = reader.asset.selected_variable();
     let group = reader.group()?;
     let resolved = resolve_temporal_axis_and_slices(
@@ -126,14 +125,14 @@ pub(super) async fn handle_post_timeseries(
             crate::config::Config::global().max_batch_points,
         )?;
         run_batch_points_timeseries(
-            Arc::clone(server_zarr_caches()), store_arc, &sel_var, &reader.asset.geo, plan,
+            Arc::clone(&engine.tiler.zarr_caches), store_arc, &sel_var, &reader.asset.geo, plan,
             resolved.time_dim_name, resolved.time_labels, resolved.raw_slices.len(),
             raw_coords, &lonlat_pts, mode, ndjson,
         )
         .await?
     } else {
         run_zones_timeseries(
-            Arc::clone(server_zarr_caches()), store_arc, &sel_var, &reader.asset.geo,
+            Arc::clone(&engine.tiler.zarr_caches), store_arc, &sel_var, &reader.asset.geo,
             coord_crs_model.as_ref(), plan, resolved.time_dim_name, resolved.time_labels,
             resolved.raw_slices.len(), body_json, q.area_weighted, q.common.return_geometry, ndjson,
         )

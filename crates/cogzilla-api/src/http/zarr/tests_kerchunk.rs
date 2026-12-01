@@ -77,7 +77,8 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
     }
 
     let io = Arc::new(cogzilla_tiler::deps::io::CogStore::new(8 * 1024 * 1024));
-    let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, Arc::clone(server_zarr_caches())).unwrap();
+    let caches = Arc::new(cogzilla_tiler::zarr::ZarrCaches::new());
+    let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, caches).unwrap();
     let vstore = VirtualZarrStore::new(
         server_store,
         RemoteResolver { data_uri: Arc::from(format!("http://{addr}/granule.nc")), c0_len: c0.len() as u64, c1_len: c1.len() as u64 },

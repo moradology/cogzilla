@@ -19,7 +19,7 @@ use super::query::ZarrQuery;
 use super::render::{handle_bbox, handle_get_contours, handle_point, handle_preview, handle_tile};
 use super::stats::{handle_post_feature, handle_post_points, handle_post_profile, handle_statistics};
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
-use super::zarr_error_to_response;
+use super::{record_zarr_cap_refusal, zarr_error_to_response_with_caches};
 
 fn binary_ok_with_etag_hdr(
     body: Bytes,
@@ -82,10 +82,16 @@ fn finish_head(mut resp: super::super::Resp, is_head: bool) -> super::super::Res
 }
 
 fn finish_engine_resp(
+    caches: &cogzilla_tiler::zarr::ZarrCaches,
     res: Result<super::super::Resp, crate::engine::EngineError>,
     is_head: bool,
 ) -> super::super::Resp {
-    let resp = res.unwrap_or_else(|e| crate::http::responses::error_to_http_response(&e));
+    let resp = res.unwrap_or_else(|e| {
+        if let crate::engine::EngineError::Zarr(ref z) = e {
+            record_zarr_cap_refusal(caches, z);
+        }
+        crate::http::responses::error_to_http_response(&e)
+    });
     finish_head(resp, is_head)
 }
 
@@ -118,64 +124,64 @@ where
     } else {
         None
     };
-    let io = &engine.store;
+    let caches = &engine.tiler.zarr_caches;
     let is_head = method == Method::HEAD;
     let dm = if is_head { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
     if let Err(err) = q.validate_resample() {
         return finish_head(
-            zarr_error_to_response(&err).map(super::super::RespBody::Full),
+            zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full),
             is_head,
         );
     }
 
     if (dm == Method::GET || dm == Method::POST) && sub == ["statistics"] {
         let r = handle_statistics(engine, &dm, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
-        return finish_engine_resp(r, is_head);
+        return finish_engine_resp(caches, r, is_head);
     }
     if sub == ["timeseries"] {
         if dm != Method::POST {
             return crate::http::ogc::method_not_allowed_resp("POST");
         }
         let r = handle_post_timeseries(engine, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;
-        return finish_engine_resp(r, false);
+        return finish_engine_resp(caches, r, false);
     }
     if let ["timeseries", coords] = sub {
         if dm != Method::GET {
             return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
         }
         let r = handle_get_timeseries_point(engine, &q, &percent_decode(coords), accept_hdr.as_deref()).await;
-        return finish_engine_resp(r, is_head);
+        return finish_engine_resp(caches, r, is_head);
     }
 
     let result: Result<Response<Full<Bytes>>, ZarrError> = match (dm, sub) {
-        (Method::GET, ["info"]) => handle_info(io, &q, false).await,
-        (Method::GET, ["info.geojson"]) => handle_info(io, &q, true).await,
-        (Method::GET, ["bounds"]) => handle_bounds(io, &q).await,
-        (Method::GET, ["validate"]) => handle_validate(io, &q).await,
+        (Method::GET, ["info"]) => handle_info(engine, &q, false).await,
+        (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await,
+        (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await,
+        (Method::GET, ["validate"]) => handle_validate(engine, &q).await,
         (Method::GET, ["dataset"]) | (Method::GET, ["dataset", "keys"]) => {
-            handle_dataset_keys(io, &q).await
+            handle_dataset_keys(engine, &q).await
         }
-        (Method::GET, ["dataset", "dict"]) => handle_dataset_dict(io, &q).await,
-        (Method::GET, ["dataset", "dimensions"]) => handle_dataset_dimensions(io, &q).await,
+        (Method::GET, ["dataset", "dict"]) => handle_dataset_dict(engine, &q).await,
+        (Method::GET, ["dataset", "dimensions"]) => handle_dataset_dimensions(engine, &q).await,
         (Method::GET, ["dataset", "coordinates", name]) => {
-            handle_dataset_coordinate(io, &q, &percent_decode(name)).await
+            handle_dataset_coordinate(engine, &q, &percent_decode(name)).await
         }
-        (Method::GET, ["tiles"]) => handle_tileset_list(io, &q, host, raw_query).await,
-        (Method::GET, ["tiles", tms]) => handle_tileset(io, &q, tms, host, raw_query).await,
+        (Method::GET, ["tiles"]) => handle_tileset_list(engine, &q, host, raw_query).await,
+        (Method::GET, ["tiles", tms]) => handle_tileset(engine, &q, tms, host, raw_query).await,
         (Method::GET, ["tilejson.json"]) => {
-            handle_tilejson(io, &q, "WebMercatorQuad", host, raw_query).await
+            handle_tilejson(engine, &q, "WebMercatorQuad", host, raw_query).await
         }
         (Method::GET, [tms, "tilejson.json"]) => {
-            handle_tilejson(io, &q, tms, host, raw_query).await
+            handle_tilejson(engine, &q, tms, host, raw_query).await
         }
         (Method::GET, ["map.html"]) => handle_map_html("WebMercatorQuad", host, raw_query),
         (Method::GET, [tms, "map.html"]) => handle_map_html(tms, host, raw_query),
         (Method::GET, ["WMTSCapabilities.xml"]) => {
-            handle_wmts(io, &q, "WebMercatorQuad", host, raw_query).await
+            handle_wmts(engine, &q, "WebMercatorQuad", host, raw_query).await
         }
         (Method::GET, [tms, "WMTSCapabilities.xml"]) => {
-            handle_wmts(io, &q, tms, host, raw_query).await
+            handle_wmts(engine, &q, tms, host, raw_query).await
         }
         (Method::GET, ["tiles", tms, zs, xs, ys]) => {
             handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match).await
@@ -183,7 +189,7 @@ where
         (Method::GET, ["tiles", zs, xs, ys]) => {
             handle_tile(engine, &q, path, "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match).await
         }
-        (Method::GET, ["point", coords]) => handle_point(io, &q, &percent_decode(coords)).await,
+        (Method::GET, ["point", coords]) => handle_point(engine, &q, &percent_decode(coords)).await,
         (Method::GET, ["preview"]) => {
             handle_preview(engine, &q, None, None, raw_query, if_none_match).await
         }
@@ -206,11 +212,11 @@ where
         },
         (Method::GET, ["contours"]) => handle_get_contours(engine, &q, raw_query, if_none_match).await,
         (Method::POST, ["points"]) => {
-            return finish_engine_resp(handle_post_points(io, &q, post_body.unwrap_or_default()).await, false);
+            return finish_engine_resp(caches, handle_post_points(engine, &q, post_body.unwrap_or_default()).await, false);
         }
         (_, ["points"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
-            return finish_engine_resp(handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await, false);
+            return finish_engine_resp(caches, handle_post_profile(engine, &q, raw_query, post_body.unwrap_or_default()).await, false);
         }
         (_, ["profile"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {
@@ -240,7 +246,7 @@ where
 
     let resp = match result {
         Ok(resp) => resp.map(super::super::RespBody::Full),
-        Err(err) => zarr_error_to_response(&err).map(super::super::RespBody::Full),
+        Err(err) => zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full),
     };
     if resp.status() == StatusCode::NOT_MODIFIED {
         engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
