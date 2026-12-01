@@ -269,4 +269,4 @@ jobs:
           export VIRTUAL_ENV="$PWD/.venv"
           uv pip install --python .venv/bin/python maturin pytest numpy pyarrow
           .venv/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --release
-          .venv/bin/pytest -v crates/cogzilla-py/tests/test_cogzilla.py
+          .venv/bin/pytest -v crates/cogzilla-py/tests
