@@ -1,7 +1,6 @@
 //! Cloud-native Raster & Terrain PMTiles v3 engine: archive opening, directory caching,
 //! tile fetching, terrain/raster decoding, 3×3 neighbor halo assembly, and kernel/GPU rendering.
 
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
@@ -48,7 +47,7 @@ pub use self::dispatch::{dispatch_raster_n, dispatch_terrain_n};
 pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_decoded};
 
 // ============================================================================
-// Telemetry & Prometheus Metrics
+// Telemetry & Metrics Snapshots
 // ============================================================================
 
 #[derive(Debug, Default)]
@@ -61,10 +60,46 @@ pub struct PmTilesMetrics {
     pub bytes_decoded: AtomicU64,
 }
 
+/// Point-in-time snapshot of [`PmTilesMetrics`] counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PmTilesMetricsSnapshot {
+    pub archives_opened: u64,
+    pub leaf_dir_fetches: u64,
+    pub tiles_fetched: u64,
+    pub passthrough_hits: u64,
+    pub tile_holes: u64,
+    pub bytes_decoded: u64,
+}
+
 impl PmTilesMetrics {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub fn snapshot(&self) -> PmTilesMetricsSnapshot {
+        PmTilesMetricsSnapshot {
+            archives_opened: self.archives_opened.load(Ordering::Relaxed),
+            leaf_dir_fetches: self.leaf_dir_fetches.load(Ordering::Relaxed),
+            tiles_fetched: self.tiles_fetched.load(Ordering::Relaxed),
+            passthrough_hits: self.passthrough_hits.load(Ordering::Relaxed),
+            tile_holes: self.tile_holes.load(Ordering::Relaxed),
+            bytes_decoded: self.bytes_decoded.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Point-in-time snapshot of [`PmTilesState`] telemetry counters and cache occupancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PmTilesStats {
+    pub archives_opened: u64,
+    pub leaf_dir_fetches: u64,
+    pub tiles_fetched: u64,
+    pub passthrough_hits: u64,
+    pub tile_holes: u64,
+    pub bytes_decoded: u64,
+    pub archive_cache_entries: usize,
+    pub leaf_dir_cache_bytes: u64,
+    pub decoded_tile_cache_bytes: u64,
 }
 
 /// Context-scoped PMTiles caches and telemetry metrics owned by [`crate::TilerContext`].
@@ -144,84 +179,34 @@ impl PmTilesState {
         }
     }
 
-    pub fn stats_json(&self) -> Value {
-        json!({
-            "archives_opened": self.metrics.archives_opened.load(Ordering::Relaxed),
-            "leaf_dir_fetches": self.metrics.leaf_dir_fetches.load(Ordering::Relaxed),
-            "tiles_fetched": self.metrics.tiles_fetched.load(Ordering::Relaxed),
-            "passthrough_hits": self.metrics.passthrough_hits.load(Ordering::Relaxed),
-            "tile_holes": self.metrics.tile_holes.load(Ordering::Relaxed),
-            "bytes_decoded": self.metrics.bytes_decoded.load(Ordering::Relaxed),
-            "archive_cache_entries": self.archive_cache_entries(),
-            "leaf_dir_cache_bytes": self.leaf_dir_cache_bytes(),
-            "decoded_tile_cache_bytes": self.decoded_tile_cache_bytes(),
-        })
+    pub fn stats(&self) -> PmTilesStats {
+        let m = self.metrics.snapshot();
+        PmTilesStats {
+            archives_opened: m.archives_opened,
+            leaf_dir_fetches: m.leaf_dir_fetches,
+            tiles_fetched: m.tiles_fetched,
+            passthrough_hits: m.passthrough_hits,
+            tile_holes: m.tile_holes,
+            bytes_decoded: m.bytes_decoded,
+            archive_cache_entries: self.archive_cache_entries(),
+            leaf_dir_cache_bytes: self.leaf_dir_cache_bytes(),
+            decoded_tile_cache_bytes: self.decoded_tile_cache_bytes(),
+        }
     }
 
-    pub fn append_metrics(&self, out: &mut String) {
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_archives_opened_total Total PMTiles archives opened.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_archives_opened_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_archives_opened_total {}",
-            self.metrics.archives_opened.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_leaf_dir_fetches_total Total PMTiles leaf directory fetches.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_leaf_dir_fetches_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_leaf_dir_fetches_total {}",
-            self.metrics.leaf_dir_fetches.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_tiles_fetched_total Total PMTiles tiles fetched.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_tiles_fetched_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_tiles_fetched_total {}",
-            self.metrics.tiles_fetched.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_passthrough_hits_total Zero-decode PMTiles pass-through tiles.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_passthrough_hits_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_passthrough_hits_total {}",
-            self.metrics.passthrough_hits.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_tile_holes_total Missing sparse interior PMTiles tiles (204).");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_tile_holes_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_tile_holes_total {}",
-            self.metrics.tile_holes.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_bytes_decoded_total Resident bytes decoded from PMTiles tiles.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_bytes_decoded_total counter");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_bytes_decoded_total {}",
-            self.metrics.bytes_decoded.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_archive_cache_entries Cached opened PMTiles archives.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_archive_cache_entries gauge");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_archive_cache_entries {}",
-            self.archive_cache_entries()
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_leaf_dir_cache_bytes Resident bytes in the PMTiles leaf directory cache.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_leaf_dir_cache_bytes gauge");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_leaf_dir_cache_bytes {}",
-            self.leaf_dir_cache_bytes()
-        );
-        let _ = writeln!(out, "# HELP cogzilla_pmtiles_decoded_tile_cache_bytes Resident bytes in the PMTiles decoded tile cache.");
-        let _ = writeln!(out, "# TYPE cogzilla_pmtiles_decoded_tile_cache_bytes gauge");
-        let _ = writeln!(
-            out,
-            "cogzilla_pmtiles_decoded_tile_cache_bytes {}",
-            self.decoded_tile_cache_bytes()
-        );
+    pub fn stats_json(&self) -> Value {
+        let s = self.stats();
+        json!({
+            "archives_opened": s.archives_opened,
+            "leaf_dir_fetches": s.leaf_dir_fetches,
+            "tiles_fetched": s.tiles_fetched,
+            "passthrough_hits": s.passthrough_hits,
+            "tile_holes": s.tile_holes,
+            "bytes_decoded": s.bytes_decoded,
+            "archive_cache_entries": s.archive_cache_entries,
+            "leaf_dir_cache_bytes": s.leaf_dir_cache_bytes,
+            "decoded_tile_cache_bytes": s.decoded_tile_cache_bytes,
+        })
     }
 }
 
@@ -231,10 +216,6 @@ pub fn clear_pmtiles_cache(state: &PmTilesState) {
 
 pub fn pmtiles_stats_json(state: &PmTilesState) -> Value {
     state.stats_json()
-}
-
-pub fn append_pmtiles_metrics(state: &PmTilesState, out: &mut String) {
-    state.append_metrics(out);
 }
 
 // ============================================================================
