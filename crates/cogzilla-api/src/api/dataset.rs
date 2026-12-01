@@ -1,7 +1,8 @@
 //! Reusable generic HTTP endpoint helpers parameterized over [`DatasetReader`] (#861).
 
 use cogzilla_tiler::DatasetReader;
-use cogzilla_tiler::metadata::build_wmts_capabilities;
+
+use super::metadata::build_wmts_capabilities;
 
 /// Build an OGC `WMTSCapabilities.xml` document from [`DatasetReader::info`] with optional zoom overrides.
 #[allow(clippy::too_many_arguments)]

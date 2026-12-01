@@ -15,9 +15,10 @@ use cogzilla_tiler::analytics::{
 use cogzilla_tiler::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd,
 };
+use crate::api::parsing::parse_profile_params;
 use cogzilla_tiler::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileParams, ProfileSampling,
-    discretize_geodesic_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
+    discretize_geodesic_profile, normalize_profile_parts, parse_profile_body,
     select_cog_profile_ifd,
 };
 use cogzilla_tiler::deps::zarr::{ArrayMeta, ZarrGeo, ZarrStore};

@@ -422,27 +422,6 @@ pub fn supported_algorithms_display() -> String {
     ALGORITHMS.iter().map(|a| a.name).collect::<Vec<_>>().join(", ")
 }
 
-/// TiTiler 2.4 `AlgorithmFactory` `GET /algorithms` response.
-pub fn list_algorithms_json(host: &str) -> Value {
-    let origin = cogzilla_tms::normalize_http_origin(host);
-    let algorithms: Vec<Value> = ALGORITHMS
-        .iter()
-        .map(|def| {
-            let id = def.name;
-            json!({
-                "id": id,
-                "links": [{
-                    "href": format!("{origin}/algorithms/{id}"),
-                    "rel": "item",
-                    "type": "application/json",
-                    "title": format!("Definition of {id} Algorithm"),
-                }]
-            })
-        })
-        .collect();
-    json!({ "algorithms": algorithms })
-}
-
 /// TiTiler 2.4 `AlgorithmFactory` `GET /algorithms/{algorithmId}` response.
 pub fn get_algorithm_json(id: &str) -> Result<Value, TilerError> {
     match lookup_algorithm(id) {

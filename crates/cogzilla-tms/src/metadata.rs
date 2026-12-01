@@ -9,16 +9,6 @@ use serde_json::{Map, Value, json};
 
 use crate::tms::{TmsDef, lookup_tms};
 
-/// Normalize a host or base URL into an `http://` or `https://` origin without a trailing slash.
-pub fn normalize_http_origin(host: &str) -> String {
-    let trimmed = host.trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    }
-}
-
 /// Canonical MIME media type for WMTS `<Format>` and `<ResourceURL format="...">`.
 pub fn wmts_media_type(tile_format: &str) -> &'static str {
     match tile_format.to_ascii_lowercase().as_str() {
@@ -299,12 +289,6 @@ pub fn build_wmts_capabilities_xml(spec: &WmtsCapabilitiesSpec<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn origin_normalization() {
-        assert_eq!(normalize_http_origin("localhost:8080/"), "http://localhost:8080");
-        assert_eq!(normalize_http_origin("https://example.com/"), "https://example.com");
-    }
 
     #[test]
     fn media_type_normalizes_jpeg() {

@@ -240,3 +240,26 @@ pub fn build_stac_render_entry(
         ],
     })
 }
+
+/// Build the `/stac/renders` collection JSON payload with self link.
+pub fn build_renders_collection_json(
+    host: &str,
+    forwarded_prefix: &str,
+    encoded_url: &str,
+    renders_map: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
+        forwarded_prefix
+    } else {
+        ""
+    };
+    let origin = format!("{}{suffix}", super::normalize_http_origin(host));
+    serde_json::json!({
+        "renders": serde_json::Value::Object(renders_map),
+        "links": [{
+            "rel": "self",
+            "type": "application/json",
+            "href": format!("{origin}/stac/renders?url={encoded_url}"),
+        }],
+    })
+}

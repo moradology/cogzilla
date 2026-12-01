@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::error::TilerError;
 use crate::stac::item::{AssetFormat, StacItem};
-use crate::stac::server_helpers::{normalize_http_origin, reproject_wgs84_bounds};
+use crate::stac::server_helpers::reproject_wgs84_bounds;
 
 /// Collect Zarr asset hrefs from one or more STAC items.
 pub fn collect_zarr_asset_urls<'a>(items: impl Iterator<Item = &'a StacItem>) -> Vec<String> {
@@ -104,29 +104,6 @@ pub fn preview_scaled_dims(
         req_w,
         req_h,
     )
-}
-
-/// Build the `/stac/renders` collection JSON payload with self link.
-pub fn build_renders_collection_json(
-    host: &str,
-    forwarded_prefix: &str,
-    encoded_url: &str,
-    renders_map: serde_json::Map<String, Value>,
-) -> Value {
-    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
-        forwarded_prefix
-    } else {
-        ""
-    };
-    let origin = format!("{}{suffix}", normalize_http_origin(host));
-    json!({
-        "renders": Value::Object(renders_map),
-        "links": [{
-            "rel": "self",
-            "type": "application/json",
-            "href": format!("{origin}/stac/renders?url={encoded_url}"),
-        }],
-    })
 }
 
 /// Return the HTTP `Allow` header value for a known `/stac/*` sub-route invoked with an

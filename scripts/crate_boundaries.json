@@ -115,7 +115,7 @@
   },
   "ratchets": {
     "cogstore_in_non_io_signatures": 25,
-    "url_vocab_in_lib_signatures": 17,
+    "url_vocab_in_lib_signatures": 0,
     "frontend_direct_lower_crate_deps": 0
   }
 }

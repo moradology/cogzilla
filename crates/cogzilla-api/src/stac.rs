@@ -12,10 +12,11 @@ pub(crate) use cogzilla_tiler::stac::native_assets::{
     finalize_multi_epoch_expr_native as finalize_multi_epoch_expr,
 };
 pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
+pub use crate::api::list_colormaps_json;
 pub use cogzilla_tiler::stac::{
     AVAILABLE_COLORMAPS, AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode,
     MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta,
-    StacItem, StacZarrSlotOpts, list_colormaps_json, resolve_href, stac_item_from_json,
+    StacItem, StacZarrSlotOpts, resolve_href, stac_item_from_json,
 };
 
 use crate::engine::{EngineError, TileEngine};

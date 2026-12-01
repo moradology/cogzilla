@@ -69,8 +69,7 @@ pub use self::store_open::{
 };
 pub use self::metadata::{
     build_zarr_bounds_json, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
-    build_zarr_info_geojson, build_zarr_info_json, build_zarr_tilejson, build_zarr_tileset_json,
-    build_zarr_tileset_list_json, build_zarr_validate_json, build_zarr_wmts_xml,
+    build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
     resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
 };
 pub use self::ops::{

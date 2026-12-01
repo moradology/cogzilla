@@ -12,25 +12,6 @@ pub const AVAILABLE_COLORMAPS: &[&str] = &[
     "ndvi",
 ];
 
-pub fn list_colormaps_json(host: &str) -> serde_json::Value {
-    let origin = crate::stac::server_helpers::normalize_http_origin(host);
-    let items: Vec<serde_json::Value> = cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES
-        .iter()
-        .map(|id| {
-            serde_json::json!({
-                "id": id,
-                "links": [{
-                    "href": format!("{origin}/colorMaps/{id}"),
-                    "rel": "item",
-                    "type": "application/json",
-                    "title": format!("Definition of {id} ColorMap")
-                }]
-            })
-        })
-        .collect();
-    serde_json::json!({ "colormaps": items })
-}
-
 pub fn get_colormap_json(id: &str) -> Result<serde_json::Value, TilerError> {
     let cm = ColormapName::from_str_opt(id)
         .ok_or_else(|| TilerError::NotFound(format!("unknown colormap '{id}'")))?;

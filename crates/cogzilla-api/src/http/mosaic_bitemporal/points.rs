@@ -9,7 +9,8 @@ use cogzilla_tiler::mosaic::bitemporal_points::{
     sample_temporal_mosaic_matrix_native,
 };
 use cogzilla_tiler::point_batch::normalize_batch_coords;
-use cogzilla_tiler::profile::{normalize_profile_parts, parse_profile_body, parse_profile_params};
+use crate::api::parsing::parse_profile_params;
+use cogzilla_tiler::profile::{normalize_profile_parts, parse_profile_body};
 
 use crate::engine::{EngineError, TileEngine};
 

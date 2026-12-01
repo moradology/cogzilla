@@ -123,7 +123,7 @@ pub(super) async fn handle_tileset_list(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query), "application/json"))
+    Ok(json_ok(&crate::api::metadata::build_zarr_tileset_list_json(&reader.asset.geo, host, raw_query), "application/json"))
 }
 
 pub(super) async fn handle_tileset(
@@ -134,7 +134,7 @@ pub(super) async fn handle_tileset(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tileset_json(tms, &reader.asset.geo, host, raw_query), "application/json"))
+    Ok(json_ok(&crate::api::metadata::build_zarr_tileset_json(tms, &reader.asset.geo, host, raw_query), "application/json"))
 }
 
 pub(super) async fn handle_tilejson(
@@ -145,7 +145,7 @@ pub(super) async fn handle_tilejson(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
-    Ok(json_ok(&cogzilla_tiler::zarr::build_zarr_tilejson(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/json"))
+    Ok(json_ok(&crate::api::metadata::build_zarr_tilejson(tms, &reader.asset.geo, &reader.asset.variable, host, raw_query), "application/json"))
 }
 
 pub(super) fn handle_map_html(
@@ -170,7 +170,7 @@ pub(super) async fn handle_wmts(
     let tile_format = q.common.tile_format.as_deref().unwrap_or("png");
     let tile_scale = q.common.tile_scale.unwrap_or(1);
     Ok(text_ok(
-        cogzilla_tiler::zarr::build_zarr_wmts_xml(
+        crate::api::metadata::build_zarr_wmts_xml(
             tms,
             &reader.asset.geo,
             &reader.asset.variable,

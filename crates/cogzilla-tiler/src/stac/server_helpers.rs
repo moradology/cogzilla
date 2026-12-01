@@ -18,7 +18,6 @@ use crate::stac::item::{
 };
 use crate::stac::multi_asset::le_bytes_to_f32_vec;
 
-pub(crate) use cogzilla_tms::normalize_http_origin;
 
 pub use crate::geo::wgs84_bboxes_intersect as wgs84_boxes_intersect;
 pub use crate::plan::dims::aspect_preserving_dims;
@@ -160,29 +159,6 @@ pub fn check_epoch_bounds_overlap(
         ));
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn build_zarr_tilejson(
-    item_id: &str,
-    host: &str,
-    stac_prefix: &str,
-    tms: &str,
-    raw_query: &str,
-    minz: u8,
-    maxz: u8,
-    wgs: [f64; 4],
-) -> Value {
-    let origin = normalize_http_origin(host);
-    let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
-    cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
-        name: Some(item_id),
-        version: "1.0.0",
-        tiles: vec![format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
-        minzoom: i64::from(minz),
-        maxzoom: i64::from(maxz),
-        bounds: wgs,
-    })
 }
 
 pub fn check_stats_algorithm(
