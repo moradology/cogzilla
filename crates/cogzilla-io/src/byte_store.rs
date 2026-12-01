@@ -49,7 +49,9 @@ impl<T> MaybeSync for T {}
 /// All `ByteStore` range methods (`get_range`, `get_range_validated`, and `get_ranges` via
 /// [`TileByteReq`]) consistently use `(offset, len)` (byte offset + byte length), in contrast to
 /// lower-level half-open `[start, end)` methods such as `CogSource::fetch_range` and
-/// `CogStore::fetch_uri_range`.
+/// `CogStore::fetch_uri_range`. Prefer [`crate::ByteRange`] (via [`crate::ByteRange::to_offset_len`]
+/// or `CogStore::fetch_uri_byte_range` / `CogStore::fetch_uri_byte_ranges`) when converting between
+/// the two conventions.
 pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
     fn get_range(

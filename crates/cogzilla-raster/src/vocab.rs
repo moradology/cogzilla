@@ -1,11 +1,13 @@
 //! Canonical plain-data geospatial vocabulary types shared across cogzilla crates.
 //!
-//! Provides [`Bounds`], [`Size`], [`ValueRange`], and [`Crs`] with zero external
-//! dependencies so foundation, I/O, kernel, projection, and server crates share one
-//! strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`, `(f32, f32)`,
-//! or loose CRS string/EPSG pairs.
+//! Provides [`Bounds`], [`Size`], [`ValueRange`], [`Crs`], [`ByteRange`], and [`BandIndex`]
+//! with zero external dependencies so foundation, I/O, kernel, projection, and server crates
+//! share one strongly typed vocabulary instead of bare `[f64; 4]`, `(u32, u32)`, `(f32, f32)`,
+//! loose CRS string/EPSG pairs, ambiguous `(start, end)` vs `(offset, len)` byte tuples,
+//! or untyped 0-based vs 1-based band indices.
 
 use std::fmt;
+use std::num::NonZeroU16;
 use std::str::FromStr;
 
 use crate::ParseEnumError;
@@ -425,6 +427,147 @@ impl FromStr for Crs {
     }
 }
 
+/// Half-open byte range `[start, end)` within a byte stream or object.
+///
+/// Unifies the two byte-range conventions used across storage layers — half-open
+/// `[start, end)` bounds and `(offset, len)` pairs — into a single explicit value type
+/// so callers cannot accidentally pass a length where an exclusive end offset is expected.
+///
+/// # Examples
+///
+/// ```
+/// use cogzilla_raster::ByteRange;
+///
+/// let range = ByteRange::from_start_end(16, 48).unwrap();
+/// assert_eq!(range.len(), 32);
+/// assert!(!range.is_empty());
+/// assert_eq!(range.to_offset_len(), (16, 32));
+/// assert_eq!(range.to_string(), "bytes 16..48");
+///
+/// assert_eq!(ByteRange::from_offset_len(16, 32), Some(range));
+/// assert_eq!(ByteRange::from_start_end(48, 16), None);
+/// assert_eq!(ByteRange::from_offset_len(u64::MAX, 1), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ByteRange {
+    /// Inclusive start byte offset.
+    pub start: u64,
+    /// Exclusive end byte offset (`end >= start` for ranges built via constructors).
+    pub end: u64,
+}
+
+impl ByteRange {
+    /// Construct a half-open [`ByteRange`] `[start, end)`, returning `None` if `end < start`.
+    #[inline]
+    pub const fn from_start_end(start: u64, end: u64) -> Option<Self> {
+        if end < start {
+            None
+        } else {
+            Some(Self { start, end })
+        }
+    }
+
+    /// Construct a [`ByteRange`] from a byte `offset` and byte `len`, returning `None`
+    /// if `offset + len` overflows `u64`.
+    #[inline]
+    pub const fn from_offset_len(offset: u64, len: u64) -> Option<Self> {
+        match offset.checked_add(len) {
+            Some(end) => Some(Self { start: offset, end }),
+            None => None,
+        }
+    }
+
+    /// Number of bytes covered by this range (`end.saturating_sub(start)`).
+    #[inline]
+    pub const fn len(self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// Returns `true` when this range covers zero bytes (`len() == 0`).
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Convert this half-open range into an `(offset, len)` pair.
+    #[inline]
+    pub const fn to_offset_len(self) -> (u64, u64) {
+        (self.start, self.len())
+    }
+}
+
+impl fmt::Display for ByteRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bytes {}..{}", self.start, self.end)
+    }
+}
+
+/// 1-based user-facing raster band number (`1..=65535`).
+///
+/// Backed by [`NonZeroU16`] so `BandIndex` is guaranteed non-zero at the type level
+/// (and `Option<BandIndex>` benefits from null-pointer niche optimization, remaining 2 bytes)
+/// while making conversions between 1-based external band numbers (GDAL / TiTiler / STAC)
+/// and 0-based internal array indices explicit.
+///
+/// # Examples
+///
+/// ```
+/// use cogzilla_raster::BandIndex;
+///
+/// let red = BandIndex::new(1).unwrap();
+/// assert_eq!(red.one_based(), 1);
+/// assert_eq!(red.zero_based(), 0);
+/// assert_eq!(red.to_string(), "1");
+///
+/// let nir = BandIndex::from_zero_based(3).unwrap();
+/// assert_eq!(nir.one_based(), 4);
+/// assert!(red < nir);
+///
+/// assert_eq!(BandIndex::new(0), None);
+/// assert_eq!(BandIndex::from_zero_based(u16::MAX), None);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BandIndex(NonZeroU16);
+
+impl BandIndex {
+    /// Construct a [`BandIndex`] from a 1-based band number, returning `None` for `0`.
+    #[inline]
+    pub const fn new(one_based: u16) -> Option<Self> {
+        match NonZeroU16::new(one_based) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
+    }
+
+    /// Construct a [`BandIndex`] from a 0-based internal band index, returning `None`
+    /// if `zero_based + 1` overflows `u16` (i.e. `zero_based == u16::MAX`).
+    #[inline]
+    pub const fn from_zero_based(zero_based: u16) -> Option<Self> {
+        match zero_based.checked_add(1) {
+            Some(one_based) => Self::new(one_based),
+            None => None,
+        }
+    }
+
+    /// Return the 1-based user-facing band number (`>= 1`).
+    #[inline]
+    pub const fn one_based(self) -> u16 {
+        self.0.get()
+    }
+
+    /// Return the 0-based internal band index (`one_based() - 1`).
+    #[inline]
+    pub const fn zero_based(self) -> u16 {
+        self.0.get() - 1
+    }
+}
+
+impl fmt::Display for BandIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,5 +746,99 @@ mod tests {
         assert!(Crs::from_str("EPSG:0").is_err());
         assert!(Crs::from_str("EPSG:abc").is_err());
         assert!(Crs::from_str("not-a-crs").is_err());
+    }
+
+    #[test]
+    fn byte_range_constructors_methods_and_edge_cases() {
+        let r = ByteRange::from_start_end(100, 356).unwrap();
+        assert_eq!(r.start, 100);
+        assert_eq!(r.end, 356);
+        assert_eq!(r.len(), 256);
+        assert!(!r.is_empty());
+        assert_eq!(r.to_offset_len(), (100, 256));
+        assert_eq!(r.to_string(), "bytes 100..356");
+
+        // Equivalent construction via offset + len
+        let r2 = ByteRange::from_offset_len(100, 256).unwrap();
+        assert_eq!(r, r2);
+
+        // Empty range (start == end)
+        let empty = ByteRange::from_start_end(42, 42).unwrap();
+        assert_eq!(empty.len(), 0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.to_offset_len(), (42, 0));
+        assert_eq!(empty.to_string(), "bytes 42..42");
+        assert_eq!(ByteRange::from_offset_len(42, 0), Some(empty));
+
+        // Boundary values at 0 and u64::MAX
+        let full = ByteRange::from_start_end(0, u64::MAX).unwrap();
+        assert_eq!(full.len(), u64::MAX);
+        assert!(!full.is_empty());
+        assert_eq!(ByteRange::from_offset_len(0, u64::MAX), Some(full));
+
+        let at_max = ByteRange::from_offset_len(u64::MAX, 0).unwrap();
+        assert_eq!(at_max.start, u64::MAX);
+        assert_eq!(at_max.end, u64::MAX);
+        assert!(at_max.is_empty());
+
+        // Underflow / inverted bounds and overflow return None
+        assert_eq!(ByteRange::from_start_end(10, 9), None);
+        assert_eq!(ByteRange::from_start_end(u64::MAX, 0), None);
+        assert_eq!(ByteRange::from_offset_len(u64::MAX, 1), None);
+        assert_eq!(ByteRange::from_offset_len(1, u64::MAX), None);
+        assert_eq!(ByteRange::from_offset_len(u64::MAX / 2 + 1, u64::MAX / 2 + 1), None);
+
+        // Direct struct construction with inverted bounds saturates len to 0
+        let inverted = ByteRange { start: 50, end: 10 };
+        assert_eq!(inverted.len(), 0);
+        assert!(inverted.is_empty());
+        assert_eq!(inverted.to_offset_len(), (50, 0));
+
+        // Hash / Eq
+        let mut set = std::collections::HashSet::new();
+        set.insert(r);
+        assert!(set.contains(&r2));
+    }
+
+    #[test]
+    fn band_index_constructors_ordering_and_edge_cases() {
+        // Niche optimization: Option<BandIndex> has the same size as u16
+        assert_eq!(std::mem::size_of::<BandIndex>(), 2);
+        assert_eq!(std::mem::size_of::<Option<BandIndex>>(), 2);
+
+        // Zero is rejected for 1-based construction
+        assert_eq!(BandIndex::new(0), None);
+
+        // Standard 1-based / 0-based round trips
+        let b1 = BandIndex::new(1).unwrap();
+        assert_eq!(b1.one_based(), 1);
+        assert_eq!(b1.zero_based(), 0);
+        assert_eq!(b1.to_string(), "1");
+        assert_eq!(BandIndex::from_zero_based(0), Some(b1));
+
+        let b4 = BandIndex::from_zero_based(3).unwrap();
+        assert_eq!(b4.one_based(), 4);
+        assert_eq!(b4.zero_based(), 3);
+        assert_eq!(b4.to_string(), "4");
+        assert_eq!(BandIndex::new(4), Some(b4));
+
+        // Upper boundary and overflow
+        let max_band = BandIndex::new(u16::MAX).unwrap();
+        assert_eq!(max_band.one_based(), u16::MAX);
+        assert_eq!(max_band.zero_based(), u16::MAX - 1);
+        assert_eq!(max_band.to_string(), u16::MAX.to_string());
+        assert_eq!(BandIndex::from_zero_based(u16::MAX - 1), Some(max_band));
+        assert_eq!(BandIndex::from_zero_based(u16::MAX), None);
+
+        // Ordering and hashing
+        assert!(b1 < b4);
+        assert!(b4 < max_band);
+        let mut bands = vec![max_band, b4, b1];
+        bands.sort();
+        assert_eq!(bands, vec![b1, b4, max_band]);
+
+        let mut set = std::collections::HashSet::new();
+        set.insert(b4);
+        assert!(set.contains(&BandIndex::new(4).unwrap()));
     }
 }

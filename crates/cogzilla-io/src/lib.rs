@@ -123,6 +123,7 @@ pub mod sync_map;
 mod xml;
 
 pub use bytes::Bytes;
+pub use cogzilla_raster::ByteRange;
 
 pub use allowlist::{
     ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, UrlAllowlist, allowlist_enabled,

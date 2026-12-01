@@ -259,19 +259,21 @@ pub fn parse_gcs_service_account_json(json: &str) -> Option<GcsServiceAccount> {
 /// Parse a service-account key. The error says what is wrong and where, and never quotes the
 /// document: a key file is strict JSON, so a hand-edited file with a trailing comma or a
 /// comment is refused, and the line and column are what make that findable.
-fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, String> {
+fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, CredentialError> {
+    let parse_err = |detail: String| CredentialError::new("gcs-sa", "parse", detail);
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value = serde_json::from_str::<serde_json::Value>(json).map_err(|e| {
         use serde_json::error::Category;
         // Syntax and EOF messages are fixed text; anything else is reported by position only.
-        match e.classify() {
+        let reason = match e.classify() {
             Category::Syntax | Category::Eof => format!("not valid JSON: {e}"),
             _ => format!("not valid JSON at line {} column {}", e.line(), e.column()),
-        }
+        };
+        parse_err(reason)
     })?;
     let object = value
         .as_object()
-        .ok_or("valid JSON, but not a JSON object")?;
+        .ok_or_else(|| parse_err("valid JSON, but not a JSON object".into()))?;
     let field = |key: &str| {
         object
             .get(key)
@@ -280,10 +282,12 @@ fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, String
             .map(str::to_owned)
     };
     Ok(GcsServiceAccount {
-        client_email: field("client_email")
-            .ok_or("valid JSON, but `client_email` is missing, empty or not a string")?,
-        private_key_pem: field("private_key")
-            .ok_or("valid JSON, but `private_key` is missing, empty or not a string")?,
+        client_email: field("client_email").ok_or_else(|| {
+            parse_err("valid JSON, but `client_email` is missing, empty or not a string".into())
+        })?,
+        private_key_pem: field("private_key").ok_or_else(|| {
+            parse_err("valid JSON, but `private_key` is missing, empty or not a string".into())
+        })?,
         private_key_id: field("private_key_id"),
         token_uri: field("token_uri")
             .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string()),
@@ -303,11 +307,11 @@ fn read_gcs_service_account_file(path: &str) -> Result<GcsServiceAccount, Creden
             ),
         )
     })?;
-    gcs_service_account_from_json(&raw).map_err(|reason| {
+    gcs_service_account_from_json(&raw).map_err(|err| {
         CredentialError::new(
-            "gcs-sa",
-            "parse",
-            format!("GOOGLE_APPLICATION_CREDENTIALS file {path} is {reason}"),
+            err.provider,
+            err.stage,
+            format!("GOOGLE_APPLICATION_CREDENTIALS file {path} is {}", err.detail),
         )
     })
 }
