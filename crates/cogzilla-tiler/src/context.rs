@@ -292,12 +292,16 @@ impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
 
 const MAX_COG_CACHE_ENTRIES: usize = 4096;
 const MAX_CRS_CACHE_ENTRIES: usize = 8192;
+#[cfg(feature = "stac")]
+const MAX_RPB_CACHE_ENTRIES: usize = 256;
 
 /// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub struct CatalogCaches {
     #[cfg(feature = "stac")]
     pub stac_cache: crate::stac::BoundedStacCache,
+    #[cfg(feature = "stac")]
+    pub rpb_cache: BoundedValidatedCache<cogzilla_tiff::RpcCoeffs, MAX_RPB_CACHE_ENTRIES>,
     #[cfg(feature = "mosaic")]
     pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
     #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
@@ -310,6 +314,8 @@ impl std::fmt::Debug for CatalogCaches {
         let mut s = f.debug_struct("CatalogCaches");
         #[cfg(feature = "stac")]
         s.field("stac_len", &self.stac_cache.len());
+        #[cfg(feature = "stac")]
+        s.field("rpb_len", &self.rpb_cache.len());
         #[cfg(feature = "mosaic")]
         s.field("mosaicjson_len", &self.mosaicjson_cache.len());
         #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
@@ -331,6 +337,8 @@ impl CatalogCaches {
         Self {
             #[cfg(feature = "stac")]
             stac_cache: crate::stac::BoundedStacCache::default(),
+            #[cfg(feature = "stac")]
+            rpb_cache: BoundedValidatedCache::default(),
             #[cfg(feature = "mosaic")]
             mosaicjson_cache: SyncMap::new(),
             #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
@@ -342,6 +350,8 @@ impl CatalogCaches {
     pub fn clear(&self) {
         #[cfg(feature = "stac")]
         self.stac_cache.clear();
+        #[cfg(feature = "stac")]
+        self.rpb_cache.clear();
         #[cfg(feature = "mosaic")]
         self.mosaicjson_cache.clear();
         #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]

@@ -1294,6 +1294,57 @@ enum OpenSlot {
 static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[inline]
+fn canon_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Exact collision-free cache key for [`CogStore::with_rpc`] views.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RpcViewKey {
+    parent_id: u64,
+    scalars: [u64; 12],
+    line_num_coeff: [u64; 20],
+    line_den_coeff: [u64; 20],
+    samp_num_coeff: [u64; 20],
+    samp_den_coeff: [u64; 20],
+    pixel_is_area: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl RpcViewKey {
+    fn new(parent_id: u64, rpc: &cogzilla_tiff::RpcCoeffs) -> Self {
+        Self {
+            parent_id,
+            scalars: [
+                canon_f64_bits(rpc.err_bias),
+                canon_f64_bits(rpc.err_rand),
+                canon_f64_bits(rpc.line_off),
+                canon_f64_bits(rpc.samp_off),
+                canon_f64_bits(rpc.lat_off),
+                canon_f64_bits(rpc.long_off),
+                canon_f64_bits(rpc.height_off),
+                canon_f64_bits(rpc.line_scale),
+                canon_f64_bits(rpc.samp_scale),
+                canon_f64_bits(rpc.lat_scale),
+                canon_f64_bits(rpc.long_scale),
+                canon_f64_bits(rpc.height_scale),
+            ],
+            line_num_coeff: rpc.line_num_coeff.map(canon_f64_bits),
+            line_den_coeff: rpc.line_den_coeff.map(canon_f64_bits),
+            samp_num_coeff: rpc.samp_num_coeff.map(canon_f64_bits),
+            samp_den_coeff: rpc.samp_den_coeff.map(canon_f64_bits),
+            pixel_is_area: rpc.pixel_is_area,
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct CogStoreInner {
     store_id: u64,
     next_id: AtomicU64,
@@ -1301,6 +1352,8 @@ struct CogStoreInner {
     datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
     /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
     nodata_views: DashMap<(u64, u64), Arc<OpenedCog>, ahash::RandomState>,
+    /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
+    rpc_views: DashMap<RpcViewKey, Arc<OpenedCog>, ahash::RandomState>,
     uri_budget: crate::budget::ByteBudget,
     dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
     gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
@@ -1768,6 +1821,7 @@ impl CogStore {
                 datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
                 datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
                 nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
+                rpc_views: DashMap::with_hasher(ahash::RandomState::new()),
                 uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
@@ -1988,23 +2042,32 @@ impl CogStore {
         self.inner.nodata_views.entry(key).or_insert(view).clone()
     }
 
-    /// Return a view of `cog` with an external RPC00B sensor model attached (e.g. from STAC
-    /// `rpc:*` metadata or `.RPB` sidecar), preserving existing block cache entries via
-    /// `source_id` while allocating a distinct view `id` for downstream render caches.
+    /// Return a memoized view of `cog` with an external RPC00B sensor model attached (e.g. from
+    /// STAC `rpc:*` metadata or `.RPB` sidecar). Repeated calls with the same `(cog.id, rpc)`
+    /// return the same `Arc<OpenedCog>` and `id`, so decoded block caches, raw caches, range
+    /// coalescers, and downstream CRS/nodata caches all hit across requests (#1225).
     pub fn with_rpc(
         &self,
         cog: &Arc<OpenedCog>,
         rpc: cogzilla_tiff::RpcCoeffs,
     ) -> Arc<OpenedCog> {
+        const MAX_RPC_VIEWS: usize = 256;
         if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
             return cog.clone();
         }
         if cog.index.rpc.as_deref() == Some(&rpc) {
             return cog.clone();
         }
+        let key = RpcViewKey::new(cog.id, &rpc);
+        if let Some(v) = self.inner.rpc_views.get(&key) {
+            return v.clone();
+        }
+        if self.inner.rpc_views.len() >= MAX_RPC_VIEWS {
+            self.inner.rpc_views.clear();
+        }
         let mut index = cog.index.clone();
         index.attach_rpc(rpc);
-        Arc::new(OpenedCog {
+        let view = Arc::new(OpenedCog {
             id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,
             sparse_fill: cog.sparse_fill,
@@ -2014,7 +2077,8 @@ impl CogStore {
             wgs84_bounds: std::sync::OnceLock::new(),
             source: cog.source.clone(),
             freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
-        })
+        });
+        self.inner.rpc_views.entry(key).or_insert(view).clone()
     }
 
     fn sparse_tile(&self, cog: &OpenedCog, ifd_idx: usize) -> Option<Arc<DecodedTile>> {
@@ -2034,14 +2098,20 @@ impl CogStore {
                 .inner
                 .datasets_by_uri
                 .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { cog, .. } if cog.id == id))
-                .is_some(),
+                .map(|(_, slot)| slot),
             None => self
                 .inner
                 .datasets_by_uri
                 .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { .. }))
-                .is_some(),
+                .map(|(_, slot)| slot),
         };
-        if removed {
+        if let Some(OpenSlot::Ready { cog, .. }) = removed {
+            self.inner
+                .nodata_views
+                .retain(|_, v| v.source_id != cog.source_id);
+            self.inner
+                .rpc_views
+                .retain(|_, v| v.source_id != cog.source_id);
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -2054,6 +2124,7 @@ impl CogStore {
             .datasets_by_uri
             .retain(|_, slot| matches!(slot, OpenSlot::InFlight(_)));
         self.inner.nodata_views.clear();
+        self.inner.rpc_views.clear();
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
@@ -5365,5 +5436,156 @@ mod tests {
         assert_eq!(&batch[3][..], b"abcdef");
 
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    fn build_non_sparse_tiled_u8_tiff(tile_dim: u32) -> Vec<u8> {
+        let tile_bytes = (tile_dim * tile_dim) as usize;
+        let tile_offset: u32 = 8 + 2 + 12 * 12 + 4;
+        let entries: [(u16, u16, u32, u32); 12] = [
+            (256, 4, 1, tile_dim),          // ImageWidth
+            (257, 4, 1, tile_dim),          // ImageLength
+            (258, 3, 1, 8),                 // BitsPerSample
+            (259, 3, 1, 1),                 // Compression: none
+            (262, 3, 1, 1),                 // MinIsBlack
+            (277, 3, 1, 1),                 // SamplesPerPixel
+            (284, 3, 1, 1),                 // PlanarConfiguration: chunky
+            (322, 4, 1, tile_dim),          // TileWidth
+            (323, 4, 1, tile_dim),          // TileLength
+            (324, 4, 1, tile_offset),       // TileOffsets
+            (325, 4, 1, tile_bytes as u32), // TileByteCounts
+            (339, 3, 1, 1),                 // SampleFormat: uint
+        ];
+        let mut buf = Vec::with_capacity(tile_offset as usize + tile_bytes);
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(buf.len(), tile_offset as usize);
+        buf.extend((0..tile_bytes).map(|i| (i % 251) as u8));
+        buf
+    }
+
+    fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
+        let mut line_num = [0.0f64; 20];
+        line_num[2] = -1.0;
+        let mut line_den = [0.0f64; 20];
+        line_den[0] = 1.0;
+        let mut samp_num = [0.0f64; 20];
+        samp_num[1] = 1.0;
+        let mut samp_den = [0.0f64; 20];
+        samp_den[0] = 1.0;
+        cogzilla_tiff::RpcCoeffs {
+            err_bias: 1.0,
+            err_rand: 0.5,
+            line_off: 8.0,
+            samp_off: 8.0,
+            lat_off,
+            long_off: -122.25,
+            height_off: 100.0,
+            line_scale: 8.0,
+            samp_scale: 8.0,
+            lat_scale: 0.05,
+            long_scale: 0.05,
+            height_scale: 500.0,
+            line_num_coeff: line_num,
+            line_den_coeff: line_den,
+            samp_num_coeff: samp_num,
+            samp_den_coeff: samp_den,
+            pixel_is_area: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn with_rpc_memoizes_view_id_hits_block_cache_and_clears_on_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla-io-rpc-views-1225-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.tif");
+        let path_b = dir.join("b.tif");
+        std::fs::write(&path_a, build_non_sparse_tiled_u8_tiff(16)).unwrap();
+        std::fs::write(&path_b, build_non_sparse_tiled_u8_tiff(16)).unwrap();
+
+        let store = CogStore::new(4 * 1024 * 1024);
+        let uri_a = path_a.to_string_lossy().to_string();
+        let uri_b = path_b.to_string_lossy().to_string();
+        let cog_a = store.open_uri(&uri_a).await.unwrap();
+        let cog_b = store.open_uri(&uri_b).await.unwrap();
+
+        let rpc1 = sample_valid_rpc(37.75);
+        let view1 = store.with_rpc(&cog_a, rpc1.clone());
+        let view2 = store.with_rpc(&cog_a, rpc1.clone());
+        assert_ne!(view1.id, cog_a.id);
+        assert_eq!(view1.id, view2.id, "repeat with_rpc must reuse the same view id");
+        assert!(Arc::ptr_eq(&view1, &view2), "repeat with_rpc must return the same Arc");
+
+        // Canonicalization: -0.0 and +0.0 must map to the same memoized view.
+        let mut rpc1_neg_zero = rpc1.clone();
+        rpc1_neg_zero.line_num_coeff[0] = -0.0;
+        let view_neg_zero = store.with_rpc(&cog_a, rpc1_neg_zero);
+        assert!(Arc::ptr_eq(&view1, &view_neg_zero));
+
+        // Distinct RpcCoeffs gets a distinct view id.
+        let rpc2 = sample_valid_rpc(38.25);
+        let view_other_rpc = store.with_rpc(&cog_a, rpc2);
+        assert_ne!(view_other_rpc.id, view1.id);
+
+        // Chained with_nodata also hits its cache because view1.id is stable.
+        let nd1 = store.with_nodata(&view1, Some(0.0));
+        let nd2 = store.with_nodata(&view2, Some(0.0));
+        assert!(Arc::ptr_eq(&nd1, &nd2));
+
+        // First block fetch populates the decoded block cache; repeat calls with freshly
+        // obtained with_rpc views must hit the cache and NOT grow cache bytes.
+        let blocks1 = store.get_blocks(&view1, 0, &[Some(0)]).await.unwrap();
+        let first_tile = blocks1[0].as_ref().expect("decoded tile 0");
+        let bytes_after_first = store.cache.current_bytes();
+        assert!(bytes_after_first > 0);
+
+        for _ in 0..4 {
+            let v = store.with_rpc(&cog_a, rpc1.clone());
+            assert_eq!(v.id, view1.id);
+            let cached = store
+                .cache
+                .try_get_fast(&BlockKey {
+                    dataset_id: v.id,
+                    ifd_idx: 0,
+                    tile_idx: 0,
+                })
+                .expect("repeat with_rpc view must hit decoded block cache");
+            assert!(Arc::ptr_eq(&cached, first_tile));
+            let blocks = store.get_blocks(&v, 0, &[Some(0)]).await.unwrap();
+            assert!(Arc::ptr_eq(blocks[0].as_ref().unwrap(), first_tile));
+        }
+        assert_eq!(
+            store.cache.current_bytes(),
+            bytes_after_first,
+            "block cache bytes must not grow across repeat with_rpc requests"
+        );
+
+        // Also attach an RPC view on cog_b so we can verify selective invalidation.
+        let view_b = store.with_rpc(&cog_b, rpc1.clone());
+        assert!(store.inner.rpc_views.len() >= 3);
+
+        // invalidate_uri(uri_a) prunes cog_a's rpc_views and chained nodata_views,
+        // while keeping cog_b's rpc_view intact.
+        store.invalidate_uri(&uri_a, Some(cog_a.id));
+        assert_eq!(store.inner.rpc_views.len(), 1);
+        assert_eq!(store.inner.nodata_views.len(), 0);
+        assert!(Arc::ptr_eq(&store.with_rpc(&cog_b, rpc1.clone()), &view_b));
+
+        // clear_open_uris clears remaining rpc_views cleanly.
+        store.clear_open_uris();
+        assert!(store.inner.rpc_views.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
