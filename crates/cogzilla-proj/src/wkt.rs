@@ -388,33 +388,42 @@ impl ExpectedMethod {
     }
 
     fn matches(self, declared: &DeclaredMethod) -> bool {
-        match (self, declared) {
-            (Self::PseudoMercator, DeclaredMethod::PseudoMercator | DeclaredMethod::Mercator) => {
-                true
-            }
-            (Self::Mercator, DeclaredMethod::Mercator) => true,
-            (Self::TransverseMercator, DeclaredMethod::TransverseMercator) => true,
-            (Self::Albers, DeclaredMethod::Albers) => true,
-            (Self::LambertConformalConic, DeclaredMethod::LambertConformalConic) => true,
-            (Self::PolarStereographic, DeclaredMethod::PolarStereographic) => true,
-            (Self::Laea, DeclaredMethod::Laea) => true,
-            (Self::Sinusoidal, DeclaredMethod::Sinusoidal) => true,
-            (Self::CylindricalEqualArea, DeclaredMethod::CylindricalEqualArea) => true,
-            (Self::EqualEarth, DeclaredMethod::EqualEarth) => true,
-            (Self::Equirectangular, DeclaredMethod::Equirectangular) => true,
-            (Self::ObliqueStereographic, DeclaredMethod::ObliqueStereographic) => true,
+        matches!(
+            (self, declared),
             (
-                Self::SwissObliqueMercator,
-                DeclaredMethod::SwissObliqueMercator | DeclaredMethod::HotineObliqueMercator,
-            ) => true,
-            (
-                Self::HotineObliqueMercator,
-                DeclaredMethod::HotineObliqueMercator | DeclaredMethod::SwissObliqueMercator,
-            ) => true,
-            (Self::Krovak, DeclaredMethod::Krovak) => true,
-            (Self::Geostationary, DeclaredMethod::Geostationary) => true,
-            _ => false,
-        }
+                Self::PseudoMercator,
+                DeclaredMethod::PseudoMercator | DeclaredMethod::Mercator
+            ) | (Self::Mercator, DeclaredMethod::Mercator)
+                | (Self::TransverseMercator, DeclaredMethod::TransverseMercator)
+                | (Self::Albers, DeclaredMethod::Albers)
+                | (
+                    Self::LambertConformalConic,
+                    DeclaredMethod::LambertConformalConic
+                )
+                | (Self::PolarStereographic, DeclaredMethod::PolarStereographic)
+                | (Self::Laea, DeclaredMethod::Laea)
+                | (Self::Sinusoidal, DeclaredMethod::Sinusoidal)
+                | (
+                    Self::CylindricalEqualArea,
+                    DeclaredMethod::CylindricalEqualArea
+                )
+                | (Self::EqualEarth, DeclaredMethod::EqualEarth)
+                | (Self::Equirectangular, DeclaredMethod::Equirectangular)
+                | (
+                    Self::ObliqueStereographic,
+                    DeclaredMethod::ObliqueStereographic
+                )
+                | (
+                    Self::SwissObliqueMercator,
+                    DeclaredMethod::SwissObliqueMercator | DeclaredMethod::HotineObliqueMercator,
+                )
+                | (
+                    Self::HotineObliqueMercator,
+                    DeclaredMethod::HotineObliqueMercator | DeclaredMethod::SwissObliqueMercator,
+                )
+                | (Self::Krovak, DeclaredMethod::Krovak)
+                | (Self::Geostationary, DeclaredMethod::Geostationary)
+        )
     }
 }
 
