@@ -1,5 +1,4 @@
-//! Vector contour, isoband, and polygonize planning and extraction helpers shared across
-//! `/cog`, `/stac`, and `/zarr` vector endpoints.
+//! Vector contour, isoband, and polygonize planning and extraction helpers.
 
 use std::sync::Arc;
 
@@ -17,11 +16,14 @@ use crate::geo::{
     bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
 };
 use crate::ortho::OrthoOptions;
+pub use crate::vector::VectorTileFormat;
 use crate::vector::{
-    ContourExtractSpec, VectorExtractMode, VectorTileFormat, expanded_corner_bbox,
+    ContourExtractSpec, VectorExtractMode, expanded_corner_bbox,
     extract_vector_geojson, extract_vector_mvt, sample_cog_scalar_grid_with_ortho,
 };
 
+/// Parse an optional vector contour output format parameter (`geojson`, `mvt`, or `pbf`),
+/// defaulting to [`VectorTileFormat::GeoJson`] when omitted or empty.
 pub fn resolve_contours_route_format(
     format_param: Option<&str>,
 ) -> Result<VectorTileFormat, TilerError> {
@@ -60,6 +62,7 @@ pub struct VectorTilePlan {
 /// normal padded grids are at most `769 * 769 = 591,361` cells.
 pub const MAX_VECTOR_TILE_SAMPLE_CELLS: u64 = 1024 * 1024;
 
+/// Build a validated [`VectorTilePlan`] for a single TMS tile coordinate and vector format.
 #[allow(clippy::too_many_arguments)]
 pub fn build_vector_tile_plan(
     tms_def: &TmsDef,
@@ -155,6 +158,7 @@ pub fn build_vector_tile_plan(
     })
 }
 
+/// Extract and encode vector features (GeoJSON or MVT) from sampled scalar values for a [`VectorTilePlan`].
 pub fn encode_vector_tile_bytes(
     plan: &VectorTilePlan,
     values: Vec<f64>,
@@ -195,6 +199,7 @@ pub fn encode_vector_tile_bytes(
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
+/// Extract and encode contours, isobands, or polygonized features from a pixel-center scalar grid.
 pub fn encode_pixel_center_contours(
     dst_bbox: [f64; 4],
     dst_crs: &CrsModel,
@@ -214,6 +219,7 @@ pub fn encode_pixel_center_contours(
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
+/// Decode tightly packed little-endian `f32` raster bytes into an `f64` scalar grid.
 pub fn decode_scalar_f32_bytes(
     raw: &[u8],
     out_w: u32,
@@ -235,6 +241,7 @@ pub fn decode_scalar_f32_bytes(
         .collect())
 }
 
+/// Resolve both WGS84 and destination-CRS bounding boxes for a contour extraction request.
 pub fn resolve_contour_wgs_and_dst_bbox(
     ds_wgs: [f64; 4],
     raw_bbox: Option<[f64; 4]>,
@@ -268,6 +275,7 @@ pub fn resolve_contour_wgs_and_dst_bbox(
     }
 }
 
+/// Sample one or more COGs over `dst_bbox` and encode contours, isobands, or polygonized features.
 #[allow(clippy::too_many_arguments)]
 pub async fn extract_cog_contours<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
@@ -304,6 +312,7 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
     encode_pixel_center_contours(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
 }
 
+/// Sample one or more COGs for a TMS tile and encode vector features according to `plan`.
 #[allow(clippy::too_many_arguments)]
 pub async fn extract_cog_vector_tile<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
