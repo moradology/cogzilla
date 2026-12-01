@@ -25,6 +25,13 @@ pub(crate) const REMOTE_CATALOG_CACHE_TTL: std::time::Duration =
     std::time::Duration::from_secs(60);
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+const MAX_LOCAL_DIR_DEPTH: usize = 32;
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+const MAX_LOCAL_DIR_ENTRIES: usize = 10_000;
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+const MAX_LOCAL_DIR_VISITED_DIRS: usize = 20_000;
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LocalFileStamp {
     modified: Option<std::time::SystemTime>,
@@ -34,15 +41,31 @@ pub(crate) struct LocalFileStamp {
 }
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalDirStamp {
+    root: LocalFileStamp,
+    entries: Arc<[(String, LocalFileStamp)]>,
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalStamp {
+    File(LocalFileStamp),
+    Dir(LocalDirStamp),
+    /// Directory exceeded traversal limits; never treated as fresh so changes are never missed.
+    AlwaysStale,
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
 pub(crate) enum CacheValidator {
-    Local(LocalFileStamp),
+    Local(LocalStamp),
     Remote { fetched_at: std::time::Instant },
 }
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
 impl CacheValidator {
-    pub(crate) fn from_pre_stamp(pre_stamp: Option<LocalFileStamp>) -> Self {
+    pub(crate) fn from_pre_stamp(pre_stamp: Option<LocalStamp>) -> Self {
         match pre_stamp {
             Some(stamp) => Self::Local(stamp),
             None => Self::Remote {
@@ -51,16 +74,83 @@ impl CacheValidator {
         }
     }
 
-    pub(crate) fn is_fresh(self, uri: &str) -> bool {
+    pub(crate) fn is_fresh(&self, uri: &str) -> bool {
         match self {
-            Self::Local(prev) => local_file_stamp(uri).is_some_and(|cur| cur == prev),
+            Self::Local(LocalStamp::AlwaysStale) => false,
+            Self::Local(prev) => local_file_stamp(uri).is_some_and(|cur| &cur == prev),
             Self::Remote { fetched_at } => fetched_at.elapsed() < REMOTE_CATALOG_CACHE_TTL,
         }
     }
 }
 
 #[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
-pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
+fn file_stamp_from_meta(meta: &std::fs::Metadata) -> LocalFileStamp {
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(meta);
+    LocalFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    }
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+fn is_partition_or_manifest_file(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.ends_with(".parquet") || lower.ends_with(".geoparquet") || lower.ends_with(".json")
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+fn local_dir_stamp(root: &std::path::Path, root_stamp: LocalFileStamp) -> LocalStamp {
+    let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited_dirs: usize = 0;
+    let mut entries: Vec<(String, LocalFileStamp)> = Vec::new();
+
+    while let Some((dir, depth)) = stack.pop() {
+        visited_dirs += 1;
+        if visited_dirs > MAX_LOCAL_DIR_VISITED_DIRS {
+            return LocalStamp::AlwaysStale;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return LocalStamp::AlwaysStale;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth >= MAX_LOCAL_DIR_DEPTH {
+                    return LocalStamp::AlwaysStale;
+                }
+                stack.push((path, depth + 1));
+            } else if ft.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if is_partition_or_manifest_file(&rel_str) {
+                    if entries.len() >= MAX_LOCAL_DIR_ENTRIES {
+                        return LocalStamp::AlwaysStale;
+                    }
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        return LocalStamp::AlwaysStale;
+                    };
+                    entries.push((rel_str, file_stamp_from_meta(&meta)));
+                }
+            }
+        }
+    }
+
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    LocalStamp::Dir(LocalDirStamp {
+        root: root_stamp,
+        entries: entries.into(),
+    })
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalStamp> {
     if cogzilla_io::is_remote_uri(uri) {
         return None;
     }
@@ -70,14 +160,12 @@ pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
         Err(()) => return None,
     };
     let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(LocalFileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    })
+    let stamp = file_stamp_from_meta(&meta);
+    if meta.is_dir() {
+        Some(local_dir_stamp(std::path::Path::new(path), stamp))
+    } else {
+        Some(LocalStamp::File(stamp))
+    }
 }
 
 #[cfg(any(feature = "stac", feature = "mosaic"))]
@@ -147,7 +235,7 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         self.map.with_value(key, |entry| {
             let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             entry.stamp.store(ts, Ordering::Relaxed);
-            (Arc::clone(&entry.value), entry.validator)
+            (Arc::clone(&entry.value), entry.validator.clone())
         })
     }
 

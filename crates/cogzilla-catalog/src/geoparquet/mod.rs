@@ -54,6 +54,7 @@ const MAX_CONCURRENT_FOOTER_OPENS: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 /// Most objects (remote) or partition files (local) accepted in one hive directory.
 const HIVE_MAX_KEYS: usize = 10_000;
+static NEXT_GEOPARQUET_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct GeoparquetOptions {
@@ -119,6 +120,7 @@ pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
     total_rows: Option<usize>,
     known_assets: Vec<String>,
     opts: GeoparquetOptions,
+    instance_id: u64,
     epoch: AtomicU64,
     query_cache: Mutex<BoundedQueryCache>,
 }
@@ -179,6 +181,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 total_rows,
                 known_assets,
                 opts,
+                instance_id: NEXT_GEOPARQUET_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 epoch: AtomicU64::new(0),
                 query_cache: Mutex::new(BoundedQueryCache::new()),
             }));
@@ -228,6 +231,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 total_rows: None,
                 known_assets: Vec::new(),
                 opts,
+                instance_id: NEXT_GEOPARQUET_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 epoch: AtomicU64::new(0),
                 query_cache: Mutex::new(BoundedQueryCache::new()),
             }));
@@ -263,6 +267,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             total_rows,
             known_assets,
             opts,
+            instance_id: NEXT_GEOPARQUET_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
             query_cache: Mutex::new(BoundedQueryCache::new()),
         }))
@@ -407,6 +412,10 @@ impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
 
     fn len(&self) -> usize {
         self.total_rows.unwrap_or(self.partitions.len())
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.instance_id.wrapping_add(self.epoch.load(Ordering::Acquire))
     }
 }
 

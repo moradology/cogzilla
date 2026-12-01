@@ -452,6 +452,12 @@ pub trait SceneCatalog: Send + Sync {
         "1.0.0"
     }
 
+    /// Monotonic generation / instance identity folded into tile-cache keys so reopened catalogs
+    /// never collide with stale cached tiles even if heap addresses are reused.
+    fn cache_generation(&self) -> u64 {
+        0
+    }
+
     fn asset_names(&self) -> Vec<String> {
         Vec::new()
     }
