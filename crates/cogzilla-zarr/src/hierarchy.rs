@@ -104,7 +104,7 @@ impl ZarrHierarchy {
         // 4. Try v2 `.zarray` (root array with no enclosing group)
         if let Some(raw) = store.get(".zarray").await? {
             let zattrs = store.get(".zattrs").await?;
-            let meta = ArrayMeta::from_v2(&raw, zattrs.as_deref())?;
+            let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Array(meta));
             tracing::debug!("opened Zarr v2 root array");
@@ -257,7 +257,7 @@ impl ZarrHierarchy {
         }
         for (path, zarr_val) in zarrays {
             let attr_val = zattrs.get(&path).copied();
-            let meta = ArrayMeta::from_v2_value(zarr_val, attr_val)?;
+            let meta = ArrayMeta::from_v2_value_listed(zarr_val, attr_val)?;
             nodes.insert(path, ZarrNode::Array(meta));
         }
 
@@ -524,7 +524,7 @@ async fn walk_v2_group(
             if let Some(raw) = store.get(&zarray_key).await? {
                 let zattrs_key = join_path(&child_path, ".zattrs");
                 let zattrs = store.get(&zattrs_key).await?;
-                let meta = ArrayMeta::from_v2(&raw, zattrs.as_deref())?;
+                let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
                 nodes.insert(child_path, ZarrNode::Array(meta));
                 continue;
             }
@@ -1463,5 +1463,200 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The four documents and two chunks below are what zarr-python 2.18.3 with numcodecs 0.13.1
+    // wrote for `arange(1, 17, dtype="<i4").reshape(4, 4)` (`plain`, Zlib level 1) and three times
+    // that (`packed`, BZ2 level 1), with `.zmetadata` being the same documents consolidated.
+    const V2_PLAIN_ZARRAY: &str = r#"{"chunks":[4,4],"compressor":{"id":"zlib","level":1},"dtype":"<i4","fill_value":0,"filters":null,"order":"C","shape":[4,4],"zarr_format":2}"#;
+    const V2_PACKED_ZARRAY: &str = r#"{"chunks":[4,4],"compressor":{"id":"bz2","level":1},"dtype":"<i4","fill_value":0,"filters":null,"order":"C","shape":[4,4],"zarr_format":2}"#;
+    const V2_ZATTRS: &str = r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#;
+    const V2_PLAIN_CHUNK: &str =
+        "78010dc3890d80201000b013e455c1fda7a54d7a4544327b5bac36bbc3e9e3ebe772fb7b000d000089";
+    const V2_PACKED_CHUNK: &str = "425a68313141592653599e6cdd2500001878004924924924924000200021a9a31320d3d42869a6000df0acf989d6f9daf120016f8bb9229c28484f366e9280";
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// `plain` reads its sixteen values; `packed` is listed and every read of it names the field
+    /// and the codec id, without a chunk request.
+    async fn assert_one_unreadable_array(store: &dyn ZarrStore, h: &ZarrHierarchy) {
+        let root = h.group(None).unwrap();
+        assert_eq!(root.variable_names(), vec!["packed", "plain"]);
+
+        let plain = h.array("plain").unwrap();
+        assert!(plain.unreadable.is_none());
+        let wb = crate::reader::read_chunk_window(store, "plain", plain, 0, 0, 4, 4)
+            .await
+            .unwrap();
+        let block = wb.blocks[0].as_ref().unwrap();
+        let got: Vec<f64> = (0..16).map(|i| block.data.get_f64(i)).collect();
+        let want: Vec<f64> = (1..=16).map(f64::from).collect();
+        assert_eq!(got, want);
+
+        let packed = h.array("packed").unwrap();
+        assert_eq!(packed.shape, vec![4, 4]);
+        assert_eq!(packed.dtype, SampleType::Int32);
+        assert_eq!(
+            packed.dimension_names,
+            Some(vec![Some("y".to_string()), Some("x".to_string())])
+        );
+        assert_eq!(packed.codecs.len(), 1);
+        assert_eq!(packed.codecs[0].name, "bz2");
+
+        let strict = ArrayMeta::from_v2(V2_PACKED_ZARRAY.as_bytes(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            strict.contains("compressor.id") && strict.contains("unsupported codec id \"bz2\""),
+            "{strict}"
+        );
+        let err = crate::reader::read_chunk_window(store, "packed", packed, 0, 0, 4, 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::BadField { .. }), "{err:?}");
+        assert_eq!(err.to_string(), strict);
+        let err =
+            crate::decode_chunk_bytes(packed, &unhex(V2_PACKED_CHUNK), "packed/0.0").unwrap_err();
+        assert_eq!(err.to_string(), strict);
+    }
+
+    fn v2_store_with_one_bz2_array(consolidated: bool) -> MemoryStore {
+        let mut store = MemoryStore::new();
+        store.insert(".zgroup", r#"{"zarr_format":2}"#);
+        store.insert("plain/.zarray", V2_PLAIN_ZARRAY);
+        store.insert("plain/.zattrs", V2_ZATTRS);
+        store.insert("plain/0.0", unhex(V2_PLAIN_CHUNK));
+        store.insert("packed/.zarray", V2_PACKED_ZARRAY);
+        store.insert("packed/.zattrs", V2_ZATTRS);
+        store.insert("packed/0.0", unhex(V2_PACKED_CHUNK));
+        if consolidated {
+            let doc = |s: &str| serde_json::from_str::<Value>(s).unwrap();
+            let zmetadata = serde_json::json!({
+                "zarr_consolidated_format": 1,
+                "metadata": {
+                    ".zgroup": {"zarr_format": 2},
+                    "plain/.zarray": doc(V2_PLAIN_ZARRAY),
+                    "plain/.zattrs": doc(V2_ZATTRS),
+                    "packed/.zarray": doc(V2_PACKED_ZARRAY),
+                    "packed/.zattrs": doc(V2_ZATTRS),
+                }
+            });
+            store.insert(".zmetadata", serde_json::to_vec(&zmetadata).unwrap());
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn v2_consolidated_store_opens_with_one_unsupported_codec_array() {
+        let store = v2_store_with_one_bz2_array(true);
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        assert_eq!(h.open_mode, OpenMode::V2Consolidated);
+        assert_one_unreadable_array(&store, &h).await;
+    }
+
+    #[tokio::test]
+    async fn v2_walked_store_opens_with_one_unsupported_codec_array() {
+        let store = v2_store_with_one_bz2_array(false);
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        assert_eq!(h.open_mode, OpenMode::V2Walked);
+        assert_one_unreadable_array(&store, &h).await;
+
+        // The read of `packed` is refused from its metadata: no chunk is requested.
+        let before = store.get_count();
+        let packed = h.array("packed").unwrap();
+        crate::reader::read_chunk_window(&store, "packed", packed, 0, 0, 4, 4)
+            .await
+            .unwrap_err();
+        assert_eq!(store.get_count(), before);
+    }
+
+    #[tokio::test]
+    async fn kerchunk_reference_opens_with_one_unsupported_codec_array() {
+        use base64::Engine as _;
+        let inline = |hex: &str| {
+            format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(unhex(hex))
+            )
+        };
+        // Hand-written in the Kerchunk version 1 layout, around the same documents and chunks.
+        let manifest = serde_json::json!({
+            "version": 1,
+            "refs": {
+                ".zgroup": r#"{"zarr_format":2}"#,
+                "plain/.zarray": V2_PLAIN_ZARRAY,
+                "plain/.zattrs": V2_ZATTRS,
+                "plain/0.0": inline(V2_PLAIN_CHUNK),
+                "packed/.zarray": V2_PACKED_ZARRAY,
+                "packed/.zattrs": V2_ZATTRS,
+                "packed/0.0": inline(V2_PACKED_CHUNK),
+            }
+        });
+        let kstore = crate::KerchunkStore::from_json_bytes(
+            MemoryStore::new(),
+            "https://refs.example/manifest.json",
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let h = kstore.open_hierarchy().await.unwrap();
+        assert_one_unreadable_array(&kstore, &h).await;
+        let h = ZarrHierarchy::open(&kstore).await.unwrap();
+        assert_one_unreadable_array(&kstore, &h).await;
+    }
+
+    #[tokio::test]
+    async fn v2_root_array_with_unsupported_codec_opens_and_refuses_reads() {
+        let mut store = MemoryStore::new();
+        store.insert(".zarray", V2_PACKED_ZARRAY);
+        store.insert("0.0", unhex(V2_PACKED_CHUNK));
+        let h = ZarrHierarchy::open(&store).await.unwrap();
+        let meta = h.root_array().unwrap();
+        let err = crate::reader::read_chunk_window(&store, "", meta, 0, 0, 4, 4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported codec id \"bz2\""), "{err}");
+    }
+
+    #[test]
+    fn v2_listing_defers_only_the_codec_chain() {
+        let array = |extra: Value| {
+            let mut v: Value = serde_json::from_str(V2_PLAIN_ZARRAY).unwrap();
+            for (key, value) in extra.as_object().unwrap() {
+                v[key] = value.clone();
+            }
+            v
+        };
+        // Deferred: an id with no decoder in `filters`, and a chain that is out of order. The
+        // read error is the one the strict parse returns.
+        for extra in [
+            serde_json::json!({"filters": [{"id": "lzma"}]}),
+            serde_json::json!({"compressor": {"id": "numcodecs.zstd"}}),
+            serde_json::json!({"filters": [{"id": "zlib"}, {"id": "delta", "dtype": "<i4"}]}),
+        ] {
+            let v = array(extra);
+            let strict = ArrayMeta::from_v2_value(&v, None).unwrap_err().to_string();
+            let listed = ArrayMeta::from_v2_value_listed(&v, None).unwrap();
+            assert_eq!(listed.require_readable().unwrap_err().to_string(), strict);
+            assert_eq!(
+                crate::codecs::max_decoded_bytes_per_sample(&listed)
+                    .unwrap_err()
+                    .to_string(),
+                strict
+            );
+        }
+        // Not deferred: metadata that is malformed rather than unsupported.
+        for extra in [
+            serde_json::json!({"order": "K"}),
+            serde_json::json!({"dtype": "=i4"}),
+            serde_json::json!({"filters": "zlib"}),
+            serde_json::json!({"compressor": {"level": 1}}),
+        ] {
+            assert!(ArrayMeta::from_v2_value_listed(&array(extra), None).is_err());
+        }
     }
 }

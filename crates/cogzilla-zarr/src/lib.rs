@@ -393,22 +393,33 @@ impl CodecSpec {
     }
 
     /// v2 keeps `compressor` and `filters` as numcodecs objects with an `id` rather than a `name`.
-    fn from_v2(value: &Value, field: &'static str) -> Result<Self, ZarrError> {
+    /// An id without a decoder is the `Err` side of the inner result: the codec named as the
+    /// store names it, and why it cannot be read.
+    fn from_v2(
+        value: &Value,
+        field: &'static str,
+    ) -> Result<Result<Self, (Self, UnreadableArray)>, ZarrError> {
         let id = value.get("id").ok_or(ZarrError::MissingField { field })?;
-        let name = id
-            .as_str()
-            .filter(|name| V2_CODEC_IDS.contains(name))
-            .ok_or_else(|| ZarrError::BadField {
-                field,
-                detail: format!(
-                    "unsupported codec id {id} (accepted ids: {})",
-                    V2_CODEC_IDS.join(", ")
-                ),
-            })?;
-        Ok(CodecSpec {
-            name: name.to_string(),
-            configuration: value.clone(),
-        })
+        let configuration = value.clone();
+        match id.as_str().filter(|name| V2_CODEC_IDS.contains(name)) {
+            Some(name) => Ok(Ok(CodecSpec {
+                name: name.to_string(),
+                configuration,
+            })),
+            None => Ok(Err((
+                CodecSpec {
+                    name: id.as_str().map_or_else(|| id.to_string(), str::to_string),
+                    configuration,
+                },
+                UnreadableArray {
+                    field,
+                    detail: format!(
+                        "unsupported codec id {id} (accepted ids: {})",
+                        V2_CODEC_IDS.join(", ")
+                    ),
+                },
+            ))),
+        }
     }
 }
 
@@ -483,18 +494,48 @@ pub struct ArrayMeta {
     /// `.zattrs` in v2, the `attributes` object in v3. Carries CF and GeoZarr georeferencing
     /// consumed by [`resolve_crs`] and [`resolve_geo`].
     pub attributes: BTreeMap<String, Value>,
+    /// Set on a v2 array whose `filters` / `compressor` chain has no v3 conversion (a codec id
+    /// without a decoder, or codecs out of order). The array is listed with its shape, dtype and
+    /// attributes, [`ArrayMeta::codecs`] holds the chain as the store states it, and every read
+    /// returns this error through [`ArrayMeta::require_readable`].
+    pub unreadable: Option<UnreadableArray>,
+}
+
+/// Why a listed array cannot be decoded: the metadata field and what is wrong with its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableArray {
+    pub field: &'static str,
+    pub detail: String,
 }
 
 impl ArrayMeta {
     /// Parse a v2 array from its `.zarray`, with `.zattrs` if the store has one.
     /// See [`Self::from_v2_value`] for the codec chain and accepted IDs.
     pub fn from_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, ZarrError> {
+        let meta = Self::from_v2_listed(zarray, zattrs)?;
+        meta.require_readable()?;
+        Ok(meta)
+    }
+
+    /// [`Self::from_v2`] for opening a hierarchy: see [`Self::from_v2_value_listed`].
+    pub fn from_v2_listed(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, ZarrError> {
         let v: Value = serde_json::from_slice(zarray)?;
         let attrs_val = match zattrs {
             Some(bytes) => Some(serde_json::from_slice::<Value>(bytes)?),
             None => None,
         };
-        Self::from_v2_value(&v, attrs_val.as_ref())
+        Self::from_v2_value_listed(&v, attrs_val.as_ref())
+    }
+
+    /// The error every read of this array returns, if its codec chain cannot be decoded.
+    pub fn require_readable(&self) -> Result<(), ZarrError> {
+        match &self.unreadable {
+            None => Ok(()),
+            Some(why) => Err(ZarrError::BadField {
+                field: why.field,
+                detail: why.detail.clone(),
+            }),
+        }
     }
 
     /// Parse a v2 array from already-parsed JSON values (used by `.zmetadata` consolidation).
@@ -503,6 +544,17 @@ impl ArrayMeta {
     /// `shuffle`, `bitshuffle`, `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`,
     /// `quantize`, `bitround`, `pcodec`, and `vlen-utf8`.
     pub fn from_v2_value(v: &Value, zattrs: Option<&Value>) -> Result<Self, ZarrError> {
+        let meta = Self::from_v2_value_listed(v, zattrs)?;
+        meta.require_readable()?;
+        Ok(meta)
+    }
+
+    /// [`Self::from_v2_value`], except that a codec chain with no v3 conversion (an id outside
+    /// the accepted list, or codecs out of order) does not fail the parse. The array comes back
+    /// with [`ArrayMeta::unreadable`] set, so that one such variable does not make the rest of
+    /// its store unopenable; reading it returns the error `from_v2_value` would have. This is
+    /// what a v3 array with an unknown codec name does. Every other rule still fails here.
+    pub fn from_v2_value_listed(v: &Value, zattrs: Option<&Value>) -> Result<Self, ZarrError> {
         if let Some(value) = v.get("zarr_format")
             && value.as_u64() != Some(2)
         {
@@ -536,7 +588,7 @@ impl ArrayMeta {
                 });
             }
         };
-        let (mut codecs, bytes_index) = parse_v2_codecs(v)?;
+        let (mut codecs, bytes_index, unreadable) = parse_v2_codecs(v)?;
 
         let dtype_str = v
             .get("dtype")
@@ -569,6 +621,9 @@ impl ArrayMeta {
                         configuration.remove("id");
                     }
                 }
+                // An unreadable chain is kept as the store states it: there is nothing to convert.
+                let bytes_index = bytes_index.filter(|_| unreadable.is_none());
+                let order_f = order_f && unreadable.is_none();
                 if let Some(index) = bytes_index {
                     // The serialized dtype is the one the last array-to-array codec encodes to.
                     // When that codec declares an explicit byte order (even if the array dtype is
@@ -645,6 +700,7 @@ impl ArrayMeta {
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
+            unreadable,
         })
     }
 
@@ -741,6 +797,7 @@ impl ArrayMeta {
             chunk_key,
             dimension_names,
             attributes: v.get("attributes").map(object_map).unwrap_or_default(),
+            unreadable: None,
         })
     }
 
@@ -834,7 +891,13 @@ enum V2CodecKind {
     ByteToByte,
 }
 
-fn parse_v2_codecs(v: &Value) -> Result<(Vec<CodecSpec>, Option<usize>), ZarrError> {
+/// The v2 `filters` then `compressor` as one chain, the index at which the `bytes` codec belongs
+/// (`None` when an array-to-bytes codec is already there), and the first reason the chain cannot
+/// be converted, if any. With a reason, the chain is still returned in full for listing.
+#[allow(clippy::type_complexity)]
+fn parse_v2_codecs(
+    v: &Value,
+) -> Result<(Vec<CodecSpec>, Option<usize>, Option<UnreadableArray>), ZarrError> {
     let filters = match v.get("filters") {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(filters)) => filters.as_slice(),
@@ -852,12 +915,20 @@ fn parse_v2_codecs(v: &Value) -> Result<(Vec<CodecSpec>, Option<usize>), ZarrErr
     let mut codecs = Vec::new();
     let mut bytes_index = Some(0);
     let mut last_kind = V2CodecKind::ArrayToArray;
+    let mut unreadable = None;
     for (field, value) in filters
         .iter()
         .map(|value| ("filters[].id", value))
         .chain(compressor)
     {
-        let codec = CodecSpec::from_v2(value, field)?;
+        let codec = match CodecSpec::from_v2(value, field)? {
+            Ok(codec) => codec,
+            Err((codec, why)) => {
+                unreadable.get_or_insert(why);
+                codecs.push(codec);
+                continue;
+            }
+        };
         let kind = match codec.name.as_str() {
             "fixedscaleoffset" | "delta" | "astype" | "quantize" | "bitround" => {
                 V2CodecKind::ArrayToArray
@@ -866,7 +937,7 @@ fn parse_v2_codecs(v: &Value) -> Result<(Vec<CodecSpec>, Option<usize>), ZarrErr
             _ => V2CodecKind::ByteToByte,
         };
         if kind < last_kind || (kind == last_kind && kind == V2CodecKind::ArrayToBytes) {
-            return Err(ZarrError::BadField {
+            unreadable.get_or_insert(UnreadableArray {
                 field,
                 detail: format!("codec {:?} is out of order", codec.name),
             });
@@ -879,7 +950,7 @@ fn parse_v2_codecs(v: &Value) -> Result<(Vec<CodecSpec>, Option<usize>), ZarrErr
         last_kind = kind;
         codecs.push(codec);
     }
-    Ok((codecs, bytes_index))
+    Ok((codecs, bytes_index, unreadable))
 }
 
 fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, ZarrError> {

@@ -1172,6 +1172,7 @@ impl TemporalChunkPlan {
         nodata_override: Option<f64>,
         unscale: bool,
     ) -> Result<Self, ZarrError> {
+        meta.require_readable()?;
         let dtype = meta.numeric_dtype()?;
         let rank = meta.rank();
         if rank < 3 {
@@ -2566,6 +2567,7 @@ mod tests {
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
             attributes: Default::default(),
+            unreadable: None,
         }
     }
 
@@ -2848,6 +2850,7 @@ mod tests {
             chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
             attributes: attrs,
+            unreadable: None,
         };
         let dims = arrange_dims(&meta).unwrap();
 
@@ -2980,6 +2983,7 @@ mod tests {
                 Some("x".into()),
             ]),
             attributes: Default::default(),
+            unreadable: None,
         };
         let dims4 = arrange_dims(&meta4).unwrap();
         let mut store4 = MemoryStore::new();
@@ -3044,6 +3048,7 @@ mod tests {
                 Some("level".into()),
             ]),
             attributes: Default::default(),
+            unreadable: None,
         };
         let dims_nc = arrange_dims(&meta_nc).unwrap();
         assert!(!dims_nc.is_canonical());
@@ -3230,6 +3235,7 @@ mod tests {
                 Some("x".into()),
             ]),
             attributes: BTreeMap::new(),
+            unreadable: None,
         };
         let dims = arrange_dims(&meta).unwrap();
         let mut store = MemoryStore::new();
