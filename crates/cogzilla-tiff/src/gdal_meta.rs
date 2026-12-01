@@ -14,21 +14,17 @@ fn decode_xml_entity(entity: &str) -> Option<char> {
         "quot" => Some('"'),
         "apos" => Some('\''),
         _ => {
-            let code = if let Some(hex) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
+            let num = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
                 if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return None;
                 }
                 u32::from_str_radix(hex, 16).ok()?
-            } else if let Some(dec) = entity.strip_prefix('#') {
-                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+            } else {
+                if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
-                dec.parse::<u32>().ok()?
-            } else {
-                return None;
+                num.parse::<u32>().ok()?
             };
             // Reject NUL (`&#0;`), which is invalid in XML 1.0; `char::from_u32` also rejects surrogates.
             if code == 0 {
