@@ -366,15 +366,13 @@ impl TileEngine {
     }
 
     /// Attach the pgSTAC database named by `DATABASE_URL` or the `PG*` variables, if any.
-    pub fn attach_pgstac_from_env(&self) -> Result<bool, String> {
+    pub fn attach_pgstac_from_env(&self) -> Result<bool, crate::BootError> {
         #[cfg(feature = "pgstac")]
         {
-            let Some(config) =
-                cogzilla_pgstac::PgStacConfig::from_env().map_err(|e| e.to_string())?
-            else {
+            let Some(config) = cogzilla_pgstac::PgStacConfig::from_env()? else {
                 return Ok(false);
             };
-            let pgstac = cogzilla_pgstac::PgStac::new(config).map_err(|e| e.to_string())?;
+            let pgstac = cogzilla_pgstac::PgStac::new(config)?;
             Ok(self.set_pgstac(Arc::new(pgstac)))
         }
         #[cfg(not(feature = "pgstac"))]

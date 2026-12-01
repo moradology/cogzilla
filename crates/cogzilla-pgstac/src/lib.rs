@@ -96,6 +96,8 @@ pub enum PgStacError {
     ReadOnly,
     #[error("unexpected pgSTAC result: {0}")]
     Shape(String),
+    #[error("remote pgSTAC item forbidden from referencing local href {0:?}")]
+    ForbiddenLocalAsset(String),
 }
 
 impl PgStacError {
@@ -254,14 +256,12 @@ impl MosaicItem {
     }
 
     /// Reject local filesystem / `file://` asset hrefs when the item's `self` link is remote.
-    pub fn check_asset_href_remote_policy(&self, href: &str) -> Result<(), String> {
+    pub fn check_asset_href_remote_policy(&self, href: &str) -> Result<(), PgStacError> {
         if let Some(base) = self.self_href.as_deref()
             && is_remote_uri(base)
             && !is_remote_uri(href)
         {
-            return Err(format!(
-                "remote pgSTAC item forbidden from referencing local href {href:?}"
-            ));
+            return Err(PgStacError::ForbiddenLocalAsset(href.to_string()));
         }
         Ok(())
     }

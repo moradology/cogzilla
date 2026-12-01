@@ -262,8 +262,8 @@
 
         assert_eq!(checked_scale_tilesize(1, 512).unwrap(), 256);
         assert_eq!(checked_scale_tilesize(2, 512).unwrap(), 512);
-        assert!(checked_scale_tilesize(3, 512).unwrap_err().contains("exceeding maximum 512"));
-        assert!(checked_scale_tilesize(4, 512).unwrap_err().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(3, 512).unwrap_err().to_string().contains("exceeding maximum 512"));
+        assert!(checked_scale_tilesize(4, 512).unwrap_err().to_string().contains("exceeding maximum 512"));
         assert!(checked_scale_tilesize(0, 2048).is_err());
         assert!(checked_scale_tilesize(5, 2048).is_err());
     }

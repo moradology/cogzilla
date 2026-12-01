@@ -159,7 +159,7 @@ where
                 let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
                 render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
             }
-            Err(e) => Err(EngineError::BadRequest(e)),
+            Err(e) => Err(EngineError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };

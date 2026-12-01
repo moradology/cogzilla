@@ -35,6 +35,35 @@ pub use http::{handle_bytes_request, handle_request};
 pub use service::{Api, ApiBody};
 pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};
 
+/// Errors returned while booting a [`TileEngine`] from environment or CLI settings.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BootError {
+    /// Invalid pgSTAC database configuration or pool initialization failure.
+    #[cfg(feature = "pgstac")]
+    #[error("Invalid pgSTAC database settings: {0}")]
+    PgStac(#[from] cogzilla_pgstac::PgStacError),
+    /// Malformed mosaic specification (expected `name=/path/to/catalog.json`).
+    #[error("Invalid mosaic spec '{spec}', expected name=/path/to/catalog.json")]
+    InvalidMosaicSpec { spec: String },
+    /// Failed to load a STAC-GeoParquet mosaic catalog.
+    #[error("Failed to load GeoParquet mosaic catalog '{name}' ({path}): {source}")]
+    GeoparquetCatalog {
+        name: String,
+        path: String,
+        #[source]
+        source: cogzilla_tiler::deps::catalog::CatalogError,
+    },
+    /// Failed to load a JSON spatial mosaic catalog.
+    #[error("Failed to load mosaic catalog '{name}' ({path}): {source}")]
+    MosaicCatalog {
+        name: String,
+        path: String,
+        #[source]
+        source: cogzilla_tiler::deps::catalog::CatalogError,
+    },
+}
+
 /// Boot a [`TileEngine`] from `boot_cfg` (or [`Config::global()`] when `None`), attach pgSTAC
 /// from environment variables, and register any `name=path` mosaic catalogs (JSON or
 /// STAC-GeoParquet) from `mosaic_overrides` when non-empty, or `COGZILLA_MOSAIC` otherwise.
@@ -45,7 +74,7 @@ pub async fn boot_engine(
     boot_cfg: Option<EngineBootConfig>,
     mosaic_overrides: &[String],
     strict: bool,
-) -> Result<std::sync::Arc<TileEngine>, String> {
+) -> Result<std::sync::Arc<TileEngine>, BootError> {
     let cfg = Config::global();
     let boot = boot_cfg.unwrap_or_else(|| cfg.engine_boot_config());
     if boot.disk_cache_mb == 0
@@ -62,7 +91,7 @@ pub async fn boot_engine(
     match engine.attach_pgstac_from_env() {
         Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
         Ok(false) => {}
-        Err(e) if strict => return Err(format!("Invalid pgSTAC database settings: {e}")),
+        Err(e) if strict => return Err(e),
         Err(e) => tracing::warn!(error = %e, "invalid pgSTAC database settings; /searches disabled"),
     }
 
@@ -74,7 +103,7 @@ pub async fn boot_engine(
     for spec in mosaics {
         let Some((name, path)) = spec.split_once('=') else {
             if strict {
-                return Err(format!("Invalid mosaic spec '{spec}', expected name=/path/to/catalog.json"));
+                return Err(BootError::InvalidMosaicSpec { spec: spec.clone() });
             }
             tracing::warn!(spec = %spec, "ignoring invalid mosaic spec");
             continue;
@@ -93,7 +122,11 @@ pub async fn boot_engine(
                     tracing::info!(mosaic = name, scenes, "registered STAC-GeoParquet mosaic catalog");
                 }
                 Err(e) if strict => {
-                    return Err(format!("Failed to load GeoParquet mosaic catalog '{name}' ({path}): {e}"));
+                    return Err(BootError::GeoparquetCatalog {
+                        name: name.to_string(),
+                        path: path.to_string(),
+                        source: e,
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(mosaic = name, path, error = %e, "failed to load GeoParquet mosaic catalog");
@@ -107,7 +140,11 @@ pub async fn boot_engine(
                     tracing::info!(mosaic = name, scenes, "registered spatial mosaic catalog");
                 }
                 Err(e) if strict => {
-                    return Err(format!("Failed to load mosaic catalog '{name}' ({path}): {e}"));
+                    return Err(BootError::MosaicCatalog {
+                        name: name.to_string(),
+                        path: path.to_string(),
+                        source: e,
+                    });
                 }
                 Err(e) => {
                     tracing::warn!(mosaic = name, path, error = %e, "failed to load mosaic catalog");
@@ -128,10 +165,11 @@ mod tests {
         let err = boot_engine(None, &["missing_equals".to_string()], true)
             .await
             .expect_err("strict boot should reject invalid mosaic spec");
+        let msg = err.to_string();
         assert!(
-            !err.contains("--mosaic"),
-            "error should not assume CLI flag source: {err}"
+            !msg.contains("--mosaic"),
+            "error should not assume CLI flag source: {msg}"
         );
-        assert!(err.contains("missing_equals"), "unexpected error: {err}");
+        assert!(msg.contains("missing_equals"), "unexpected error: {msg}");
     }
 }

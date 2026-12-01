@@ -438,13 +438,13 @@ pub fn render_wmts_xml(
 }
 
 /// Build the pgSTAC search and metadata objects for `/collections/{id}`, matching titiler-pgstac.
-pub fn build_collection_search(
+pub fn build_collection_search<E: std::fmt::Display>(
     id: &str,
     collection: &Value,
     pairs: &[(String, String)],
     looks_like_datetime: impl Fn(&str) -> bool,
-    cql2_text_to_json: impl Fn(&str) -> Result<Value, String>,
-    cql2_json_to_json: impl Fn(&Value) -> Result<Value, String>,
+    cql2_text_to_json: impl Fn(&str) -> Result<Value, E>,
+    cql2_json_to_json: impl Fn(&Value) -> Result<Value, E>,
 ) -> Result<(Value, Value), super::query_params::ParamError> {
     use super::query_params::{ParamError, query_value};
     let mut search = serde_json::Map::new();

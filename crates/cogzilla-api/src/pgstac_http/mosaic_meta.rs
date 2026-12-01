@@ -304,7 +304,7 @@ pub fn resolve_asset_hrefs<'a>(
                 .map(|h| h.into_owned())
                 .ok_or_else(|| ParamError::NotFoundMsg(unknown_asset_message(name, item)))?;
             item.check_asset_href_remote_policy(&href)
-                .map_err(ParamError::Forbidden)?;
+                .map_err(|e| ParamError::Forbidden(e.to_string()))?;
             Ok(href)
         })
         .collect()

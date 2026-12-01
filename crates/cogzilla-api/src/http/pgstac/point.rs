@@ -11,17 +11,17 @@ use crate::http::query::{ParsedQuery, parse_bool};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
-pub(super) fn point_asset_math(doc: &mut Value, pairs: &[(String, String)]) -> Result<(), String> {
+pub(super) fn point_asset_math(
+    doc: &mut Value,
+    pairs: &[(String, String)],
+) -> Result<(), crate::engine::EngineError> {
     if !asset_math_asked(pairs) {
         return Ok(());
     }
     let Ok(specs) = parse_assets(pairs) else { return Ok(()) };
     let chosen = entry_selections(pairs);
     let as_band = query_value(pairs, "asset_as_band").and_then(parse_bool).unwrap_or(false);
-    apply_point_asset_math(doc, &specs, chosen, as_band).map_err(|e| match e {
-        crate::engine::EngineError::BadRequest(msg) => msg,
-        other => other.to_string(),
-    })
+    apply_point_asset_math(doc, &specs, chosen, as_band)
 }
 
 pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, raw_query: &str) {
