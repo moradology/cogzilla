@@ -2,10 +2,10 @@
 //! (`DatasetReader`) for tile, bbox, preview, map, point, and bounds queries, delegating
 //! COG analytics, STAC-item assembly, and DEM stats to `cogzilla-tiler`.
 
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use crate::http::{analytics, contours};
 use bytes::Bytes;
-use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho;
 use cogzilla_tiler::metadata::{build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate, build_tilejson_with_ortho};
 use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
@@ -34,10 +34,10 @@ use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, RenderPath, RenderPlan, TilerOutputFormat,
 };
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::deps::tms::GeoBox;
 
 
-fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>) -> CogReader<cogzilla_io::CogStore> {
+fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>) -> CogReader<cogzilla_tiler::deps::io::CogStore> {
     CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
 }
 
@@ -45,7 +45,7 @@ fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>) -> CogRead
 /// (including `NaN` on a COG with no declared nodata), keeping downstream fused/passthrough
 /// fast paths active.
 fn effective_nodata_override(
-    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
     nodata: Option<f64>,
 ) -> Option<f32> {
     let nd = nodata?;
@@ -59,12 +59,12 @@ fn effective_nodata_override(
     if all_match { None } else { Some(nd as f32) }
 }
 
-fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
+fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
     Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
 }
 
 async fn render_cogs_with_plan(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_io::OpenedCog>], geobox: &GeoBox, plan: &RenderPlan,
+    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], geobox: &GeoBox, plan: &RenderPlan,
 ) -> Result<Bytes, EngineError> {
     let out = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).render(geobox, plan).await?
@@ -76,7 +76,7 @@ async fn render_cogs_with_plan(
 }
 
 struct PreparedCogRender {
-    cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
+    cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>,
     render: PreparedRenderStyle,
     ortho: cogzilla_tiler::ortho::OrthoOptions,
 }
@@ -84,7 +84,7 @@ struct PreparedCogRender {
 impl PreparedCogRender {
     #[allow(clippy::too_many_arguments)]
     async fn render_bbox(
-        &self, engine: &TileEngine, pq: &ParsedQuery, bbox: [f64; 4], crs: cogzilla_proj::CrsModel,
+        &self, engine: &TileEngine, pq: &ParsedQuery, bbox: [f64; 4], crs: cogzilla_tiler::deps::proj::CrsModel,
         w: u32, h: u32, resample: ResampleMode,
     ) -> Result<Bytes, EngineError> {
         let geobox = GeoBox::from_bbox(bbox, crs, w, h)?;
@@ -262,7 +262,7 @@ async fn handle_cog_tileset(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, host: &str, forwarded_prefix: &str, tms: &str, raw_query: &str,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
-    let tms_def = cogzilla_tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let (bounds, minz, maxz) = if !pq.urls.is_empty()
         && let Some(cogs) = crate::engine::tolerate_asset_failure(open_query_urls(engine, &pq.urls, None).await)?
@@ -364,7 +364,7 @@ async fn render_cog_raster_tile(
     }
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
-    let tms_def = cogzilla_tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
     let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms} matrix"));
@@ -490,7 +490,7 @@ async fn handle_cog_wmts(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, host: &str, raw_query: &str, explicit_tms: Option<&str>,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
-    if let Some(tms) = explicit_tms && cogzilla_tms::lookup_tms(tms).is_none() {
+    if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() {
         return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
     }
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
@@ -501,7 +501,7 @@ async fn handle_cog_wmts(
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(host, "cog", tms, "Cloud Optimized GeoTIFF", bounds, minz, maxz, fmt, scale, &tile_q, raw_query, pq.use_epsg)
     } else {
-        let entries: Vec<(&str, u8, u8)> = cogzilla_tms::ALL_TMS.iter().filter_map(|t| {
+        let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::deps::tms::ALL_TMS.iter().filter_map(|t| {
             cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], t.id, &ortho).ok().map(|(dmin, dmax)| {
                 let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
                 (t.id, z0, z1)
@@ -575,11 +575,11 @@ async fn handle_cog_preview(
             (d, bbox, out_w, out_h, 4326)
         } else if (r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
             let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
-            let d = r.render_bbox(engine, pq, bbox, cogzilla_proj::CrsModel::Geographic, out_w, out_h, rs).await?;
+            let d = r.render_bbox(engine, pq, bbox, cogzilla_tiler::deps::proj::CrsModel::Geographic, out_w, out_h, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {
-                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(
+                EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other(
                     "expected CRS for georeferenced GeoTIFF render",
                 )))
             })?;
@@ -611,9 +611,9 @@ async fn handle_cog_bbox(
         let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) { bbox } else { reproject_wgs84_bounds(wgs_bbox, &dst_crs)? };
         (dst_crs, dst_bbox, dst_epsg)
     } else if pq.coord_crs_3857 {
-        (cogzilla_proj::CrsModel::Epsg3857, bbox, 3857u16)
+        (cogzilla_tiler::deps::proj::CrsModel::Epsg3857, bbox, 3857u16)
     } else {
-        (cogzilla_proj::CrsModel::Geographic, wgs_bbox, 4326u16)
+        (cogzilla_tiler::deps::proj::CrsModel::Geographic, wgs_bbox, 4326u16)
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, wgs_bbox, out_bbox, bbox_max, pq.width, pq.height, &r.ortho)
@@ -647,15 +647,15 @@ where
             else { reproject_wgs84_bounds(bbox, &dst_crs)? };
         (dst_crs, dst_bbox, dst_epsg)
     } else {
-        (cogzilla_proj::CrsModel::Geographic, bbox, 4326u16)
+        (cogzilla_tiler::deps::proj::CrsModel::Geographic, bbox, 4326u16)
     };
     let resample = resolve_resample(Some(engine), pq, Some(grid_cog), out_epsg);
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, bbox, out_bbox, effective_bbox_max_size(pq), pq.width, pq.height, &r.ortho)
     });
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
-    let data = if pq.shape_mask && matches!(dst_crs, cogzilla_proj::CrsModel::Geographic) {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+    let data = if pq.shape_mask && matches!(dst_crs, cogzilla_tiler::deps::proj::CrsModel::Geographic) {
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else if pq.shape_mask {
         cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
@@ -664,7 +664,7 @@ where
     Ok(finish_cog_render(pq, &r, data, out_w, out_h, out_bbox, out_epsg, cog_has_typed_retype, true, geo_meta))
 }
 
-fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_io::OpenedCog>]) -> Result<BandRequest, EngineError> {
+fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<BandRequest, EngineError> {
     let full = cogs[0].index.full_res();
     let mut style = build_render_style(pq, data_band_count(full), full.sample_type)?;
     if pq.unscale {

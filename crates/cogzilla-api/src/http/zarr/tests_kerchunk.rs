@@ -4,8 +4,8 @@
 use super::tests::{spawn_mock_http_server, zarr_get, zarr_req};
 use super::*;
 use crate::engine::TileEngine;
-use cogzilla_zarr::hdf5_fletcher32;
-use cogzilla_zarr::hierarchy::BoxFuture;
+use cogzilla_tiler::deps::zarr::hdf5_fletcher32;
+use cogzilla_tiler::deps::zarr::hierarchy::BoxFuture;
 use hyper::{Method, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ fn fletcher_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 fn fletcher_zlib(vals: &[f32]) -> Vec<u8> {
-    cogzilla_codec::compress_zlib(&fletcher_bytes(vals)).unwrap()
+    cogzilla_tiler::deps::codec::compress_zlib(&fletcher_bytes(vals)).unwrap()
 }
 
 fn lat_lon_32() -> (Vec<u8>, Vec<u8>) {
@@ -43,7 +43,7 @@ fn b64(data: &[u8]) -> String {
 
 #[tokio::test]
 async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_and_blocks_file_pivot() {
-    use cogzilla_zarr::{
+    use cogzilla_tiler::deps::zarr::{
         ArrayMeta, ChunkKeyEncoding, ChunkLocation, CodecSpec, Endianness,
         VirtualChunkResolver, VirtualZarrStore, ZarrError, ZarrStore, ZarrVersion, read_chunk_window,
     };
@@ -76,7 +76,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         }
     }
 
-    let io = Arc::new(cogzilla_io::CogStore::new(8 * 1024 * 1024));
+    let io = Arc::new(cogzilla_tiler::deps::io::CogStore::new(8 * 1024 * 1024));
     let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, Arc::clone(server_zarr_caches())).unwrap();
     let vstore = VirtualZarrStore::new(
         server_store,
@@ -85,7 +85,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
     );
     let meta = ArrayMeta {
         version: ZarrVersion::V2, shape: vec![2, 4], chunk_shape: vec![2, 2],
-        dtype: cogzilla_raster::SampleType::Float32, string_dtype: None, endianness: Endianness::Little,
+        dtype: cogzilla_tiler::deps::raster::SampleType::Float32, string_dtype: None, endianness: Endianness::Little,
         fill_value: None, codecs: vec![CodecSpec { name: "fletcher32".into(), configuration: Value::Null }],
         chunk_key: ChunkKeyEncoding::V2 { separator: '.' }, dimension_names: None,
         attributes: std::collections::BTreeMap::new(),
@@ -231,11 +231,11 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
             raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
             raw.extend_from_slice(v);
         }
-        wrap_v1(vals.len(), &raw, &cogzilla_codec::compress_zstd(&raw, 3).unwrap())
+        wrap_v1(vals.len(), &raw, &cogzilla_tiler::deps::codec::compress_zstd(&raw, 3).unwrap())
     }
     fn req_i64(vals: &[i64]) -> (Vec<u8>, usize, usize) {
         let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        wrap_v1(vals.len(), &raw, &cogzilla_codec::compress_zstd(&raw, 3).unwrap())
+        wrap_v1(vals.len(), &raw, &cogzilla_tiler::deps::codec::compress_zstd(&raw, 3).unwrap())
     }
 
     let mk_chunk = |r0: usize, c0: usize| {

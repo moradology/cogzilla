@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::stac::tile_helpers`].
 
 use bytes::Bytes;
-use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, item_stack_names};
@@ -58,7 +58,7 @@ pub(super) fn expand_stac_asset_bidx<A: StacAssetLike>(
     let original = pq.expr_raw.take();
     let options = stac_entry_options(pq, names);
     let band_counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
-    let sample_types: Vec<cogzilla_raster::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
+    let sample_types: Vec<cogzilla_tiler::deps::raster::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
     let plan = tile_helpers::expand_stac_asset_bidx_plan(
         names, &band_counts, &sample_types, &options, original, rewritten,
         pq.asset_as_band, pq.unscale, pq.bidx.is_empty(), read_names,
@@ -80,7 +80,7 @@ pub(super) fn stac_stats_band_math<A: StacAssetLike>(
     cogs: Vec<A>,
     rewritten_expr: Option<String>,
     on_stac: bool,
-) -> Result<(Vec<A>, Option<Vec<u16>>, Option<(Vec<(String, ExprProgram)>, Option<cogzilla_zonal::histogram::HistDtype>)>), EngineError> {
+) -> Result<(Vec<A>, Option<Vec<u16>>, Option<(Vec<(String, ExprProgram)>, Option<cogzilla_tiler::deps::zonal::histogram::HistDtype>)>), EngineError> {
     let options = stac_entry_options(pq, names);
     if rewritten_expr.is_none() && options.iter().all(|(own, _)| own.is_none()) {
         return Ok((cogs, None, None));
@@ -108,8 +108,8 @@ pub(super) fn stac_stats_band_math<A: StacAssetLike>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_stac_bbox_opt_with_ortho(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_io::OpenedCog>], slot_bands: Option<&[u16]>,
-    bbox: [f64; 4], dst_crs: &cogzilla_proj::CrsModel, native_preview: bool,
+    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], slot_bands: Option<&[u16]>,
+    bbox: [f64; 4], dst_crs: &cogzilla_tiler::deps::proj::CrsModel, native_preview: bool,
     out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, bands: &RenderStyle,
     resample: ResampleMode, fmt: OutputFormat, nodata: Option<f32>,
     custom_lut: Option<&CustomColormap>, cf: Option<&ColorFormula>,
@@ -118,7 +118,7 @@ pub(super) async fn render_stac_bbox_opt_with_ortho(
     tile_helpers::render_stac_bbox_opt_with_ortho(&engine.tiler, cogs, slot_bands, bbox, dst_crs, native_preview, out_w, out_h, poly_mask, bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho).await
 }
 
-pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_proj::CrsModel, u16)> {
+pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::deps::proj::CrsModel, u16)> {
     pq.dst_crs.clone().or_else(|| pq.coord_crs.clone().zip(pq.coord_crs_epsg))
 }
 

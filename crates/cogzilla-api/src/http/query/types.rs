@@ -1,6 +1,6 @@
 
-use cogzilla_kernel::{ColorFormula, ColormapName, ResampleMode};
-use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::engine::EngineError;
 use crate::http::parsing::percent_decode;
 #[derive(Clone, Debug, PartialEq)]
@@ -50,7 +50,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) asset_entries: Vec<AssetEntry>,
     pub(in crate::http) asset_bidx_by_name: Vec<(String, Vec<u16>)>,
     pub(in crate::http) asset_math_stages: Option<(Vec<Option<String>>, String)>,
-    pub(in crate::http) band_math_type: Option<cogzilla_raster::SampleType>,
+    pub(in crate::http) band_math_type: Option<cogzilla_tiler::deps::raster::SampleType>,
     pub(crate) expr_op_budget: usize,
     pub(in crate::http) asset_as_band: bool,
     pub(crate) bidx: Vec<u16>,
@@ -90,11 +90,11 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) buffer: f32,
     pub(in crate::http) alg_buffer: Option<f32>,
     pub(in crate::http) coord_crs_3857: bool,
-    pub(in crate::http) coord_crs: Option<cogzilla_proj::CrsModel>,
+    pub(in crate::http) coord_crs: Option<cogzilla_tiler::deps::proj::CrsModel>,
     pub(in crate::http) coord_crs_epsg: Option<u16>,
-    pub(in crate::http) dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
-    pub(in crate::http) bounds_crs: Option<(cogzilla_proj::CrsModel, u16)>,
-    pub(in crate::http) bbox_crs: Option<(cogzilla_proj::CrsModel, u16)>,
+    pub(in crate::http) dst_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+    pub(in crate::http) bounds_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+    pub(in crate::http) bbox_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
     pub(in crate::http) bbox_param: Option<[f64; 4]>,
     pub(in crate::http) format_param: Option<String>,
     pub(in crate::http) minzoom: Option<u8>,
@@ -108,8 +108,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) z_factor: f32,
     pub(in crate::http) blend_intensity: f32,
     pub(in crate::http) multidirectional: bool,
-    pub(in crate::http) curvature_kind: cogzilla_raster::CurvatureKind,
-    pub(in crate::http) openness_kind: cogzilla_raster::OpennessKind,
+    pub(in crate::http) curvature_kind: cogzilla_tiler::deps::raster::CurvatureKind,
+    pub(in crate::http) openness_kind: cogzilla_tiler::deps::raster::OpennessKind,
     pub(in crate::http) radius: Option<u8>,
     pub(in crate::http) tpi_radius_m: Option<f32>,
     pub(in crate::http) dem_normalize: bool,
@@ -131,7 +131,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) speckle_window: u8,
     pub(in crate::http) speckle_looks: f32,
     pub(in crate::http) speckle_to_db: bool,
-    pub(in crate::http) complex_mode: Option<cogzilla_raster::ComplexMode>,
+    pub(in crate::http) complex_mode: Option<cogzilla_tiler::deps::raster::ComplexMode>,
     pub(in crate::http) complex_mode_error: Option<String>,
     pub(in crate::http) contour_increment_f64: Option<f64>,
     pub(in crate::http) contour_minz_f64: Option<f64>,
@@ -167,8 +167,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) pixel_selection_c: Option<Selection>,
     pub(in crate::http) pixel_selection_d: Option<Selection>,
     pub(in crate::http) datetimes: Vec<String>,
-    pub(crate) tiff_compression: cogzilla_tiff::Compression,
-    pub(crate) tiff_predictor: Option<cogzilla_tiff::Predictor>,
+    pub(crate) tiff_compression: cogzilla_tiler::deps::tiff::Compression,
+    pub(crate) tiff_predictor: Option<cogzilla_tiler::deps::tiff::Predictor>,
     pub(crate) tiff_tiled: bool,
     pub(crate) tiff_tile_size: Option<u32>,
     pub(crate) tiff_overviews: bool,
@@ -268,13 +268,13 @@ impl ParsedQuery {
     }
 
     #[inline]
-    pub(crate) fn geotiff_write_options(&self) -> cogzilla_tiff::geotiff::GeoTiffWriteOptions {
-        cogzilla_tiff::geotiff::GeoTiffWriteOptions {
+    pub(crate) fn geotiff_write_options(&self) -> cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions {
+        cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions {
             compression: self.tiff_compression,
             predictor: self.tiff_predictor,
             tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
             overviews: self.tiff_overviews,
-            ..cogzilla_tiff::geotiff::GeoTiffWriteOptions::default()
+            ..cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default()
         }
     }
 
@@ -421,7 +421,7 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
         && parts.iter().all(|p| is_open(p) || looks_like_rfc3339_datetime(p))
 }
 
-pub(crate) use cogzilla_catalog::cql2::looks_like_rfc3339_datetime;
+pub(crate) use cogzilla_tiler::deps::catalog::cql2::looks_like_rfc3339_datetime;
 
 pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
     match raw {

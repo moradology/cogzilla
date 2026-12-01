@@ -5,7 +5,7 @@ use crate::stac::ResolvedAssets;
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
 use crate::http::format::widest_sample_type;
@@ -83,7 +83,7 @@ pub(super) async fn handle_get_statistics(
         let (out_w, out_h) = preview_scaled_dims(w, h, pq.max_size, pq.width, pq.height);
         let mut stats_opts = build_stats_options(&pq, false)?;
         if expr_hist.is_some() { stats_opts.hist_dtype = expr_hist; }
-        let val = eval_compiled_expr_stats_native(&engine.tiler, &assets, slot_bands.as_deref(), compiled, bbox, &cogzilla_proj::CrsModel::Geographic, true, out_w, out_h, pq.resample, pq.nodata.map(|v| v as f32), pq.unscale, &stats_opts, |b| apply_unscale_cogs(b, &assets, slot_bands.as_deref())).await?;
+        let val = eval_compiled_expr_stats_native(&engine.tiler, &assets, slot_bands.as_deref(), compiled, bbox, &cogzilla_tiler::deps::proj::CrsModel::Geographic, true, out_w, out_h, pq.resample, pq.nodata.map(|v| v as f32), pq.unscale, &stats_opts, |b| apply_unscale_cogs(b, &assets, slot_bands.as_deref())).await?;
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }
 
@@ -99,7 +99,7 @@ async fn handle_get_statistics_multi_epoch(
     if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
         let raw = resolve_stac_epochs_raw(engine, stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
         let plan = raw.plan.ok_or_else(|| {
-            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
         })?;
         let entry_opts: Vec<_> = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
         let ordered = fanout_per_asset_stats_native(&engine.tiler, raw.resolved.as_polymorphic(), &entry_opts, &build_stats_options(&pq_stac, false)?, pq_stac.max_size, None, false, pq_stac.unscale, pq_stac.nodata, None, false).await?;

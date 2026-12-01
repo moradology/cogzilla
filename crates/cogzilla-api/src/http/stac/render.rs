@@ -4,7 +4,7 @@
 use crate::http::stac::helpers::{build_resolved_style_for_assets, check_epochs_intersect_wgs84, compute_epochs_wgs84_bounds, primary_query_dims_with_ortho, primary_resample, render_stac_with_plan, resolve_stac_epochs_for_render, target_grid_asset};
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
-use cogzilla_kernel::ResampleMode;
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::aspect_preserving_dims;
 use crate::http::format::widest_sample_type;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::deps::tms::GeoBox;
 
 
 async fn prepare_render_style(
@@ -41,7 +41,7 @@ async fn prepare_render_style(
 async fn render_and_finalize(
     engine: &TileEngine, item: &Arc<StacItem>, names: Vec<String>, assets: &[StacRasterAsset],
     slot_bands: Option<&[u16]>, render_bbox: [f64; 4], out_bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel, native_preview: bool, out_w: u32, out_h: u32,
+    dst_crs: &cogzilla_tiler::deps::proj::CrsModel, native_preview: bool, out_w: u32, out_h: u32,
     mask: Option<&PolygonMask>, resample: ResampleMode, style: &PreparedRenderStyle,
     pq: &ParsedQuery, ortho: &cogzilla_tiler::ortho::OrthoOptions, out_epsg: u16,
     stac_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
@@ -68,7 +68,7 @@ pub(super) async fn handle_map(
 ) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, stac_prefix, true).await?;
-    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
+    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::deps::proj::CrsModel::Geographic, 4326));
     let out_bbox = if let Some(raw_bbox) = pq.bbox_param {
         let raw_bbox = resolve_input_bbox(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
         let wb = bbox_to_wgs84(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
@@ -151,7 +151,7 @@ where
     let grid_asset = target_grid_asset(&r.assets, &style.style);
     let (dst_crs, out_bbox, out_epsg) = match resolve_bbox_dst_crs(&pq) {
         Some((c, e)) => (c.clone(), reproject_wgs84_bounds(bbox, &c)?, e),
-        None => (cogzilla_proj::CrsModel::Geographic, bbox, 4326u16),
+        None => (cogzilla_tiler::deps::proj::CrsModel::Geographic, bbox, 4326u16),
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &dst_crs, bbox, out_bbox, effective_bbox_max_size(&pq), pq.width, pq.height, &ortho));
     render_and_finalize(engine, &r.items[0], r.names, &r.assets, r.slot_bands.as_deref(), out_bbox, out_bbox, &dst_crs, false, out_w, out_h, pq.shape_mask.then_some(&mask), primary_resample(engine, &pq, grid_asset, out_epsg), &style, &pq, &ortho, out_epsg, stac_has_typed_retype, geo_meta).await

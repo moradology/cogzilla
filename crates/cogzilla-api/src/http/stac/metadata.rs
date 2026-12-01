@@ -58,7 +58,7 @@ pub(super) async fn handle_tiles_list(engine: &TileEngine, stac_source: &StacSou
 }
 
 pub(super) async fn handle_tileset(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery, host: &str, forwarded_prefix: &str, tms: &str, raw_query: &str) -> Result<(Bytes, &'static str), EngineError> {
-    let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let bounds = load_optional_bounds(engine, stac_source, pq).await?;
     Ok((Bytes::from(build_ogc_tileset_json(host, forwarded_prefix, "stac", tms_def, raw_query, bounds, pq.minzoom, pq.maxzoom).to_string()), "application/json"))
 }
@@ -70,7 +70,7 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
     let mut tj = match &assets[0] {
         StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
         StacRasterAsset::Zarr(z) => {
-            let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
             build_zarr_tilejson(&raw.items[0].id, host, stac_prefix, tms, raw_query, minz, maxz, z.wgs84_bounds)
         }
@@ -108,7 +108,7 @@ pub(super) async fn handle_renders(engine: &TileEngine, stac_source: StacSource,
 
 pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery, host: &str, explicit_tms: Option<&str>, raw_query: &str) -> Result<(Bytes, &'static str), EngineError> {
     let ortho = pq.ortho_options();
-    if let Some(tms) = explicit_tms && cogzilla_tms::lookup_tms(tms).is_none() {
+    if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() {
         return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
     }
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), None, false).await?;
@@ -117,7 +117,7 @@ pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, p
     let bounds = compute_epochs_wgs84_bounds(engine, &raw.items, Some((&assets, &raw.slot_epochs, &raw.referenced_epochs, raw.footprint_mode)), pq).await?;
     let (item_id, fmt, scale, tile_q) = (combined_item_id(&raw.items), pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
     let xml = if let Some(tms) = explicit_tms {
-        let (dmin, dmax) = cogzilla_tms::lookup_tms(tms).or_else(|| cogzilla_tms::lookup_tms("WebMercatorQuad"))
+        let (dmin, dmax) = cogzilla_tiler::deps::tms::lookup_tms(tms).or_else(|| cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad"))
             .map(|t| assets[0].zoom_range(&engine.tiler, t, &ortho)).transpose()?.unwrap_or((0, 24));
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(host, "stac", tms, &item_id, bounds, minz, maxz, fmt, scale, &tile_q, raw_query, pq.use_epsg)

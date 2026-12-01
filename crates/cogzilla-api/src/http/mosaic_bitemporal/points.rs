@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::catalog::SceneCatalog;
+use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
 use cogzilla_tiler::mosaic::bitemporal_points::{
     discretize_temporal_profile_native, query_temporal_mosaic_point_native,
     sample_temporal_mosaic_matrix_native,
@@ -17,7 +17,7 @@ use super::super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
     parse_points_body,
 };
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use crate::http::geo::coord_to_lonlat;
 use crate::http::parsing::parse_point_coord;
 use crate::http::query::ParsedQuery;

@@ -1,4 +1,4 @@
-use cogzilla_kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{decode_non_empty, push_sel_spec};
@@ -24,7 +24,7 @@ pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, String
     Ok(sz)
 }
 
-fn set_crs(dst: &mut Option<(cogzilla_proj::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
+fn set_crs(dst: &mut Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_coord_crs_with_epsg(&percent_decode(v)) {
         Ok(pair) => *dst = Some(pair),
         Err(msg) => bad(&msg),
@@ -130,7 +130,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         },
         "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
             Ok((crs, epsg)) => {
-                pq.coord_crs_3857 = matches!(crs, cogzilla_proj::CrsModel::Epsg3857);
+                pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::deps::proj::CrsModel::Epsg3857);
                 pq.coord_crs = Some(crs);
                 pq.coord_crs_epsg = Some(epsg);
             }
@@ -322,16 +322,16 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             _ => bad("expected positive integer scan_limit"),
         },
         "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "none" => pq.tiff_compression = cogzilla_tiff::Compression::None,
-            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiff::Compression::Deflate,
-            "zstd" => pq.tiff_compression = cogzilla_tiff::Compression::Zstd,
+            "none" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::None,
+            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::Deflate,
+            "zstd" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::Zstd,
             _ => bad("expected none, deflate, or zstd"),
         },
         "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
             "auto" => pq.tiff_predictor = None,
-            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::None),
-            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::HorizontalInt),
-            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiff::Predictor::FloatingPoint),
+            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::None),
+            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::HorizontalInt),
+            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::FloatingPoint),
             _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
         },
         "tiff_tile_size" => match parse_u32_like(v) {

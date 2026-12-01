@@ -3,11 +3,11 @@
 
 use crate::http::stac::helpers::{render_stac_with_plan, resolve_stac_epochs_for_render};
 use crate::stac::StacRasterAsset;
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use crate::http::{contours, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
-use cogzilla_kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output, geotiff_stage_options, stac_tile_in_its_type};
@@ -22,7 +22,7 @@ use crate::stac::StacSource;
 use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::{check_stac_tile_bounds_native, collect_cached_stac_urls};
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::deps::tms::GeoBox;
 
 
 #[allow(clippy::too_many_arguments)]
@@ -84,7 +84,7 @@ pub(super) async fn handle_tile(
                 ).await?;
                 let grid_cog = target_grid_cog(&cogs, &tr.style);
                 if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tms::lookup_tms(tms).map_or(3857, |d| d.epsg));
+                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tiler::deps::tms::lookup_tms(tms).map_or(3857, |d| d.epsg));
                 }
                 (tr, ct, etag)
             } else {
@@ -104,7 +104,7 @@ pub(super) async fn handle_tile(
             else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = OutputFormat::RawF32; }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
-            let tms_def = cogzilla_tms::lookup_tms(tms)
+            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
             let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms} matrix"));

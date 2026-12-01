@@ -1,7 +1,7 @@
 //! Pure query/path/extension/TileJSON parsers and route query validator
 //! shared across HTTP, Lambda, and WASM frontends.
 
-use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 
 use cogzilla_tiler::TilerError;
 
@@ -20,7 +20,7 @@ pub fn query_key(k: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
-    cogzilla_raster::text::percent_decode_lossy(input, plus_as_space)
+    cogzilla_tiler::deps::raster::text::percent_decode_lossy(input, plus_as_space)
 }
 
 /// Parse an unsigned integer string, also accepting integer-valued decimal strings such as
@@ -266,7 +266,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
             }
         };
         if let Some(tms) = tms
-            && cogzilla_tms::lookup_tms(tms).is_none()
+            && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none()
         {
             return Err(format!(
                 "tile matrix set '{tms}' is not supported (see /tileMatrixSets)"
@@ -437,7 +437,7 @@ pub fn apply_tilejson_overrides(
     tms: &str,
     raw_query: &str,
 ) {
-    let origin = cogzilla_tms::normalize_http_origin(host);
+    let origin = cogzilla_tiler::deps::tms::normalize_http_origin(host);
     let filtered_query: String = raw_query
         .split('&')
         .filter(|pair| {
@@ -480,7 +480,7 @@ pub fn apply_tilejson_overrides(
 pub fn apply_info_bounds_crs(
     info: &mut serde_json::Value,
     wgs84_bounds: [f64; 4],
-    bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>,
+    bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>,
 ) -> Result<(), TilerError> {
     if let Some((dst_crs, dst_epsg)) = bounds_crs {
         let proj_bounds = cogzilla_tiler::geo::reproject_wgs84_bounds(wgs84_bounds, dst_crs)?;

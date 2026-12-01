@@ -1,6 +1,6 @@
 use bytes::Bytes;
-use cogzilla_kernel::{CustomColormap, OutputFormat};
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat};
+use cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
 use crate::http::query::ParsedQuery;
@@ -23,7 +23,7 @@ pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<Array
     tiler_ar::build_array_asked(pq, last, pq.assets.clone(), pq.expr_raw.clone(), pq.return_mask, pq.asset_math_stages.clone(), pq.nodata, pq.format_param.as_deref())
 }
 
-pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &[u8]) -> Option<Bytes> {
+pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::deps::io::OpenedCog>, data: &[u8]) -> Option<Bytes> {
     let spec = tiler_ar::ShownPaintSpec {
         return_mask: pq.return_mask, colormap: pq.colormap, has_expr: pq.expr_raw.is_some() || !pq.asset_exprs.is_empty(),
         has_rescale: !pq.rescale.is_empty(), rescale_ranges: pq.numeric_rescales().unwrap_or_default(), color_formula: pq.color_formula.as_deref(),
@@ -34,7 +34,7 @@ pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCo
     })
 }
 
-async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzilla_io::OpenedCog>], slot_bands: Option<&[u16]>) -> ArrayAsked {
+async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], slot_bands: Option<&[u16]>) -> ArrayAsked {
     let ArrayAsked::Shown(mut pq) = asked else { return asked; };
     if pq.has_percentile_rescale() && !cogs.is_empty() {
         let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
@@ -72,7 +72,7 @@ pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Opt
     };
     apply_asked(asked, &assets, rw.as_deref(), data)
 }
-pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], sel: cogzilla_kernel::pixel_selection::Selection, data: Bytes) -> Bytes {
+pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], sel: cogzilla_tiler::deps::kernel::pixel_selection::Selection, data: Bytes) -> Bytes {
     tiler_ar::apply_mosaic_array_asked(asked, urls, sel, data, |cap| async move {
         let mut cogs = Vec::with_capacity(cap);
         for u in urls.iter().take(cap) { if let Ok(c) = engine.store.open_uri(u).await { cogs.push(c); } }

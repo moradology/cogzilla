@@ -15,7 +15,7 @@ pub fn format_redacted_asset_header(items: &[String]) -> Option<String> {
     Some(
         items
             .iter()
-            .map(|u| cogzilla_io::redact_http_url(u))
+            .map(|u| cogzilla_tiler::deps::io::redact_http_url(u))
             .collect::<Vec<_>>()
             .join(","),
     )

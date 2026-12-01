@@ -5,7 +5,7 @@
 //! query/header parsing, ETag caching, and response encoding.
 
 use bytes::Bytes;
-use cogzilla_kernel::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
+use cogzilla_tiler::deps::kernel::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use cogzilla_tiler::TilerError;
 use hyper::StatusCode;
 
@@ -74,7 +74,7 @@ pub(super) use self::routes::handle;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_io::IoError;
+    use cogzilla_tiler::deps::io::IoError;
     use hyper::header::VARY;
 
     #[test]
@@ -132,14 +132,14 @@ mod tests {
                 false,
             ),
             (
-                cogzilla_tiler::pmtiles::map_codec_err(cogzilla_codec::CodecError::Unsupported(
+                cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::deps::codec::CodecError::Unsupported(
                     "jxl".into(),
                 )),
                 StatusCode::NOT_IMPLEMENTED,
                 true,
             ),
             (
-                cogzilla_tiler::pmtiles::map_codec_err(cogzilla_codec::CodecError::Deflate(
+                cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::deps::codec::CodecError::Deflate(
                     "corrupt stream".into(),
                 )),
                 StatusCode::BAD_GATEWAY,

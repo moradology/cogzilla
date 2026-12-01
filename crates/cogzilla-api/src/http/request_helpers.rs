@@ -1,9 +1,9 @@
 
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
-use cogzilla_catalog::catalog::MosaicJsonCatalog;
-use cogzilla_kernel::CustomColormap;
-use cogzilla_proj::tile_bounds_3857;
+use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+use cogzilla_tiler::deps::kernel::CustomColormap;
+use cogzilla_tiler::deps::proj::tile_bounds_3857;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::{Resp, RespBody};
@@ -22,7 +22,7 @@ pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32
 
 pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
-    cog: Option<&cogzilla_io::OpenedCog>,
+    cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
     if let Some(ref j) = pq.custom_colormap_json {
@@ -41,7 +41,7 @@ pub(super) fn resolve_custom_lut_opt(
 
 pub(super) fn resolve_custom_lut(
     pq: &ParsedQuery,
-    cog: &cogzilla_io::OpenedCog,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
     resolve_custom_lut_opt(pq, Some(cog), bands)
@@ -49,7 +49,7 @@ pub(super) fn resolve_custom_lut(
 
 pub(super) fn has_embedded_palette(
     pq: &ParsedQuery,
-    cog: &cogzilla_io::OpenedCog,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
     bands: &RenderStyle,
 ) -> bool {
     pq.custom_colormap_json.is_none()
@@ -109,10 +109,10 @@ fn mosaicjson_cache_meta() -> &'static dashmap::DashMap<String, MosaicJsonCacheM
 }
 
 fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
-    if cogzilla_io::is_remote_uri(uri) {
+    if cogzilla_tiler::deps::io::is_remote_uri(uri) {
         return None;
     }
-    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+    let path = match cogzilla_tiler::deps::io::strip_file_uri_prefix(uri) {
         Ok(Some(p)) => p,
         Ok(None) => uri,
         Err(()) => return None,
@@ -149,7 +149,7 @@ pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
-    cogzilla_io::check_uri_allowed(uri)?;
+    cogzilla_tiler::deps::io::check_uri_allowed(uri)?;
     let meta_map = mosaicjson_cache_meta();
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
         let fresh = meta_map.get(uri).is_some_and(|meta| match meta.validator {
@@ -167,7 +167,7 @@ pub(super) async fn load_mosaicjson(
     let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        decoded_buf = cogzilla_codec::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
+        decoded_buf = cogzilla_tiler::deps::codec::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
             .map_err(|e| EngineError::BadRequest(format!("invalid gzipped MosaicJSON: {e}")))?;
         &decoded_buf
     } else {
@@ -177,7 +177,7 @@ pub(super) async fn load_mosaicjson(
     let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
         .map_err(EngineError::BadRequest)?;
     cat.validate_for_parent_uri(uri).map_err(|e| match e {
-        cogzilla_catalog::CatalogError::Io(io) => EngineError::Io(io),
+        cogzilla_tiler::deps::catalog::CatalogError::Io(io) => EngineError::Io(io),
         other => EngineError::BadRequest(other.to_string()),
     })?;
     let cat = Arc::new(cat);
@@ -219,7 +219,7 @@ fn is_null_geometry_feature(feat: &serde_json::Value) -> bool {
 
 pub(super) fn parse_feature_mask_or_null(
     feat: &serde_json::Value,
-    coord_crs: Option<&cogzilla_proj::CrsModel>,
+    coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
 ) -> Result<(PolygonMask, [f64; 4]), EngineError> {
     if is_null_geometry_feature(feat) {
         return Ok((PolygonMask::empty(), [0.0; 4]));
@@ -253,7 +253,7 @@ pub(super) fn fc_worker_count(n: usize) -> usize {
 
 pub(super) async fn run_feature_collection_stats<T, F, Fut>(
     geojson: &mut serde_json::Value,
-    fc_crs: Option<&cogzilla_proj::CrsModel>,
+    fc_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
     compute: F,
 ) -> Result<Vec<T>, EngineError>
 where
@@ -365,7 +365,7 @@ where
 pub(super) async fn open_first_mosaic_cog(
     engine: &TileEngine,
     urls: &[String],
-) -> Result<Arc<cogzilla_io::OpenedCog>, EngineError> {
+) -> Result<Arc<cogzilla_tiler::deps::io::OpenedCog>, EngineError> {
     let mut last_err: Option<EngineError> = None;
     for u in urls.iter().take(16) {
         match engine.store.open_uri(u).await {
@@ -381,7 +381,7 @@ pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],
     nodata: Option<f64>,
-) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
     if urls.is_empty() {
         return Err(EngineError::BadRequest("missing ?url=... query parameter".to_string()));
     }
@@ -395,12 +395,12 @@ pub(super) async fn open_query_urls(
     let mut js = tokio::task::JoinSet::new();
     for (idx, u) in urls.iter().enumerate() {
         let (store, url) = (engine.store.clone(), u.clone());
-        js.spawn(async move { Ok::<_, cogzilla_io::IoError>((idx, store.open_uri(&url).await?)) });
+        js.spawn(async move { Ok::<_, cogzilla_tiler::deps::io::IoError>((idx, store.open_uri(&url).await?)) });
     }
-    let mut slots: Vec<Option<Arc<cogzilla_io::OpenedCog>>> = vec![None; urls.len()];
+    let mut slots: Vec<Option<Arc<cogzilla_tiler::deps::io::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
         let (idx, cog) = res.map_err(|e| {
-            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
+            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
         })??;
         slots[idx] = Some(cog);
     }
@@ -408,7 +408,7 @@ pub(super) async fn open_query_urls(
         .into_iter()
         .map(|s| {
             let cog = s.ok_or_else(|| {
-                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("missing opened COG slot")))
+                EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("missing opened COG slot")))
             })?;
             Ok(engine.store.with_nodata(&cog, nodata))
         })

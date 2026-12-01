@@ -2,8 +2,8 @@
 
 use crate::http::paint;
 use bytes::Bytes;
-use cogzilla_kernel::CustomColormap;
-use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_tiler::deps::kernel::CustomColormap;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
@@ -35,15 +35,15 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic:
 pub(super) fn catalog_query_from_pq(
     pq: &ParsedQuery,
     bbox_3857: [f64; 4],
-    grid: Option<cogzilla_catalog::coverage::SampleGrid>,
-) -> cogzilla_catalog::catalog::CatalogQuery {
+    grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>,
+) -> cogzilla_tiler::deps::catalog::catalog::CatalogQuery {
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }
 
-pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_catalog::geoparquet::GeoparquetOptions {
+pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
     let (pq, mut opts) = (
         super::query::parse_query(Some(raw_query)),
-        cogzilla_catalog::geoparquet::GeoparquetOptions::default(),
+        cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
     );
     if !pq.assets.is_empty() {
         opts.assets = pq.assets;
@@ -76,7 +76,7 @@ pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<ParsedQuery, EngineE
     Ok(out)
 }
 
-pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
     render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await
 }
 
@@ -107,7 +107,7 @@ pub(super) fn paint_selected(
         return Ok(rgba);
     }
     if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
-        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(min, max);
+        let inv = 255.0 / cogzilla_tiler::deps::kernel::safe_rescale_denom(min, max);
         let mut rgba = vec![0u8; pixels * 4];
         for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
             if v.is_finite() { px.copy_from_slice(&custom.lookup(*v, min, inv)); }

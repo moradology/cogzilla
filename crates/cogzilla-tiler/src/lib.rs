@@ -149,6 +149,26 @@ pub(crate) mod gpu {
     pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
 }
 
+/// Internal lower-crate re-exports for `cogzilla-api` so HTTP/frontend crates depend only on
+/// `cogzilla-tiler` rather than reaching around the tiler facade (issue `#1013`).
+#[cfg(feature = "server-compat")]
+#[doc(hidden)]
+pub mod deps {
+    pub use cogzilla_catalog as catalog;
+    pub use cogzilla_codec as codec;
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub use cogzilla_gpu as gpu;
+    pub use cogzilla_io as io;
+    pub use cogzilla_kernel as kernel;
+    pub use cogzilla_pmtiles as pmtiles;
+    pub use cogzilla_proj as proj;
+    pub use cogzilla_raster as raster;
+    pub use cogzilla_tiff as tiff;
+    pub use cogzilla_tms as tms;
+    pub use cogzilla_zarr as zarr;
+    pub use cogzilla_zonal as zonal;
+}
+
 pub use bytes::Bytes;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,

@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_proj::CrsModel;
+use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::DatasetReader;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, resolve_zarr_feature_bounds, resolve_zarr_profile_target,
     wrap_feature_statistics,
 };
-use cogzilla_zarr::ZarrError;
+use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};
@@ -134,7 +134,7 @@ pub(super) async fn handle_statistics(
 }
 
 pub(super) async fn handle_post_points(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
@@ -160,7 +160,7 @@ pub(super) async fn handle_post_points(
 }
 
 pub(super) async fn handle_post_profile(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     raw_query: &str,
     body: Bytes,

@@ -3,7 +3,7 @@
 use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_poly};
 use crate::stac::{EpochFootprintMode, StacRasterAsset};
 use bytes::Bytes;
-use cogzilla_kernel::ExprProgram;
+use cogzilla_tiler::deps::kernel::ExprProgram;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
 use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
@@ -23,13 +23,13 @@ use cogzilla_tiler::stac::tile_helpers::union_assets_wgs84_bounds;
 
 struct PostStatsState {
     pq: ParsedQuery, items: Vec<Arc<StacItem>>, names: Vec<String>, assets: Vec<StacRasterAsset>,
-    cogs_opt: Option<Vec<Arc<cogzilla_io::OpenedCog>>>, post_slots: Option<Vec<u16>>,
+    cogs_opt: Option<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>>, post_slots: Option<Vec<u16>>,
     slot_epochs: Vec<usize>, referenced_epochs: Vec<usize>, footprint_mode: EpochFootprintMode,
-    post_expr_progs: Option<Vec<(String, ExprProgram)>>, post_hist: Option<cogzilla_zonal::HistDtype>,
+    post_expr_progs: Option<Vec<(String, ExprProgram)>>, post_hist: Option<cogzilla_tiler::deps::zonal::HistDtype>,
     is_dem_alg: bool, dem_slots: Option<Vec<u16>>, entry_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
 }
 
-fn cogs_if_all_cog(assets: &[StacRasterAsset]) -> Option<Vec<Arc<cogzilla_io::OpenedCog>>> {
+fn cogs_if_all_cog(assets: &[StacRasterAsset]) -> Option<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>> {
     assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)))
         .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
 }
@@ -48,7 +48,7 @@ async fn prepare_post_stats(
         if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
             let raw = resolve_stac_epochs_raw(engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
             let plan = raw.plan.ok_or_else(|| {
-                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+                EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
             })?;
             let entry_opts = plan.selections.iter().map(|s| (s.own_expr.clone(), s.explicit_bidx.clone())).collect();
             let assets = raw.resolved.as_polymorphic();

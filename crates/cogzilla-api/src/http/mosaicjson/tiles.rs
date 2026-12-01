@@ -6,9 +6,9 @@ use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84};
 use crate::http::statistics::dispatch_geojson_stats;
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::proj::TileCoord;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, attach_x_assets, finalize_image_output, mosaic_array_in_its_type};
@@ -30,7 +30,7 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 use cogzilla_tiler::mosaic::render_ops::{compute_mosaic_empty_mask_stats, freshen_mosaic_tile_urls};
 use cogzilla_tiler::{RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::deps::tms::GeoBox;
 
 
 fn empty_default_bands(pq: &ParsedQuery) -> u16 {
@@ -45,7 +45,7 @@ fn handle_empty_mosaic_tile(
 ) -> Result<(Bytes, &'static str), EngineError> {
     if !empty_as_200 { return Err(empty_mosaic_tile_error(mosaic, tms, tile.z, tile.x, tile.y, tile_wgs)); }
     if auto_fmt {
-        let raw = cogzilla_kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3);
+        let raw = cogzilla_tiler::deps::kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3);
         return Ok(encode_auto_image(out_dim as usize, out_dim as usize, &raw, pq.jpeg_quality, pq.return_mask));
     }
     let b = empty_mosaic_tile_bytes(fmt, out_dim, default_raw_band_count(bands, pq.pixel_selection), pq.return_mask);
@@ -91,12 +91,12 @@ pub(super) async fn render_mosaic_endpoint_tile(
         let query_ts = match sc { Some(s) if (1..=4).contains(&s) => s * 256, _ => pq.tile_size };
 
         if tms != "WebMercatorQuad" {
-            let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let tb = tms_def.tile_bounds(z, x, y, pq.buffer, query_ts).ok_or_else(|| EngineError::NotFound(format!("tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'")))?;
             let dst_crs = tms_def.crs_model()?;
             let wgs = bbox_to_wgs84(tb, Some(&dst_crs))?;
             let (_, scenes) = query_scenes_wgs84(&mosaic, wgs, pq, None).await?;
-            let (mut treq, ct) = build_tile_request_for_tms(Some(engine), tile, sc, ext, pq, empty_default_bands(pq), cogzilla_raster::SampleType::Uint8, tms, None, true)?;
+            let (mut treq, ct) = build_tile_request_for_tms(Some(engine), tile, sc, ext, pq, empty_default_bands(pq), cogzilla_tiler::deps::raster::SampleType::Uint8, tms, None, true)?;
             validate_mosaic_tile_params(pq, treq.tile_size)?;
             let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
             if auto_fmt { treq.format = OutputFormat::RawRgba; }
@@ -116,9 +116,9 @@ pub(super) async fn render_mosaic_endpoint_tile(
 
         let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
         let out_dim = (query_ts as f32 + 2.0 * pq.buffer).round() as u32;
-        let (_, scenes) = query_scenes_3857(&mosaic, buf_bbox, pq, cogzilla_catalog::coverage::SampleGrid::for_image(out_dim, out_dim, true)).await?;
+        let (_, scenes) = query_scenes_3857(&mosaic, buf_bbox, pq, cogzilla_tiler::deps::catalog::coverage::SampleGrid::for_image(out_dim, out_dim, true)).await?;
         if scenes.is_empty() {
-            let (treq, ct) = build_tile_request(Some(engine), tile, sc, ext, pq, empty_default_bands(pq), cogzilla_raster::SampleType::Uint8, false, None)?;
+            let (treq, ct) = build_tile_request(Some(engine), tile, sc, ext, pq, empty_default_bands(pq), cogzilla_tiler::deps::raster::SampleType::Uint8, false, None)?;
             validate_mosaic_tile_params(pq, treq.tile_size)?;
             let tile_wgs = cogzilla_tiler::stac::route_ops::mercator_bbox_to_wgs84(buf_bbox);
             let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
@@ -150,7 +150,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             && (!first_has_colormap || pq.colormap_explicit)
             && pq.custom_colormap_json.is_none()
             && pq.buffer == 0.0
-            && let Some(wm) = cogzilla_tms::lookup_tms("WebMercatorQuad")
+            && let Some(wm) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
             && let Ok(geobox) = GeoBox::from_tms_tile(wm, z, x, y, Some(ts))
         {
             let reader = mosaic_reader(engine, &mosaic, pq);

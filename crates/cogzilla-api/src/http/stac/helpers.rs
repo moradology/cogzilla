@@ -2,7 +2,7 @@
 
 use crate::stac::{EpochFootprintMode, ResolvedAssets, StacRasterAsset, select_stac_asset_names};
 use bytes::Bytes;
-use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use crate::engine::{EngineError, TileEngine};
@@ -18,11 +18,11 @@ use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
-use cogzilla_tms::GeoBox;
+use cogzilla_tiler::deps::tms::GeoBox;
 
 use crate::stac::resolve_stac_assets_poly;
 
-type NativeStacReader = StacReader<cogzilla_io::CogStore, Arc<cogzilla_io::CogStore>>;
+type NativeStacReader = StacReader<cogzilla_tiler::deps::io::CogStore, Arc<cogzilla_tiler::deps::io::CogStore>>;
 
 pub(super) fn stac_reader_from_assets(
     engine: &TileEngine,
@@ -79,7 +79,7 @@ pub(super) async fn resolve_stac_poly(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn primary_query_dims_with_ortho(
-    engine: &TileEngine, asset: &StacRasterAsset, dst_crs: &cogzilla_proj::CrsModel,
+    engine: &TileEngine, asset: &StacRasterAsset, dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
     src_wgs84: [f64; 4], dst_bbox: [f64; 4], max_size: u32, req_w: Option<u32>, req_h: Option<u32>,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> (u32, u32) {
@@ -100,7 +100,7 @@ pub(super) fn target_grid_asset<'a>(assets: &'a [StacRasterAsset], style: &Rende
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_resolved_style_for_assets(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>,
-    data_bands: u16, st: cogzilla_raster::SampleType, fmt: OutputFormat, ct: &str,
+    data_bands: u16, st: cogzilla_tiler::deps::raster::SampleType, fmt: OutputFormat, ct: &str,
 ) -> Result<RenderStyle, EngineError> {
     if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
         let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
@@ -109,7 +109,7 @@ pub(super) async fn build_resolved_style_for_assets(
 }
 
 pub(super) fn asset_info_json(
-    engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     let (mut info, wgs84) = match asset {
         StacRasterAsset::Cog(cog) => (

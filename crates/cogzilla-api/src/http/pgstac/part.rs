@@ -1,11 +1,11 @@
 
 use bytes::Bytes;
-use cogzilla_kernel::{OutputFormat, ResampleMode};
-use cogzilla_kernel::pixel_selection::{Selected, Selection};
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
 use cogzilla_pgstac::PgStac;
 use cogzilla_pgstac::query_params::{own_size_error, query_value};
 use cogzilla_pgstac::search_meta::bbox_polygon;
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
 use crate::engine::{BandRequest, EngineError, TileEngine};
@@ -29,14 +29,14 @@ pub(super) async fn run_crs_mosaic(
     selection: Option<Selection>, expr_override: Option<&str>,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let cb = CrsMosaicCallbacks {
-        build_bands: |cog: &cogzilla_io::OpenedCog, n_cogs: usize| {
+        build_bands: |cog: &cogzilla_tiler::deps::io::OpenedCog, n_cogs: usize| {
             let full = cog.index.full_res();
             let default_bands = if n_cogs > 1 { n_cogs as u16 } else { crate::http::format::data_band_count(full) };
             let style = build_render_style(pq, default_bands, full.sample_type)?;
             let bands = crate::http::band_request::build_band_request_from_style(&style)?;
             Ok((bands, crate::http::request_helpers::has_embedded_palette(pq, cog, &style), crate::http::parsing::reads_whole_numbers(pq.unscale, &style, full.sample_type)))
         },
-        apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| {
+        apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]| {
             let mut style = RenderStyle::from(&*bands);
             apply_unscale_cogs(&mut style, cogs, None);
             if let Ok(b) = crate::http::band_request::build_band_request_from_style(&style) {
@@ -114,7 +114,7 @@ pub(super) async fn part_image_of(
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
-            let formula = pq.color_formula.as_deref().map(cogzilla_kernel::ColorFormula::parse).transpose().map_err(EngineError::BadRequest)?;
+            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::deps::kernel::ColorFormula::parse).transpose().map_err(EngineError::BadRequest)?;
             let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata.map(|v| v as f32)).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
                 return Err(EngineError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));

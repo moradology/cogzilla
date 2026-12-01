@@ -91,8 +91,8 @@ const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
 
 fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
     match enc {
-        PreferredEncoding::Brotli => cogzilla_codec::compress_brotli(raw).ok().map(|b| (b, "br")),
-        PreferredEncoding::Gzip => cogzilla_codec::compress_gzip(raw).ok().map(|b| (b, "gzip")),
+        PreferredEncoding::Brotli => cogzilla_tiler::deps::codec::compress_brotli(raw).ok().map(|b| (b, "br")),
+        PreferredEncoding::Gzip => cogzilla_tiler::deps::codec::compress_gzip(raw).ok().map(|b| (b, "gzip")),
         PreferredEncoding::None => None,
     }
 }
@@ -327,7 +327,7 @@ where
         {
             let (mut parts, body) = resp.into_parts();
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-            let already_compressed_tiff = is_tiff && cogzilla_tiff::geotiff::is_geotiff_compressed(&raw);
+            let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
                 compress_body(raw.clone(), preferred_enc).await
             } else {

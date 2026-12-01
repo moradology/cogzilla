@@ -25,7 +25,7 @@ pub(super) async fn handle_point(
 
     if raw.items.len() > 1 {
         let plan = raw.plan.ok_or_else(|| {
-            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
+            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("multi-epoch plan missing")))
         })?;
         let assets = raw.resolved.as_polymorphic();
         let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();

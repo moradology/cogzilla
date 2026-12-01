@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cogzilla_pgstac::query_params::{ParamError, query_value};
 use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits};
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile, python_float};
 use hyper::header::HeaderValue;
 use hyper::{Method, StatusCode};
@@ -18,9 +18,9 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::parsing::parse_bbox4;
 
 #[cfg(test)]
-use cogzilla_kernel::ColormapName;
+use cogzilla_tiler::deps::kernel::ColormapName;
 #[cfg(test)]
-use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 #[cfg(test)]
 use cogzilla_pgstac::item_meta::{
     ProjGrid, item_proj_grid, item_render_json, item_renders, item_route_needs_assets,

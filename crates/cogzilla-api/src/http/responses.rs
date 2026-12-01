@@ -106,7 +106,7 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
     if tms == "WebMercatorQuad" {
         let bbox = web_mercator_buffered_3857_bbox(z, x, y, opts.buffer, eff_ts(256));
         attach_geo_headers(resp, bbox, Some(3857), false);
-    } else if let Some(tms_def) = cogzilla_tms::lookup_tms(tms)
+    } else if let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms)
         && let Some(m) = tms_def.matrix(z)
         && let Some(bbox) = tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
     {
@@ -229,8 +229,8 @@ impl HttpErrorClass {
     }
 }
 
-pub(crate) fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> HttpErrorClass {
-    use cogzilla_tiff::TiffError;
+pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -> HttpErrorClass {
+    use cogzilla_tiler::deps::tiff::TiffError;
     match err {
         TiffError::UnsupportedCompression(_)
         | TiffError::UnsupportedPredictor(_)
@@ -240,10 +240,10 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> HttpErrorCl
     }
 }
 
-fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a cogzilla_io::IoError> {
+fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a cogzilla_tiler::deps::io::IoError> {
     let mut src = err.source();
     while let Some(s) = src {
-        if let Some(io_e @ cogzilla_io::IoError::Forbidden(_)) = s.downcast_ref::<cogzilla_io::IoError>() {
+        if let Some(io_e @ cogzilla_tiler::deps::io::IoError::Forbidden(_)) = s.downcast_ref::<cogzilla_tiler::deps::io::IoError>() {
             return Some(io_e);
         }
         src = s.source();
@@ -251,11 +251,11 @@ fn find_forbidden_source<'a>(err: &'a (dyn std::error::Error + 'static)) -> Opti
     None
 }
 
-pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
-    use cogzilla_io::IoError;
+pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> HttpErrorClass {
+    use cogzilla_tiler::deps::io::IoError;
     match io_e.root() {
         IoError::InvalidUri(_) | IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
-        IoError::Unsupported(_) | IoError::Codec(cogzilla_codec::CodecError::Unsupported(_)) => {
+        IoError::Unsupported(_) | IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported(_)) => {
             HttpErrorClass::NotImplemented
         }
         IoError::Tiff(e) => classify_tiff_error(e),
@@ -303,7 +303,7 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
         EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
-        EngineError::Tms(e @ cogzilla_tms::TmsError::UnknownTileMatrixSet(_)) => {
+        EngineError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
         }
         EngineError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
@@ -312,15 +312,15 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
             let class = classify_io_error(io_e);
             let status = class.status();
             match io_e.root() {
-                cogzilla_io::IoError::HttpStatus { status: code @ (401 | 403), url } => {
+                cogzilla_tiler::deps::io::IoError::HttpStatus { status: code @ (401 | 403), url } => {
                     json_error_full_resp(status, &format!("origin refused access (HTTP {code}) fetching {url}"))
                 }
-                e @ cogzilla_io::IoError::SourceChanged { .. } => {
+                e @ cogzilla_tiler::deps::io::IoError::SourceChanged { .. } => {
                     let mut r = json_error_full_resp(status, &e.to_string());
                     r.headers_mut().insert("x-cogzilla-retry", HeaderValue::from_static("1"));
                     r
                 }
-                e @ cogzilla_io::IoError::Http(req_err) => {
+                e @ cogzilla_tiler::deps::io::IoError::Http(req_err) => {
                     if let Some(forb) = find_forbidden_source(req_err) {
                         json_error_full_resp(status, &forb.to_string())
                     } else if req_err.is_timeout() {

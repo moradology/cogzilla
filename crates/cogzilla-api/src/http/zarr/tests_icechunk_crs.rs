@@ -104,7 +104,7 @@ fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice("ICE\u{1f9ca}CHUNK".as_bytes());
     out.extend_from_slice(b"cogzilla-test           ");
     out.extend_from_slice(&[1, file_type, 1]);
-    out.extend_from_slice(&cogzilla_codec::compress_zstd(payload, 3).unwrap());
+    out.extend_from_slice(&cogzilla_tiler::deps::codec::compress_zstd(payload, 3).unwrap());
     out
 }
 
@@ -198,7 +198,7 @@ fn build_ic_snapshot(
 
 #[tokio::test]
 async fn icechunk_http_versioning_caching_etag_and_security() {
-    use cogzilla_zarr::icechunk::encode_crockford;
+    use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
 
     let real_rainier_path = std::env::var("COGZILLA_REAL_RAINIER_F32").ok();
     let dim: u64 = if real_rainier_path.is_some() { 256 } else { 16 };
@@ -243,7 +243,7 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
     }))
     .unwrap();
 
-    let (comp_t0, comp_t1) = (cogzilla_codec::compress_zstd(&raw_t0, 3).unwrap(), cogzilla_codec::compress_zstd(&raw_t1, 3).unwrap());
+    let (comp_t0, comp_t1) = (cogzilla_tiler::deps::codec::compress_zstd(&raw_t0, 3).unwrap(), cogzilla_tiler::deps::codec::compress_zstd(&raw_t1, 3).unwrap());
     let (snap_t0, snap_t1, snap_ssrf) = ([1u8; 12], [2u8; 12], [3u8; 12]);
     let (man0, man1, man_ssrf) = ([10u8; 12], [11u8; 12], [12u8; 12]);
     let (chk0, chk1) = ([20u8; 12], [21u8; 12]);
@@ -405,8 +405,8 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
     let y_rad: Vec<f64> = (0..n).map(|i| 0.151_872 - (i as f64 + 0.5) * dx).collect();
     let d_geos: Vec<f32> = (0..(n * n)).map(|i| (i as f32) + 10.0).collect();
 
-    let (jx, jy) = cogzilla_proj::CrsModel::from_epsg(26931).unwrap().from_lonlat_deg(-134.42, 58.30);
-    let (kx, ky) = cogzilla_proj::CrsModel::from_epsg(5514).unwrap().from_lonlat_deg(14.42, 50.08);
+    let (jx, jy) = cogzilla_tiler::deps::proj::CrsModel::from_epsg(26931).unwrap().from_lonlat_deg(-134.42, 58.30);
+    let (kx, ky) = cogzilla_tiler::deps::proj::CrsModel::from_epsg(5514).unwrap().from_lonlat_deg(14.42, 50.08);
     let grid500 = |cx: f64, cy: f64| -> (Vec<f64>, Vec<f64>) {
         ((0..n).map(|i| cx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect(),
          (0..n).map(|i| cy + 16_000.0 - (i as f64 + 0.5) * 500.0).collect())

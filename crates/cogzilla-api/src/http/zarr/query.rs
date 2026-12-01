@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::OutputFormat;
-use cogzilla_proj::CrsModel;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec, ZarrRenderSpecParams,
     build_zarr_render_spec,
 };
-use cogzilla_zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
+use cogzilla_tiler::deps::zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
 
 use crate::engine::TileEngine;
 
@@ -224,7 +224,7 @@ pub(super) fn parse_output_format(
 }
 
 pub(super) async fn open_store_and_hierarchy(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
     let ice_ref = IcechunkRef::from_parts(
@@ -237,7 +237,7 @@ pub(super) async fn open_store_and_hierarchy(
 }
 
 pub(super) async fn open_zarr_reader(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     engine: Option<&Arc<TileEngine>>,
     q: &ZarrQuery,
     require_pinned: bool,
@@ -284,7 +284,7 @@ pub(super) async fn open_zarr_reader_for_tile(
 pub(super) async fn resolve_temporal_axis_and_slices(
     store: &ServerZarrStore,
     hierarchy: &ZarrHierarchy,
-    group: &cogzilla_zarr::GroupView<'_>,
+    group: &cogzilla_tiler::deps::zarr::GroupView<'_>,
     sel_var: &SelectedVariable<'_>,
     q: &ZarrQuery,
     require_numeric_time: bool,
