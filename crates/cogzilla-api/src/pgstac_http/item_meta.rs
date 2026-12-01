@@ -459,6 +459,43 @@ pub fn item_renders_list_doc(host: &str, base: &str, item_id: &str, doc: &Value)
     })
 }
 
+/// Validate `asset_bidx` entries on `/collections/{c}/items/{i}/...`:
+/// syntax errors and unknown asset names (not in explicit `assets` when provided, or not in
+/// `readable` when `assets` is omitted) are rejected with HTTP 400 (`ParamError::BadRequest`).
+pub fn validate_item_asset_bidx(
+    pairs: &[(String, String)],
+    readable: &[String],
+) -> Result<(), super::query_params::ParamError> {
+    use super::query_params::{ParamError, parse_asset_bidx_entries};
+    let by_name = parse_asset_bidx_entries(pairs)?;
+    if by_name.is_empty() {
+        return Ok(());
+    }
+    let explicit_assets: Vec<&str> = pairs
+        .iter()
+        .filter(|(k, _)| k == "assets")
+        .flat_map(|(_, v)| {
+            let whole = v.contains('|');
+            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
+        })
+        .map(|entry| entry.split('|').next().unwrap_or(entry))
+        .collect();
+    for (name, _) in &by_name {
+        if !explicit_assets.is_empty() {
+            if !explicit_assets.iter().any(|a| a == name) {
+                return Err(ParamError::BadRequest(format!(
+                    "asset_bidx references unknown asset '{name}' (not in requested assets)"
+                )));
+            }
+        } else if !readable.iter().any(|r| r == name) {
+            return Err(ParamError::BadRequest(format!(
+                "asset_bidx references unknown asset '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate that `assets` is non-empty and every requested asset is in `readable`.
 pub fn validate_item_readable_assets(
     assets: &[String],
@@ -535,11 +572,11 @@ pub fn check_item_asset_options(
     rest: &[&str],
     pairs: &[(String, String)],
 ) -> Result<Option<(Vec<(String, Vec<u16>)>, Vec<u16>)>, super::query_params::ParamError> {
-    use super::query_params::{ParamError, parse_assets_raw};
+    use super::query_params::{ParamError, parse_assets_only_raw};
     if item_preview_route(rest) || matches!(rest, ["statistics"]) {
         return Ok(None);
     }
-    let mut specs = parse_assets_raw(pairs)?;
+    let mut specs = parse_assets_only_raw(pairs)?;
     let mut dropped = false;
     if let Some((name, _, _)) = specs.iter().find(|(_, _, expr)| expr.is_some()) {
         if !matches!(rest, ["point", _]) {
@@ -685,7 +722,7 @@ pub fn is_item_picture_by_asset(
     if matches!(format, Some("npy" | "tif" | "tiff")) {
         return true;
     }
-    let Ok(specs) = super::query_params::parse_assets_raw(pairs) else { return false };
+    let Ok(specs) = super::query_params::parse_assets_only_raw(pairs) else { return false };
     specs.iter().any(|(_, _, expr)| expr.is_some())
         || (specs.len() > 1 && specs.iter().any(|(_, idx, _)| idx.is_some()))
 }

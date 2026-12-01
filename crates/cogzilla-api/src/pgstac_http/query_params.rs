@@ -130,9 +130,9 @@ pub fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, ParamError> {
     }
 }
 
-/// Parse `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
+/// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
 #[allow(clippy::type_complexity)]
-pub fn parse_assets_raw(
+pub fn parse_assets_only_raw(
     pairs: &[(String, String)],
 ) -> Result<Vec<(String, Option<Vec<u16>>, Option<String>)>, ParamError> {
     let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
@@ -171,6 +171,100 @@ pub fn parse_assets_raw(
         .collect()
 }
 
+/// Parse and syntax-validate all `asset_bidx=name|1,2,...` query parameters.
+/// Repeated entries for the same asset name have their band lists concatenated in order.
+pub fn parse_asset_bidx_entries(
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, Vec<u16>)>, ParamError> {
+    let mut out: Vec<(String, Vec<u16>)> = Vec::new();
+    for (_, v) in pairs.iter().filter(|(k, _)| k == "asset_bidx") {
+        let Some((raw_name, raw_bands)) = v.split_once('|') else {
+            return Err(ParamError::BadRequest(format!(
+                "invalid asset_bidx={v}: expected asset_bidx=name|1,2,3"
+            )));
+        };
+        let name = raw_name.trim();
+        let mut bands = Vec::new();
+        for part in raw_bands.split(',') {
+            match part.trim().parse::<u16>() {
+                Ok(0) | Err(_) => {
+                    return Err(ParamError::BadRequest(format!(
+                        "invalid asset_bidx={v}: expected positive integer band indices in asset_bidx"
+                    )));
+                }
+                Ok(b) => bands.push(b),
+            }
+        }
+        if name.is_empty() {
+            return Err(ParamError::BadRequest(format!(
+                "invalid asset_bidx={v}: an asset has no name"
+            )));
+        }
+        if let Some((_, existing)) = out.iter_mut().find(|(n, _)| n == name) {
+            existing.extend(bands);
+        } else {
+            out.push((name.to_string(), bands));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse and syntax-validate top-level `bidx` / `indexes` query parameters.
+fn parse_top_bidx(pairs: &[(String, String)]) -> Result<Option<Vec<u16>>, ParamError> {
+    let mut out = Vec::new();
+    for (k, v) in pairs.iter().filter(|(k, _)| matches!(k.as_str(), "bidx" | "indexes")) {
+        for part in v.split(',') {
+            match part.trim().parse::<u16>() {
+                Ok(0) => {
+                    return Err(ParamError::BadRequest(format!(
+                        "invalid {k}={v}: band indices are 1-based (>= 1)"
+                    )));
+                }
+                Ok(b) => out.push(b),
+                Err(_) => {
+                    return Err(ParamError::BadRequest(format!(
+                        "invalid {k}={v}: expected positive integer band indices"
+                    )));
+                }
+            }
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// Parse `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`,
+/// merging `asset_bidx=name|1,2` and top-level `bidx=1,2` into each asset's band selection
+/// (precedence: inline `|bidx=` > `asset_bidx` > `bidx`).
+/// Rejects `asset_bidx` entries whose asset name is not among the requested `assets` with HTTP 400.
+#[allow(clippy::type_complexity)]
+pub fn parse_assets_raw(
+    pairs: &[(String, String)],
+) -> Result<Vec<(String, Option<Vec<u16>>, Option<String>)>, ParamError> {
+    let mut specs = parse_assets_only_raw(pairs)?;
+    let by_name = parse_asset_bidx_entries(pairs)?;
+    let top_bidx = parse_top_bidx(pairs)?;
+    if specs.is_empty() {
+        return Ok(specs);
+    }
+    for (name, _) in &by_name {
+        if !specs.iter().any(|(a, _, _)| a == name) {
+            return Err(ParamError::BadRequest(format!(
+                "asset_bidx references unknown asset '{name}' (not in requested assets)"
+            )));
+        }
+    }
+    for (name, indexes, _) in &mut specs {
+        if indexes.is_none() {
+            if let Some((_, bands)) = by_name.iter().find(|(n, _)| n == name) {
+                *indexes = Some(bands.clone());
+            } else if let Some(ref bidx) = top_bidx {
+                *indexes = Some(bidx.clone());
+            }
+        }
+    }
+    Ok(specs)
+}
+
 /// The bands each `assets` entry chooses, in `parse_assets_raw`'s order.
 pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
     let by_name: Vec<(String, Vec<u16>)> = pairs
@@ -180,6 +274,12 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
             let (name, bands) = v.split_once('|')?;
             Some((name.trim().to_string(), bands.split(',').filter_map(|b| b.trim().parse().ok()).collect()))
         })
+        .collect();
+    let top_bidx: Vec<u16> = pairs
+        .iter()
+        .filter(|(k, _)| matches!(k.as_str(), "bidx" | "indexes"))
+        .flat_map(|(_, v)| v.split(','))
+        .filter_map(|b| b.trim().parse::<u16>().ok().filter(|n| *n > 0))
         .collect();
     pairs
         .iter()
@@ -199,6 +299,7 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
                 let of_it: Vec<u16> = by_name.iter().filter(|(n, _)| n == name).flat_map(|(_, b)| b.clone()).collect();
                 (!of_it.is_empty()).then_some(of_it)
             })
+            .or_else(|| (!top_bidx.is_empty()).then(|| top_bidx.clone()))
         })
         .collect()
 }
