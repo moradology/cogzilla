@@ -1,10 +1,34 @@
 //! Exact analytical (`exactextract`-style) scanline zonal statistics, band statistics,
-//! histogram builders, and `GeoBox` vector label burning (`burn_zones_to_grid`).
+//! histogram builders, streaming vector zone sources, and `GeoBox` vector label burning.
+//!
+//! # Capabilities
+//!
+//! - **Band & polygon statistics** ([`BandStats`], [`StatsOptions`], [`compute_f64_band_stats`],
+//!   [`compute_f32_band_stats`], [`compute_exact_grid_polygon_stats`], [`PolygonMask`]):
+//!   unweighted and fractional-coverage / ellipsoidal-area-weighted reductions, percentiles
+//!   ([`quantile_linear_type7`]), and categorical counts.
+//! - **Histograms** ([`BandHistogram`], [`Binner`], [`AscendingBins`]): deterministic linear and
+//!   custom-edge histogram binning for both unweighted and coverage-weighted samples.
+//! - **Streaming zone sources** ([`zones`], [`ZoneSource`], [`ZoneFeature`], [`ZoneGeometry`],
+//!   [`FgbZoneSource`], and `GeoparquetZoneSource` when the `parquet` feature is enabled):
+//!   bounded-memory spatial-index readers for FlatGeobuf and GeoParquet vector layers.
+//! - **Vector-to-raster label burning** ([`burn_zones_to_grid`], [`burn_zone_iter_to_grid`],
+//!   [`BurnMode`], [`BurnedLabels`]): burns [`ZoneFeature`] geometries onto any target
+//!   `(CrsModel, Affine2D, width, height)` raster grid as constant masks, class IDs, instance IDs,
+//!   or exact sub-pixel fractional coverage tensors.
 //!
 //! # Example
 //!
+//! Compute band statistics and burn a [`ZoneFeature`] polygon onto a 2x2 raster grid:
+//!
 //! ```
-//! use cogzilla_zonal::{StatsOptions, compute_f64_band_stats, quantile_linear_type7};
+//! use std::collections::BTreeMap;
+//! use cogzilla_proj::CrsModel;
+//! use cogzilla_raster::Affine2D;
+//! use cogzilla_zonal::{
+//!     BurnMode, BurnedLabels, StatsOptions, ZoneFeature, ZoneGeometry,
+//!     burn_zones_to_grid, compute_f64_band_stats, quantile_linear_type7,
+//! };
 //!
 //! let sorted = [10.0, 20.0, 30.0, 40.0];
 //! assert_eq!(quantile_linear_type7(&sorted, 0.5), 25.0);
@@ -12,6 +36,30 @@
 //! let stats = compute_f64_band_stats(&[10.0, 20.0, f64::NAN, 30.0], "b1", &StatsOptions::default());
 //! assert_eq!(stats["mean"], 20.0);
 //! assert_eq!(stats["valid_pixels"], 3);
+//!
+//! let zone = ZoneFeature {
+//!     id: None,
+//!     properties: BTreeMap::new(),
+//!     geometry: ZoneGeometry::Polygon(vec![vec![
+//!         [0.0, 0.0],
+//!         [2.0, 0.0],
+//!         [2.0, 2.0],
+//!         [0.0, 2.0],
+//!         [0.0, 0.0],
+//!     ]]),
+//!     srid: None,
+//! };
+//! let affine = Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 2.0 };
+//! let burned = burn_zones_to_grid(
+//!     &CrsModel::Geographic,
+//!     affine,
+//!     2,
+//!     2,
+//!     &[zone],
+//!     &CrsModel::Geographic,
+//!     BurnMode::Constant { fill_value: 1, background: 0, all_touched: false },
+//! ).unwrap();
+//! assert_eq!(burned, BurnedLabels::I32 { data: vec![1, 1, 1, 1], width: 2, height: 2 });
 //! ```
 
 #![forbid(unsafe_code)]

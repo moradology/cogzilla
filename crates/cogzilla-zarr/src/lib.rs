@@ -34,11 +34,53 @@
 //!   regular affine, 1-D rectilinear ([`RectilinearGrid`]), and 2-D curvilinear
 //!   ([`CurvilinearGrid2D`]) coordinate grids.
 //! - **N-D selection, window reads & temporal reductions** ([`select_variable`], [`arrange_dims`],
-//!   [`parse_sel_params`], [`ChunkWindowRequest`], [`TemporalWindowRequest`], [`TemporalOp`]):
-//!   slices arbitrary `rank >= 2` arrays with `?sel=` pinning, reads spatial chunk windows into
-//!   [`ZarrWindowBlocks`] for `cogzilla_kernel::BandSource`, and streams single-pass temporal
-//!   reductions (with optional [`TemporalCubeGpu`] offload), all guarded by pre-fetch
-//!   [`ZarrCaps`] and [`MAX_DECODED_CHUNK_BYTES`] safety caps.
+//!   [`parse_sel_params`], [`resolve_sel_indices`], [`ChunkWindowRequest`],
+//!   [`TemporalWindowRequest`], [`TemporalOp`]): slices arbitrary `rank >= 2` arrays with `sel=`
+//!   coordinate pinning, reads spatial chunk windows into [`ZarrWindowBlocks`] for
+//!   `cogzilla_kernel::BandSource`, and streams single-pass temporal reductions (with optional
+//!   [`TemporalCubeGpu`] offload), all guarded by pre-fetch [`ZarrCaps`] and
+//!   [`MAX_DECODED_CHUNK_BYTES`] safety caps.
+//!
+//! # Example
+//!
+//! Open an in-memory Zarr v3 array with [`ZarrHierarchy`], inspect its default safety caps
+//! ([`ZarrCaps`]), and parse a `sel=` dimension selector:
+//!
+//! ```
+//! use cogzilla_zarr::{
+//!     MemoryStore, OpenMode, SelMethod, ZarrCaps, ZarrHierarchy, ZarrNode, ZarrVersion,
+//!     parse_sel_params,
+//! };
+//!
+//! let mut store = MemoryStore::new();
+//! store.insert(
+//!     "zarr.json",
+//!     br#"{
+//!         "zarr_format": 3,
+//!         "node_type": "array",
+//!         "shape": [4, 16, 16],
+//!         "data_type": "float32",
+//!         "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 16, 16] } },
+//!         "chunk_key_encoding": { "name": "default" },
+//!         "fill_value": "NaN",
+//!         "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+//!         "dimension_names": ["time", "y", "x"]
+//!     }"#,
+//! );
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let hierarchy = rt.block_on(ZarrHierarchy::open(&store)).unwrap();
+//! assert_eq!(hierarchy.version, ZarrVersion::V3);
+//! assert_eq!(hierarchy.open_mode, OpenMode::V3RootArray);
+//! assert!(matches!(hierarchy.nodes.get(""), Some(ZarrNode::Array(meta)) if meta.shape == [4, 16, 16]));
+//!
+//! let sel = parse_sel_params(&["time=nearest::2024-01-15".to_string()]).unwrap();
+//! assert_eq!(sel[0].dim, "time");
+//! assert_eq!(sel[0].method, SelMethod::Nearest);
+//!
+//! let caps = ZarrCaps::default();
+//! assert!(caps.max_chunks_per_request > 0);
+//! ```
 
 pub mod blosc;
 mod codec_primitives;

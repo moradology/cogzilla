@@ -2,14 +2,30 @@
 #![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! STAC/Mosaic spatial catalog indexing, partitioned STAC-GeoParquet querying,
-//! OGC CQL2-Text/JSON parsing & row-group pruning, and unified proleptic-Gregorian
-//! datetime helpers.
+//! STAC and mosaic spatial catalog indexing, partitioned STAC-GeoParquet querying,
+//! OGC CQL2-Text/JSON parsing & row-group pruning, and pixel-coverage scene selection.
+//!
+//! # Capabilities
+//!
+//! - **Spatial catalog backends** ([`SceneCatalog`], [`InMemoryCatalog`], [`MosaicJsonCatalog`],
+//!   and `GeoparquetCatalog<S: ByteStore>` with `native-io` on non-WASM targets): index and query
+//!   scene footprints in `EPSG:3857` meters with front-to-back priority ordering, multi-asset
+//!   [`CatalogScene`] resolution, and dynamic [`CatalogQuery`] filters.
+//! - **OGC CQL2 filtering & datetime ranges** ([`cql2`], [`DatetimeRange`]): parses CQL2-Text
+//!   and CQL2-JSON filter expressions for partition/row-group pruning and per-scene evaluation,
+//!   alongside proleptic-Gregorian ISO-8601 datetime interval parsing.
+//! - **Pixel-coverage early exit** ([`SampleGrid`], [`Coverage`]): tracks sample-grid coverage
+//!   as candidate scenes are scanned so catalogs stop reading as soon as every pixel is covered.
 //!
 //! # Example
 //!
+//! Query an [`InMemoryCatalog`] via [`SceneCatalog`] and construct a [`SampleGrid`] for
+//! pixel-coverage selection:
+//!
 //! ```
-//! use cogzilla_catalog::{InMemoryCatalog, SceneCatalog, SceneEntry};
+//! use cogzilla_catalog::{
+//!     InMemoryCatalog, SampleGrid, SceneCatalog, SceneEntry,
+//! };
 //!
 //! let catalog = InMemoryCatalog::new(vec![
 //!     SceneEntry { uri: "s3://bucket/a.tif".into(), bbox_3857: [0.0, 0.0, 100.0, 100.0], priority: 1 },
@@ -17,6 +33,10 @@
 //! ]);
 //! let hits = catalog.query_bbox_3857(60.0, 60.0, 80.0, 80.0);
 //! assert_eq!(hits, vec!["s3://bucket/b.tif", "s3://bucket/a.tif"]);
+//!
+//! let grid = SampleGrid::for_image(256, 256, true).unwrap();
+//! assert_eq!(grid.cols, 256 * 5);
+//! assert_eq!(grid.rows, 256 * 5);
 //! ```
 
 use thiserror::Error;

@@ -1060,10 +1060,9 @@ impl StreamingZonalAcc {
 /// Compute exact analytical coverage-weighted & ellipsoidal-area-weighted zonal statistics
 /// over pre-rendered band planes on a Geographic (`EPSG:4326`) grid covering `wgs_bbox`.
 ///
-/// Used by heterogeneous-grid / explicit-`width`/`height` `POST /mosaicjson/statistics` and
-/// `POST /stac/statistics` (multi-asset expression fallback) so polygon statistics always
-/// retain fractional coverage weights, ellipsoidal `area` / `category_areas`, and
-/// polygon-relative `valid_percent` / `masked_pixels`.
+/// Used for heterogeneous-grid or explicit-`width`/`height` mosaic and multi-asset expression
+/// statistics so polygon statistics always retain fractional coverage weights, ellipsoidal
+/// `area` / `category_areas`, and polygon-relative `valid_percent` / `masked_pixels`.
 pub fn compute_exact_grid_polygon_stats(
     planes: &[(&str, &str, &[f32])],
     wgs_bbox: [f64; 4],

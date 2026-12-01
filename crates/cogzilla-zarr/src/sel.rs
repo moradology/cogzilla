@@ -85,7 +85,7 @@ pub struct SelDimSpec {
 /// - `dim=value` selects by exact coordinate value.
 /// - `dim=method::value` sets the method (`nearest`, `pad`, `ffill`, `backfill`, `bfill`).
 /// - Repeating the same dimension selects multiple values.
-/// - Specifying two different methods for the same dimension is a 400 error (`InvalidSel`).
+/// - Specifying two different methods for the same dimension returns [`ZarrError::InvalidSel`].
 pub fn parse_sel_params(params: &[String]) -> Result<Vec<SelDimSpec>, ZarrError> {
     let mut by_dim: BTreeMap<String, SelDimSpec> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
