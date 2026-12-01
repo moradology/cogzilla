@@ -146,7 +146,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Authorize `POST /admin/clear-cache` against an optional configured `COGZILLA_ADMIN_TOKEN`.
+/// Authorize mutating admin/control-plane routes (`POST /admin/clear-cache`,
+/// `POST /mosaic/register`, `DELETE /mosaic/{name}`) against an optional configured
+/// `COGZILLA_ADMIN_TOKEN`.
 ///
 /// Security model:
 /// - When `expected_token` is `Some(token)` (non-empty), callers must supply either
@@ -174,11 +176,21 @@ fn is_admin_authorized(headers: &hyper::HeaderMap, expected_token: Option<&str>)
     false
 }
 
+/// Return a `401 Unauthorized` response (with `WWW-Authenticate: Bearer` and
+/// `Cache-Control: no-store`) when `expected_token` is configured and the request headers do not
+/// carry a valid bearer or `X-Admin-Token` secret; otherwise return `None`.
+pub(super) fn check_admin_auth(headers: &hyper::HeaderMap, expected_token: Option<&str>) -> Option<Resp> {
+    if is_admin_authorized(headers, expected_token) {
+        return None;
+    }
+    let mut resp = json_error_resp(StatusCode::UNAUTHORIZED, "unauthorized");
+    resp.headers_mut().insert(hyper::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Some(resp)
+}
+
 fn admin_clear_cache_response(engine: &TileEngine, headers: &hyper::HeaderMap, expected_token: Option<&str>) -> Resp {
-    if !is_admin_authorized(headers, expected_token) {
-        let mut resp = json_error_resp(StatusCode::UNAUTHORIZED, "unauthorized");
-        resp.headers_mut().insert(hyper::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Some(resp) = check_admin_auth(headers, expected_token) {
         return resp;
     }
     engine.store.clear_open_uris();
@@ -388,7 +400,7 @@ async fn handle_control_plane(
 ) -> Option<Resp> {
     if *method == Method::OPTIONS {
         let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
-        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, HEAD, OPTIONS"));
+        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, DELETE, HEAD, OPTIONS"));
         resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, If-None-Match, Authorization, X-Admin-Token, X-Request-Id"));
         return Some(resp);
     }
@@ -471,7 +483,7 @@ async fn handle_control_plane(
         return Some(admin_clear_cache_response(
             engine,
             headers,
-            crate::config::Config::global().admin_token.as_deref(),
+            engine.admin_token(),
         ));
     }
 
@@ -685,6 +697,8 @@ fn method_not_allowed_or_not_found(path: &str, segs: &[&str]) -> Resp {
             "POST"
         } else if matches!(norm.as_ref(), ["mosaicjson" | "mosaic", "statistics"]) {
             "GET, POST, HEAD"
+        } else if matches!(segs, ["mosaic", name] if *name != "register" && *name != "tiles") {
+            "GET, HEAD, DELETE"
         } else {
             "GET, HEAD"
         };
