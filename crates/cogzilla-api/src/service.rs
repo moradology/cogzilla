@@ -48,7 +48,7 @@ impl From<Arc<TileEngine>> for Api {
 #[cfg(feature = "tower")]
 impl<B> tower_service::Service<hyper::Request<B>> for Api
 where
-    B: hyper::body::Body + Send + Sync + 'static,
+    B: hyper::body::Body + Send + 'static,
     B::Data: Send,
     B::Error: std::fmt::Display,
 {
@@ -116,6 +116,82 @@ mod tests {
             .unwrap();
         let fut = api.call(req);
         let resp = fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!body.is_empty());
+    }
+
+    #[cfg(feature = "tower")]
+    #[tokio::test]
+    async fn api_tower_service_accepts_non_sync_body() {
+        use std::cell::Cell;
+        use std::convert::Infallible;
+        use std::future::poll_fn;
+        use std::marker::PhantomData;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tower_service::Service;
+
+        /// Request body mirroring `axum::body::Body`: `Send + Unpin + 'static`, but `!Sync`.
+        struct NonSyncBody {
+            inner: Full<Bytes>,
+            _not_sync: PhantomData<Cell<()>>,
+        }
+
+        impl NonSyncBody {
+            fn empty() -> Self {
+                Self {
+                    inner: Full::new(Bytes::new()),
+                    _not_sync: PhantomData,
+                }
+            }
+        }
+
+        impl hyper::body::Body for NonSyncBody {
+            type Data = Bytes;
+            type Error = Infallible;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+                Pin::new(&mut self.inner).poll_frame(cx)
+            }
+
+            fn is_end_stream(&self) -> bool {
+                self.inner.is_end_stream()
+            }
+
+            fn size_hint(&self) -> hyper::body::SizeHint {
+                self.inner.size_hint()
+            }
+        }
+
+        // Compile-time check matching `axum::Router::fallback_service` bounds on `S`
+        // and `axum::body::Body` bounds on `B` (`Send + Unpin + 'static`, without `Sync`).
+        fn assert_tower_service_accepts_non_sync_body<S, B>(_: &S)
+        where
+            B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+            S: Service<Request<B>, Error = Infallible> + Clone + Send + Sync + 'static,
+            S::Future: Send + 'static,
+        {
+        }
+
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        let mut api = Api::from(engine);
+        assert_tower_service_accepts_non_sync_body::<Api, NonSyncBody>(&api);
+
+        poll_fn(|cx| Service::<Request<NonSyncBody>>::poll_ready(&mut api, cx))
+            .await
+            .unwrap();
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/healthz")
+            .body(NonSyncBody::empty())
+            .unwrap();
+        let resp = api.call(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let body = resp.into_body().collect().await.unwrap().to_bytes();
