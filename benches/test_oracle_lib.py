@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -360,6 +361,82 @@ class OracleLibTests(unittest.TestCase):
         tag_ok, failed_ok, _ = poracle.classify_case_result(200, 0.1, 0, 10.0, "")
         self.assertEqual(tag_ok, "ok")
         self.assertFalse(failed_ok)
+
+    def test_dsn_from_env_precedence_defaults_and_escaping(self):
+        # Empty environment uses built-in defaults.
+        self.assertEqual(
+            olib.dsn_from_env({}),
+            "postgresql://username:password@127.0.0.1:5439/postgis",
+        )
+
+        # DATABASE_URL takes precedence over all PG* variables.
+        self.assertEqual(
+            olib.dsn_from_env(
+                {
+                    "DATABASE_URL": "postgresql://explicit@db.internal:5432/prod",
+                    "PGUSER": "ignored",
+                    "PGPORT": "9999",
+                }
+            ),
+            "postgresql://explicit@db.internal:5432/prod",
+        )
+
+        # Empty DATABASE_URL falls back to PG* variables; PGSTAC_PORT overrides default 5439.
+        self.assertEqual(
+            olib.dsn_from_env({"DATABASE_URL": "", "PGSTAC_PORT": "5440"}),
+            "postgresql://username:password@127.0.0.1:5440/postgis",
+        )
+
+        # PGPORT takes precedence over PGSTAC_PORT; user/password special chars are escaped.
+        self.assertEqual(
+            olib.dsn_from_env(
+                {
+                    "PGUSER": "ops/admin",
+                    "PGPASSWORD": "p@ss/w:rd%",
+                    "PGHOST": "pg.local",
+                    "PGPORT": "5433",
+                    "PGSTAC_PORT": "5440",
+                    "PGDATABASE": "stac",
+                }
+            ),
+            "postgresql://ops%2Fadmin:p%40ss%2Fw%3Ard%25@pg.local:5433/stac",
+        )
+
+        # Zero-arg call reads from os.environ.
+        with mock.patch.dict(os.environ, {"PGHOST": "envhost", "PGSTAC_PORT": "6432"}, clear=True):
+            self.assertEqual(
+                olib.dsn_from_env(),
+                "postgresql://username:password@envhost:6432/postgis",
+            )
+
+    def test_parse_zooms(self):
+        self.assertEqual(olib.parse_zooms("5"), [5])
+        self.assertEqual(olib.parse_zooms("5-8"), [5, 6, 7, 8])
+        self.assertEqual(olib.parse_zooms("5-7,10, 12-13"), [5, 6, 7, 10, 12, 13])
+        self.assertEqual(olib.parse_zooms(""), [])
+
+    def test_wait_ready_with_client_retries_and_timeout(self):
+        attempts = [RuntimeError("conn refused"), SimpleNamespace(status_code=503), SimpleNamespace(status_code=200)]
+
+        class FakeClient:
+            def __init__(self, responses):
+                self._responses = list(responses)
+                self.calls = 0
+
+            def get(self, url, timeout=1.0):
+                self.calls += 1
+                item = self._responses.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item
+
+        client = FakeClient(attempts)
+        olib.wait_ready("http://127.0.0.1:1/healthz", timeout_s=2.0, poll_s=0.001, client=client)
+        self.assertEqual(client.calls, 3)
+
+        failing = FakeClient([SimpleNamespace(status_code=503)] * 20)
+        with self.assertRaises(RuntimeError):
+            olib.wait_ready("http://127.0.0.1:1/healthz", timeout_s=0.01, poll_s=0.002, client=failing)
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ import shapely
 from shapely.geometry import box
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import wait_ready
+from oracle_lib import dsn_from_env, parse_zooms, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "pgstac"
@@ -80,29 +80,6 @@ TITILER = f"http://127.0.0.1:{os.environ.get('TITILER_PGSTAC_PORT', '18821')}"
 # Exactly what titiler-pgstac 3.2 passes to geojsonsearch.
 FIELDS = {"include": ["assets", "id", "bbox", "collection"]}
 SCAN_LIMIT, ITEMS_LIMIT, TIME_LIMIT = 10000, 100, "5 seconds"
-
-
-def dsn_from_env() -> str:
-    if os.environ.get("DATABASE_URL"):
-        return os.environ["DATABASE_URL"]
-    # Escaped so a "/" or "@" in either does not break the URL.
-    user = quote(os.environ.get("PGUSER", "username"), safe="")
-    password = quote(os.environ.get("PGPASSWORD", "password"), safe="")
-    host = os.environ.get("PGHOST", "127.0.0.1")
-    port = os.environ.get("PGPORT", os.environ.get("PGSTAC_PORT", "5439"))
-    db = os.environ.get("PGDATABASE", "postgis")
-    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
-
-
-def parse_zooms(spec: str) -> list[int]:
-    out: list[int] = []
-    for part in spec.split(","):
-        if "-" in part:
-            a, b = part.split("-")
-            out.extend(range(int(a), int(b) + 1))
-        elif part:
-            out.append(int(part))
-    return out
 
 
 def pct(values: list[float], p: float) -> float:

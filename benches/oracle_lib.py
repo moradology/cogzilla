@@ -12,24 +12,66 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import time
 import warnings
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 
 Diff = tuple[bool, str]
 
 DEFAULT_VOLATILE_KEYS: frozenset[str] = frozenset({"lastused", "usecount"})
 
 
-def wait_ready(url: str, timeout_s: float = 15.0, *, poll_s: float = 0.1, req_timeout_s: float = 1.0) -> None:
-    """Poll `url` until it returns HTTP 200 or `timeout_s` elapses."""
-    import httpx
+def dsn_from_env(environ: Mapping[str, str] | None = None) -> str:
+    """Build a PostgreSQL DSN from `DATABASE_URL` or `PG*` / `PGSTAC_PORT` environment variables."""
+    env = os.environ if environ is None else environ
+    if env.get("DATABASE_URL"):
+        return env["DATABASE_URL"]
+    # User and password are escaped so a "/" or "@" in either does not break the URL.
+    user = quote(env.get("PGUSER", "username"), safe="")
+    password = quote(env.get("PGPASSWORD", "password"), safe="")
+    host = env.get("PGHOST", "127.0.0.1")
+    port = env.get("PGPORT", env.get("PGSTAC_PORT", "5439"))
+    db = env.get("PGDATABASE", "postgis")
+    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
-    t0 = time.time()
-    while time.time() - t0 < timeout_s:
+
+def parse_zooms(spec: str) -> list[int]:
+    """Parse a comma-separated zoom spec with inclusive ranges (e.g. `'5-7,10'`)."""
+    out: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.extend(range(int(a), int(b) + 1))
+        elif part:
+            out.append(int(part))
+    return out
+
+
+def wait_ready(
+    url: str,
+    timeout_s: float = 15.0,
+    *,
+    poll_s: float = 0.1,
+    req_timeout_s: float = 1.0,
+    client: Any = None,
+) -> None:
+    """Poll `url` until it returns HTTP 200 or `timeout_s` elapses."""
+    if client is None:
+        import httpx
+
+        getter = httpx.get
+    else:
+        getter = client.get
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
         try:
-            r = httpx.get(url, timeout=req_timeout_s)
+            r = getter(url, timeout=req_timeout_s)
             if r.status_code == 200:
                 return
         except Exception:
