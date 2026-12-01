@@ -29,14 +29,14 @@ use hyper::{Method, Request, StatusCode};
 use hyper::header::{CACHE_CONTROL, HeaderValue, IF_NONE_MATCH};
 use std::convert::Infallible;
 use std::sync::Arc;
-fn extract_host_and_prefix<B>(req: &Request<B>) -> (String, String) {
-    let hdr = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+fn extract_host_and_prefix(uri: &hyper::Uri, headers: &hyper::HeaderMap) -> (String, String) {
+    let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let is_http = |s: &&str| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http");
     let proto = hdr("x-forwarded-proto")
         .and_then(|s| s.split(',').next())
         .map(str::trim)
         .filter(is_http)
-        .or_else(|| req.uri().scheme_str().filter(is_http))
+        .or_else(|| uri.scheme_str().filter(is_http))
         .map(|s| if s.eq_ignore_ascii_case("https") { "https" } else { "http" })
         .unwrap_or("http");
     let valid_host = |s: &&str| !s.is_empty() && !s.contains('@') && s.parse::<hyper::http::uri::Authority>().is_ok();
@@ -45,7 +45,7 @@ fn extract_host_and_prefix<B>(req: &Request<B>) -> (String, String) {
         .map(str::trim)
         .filter(valid_host)
         .or_else(|| hdr("host").map(str::trim).filter(valid_host))
-        .or_else(|| req.uri().authority().map(|a| a.as_str()))
+        .or_else(|| uri.authority().map(|a| a.as_str()))
         .unwrap_or("127.0.0.1:8080");
     let forwarded_prefix = hdr("x-forwarded-prefix")
         .map(|s| s.trim().trim_end_matches('/'))
@@ -340,12 +340,13 @@ async fn handle_registered_tile(
     resp
 }
 
-async fn handle_control_plane<B>(
+async fn handle_control_plane(
     engine: &TileEngine,
     method: &Method,
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
     path: &str,
     raw_query: &str,
-    req: &Request<B>,
 ) -> Option<Resp> {
     if *method == Method::OPTIONS {
         let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
@@ -378,8 +379,8 @@ async fn handle_control_plane<B>(
                 return Some(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
             }
             "/" | "/index.html" => {
-                let (host, forwarded_prefix) = extract_host_and_prefix(req);
-                let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+                let (host, forwarded_prefix) = extract_host_and_prefix(uri, headers);
+                let accept = headers.get("accept").and_then(|v| v.to_str().ok());
                 return Some(render_landing_response(path, raw_query, &host, &forwarded_prefix, accept));
             }
             "/openapi.json" | "/api" => {
@@ -396,7 +397,7 @@ async fn handle_control_plane<B>(
                 return Some(plain_resp(StatusCode::OK, body, ct));
             }
             "/docs" | "/api.html" => {
-                let (_, forwarded_prefix) = extract_host_and_prefix(req);
+                let (_, forwarded_prefix) = extract_host_and_prefix(uri, headers);
                 let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
                 let html = format!(
                     "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
@@ -417,7 +418,7 @@ async fn handle_control_plane<B>(
     if *method == Method::POST && path == "/admin/clear-cache" {
         return Some(admin_clear_cache_response(
             engine,
-            req.headers(),
+            headers,
             crate::config::Config::global().admin_token.as_deref(),
         ));
     }
@@ -711,7 +712,7 @@ where
     let path = uri.path();
     let raw_query_orig = uri.query().unwrap_or("");
 
-    if let Some(resp) = handle_control_plane(&engine, &method, path, raw_query_orig, &req).await {
+    if let Some(resp) = handle_control_plane(&engine, &method, &uri, req.headers(), path, raw_query_orig).await {
         return Ok(resp);
     }
 
@@ -732,7 +733,7 @@ where
     let if_none_match = if_none_match_hv.as_ref().and_then(|v| v.to_str().ok());
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| extract_host_and_prefix(&req));
+    let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| extract_host_and_prefix(&uri, req.headers()));
     let (host, forwarded_prefix) = match &host_and_prefix {
         Some((h, p)) => (h.as_str(), p.as_str()),
         None => ("", ""),
