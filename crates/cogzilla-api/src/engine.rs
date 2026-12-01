@@ -621,19 +621,28 @@ mod tests {
 
     #[test]
     fn tile_engine_routes_http_zarr_bridge_to_tiler_zarr_caches() {
-        let store = Arc::new(CogStore::new(1024 * 1024));
-        let engine = TileEngine::with_store(Arc::clone(&store));
-        let resolved = crate::http::zarr::zarr_caches_for_store(&store);
+        let store_a = Arc::new(CogStore::new(1024 * 1024));
+        let engine_a = TileEngine::with_store(Arc::clone(&store_a));
+        let store_b = Arc::new(CogStore::new(1024 * 1024));
+        let engine_b = TileEngine::with_store(Arc::clone(&store_b));
+
+        let resolved_a = crate::http::zarr::zarr_caches_for_store(&store_a);
+        let resolved_b = crate::http::zarr::zarr_caches_for_store(&store_b);
         assert!(
-            Arc::ptr_eq(&resolved, &engine.tiler.zarr_caches),
+            Arc::ptr_eq(&resolved_a, &engine_a.tiler.zarr_caches),
             "HTTP Zarr bridge must share engine.tiler.zarr_caches instead of allocating a duplicate"
         );
-        let old_ptr = Arc::as_ptr(&engine.tiler.zarr_caches);
-        drop(resolved);
-        drop(engine);
+        assert!(Arc::ptr_eq(&resolved_b, &engine_b.tiler.zarr_caches));
+        assert!(!Arc::ptr_eq(&resolved_a, &resolved_b));
+
+        // Keep the old Arc<ZarrCaches> alive across drop(engine_a) so the allocator cannot reuse
+        // its address when zarr_caches_for_store falls back to a fresh unshared ZarrCaches.
+        let old_caches = Arc::clone(&engine_a.tiler.zarr_caches);
+        drop(resolved_a);
+        drop(engine_a);
 
         // After dropping TileEngine, the weak registry entry is cleaned up.
-        let after_drop = crate::http::zarr::zarr_caches_for_store(&store);
-        assert_ne!(Arc::as_ptr(&after_drop), old_ptr);
+        let after_drop = crate::http::zarr::zarr_caches_for_store(&store_a);
+        assert!(!Arc::ptr_eq(&after_drop, &old_caches));
     }
 }

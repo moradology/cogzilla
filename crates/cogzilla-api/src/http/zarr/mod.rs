@@ -39,21 +39,21 @@ pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzil
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
 pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
-/// Weak registry mapping each live [`TileEngine`]'s `CogStore` identity (`Arc::as_ptr(&io.cache)`)
+/// Weak registry mapping each live [`TileEngine`]'s monotonic `CogStore` ID (`ByteStore::store_id`)
 /// to its single [`TilerContext::zarr_caches`] instance (#1022).
 ///
 /// This eliminates the old duplicate process-global `static ZarrCaches` while still allowing
 /// store-only bridges (`open_zarr_asset`, `zarr_validators_hash`) to route into the owning
 /// engine's unified `engine.tiler.zarr_caches`.
-fn engine_zarr_registry() -> &'static DashMap<usize, Weak<ZarrCaches>, ahash::RandomState> {
-    static REGISTRY: OnceLock<DashMap<usize, Weak<ZarrCaches>, ahash::RandomState>> =
+fn engine_zarr_registry() -> &'static DashMap<u64, Weak<ZarrCaches>, ahash::RandomState> {
+    static REGISTRY: OnceLock<DashMap<u64, Weak<ZarrCaches>, ahash::RandomState>> =
         OnceLock::new();
     REGISTRY.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
 }
 
 #[inline]
-fn store_cache_key(io: &cogzilla_tiler::deps::io::CogStore) -> usize {
-    Arc::as_ptr(&io.cache) as usize
+fn store_cache_key(io: &cogzilla_tiler::deps::io::CogStore) -> u64 {
+    cogzilla_tiler::deps::io::ByteStore::store_id(io)
 }
 
 pub(crate) fn register_engine_zarr_caches(
