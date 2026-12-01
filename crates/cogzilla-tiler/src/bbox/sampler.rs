@@ -74,7 +74,7 @@ pub(super) struct BboxSamplerParams<'a> {
 }
 
 impl<'a> BboxSampler<'a> {
-    pub fn new(p: BboxSamplerParams<'a>) -> Self {
+    pub(super) fn new(p: BboxSamplerParams<'a>) -> Self {
         Self {
             w: p.w,
             h: p.h,
@@ -148,11 +148,11 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn plane_of(&self, src: &BandSource<'_>) -> Option<std::rc::Rc<[f32]>> {
+    pub(super) fn plane_of(&self, src: &BandSource<'_>) -> Option<std::rc::Rc<[f32]>> {
         self.wide_for(self.resample).and_then(|wd| wd.grid_plane(src))
     }
 
-    pub fn sample_mode(&self, src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) -> f32 {
+    pub(super) fn sample_mode(&self, src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode) -> f32 {
         if !u.is_finite() || !v.is_finite() {
             return f32::NAN;
         }
@@ -255,13 +255,13 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
+    pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
         self.sample_mode(src, u, v, self.resample)
     }
 
     /// Build tile-band references + `(scale, offset)` for a 1-based band index across single
     /// (chunky/planar) or multi-COG requests.
-    pub fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f32, f32)) {
+    pub(super) fn band_refs(&self, b_1based: u16) -> (Vec<Option<&'a DecodedBand>>, (f32, f32)) {
         let slot = (b_1based.saturating_sub(1) as usize).min(self.num_cogs.saturating_sub(1));
         let so = if !self.apply_source_unscale {
             (1.0, 0.0)
@@ -303,7 +303,7 @@ impl<'a> BboxSampler<'a> {
         (refs, so)
     }
 
-    pub fn make_raw_src<'b>(&self, blocks: &'b [Option<&'b DecodedBand>]) -> BandSource<'b> {
+    pub(super) fn make_raw_src<'b>(&self, blocks: &'b [Option<&'b DecodedBand>]) -> BandSource<'b> {
         BandSource::new(
             self.ifd_width,
             self.ifd_height,
@@ -317,7 +317,7 @@ impl<'a> BboxSampler<'a> {
         )
     }
 
-    pub fn make_src<'b>(
+    pub(super) fn make_src<'b>(
         &self,
         refs: &'b (Vec<Option<&'a DecodedBand>>, (f32, f32)),
     ) -> BandSource<'b> {
@@ -328,7 +328,7 @@ impl<'a> BboxSampler<'a> {
     }
 
     /// Evaluate a terrain/DEM band-math program block-by-block once on CPU fallback.
-    pub fn dem_math_refs(&self, math: Option<&ExprProgram>) -> Option<Vec<Option<&DecodedBand>>> {
+    pub(super) fn dem_math_refs(&self, math: Option<&ExprProgram>) -> Option<Vec<Option<&DecodedBand>>> {
         let prog = math?;
         let blocks = self.dem_math_cell.get_or_init(|| {
             let reads: Vec<_> = prog.used_bands.iter().map(|&b| self.band_refs(b)).collect();
@@ -347,7 +347,7 @@ impl<'a> BboxSampler<'a> {
         Some(blocks.iter().map(Option::as_ref).collect())
     }
 
-    pub fn dem_dxy(&self, alg: DemAlgorithm) -> (f32, f32) {
+    pub(super) fn dem_dxy(&self, alg: DemAlgorithm) -> (f32, f32) {
         let (dx, dy) = self
             .native_dem_dxy
             .unwrap_or((self.dlx.abs().max(1e-9) as f32, self.dly.abs().max(1e-9) as f32));
@@ -362,7 +362,7 @@ impl<'a> BboxSampler<'a> {
         (dx, dy)
     }
 
-    pub fn sample_continuous_alpha(&self, alpha_band_info: Option<(u16, f32)>) -> Option<Vec<f32>> {
+    pub(super) fn sample_continuous_alpha(&self, alpha_band_info: Option<(u16, f32)>) -> Option<Vec<f32>> {
         let (alpha_b1, full_opaque) = alpha_band_info?;
         let (refs, _) = self.band_refs(alpha_b1);
         let alpha_src = self
@@ -383,7 +383,7 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn sample_halo_ring(&self, src: &BandSource<'_>, halo: usize) -> Vec<f32> {
+    pub(super) fn sample_halo_ring(&self, src: &BandSource<'_>, halo: usize) -> Vec<f32> {
         sample_halo_ring_with(self.w, self.h, self.coord_map, halo, |u, v| {
             if src.is_complex() {
                 cogzilla_kernel::sample_complex_general_scaled(
@@ -401,7 +401,7 @@ impl<'a> BboxSampler<'a> {
         })
     }
 
-    pub fn eval_expr_plane(&self, prog: &ExprProgram) -> Vec<f32> {
+    pub(super) fn eval_expr_plane(&self, prog: &ExprProgram) -> Vec<f32> {
         let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| self.band_refs(b)).collect();
         let srcs: Vec<_> = ref_vecs.iter().map(|r| self.make_src(r)).collect();
         let halo = prog.halo_pixels();
@@ -438,7 +438,7 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn eval_dem_shaded_relief(
+    pub(super) fn eval_dem_shaded_relief(
         &self,
         src: &BandSource<'_>,
         algorithm: DemAlgorithm,
@@ -493,7 +493,7 @@ impl<'a> BboxSampler<'a> {
         out
     }
 
-    pub fn eval_dem_scalar_plane(
+    pub(super) fn eval_dem_scalar_plane(
         &self,
         src: &BandSource<'_>,
         algorithm: DemAlgorithm,
@@ -541,7 +541,7 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn eval_spectral_plane(&self, expr: SpectralExpr, bands_1based: &[u16]) -> Vec<f32> {
+    pub(super) fn eval_spectral_plane(&self, expr: SpectralExpr, bands_1based: &[u16]) -> Vec<f32> {
         let nb = expr.required_bands();
         let ref_vecs: Vec<_> = bands_1based[..nb]
             .iter()
@@ -563,7 +563,7 @@ impl<'a> BboxSampler<'a> {
         plane
     }
 
-    pub fn eval_complex_plane(
+    pub(super) fn eval_complex_plane(
         &self,
         band_1based: u16,
         mode: cogzilla_raster::ComplexMode,
@@ -585,7 +585,7 @@ impl<'a> BboxSampler<'a> {
         plane
     }
 
-    pub fn eval_complex_coherence_plane(&self, bands_1based: [u16; 2], window: u8) -> Vec<f32> {
+    pub(super) fn eval_complex_coherence_plane(&self, bands_1based: [u16; 2], window: u8) -> Vec<f32> {
         let halo = usize::from(window) / 2;
         let r1 = self.band_refs(bands_1based[0]);
         let r2 = self.band_refs(bands_1based[1]);
@@ -621,7 +621,7 @@ impl<'a> BboxSampler<'a> {
         cogzilla_kernel::eval_coherence_plane(&re1, &im1, &re2, &im2, self.w, self.h, halo)
     }
 
-    pub fn eval_speckle_planes(
+    pub(super) fn eval_speckle_planes(
         &self,
         bands_1based: &[u16],
         algorithm: SpeckleAlgorithm,
@@ -648,7 +648,7 @@ impl<'a> BboxSampler<'a> {
         }
     }
 
-    pub fn eval_pansharpen_planes(
+    pub(super) fn eval_pansharpen_planes(
         &self,
         bands_1based: &[u16; 5],
         band_count: u8,

@@ -32,6 +32,7 @@ pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
 /// `/cog/bbox`, `/cog/feature`, `/cog/tiles`), bypassing `f32` quantization while leaving the
 /// hot 8-bit/f32 render path untouched.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,

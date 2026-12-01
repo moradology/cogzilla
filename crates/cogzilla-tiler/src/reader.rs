@@ -149,7 +149,7 @@ pub async fn render_via_read<R: DatasetReader + ?Sized>(
 /// Returns the exact EPSG code when known (`3857`, `4326`, `3395`, WGS84 UTM `326xx`/`327xx`,
 /// or an explicit [`GeoBox::epsg`]). Returns [`TilerError::BadRequest`] when the CRS has no
 /// known EPSG code rather than silently tagging a projected CRS as `EPSG:4326`.
-pub fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
+pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     geobox.epsg().ok_or_else(|| {
         TilerError::BadRequest(format!(
             "cannot encode GeoTIFF: GeoBox CRS {:?} has no known EPSG code for GeoKeys; \

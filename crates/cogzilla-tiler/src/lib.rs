@@ -65,6 +65,7 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
+#![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 macro_rules! server_compat_mod {
@@ -76,7 +77,7 @@ macro_rules! server_compat_mod {
             pub mod $name;
             $(#[$meta])*
             #[cfg(not(feature = "server-compat"))]
-            #[allow(unused_imports, dead_code)]
+            #[allow(unused_imports, dead_code, unreachable_pub)]
             pub(crate) mod $name;
         )*
     };
@@ -90,15 +91,15 @@ pub(crate) mod context;
 pub(crate) mod engine_stats;
 pub(crate) mod error;
 pub(crate) mod exact_f64;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_backend/types.rs"]
 pub(crate) mod gpu_types;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_backend/mod.rs"]
 pub(crate) mod gpu_impl;
 #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
+#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
@@ -155,8 +156,10 @@ pub mod gpu {
 
 #[cfg(not(feature = "server-compat"))]
 pub(crate) mod gpu {
-    pub use crate::gpu_impl::*;
-    pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
+    pub(crate) use crate::gpu_impl::*;
+    pub(crate) use crate::gpu_zonal::{
+        try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
+    };
 }
 
 /// Internal lower-crate re-exports for `cogzilla-api` so HTTP/frontend crates depend only on

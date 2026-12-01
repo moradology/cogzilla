@@ -257,7 +257,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         }
     }
 
-    pub fn try_stats(
+    pub(super) fn try_stats(
         &self,
         bands: &RenderStyle,
         stats_out: &GpuBboxOutput<'_>,
@@ -294,7 +294,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         res.and_then(GpuBboxResult::into_stats)
     }
 
-    pub fn try_f32(&self, bands: &RenderStyle) -> Option<Bytes> {
+    pub(super) fn try_f32(&self, bands: &RenderStyle) -> Option<Bytes> {
         let f32_out = GpuBboxOutput::F32 {
             resample: self.sampler.resample,
         };
@@ -401,7 +401,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         res.and_then(GpuBboxResult::into_bytes)
     }
 
-    pub fn try_rgba(&self, bands: &RenderStyle) -> Option<Bytes> {
+    pub(super) fn try_rgba(&self, bands: &RenderStyle) -> Option<Bytes> {
         let with_lut = |rescale: (f32, f32),
                         colormap: ColormapName,
                         lut_cf: Option<&ColorFormula>,
