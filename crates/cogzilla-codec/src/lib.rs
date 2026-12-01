@@ -91,7 +91,7 @@ impl CompressionCodec {
                         let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
                         writer
                             .write_all(data)
-                            .map_err(|e| CodecError::Deflate(format!("brotli compress error: {e}")))?;
+                            .map_err(|e| CodecError::Brotli(format!("brotli compress error: {e}")))?;
                     }
                     Ok(out)
                 }
@@ -314,13 +314,13 @@ fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
 
 /// Compress a byte slice into a gzip stream (RFC 1952) at default level.
 #[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
-pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
     let max_sz = compressor.gzip_compress_bound(input.len());
     let mut out = vec![0u8; max_sz];
     let n = compressor
         .gzip_compress(input, &mut out)
-        .map_err(|e| format!("gzip compress error: {e:?}"))?;
+        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e:?}")))?;
     out.truncate(n);
     Ok(out)
 }
@@ -329,29 +329,33 @@ pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
     feature = "deflate",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
-pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     use std::io::Write;
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(input).map_err(|e| format!("gzip compress error: {e}"))?;
-    enc.finish().map_err(|e| format!("gzip compress finish error: {e}"))
+    enc.write_all(input)
+        .map_err(|e| CodecError::Deflate(format!("gzip compress error: {e}")))?;
+    enc.finish()
+        .map_err(|e| CodecError::Deflate(format!("gzip compress finish error: {e}")))
 }
 
 #[cfg(not(feature = "deflate"))]
-pub fn compress_gzip(_input: &[u8]) -> Result<Vec<u8>, String> {
-    Err("gzip compression requires the `deflate` feature".into())
+pub fn compress_gzip(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    Err(CodecError::Unsupported(
+        "gzip compression requires the `deflate` feature".into(),
+    ))
 }
 
 /// Compress a byte slice into a zlib stream (RFC 1950) at default level.
-pub fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     let mut out = Vec::new();
-    compress_zlib_into(input, &mut out).map_err(|e| e.to_string())?;
+    compress_zlib_into(input, &mut out)?;
     Ok(out)
 }
 
 /// Compress a byte slice into a Zstd frame at `level` (e.g. `3`).
-pub fn compress_zstd(input: &[u8], level: i32) -> Result<Vec<u8>, String> {
+pub fn compress_zstd(input: &[u8], level: i32) -> Result<Vec<u8>, CodecError> {
     let mut out = Vec::new();
-    compress_zstd_into(input, level, &mut out).map_err(|e| e.to_string())?;
+    compress_zstd_into(input, level, &mut out)?;
     Ok(out)
 }
 
@@ -470,29 +474,31 @@ pub fn compress_zstd_into(_src: &[u8], _level: i32, _out: &mut Vec<u8>) -> Resul
 
 /// Compress a byte slice into a Brotli stream (RFC 7932) at fast HTTP quality (level 4, lgwin 22).
 #[cfg(feature = "brotli")]
-pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, String> {
+pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, CodecError> {
     use std::io::Write;
     let mut out = Vec::with_capacity(input.len() / 2);
     {
         let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
         writer
             .write_all(input)
-            .map_err(|e| format!("brotli compress error: {e}"))?;
+            .map_err(|e| CodecError::Brotli(format!("brotli compress error: {e}")))?;
     }
     Ok(out)
 }
 
 #[cfg(not(feature = "brotli"))]
-pub fn compress_brotli(_input: &[u8]) -> Result<Vec<u8>, String> {
-    Err("brotli compression requires the `brotli` feature".into())
+pub fn compress_brotli(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    Err(CodecError::Unsupported(
+        "brotli compression requires the `brotli` feature".into(),
+    ))
 }
 
 /// Decompress a Brotli-encoded buffer with an upper bound on decompressed size.
 #[cfg(feature = "brotli")]
-pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
     use std::io::Read;
     if max_out_bytes == 0 {
-        return Err("brotli payload exceeds 0 B limit".into());
+        return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
     let mut reader = brotli::Decompressor::new(input, 4096);
     let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
@@ -500,12 +506,14 @@ pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<V
     loop {
         let n = reader
             .read(&mut chunk)
-            .map_err(|e| format!("brotli decompress error: {e}"))?;
+            .map_err(|e| CodecError::Brotli(format!("brotli decompress error: {e}")))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > max_out_bytes {
-            return Err(format!("brotli payload exceeds {max_out_bytes} B limit"));
+            return Err(CodecError::OutputLimitExceeded {
+                limit: max_out_bytes,
+            });
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -513,19 +521,24 @@ pub fn decompress_brotli_limited(input: &[u8], max_out_bytes: usize) -> Result<V
 }
 
 #[cfg(not(feature = "brotli"))]
-pub fn decompress_brotli_limited(_input: &[u8], _max_out_bytes: usize) -> Result<Vec<u8>, String> {
-    Err("brotli decompression requires the `brotli` feature".into())
+pub fn decompress_brotli_limited(
+    _input: &[u8],
+    _max_out_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    Err(CodecError::Unsupported(
+        "brotli decompression requires the `brotli` feature".into(),
+    ))
 }
 
 /// Decompress a gzip-encoded buffer with an upper bound on decompressed size
 /// to guard against decompression bombs.
 #[cfg(all(feature = "deflate", feature = "c-codecs", not(target_arch = "wasm32")))]
-pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
     if max_out_bytes == 0 {
-        return Err("gzip payload exceeds 0 B limit".into());
+        return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
     if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err("invalid gzip header".into());
+        return Err(CodecError::Deflate("invalid gzip header".into()));
     }
     let isize_hint = u32::from_le_bytes([
         input[input.len() - 4],
@@ -551,14 +564,13 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
             }
             Err(libdeflater::DecompressionError::InsufficientSpace) => {
                 if cap >= max_out_bytes {
-                    return Err(format!(
-                        "gzip payload exceeds {} MiB limit",
-                        max_out_bytes / (1024 * 1024)
-                    ));
+                    return Err(CodecError::OutputLimitExceeded {
+                        limit: max_out_bytes,
+                    });
                 }
                 cap = cap.saturating_mul(2).min(max_out_bytes);
             }
-            Err(e) => return Err(format!("gzip decompression failed: {e:?}")),
+            Err(e) => return Err(CodecError::Deflate(format!("gzip decompression failed: {e:?}"))),
         }
     }
 }
@@ -567,24 +579,28 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
     feature = "deflate",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
-pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, String> {
+pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
     use std::io::Read;
     if max_out_bytes == 0 {
-        return Err("gzip payload exceeds 0 B limit".into());
+        return Err(CodecError::OutputLimitExceeded { limit: 0 });
     }
     if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b {
-        return Err("invalid gzip header".into());
+        return Err(CodecError::Deflate("invalid gzip header".into()));
     }
     let mut dec = flate2::read::GzDecoder::new(input);
     let mut out = Vec::with_capacity(input.len().min(max_out_bytes));
     let mut buf = [0u8; 8192];
     loop {
-        let n = dec.read(&mut buf).map_err(|e| format!("gzip decompression failed: {e}"))?;
+        let n = dec
+            .read(&mut buf)
+            .map_err(|e| CodecError::Deflate(format!("gzip decompression failed: {e}")))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > max_out_bytes {
-            return Err(format!("gzip payload exceeds {max_out_bytes} B limit"));
+            return Err(CodecError::OutputLimitExceeded {
+                limit: max_out_bytes,
+            });
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -592,15 +608,22 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
 }
 
 #[cfg(not(feature = "deflate"))]
-pub fn decompress_gzip_limited(_input: &[u8], _max_out_bytes: usize) -> Result<Vec<u8>, String> {
-    Err("gzip decompression requires the `deflate` feature".into())
+pub fn decompress_gzip_limited(
+    _input: &[u8],
+    _max_out_bytes: usize,
+) -> Result<Vec<u8>, CodecError> {
+    Err(CodecError::Unsupported(
+        "gzip decompression requires the `deflate` feature".into(),
+    ))
 }
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum CodecError {
-    #[error("deflate decompression failed: {0}")]
+    #[error("deflate codec failed: {0}")]
     Deflate(String),
+    #[error("brotli codec failed: {0}")]
+    Brotli(String),
     #[error("zstd decompression failed: code {0}")]
     Zstd(usize),
     #[error("zstd decompression failed: {0}")]
@@ -621,6 +644,8 @@ pub enum CodecError {
     Unsupported(String),
     #[error("uncompressed tile size mismatch: expected {expected} bytes, got {got}")]
     SizeMismatch { expected: usize, got: usize },
+    #[error("decompressed output exceeds {limit} B limit")]
+    OutputLimitExceeded { limit: usize },
 }
 
 struct ThreadCodecState {
@@ -981,14 +1006,12 @@ pub fn brotli_to_vec(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError
     loop {
         let n = decoder
             .read(&mut buf)
-            .map_err(|e| CodecError::Deflate(format!("brotli decompress error: {e}")))?;
+            .map_err(|e| CodecError::Brotli(format!("brotli decompress error: {e}")))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > max_bytes {
-            return Err(CodecError::Deflate(format!(
-                "brotli output exceeded cap of {max_bytes} bytes"
-            )));
+            return Err(CodecError::OutputLimitExceeded { limit: max_bytes });
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -3267,14 +3290,28 @@ mod tests {
         // Must not panic when max_out_bytes < 4096 or == 0.
         let gz = compress_gzip(b"hello cogzilla").unwrap();
         assert_eq!(decompress_gzip_limited(&gz, 64).unwrap(), b"hello cogzilla");
-        assert!(decompress_gzip_limited(&gz, 4).is_err());
-        assert!(decompress_gzip_limited(&gz, 0).is_err());
+        assert!(matches!(
+            decompress_gzip_limited(&gz, 4),
+            Err(CodecError::OutputLimitExceeded { limit: 4 })
+        ));
+        assert!(matches!(
+            decompress_gzip_limited(&gz, 0),
+            Err(CodecError::OutputLimitExceeded { limit: 0 })
+        ));
+        // Invalid header reports Deflate error.
+        assert!(matches!(
+            decompress_gzip_limited(b"not-a-gzip-stream", 64),
+            Err(CodecError::Deflate(_))
+        ));
         // Hostile 18-byte gzip header with 0xFFFF_FFFF ISIZE trailer must fail cleanly without OOM.
         let mut hostile = [0u8; 18];
         hostile[0] = 0x1f;
         hostile[1] = 0x8b;
         hostile[14..18].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decompress_gzip_limited(&hostile, 64 * 1024 * 1024).is_err());
+        assert!(matches!(
+            decompress_gzip_limited(&hostile, 64 * 1024 * 1024),
+            Err(CodecError::Deflate(_))
+        ));
     }
 
     #[cfg(feature = "brotli")]
@@ -3284,8 +3321,47 @@ mod tests {
         let br = compress_brotli(&payload).unwrap();
         assert!(br.len() < payload.len());
         assert_eq!(decompress_brotli_limited(&br, payload.len()).unwrap(), payload);
-        assert!(decompress_brotli_limited(&br, 16).is_err());
-        assert!(decompress_brotli_limited(&br, 0).is_err());
+        assert!(matches!(
+            decompress_brotli_limited(&br, 16),
+            Err(CodecError::OutputLimitExceeded { limit: 16 })
+        ));
+        assert!(matches!(
+            decompress_brotli_limited(&br, 0),
+            Err(CodecError::OutputLimitExceeded { limit: 0 })
+        ));
+        // Invalid/corrupt brotli payload reports Brotli error.
+        let corrupt = [0xFFu8; 32];
+        assert!(matches!(
+            decompress_brotli_limited(&corrupt, 1024),
+            Err(CodecError::Brotli(_))
+        ));
+    }
+
+    #[test]
+    fn typed_codec_helpers_report_unsupported_when_feature_disabled() {
+        let sample = b"cogzilla";
+        #[cfg(not(feature = "deflate"))]
+        {
+            assert!(matches!(compress_gzip(sample), Err(CodecError::Unsupported(_))));
+            assert!(matches!(compress_zlib(sample), Err(CodecError::Unsupported(_))));
+            assert!(matches!(
+                decompress_gzip_limited(sample, 64),
+                Err(CodecError::Unsupported(_))
+            ));
+        }
+        #[cfg(not(feature = "brotli"))]
+        {
+            assert!(matches!(compress_brotli(sample), Err(CodecError::Unsupported(_))));
+            assert!(matches!(
+                decompress_brotli_limited(sample, 64),
+                Err(CodecError::Unsupported(_))
+            ));
+        }
+        #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
+        {
+            assert!(matches!(compress_zstd(sample, 3), Err(CodecError::Unsupported(_))));
+        }
+        let _ = sample;
     }
 
     #[cfg(all(feature = "deflate", feature = "zstd"))]

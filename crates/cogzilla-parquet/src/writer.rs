@@ -438,11 +438,20 @@ pub fn compress_page(
             .compress_vec(raw)
             .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}"))),
         CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw)
-            .map_err(|e| ParquetError::Unsupported(format!("gzip compress unavailable: {e}"))),
+            .map_err(|e| map_codec_error("gzip", e)),
         CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, zstd_level)
-            .map_err(|e| ParquetError::Unsupported(format!("zstd compress unavailable: {e}"))),
+            .map_err(|e| map_codec_error("zstd", e)),
         CompressionCodec::Brotli => cogzilla_codec::compress_brotli(raw)
-            .map_err(|e| ParquetError::Unsupported(format!("brotli compress unavailable: {e}"))),
+            .map_err(|e| map_codec_error("brotli", e)),
+    }
+}
+
+fn map_codec_error(codec_name: &str, err: cogzilla_codec::CodecError) -> ParquetError {
+    match err {
+        cogzilla_codec::CodecError::Unsupported(msg) => {
+            ParquetError::Unsupported(format!("{codec_name} compress unavailable: {msg}"))
+        }
+        other => ParquetError::Codec(format!("{codec_name} compress error: {other}")),
     }
 }
 

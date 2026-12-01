@@ -81,9 +81,9 @@ pub fn decompress_pmtiles_bytes(
             Ok(src.to_vec())
         }
         Compression::Gzip => cogzilla_codec::decompress_gzip_limited(src, max_out_bytes)
-            .map_err(PmTilesError::Decompress),
+            .map_err(|e| PmTilesError::Decompress(e.to_string())),
         Compression::Brotli => cogzilla_codec::decompress_brotli_limited(src, max_out_bytes)
-            .map_err(PmTilesError::Decompress),
+            .map_err(|e| PmTilesError::Decompress(e.to_string())),
         Compression::Zstd => cogzilla_codec::decompress_zstd_limited(src, max_out_bytes)
             .map_err(|e| PmTilesError::Decompress(e.to_string())),
         Compression::Unknown | Compression::Other(_) => {
@@ -101,14 +101,12 @@ pub fn compress_pmtiles_bytes(
     match comp {
         Compression::None => Ok(src.to_vec()),
         Compression::Gzip => {
-            cogzilla_codec::compress_gzip(src).map_err(PmTilesError::Decompress)
+            cogzilla_codec::compress_gzip(src).map_err(|e| PmTilesError::Decompress(e.to_string()))
         }
-        Compression::Brotli => {
-            cogzilla_codec::compress_brotli(src).map_err(PmTilesError::Decompress)
-        }
-        Compression::Zstd => {
-            cogzilla_codec::compress_zstd(src, 3).map_err(PmTilesError::Decompress)
-        }
+        Compression::Brotli => cogzilla_codec::compress_brotli(src)
+            .map_err(|e| PmTilesError::Decompress(e.to_string())),
+        Compression::Zstd => cogzilla_codec::compress_zstd(src, 3)
+            .map_err(|e| PmTilesError::Decompress(e.to_string())),
         Compression::Unknown | Compression::Other(_) => {
             Err(PmTilesError::UnsupportedCompression(comp))
         }
