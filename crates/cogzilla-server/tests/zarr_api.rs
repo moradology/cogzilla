@@ -2328,3 +2328,172 @@ async fn icechunk_remote_branch_revalidates_after_ttl_over_http_and_s3_1298() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn zarr_v3_fill_value_not_nodata_1276() {
+    let tmp = TempDir::new("zarr_v3_fill_not_nodata_1276");
+    let engine = test_engine();
+
+    // 8x12 = 96 pixels with values 0..=3 (24 pixels of each class), matching issue #1276 repro.
+    let (h, w) = (8usize, 12usize);
+    let ys: Vec<f64> = (0..h).map(|r| 35.0 - r as f64 * 10.0).collect(); // 35, 25, ..., -35
+    let xs: Vec<f64> = (0..w).map(|c| -55.0 + c as f64 * 10.0).collect(); // -55, -45, ..., 55
+    let classes: Vec<u8> = (0..(h * w)).map(|i| (i % 4) as u8).collect();
+    let mut classes_with_255 = classes.clone();
+    classes_with_255[1] = 255; // (row=0, col=1) -> lon=-45, lat=35
+
+    let v3_dir = tmp.join("v3_classes.zarr");
+    write_zarr_v3_group(&v3_dir, json!({}));
+    write_zarr_v3_coord_f64(&v3_dir, "y", "Y", &ys, Some("degrees_north"));
+    write_zarr_v3_coord_f64(&v3_dir, "x", "X", &xs, Some("degrees_east"));
+
+    // 1) Zarr v3 uint8 with storage fill_value=0 and NO _FillValue attribute.
+    write_zarr_v3_array_raw(
+        &v3_dir,
+        "cls_no_cf",
+        &[h, w],
+        "uint8",
+        &["y", "x"],
+        json!(0),
+        Some(json!({})),
+        &classes,
+    );
+    // 2) Zarr v3 uint8 with storage fill_value=0 AND CF _FillValue=0.
+    write_zarr_v3_array_raw(
+        &v3_dir,
+        "cls_cf_fill",
+        &[h, w],
+        "uint8",
+        &["y", "x"],
+        json!(0),
+        Some(json!({"_FillValue": 0})),
+        &classes,
+    );
+    // 3) Zarr v3 uint8 with storage fill_value=0 AND CF missing_value=255.
+    write_zarr_v3_array_raw(
+        &v3_dir,
+        "cls_cf_miss",
+        &[h, w],
+        "uint8",
+        &["y", "x"],
+        json!(0),
+        Some(json!({"missing_value": 255})),
+        &classes_with_255,
+    );
+
+    let v3_url = v3_dir.to_string_lossy().to_string();
+
+    // Case 1: cls_no_cf -> nodata is null, all 96 pixels valid (0 masked), min=0.0, 0-cell returns [0.0].
+    let info_no_cf = get_ok_json(&engine, &format!("/zarr/info?url={v3_url}&variable=cls_no_cf")).await;
+    assert_eq!(info_no_cf["nodata_value"], Value::Null, "info={info_no_cf}");
+    assert_eq!(info_no_cf["nodata_type"], "None", "info={info_no_cf}");
+
+    let stats_no_cf =
+        get_ok_json(&engine, &format!("/zarr/statistics?url={v3_url}&variable=cls_no_cf")).await;
+    let b1 = &stats_no_cf["b1"];
+    assert_eq!(b1["valid_pixels"].as_u64().unwrap(), 96, "stats={b1}");
+    assert_eq!(b1["masked_pixels"].as_u64().unwrap(), 0, "stats={b1}");
+    assert_eq!(b1["min"].as_f64().unwrap(), 0.0, "stats={b1}");
+    assert_eq!(b1["max"].as_f64().unwrap(), 3.0, "stats={b1}");
+
+    // Pixel (row=0, col=0) has value 0 at (lon=-55.0, lat=35.0)
+    let pt_zero = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_no_cf"),
+    )
+    .await;
+    assert_eq!(pt_zero["values"], json!([0.0]), "pt={pt_zero}");
+
+    // Case 2: cls_cf_fill -> _FillValue=0 masks the 24 zero pixels.
+    let info_cf_fill =
+        get_ok_json(&engine, &format!("/zarr/info?url={v3_url}&variable=cls_cf_fill")).await;
+    assert_eq!(info_cf_fill["nodata_value"], json!(0.0), "info={info_cf_fill}");
+    assert_eq!(info_cf_fill["nodata_type"], "Nodata", "info={info_cf_fill}");
+
+    let stats_cf_fill =
+        get_ok_json(&engine, &format!("/zarr/statistics?url={v3_url}&variable=cls_cf_fill")).await;
+    let b1_fill = &stats_cf_fill["b1"];
+    assert_eq!(b1_fill["valid_pixels"].as_u64().unwrap(), 72, "stats={b1_fill}");
+    assert_eq!(b1_fill["masked_pixels"].as_u64().unwrap(), 24, "stats={b1_fill}");
+    assert_eq!(b1_fill["min"].as_f64().unwrap(), 1.0, "stats={b1_fill}");
+
+    let pt_fill_zero = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_cf_fill"),
+    )
+    .await;
+    assert_eq!(pt_fill_zero["values"], json!([null]), "pt={pt_fill_zero}");
+
+    // Case 3: cls_cf_miss -> missing_value=255 masks pixel (0, 1) only; 0 remains valid.
+    let info_cf_miss =
+        get_ok_json(&engine, &format!("/zarr/info?url={v3_url}&variable=cls_cf_miss")).await;
+    assert_eq!(info_cf_miss["nodata_value"], json!(255.0), "info={info_cf_miss}");
+    assert_eq!(info_cf_miss["nodata_type"], "Nodata", "info={info_cf_miss}");
+
+    let stats_cf_miss =
+        get_ok_json(&engine, &format!("/zarr/statistics?url={v3_url}&variable=cls_cf_miss")).await;
+    let b1_miss = &stats_cf_miss["b1"];
+    assert_eq!(b1_miss["valid_pixels"].as_u64().unwrap(), 95, "stats={b1_miss}");
+    assert_eq!(b1_miss["masked_pixels"].as_u64().unwrap(), 1, "stats={b1_miss}");
+    assert_eq!(b1_miss["min"].as_f64().unwrap(), 0.0, "stats={b1_miss}");
+
+    let pt_miss_zero = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-55.0,35.0?url={v3_url}&variable=cls_cf_miss"),
+    )
+    .await;
+    assert_eq!(pt_miss_zero["values"], json!([0.0]), "pt={pt_miss_zero}");
+    let pt_miss_255 = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-45.0,35.0?url={v3_url}&variable=cls_cf_miss"),
+    )
+    .await;
+    assert_eq!(pt_miss_255["values"], json!([null]), "pt={pt_miss_255}");
+
+    // Case 4: Zarr v2 control with `.zarray` fill_value=0 (masks 0) and fill_value=null (no nodata).
+    let v2_dir = tmp.join("v2_classes.zarr");
+    write_v2_zarr(
+        &v2_dir,
+        json!({
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "y/.zarray": v2_arr(&[h], &[h], "<f8", json!("NaN")),
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "x/.zarray": v2_arr(&[w], &[w], "<f8", json!("NaN")),
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "v2_fill_zero/.zarray": v2_arr(&[h, w], &[h, w], "|u1", json!(0)),
+            "v2_fill_zero/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
+            "v2_fill_null/.zarray": v2_arr(&[h, w], &[h, w], "|u1", Value::Null),
+            "v2_fill_null/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
+        }),
+        &[
+            ("y/0", f64_le(&ys)),
+            ("x/0", f64_le(&xs)),
+            ("v2_fill_zero/0.0", classes.clone()),
+            ("v2_fill_null/0.0", classes),
+        ],
+    );
+    let v2_url = v2_dir.to_string_lossy().to_string();
+
+    let info_v2_zero =
+        get_ok_json(&engine, &format!("/zarr/info?url={v2_url}&variable=v2_fill_zero")).await;
+    assert_eq!(info_v2_zero["nodata_value"], json!(0.0), "info={info_v2_zero}");
+    assert_eq!(info_v2_zero["nodata_type"], "Nodata", "info={info_v2_zero}");
+    let pt_v2_zero = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-55.0,35.0?url={v2_url}&variable=v2_fill_zero"),
+    )
+    .await;
+    assert_eq!(pt_v2_zero["values"], json!([null]), "pt={pt_v2_zero}");
+
+    let info_v2_null =
+        get_ok_json(&engine, &format!("/zarr/info?url={v2_url}&variable=v2_fill_null")).await;
+    assert_eq!(info_v2_null["nodata_value"], Value::Null, "info={info_v2_null}");
+    assert_eq!(info_v2_null["nodata_type"], "None", "info={info_v2_null}");
+    let pt_v2_null = get_ok_json(
+        &engine,
+        &format!("/zarr/point/-55.0,35.0?url={v2_url}&variable=v2_fill_null"),
+    )
+    .await;
+    assert_eq!(pt_v2_null["values"], json!([0.0]), "pt={pt_v2_null}");
+}
