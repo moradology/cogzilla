@@ -561,3 +561,190 @@ async fn pmtiles_ttl_zero_revalidation_invalidates_changed_remote_archive() {
     let reqs = srv.stats.request_log.lock().unwrap();
     assert!(reqs.iter().any(|(m, _, r)| m == "GET" && *r == Some((0, 0))), "TTL=0 must send Range: bytes=0-0 GET, got {reqs:?}");
 }
+
+fn s3_test_engine(endpoint_url: &str, ttl: std::time::Duration) -> Arc<TileEngine> {
+    let mut store = cogzilla_io::CogStore::new(64 * 1024 * 1024);
+    store.remote_cache_ttl = ttl;
+    store.s3_cfg = Some(cogzilla_io::s3::S3Config {
+        access_key: String::new(),
+        secret_key: String::new(),
+        session_token: None,
+        region: "us-east-1".into(),
+        endpoint_url: Some(endpoint_url.to_string()),
+        no_sign_request: true,
+        requester_pays: false,
+        force_path_style: true,
+        max_retries: 0,
+    });
+    Arc::new(TileEngine::with_store_and_tile_cache(Arc::new(store), 32 * 1024 * 1024))
+}
+
+fn build_leaf_archive(name: &str, color_bias: u8) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut builder = PmTilesBuilder::new(TileType::Png)
+        .with_metadata(json!({"name": name}))
+        .with_internal_compression(Compression::Gzip)
+        .with_tile_compression(Compression::Gzip)
+        .with_max_root_bytes(64)
+        .with_deduplicate(false);
+
+    let (mut tile_seen, mut tile_unseen, mut count) = (Vec::new(), Vec::new(), 0u32);
+    'outer: for ty in 4..19u32 {
+        for tx in 4..19u32 {
+            if count >= 220 {
+                break 'outer;
+            }
+            let png = make_png_rgb(16, 16, |px, py| {
+                [
+                    color_bias.wrapping_add((tx * 7 + px) as u8),
+                    color_bias.wrapping_add((ty * 9 + py) as u8),
+                    (count & 0xff) as u8,
+                ]
+            });
+            if tx == 14 && ty == 4 {
+                tile_seen = png.clone();
+            } else if tx == 15 && ty == 4 {
+                tile_unseen = png.clone();
+            }
+            builder.add_tile(5, tx, ty, png).unwrap();
+            count += 1;
+        }
+    }
+    (builder.build().unwrap(), tile_seen, tile_unseen)
+}
+
+#[tokio::test]
+async fn pmtiles_s3_revalidation_overwrite_same_layout_updates_seen_and_unseen_tiles_and_info() {
+    let _g = CACHE_GUARD.read().await;
+    let srv = MockHttpRangeServer::start().await;
+    let engine = s3_test_engine(&srv.base_url, std::time::Duration::ZERO);
+
+    let (v1_bytes, v1_seen, _v1_unseen) = build_leaf_archive("s3-leaf-v1", 10);
+    let _ = srv.put("/test-bucket/same_layout.pmtiles", v1_bytes, "\"s3-v1\"").await;
+    let s3_url = "s3://test-bucket/same_layout.pmtiles";
+
+    let info1 = get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await;
+    assert_eq!((&info1["metadata"]["name"], &info1["maxzoom"]), (&json!("s3-leaf-v1"), &json!(5)));
+
+    let r1 = get(&engine, &format!("/pmtiles/tiles/5/14/4.png?url={s3_url}")).await;
+    assert_eq!((r1.status, r1.body.as_ref()), (StatusCode::OK, v1_seen.as_slice()));
+    let etag1 = r1.etag().unwrap().to_string();
+
+    // Overwrite in place on S3 with same layout, different pixels, and new ETag.
+    srv.stats.reset();
+    let (v2_bytes, v2_seen, v2_unseen) = build_leaf_archive("s3-leaf-v2", 180);
+    let _ = srv.put("/test-bucket/same_layout.pmtiles", v2_bytes, "\"s3-v2\"").await;
+
+    // Previously seen tile must return new pixels & new ETag (tile cache invalidated by validator).
+    let r2_seen = get(&engine, &format!("/pmtiles/tiles/5/14/4.png?url={s3_url}")).await;
+    assert_eq!((r2_seen.status, r2_seen.body.as_ref()), (StatusCode::OK, v2_seen.as_slice()));
+    let etag2 = r2_seen.etag().unwrap().to_string();
+    assert_ne!(etag1, etag2, "ETag must change after S3 archive overwrite");
+
+    // Unseen tile must return 200 with v2 pixels (never 502 from stale leaf directory offsets).
+    let r2_unseen = get(&engine, &format!("/pmtiles/tiles/5/15/4.png?url={s3_url}")).await;
+    assert_eq!((r2_unseen.status, r2_unseen.body.as_ref()), (StatusCode::OK, v2_unseen.as_slice()));
+
+    // `/pmtiles/info` must reflect the new archive metadata.
+    let info2 = get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await;
+    assert_eq!(info2["metadata"]["name"], json!("s3-leaf-v2"));
+
+    let reqs = srv.stats.request_log.lock().unwrap();
+    assert!(
+        reqs.iter().any(|(m, _, r)| m == "GET" && *r == Some((0, 0))),
+        "TTL=0 S3 revalidation must issue Range: bytes=0-0 GET, got {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn pmtiles_s3_revalidation_overwrite_smaller_root_only_archive() {
+    let _g = CACHE_GUARD.read().await;
+    let srv = MockHttpRangeServer::start().await;
+    let engine = s3_test_engine(&srv.base_url, std::time::Duration::ZERO);
+
+    let (v1_bytes, v1_seen, _) = build_leaf_archive("big-leaf-v1", 20);
+    let v1_len = v1_bytes.len();
+    let _ = srv.put("/test-bucket/shrink.pmtiles", v1_bytes, "\"shrink-v1\"").await;
+    let s3_url = "s3://test-bucket/shrink.pmtiles";
+
+    let info1 = get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await;
+    assert_eq!((&info1["metadata"]["name"], &info1["maxzoom"]), (&json!("big-leaf-v1"), &json!(5)));
+    let r1 = get(&engine, &format!("/pmtiles/tiles/5/14/4.png?url={s3_url}")).await;
+    assert_eq!((r1.status, r1.body.as_ref()), (StatusCode::OK, v1_seen.as_slice()));
+
+    // Overwrite with a much smaller root-only archive (maxzoom=2).
+    let small_png = make_png_rgb(32, 32, |_, _| [42, 142, 242]);
+    let mut b = PmTilesBuilder::new(TileType::Png).with_metadata(json!({"name": "small-root-v2"}));
+    b.add_tile(2, 1, 1, small_png.clone()).unwrap();
+    let v2_bytes = b.build().unwrap();
+    assert!(v2_bytes.len() < v1_len / 4, "expected much smaller root-only archive");
+    let _ = srv.put("/test-bucket/shrink.pmtiles", v2_bytes, "\"shrink-v2\"").await;
+
+    // `/pmtiles/info` must report the updated maxzoom=2 and metadata without 416/502.
+    let info2 = get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await;
+    assert_eq!((&info2["metadata"]["name"], &info2["maxzoom"]), (&json!("small-root-v2"), &json!(2)));
+
+    // Previously valid z=5 tile is now outside maxzoom -> clean 404 (not 416/502).
+    let r_old = get(&engine, &format!("/pmtiles/tiles/5/15/4.png?url={s3_url}")).await;
+    assert_eq!(r_old.status, StatusCode::NOT_FOUND);
+
+    // Tile in the new smaller archive serves cleanly with 200 OK.
+    let r_new = get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={s3_url}")).await;
+    assert_eq!((r_new.status, r_new.body.as_ref()), (StatusCode::OK, small_png.as_slice()));
+}
+
+#[tokio::test]
+async fn pmtiles_s3_mid_ttl_if_match_412_reopens_and_updates_etag() {
+    let _g = CACHE_GUARD.read().await;
+    let srv = MockHttpRangeServer::start().await;
+    let engine = s3_test_engine(&srv.base_url, std::time::Duration::from_secs(300));
+
+    let v1_png = make_png_rgb(32, 32, |_, _| [10, 20, 30]);
+    let _ = srv
+        .put_tiles(
+            "/test-bucket/mid_ttl.pmtiles",
+            TileType::Png,
+            Some(json!({"name": "mid-v1"})),
+            &[(4, 3, 5, v1_png.clone()), (4, 3, 7, v1_png.clone())],
+            "\"mid-v1\"",
+        )
+        .await;
+    let s3_url = "s3://test-bucket/mid_ttl.pmtiles";
+
+    assert_eq!(
+        get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await["metadata"]["name"],
+        json!("mid-v1")
+    );
+    let r1 = get(&engine, &format!("/pmtiles/tiles/4/3/5.png?url={s3_url}")).await;
+    assert_eq!((r1.status, r1.body.as_ref()), (StatusCode::OK, v1_png.as_slice()));
+    let etag_v1 = r1.etag().unwrap().to_string();
+
+    // Overwrite on S3 BEFORE the 300s TTL expires.
+    let v2_png = make_png_rgb(32, 32, |_, _| [210, 160, 110]);
+    let _ = srv
+        .put_tiles(
+            "/test-bucket/mid_ttl.pmtiles",
+            TileType::Png,
+            Some(json!({"name": "mid-v2"})),
+            &[(4, 3, 5, v2_png.clone()), (4, 3, 7, v2_png.clone())],
+            "\"mid-v2\"",
+        )
+        .await;
+
+    // Unseen tile triggers conditional `If-Match` -> 412 -> SourceChanged -> reopen v2 cleanly.
+    let r2_unseen = get(&engine, &format!("/pmtiles/tiles/4/3/7.png?url={s3_url}")).await;
+    assert_eq!((r2_unseen.status, r2_unseen.body.as_ref()), (StatusCode::OK, v2_png.as_slice()));
+
+    // Previously seen tile now uses the reopened v2 archive's validator -> new pixels & ETag.
+    let r2_seen = get(&engine, &format!("/pmtiles/tiles/4/3/5.png?url={s3_url}")).await;
+    assert_eq!((r2_seen.status, r2_seen.body.as_ref()), (StatusCode::OK, v2_png.as_slice()));
+    assert_ne!(
+        r2_seen.etag().unwrap(),
+        etag_v1.as_str(),
+        "mid-TTL reopen must update response ETag"
+    );
+
+    assert_eq!(
+        get_ok_json(&engine, &format!("/pmtiles/info?url={s3_url}")).await["metadata"]["name"],
+        json!("mid-v2")
+    );
+}

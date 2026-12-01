@@ -1208,9 +1208,26 @@ pub async fn fetch_s3_object_capped(
     range_header: Option<&str>,
     max_bytes: usize,
 ) -> Result<bytes::Bytes, IoError> {
-    Ok(fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes))
-        .await?
-        .0)
+    Ok(
+        fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes), None)
+            .await?
+            .bytes,
+    )
+}
+
+/// Execute a ranged S3 `GET` returning full [`crate::error::RangeResponse`] metadata (`ETag`,
+/// `Last-Modified`, total object size) and enforcing optional conditional `If-Match` / validator
+/// freshness checks (`412 Precondition Failed` or ETag/Last-Modified mismatch ->
+/// [`IoError::SourceChanged`]).
+pub(crate) async fn fetch_s3_range_with_meta(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    range_header: &str,
+    max_bytes: usize,
+    validator: Option<&crate::error::RemoteValidator>,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), validator).await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
@@ -1222,7 +1239,206 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     range_header: &str,
     max_bytes: usize,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes)).await
+    let rr = fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes), None).await?;
+    Ok((rr.bytes, rr.total_size))
+}
+
+/// Revalidate a cached S3 object using a 1-byte `Range: bytes=0-0` conditional GET
+/// (`If-None-Match` or `If-Modified-Since`). Returns `Ok(true)` if unchanged (`304` or matching
+/// `ETag`/`Last-Modified`), `Ok(false)` if modified, or `Err` on HTTP/transport failure.
+pub(crate) async fn revalidate_s3_object(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    validator: &crate::error::RemoteValidator,
+) -> Result<bool, IoError> {
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return Ok(false);
+    }
+    let S3RequestContext {
+        client,
+        cfg,
+        dynamic_creds,
+        limiter,
+        metrics,
+    } = *ctx;
+    let region_key = bucket_region_cache_key(cfg, bucket);
+    let mut region = bucket_region_cache()
+        .get(&region_key)
+        .unwrap_or_else(|| cfg.region.clone());
+
+    let mut region_redirected = false;
+    let mut attempt = 0u32;
+
+    loop {
+        let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
+            match dynamic_creds {
+                Some(dc) => dc.resolve_dynamic(client).await,
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let permit = match limiter {
+            Some(l) => Some(l.acquire().await),
+            None => None,
+        };
+        if let Some(m) = metrics {
+            m.remote_range_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let (url, host, canonical_uri) = build_s3_endpoint(bucket, key, &region, cfg);
+        let range_header = Some("bytes=0-0");
+        let mut req = client.get(&url).header("Range", "bytes=0-0");
+        if let Some(ref etag) = validator.etag {
+            req = req.header("If-None-Match", etag);
+        } else if let Some(ref lm) = validator.last_modified {
+            req = req.header("If-Modified-Since", lm);
+        }
+
+        if !cfg.no_sign_request {
+            if cfg.has_credentials() {
+                for (k, v) in sign_s3_get(
+                    &cfg.access_key,
+                    &cfg.secret_key,
+                    cfg.session_token.as_deref(),
+                    &region,
+                    &host,
+                    &canonical_uri,
+                    range_header,
+                    cfg.requester_pays,
+                ) {
+                    req = req.header(k, v);
+                }
+            } else if let Some(ref creds) = resolved_dynamic {
+                for (k, v) in sign_s3_get(
+                    &creds.access_key,
+                    &creds.secret_key,
+                    creds.session_token.as_deref(),
+                    &region,
+                    &host,
+                    &canonical_uri,
+                    range_header,
+                    cfg.requester_pays,
+                ) {
+                    req = req.header(k, v);
+                }
+            } else if cfg.requester_pays {
+                req = req.header("x-amz-request-payer", "requester");
+            }
+        } else if cfg.requester_pays {
+            req = req.header("x-amz-request-payer", "requester");
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if attempt < cfg.max_retries && is_retryable_transport_error(&e) => {
+                if let Some(p) = permit {
+                    p.on_throttle();
+                }
+                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                attempt += 1;
+                continue;
+            }
+            Err(e) => {
+                if let Some(p) = permit
+                    && is_retryable_transport_error(&e)
+                {
+                    p.on_throttle();
+                }
+                return Err(crate::error::io_error_from_reqwest(e));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 304 {
+            if let Some(p) = permit {
+                p.on_success();
+            }
+            return Ok(true);
+        }
+        if status == 200 || status == 206 {
+            let resp_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let resp_lm = resp
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(p) = permit {
+                p.on_success();
+            }
+            let unchanged = match (&validator.etag, &resp_etag) {
+                (Some(exp), Some(got)) => exp == got,
+                _ => match (&validator.last_modified, &resp_lm) {
+                    (Some(exp), Some(got)) => exp == got,
+                    _ => false,
+                },
+            };
+            if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
+                let _ = resp.bytes().await;
+            }
+            return Ok(unchanged);
+        }
+
+        if !region_redirected
+            && matches!(status, 301 | 307 | 400 | 403)
+            && let Some(discovered) = resp
+                .headers()
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| is_valid_aws_region(s) && s != &region)
+        {
+            bucket_region_cache().insert(region_key.clone(), discovered.clone());
+            region = discovered;
+            region_redirected = true;
+            drop(permit);
+            continue;
+        }
+
+        if attempt < cfg.max_retries && is_retryable_status(status) {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let Some(p) = permit {
+                p.on_throttle();
+            }
+            tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
+            attempt += 1;
+            continue;
+        }
+
+        if let Some(p) = permit
+            && is_retryable_status(status)
+        {
+            p.on_throttle();
+        }
+        let cred_err = if !cfg.no_sign_request
+            && !cfg.has_credentials()
+            && resolved_dynamic.is_none()
+        {
+            dynamic_creds.and_then(|dc| dc.last_error())
+        } else {
+            None
+        };
+        return Err(attach_credential_diagnostic(
+            IoError::HttpStatus {
+                status,
+                url: crate::error::redact_http_url(&url),
+            },
+            cred_err,
+        ));
+    }
 }
 
 /// List object keys matching `prefix` on S3 (`ListObjectsV2`): the first `max_keys` keys, at
@@ -1389,7 +1605,8 @@ async fn fetch_s3_inner(
     key: &str,
     range_header: Option<&str>,
     max_bytes: Option<usize>,
-) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+    validator: Option<&crate::error::RemoteValidator>,
+) -> Result<crate::error::RangeResponse, IoError> {
     let S3RequestContext {
         client,
         cfg,
@@ -1401,6 +1618,10 @@ async fn fetch_s3_inner(
     let mut region = bucket_region_cache()
         .get(&region_key)
         .unwrap_or_else(|| cfg.region.clone());
+
+    let strong_etag = validator
+        .and_then(|v| v.etag.as_deref())
+        .filter(|e| !e.trim_start().starts_with("W/"));
 
     let mut region_redirected = false;
     let mut attempt = 0u32;
@@ -1430,6 +1651,9 @@ async fn fetch_s3_inner(
         let mut req = client.get(&url);
         if let Some(rng) = range_header {
             req = req.header("Range", rng);
+        }
+        if let Some(etag) = strong_etag {
+            req = req.header("If-Match", etag);
         }
 
         // Sign request using static config or pre-resolved dynamic ECS/IMDSv2 creds
@@ -1487,6 +1711,11 @@ async fn fetch_s3_inner(
         };
 
         let status = resp.status().as_u16();
+        if status == 412 && validator.is_some() {
+            return Err(IoError::SourceChanged {
+                url: crate::error::redact_http_url(&url),
+            });
+        }
         // Reject HTTP 200 when a non-zero start range was requested: the upstream ignored Range
         // and sent bytes from offset 0, which would silently corrupt tile/IFD parsing.
         if status == 200
@@ -1510,6 +1739,33 @@ async fn fetch_s3_inner(
             });
         }
         if status == 200 || status == 206 {
+            let resp_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let resp_lm = resp
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(v) = validator {
+                let etag_changed = matches!(
+                    (&v.etag, &resp_etag),
+                    (Some(exp), Some(got)) if exp != got
+                );
+                let lm_changed = matches!(
+                    (&v.last_modified, &resp_lm),
+                    (Some(exp), Some(got)) if exp != got
+                );
+                if etag_changed || lm_changed {
+                    return Err(IoError::SourceChanged {
+                        url: crate::error::redact_http_url(&url),
+                    });
+                }
+            }
             let content_range_total = if status == 206 {
                 crate::error::parse_content_range_total(&resp)
             } else {
@@ -1535,7 +1791,12 @@ async fn fetch_s3_inner(
                     } else {
                         Some(body.len() as u64)
                     };
-                    return Ok((body, total_size));
+                    return Ok(crate::error::RangeResponse {
+                        bytes: body,
+                        etag: resp_etag,
+                        last_modified: resp_lm,
+                        total_size,
+                    });
                 }
                 Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
                     return Err(IoError::RangeNotSupported {

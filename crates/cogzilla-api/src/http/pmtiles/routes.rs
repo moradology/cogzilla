@@ -4,7 +4,7 @@ use cogzilla_tiler::deps::io::IoError;
 use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile_with_retry, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
+use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
@@ -89,6 +89,24 @@ fn attach_optional_meta(obj: &mut Value, meta: &cogzilla_tiler::deps::pmtiles::P
     if let Some(ref vl) = meta.vector_layers { obj["vector_layers"] = vl.clone(); }
 }
 
+async fn open_archive_and_metadata(
+    io: &cogzilla_tiler::deps::io::CogStore,
+    pmtiles: &PmTilesState,
+    url: &str,
+) -> Result<(Arc<OpenedPmTiles>, Arc<cogzilla_tiler::deps::pmtiles::PmTilesMetadata>), TilerError> {
+    let archive = open_pmtiles(io, pmtiles, url).await?;
+    match archive.metadata(pmtiles).await {
+        Ok(meta) => Ok((archive, meta)),
+        Err(e) if is_source_changed(&e) => {
+            pmtiles.archive_cache.remove_entry(io.store_id(), url.trim());
+            let fresh = open_pmtiles(io, pmtiles, url).await?;
+            let meta = fresh.metadata(pmtiles).await?;
+            Ok((fresh, meta))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 async fn handle_info(
     io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
@@ -97,8 +115,7 @@ async fn handle_info(
     pp: &PmTilesParams,
     as_geojson: bool,
 ) -> Result<super::super::Resp, TilerError> {
-    let archive = open_pmtiles(io, pmtiles, url).await?;
-    let meta = archive.metadata(pmtiles).await?;
+    let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let wgs84 = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let (bounds, crs_uri) = if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
         (
@@ -147,8 +164,7 @@ async fn handle_bounds(
     url: &str,
     pq: &ParsedQuery,
 ) -> Result<super::super::Resp, TilerError> {
-    let archive = open_pmtiles(io, pmtiles, url).await?;
-    let meta = archive.metadata(pmtiles).await?;
+    let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let wgs84 = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let bounds = if let Some((ref dst, _)) = pq.bounds_crs {
         reproject_wgs84_bounds(wgs84, dst)?
@@ -168,8 +184,7 @@ async fn handle_tilejson(
     pq: &ParsedQuery,
 ) -> Result<super::super::Resp, TilerError> {
     require_pmtiles_tms(tms_id)?;
-    let archive = open_pmtiles(io, pmtiles, url).await?;
-    let meta = archive.metadata(pmtiles).await?;
+    let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let mut tj = json!({
         "tilejson": "3.0.0",
         "name": meta.name.as_deref().unwrap_or(url),
@@ -223,8 +238,7 @@ async fn handle_wmts(
     pq: &ParsedQuery,
 ) -> Result<super::super::Resp, TilerError> {
     require_pmtiles_tms(tms_id)?;
-    let archive = open_pmtiles(io, pmtiles, url).await?;
-    let meta = archive.metadata(pmtiles).await?;
+    let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let bounds = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
     let (def_min, def_max) = (archive.header.min_zoom, archive.header.max_zoom);
     let (minzoom, maxzoom) = match (pq.minzoom, pq.maxzoom) {
@@ -429,15 +443,68 @@ async fn handle_tile(
 
     // 1. Zero-decode pass-through fast path
     if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
-        let ct = archive.header.tile_type.content_type()
+        let mut active_archive = archive;
+        let ct = active_archive
+            .header
+            .tile_type
+            .content_type()
             .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
-        let rendered = engine.tile_cache.get_or_render(cache_key, || async {
-            let bytes = fetch_passthrough_tile_with_retry(&engine.store, pmtiles, url, &archive, z, x, y)
-                .await?;
-            engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
-            Ok((bytes, ct))
-        }).await;
-        return finish_cached_tile(engine, rendered, &PmTileCacheMeta { validator: &archive.validator, tms_id, z, x, y, scale_opt, if_none_match }, pq);
+        let mut rendered = engine
+            .tile_cache
+            .get_or_render(cache_key, || {
+                let arch = Arc::clone(&active_archive);
+                async move {
+                    let bytes = fetch_passthrough_tile(pmtiles, &arch, z, x, y).await?;
+                    engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
+                    Ok((bytes, ct))
+                }
+            })
+            .await;
+        if let Err(EngineError::Io(ref io_e)) = rendered
+            && matches!(io_e.root(), IoError::SourceChanged { .. })
+        {
+            pmtiles
+                .archive_cache
+                .remove_entry(engine.store.store_id(), url.trim());
+            active_archive = open_pmtiles(&engine.store, pmtiles, url).await?;
+            if !active_archive.header.tile_within_bounds(z, x, y) {
+                return Err(TilerError::NotFound(format!(
+                    "tile {z}/{x}/{y} is outside PMTiles archive zoom range ({}..={}) or bounds",
+                    active_archive.header.min_zoom, active_archive.header.max_zoom
+                )));
+            }
+            let fresh_ct = active_archive
+                .header
+                .tile_type
+                .content_type()
+                .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
+            let fresh_key = format!("{path}?{raw_query}#{}", active_archive.validator);
+            rendered = engine
+                .tile_cache
+                .get_or_render(fresh_key, || {
+                    let arch = Arc::clone(&active_archive);
+                    async move {
+                        let bytes = fetch_passthrough_tile(pmtiles, &arch, z, x, y).await?;
+                        engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
+                        Ok((bytes, fresh_ct))
+                    }
+                })
+                .await;
+        }
+        return finish_cached_tile(
+            engine,
+            rendered,
+            &PmTileCacheMeta {
+                validator: &active_archive.validator,
+                tms_id,
+                z,
+                x,
+                y,
+                scale_opt,
+                if_none_match,
+            },
+            pq,
+        );
     }
 
     // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
@@ -526,6 +593,12 @@ async fn handle_tile(
     {
         pmtiles.archive_cache.remove_entry(engine.store.store_id(), url.trim());
         active_archive = open_pmtiles(&engine.store, pmtiles, url).await?;
+        if !active_archive.header.tile_within_bounds(z, x, y) {
+            return Err(TilerError::NotFound(format!(
+                "tile {z}/{x}/{y} is outside PMTiles archive zoom range ({}..={}) or bounds",
+                active_archive.header.min_zoom, active_archive.header.max_zoom
+            )));
+        }
         let fresh_key = format!("{path}?{raw_query}#{}", active_archive.validator);
         rendered = engine.tile_cache.get_or_render(fresh_key, || render_once(&active_archive)).await;
     }

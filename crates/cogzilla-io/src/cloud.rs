@@ -1289,6 +1289,99 @@ pub async fn fetch_gcs_range(
     fetch_gcs_inner(&ctx, bucket, key, Some((start, end)), None).await
 }
 
+/// Fetch a byte range `[start, end)` from Google Cloud Storage returning full
+/// [`crate::error::RangeResponse`] metadata and enforcing optional `If-Match` / validator checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_gcs_range_with_meta(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    start: u64,
+    end: u64,
+    validator: Option<&crate::error::RemoteValidator>,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::error::RangeResponse, IoError> {
+    let ctx = GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
+    fetch_gcs_inner_with_header(&ctx, bucket, key, Some((start, end)), None, None, validator).await
+}
+
+/// Revalidate a cached Google Cloud Storage object via a 1-byte `Range: bytes=0-0` conditional
+/// GET (`If-None-Match` or `If-Modified-Since`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn revalidate_gcs_object(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    validator: &crate::error::RemoteValidator,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<bool, IoError> {
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return Ok(false);
+    }
+    let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
+    let url = format!("{}{}", cfg.endpoint, canonical_uri);
+    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
+    let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
+    let redacted_url = crate::error::redact_http_url(&url);
+
+    crate::retry::execute_revalidate_with_retry(
+        || {
+            let mut req = client.get(&url).header("Range", "bytes=0-0");
+            if let Some(ref etag) = validator.etag {
+                req = req.header("If-None-Match", etag);
+            } else if let Some(ref lm) = validator.last_modified {
+                req = req.header("If-Modified-Since", lm);
+            }
+            if let Some(tok) = &bearer {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            } else if let Some((ak, sk)) = hmac_pair {
+                let (norm_host, full_canonical) =
+                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
+                let sig_headers = crate::s3::sign_s3_get(
+                    ak,
+                    sk,
+                    None,
+                    "auto",
+                    &norm_host,
+                    &full_canonical,
+                    Some("bytes=0-0"),
+                    false,
+                );
+                for (k, v) in sig_headers {
+                    req = req.header(k, v);
+                }
+            }
+            if hmac_pair.is_none()
+                && let Some(proj) = &cfg.user_project
+            {
+                req = req.header("x-goog-user-project", proj);
+            }
+            Ok((req, redacted_url.clone()))
+        },
+        validator,
+        cfg.max_retries,
+        limiter,
+        metrics,
+    )
+    .await
+    .map_err(|err| {
+        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
+        attach_credential_diagnostic(err, cred_err)
+    })
+}
+
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
 /// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
 pub async fn fetch_gcs_suffix_with_size(
@@ -1309,7 +1402,8 @@ pub async fn fetch_gcs_suffix_with_size(
         limiter,
     };
     fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_gcs_inner_with_header(&ctx, bucket, key, None, Some(&range_hdr), max_bytes).await
+        fetch_gcs_inner_with_header(&ctx, bucket, key, None, Some(&range_hdr), max_bytes, None)
+            .await
     })
     .await
 }
@@ -1332,7 +1426,7 @@ pub async fn fetch_gcs_size(
         limiter,
     };
     map_size_probe(
-        fetch_gcs_inner_with_header(&ctx, bucket, key, Some((0, 1)), None, Some(1)).await,
+        fetch_gcs_inner_with_header(&ctx, bucket, key, Some((0, 1)), None, Some(1), None).await,
     )
 }
 
@@ -1364,9 +1458,11 @@ async fn fetch_gcs_inner(
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
 ) -> Result<Bytes, IoError> {
-    Ok(fetch_gcs_inner_with_header(ctx, bucket, key, range, None, max_bytes)
-        .await?
-        .bytes)
+    Ok(
+        fetch_gcs_inner_with_header(ctx, bucket, key, range, None, max_bytes, None)
+            .await?
+            .bytes,
+    )
 }
 
 async fn fetch_gcs_inner_with_header(
@@ -1376,6 +1472,7 @@ async fn fetch_gcs_inner_with_header(
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
+    validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let GcsRequestContext {
         client,
@@ -1389,6 +1486,9 @@ async fn fetch_gcs_inner_with_header(
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
+    let strong_etag = validator
+        .and_then(|v| v.etag.as_deref())
+        .filter(|e| !e.trim_start().starts_with("W/"));
     let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
     let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
 
@@ -1398,6 +1498,9 @@ async fn fetch_gcs_inner_with_header(
             let mut req = client.get(&url);
             if let Some(rh) = &range_hdr {
                 req = req.header("Range", rh);
+            }
+            if let Some(etag) = strong_etag {
+                req = req.header("If-Match", etag);
             }
             if let Some(tok) = &bearer {
                 req = req.header("Authorization", format!("Bearer {tok}"));
@@ -1429,7 +1532,7 @@ async fn fetch_gcs_inner_with_header(
         crate::retry::FetchSpec {
             range,
             max_bytes,
-            validator: None,
+            validator,
             max_retries: cfg.max_retries,
         },
         limiter,
@@ -1451,14 +1554,39 @@ pub fn sign_azure_shared_key(
     x_ms_date: &str,
     access_key_b64: &str,
 ) -> Option<String> {
+    sign_azure_shared_key_with_conditionals(
+        account,
+        container,
+        blob,
+        range_hdr,
+        "",
+        "",
+        "",
+        x_ms_date,
+        access_key_b64,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_azure_shared_key_with_conditionals(
+    account: &str,
+    container: &str,
+    blob: &str,
+    range_hdr: &str,
+    if_modified_since: &str,
+    if_match: &str,
+    if_none_match: &str,
+    x_ms_date: &str,
+    access_key_b64: &str,
+) -> Option<String> {
     let key_bytes = STANDARD.decode(access_key_b64.trim()).ok()?;
     // CanonicalizedHeaders (sorted lowercase) + CanonicalizedResource
     let canonical_headers = format!("x-ms-date:{x_ms_date}\nx-ms-version:{AZURE_API_VERSION}\n");
     let canonical_resource = format!("/{account}/{container}/{}", encode_path(blob));
-    // Azure Blob SharedKey StringToSign (GET, empty Content-Length, Range in slot 11):
+    // Azure Blob SharedKey StringToSign (GET, empty Content-Length, conditional headers in slots 7..=9, Range in slot 11):
     // VERB\nContent-Encoding\nContent-Language\nContent-Length\nContent-MD5\nContent-Type\nDate\nIf-Modified-Since\nIf-Match\nIf-None-Match\nIf-Unmodified-Since\nRange\nCanonicalizedHeaders + CanonicalizedResource
     let string_to_sign = format!(
-        "GET\n\n\n\n\n\n\n\n\n\n\n{range_hdr}\n{canonical_headers}{canonical_resource}"
+        "GET\n\n\n\n\n\n\n{if_modified_since}\n{if_match}\n{if_none_match}\n\n{range_hdr}\n{canonical_headers}{canonical_resource}"
     );
     let mut mac = HmacSha256::new_from_slice(&key_bytes).ok()?;
     mac.update(string_to_sign.as_bytes());
@@ -1495,6 +1623,115 @@ pub async fn fetch_azure_range_with_cache(
     end: u64,
 ) -> Result<Bytes, IoError> {
     fetch_azure_inner(ctx, target, Some((start, end)), None).await
+}
+
+/// Fetch a byte range `[start, end)` from Azure Blob Storage returning full
+/// [`crate::error::RangeResponse`] metadata and enforcing optional `If-Match` / validator checks.
+pub(crate) async fn fetch_azure_range_with_meta(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+    start: u64,
+    end: u64,
+    validator: Option<&crate::error::RemoteValidator>,
+) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_azure_inner_with_header(ctx, target, Some((start, end)), None, None, validator).await
+}
+
+/// Revalidate a cached Azure Blob Storage object via a 1-byte `Range: bytes=0-0` conditional
+/// GET (`If-None-Match` or `If-Modified-Since`).
+pub(crate) async fn revalidate_azure_object(
+    ctx: &AzureRequestContext<'_>,
+    target: &AzureTarget,
+    validator: &crate::error::RemoteValidator,
+) -> Result<bool, IoError> {
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return Ok(false);
+    }
+    let AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    } = *ctx;
+    let base = cfg
+        .endpoint_override
+        .clone()
+        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
+    let clean_url = format!("{}/{}/{}", base, target.container, encode_path(&target.blob));
+    let mut url = clean_url.clone();
+    if !cfg.no_sign
+        && let Some(sas) = &cfg.sas_token
+    {
+        url.push('?');
+        url.push_str(sas);
+    }
+    let needs_managed = !cfg.no_sign
+        && cfg.sas_token.is_none()
+        && cfg.bearer_token.is_none()
+        && cfg.access_key.is_none();
+    let managed_bearer = if needs_managed {
+        token_cache.get_bearer(client).await
+    } else {
+        None
+    };
+    let fell_back_anonymous = needs_managed && managed_bearer.is_none();
+    let (if_none_match, if_modified_since) = if let Some(ref etag) = validator.etag {
+        (etag.as_str(), "")
+    } else if let Some(ref lm) = validator.last_modified {
+        ("", lm.as_str())
+    } else {
+        ("", "")
+    };
+
+    crate::retry::execute_revalidate_with_retry(
+        || {
+            let mut req = client
+                .get(&url)
+                .header("x-ms-version", AZURE_API_VERSION)
+                .header("Range", "bytes=0-0");
+            if !if_none_match.is_empty() {
+                req = req.header("If-None-Match", if_none_match);
+            } else if !if_modified_since.is_empty() {
+                req = req.header("If-Modified-Since", if_modified_since);
+            }
+
+            if !cfg.no_sign && cfg.sas_token.is_none() {
+                if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
+                    req = req.header("Authorization", format!("Bearer {tok}"));
+                } else if let Some(key) = &cfg.access_key {
+                    let date_hdr = format_rfc1123_now();
+                    req = req.header("x-ms-date", &date_hdr);
+                    let Some(auth) = sign_azure_shared_key_with_conditionals(
+                        &target.account,
+                        &target.container,
+                        &target.blob,
+                        "bytes=0-0",
+                        if_modified_since,
+                        "",
+                        if_none_match,
+                        &date_hdr,
+                        key,
+                    ) else {
+                        return Err(IoError::InvalidUri(
+                            "invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string(),
+                        ));
+                    };
+                    req = req.header("Authorization", auth);
+                }
+            }
+            Ok((req, clean_url.clone()))
+        },
+        validator,
+        cfg.max_retries,
+        limiter,
+        metrics,
+    )
+    .await
+    .map_err(|err| {
+        let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
+        attach_credential_diagnostic(err, cred_err)
+    })
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1537,7 +1774,7 @@ pub async fn fetch_azure_suffix_with_size_with_cache(
         limiter,
     };
     fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes).await
+        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes, None).await
     })
     .await
 }
@@ -1570,7 +1807,7 @@ pub async fn fetch_azure_size_with_cache(
         limiter,
     };
     map_size_probe(
-        fetch_azure_inner_with_header(&ctx, target, Some((0, 1)), None, Some(1)).await,
+        fetch_azure_inner_with_header(&ctx, target, Some((0, 1)), None, Some(1), None).await,
     )
 }
 
@@ -1621,9 +1858,11 @@ async fn fetch_azure_inner(
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
 ) -> Result<Bytes, IoError> {
-    Ok(fetch_azure_inner_with_header(ctx, target, range, None, max_bytes)
-        .await?
-        .bytes)
+    Ok(
+        fetch_azure_inner_with_header(ctx, target, range, None, max_bytes, None)
+            .await?
+            .bytes,
+    )
 }
 
 async fn fetch_azure_inner_with_header(
@@ -1632,6 +1871,7 @@ async fn fetch_azure_inner_with_header(
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
+    validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
     let AzureRequestContext {
         client,
@@ -1654,6 +1894,9 @@ async fn fetch_azure_inner_with_header(
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
+    let strong_etag = validator
+        .and_then(|v| v.etag.as_deref())
+        .filter(|e| !e.trim_start().starts_with("W/"));
     let needs_managed = !cfg.no_sign
         && cfg.sas_token.is_none()
         && cfg.bearer_token.is_none()
@@ -1671,6 +1914,9 @@ async fn fetch_azure_inner_with_header(
             if let Some(rh) = &range_hdr {
                 req = req.header("Range", rh);
             }
+            if let Some(etag) = strong_etag {
+                req = req.header("If-Match", etag);
+            }
 
             if !cfg.no_sign && cfg.sas_token.is_none() {
                 if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
@@ -1678,11 +1924,14 @@ async fn fetch_azure_inner_with_header(
                 } else if let Some(key) = &cfg.access_key {
                     let date_hdr = format_rfc1123_now();
                     req = req.header("x-ms-date", &date_hdr);
-                    let Some(auth) = sign_azure_shared_key(
+                    let Some(auth) = sign_azure_shared_key_with_conditionals(
                         &target.account,
                         &target.container,
                         &target.blob,
                         range_hdr.as_deref().unwrap_or(""),
+                        "",
+                        strong_etag.unwrap_or(""),
+                        "",
                         &date_hdr,
                         key,
                     ) else {
@@ -1698,7 +1947,7 @@ async fn fetch_azure_inner_with_header(
         crate::retry::FetchSpec {
             range,
             max_bytes,
-            validator: None,
+            validator,
             max_retries: cfg.max_retries,
         },
         limiter,
