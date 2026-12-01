@@ -4,7 +4,8 @@ use cogzilla_kernel::{
     BandSource, ResampleMode, sample_complex_general_scaled, sample_f64_general, sample_general,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_zarr::ZarrGeo;
+use cogzilla_raster::SampleType;
+use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
 use cogzilla_zonal::PolygonMask;
 
 use super::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
@@ -144,6 +145,52 @@ impl ZarrRectCoords {
         });
         plane
     }
+
+    /// Nearest-neighbor sample into an exact 64-bit integer plane (`i64` or `u64`) without
+    /// converting samples through `f64`.
+    pub fn sample_plane_cpu_exact_int64(
+        &self,
+        win: &ZarrExactInt64Window,
+        grid_w: usize,
+        grid_h: usize,
+    ) -> ZarrExactInt64Plane {
+        let len = grid_w * grid_h;
+        match win.dtype {
+            SampleType::Int64 => {
+                let mut vals = vec![0i64; len];
+                let mut valid = vec![false; len];
+                self.for_each_uv(grid_w, grid_h, |i, u, v| {
+                    if let Some(val) = win.sample_nearest_i64(u as f64, v as f64) {
+                        vals[i] = val;
+                        valid[i] = true;
+                    }
+                });
+                ZarrExactInt64Plane::I64 { vals, valid }
+            }
+            SampleType::Uint64 => {
+                let mut vals = vec![0u64; len];
+                let mut valid = vec![false; len];
+                self.for_each_uv(grid_w, grid_h, |i, u, v| {
+                    if let Some(val) = win.sample_nearest_u64(u as f64, v as f64) {
+                        vals[i] = val;
+                        valid[i] = true;
+                    }
+                });
+                ZarrExactInt64Plane::U64 { vals, valid }
+            }
+            other => unreachable!("sample_plane_cpu_exact_int64 called for {other:?}"),
+        }
+    }
+}
+
+/// Exact 64-bit integer sampled plane with per-pixel validity mask, preserving full 64-bit
+/// precision beyond IEEE-754 `f64`'s `±2^53` exact integer range.
+#[derive(Debug, Clone)]
+pub enum ZarrExactInt64Plane {
+    /// Exact `i64` samples (`0` where `valid[i] == false`).
+    I64 { vals: Vec<i64>, valid: Vec<bool> },
+    /// Exact `u64` samples (`0` where `valid[i] == false`).
+    U64 { vals: Vec<u64>, valid: Vec<bool> },
 }
 
 #[derive(Debug)]

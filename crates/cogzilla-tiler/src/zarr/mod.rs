@@ -42,8 +42,8 @@ pub use self::cache::{
 };
 pub use self::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 pub use self::grid_coords::{
-    BuiltZarrRectCoords, ZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
-    sample_zarr_scalar,
+    BuiltZarrRectCoords, ZarrExactInt64Plane, ZarrRectCoords, ZarrRectCoordsParams,
+    build_zarr_rect_coords, sample_zarr_scalar,
 };
 pub use self::grid_plan::{
     build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
@@ -55,14 +55,15 @@ pub use self::kerchunk_parquet::{
 pub use self::render_encode::window_blocks_as_band_source;
 pub use self::render::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams,
-    ZarrF64EncodeParams, ZarrGpuRenderParams, ZarrNonSpatialSliceParams, ZarrRectScalarParams,
-    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams,
-    configure_band_source, coord_range_hint, effective_zarr_nodata, encode_zarr_f64_plane,
-    encode_zarr_npy, encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed,
-    encode_zarr_raw_tif, f32_plane_to_le_bytes, find_coord_meta, make_zarr_multiband_key,
-    make_zarr_slab_key, read_zarr_window, render_zarr_rect_scalar_plane,
-    resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices, resolve_zarr_selection,
-    resolve_zarr_tif_dtype, try_render_zarr_gpu, zarr_wide_f64_dtype,
+    ZarrExactInt64EncodeParams, ZarrF64EncodeParams, ZarrGpuRenderParams,
+    ZarrNonSpatialSliceParams, ZarrRectScalarParams, ZarrRenderOpts, ZarrRenderSpec,
+    ZarrSelectionParams, ZarrWindowReadParams, configure_band_source, coord_range_hint,
+    effective_zarr_nodata, encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy,
+    encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
+    f32_plane_to_le_bytes, find_coord_meta, make_zarr_multiband_key, make_zarr_slab_key,
+    read_zarr_window, render_zarr_rect_scalar_plane, resolve_non_spatial_slices_parts,
+    resolve_temporal_axis_and_slices, resolve_zarr_selection, resolve_zarr_tif_dtype,
+    try_render_zarr_gpu, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 pub use self::store_adapter::{
     ByteStoreZarrAdapter, ZarrByteStore, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,

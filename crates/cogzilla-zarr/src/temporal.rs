@@ -772,12 +772,20 @@ pub(crate) fn decode_sample_f64(
             if nodata == Some(v) { f64::NAN } else { v }
         }
         SampleType::Int64 => {
-            let v = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
-            if nodata == Some(v) { f64::NAN } else { v }
+            let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
+            if nodata.and_then(crate::reader::exact_i64_from_f64) == Some(raw) {
+                f64::NAN
+            } else {
+                raw as f64
+            }
         }
         SampleType::Uint64 => {
-            let v = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]) as f64;
-            if nodata == Some(v) { f64::NAN } else { v }
+            let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
+            if nodata.and_then(crate::reader::exact_u64_from_f64) == Some(raw) {
+                f64::NAN
+            } else {
+                raw as f64
+            }
         }
         SampleType::Float64 => {
             let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);

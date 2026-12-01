@@ -21,7 +21,10 @@ use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
     decode_sample_f64,
 };
-use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
+use crate::{
+    ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, ZarrVersion, arrange_dims,
+    decode_chunk_bytes,
+};
 
 /// Default concurrency limit for chunk fetches inside a single window read.
 pub const DEFAULT_CHUNK_CONCURRENCY: usize = 16;
@@ -317,6 +320,285 @@ impl ChunkWindow {
     }
 }
 
+/// Exact 64-bit integer nodata value for `Int64` / `Uint64` Zarr arrays, avoiding IEEE-754
+/// `f64` 53-bit significand rounding for values with magnitude above `2^53`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExactInt64Nodata {
+    /// Exact signed 64-bit integer nodata value.
+    I64(i64),
+    /// Exact unsigned 64-bit integer nodata value.
+    U64(u64),
+}
+
+/// Convert a finite integral `f64` in `[-2^63, 2^63)` to its exact `i64` representation.
+#[inline]
+pub(crate) fn exact_i64_from_f64(v: f64) -> Option<i64> {
+    if v.is_finite()
+        && v.fract() == 0.0
+        && ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&v)
+    {
+        Some(v as i64)
+    } else {
+        None
+    }
+}
+
+/// Convert a finite integral `f64` in `[0, 2^64)` to its exact `u64` representation.
+#[inline]
+pub(crate) fn exact_u64_from_f64(v: f64) -> Option<u64> {
+    if v.is_finite() && v.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&v) {
+        Some(v as u64)
+    } else {
+        None
+    }
+}
+
+fn exact_int64_from_json(v: &serde_json::Value, dtype: SampleType) -> Option<ExactInt64Nodata> {
+    match (dtype, v) {
+        (SampleType::Int64, serde_json::Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().and_then(exact_i64_from_f64))
+            .map(ExactInt64Nodata::I64),
+        (SampleType::Uint64, serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().and_then(exact_u64_from_f64))
+            .map(ExactInt64Nodata::U64),
+        (SampleType::Int64, serde_json::Value::Bool(b)) => {
+            Some(ExactInt64Nodata::I64(i64::from(*b)))
+        }
+        (SampleType::Uint64, serde_json::Value::Bool(b)) => {
+            Some(ExactInt64Nodata::U64(u64::from(*b)))
+        }
+        _ => None,
+    }
+}
+
+async fn resolve_exact_int64_nodata(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    meta: &ArrayMeta,
+) -> Option<ExactInt64Nodata> {
+    if !matches!(meta.dtype, SampleType::Int64 | SampleType::Uint64) {
+        return None;
+    }
+    if let Some(v) = meta.attributes.get("_FillValue").filter(|v| !v.is_null()) {
+        return exact_int64_from_json(v, meta.dtype);
+    }
+    if let Some(v) = meta.attributes.get("missing_value").filter(|v| !v.is_null()) {
+        return exact_int64_from_json(v, meta.dtype);
+    }
+    let fv = meta.fill_value?;
+    // For values with |fv| >= 2^53, `ArrayMeta::fill_value: Option<f64>` may have rounded the
+    // JSON integer; re-read the raw metadata JSON from `store` when available so exact 64-bit
+    // fill values like `9007199254740993` or `u64::MAX` are preserved.
+    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
+        let meta_file = match meta.version {
+            ZarrVersion::V3 => "zarr.json",
+            ZarrVersion::V2 => ".zarray",
+        };
+        let meta_key = if prefix.is_empty() {
+            meta_file.to_string()
+        } else {
+            format!("{prefix}/{meta_file}")
+        };
+        if let Ok(Some(raw)) = store.get(&meta_key).await
+            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Some(exact) = parsed
+                .get("fill_value")
+                .filter(|v| !v.is_null())
+                .and_then(|v| exact_int64_from_json(v, meta.dtype))
+        {
+            return Some(exact);
+        }
+    }
+    match meta.dtype {
+        SampleType::Int64 => exact_i64_from_f64(fv).map(ExactInt64Nodata::I64),
+        SampleType::Uint64 => exact_u64_from_f64(fv).map(ExactInt64Nodata::U64),
+        _ => None,
+    }
+}
+
+/// Decoded 64-bit integer chunk storage preserving exact values beyond `±2^53`.
+#[derive(Debug, Clone)]
+pub enum ExactInt64BlockData {
+    /// Exact signed 64-bit integer chunk samples with optional exact nodata values.
+    I64 {
+        data: Box<[i64]>,
+        nodata: Option<i64>,
+        nodata_override: Option<i64>,
+    },
+    /// Exact unsigned 64-bit integer chunk samples with optional exact nodata values.
+    U64 {
+        data: Box<[u64]>,
+        nodata: Option<u64>,
+        nodata_override: Option<u64>,
+    },
+}
+
+impl ExactInt64BlockData {
+    /// Number of stored samples in this chunk block.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::I64 { data, .. } => data.len(),
+            Self::U64 { data, .. } => data.len(),
+        }
+    }
+
+    /// Returns `true` if this chunk block contains zero samples.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// One decoded exact 64-bit integer chunk with valid (edge-truncated) dimensions.
+#[derive(Debug, Clone)]
+pub struct ExactInt64Block {
+    pub data: ExactInt64BlockData,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Decoded exact `i64`/`u64` chunk blocks for a spatial pixel window, used for lossless
+/// unstyled nearest-neighbor `.npy` and `.tif` rendering.
+#[derive(Debug)]
+pub struct ZarrExactInt64Window {
+    pub window: ChunkWindow,
+    pub dtype: SampleType,
+    pub blocks: Vec<Option<ExactInt64Block>>,
+}
+
+impl ZarrExactInt64Window {
+    /// Whether 2-D sample coordinate `(u, v)` lies inside the raster's
+    /// `[-0.5, ifd_w - 0.5] × [-0.5, ifd_h - 0.5]` sample extent.
+    #[inline]
+    pub fn contains_sample_f64(&self, u: f64, v: f64) -> bool {
+        u.is_finite()
+            && u >= -0.5
+            && u <= self.window.ifd_w as f64 - 0.5
+            && v.is_finite()
+            && v >= -0.5
+            && v <= self.window.ifd_h as f64 - 0.5
+    }
+
+    /// Sample exact `i64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
+    /// or nodata pixels.
+    #[inline]
+    pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
+        if col < 0
+            || row < 0
+            || col >= self.window.ifd_w as i32
+            || row >= self.window.ifd_h as i32
+            || self.window.tile_w == 0
+            || self.window.tile_h == 0
+        {
+            return None;
+        }
+        let col = col as u32;
+        let row = row as u32;
+        let tx = col / self.window.tile_w;
+        let lx = col % self.window.tile_w;
+        let ty = row / self.window.tile_h;
+        let ly = row % self.window.tile_h;
+        let gx = tx.wrapping_sub(self.window.tx0);
+        let gy = ty.wrapping_sub(self.window.ty0);
+        if gx >= self.window.grid_w || gy >= self.window.grid_h {
+            return None;
+        }
+        let bidx = (gy as usize) * (self.window.grid_w as usize) + (gx as usize);
+        let blk = self.blocks.get(bidx)?.as_ref()?;
+        if ly >= blk.height || lx >= blk.width {
+            return None;
+        }
+        let pidx = (ly as usize) * (self.window.tile_w as usize) + (lx as usize);
+        match &blk.data {
+            ExactInt64BlockData::I64 {
+                data,
+                nodata,
+                nodata_override,
+            } => {
+                let v = *data.get(pidx)?;
+                if *nodata == Some(v) || *nodata_override == Some(v) {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            ExactInt64BlockData::U64 { .. } => None,
+        }
+    }
+
+    /// Sample exact `u64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
+    /// or nodata pixels.
+    #[inline]
+    pub fn sample_u64_checked(&self, col: i32, row: i32) -> Option<u64> {
+        if col < 0
+            || row < 0
+            || col >= self.window.ifd_w as i32
+            || row >= self.window.ifd_h as i32
+            || self.window.tile_w == 0
+            || self.window.tile_h == 0
+        {
+            return None;
+        }
+        let col = col as u32;
+        let row = row as u32;
+        let tx = col / self.window.tile_w;
+        let lx = col % self.window.tile_w;
+        let ty = row / self.window.tile_h;
+        let ly = row % self.window.tile_h;
+        let gx = tx.wrapping_sub(self.window.tx0);
+        let gy = ty.wrapping_sub(self.window.ty0);
+        if gx >= self.window.grid_w || gy >= self.window.grid_h {
+            return None;
+        }
+        let bidx = (gy as usize) * (self.window.grid_w as usize) + (gx as usize);
+        let blk = self.blocks.get(bidx)?.as_ref()?;
+        if ly >= blk.height || lx >= blk.width {
+            return None;
+        }
+        let pidx = (ly as usize) * (self.window.tile_w as usize) + (lx as usize);
+        match &blk.data {
+            ExactInt64BlockData::U64 {
+                data,
+                nodata,
+                nodata_override,
+            } => {
+                let v = *data.get(pidx)?;
+                if *nodata == Some(v) || *nodata_override == Some(v) {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+            ExactInt64BlockData::I64 { .. } => None,
+        }
+    }
+
+    /// Nearest-neighbor sample at floating-point pixel coordinates `(u, v)` for `Int64`.
+    #[inline]
+    pub fn sample_nearest_i64(&self, u: f64, v: f64) -> Option<i64> {
+        if !self.contains_sample_f64(u, v) {
+            return None;
+        }
+        let ix = (u + 0.5).floor() as i32;
+        let iy = (v + 0.5).floor() as i32;
+        self.sample_i64_checked(ix, iy)
+    }
+
+    /// Nearest-neighbor sample at floating-point pixel coordinates `(u, v)` for `Uint64`.
+    #[inline]
+    pub fn sample_nearest_u64(&self, u: f64, v: f64) -> Option<u64> {
+        if !self.contains_sample_f64(u, v) {
+            return None;
+        }
+        let ix = (u + 0.5).floor() as i32;
+        let iy = (v + 0.5).floor() as i32;
+        self.sample_u64_checked(ix, iy)
+    }
+}
+
 /// Decoded chunk blocks for a window, ready to borrow into a kernel `BandSource` with zero copies.
 #[derive(Debug)]
 pub struct ZarrWindowBlocks {
@@ -521,6 +803,89 @@ impl<'a> ChunkWindowRequest<'a> {
             window,
             blocks,
             scale_offset,
+        })
+    }
+
+    /// Fetch and decode all covering chunks for an `Int64` or `Uint64` array without converting
+    /// samples through `f64`, preserving exact 64-bit integers beyond `±2^53` and exact nodata
+    /// comparisons.
+    pub async fn read_chunk_window_exact_int64(
+        &self,
+        store: &dyn ZarrStore,
+        nodata_override: Option<f64>,
+    ) -> Result<ZarrExactInt64Window, ZarrError> {
+        let dtype = self.meta.numeric_dtype()?;
+        if !matches!(dtype, SampleType::Int64 | SampleType::Uint64) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "exact 64-bit integer window read requires int64 or uint64 dtype, got {dtype:?}"
+                ),
+            });
+        }
+        let (owned_dims, owned_pinned);
+        let (dims, pinned): (&ArrangedDims, &[(usize, u64)]) = match self.dims {
+            Some(d) => (d, self.pinned),
+            None => {
+                let (d, p) = pin_band_dims(self.meta, self.band_idx)?;
+                owned_dims = d;
+                owned_pinned = p;
+                (&owned_dims, &owned_pinned)
+            }
+        };
+        let window =
+            ChunkWindow::from_pixel_window_dims(self.meta, dims, self.x0, self.y0, self.x1, self.y1)?;
+        window.check_caps(self.meta, &self.caps)?;
+        if window.chunk_count() == 0 {
+            return Ok(ZarrExactInt64Window {
+                window,
+                dtype,
+                blocks: Vec::new(),
+            });
+        }
+        let mut coords = Vec::with_capacity(window.chunk_count());
+        for gy in 0..window.grid_h {
+            let ty = window.ty0 + gy;
+            for gx in 0..window.grid_w {
+                coords.push((window.tx0 + gx, ty));
+            }
+        }
+        let prefix = self.array_prefix.trim_matches('/');
+        let exact_nodata = resolve_exact_int64_nodata(store, prefix, self.meta).await;
+        let blocks = read_chunk_coords_with_slices_and_caps_map(
+            store,
+            &ChunkCoordsReadRequest {
+                array_prefix: self.array_prefix,
+                meta: self.meta,
+                grid: ChunkGridDims {
+                    ifd_w: window.ifd_w,
+                    ifd_h: window.ifd_h,
+                    tile_w: window.tile_w,
+                    tile_h: window.tile_h,
+                },
+                coords: &coords,
+                max_concurrency: self.max_concurrency,
+                caps: &self.caps,
+            },
+            dims,
+            pinned,
+            |plane_bytes, valid_w, valid_h| {
+                bytes_to_exact_int64_block(
+                    plane_bytes,
+                    dtype,
+                    window.tile_w,
+                    window.tile_h,
+                    valid_w,
+                    valid_h,
+                    exact_nodata,
+                    nodata_override,
+                )
+            },
+        )
+        .await?;
+        Ok(ZarrExactInt64Window {
+            window,
+            dtype,
+            blocks,
         })
     }
 }
@@ -842,6 +1207,44 @@ async fn read_chunk_coords_with_slices_and_caps(
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    let dtype = req.meta.numeric_dtype()?;
+    let nodata = req.meta.effective_nodata();
+    let prefix = req.array_prefix.trim_matches('/');
+    let exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
+    let tile_w = req.grid.tile_w;
+    let tile_h = req.grid.tile_h;
+    read_chunk_coords_with_slices_and_caps_map(
+        store,
+        req,
+        dims,
+        pinned,
+        |plane_bytes, valid_w, valid_h| {
+            bytes_to_decoded_band_with_exact_nodata(
+                plane_bytes,
+                dtype,
+                tile_w,
+                tile_h,
+                valid_w,
+                valid_h,
+                nodata,
+                exact_int64_nodata,
+            )
+        },
+    )
+    .await
+}
+
+async fn read_chunk_coords_with_slices_and_caps_map<T, F>(
+    store: &dyn ZarrStore,
+    req: &ChunkCoordsReadRequest<'_>,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    decode_plane: F,
+) -> Result<Vec<Option<T>>, ZarrError>
+where
+    T: Send,
+    F: Fn(&[u8], u32, u32) -> T + Send + Sync,
+{
     let ChunkCoordsReadRequest {
         array_prefix,
         meta,
@@ -940,7 +1343,6 @@ async fn read_chunk_coords_with_slices_and_caps(
         local_non_spatial.push((ax, (idx % cd) as usize));
     }
 
-    let nodata = meta.effective_nodata();
     let has_fill = meta.fill_value.is_some();
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
@@ -952,7 +1354,7 @@ async fn read_chunk_coords_with_slices_and_caps(
         .map(|(slot, &(tx, ty))| (slot, tx, ty))
         .collect();
 
-    let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
+    let mut blocks: Vec<Option<T>> = (0..count).map(|_| None).collect();
     let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
 
     if let Some(ref scfg) = sharding {
@@ -998,15 +1400,7 @@ async fn read_chunk_coords_with_slices_and_caps(
             )?;
             let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = bytes_to_decoded_band(
-                plane_bytes.as_ref(),
-                dtype,
-                tile_w,
-                tile_h,
-                valid_w,
-                valid_h,
-                nodata,
-            );
+            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
             Ok::<_, ZarrError>((slot, band))
         });
 
@@ -1050,15 +1444,7 @@ async fn read_chunk_coords_with_slices_and_caps(
             )?;
             let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = bytes_to_decoded_band(
-                plane_bytes.as_ref(),
-                dtype,
-                tile_w,
-                tile_h,
-                valid_w,
-                valid_h,
-                nodata,
-            );
+            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
             Ok::<_, ZarrError>((slot, band))
         });
         for result in results {
@@ -2105,10 +2491,62 @@ pub(crate) fn extract_2d_plane_nd<'a>(
     Ok(Cow::Owned(out))
 }
 
-/// Convert native-endian C-order 2-D chunk bytes (stride `tile_w`, rows `tile_h`) into a
-/// [`DecodedBand`] with exact edge dimensions `(valid_w, valid_h)` and accurate [`BlockStats`]
-/// computed strictly over `0..valid_h, 0..valid_w`.
-pub(crate) fn bytes_to_decoded_band(
+#[allow(clippy::too_many_arguments)]
+fn bytes_to_exact_int64_block(
+    bytes: &[u8],
+    dtype: SampleType,
+    tile_w: u32,
+    tile_h: u32,
+    valid_w: u32,
+    valid_h: u32,
+    exact_nodata: Option<ExactInt64Nodata>,
+    nodata_override: Option<f64>,
+) -> ExactInt64Block {
+    let total = (tile_w as usize) * (tile_h as usize);
+    let data = match dtype {
+        SampleType::Int64 => {
+            let mut vals = Vec::with_capacity(total);
+            for &c in bytes[..total * 8].as_chunks::<8>().0 {
+                vals.push(i64::from_ne_bytes(c));
+            }
+            let nodata = match exact_nodata {
+                Some(ExactInt64Nodata::I64(v)) => Some(v),
+                _ => None,
+            };
+            let nodata_override = nodata_override.and_then(exact_i64_from_f64);
+            ExactInt64BlockData::I64 {
+                data: vals.into_boxed_slice(),
+                nodata,
+                nodata_override,
+            }
+        }
+        SampleType::Uint64 => {
+            let mut vals = Vec::with_capacity(total);
+            for &c in bytes[..total * 8].as_chunks::<8>().0 {
+                vals.push(u64::from_ne_bytes(c));
+            }
+            let nodata = match exact_nodata {
+                Some(ExactInt64Nodata::U64(v)) => Some(v),
+                _ => None,
+            };
+            let nodata_override = nodata_override.and_then(exact_u64_from_f64);
+            ExactInt64BlockData::U64 {
+                data: vals.into_boxed_slice(),
+                nodata,
+                nodata_override,
+            }
+        }
+        _ => unreachable!("bytes_to_exact_int64_block called for non-int64/uint64 dtype"),
+    };
+    ExactInt64Block {
+        data,
+        width: valid_w,
+        height: valid_h,
+    }
+}
+
+#[cfg(test)]
+fn bytes_to_decoded_band(
     bytes: &[u8],
     dtype: SampleType,
     tile_w: u32,
@@ -2116,6 +2554,25 @@ pub(crate) fn bytes_to_decoded_band(
     valid_w: u32,
     valid_h: u32,
     nodata: Option<f64>,
+) -> DecodedBand {
+    bytes_to_decoded_band_with_exact_nodata(
+        bytes, dtype, tile_w, tile_h, valid_w, valid_h, nodata, None,
+    )
+}
+
+/// Convert native-endian C-order 2-D chunk bytes (stride `tile_w`, rows `tile_h`) into a
+/// [`DecodedBand`] with exact edge dimensions `(valid_w, valid_h)` and accurate [`BlockStats`]
+/// computed strictly over `0..valid_h, 0..valid_w`.
+#[allow(clippy::too_many_arguments)]
+fn bytes_to_decoded_band_with_exact_nodata(
+    bytes: &[u8],
+    dtype: SampleType,
+    tile_w: u32,
+    tile_h: u32,
+    valid_w: u32,
+    valid_h: u32,
+    nodata: Option<f64>,
+    exact_int64_nodata: Option<ExactInt64Nodata>,
 ) -> DecodedBand {
     let tw = tile_w as usize;
     let th = tile_h as usize;
@@ -2224,15 +2681,31 @@ pub(crate) fn bytes_to_decoded_band(
                     }
                 }
                 SampleType::Int64 => {
+                    let nd_i64 = match exact_int64_nodata {
+                        Some(ExactInt64Nodata::I64(v)) => Some(v),
+                        _ => nd_f64.and_then(exact_i64_from_f64),
+                    };
                     for &c in bytes[..total * 8].as_chunks::<8>().0 {
-                        let v = i64::from_ne_bytes(c) as f64;
-                        data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
+                        let raw = i64::from_ne_bytes(c);
+                        data.push(if nd_i64 == Some(raw) {
+                            f64::NAN
+                        } else {
+                            raw as f64
+                        });
                     }
                 }
                 SampleType::Uint64 => {
+                    let nd_u64 = match exact_int64_nodata {
+                        Some(ExactInt64Nodata::U64(v)) => Some(v),
+                        _ => nd_f64.and_then(exact_u64_from_f64),
+                    };
                     for &c in bytes[..total * 8].as_chunks::<8>().0 {
-                        let v = u64::from_ne_bytes(c) as f64;
-                        data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
+                        let raw = u64::from_ne_bytes(c);
+                        data.push(if nd_u64 == Some(raw) {
+                            f64::NAN
+                        } else {
+                            raw as f64
+                        });
                     }
                 }
                 SampleType::Float64 => {
@@ -3618,5 +4091,122 @@ mod tests {
             _ => None,
         });
         assert_eq!(fallback, ZarrCaps::default());
+    }
+
+    #[tokio::test]
+    async fn exact_uint64_above_2_pow_53_preserves_values_and_fill_mask() {
+        let zarr_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9007199254740992,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"]
+        }"#;
+        let meta = ArrayMeta::from_v3(zarr_json).unwrap();
+        let samples: [u64; 4] = [
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_995,
+            u64::MAX,
+        ];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut store = MemoryStore::new();
+        store.insert("u64var/zarr.json", zarr_json.to_vec());
+        store.insert("u64var/c/0/0", raw);
+
+        // 1. Exact 64-bit integer window preserves all values bit-exact and masks only fill_value.
+        let win = ChunkWindowRequest::new("u64var", &meta, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&store, None)
+            .await
+            .unwrap();
+        assert_eq!(win.sample_u64_checked(0, 0), None);
+        assert_eq!(win.sample_u64_checked(1, 0), Some(9_007_199_254_740_993));
+        assert_eq!(win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
+        assert_eq!(win.sample_u64_checked(1, 1), Some(u64::MAX));
+
+        // 2. Standard BandData::F64 window must NOT falsely mask 9007199254740993 as nodata!
+        let wb = read_chunk_window(&store, "u64var", &meta, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb.sample_f64_checked(0, 0).is_nan());
+        assert!(!wb.sample_f64_checked(1, 0).is_nan());
+        assert!(!wb.sample_f64_checked(0, 1).is_nan());
+        assert!(!wb.sample_f64_checked(1, 1).is_nan());
+
+        // 3. Odd fill_value above 2^53 (not representable in f64) is resolved from zarr.json!
+        let odd_fill_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "uint64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 9007199254740993,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"]
+        }"#;
+        let odd_meta = ArrayMeta::from_v3(odd_fill_json).unwrap();
+        let mut odd_store = MemoryStore::new();
+        odd_store.insert("u64odd/zarr.json", odd_fill_json.to_vec());
+        odd_store.insert(
+            "u64odd/c/0/0",
+            samples.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        );
+        let odd_win = ChunkWindowRequest::new("u64odd", &odd_meta, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&odd_store, None)
+            .await
+            .unwrap();
+        assert_eq!(odd_win.sample_u64_checked(0, 0), Some(9_007_199_254_740_992));
+        assert_eq!(odd_win.sample_u64_checked(1, 0), None);
+        assert_eq!(odd_win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
+        assert_eq!(odd_win.sample_u64_checked(1, 1), Some(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn exact_int64_above_2_pow_53_preserves_values_and_fill_mask() {
+        let zarr_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "int64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": -9007199254740992,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"]
+        }"#;
+        let meta = ArrayMeta::from_v3(zarr_json).unwrap();
+        let samples: [i64; 4] = [
+            -9_007_199_254_740_992,
+            -9_007_199_254_740_993,
+            -9_007_199_254_740_995,
+            i64::MAX,
+        ];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut store = MemoryStore::new();
+        store.insert("i64var/zarr.json", zarr_json.to_vec());
+        store.insert("i64var/c/0/0", raw);
+
+        let win = ChunkWindowRequest::new("i64var", &meta, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&store, None)
+            .await
+            .unwrap();
+        assert_eq!(win.sample_i64_checked(0, 0), None);
+        assert_eq!(win.sample_i64_checked(1, 0), Some(-9_007_199_254_740_993));
+        assert_eq!(win.sample_i64_checked(0, 1), Some(-9_007_199_254_740_995));
+        assert_eq!(win.sample_i64_checked(1, 1), Some(i64::MAX));
+
+        // Standard BandData::F64 window must NOT falsely mask -9007199254740993 as nodata!
+        let wb = read_chunk_window(&store, "i64var", &meta, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb.sample_f64_checked(0, 0).is_nan());
+        assert!(!wb.sample_f64_checked(1, 0).is_nan());
+        assert!(!wb.sample_f64_checked(0, 1).is_nan());
+        assert!(!wb.sample_f64_checked(1, 1).is_nan());
     }
 }

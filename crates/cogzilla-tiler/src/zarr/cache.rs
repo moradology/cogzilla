@@ -708,6 +708,30 @@ impl ZarrCaches {
             .fetch_add(decoded_bytes, Ordering::Relaxed);
     }
 
+    /// Record chunk/hole/decoded-byte metrics for an exact 64-bit integer Zarr window read.
+    pub fn record_exact_int64_window_metrics(&self, wb: &cogzilla_zarr::ZarrExactInt64Window) {
+        let mut present = 0u64;
+        let mut holes = 0u64;
+        let mut decoded_bytes = 0u64;
+        for blk in &wb.blocks {
+            match blk {
+                Some(b) => {
+                    present += 1;
+                    decoded_bytes =
+                        decoded_bytes.saturating_add((b.data.len() as u64).saturating_mul(8));
+                }
+                None => holes += 1,
+            }
+        }
+        self.metrics
+            .chunks_fetched
+            .fetch_add(present, Ordering::Relaxed);
+        self.metrics.chunk_holes.fetch_add(holes, Ordering::Relaxed);
+        self.metrics
+            .bytes_decoded
+            .fetch_add(decoded_bytes, Ordering::Relaxed);
+    }
+
     /// Record chunk/hole/decoded-byte metrics for a streamed timeseries `tz` slab.
     pub fn record_timeseries_slab_metrics(&self, slab: &TimeseriesTzSlab) {
         let mut present = 0u64;
