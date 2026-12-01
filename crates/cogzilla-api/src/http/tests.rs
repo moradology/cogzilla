@@ -1317,3 +1317,165 @@ async fn cog_get_statistics_coalesces_singleflight_and_invalidates_on_change_956
 
     let _ = std::fs::remove_file(&tmp_cog);
 }
+
+#[tokio::test]
+async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
+    use std::sync::atomic::Ordering;
+
+    let world = 20_037_508.342_789_244_f64;
+    let pid = std::process::id();
+    let w = 32usize;
+    let h = 32usize;
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let elev = (x as f32) * 5.0 + (y as f32) * 3.0;
+            raw.extend_from_slice(&elev.to_le_bytes());
+        }
+    }
+    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_mvt_etag_1145_{pid}.tif"));
+    std::fs::write(
+        &tmp_cog,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(
+            w as u32,
+            h as u32,
+            &raw,
+            [-world, -world, world, world],
+            3857,
+            false,
+        ),
+    )
+    .unwrap();
+
+    for (cache_bytes, label) in [(0usize, "cache-disabled"), (4 * 1024 * 1024, "cache-enabled")] {
+        let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+            cache_bytes,
+        ));
+
+        for ext in ["mvt", "pbf"] {
+            let uri = format!(
+                "/cog/tiles/WebMercatorQuad/0/0/0.{ext}?url={}&bidx=1&algorithm=contours&increment=25",
+                tmp_cog.display()
+            );
+            let misses_before = engine.tile_cache.misses.load(Ordering::Relaxed);
+            let hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+
+            // 1. Initial GET emits application/vnd.mapbox-vector-tile + stable weak ETag.
+            let (st1, hdrs1, body1) = get_req(&engine, &uri).await;
+            assert_eq!(st1, StatusCode::OK, "{label} .{ext}: body={}", String::from_utf8_lossy(&body1));
+            assert_eq!(
+                hdrs1.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("application/vnd.mapbox-vector-tile"),
+                "{label} .{ext}: content-type"
+            );
+            assert!(!body1.is_empty(), "{label} .{ext}: expected non-empty MVT payload");
+            let etag1 = hdrs1
+                .get(hyper::header::ETAG)
+                .unwrap_or_else(|| panic!("{label} .{ext}: must emit ETag"))
+                .to_str()
+                .unwrap()
+                .to_string();
+            assert!(etag1.starts_with("W/\"cgz-"), "{label} .{ext}: unexpected etag {etag1}");
+            assert!(hdrs1.contains_key(CACHE_CONTROL), "{label} .{ext}: must emit Cache-Control");
+            assert_eq!(engine.tile_cache.misses.load(Ordering::Relaxed), misses_before + 1);
+
+            // 2. Repeated unconditional GET yields the exact same ETag (and hits cache when enabled).
+            let (st2, hdrs2, body2) = get_req(&engine, &uri).await;
+            assert_eq!(st2, StatusCode::OK);
+            assert_eq!(body2, body1);
+            assert_eq!(hdrs2.get(hyper::header::ETAG).unwrap().to_str().unwrap(), etag1);
+            if cache_bytes > 0 {
+                assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), hits_before + 1);
+            }
+
+            // 3. Matching If-None-Match (exact weak ETag) returns 304 with empty body.
+            let (st_match, hdrs_match, body_match) = send_req(
+                &engine,
+                Method::GET,
+                &uri,
+                &[("if-none-match", etag1.as_str())],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_match, StatusCode::NOT_MODIFIED, "{label} .{ext}: exact ETag must 304");
+            assert!(body_match.is_empty(), "{label} .{ext}: 304 body must be empty");
+            assert_eq!(hdrs_match.get(hyper::header::ETAG).unwrap().to_str().unwrap(), etag1);
+
+            // 4. Wildcard If-None-Match: * returns 304 with empty body.
+            let (st_star, hdrs_star, body_star) = send_req(
+                &engine,
+                Method::GET,
+                &uri,
+                &[("if-none-match", "*")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_star, StatusCode::NOT_MODIFIED, "{label} .{ext}: wildcard * must 304");
+            assert!(body_star.is_empty(), "{label} .{ext}: 304 body must be empty");
+            assert_eq!(hdrs_star.get(hyper::header::ETAG).unwrap().to_str().unwrap(), etag1);
+
+            // 5. Non-matching If-None-Match returns 200 with full body.
+            let (st_miss, _, body_miss) = send_req(
+                &engine,
+                Method::GET,
+                &uri,
+                &[("if-none-match", "\"stale-etag\"")],
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(st_miss, StatusCode::OK, "{label} .{ext}: mismatched ETag must 200");
+            assert_eq!(body_miss, body1);
+
+            if cache_bytes > 0 {
+                assert_eq!(
+                    engine.tile_cache.hits.load(Ordering::Relaxed),
+                    hits_before + 4,
+                    "{label} .{ext}: subsequent requests must be served from tile cache"
+                );
+            }
+        }
+    }
+
+    // Also verify /cog/contours?f=mvt (uncached to_http_response path) emits ETag and honours If-None-Match.
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let contours_uri = format!(
+        "/cog/contours?url={}&bidx=1&f=mvt&increment=25",
+        tmp_cog.display()
+    );
+    let (st_c, hdrs_c, body_c) = get_req(&engine, &contours_uri).await;
+    assert_eq!(st_c, StatusCode::OK, "body={}", String::from_utf8_lossy(&body_c));
+    assert_eq!(
+        hdrs_c.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("application/vnd.mapbox-vector-tile")
+    );
+    let etag_c = hdrs_c
+        .get(hyper::header::ETAG)
+        .expect("/cog/contours?f=mvt must emit ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let (st_c_304, _, body_c_304) = send_req(
+        &engine,
+        Method::GET,
+        &contours_uri,
+        &[("if-none-match", etag_c.as_str())],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_c_304, StatusCode::NOT_MODIFIED);
+    assert!(body_c_304.is_empty());
+
+    let (st_c_star, _, body_c_star) = send_req(
+        &engine,
+        Method::GET,
+        &contours_uri,
+        &[("if-none-match", "*")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_c_star, StatusCode::NOT_MODIFIED);
+    assert!(body_c_star.is_empty());
+
+    let _ = std::fs::remove_file(&tmp_cog);
+}
