@@ -85,6 +85,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
   },
   "distinct_parameters": [
     "{\"description\":\"1-based band indexes\",\"in\":\"query\",\"name\":\"bidx\",\"required\":false,\"schema\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"}}",
+    "{\"description\":\"Accepted (0..=64) for TiTiler compatibility (no-op; ignored)\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)\",\"in\":\"query\",\"name\":\"cover_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)\",\"in\":\"query\",\"name\":\"all_touched\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Additional STAC extension URIs\",\"in\":\"query\",\"name\":\"extensions\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
@@ -258,7 +259,6 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low\",\"in\":\"query\",\"name\":\"quality_expr\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Set to 'native' to emit exact native grid cell intersections along the transect\",\"in\":\"query\",\"name\":\"mode\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Sort scenes newest-first before compositing\",\"in\":\"query\",\"name\":\"sort_by_datetime\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
-    "{\"description\":\"Source read padding in pixels\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)\",\"in\":\"query\",\"name\":\"temporal_op\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)\",\"in\":\"query\",\"name\":\"tiff_predictor\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Target CRS for bounds\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
