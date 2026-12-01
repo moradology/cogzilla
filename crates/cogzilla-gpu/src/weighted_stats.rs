@@ -981,6 +981,9 @@ fn decode_weighted_readback(
 }
 
 #[cfg(test)]
+crate::layout_reflection_tests::private_layout_tests!(weighted_stats);
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cogzilla_kernel::expr_vm::Op;

@@ -3815,6 +3815,9 @@ impl Drop for GpuCoalescer {
 }
 
 #[cfg(test)]
+crate::layout_reflection_tests::private_layout_tests!(coalesce);
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::colormap::pack_rgb_lut;

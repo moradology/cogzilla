@@ -32,6 +32,9 @@ pub mod temporal;
 pub mod weighted_stats;
 pub(crate) mod wgpu_util;
 
+#[cfg(test)]
+mod layout_reflection_tests;
+
 pub use batch::{GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
 pub use coalesce::{
