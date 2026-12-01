@@ -19,7 +19,7 @@ use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, v
 use crate::http::ogc::{TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
 use crate::http::responses::{attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
@@ -171,12 +171,11 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         return to_http_response(engine, Err(EngineError::BadRequest("invalid /mosaic/tiles coordinate path".into())), if_none_match);
     };
     if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e), if_none_match); }
-    if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
-        engine.sync_tile_cache_epoch();
-        if !matches!(e.root(), cogzilla_tiler::deps::io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound) {
-            return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
-        }
-    } else { engine.sync_tile_cache_epoch(); }
+    if let Err(e) = ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref()).await
+        && !matches!(e.root(), cogzilla_tiler::deps::io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound)
+    {
+        return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+    }
 
     let cached = engine.tile_cache.get_or_render_with_headers(format!("{path}?{raw_query}"), || async {
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;

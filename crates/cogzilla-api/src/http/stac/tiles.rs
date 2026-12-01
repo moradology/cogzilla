@@ -19,7 +19,7 @@ use crate::http::format::{data_band_count, geotiff_render_format, target_grid_co
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::resolve_custom_lut_opt;
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, resolve_custom_lut_opt};
 use crate::http::responses::{
     TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
 };
@@ -84,10 +84,7 @@ pub(super) async fn handle_tile(
         Some(zv) => format!("{path}?{raw_query}#{source_id:x}:{zv}"),
         None => format!("{path}?{raw_query}#{source_id:x}"),
     };
-    if !plan.cog_urls.is_empty() {
-        let _ = engine.store.ensure_uris_fresh(&plan.cog_urls).await;
-        engine.sync_tile_cache_epoch();
-    }
+    let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;
     let (stac_tile_geo, stac_tile_source) = (TileGeoOpts::from_pq(&pq), stac_source.clone());
 
     if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))

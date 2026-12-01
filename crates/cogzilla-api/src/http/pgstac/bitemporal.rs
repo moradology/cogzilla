@@ -270,8 +270,8 @@ async fn handle_temporal_tile(
     let rw = resolve_pg_windows(pg, rec, &pq, pairs).await?;
     let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let per_win = query_window_items(pg, &rw, &tg.geom, rw.query.limits, tile_grid(scale, &pq), rw.query.lookup).await?;
-    let _ = ctx.engine.store.ensure_uris_fresh(&collect_window_hrefs(&per_win, &rw.asset_names, per_win_cap)).await;
-    ctx.engine.sync_tile_cache_epoch();
+    let window_hrefs = collect_window_hrefs(&per_win, &rw.asset_names, per_win_cap);
+    let _ = crate::http::request_helpers::ensure_sources_fresh_for_cache(ctx.engine, &window_hrefs, pq.dem_url.as_deref()).await;
 
     let sig_entries: Vec<_> = rw.plans.iter().zip(&per_win)
         .map(|(p, items)| (p.range.normalized_key(), p.selection.name().into_owned(), items.iter().map(item_name).collect()))

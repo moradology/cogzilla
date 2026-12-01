@@ -158,8 +158,7 @@ pub(super) async fn tile(
         let dim = side;
         if engine.tile_cache.max_bytes() > 0 {
             let scene_uris: Vec<String> = scenes.iter().flat_map(|s| s.iter().cloned()).collect();
-            let _ = engine.store.ensure_uris_fresh(&scene_uris).await;
-            engine.sync_tile_cache_epoch();
+            let _ = crate::http::request_helpers::ensure_sources_fresh_for_cache(engine, &scene_uris, pq.dem_url.as_deref()).await;
         }
         let cache_key = format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes));
         let made = engine.tile_cache.get_or_render(cache_key, || async {
