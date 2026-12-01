@@ -500,7 +500,6 @@ pub fn densify_ring_lonlat_with(
 /// so straight GeoJSON edges do not introduce boundary projection error.
 /// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
 /// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
-#[allow(clippy::too_many_arguments)]
 pub fn densify_ring_lonlat_to_pixel(
     ring: &[(f64, f64)],
     crs: &CrsModel,

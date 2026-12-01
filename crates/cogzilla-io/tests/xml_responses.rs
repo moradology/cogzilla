@@ -84,7 +84,19 @@ async fn list_with(
                 max_retries: 0,
                 ..S3Config::default()
             };
-            list_s3_prefix(&client, "bucket", prefix, &config, None, max_keys, None, None).await
+            list_s3_prefix(
+                &cogzilla_io::s3::S3RequestContext {
+                    client: &client,
+                    cfg: &config,
+                    dynamic_creds: None,
+                    limiter: None,
+                    metrics: None,
+                },
+                "bucket",
+                prefix,
+                max_keys,
+            )
+            .await
         }
         Provider::Gcs => {
             let config = GcsConfig {

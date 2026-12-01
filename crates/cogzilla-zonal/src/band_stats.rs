@@ -171,7 +171,6 @@ impl BandStatsAcc {
     }
 
     /// Accumulate an unmasked tile region `[0..x_max) x [0..y_max)` directly from `BandData`.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_tile_unmasked(
         &mut self,
         data: &cogzilla_raster::BandData,
@@ -339,7 +338,6 @@ impl BandStatsAcc {
     }
 
     /// Accumulate masked pixels from a tile where `mask_bits[ly * x_max + lx] != 0`.
-    #[allow(clippy::too_many_arguments)]
     pub fn push_tile_masked(
         &mut self,
         data: &cogzilla_raster::BandData,
@@ -584,7 +582,6 @@ impl BandStatsAcc {
     /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
     /// IFD exceeds `max_size`. `mask_bits`, when present, is compact (`nx * ny` bytes matching the
     /// strided grid).
-    #[allow(clippy::too_many_arguments)]
     pub fn push_tile_strided(
         &mut self,
         data: &cogzilla_raster::BandData,
@@ -620,7 +617,6 @@ impl BandStatsAcc {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn push_tile_coords(
         &mut self,
         data: &cogzilla_raster::BandData,
@@ -1266,18 +1262,28 @@ pub fn empty_band_stats_json(
     .to_json()
 }
 
+#[derive(Clone, Copy)]
+struct HistFinalizeParams<'a> {
+    denom_pixels: usize,
+    unscale: bool,
+    scale: f32,
+    offset: f32,
+    description: &'a str,
+    opts: &'a StatsOptions,
+    dtype: HistDtype,
+}
+
 impl BandStatsAcc {
-    #[allow(clippy::too_many_arguments)]
-    fn finalize_hist_with_opts(
-        hist: &[u64],
-        denom_pixels: usize,
-        unscale: bool,
-        scale: f32,
-        offset: f32,
-        description: &str,
-        opts: &StatsOptions,
-        dtype: HistDtype,
-    ) -> serde_json::Value {
+    fn finalize_hist_with_opts(hist: &[u64], params: HistFinalizeParams<'_>) -> serde_json::Value {
+        let HistFinalizeParams {
+            denom_pixels,
+            unscale,
+            scale,
+            offset,
+            description,
+            opts,
+            dtype,
+        } = params;
         let valid_px: usize = hist.iter().map(|&c| c as usize).sum();
         let masked_px = denom_pixels.saturating_sub(valid_px);
         let valid_pct = if denom_pixels > 0 {
@@ -1587,16 +1593,18 @@ impl BandStatsAcc {
                 }
                 Self::finalize_hist_with_opts(
                     &hist,
-                    denom_pixels,
-                    unscale,
-                    scale,
-                    offset,
-                    description,
-                    opts,
-                    dtype.unwrap_or(HistDtype::for_sample_type(
-                        cogzilla_raster::SampleType::Uint16,
+                    HistFinalizeParams {
+                        denom_pixels,
                         unscale,
-                    )),
+                        scale,
+                        offset,
+                        description,
+                        opts,
+                        dtype: dtype.unwrap_or(HistDtype::for_sample_type(
+                            cogzilla_raster::SampleType::Uint16,
+                            unscale,
+                        )),
+                    },
                 )
             }
             Self::HistU16(mut hist) => {
@@ -1609,16 +1617,18 @@ impl BandStatsAcc {
                 }
                 Self::finalize_hist_with_opts(
                     &hist,
-                    denom_pixels,
-                    unscale,
-                    scale,
-                    offset,
-                    description,
-                    opts,
-                    dtype.unwrap_or(HistDtype::for_sample_type(
-                        cogzilla_raster::SampleType::Uint16,
+                    HistFinalizeParams {
+                        denom_pixels,
                         unscale,
-                    )),
+                        scale,
+                        offset,
+                        description,
+                        opts,
+                        dtype: dtype.unwrap_or(HistDtype::for_sample_type(
+                            cogzilla_raster::SampleType::Uint16,
+                            unscale,
+                        )),
+                    },
                 )
             }
             Self::Floats(vals) => {

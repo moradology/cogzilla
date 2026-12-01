@@ -429,15 +429,17 @@ mod tests {
         s3_cfg.no_sign_request = true;
         s3_cfg.max_retries = 3;
         let b = fetch_s3_object_capped(
-            &client,
+            &crate::s3::S3RequestContext {
+                client: &client,
+                cfg: &s3_cfg,
+                dynamic_creds: None,
+                limiter: Some(&lim_s3),
+                metrics: Some(&m_s3),
+            },
             "bkt",
             "tile.tif",
-            &s3_cfg,
-            None,
             Some("bytes=0-7"),
             8,
-            Some(&lim_s3),
-            Some(&m_s3),
         )
         .await
         .unwrap();

@@ -611,6 +611,16 @@ impl std::fmt::Debug for AzureTokenCache {
     }
 }
 
+struct AzureTokenParams<'a> {
+    provider: &'static str,
+    endpoint: &'a str,
+    api_version: &'a str,
+    client_id_param: &'a str,
+    secret_header: Option<(&'a str, &'a str)>,
+    client_id: Option<&'a str>,
+    timeout: Duration,
+}
+
 pub async fn fetch_azure_imds_token_from(
     client: &reqwest::Client,
     endpoint: &str,
@@ -619,28 +629,32 @@ pub async fn fetch_azure_imds_token_from(
 ) -> Result<(String, u64), CredentialError> {
     fetch_azure_token_with_params(
         client,
-        "azure-imds",
-        endpoint,
-        "2018-02-01",
-        "client_id",
-        secret_header,
-        client_id,
-        Duration::from_millis(500),
+        &AzureTokenParams {
+            provider: "azure-imds",
+            endpoint,
+            api_version: "2018-02-01",
+            client_id_param: "client_id",
+            secret_header,
+            client_id,
+            timeout: Duration::from_millis(500),
+        },
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_azure_token_with_params(
     client: &reqwest::Client,
-    provider: &'static str,
-    endpoint: &str,
-    api_version: &str,
-    client_id_param: &str,
-    secret_header: Option<(&str, &str)>,
-    client_id: Option<&str>,
-    timeout: Duration,
+    params: &AzureTokenParams<'_>,
 ) -> Result<(String, u64), CredentialError> {
+    let AzureTokenParams {
+        provider,
+        endpoint,
+        api_version,
+        client_id_param,
+        secret_header,
+        client_id,
+        timeout,
+    } = *params;
     let sep = if endpoint.contains('?') { '&' } else { '?' };
     let mut url = format!(
         "{endpoint}{sep}api-version={api_version}&resource=https%3A%2F%2Fstorage.azure.com%2F"
@@ -720,13 +734,15 @@ impl AzureTokenCache {
                 {
                     fetch_azure_token_with_params(
                         client,
-                        "azure-identity",
-                        ep.trim(),
-                        "2019-08-01",
-                        "client_id",
-                        Some(("X-IDENTITY-HEADER", hdr.trim())),
-                        client_id.as_deref(),
-                        Duration::from_secs(5),
+                        &AzureTokenParams {
+                            provider: "azure-identity",
+                            endpoint: ep.trim(),
+                            api_version: "2019-08-01",
+                            client_id_param: "client_id",
+                            secret_header: Some(("X-IDENTITY-HEADER", hdr.trim())),
+                            client_id: client_id.as_deref(),
+                            timeout: Duration::from_secs(5),
+                        },
                     )
                     .await
                     .map(Some)
@@ -738,13 +754,15 @@ impl AzureTokenCache {
                 {
                     fetch_azure_token_with_params(
                         client,
-                        "azure-msi",
-                        ep.trim(),
-                        "2017-09-01",
-                        "clientid",
-                        Some(("Secret", sec.trim())),
-                        client_id.as_deref(),
-                        Duration::from_secs(5),
+                        &AzureTokenParams {
+                            provider: "azure-msi",
+                            endpoint: ep.trim(),
+                            api_version: "2017-09-01",
+                            client_id_param: "clientid",
+                            secret_header: Some(("Secret", sec.trim())),
+                            client_id: client_id.as_deref(),
+                            timeout: Duration::from_secs(5),
+                        },
                     )
                     .await
                     .map(Some)
@@ -1000,6 +1018,30 @@ async fn resolve_gcs_auth<'a>(
     (bearer, hmac_pair)
 }
 
+#[derive(Clone, Copy)]
+struct GcsRequestContext<'a> {
+    client: &'a reqwest::Client,
+    cfg: &'a GcsConfig,
+    token_cache: &'a GcsTokenCache,
+    metrics: &'a IoMetrics,
+    limiter: &'a AimdLimiter,
+}
+
+/// Borrowed client, configuration, token cache, metrics, and rate-limiter for Azure Blob requests.
+#[derive(Debug, Clone, Copy)]
+pub struct AzureRequestContext<'a> {
+    /// Shared HTTP client.
+    pub client: &'a reqwest::Client,
+    /// Azure Blob Storage configuration and credentials.
+    pub cfg: &'a AzureConfig,
+    /// Shared Managed Identity OAuth2 token cache.
+    pub token_cache: &'a AzureTokenCache,
+    /// I/O metrics collector.
+    pub metrics: &'a IoMetrics,
+    /// Adaptive concurrency limiter.
+    pub limiter: &'a AimdLimiter,
+}
+
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
 pub async fn list_gcs_prefix(
     client: &reqwest::Client,
@@ -1011,35 +1053,33 @@ pub async fn list_gcs_prefix(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
+    let ctx = GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
-        list_gcs_page(
-            client,
-            bucket,
-            prefix,
-            cfg,
-            token_cache,
-            marker.as_deref(),
-            page_keys,
-            metrics,
-            limiter,
-        )
-        .await
+        list_gcs_page(&ctx, bucket, prefix, marker.as_deref(), page_keys).await
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_gcs_page(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     prefix: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     marker: Option<&str>,
     page_keys: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<crate::xml::ListingPage, IoError> {
+    let GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    } = *ctx;
     let canonical_uri = format!("/{bucket}");
     // Parameters stay in SigV4 canonical (byte) order for HMAC signing.
     let marker = marker
@@ -1061,17 +1101,17 @@ async fn list_gcs_page(
             } else if let Some((ak, sk)) = hmac_pair {
                 let (norm_host, full_canonical) =
                     normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
-                for (k, v) in crate::s3::sign_s3_get_with_query(
-                    ak,
-                    sk,
-                    None,
-                    "auto",
-                    &norm_host,
-                    &full_canonical,
-                    &query,
-                    None,
-                    false,
-                ) {
+                for (k, v) in crate::s3::sign_s3_get_with_query(&crate::s3::S3SignRequest {
+                    access_key: ak,
+                    secret_key: sk,
+                    session_token: None,
+                    region: "auto",
+                    host: &norm_host,
+                    canonical_uri: &full_canonical,
+                    canonical_query: &query,
+                    range_header: None,
+                    requester_pays: false,
+                }) {
                     req = req.header(k, v);
                 }
             }
@@ -1099,7 +1139,6 @@ async fn list_gcs_page(
     crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V1, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn list_azure_prefix(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1113,7 +1152,6 @@ pub async fn list_azure_prefix(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn list_azure_prefix_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1123,33 +1161,32 @@ pub async fn list_azure_prefix_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
+    let ctx = AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
-        list_azure_page(
-            client,
-            target,
-            cfg,
-            token_cache,
-            marker.as_deref(),
-            page_keys,
-            metrics,
-            limiter,
-        )
-        .await
+        list_azure_page(&ctx, target, marker.as_deref(), page_keys).await
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_azure_page(
-    client: &reqwest::Client,
+    ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
     marker: Option<&str>,
     capped: usize,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<crate::xml::ListingPage, IoError> {
+    let AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    } = *ctx;
     let base = cfg
         .endpoint_override
         .clone()
@@ -1238,18 +1275,14 @@ pub async fn fetch_gcs_range(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_gcs_inner(
+    let ctx = GcsRequestContext {
         client,
-        bucket,
-        key,
         cfg,
         token_cache,
-        Some((start, end)),
-        None,
         metrics,
         limiter,
-    )
-    .await
+    };
+    fetch_gcs_inner(&ctx, bucket, key, Some((start, end)), None).await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
@@ -1264,20 +1297,15 @@ pub async fn fetch_gcs_suffix_with_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
+    let ctx = GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_gcs_inner_with_header(
-            client,
-            bucket,
-            key,
-            cfg,
-            token_cache,
-            None,
-            Some(&range_hdr),
-            max_bytes,
-            metrics,
-            limiter,
-        )
-        .await
+        fetch_gcs_inner_with_header(&ctx, bucket, key, None, Some(&range_hdr), max_bytes).await
     })
     .await
 }
@@ -1292,20 +1320,15 @@ pub async fn fetch_gcs_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
+    let ctx = GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     map_size_probe(
-        fetch_gcs_inner_with_header(
-            client,
-            bucket,
-            key,
-            cfg,
-            token_cache,
-            Some((0, 1)),
-            None,
-            Some(1),
-            metrics,
-            limiter,
-        )
-        .await,
+        fetch_gcs_inner_with_header(&ctx, bucket, key, Some((0, 1)), None, Some(1)).await,
     )
 }
 
@@ -1320,52 +1343,43 @@ pub async fn fetch_gcs_object_capped(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_gcs_inner(
+    let ctx = GcsRequestContext {
         client,
-        bucket,
-        key,
         cfg,
         token_cache,
-        None,
-        Some(max_bytes),
         metrics,
         limiter,
-    )
-    .await
+    };
+    fetch_gcs_inner(&ctx, bucket, key, None, Some(max_bytes)).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_gcs_inner(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    Ok(fetch_gcs_inner_with_header(
-        client, bucket, key, cfg, token_cache, range, None, max_bytes, metrics, limiter,
-    )
-    .await?
-    .bytes)
+    Ok(fetch_gcs_inner_with_header(ctx, bucket, key, range, None, max_bytes)
+        .await?
+        .bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_gcs_inner_with_header(
-    client: &reqwest::Client,
+    ctx: &GcsRequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &GcsConfig,
-    token_cache: &GcsTokenCache,
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<crate::error::RangeResponse, IoError> {
+    let GcsRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    } = *ctx;
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", cfg.endpoint, canonical_uri);
     let range_hdr = range_hdr_override
@@ -1459,41 +1473,24 @@ pub async fn fetch_azure_range(
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
     let token_cache = AzureTokenCache::default();
-    fetch_azure_range_with_cache(
+    let ctx = AzureRequestContext {
         client,
-        target,
         cfg,
-        &token_cache,
-        start,
-        end,
+        token_cache: &token_cache,
         metrics,
         limiter,
-    )
-    .await
+    };
+    fetch_azure_range_with_cache(&ctx, target, start, end).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Fetch a byte range `[start, end)` from Azure Blob Storage using a shared [`AzureRequestContext`].
 pub async fn fetch_azure_range_with_cache(
-    client: &reqwest::Client,
+    ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
     start: u64,
     end: u64,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(
-        client,
-        target,
-        cfg,
-        token_cache,
-        Some((start, end)),
-        None,
-        metrics,
-        limiter,
-    )
-    .await
+    fetch_azure_inner(ctx, target, Some((start, end)), None).await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
@@ -1519,7 +1516,6 @@ pub async fn fetch_azure_suffix_with_size(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_azure_suffix_with_size_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1529,19 +1525,15 @@ pub async fn fetch_azure_suffix_with_size_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
+    let ctx = AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
-        fetch_azure_inner_with_header(
-            client,
-            target,
-            cfg,
-            token_cache,
-            None,
-            Some(&range_hdr),
-            max_bytes,
-            metrics,
-            limiter,
-        )
-        .await
+        fetch_azure_inner_with_header(&ctx, target, None, Some(&range_hdr), max_bytes).await
     })
     .await
 }
@@ -1566,19 +1558,15 @@ pub async fn fetch_azure_size_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
+    let ctx = AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    };
     map_size_probe(
-        fetch_azure_inner_with_header(
-            client,
-            target,
-            cfg,
-            token_cache,
-            Some((0, 1)),
-            None,
-            Some(1),
-            metrics,
-            limiter,
-        )
-        .await,
+        fetch_azure_inner_with_header(&ctx, target, Some((0, 1)), None, Some(1)).await,
     )
 }
 
@@ -1604,7 +1592,6 @@ pub async fn fetch_azure_object_capped(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_azure_object_capped_with_cache(
     client: &reqwest::Client,
     target: &AzureTarget,
@@ -1614,57 +1601,41 @@ pub async fn fetch_azure_object_capped_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    fetch_azure_inner(
+    let ctx = AzureRequestContext {
         client,
-        target,
         cfg,
         token_cache,
-        None,
-        Some(max_bytes),
         metrics,
         limiter,
-    )
-    .await
+    };
+    fetch_azure_inner(&ctx, target, None, Some(max_bytes)).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_azure_inner(
-    client: &reqwest::Client,
+    ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     max_bytes: Option<usize>,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
-    Ok(fetch_azure_inner_with_header(
-        client,
-        target,
-        cfg,
-        token_cache,
-        range,
-        None,
-        max_bytes,
-        metrics,
-        limiter,
-    )
-    .await?
-    .bytes)
+    Ok(fetch_azure_inner_with_header(ctx, target, range, None, max_bytes)
+        .await?
+        .bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_azure_inner_with_header(
-    client: &reqwest::Client,
+    ctx: &AzureRequestContext<'_>,
     target: &AzureTarget,
-    cfg: &AzureConfig,
-    token_cache: &AzureTokenCache,
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
-    metrics: &IoMetrics,
-    limiter: &AimdLimiter,
 ) -> Result<crate::error::RangeResponse, IoError> {
+    let AzureRequestContext {
+        client,
+        cfg,
+        token_cache,
+        metrics,
+        limiter,
+    } = *ctx;
     let base = cfg
         .endpoint_override
         .clone()
@@ -2275,15 +2246,19 @@ mod tests {
             container: "priv-cont".into(),
             blob: "scene.tif".into(),
         };
+        let metrics = IoMetrics::default();
+        let limiter = AimdLimiter::new(4, 2);
         let az_err = fetch_azure_range_with_cache(
-            &client,
+            &AzureRequestContext {
+                client: &client,
+                cfg: &az_cfg,
+                token_cache: &az_cache,
+                metrics: &metrics,
+                limiter: &limiter,
+            },
             &az_target,
-            &az_cfg,
-            &az_cache,
             0,
             8,
-            &IoMetrics::default(),
-            &AimdLimiter::new(4, 2),
         )
         .await
         .unwrap_err();

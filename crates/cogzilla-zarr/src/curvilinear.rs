@@ -185,6 +185,16 @@ impl CurvilinearGrid2D {
 
         let lon_0_360 = is_geographic && min_raw_lon >= -1e-6 && max_raw_lon > 180.0;
 
+        let grid = CurvilinearGridView {
+            w,
+            qw,
+            qh,
+            xs: &xs,
+            ys: &ys,
+            valid_quads: &valid_quads,
+            is_geographic,
+        };
+
         // Build coarse 16x16 patches over valid finite quads.
         let mut patches = Vec::new();
         let mut py0 = 0usize;
@@ -193,18 +203,7 @@ impl CurvilinearGrid2D {
             let mut px0 = 0usize;
             while px0 < qw {
                 let px1 = (px0 + PATCH_DIM).min(qw);
-                if let Some(leaf) = build_patch_leaf(
-                    w,
-                    qw,
-                    &xs,
-                    &ys,
-                    &valid_quads,
-                    is_geographic,
-                    px0,
-                    py0,
-                    px1,
-                    py1,
-                ) {
+                if let Some(leaf) = build_patch_leaf(&grid, px0, py0, px1, py1) {
                     patches.push(leaf);
                 }
                 px0 += PATCH_DIM;
@@ -217,8 +216,7 @@ impl CurvilinearGrid2D {
         build_bvh_recursive(&patches, &mut leaf_indices, is_geographic, &mut bvh);
 
         // Compute outer bounds with 0.5-cell extrapolation around valid boundary centers.
-        let (bounds, crosses_antimeridian) =
-            compute_outer_bounds(w, h, qw, qh, &xs, &ys, &valid_quads, is_geographic, lon_0_360);
+        let (bounds, crosses_antimeridian) = compute_outer_bounds(&grid, lon_0_360);
 
         Ok(Self {
             width,
@@ -889,19 +887,33 @@ fn solve_bilinear_quad(
     final_res_sq.is_finite().then_some((s, t, final_res_sq, scale))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_patch_leaf(
+#[derive(Clone, Copy)]
+struct CurvilinearGridView<'a> {
     w: usize,
     qw: usize,
-    xs: &[f64],
-    ys: &[f64],
-    valid_quads: &[u8],
+    qh: usize,
+    xs: &'a [f64],
+    ys: &'a [f64],
+    valid_quads: &'a [u8],
     is_geographic: bool,
+}
+
+fn build_patch_leaf(
+    grid: &CurvilinearGridView<'_>,
     px0: usize,
     py0: usize,
     px1: usize,
     py1: usize,
 ) -> Option<PatchLeaf> {
+    let CurvilinearGridView {
+        w,
+        qw,
+        xs,
+        ys,
+        valid_quads,
+        is_geographic,
+        ..
+    } = *grid;
     let mut ref_lon = f64::NAN;
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1128,18 +1140,19 @@ fn build_bvh_recursive(
     id
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compute_outer_bounds(
-    w: usize,
-    _h: usize,
-    qw: usize,
-    qh: usize,
-    xs: &[f64],
-    ys: &[f64],
-    valid_quads: &[u8],
-    is_geographic: bool,
+    grid: &CurvilinearGridView<'_>,
     lon_0_360: bool,
 ) -> ([f64; 4], bool) {
+    let CurvilinearGridView {
+        w,
+        qw,
+        qh,
+        xs,
+        ys,
+        valid_quads,
+        is_geographic,
+    } = *grid;
     let mut ref_lon = f64::NAN;
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;

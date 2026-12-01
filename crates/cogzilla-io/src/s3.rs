@@ -1049,6 +1049,44 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Borrowed parameters for SigV4-signing an S3 `GET` request.
+#[derive(Debug, Clone, Copy)]
+pub struct S3SignRequest<'a> {
+    /// AWS access key ID.
+    pub access_key: &'a str,
+    /// AWS secret access key.
+    pub secret_key: &'a str,
+    /// Optional AWS session token for temporary credentials.
+    pub session_token: Option<&'a str>,
+    /// AWS signing region (e.g. `"us-east-1"` or `"auto"`).
+    pub region: &'a str,
+    /// Host header value (without scheme).
+    pub host: &'a str,
+    /// Percent-encoded canonical URI path.
+    pub canonical_uri: &'a str,
+    /// Canonicalized query string (empty if none).
+    pub canonical_query: &'a str,
+    /// Optional HTTP `Range` header value.
+    pub range_header: Option<&'a str>,
+    /// Whether to include `x-amz-request-payer: requester`.
+    pub requester_pays: bool,
+}
+
+/// Borrowed client, configuration, credentials, rate-limiter, and metrics for S3 requests.
+#[derive(Debug, Clone, Copy)]
+pub struct S3RequestContext<'a> {
+    /// Shared HTTP client.
+    pub client: &'a reqwest::Client,
+    /// S3 endpoint, region, retry, and static credential configuration.
+    pub cfg: &'a S3Config,
+    /// Optional dynamic credential cache (IMDSv2 / ECS / Web Identity / SSO).
+    pub dynamic_creds: Option<&'a Arc<DynamicCredsCache>>,
+    /// Optional adaptive concurrency limiter.
+    pub limiter: Option<&'a Arc<crate::limiter::AimdLimiter>>,
+    /// Optional I/O metrics collector.
+    pub metrics: Option<&'a crate::error::IoMetrics>,
+}
+
 /// Sign an S3 `GET` request using AWS Signature Version 4.
 ///
 /// Properly sorts and signs ALL required headers including `x-amz-security-token` (for STS/IAM roles)
@@ -1063,32 +1101,32 @@ pub fn sign_s3_get(
     range_header: Option<&str>,
     requester_pays: bool,
 ) -> Vec<(&'static str, String)> {
-    sign_s3_get_with_query(
+    sign_s3_get_with_query(&S3SignRequest {
         access_key,
         secret_key,
         session_token,
         region,
         host,
         canonical_uri,
-        "",
+        canonical_query: "",
         range_header,
         requester_pays,
-    )
+    })
 }
 
 /// Sign an S3 `GET` request with an optional canonicalized query string (`list-type=2&...`).
-#[allow(clippy::too_many_arguments)]
-pub fn sign_s3_get_with_query(
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-    region: &str,
-    host: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    range_header: Option<&str>,
-    requester_pays: bool,
-) -> Vec<(&'static str, String)> {
+pub fn sign_s3_get_with_query(req: &S3SignRequest<'_>) -> Vec<(&'static str, String)> {
+    let S3SignRequest {
+        access_key,
+        secret_key,
+        session_token,
+        region,
+        host,
+        canonical_uri,
+        canonical_query,
+        range_header,
+        requester_pays,
+    } = *req;
     let now = time::OffsetDateTime::now_utc();
     let date_stamp = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
     let amz_date = format!(
@@ -1163,104 +1201,59 @@ pub fn sign_s3_get_with_query(
 /// by an optional [`crate::limiter::AimdLimiter`], with a hard streaming byte cap (`max_bytes`)
 /// to prevent OOM and unified [`crate::error::IoMetrics`] accounting (counting each upstream
 /// attempt uniformly with HTTP, GCS, and Azure).
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_s3_object_capped(
-    client: &reqwest::Client,
+    ctx: &S3RequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     range_header: Option<&str>,
     max_bytes: usize,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<bytes::Bytes, IoError> {
-    Ok(fetch_s3_inner(
-        client,
-        bucket,
-        key,
-        cfg,
-        dynamic_creds,
-        range_header,
-        Some(max_bytes),
-        limiter,
-        metrics,
-    )
-    .await?
-    .0)
+    Ok(fetch_s3_inner(ctx, bucket, key, range_header, Some(max_bytes))
+        .await?
+        .0)
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
 /// `total_size` is parsed from `Content-Range` (on `206`) or the body length (on `200`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fetch_s3_suffix_with_size(
-    client: &reqwest::Client,
+    ctx: &S3RequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     range_header: &str,
     max_bytes: usize,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    fetch_s3_inner(
-        client,
-        bucket,
-        key,
-        cfg,
-        dynamic_creds,
-        Some(range_header),
-        Some(max_bytes),
-        limiter,
-        metrics,
-    )
-    .await
+    fetch_s3_inner(ctx, bucket, key, Some(range_header), Some(max_bytes)).await
 }
 
 /// List object keys matching `prefix` on S3 (`ListObjectsV2`): the first `max_keys` keys, at
 /// most 100,000. Continuation tokens are followed until that many keys are read or the listing
 /// is complete.
-#[allow(clippy::too_many_arguments)]
 pub async fn list_s3_prefix(
-    client: &reqwest::Client,
+    ctx: &S3RequestContext<'_>,
     bucket: &str,
     prefix: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     max_keys: usize,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<Vec<String>, IoError> {
     crate::xml::collect_listing(max_keys, |token, page_keys| async move {
-        list_s3_page(
-            client,
-            bucket,
-            prefix,
-            cfg,
-            dynamic_creds,
-            token.as_deref(),
-            page_keys,
-            limiter,
-            metrics,
-        )
-        .await
+        list_s3_page(ctx, bucket, prefix, token.as_deref(), page_keys).await
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn list_s3_page(
-    client: &reqwest::Client,
+    ctx: &S3RequestContext<'_>,
     bucket: &str,
     prefix: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     continuation_token: Option<&str>,
     page_keys: usize,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<crate::xml::ListingPage, IoError> {
+    let S3RequestContext {
+        client,
+        cfg,
+        dynamic_creds,
+        limiter,
+        metrics,
+    } = *ctx;
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
@@ -1297,31 +1290,31 @@ async fn list_s3_page(
         let mut req = client.get(&url);
         if !cfg.no_sign_request {
             if cfg.has_credentials() {
-                for (k, v) in sign_s3_get_with_query(
-                    &cfg.access_key,
-                    &cfg.secret_key,
-                    cfg.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
-                    &canonical_query,
-                    None,
-                    cfg.requester_pays,
-                ) {
+                for (k, v) in sign_s3_get_with_query(&S3SignRequest {
+                    access_key: &cfg.access_key,
+                    secret_key: &cfg.secret_key,
+                    session_token: cfg.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: &canonical_query,
+                    range_header: None,
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get_with_query(
-                    &creds.access_key,
-                    &creds.secret_key,
-                    creds.session_token.as_deref(),
-                    &region,
-                    &host,
-                    &canonical_uri,
-                    &canonical_query,
-                    None,
-                    cfg.requester_pays,
-                ) {
+                for (k, v) in sign_s3_get_with_query(&S3SignRequest {
+                    access_key: &creds.access_key,
+                    secret_key: &creds.secret_key,
+                    session_token: creds.session_token.as_deref(),
+                    region: &region,
+                    host: &host,
+                    canonical_uri: &canonical_uri,
+                    canonical_query: &canonical_query,
+                    range_header: None,
+                    requester_pays: cfg.requester_pays,
+                }) {
                     req = req.header(k, v);
                 }
             }
@@ -1390,18 +1383,20 @@ async fn list_s3_page(
     unreachable!()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn fetch_s3_inner(
-    client: &reqwest::Client,
+    ctx: &S3RequestContext<'_>,
     bucket: &str,
     key: &str,
-    cfg: &S3Config,
-    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     range_header: Option<&str>,
     max_bytes: Option<usize>,
-    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
-    metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+    let S3RequestContext {
+        client,
+        cfg,
+        dynamic_creds,
+        limiter,
+        metrics,
+    } = *ctx;
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
@@ -1935,15 +1930,17 @@ mod uri_tests {
             ..Default::default()
         };
         let io_err = fetch_s3_object_capped(
-            &client,
+            &S3RequestContext {
+                client: &client,
+                cfg: &cfg,
+                dynamic_creds: Some(&cache),
+                limiter: None,
+                metrics: None,
+            },
             "priv-bucket",
             "scene.tif",
-            &cfg,
-            Some(&cache),
             None,
             1024,
-            None,
-            None,
         )
         .await
         .unwrap_err();

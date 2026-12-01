@@ -500,17 +500,21 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let blocks = read_chunk_coords_with_slices_and_caps(
             store,
-            self.array_prefix,
-            self.meta,
+            &ChunkCoordsReadRequest {
+                array_prefix: self.array_prefix,
+                meta: self.meta,
+                grid: ChunkGridDims {
+                    ifd_w: window.ifd_w,
+                    ifd_h: window.ifd_h,
+                    tile_w: window.tile_w,
+                    tile_h: window.tile_h,
+                },
+                coords: &coords,
+                max_concurrency: self.max_concurrency,
+                caps: &self.caps,
+            },
             dims,
             pinned,
-            window.ifd_w,
-            window.ifd_h,
-            window.tile_w,
-            window.tile_h,
-            &coords,
-            self.max_concurrency,
-            &self.caps,
         )
         .await?;
         Ok(ZarrWindowBlocks {
@@ -541,7 +545,6 @@ pub async fn read_chunk_window(
 /// - For 2-D arrays, `band_idx` must be `None` (or `Some(0)`).
 /// - For 3-D arrays `(depth, height, width)`, `band_idx` selects the 0-based index along axis 0
 ///   (defaulting to `0` if `None`).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_chunk_window_for_band(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -595,7 +598,6 @@ fn pin_band_dims(
 
 /// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D or 3-D array, enforcing
 /// `caps` on metadata before issuing any upstream GET (#386).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_chunk_window_for_band_with_caps(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -618,7 +620,6 @@ pub async fn read_chunk_window_for_band_with_caps(
 
 /// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
 /// with explicit `(axis, index)` pinning for every non-spatial axis.
-#[allow(clippy::too_many_arguments)]
 pub async fn read_chunk_window_with_slices(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -640,7 +641,6 @@ pub async fn read_chunk_window_with_slices(
 
 /// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
 /// enforcing `caps` on metadata before issuing any upstream GET (#386, #709).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_chunk_window_with_slices_and_caps(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -722,16 +722,20 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
     } else {
         read_chunk_coords_for_band_with_caps(
             store,
-            array_prefix,
-            meta,
+            &ChunkCoordsReadRequest {
+                array_prefix,
+                meta,
+                grid: ChunkGridDims {
+                    ifd_w: probe.ifd_w,
+                    ifd_h: probe.ifd_h,
+                    tile_w: probe.tile_w,
+                    tile_h: probe.tile_h,
+                },
+                coords: &coords,
+                max_concurrency,
+                caps,
+            },
             band_idx,
-            probe.ifd_w,
-            probe.ifd_h,
-            probe.tile_w,
-            probe.tile_h,
-            &coords,
-            max_concurrency,
-            caps,
         )
         .await?
     };
@@ -778,16 +782,20 @@ pub async fn read_sparse_chunks_for_band_with_caps(
     }
     let blocks = read_chunk_coords_for_band_with_caps(
         store,
-        array_prefix,
-        meta,
+        &ChunkCoordsReadRequest {
+            array_prefix,
+            meta,
+            grid: ChunkGridDims {
+                ifd_w: probe.ifd_w,
+                ifd_h: probe.ifd_h,
+                tile_w: probe.tile_w,
+                tile_h: probe.tile_h,
+            },
+            coords: chunks,
+            max_concurrency,
+            caps,
+        },
         band_idx,
-        probe.ifd_w,
-        probe.ifd_h,
-        probe.tile_w,
-        probe.tile_h,
-        chunks,
-        max_concurrency,
-        caps,
     )
     .await?;
     let map = chunks.iter().copied().zip(blocks).collect();
@@ -801,53 +809,53 @@ pub async fn read_sparse_chunks_for_band_with_caps(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn read_chunk_coords_for_band_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    band_idx: Option<u64>,
+#[derive(Clone, Copy)]
+struct ChunkGridDims {
     ifd_w: u32,
     ifd_h: u32,
     tile_w: u32,
     tile_h: u32,
-    coords: &[(u32, u32)],
+}
+
+#[derive(Clone, Copy)]
+struct ChunkCoordsReadRequest<'a> {
+    array_prefix: &'a str,
+    meta: &'a ArrayMeta,
+    grid: ChunkGridDims,
+    coords: &'a [(u32, u32)],
     max_concurrency: usize,
-    caps: &ZarrCaps,
+    caps: &'a ZarrCaps,
+}
+
+async fn read_chunk_coords_for_band_with_caps(
+    store: &dyn ZarrStore,
+    req: &ChunkCoordsReadRequest<'_>,
+    band_idx: Option<u64>,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
-    let (dims, pinned) = pin_band_dims(meta, band_idx)?;
-    read_chunk_coords_with_slices_and_caps(
-        store,
+    let (dims, pinned) = pin_band_dims(req.meta, band_idx)?;
+    read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned).await
+}
+
+async fn read_chunk_coords_with_slices_and_caps(
+    store: &dyn ZarrStore,
+    req: &ChunkCoordsReadRequest<'_>,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    let ChunkCoordsReadRequest {
         array_prefix,
         meta,
-        &dims,
-        &pinned,
-        ifd_w,
-        ifd_h,
-        tile_w,
-        tile_h,
+        grid:
+            ChunkGridDims {
+                ifd_w,
+                ifd_h,
+                tile_w,
+                tile_h,
+            },
         coords,
         max_concurrency,
         caps,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn read_chunk_coords_with_slices_and_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    pinned: &[(usize, u64)],
-    ifd_w: u32,
-    ifd_h: u32,
-    tile_w: u32,
-    tile_h: u32,
-    coords: &[(u32, u32)],
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    } = *req;
     let dtype = meta.numeric_dtype()?;
     let count = coords.len();
     if count > caps.max_chunks_per_request {
@@ -1539,7 +1547,6 @@ pub fn stream_timeseries_chunks(
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 /// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
 pub trait TemporalGpuSession: crate::store::MaybeSend {
-    #[allow(clippy::too_many_arguments)]
     fn push_slot_batch(
         &mut self,
         state_base: u32,
@@ -1602,7 +1609,6 @@ impl<'a> TemporalWindowRequest<'a> {
     ///
     /// For 3-D arrays, `time_axis` defaults to [`ArrangedDims::extra_axis`]; for higher-rank
     /// N-D arrays, call [`with_time_axis`](Self::with_time_axis) and [`with_pinned`](Self::with_pinned).
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         array_prefix: &'a str,
         meta: &'a ArrayMeta,
@@ -1735,7 +1741,6 @@ impl<'a> TemporalWindowRequest<'a> {
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
 /// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
 /// validating `caps` up front (#729).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_temporal_window_with_caps(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -1763,7 +1768,6 @@ pub async fn read_temporal_window_with_caps(
 
 /// Stream-reduce a 3-D Zarr temporal window, offloading non-`f64` cubes to GPU Welford when
 /// `gpu` is provided and [`TemporalCubeGpu::should_use_gpu`] approves (#806).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_temporal_window_with_caps_and_gpu(
     store: &dyn ZarrStore,
     array_prefix: &str,
@@ -1792,7 +1796,6 @@ pub async fn read_temporal_window_with_caps_and_gpu(
 
 /// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window, optionally offloading
 /// non-`f64` Welford ops to GPU when `gpu` approves (#729, #797, #806).
-#[allow(clippy::too_many_arguments)]
 pub async fn read_temporal_window_nd_with_caps_and_gpu(
     store: &dyn ZarrStore,
     array_prefix: &str,
