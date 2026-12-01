@@ -598,12 +598,10 @@ mod tests {
         }
         // Now measure exact decoded length up to this prefix.
         let mut dec = LzwDecoder::new();
-        let prefix_bytes = pack_lzw_codes(&codes);
         let mut probe = vec![0u8; emitted + 4096];
         let mut prefix_with_eoi = codes.clone();
         prefix_with_eoi.push((257, width));
         let prefix_len = dec.decode(&pack_lzw_codes(&prefix_with_eoi), &mut probe).unwrap();
-        let _ = prefix_bytes;
 
         // Append the 4-code 12-bit batch: [long_code (len 36), short_code (2), short_code (2), long_code (36)]
         // Case A: out_len = prefix_len + 40 -> `c0` leaves 4 bytes, `c1` (len 2) leaves 2 bytes,

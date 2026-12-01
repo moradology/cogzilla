@@ -27,24 +27,6 @@ pub(super) fn req_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
     wrap_v1(vals.len(), &raw, &comp)
 }
 
-fn opt_str_page(vals: &[&str]) -> (Vec<u8>, usize, usize) {
-    let mut raw = Vec::new();
-    let bits = if vals.len() >= 8 {
-        0xffu8
-    } else {
-        ((1u16 << vals.len()) - 1) as u8
-    };
-    let def_rle = [0x03u8, bits];
-    raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&def_rle);
-    for s in vals {
-        raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        raw.extend_from_slice(s.as_bytes());
-    }
-    let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
-    wrap_v1(vals.len(), &raw, &comp)
-}
-
 fn map_str_page(entries: &[&[&str]], max_def: u16) -> (Vec<u8>, usize, usize) {
     let mut reps = Vec::new();
     let mut defs = Vec::new();
@@ -152,7 +134,6 @@ pub fn build_custom_stac_geoparquet(specs: &[([f64; 4], &str)]) -> (Vec<u8>, Vec
         all_rg_cols.push(cols);
     }
     pfile.resize(pfile.len() + 64 * 1024, 0u8);
-    let _ = opt_str_page;
 
     let mut fmd = CompactWriter::new();
     let mut fl = 0;

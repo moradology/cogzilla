@@ -47,11 +47,9 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
     let r_ptr = r_slice.as_ptr();
     let g_ptr = g_slice.as_ptr();
     let b_ptr = b_slice.as_ptr();
-    #[allow(unused_assignments, unused_mut)]
-    let mut start_px = 0usize;
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
+    let start_px = {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
         use std::arch::aarch64::*;
         let v_bc = vdupq_n_f32(bc);
         let v_br = vdupq_n_f32(br);
@@ -144,23 +142,32 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
             }
             px += 4;
         }
-        start_px = px;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            let max_y =
-                ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
-            unsafe {
-                bilinear_rgb_single_block_row_avx2::<N, T, F>(
-                    u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_y, inv, mins, row_rgb,
-                    &to_f32,
-                );
-            }
-            start_px = (N / 8) * 8;
+        px
         }
-    }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let max_y =
+                    ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2)
+                        .max(0);
+                unsafe {
+                    bilinear_rgb_single_block_row_avx2::<N, T, F>(
+                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_y, inv, mins,
+                        row_rgb, &to_f32,
+                    );
+                }
+                (N / 8) * 8
+            } else {
+                0
+            }
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            0
+        }
+    };
 
     if start_px < N {
         let max_x = (stride as i32 - 2).max(0);
@@ -882,7 +889,7 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         return;
                     }
                 }
-                #[allow(unreachable_code)]
+                #[cfg(not(target_arch = "aarch64"))]
                 {
                     for px in 0..N {
                         let (x0_raw, fx) = fast_floor_i32(u[px] - bc_f);

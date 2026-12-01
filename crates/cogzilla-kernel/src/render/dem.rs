@@ -987,11 +987,9 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
             0.5 * z_factor,
         )
     };
-    #[allow(unused_assignments, unused_mut)]
-    let mut start_px = 0usize;
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
+    let start_px = {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
         use std::arch::aarch64::*;
         let v_one = vdupq_n_f32(1.0);
         let v_zero = vdupq_n_f32(0.0);
@@ -1032,30 +1030,38 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
             (out_ptr.add(px) as *mut u32).write_unaligned(packed);
             px += 4;
         }
-        start_px = px;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    {
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            unsafe {
-                eval_hillshade_row_clean_avx2::<N>(
-                    row0.as_ptr(),
-                    row1.as_ptr(),
-                    row2.as_ptr(),
-                    neg_z_scale,
-                    pos_z_scale,
-                    sun_e,
-                    sun_n,
-                    sun_u,
-                    inv_range,
-                    min_val,
-                    out_idx,
-                );
-            }
-            start_px = (N / 8) * 8;
+        px
         }
-    }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                unsafe {
+                    eval_hillshade_row_clean_avx2::<N>(
+                        row0.as_ptr(),
+                        row1.as_ptr(),
+                        row2.as_ptr(),
+                        neg_z_scale,
+                        pos_z_scale,
+                        sun_e,
+                        sun_n,
+                        sun_u,
+                        inv_range,
+                        min_val,
+                        out_idx,
+                    );
+                }
+                (N / 8) * 8
+            } else {
+                0
+            }
+        }
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            0
+        }
+    };
 
     for px in start_px..N {
         let c = px + 1;

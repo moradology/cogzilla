@@ -607,21 +607,26 @@ fn eval_horizon_op_plane(
     let mut out = vec![f32::NAN; w * h];
     for py in 0..h {
         let out_row = &mut out[py * w..(py + 1) * w];
-        #[allow(unused_mut)]
-        let mut start_px = 0usize;
-        if all_finite {
+        let start_px = if all_finite {
             #[cfg(target_arch = "aarch64")]
             {
-                start_px = unsafe { eval_horizon_row_neon(elev, w, pad, halo, py, op, out_row) };
+                unsafe { eval_horizon_row_neon(elev, w, pad, halo, py, op, out_row) }
             }
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                    start_px =
-                        unsafe { eval_horizon_row_avx2(elev, w, pad, halo, py, op, out_row) };
+                    unsafe { eval_horizon_row_avx2(elev, w, pad, halo, py, op, out_row) }
+                } else {
+                    0
                 }
             }
-        }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                0
+            }
+        } else {
+            0
+        };
         if start_px < w {
             eval_horizon_row_scalar(elev, w, pad, halo, py, start_px, op, out_row);
         }
