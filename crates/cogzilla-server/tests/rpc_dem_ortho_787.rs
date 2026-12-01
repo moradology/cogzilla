@@ -189,7 +189,6 @@ END;\n",
 
 /// Write a pure-Rust uncompressed tiled Float32 COG-ordered TIFF with optional GeoTransform (EPSG:4326),
 /// optional Tag 42112 (`GDAL_METADATA`), and optional Tag 50844 (`RPCCoefficientTag`).
-#[allow(clippy::too_many_arguments)]
 fn write_f32_tiled_cog(
     path: &Path,
     width: u32,
