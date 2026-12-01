@@ -43,12 +43,16 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Python environment (TiTiler + MosaicJSON + Xarray/Zarr)
+      - name: Python environment (TiTiler 2.4.1 + MosaicJSON + Xarray/Zarr)
         run: |
           uv venv --python 3.12 benches/.venv
+          # Pin TiTiler/rio-tiler/rasterio/cogeo-mosaic so upstream releases do not
+          # silently break BETTER/STRICT oracle cases that assert TiTiler 2.4.1 behavior (#950).
           uv pip install --python benches/.venv/bin/python \
-            rasterio rio-tiler titiler.core titiler.mosaic titiler.xarray \
-            cogeo-mosaic rioxarray xarray "zarr>=2,<4" cftime \
+            "rasterio==1.5.2" "rio-tiler==9.4.14" \
+            "titiler.core==2.4.1" "titiler.mosaic==2.4.1" "titiler.xarray==2.4.1" \
+            "cogeo-mosaic==9.2.0" \
+            rioxarray xarray "zarr>=2,<4" cftime \
             mercantile uvicorn numpy pillow httpx
 
       - name: Generate fixtures
@@ -60,7 +64,7 @@ jobs:
       - name: Build cogzilla-server (release)
         run: cargo build --release --locked -p cogzilla-server
 
-      - name: Run TiTiler differential oracle
+      - name: Run TiTiler differential oracle (193 reference-compared checks)
         env:
           FAMILIES: ${{ inputs.families || 'cog,stac,mosaicjson' }}
         run: |
@@ -72,7 +76,7 @@ jobs:
             --json-out benches/results/titiler_diff_oracle.json \
             | tee benches/results/titiler_diff_oracle.txt
 
-      - name: Run Adversarial Differential Oracle (1,500+ checks across COG/STAC/Zarr/MosaicJSON/WMS)
+      - name: "Run Adversarial Differential Oracle (1,566 checks: 1,269 vs TiTiler / 297 structural)"
         run: |
           set -o pipefail
           mkdir -p benches/results
