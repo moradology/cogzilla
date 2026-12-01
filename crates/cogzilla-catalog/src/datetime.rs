@@ -68,6 +68,8 @@ pub const fn checked_civil_date(y: i64, m: u32, d: u32) -> Option<()> {
 
 /// Parse an RFC 3339 date or date-time (`T`, `t`, space or `_` separator) into
 /// `(utc_nanos_since_epoch, is_date_only)`.
+/// A seconds field of `60` is treated as `59` plus one second at any valid hour
+/// and minute, with fractional seconds and the offset applied as usual.
 pub fn parse_rfc3339_to_utc_ns(text: &str) -> Option<(i128, bool)> {
     let t = text.trim();
     let b = t.as_bytes();
@@ -126,7 +128,7 @@ pub fn parse_rfc3339_to_utc_ns(text: &str) -> Option<(i128, bool)> {
             nanos = frac_ns;
         }
     }
-    if hour >= 24 || minute >= 60 || second >= 60 {
+    if hour >= 24 || minute >= 60 || second > 60 {
         return None;
     }
     let offset_secs = match &t[at..] {
@@ -428,6 +430,41 @@ mod tests {
     }
 
     #[test]
+    fn leap_second_rolls_into_the_next_minute() {
+        let midnight = parse_rfc3339_to_utc_ns("2017-01-01T00:00:00Z").unwrap();
+        let leap_second = parse_rfc3339_to_utc_ns("2016-12-31T23:59:60Z").unwrap();
+        assert_eq!(leap_second, midnight);
+        assert!(!leap_second.1);
+        assert_eq!(
+            parse_rfc3339_to_utc_ns("2016-12-31T23:59:60.25Z").unwrap(),
+            parse_rfc3339_to_utc_ns("2017-01-01T00:00:00.25Z").unwrap()
+        );
+        assert_eq!(
+            parse_rfc3339_to_utc_ns("2017-01-01T05:29:60+05:30"),
+            Some(midnight)
+        );
+        assert_eq!(
+            parse_rfc3339_to_utc_ns("2024-06-15T12:00:60Z").unwrap(),
+            parse_rfc3339_to_utc_ns("2024-06-15T12:01:00Z").unwrap()
+        );
+
+        for invalid in [
+            "2016-12-31T23:59:61Z",
+            "2016-12-31T23:60:00Z",
+            "2016-12-31T24:00:00Z",
+        ] {
+            assert_eq!(parse_rfc3339_to_utc_ns(invalid), None, "{invalid}");
+        }
+
+        let year_10000_ns = i128::from(days_from_civil(10_000, 1, 1)) * NS_PER_DAY;
+        assert_eq!(
+            parse_rfc3339_to_utc_ns("9999-12-31T23:59:60Z"),
+            Some((year_10000_ns, false))
+        );
+        assert_eq!(format_utc_ns_rfc3339(year_10000_ns), None);
+    }
+
+    #[test]
     fn iso_bounds_and_rfc3339_accept_and_reject_same_date_and_datetime_set() {
         let cases: &[(&str, bool)] = &[
             // Valid dates & leap centuries
@@ -447,6 +484,8 @@ mod tests {
             ("2024-01-01T12:30Z", true),
             ("2024-01-01T12:30:45.123456789Z", true),
             ("2024-01-01T23:59:59.5-00:00", true),
+            ("2016-12-31T23:59:60Z", true),
+            ("2024-01-01T12:00:60Z", true),
             // Invalid dates & leap centuries
             ("2023-02-29", false),
             ("1700-02-29", false),
@@ -460,7 +499,6 @@ mod tests {
             // Invalid times & timezones
             ("2024-01-01T24:00:00Z", false),
             ("2024-01-01T12:60:00Z", false),
-            ("2024-01-01T12:00:60Z", false),
             ("2024-01-01T12:00:00.Z", false),
             ("2024-01-01T12:00:00+24:00", false),
             ("2024-01-01T12:00:00+01:60", false),
@@ -508,6 +546,7 @@ mod tests {
             ("2024-06-30T23:59:59.000Z", "2024-06-30T23:59:59Z"),
             ("2024-01-01T00:00:00.123456+01:00", "2023-12-31T23:00:00.123456Z"),
             ("1969-12-31T23:59:59.250Z", "1969-12-31T23:59:59.25Z"),
+            ("2016-12-31T23:59:60Z", "2017-01-01T00:00:00Z"),
         ];
         for (input, expected) in cases {
             let (ns, date_only) = parse_rfc3339_to_utc_ns(input).expect(input);
@@ -535,13 +574,13 @@ mod tests {
             ("2024-06-30T23:59:59.999999999Z", true),
             ("2024-06-30t12:30:00+0200", true),
             ("2024-06-30 12:30:00-05:30", true),
+            ("2024-06-30T12:00:60Z", true),
             ("2023-02-29", false),
             ("2024-02-30", false),
             ("1900-02-29", false),
             ("2024-13-01", false),
             ("2024-06-30T24:00:00Z", false),
             ("2024-06-30T12:60:00Z", false),
-            ("2024-06-30T12:00:60Z", false),
             ("2024-06-30T12:00:00+24:00", false),
             ("not-a-date", false),
         ];
