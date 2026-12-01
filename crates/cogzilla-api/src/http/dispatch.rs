@@ -1,5 +1,5 @@
 
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::RenderPlan;
 use crate::http::{RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr};
 #[cfg(feature = "pgstac")]
@@ -9,8 +9,8 @@ use crate::http::responses::pgstac_cacheable;
 #[cfg(feature = "pgstac")]
 use crate::http::request_helpers::read_limited_body;
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::finalize_image_output;
@@ -238,7 +238,7 @@ async fn handle_registered_tile(
     }
     let cache_key = format!("{path}?{raw_query}");
     let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || async {
-        let cogs: Vec<Arc<cogzilla_io::OpenedCog>> = if let Some(scene) = engine.get_scene(ds) {
+        let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = if let Some(scene) = engine.get_scene(ds) {
             scene
         } else if let Some(cog) = engine.store.get_registered(ds) {
             vec![cog]
@@ -271,11 +271,11 @@ async fn handle_registered_tile(
         }
         let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
         let cf = pq.parse_color_formula()?;
-        let tms_def = cogzilla_tms::lookup_tms("WebMercatorQuad")
+        let tms_def = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let oob = || EngineError::NotFound(format!("Tile {z}/{x}/{y} is outside WebMercatorQuad matrix"));
         let (geobox, buffer_px, out_dim, out_bbox) = if pq.buffer.fract() == 0.0 {
-            let gb = cogzilla_tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
+            let gb = cogzilla_tiler::deps::tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(treq.tile_size)).map_err(|_| oob())?;
             let buf_px = pq.buffer as u32;
             let (dim, bbox) = if buf_px == 0 {
                 (treq.tile_size, gb.bounds())
@@ -287,7 +287,7 @@ async fn handle_registered_tile(
         } else {
             let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
             let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, treq.tile_size);
-            (cogzilla_tms::GeoBox::from_bbox(bbox_3857, cogzilla_proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
+            (cogzilla_tiler::deps::tms::GeoBox::from_bbox(bbox_3857, cogzilla_tiler::deps::proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
         };
         let out_fmt = treq.format;
         let mut plan = RenderPlan {

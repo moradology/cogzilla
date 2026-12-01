@@ -4,11 +4,11 @@ use super::metadata::require_tms;
 use super::query::{ZarrQuery, parse_output_format, zarr_render_spec_from_query};
 use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
-use cogzilla_kernel::OutputFormat;
-use cogzilla_proj::CrsModel;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::zarr::multiscale_downsample_factor;
 use cogzilla_tiler::zarr::render::encode_zarr_npy;
-use cogzilla_zarr::SUPPORTED_CODECS;
+use cogzilla_tiler::deps::zarr::SUPPORTED_CODECS;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use std::collections::HashMap;
@@ -174,13 +174,13 @@ async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
 fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     let plane = [12.5f32, f32::NAN, -3.25, 0.0];
     let with_mask = encode_zarr_npy(&plane, 2, 2, true);
-    assert_eq!(cogzilla_kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
+    assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
     let vals = read_npy_f32(&with_mask);
     assert_eq!(&vals[0..4], &[12.5, 0.0, -3.25, 0.0]);
     assert_eq!(&vals[4..8], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
 
     let no_mask = encode_zarr_npy(&plane, 2, 2, false);
-    assert_eq!(cogzilla_kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
+    assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
     assert_eq!(read_npy_f32(&no_mask), vec![12.5, 0.0, -3.25, 0.0]);
 }
 
@@ -713,7 +713,7 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
 
 #[test]
 fn issue_937_tiler_err_to_zarr_err_preserves_upstream_and_not_implemented_statuses() {
-    use cogzilla_io::IoError;
+    use cogzilla_tiler::deps::io::IoError;
     use cogzilla_tiler::TilerError;
 
     let cases: Vec<(TilerError, StatusCode, &str)> = vec![

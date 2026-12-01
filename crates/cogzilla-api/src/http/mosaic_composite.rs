@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::composite_ops`].
 
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
@@ -16,7 +16,7 @@ use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, Mosai
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_mosaic_scenes_bbox_composite(
-    engine: &TileEngine, scenes: &[Vec<String>], bbox: [f64; 4], dst_crs: &cogzilla_proj::CrsModel,
+    engine: &TileEngine, scenes: &[Vec<String>], bbox: [f64; 4], dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
     out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, pq: &ParsedQuery,
     fmt: OutputFormat, ct: &'static str, epsg: u16,
 ) -> Result<(Bytes, Vec<String>), EngineError> {
@@ -59,6 +59,6 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
         |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
-        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
+        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_tiler::deps::proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
     ).await
 }

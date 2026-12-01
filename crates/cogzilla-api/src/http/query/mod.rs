@@ -2,8 +2,8 @@
 //! (`/cog`, `/stac`, `/mosaicjson`, `/searches`, and `/zarr`).
 
 #[cfg(test)]
-use cogzilla_kernel::ColormapName;
-use cogzilla_kernel::ResampleMode;
+use cogzilla_tiler::deps::kernel::ColormapName;
+use cogzilla_tiler::deps::kernel::ResampleMode;
 
 use super::{parse_coord_crs_with_epsg, query_key};
 use crate::http::parsing::{parse_u8_like, percent_decode};
@@ -76,7 +76,7 @@ impl Default for ZarrParams {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PmTilesParams {
-    pub(super) terrain_encoding: Option<cogzilla_pmtiles::TerrainEncoding>,
+    pub(super) terrain_encoding: Option<cogzilla_tiler::deps::pmtiles::TerrainEncoding>,
     pub(super) encoding_error: Option<String>,
     pub(super) z: Option<u8>,
 }
@@ -140,7 +140,7 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
         match key.as_ref() {
             "terrain_encoding" | "encoding" => {
                 let dec = percent_decode(v);
-                if let Some(enc) = cogzilla_pmtiles::TerrainEncoding::parse(&dec) {
+                if let Some(enc) = cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec) {
                     pp.terrain_encoding = Some(enc);
                     pp.encoding_error = None;
                 } else {

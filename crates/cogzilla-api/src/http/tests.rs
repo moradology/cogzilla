@@ -1,8 +1,8 @@
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use crate::http::{array_type, paint, zarr};
 use bytes::Bytes;
-use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, attach_x_failed_assets, shown_array};
@@ -115,7 +115,7 @@ fn a_pixel_selection_keeps_the_colour_maps_a_raster_or_a_request_brings() {
 fn an_array_asked_with_a_rescale_is_the_pictures_bytes() {
     let f32_npy = |values: &[f32], mask: bool| {
         let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(Bytes::from(raw), values.len() / 2, 1, 2, mask)
+        cogzilla_tiler::deps::kernel::wrap_raw_f32_as_npy_with_mask(Bytes::from(raw), values.len() / 2, 1, 2, mask)
     };
     let body = |npy: &[u8]| npy[10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]))..].to_vec();
     let shown = |q: &str, npy: &[u8]| shown_array(&parse_query(Some(q)), None, npy).unwrap();
@@ -210,7 +210,7 @@ fn a_painted_pixel_selection_is_encoded_as_any_other_picture() {
 
 #[test]
 fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
-    use cogzilla_raster::SampleType as T;
+    use cogzilla_tiler::deps::raster::SampleType as T;
     let (pq_plain, pq_rescaled, pq_cmap, pq_no_mask) = (
         parse_query(None),
         parse_query(Some("rescale=0,1000")),
@@ -235,7 +235,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     }
 
     let raw: Vec<u8> = [-1.0f32, 123.6, 70000.0, f32::NAN].into_iter().flat_map(f32::to_le_bytes).collect();
-    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true, cogzilla_tiff::geotiff::GeoTiffWriteOptions::default());
+    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true, cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default());
     assert_eq!((&png[..8], png[24], png[25]), (&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..], 16, 4));
     let (mut idat, mut pos) = (Vec::new(), 8usize);
     while pos + 12 <= png.len() {
@@ -284,7 +284,7 @@ fn pixel_selection_names_keep_their_aliases_and_any_case() {
 
 #[test]
 fn mean_and_median_are_cast_back_only_for_a_raster_s_own_whole_numbers() {
-    use cogzilla_raster::SampleType as T;
+    use cogzilla_tiler::deps::raster::SampleType as T;
     let s = single((0.0, 255.0), ColormapName::Grayscale);
     let rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
@@ -313,7 +313,7 @@ fn the_median_budget_is_64_mib_of_held_scenes() {
 fn colormap_param_sets_explicit_for_hillshade_and_stac_bbox_accepts_coord_crs() {
     let pq = parse_query(Some("algorithm=hillshade&colormap=terrain"));
     assert!(pq.colormap_explicit);
-    match build_render_style(&pq, 1, cogzilla_raster::SampleType::Float32).unwrap() {
+    match build_render_style(&pq, 1, cogzilla_tiler::deps::raster::SampleType::Float32).unwrap() {
         RenderStyle::Dem { colormap, .. } => assert_eq!(colormap, ColormapName::from_str_opt("terrain").unwrap()),
         other => panic!("expected RenderStyle::Dem, got {other:?}"),
     }
@@ -322,7 +322,7 @@ fn colormap_param_sets_explicit_for_hillshade_and_stac_bbox_accepts_coord_crs() 
 
 #[test]
 fn xyz_bounds_and_http_error_status_mapping() {
-    use cogzilla_raster::SampleType as T;
+    use cogzilla_tiler::deps::raster::SampleType as T;
     let pq = parse_query(None);
     assert_eq!((pq.resample, pq.reproject, pq.colormap), (ResampleMode::Nearest, ResampleMode::Nearest, ColormapName::Grayscale));
 
@@ -354,7 +354,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(default_rescale_for_dtype(T::Int16, true), (-32768.0, 32767.0));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 2.0, 1.0], 512), (512, 256));
     assert_eq!(aspect_preserving_dims([0.0, 0.0, 1.0, 4.0], 512), (128, 512));
-    let hex_lut = cogzilla_kernel::ColormapLut::from_json_str(r##"{"0":"#112233","255":"#ff000080"}"##).unwrap();
+    let hex_lut = cogzilla_tiler::deps::kernel::ColormapLut::from_json_str(r##"{"0":"#112233","255":"#ff000080"}"##).unwrap();
     assert_eq!((hex_lut.rgb[0], hex_lut.rgba_u32[255].to_le_bytes()), ([0x11, 0x22, 0x33], [0xff, 0x00, 0x00, 0x80]));
 
     let pq_nd = parse_query(Some("nodata=nan&rescale=[0,%201000]&algorithm_params=%7B%22z_exaggeration%22:2.5%7D"));
@@ -372,18 +372,18 @@ fn xyz_bounds_and_http_error_status_mapping() {
 
     // HTTP status mapping
     for (io_err, want) in [
-        (cogzilla_io::IoError::HttpStatus { status: 404, url: "https://example.com/missing.tif".into() }, StatusCode::NOT_FOUND),
-        (cogzilla_io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")), StatusCode::NOT_FOUND),
-        (cogzilla_io::IoError::Tiff(cogzilla_tiff::TiffError::Corrupt("not a tiff")), StatusCode::BAD_REQUEST),
-        (cogzilla_io::IoError::Tiff(cogzilla_tiff::TiffError::UnsupportedCompression(34712)), StatusCode::NOT_IMPLEMENTED),
-        (cogzilla_io::IoError::Tiff(cogzilla_tiff::TiffError::UnsupportedPredictor(99)), StatusCode::NOT_IMPLEMENTED),
-        (cogzilla_io::IoError::Tiff(cogzilla_tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
-        (cogzilla_io::IoError::Tiff(cogzilla_tiff::TiffError::UnsupportedGcpGeoreferencing(2)), StatusCode::NOT_IMPLEMENTED),
-        (cogzilla_io::IoError::Codec(cogzilla_codec::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::HttpStatus { status: 404, url: "https://example.com/missing.tif".into() }, StatusCode::NOT_FOUND),
+        (cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")), StatusCode::NOT_FOUND),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Corrupt("not a tiff")), StatusCode::BAD_REQUEST),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedCompression(34712)), StatusCode::NOT_IMPLEMENTED),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPredictor(99)), StatusCode::NOT_IMPLEMENTED),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedGcpGeoreferencing(2)), StatusCode::NOT_IMPLEMENTED),
+        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
     ] {
         assert_eq!(error_to_http_response(&EngineError::Io(io_err)).status(), want);
     }
-    assert_eq!(zarr::zarr_error_status(&cogzilla_zarr::ZarrError::UnsupportedCodec { chunk_key: "0.0".into(), codec: "jpeg2000".into(), supported: "gzip, zstd" }), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(zarr::zarr_error_status(&cogzilla_tiler::deps::zarr::ZarrError::UnsupportedCodec { chunk_key: "0.0".into(), codec: "jpeg2000".into(), supported: "gzip, zstd" }), StatusCode::NOT_IMPLEMENTED);
 
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
@@ -451,7 +451,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
 
 #[test]
 fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
-    use cogzilla_proj::CrsModel;
+    use cogzilla_tiler::deps::proj::CrsModel;
     // 1. reproject_wgs84_bounds includes interior points for UTM31, NZTM, LAEA
     for (epsg, bbox, lon, lat) in [
         (32631, [-180.0, -85.0, 180.0, 85.0], 12.5, 41.9),
@@ -465,11 +465,11 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     }
 
     // 2. cog_standard_epsg: user-defined (32767) -> None, standard projected -> Some(32610), geographic -> Some(4326)
-    let mut gk = cogzilla_tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), geographic_type: Some(4326), ..Default::default() };
+    let mut gk = cogzilla_tiler::deps::tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(32767), geographic_type: Some(4326), ..Default::default() };
     assert_eq!(cog_standard_epsg(&gk), None);
     gk.projected_cs_type = Some(32610);
     assert_eq!(cog_standard_epsg(&gk), Some(32610));
-    assert_eq!(cog_standard_epsg(&cogzilla_tiff::GeoKeys { model_type: Some(2), geographic_type: Some(4326), ..Default::default() }), Some(4326));
+    assert_eq!(cog_standard_epsg(&cogzilla_tiler::deps::tiff::GeoKeys { model_type: Some(2), geographic_type: Some(4326), ..Default::default() }), Some(4326));
 
     // 3. GEOTIFF_CONTENT_TYPE matches parse_ext_format("tif", ...)
     assert_eq!(parse_ext_format("tif", None, 85).unwrap().1, GEOTIFF_CONTENT_TYPE);
@@ -511,7 +511,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     let utm31_global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &utm31).unwrap();
     assert!(utm31.from_lonlat_deg(3.0, 78.0).1 <= utm31_global[3]);
 
-    assert!(build_tile_request_for_tms(None, TileCoord { z: 0, x: 0, y: 0 }, Some(4), Some("png"), &parse_query(Some("url=a.tif&buffer=64")), 1, cogzilla_raster::SampleType::Uint8, "CDB1GlobalGrid", None, true).is_err());
+    assert!(build_tile_request_for_tms(None, TileCoord { z: 0, x: 0, y: 0 }, Some(4), Some("png"), &parse_query(Some("url=a.tif&buffer=64")), 1, cogzilla_tiler::deps::raster::SampleType::Uint8, "CDB1GlobalGrid", None, true).is_err());
 
     let m = 20_037_508.342_789_244;
     let glob_3857 = bbox_to_wgs84([-m, -m, m, m], Some(&CrsModel::Epsg3857)).unwrap();
@@ -531,7 +531,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
         assert_eq!(wgs84_bboxes_intersect(a, b), want);
     }
 
-    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let tms = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
     let ts_str = build_ogc_tileset_json("https://api.example.com/prod", "/prod", "cog", tms, "url=a.tif", Some([-122.5, 37.5, -122.0, 38.0]), Some(0), Some(12)).to_string();
     assert!(!ts_str.contains("/prod/prod") && ts_str.contains("https://api.example.com/prod/cog/"));
 }
@@ -560,7 +560,7 @@ async fn sweep22_body_limits_timeout_and_feature_collection_cap() {
 
 #[test]
 fn ogc_tileset_filters_template_query_and_skips_negative_cdb_matrices_and_stac_renders_encodes() {
-    let cdb = cogzilla_tms::lookup_tms("CDB1GlobalGrid").unwrap();
+    let cdb = cogzilla_tiler::deps::tms::lookup_tms("CDB1GlobalGrid").unwrap();
     let ts = build_ogc_tileset_json("example.com", "", "cog", cdb, "url=a.tif&minzoom=0&maxzoom=2&crs=EPSG:4326&bidx=1", Some([-10.0, -10.0, 10.0, 10.0]), Some(0), Some(2));
     assert!(ts["tileMatrixSetLimits"].as_array().unwrap().iter().all(|l| !l["tileMatrix"].as_str().unwrap().starts_with('-')));
     let item_href = ts["links"].as_array().unwrap().iter().find(|l| l["rel"] == "item").unwrap()["href"].as_str().unwrap();
@@ -596,24 +596,24 @@ fn audit88_attach_x_failed_assets_redacts_credentials_and_presigned_queries() {
 #[test]
 fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
     let make_ifd = |w: u32, h: u32, a: f64, e: f64, c: f64, f: f64| {
-        let p2c = cogzilla_raster::Affine2D { a, b: 0.0, c, d: 0.0, e, f };
-        cogzilla_tiff::IfdMeta {
+        let p2c = cogzilla_tiler::deps::raster::Affine2D { a, b: 0.0, c, d: 0.0, e, f };
+        cogzilla_tiler::deps::tiff::IfdMeta {
             width: w, height: h, tile_width: 256, tile_height: 256, tiles_across: w.div_ceil(256), tiles_down: h.div_ceil(256),
-            sample_type: cogzilla_raster::SampleType::Uint8, samples_per_pixel: 1, planar_config: cogzilla_tiff::PlanarConfig::Chunky,
-            compression: cogzilla_tiff::Compression::None, predictor: cogzilla_tiff::Predictor::None, photometric: 1,
+            sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8, samples_per_pixel: 1, planar_config: cogzilla_tiler::deps::tiff::PlanarConfig::Chunky,
+            compression: cogzilla_tiler::deps::tiff::Compression::None, predictor: cogzilla_tiler::deps::tiff::Predictor::None, photometric: 1,
             extra_samples: Vec::new(), jpeg_tables: None, mask_ifd: None, is_stripped: false,
-            layout: cogzilla_tiff::BlockLayout {
-                tile_width: 256, tile_height: 256, sample_type: cogzilla_raster::SampleType::Uint8,
-                samples_per_pixel: 1, planar_config: cogzilla_tiff::PlanarConfig::Chunky,
-                compression: cogzilla_tiff::Compression::None, predictor: cogzilla_tiff::Predictor::None,
-                byte_order: cogzilla_tiff::ByteOrder::Little, photometric: 1,
+            layout: cogzilla_tiler::deps::tiff::BlockLayout {
+                tile_width: 256, tile_height: 256, sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8,
+                samples_per_pixel: 1, planar_config: cogzilla_tiler::deps::tiff::PlanarConfig::Chunky,
+                compression: cogzilla_tiler::deps::tiff::Compression::None, predictor: cogzilla_tiler::deps::tiff::Predictor::None,
+                byte_order: cogzilla_tiler::deps::tiff::ByteOrder::Little, photometric: 1,
                 extra_samples: Vec::new(), jpeg_tables: None, is_stripped: false,
             },
             pixel_to_crs: p2c, crs_to_pixel: p2c.invert().unwrap(), gcp_poly: None,
             tile_offsets: Box::default(), tile_byte_counts: Box::default(),
         }
     };
-    let (geo, merc) = (cogzilla_proj::CrsModel::Geographic, cogzilla_proj::CrsModel::Epsg3857);
+    let (geo, merc) = (cogzilla_tiler::deps::proj::CrsModel::Geographic, cogzilla_tiler::deps::proj::CrsModel::Epsg3857);
     let m = 20_037_508.342_789_244;
 
     assert_eq!(native_bbox_dims_in_crs(&make_ifd(21600, 10800, 360.0 / 21600.0, -180.0 / 10800.0, -180.0, 90.0), &geo, &geo, [-180.0, -90.0, 180.0, 90.0], [-180.0, -90.0, 180.0, 90.0]), (4096, 2048));
@@ -623,7 +623,7 @@ fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
     assert!((1100..=1500).contains(&mw) && (1100..=1500).contains(&mh));
     let (gw, gh) = native_bbox_dims_in_crs(&make_ifd(1024, 1024, 2.0 * m / 1024.0, -2.0 * m / 1024.0, -m, m), &merc, &geo, [-180.0, -85.05, 180.0, 85.05], [-180.0, -85.05, 180.0, 85.05]);
     assert!((1200..=1400).contains(&gw) && (550..=700).contains(&gh));
-    let utm60 = cogzilla_proj::CrsModel::from_epsg(32660).unwrap();
+    let utm60 = cogzilla_tiler::deps::proj::CrsModel::from_epsg(32660).unwrap();
     let ((x0, y0), (x1, y1)) = (utm60.from_lonlat_deg(179.0, 1.0), utm60.from_lonlat_deg(-179.0, -1.0));
     let (aw, ah) = native_bbox_dims_in_crs(&make_ifd(512, 512, (x1 - x0) / 512.0, (y1 - y0) / 512.0, x0, y0), &utm60, &geo, [179.0, -1.0, 181.0, 1.0], [179.0, -1.0, 181.0, 1.0]);
     assert!((450..=580).contains(&aw) && (450..=580).contains(&ah));
@@ -757,7 +757,7 @@ async fn x_request_id_echoes_valid_generates_when_absent_or_invalid_and_on_429()
 
 #[test]
 fn a_cast_to_float_over_band_math_keeps_the_band_math_s_range() {
-    use cogzilla_raster::SampleType as T;
+    use cogzilla_tiler::deps::raster::SampleType as T;
     let pq = parse_query(Some("expression=b1&algorithm=cast&algorithm_params=%7B%22dtype%22%3A%22float32%22%7D"));
     let (lo, hi) = default_rescale_for_dtype(T::Float32, true);
     assert_eq!(algorithm_over_expression(&pq, Some(T::Float32)).unwrap().unwrap().rescale, [RescaleSpec::Numeric(lo, hi)]);
@@ -786,8 +786,8 @@ async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
 
 #[tokio::test]
 async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
-    assert_eq!(classify_io_error(&cogzilla_io::IoError::Codec(cogzilla_codec::CodecError::Unsupported("CMYK JXL".into()))).status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(classify_io_error(&cogzilla_io::IoError::Codec(cogzilla_codec::CodecError::Jxl("corrupt JXL frame".into()))).status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported("CMYK JXL".into()))).status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Jxl("corrupt JXL frame".into()))).status(), StatusCode::BAD_GATEWAY);
 
     fn pack_jxl_2x2_f32(vals: [f32; 4]) -> Vec<u8> {
         struct Bw(Vec<u8>, u64, usize);
@@ -880,7 +880,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
     let pid = std::process::id();
     let write_f32_cog = |name: &str, w: u32, h: u32, raw: &[u8], bbox: [f64; 4]| {
         let p = std::env::temp_dir().join(format!("cogzilla_focal_{name}_{pid}.tif"));
-        std::fs::write(&p, cogzilla_tiff::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false)).unwrap();
+        std::fs::write(&p, cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(w, h, raw, bbox, 3857, false)).unwrap();
         p
     };
 

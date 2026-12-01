@@ -1,7 +1,7 @@
 //! Thin zonal and global statistics HTTP handler for multi-window temporal mosaics.
 
 use bytes::Bytes;
-use cogzilla_catalog::catalog::SceneCatalog;
+use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;

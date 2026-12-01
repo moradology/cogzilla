@@ -1,4 +1,4 @@
-    use cogzilla_kernel::pixel_selection::Selection;
+    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 
     use super::types::{parse_histogram_range_spec, parse_nodata_value};
     use super::*;
@@ -224,8 +224,8 @@
 
     #[test]
     fn tiff_options_parsing_and_validation() {
-        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
-        use cogzilla_tiff::{Compression, Predictor};
+        use cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions;
+        use cogzilla_tiler::deps::tiff::{Compression, Predictor};
 
         let def = parse_query(Some("url=a.tif"));
         assert!(def.errors.is_empty() && def.geotiff_write_options() == GeoTiffWriteOptions::default() && def.geotiff_write_options().is_uncompressed_strip());

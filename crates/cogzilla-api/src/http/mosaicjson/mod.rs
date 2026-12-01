@@ -2,7 +2,7 @@
 //! [`cogzilla_tiler::mosaic::catalog_ops`].
 
 use crate::http::analytics;
-use cogzilla_catalog::catalog::SceneCatalog;
+use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::{RequestCtx, Resp};
 use crate::http::ogc::method_not_allowed_resp;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 mod routes;
 mod tiles;
 
-use cogzilla_catalog::catalog::CatalogScene;
+use cogzilla_tiler::deps::catalog::catalog::CatalogScene;
 use cogzilla_tiler::mosaic::catalog_ops::{
     ResolvedMosaic, query_scenes_3857 as tiler_query_3857,
     query_scenes_wgs84 as tiler_query_wgs84, resolve_geoparquet_catalog_cached,
@@ -43,7 +43,7 @@ fn mosaic_reader(
     engine: &TileEngine,
     mosaic: &ResolvedMosaic,
     pq: &ParsedQuery,
-) -> cogzilla_tiler::MosaicReader<cogzilla_io::CogStore> {
+) -> cogzilla_tiler::MosaicReader<cogzilla_tiler::deps::io::CogStore> {
     cogzilla_tiler::MosaicReader::new(
         Arc::clone(&engine.tiler),
         mosaic.as_catalog(),
@@ -89,7 +89,7 @@ impl MosaicEndpoint {
         match self {
             Self::MosaicJson { url } => Ok(ResolvedMosaic::MosaicJson(load_mosaicjson(engine, url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?).await?)),
             Self::NamedCatalog { name } => Ok(ResolvedMosaic::Catalog { catalog: engine.get_catalog(name).ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))? }),
-            Self::StatelessGeoParquet { url } => Ok(ResolvedMosaic::Catalog { catalog: resolve_geoparquet_catalog(engine, url, cogzilla_catalog::geoparquet::GeoparquetOptions::default()).await? as Arc<dyn SceneCatalog> }),
+            Self::StatelessGeoParquet { url } => Ok(ResolvedMosaic::Catalog { catalog: resolve_geoparquet_catalog(engine, url, cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default()).await? as Arc<dyn SceneCatalog> }),
         }
     }
     async fn resolve_optional(&self, engine: &TileEngine) -> Result<Option<ResolvedMosaic>, EngineError> {
@@ -101,11 +101,11 @@ impl MosaicEndpoint {
     }
 }
 
-async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
     tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await
 }
 
-async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 
@@ -227,6 +227,6 @@ fn method_not_allowed_for_sub(sub: &[&str]) -> Resp {
     method_not_allowed_resp(if matches!(sub, ["validate" | "feature" | "points" | "profile", ..]) { "POST" } else if matches!(sub, ["statistics"]) { "GET, POST, HEAD" } else { "GET, HEAD" })
 }
 
-async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, EngineError> {
+async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, EngineError> {
     resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }

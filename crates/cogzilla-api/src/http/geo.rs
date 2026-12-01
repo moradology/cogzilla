@@ -1,6 +1,6 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::geo`].
 
-use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 
 use crate::engine::{EngineError, TileEngine};
 
@@ -16,7 +16,7 @@ pub(super) use cogzilla_tiler::geo::{
 
 pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
-    cog: &cogzilla_io::OpenedCog,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(CrsModel, Option<u16>, [f64; 4]), EngineError> {
     cogzilla_tiler::geo::dataset_native_crs_and_bounds_with_ortho(&engine.tiler, cog, ortho)
@@ -24,7 +24,7 @@ pub(super) fn dataset_native_crs_and_bounds_with_ortho(
 
 pub(super) fn tile_intersects_cog_with_ortho(
     engine: &TileEngine,
-    cog: &cogzilla_io::OpenedCog,
+    cog: &cogzilla_tiler::deps::io::OpenedCog,
     tms: &str,
     tile: TileCoord,
     buffer: f32,

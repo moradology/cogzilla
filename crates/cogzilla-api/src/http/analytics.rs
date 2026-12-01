@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::catalog::SceneCatalog;
-use cogzilla_kernel::ResampleMode;
-use cogzilla_proj::CrsModel;
+use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::analytics::{
     self as tiler_analytics, MosaicSampleOpts, StacSampleOpts, discretize_cog_profile,
     finish_zarr_profile_json, sample_cog_matrix, sample_mosaic_matrix, sample_stac_matrix,
@@ -20,7 +20,7 @@ use cogzilla_tiler::profile::{
     discretize_geodesic_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
     select_cog_profile_ifd,
 };
-use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
+use cogzilla_tiler::deps::zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 
 use crate::engine::{EngineError, TileEngine};
 
@@ -146,7 +146,7 @@ async fn sample_multi_epoch_stac_matrix(
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
     for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
         let mat = mat_opt.ok_or_else(|| {
-            EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("selection matrix missing")))
+            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("selection matrix missing")))
         })?;
         total_blocks += mat.blocks_fetched;
         for (pt_i, row) in mat.rows.iter().enumerate() {
@@ -289,7 +289,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
         ProfileSampling::NativeGrid => {
             let (mut mx_min, mut my_min, mut mx_max, mut my_max) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
             for &(lon, lat) in norm_parts.iter().flatten() {
-                let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat);
+                let (mx, my) = cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator(lon, lat);
                 if mx.is_finite() && my.is_finite() {
                     mx_min = mx_min.min(mx); my_min = my_min.min(my);
                     mx_max = mx_max.max(mx); my_max = my_max.max(my);

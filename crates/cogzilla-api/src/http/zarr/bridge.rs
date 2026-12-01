@@ -7,11 +7,11 @@ use crate::engine::EngineError;
 use super::server_zarr_caches;
 
 pub(crate) type OpenedZarrAsset =
-    cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
+    cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_zarr_asset(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     href: &str,
     variable_hint: Option<&str>,
     group_hint: Option<&str>,

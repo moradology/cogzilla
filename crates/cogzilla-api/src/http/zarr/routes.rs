@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_tiler::zarr::{parse_dims_ext, split_bbox_ext};
-use cogzilla_zarr::ZarrError;
+use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};

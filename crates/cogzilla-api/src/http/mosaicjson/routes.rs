@@ -4,11 +4,11 @@
 use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
 use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84, tiles};
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
-use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::pixel_selection::Selection;
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, finalize_image_output, mosaic_array_in_its_type};
@@ -61,7 +61,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         ["mosaic", "tiles", zs, xs, ys] => Some(("WebMercatorQuad", *zs, *xs, *ys)),
         _ => None,
     }.map(|(tms, zs, xs, ys)| (tms, zs, xs, ys, parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)));
-    if pq.urls.len() == 1 && cogzilla_catalog::geoparquet::is_geoparquet_catalog_uri(&pq.urls[0])
+    if pq.urls.len() == 1 && cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_catalog_uri(&pq.urls[0])
         && let Some((tms, zs, xs, ys, Some(_), Some(_), Some(_))) = parsed
     {
         return tiles::render_mosaic_endpoint_tile(engine, &MosaicEndpoint::StatelessGeoParquet { url: pq.urls[0].clone() }, tms, (zs, xs, ys), pq, path, raw_query, segs.last().copied(), if_none_match).await;
@@ -72,7 +72,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e), if_none_match); }
     if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
         engine.sync_tile_cache_epoch();
-        if !matches!(e.root(), cogzilla_io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound) {
+        if !matches!(e.root(), cogzilla_tiler::deps::io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound) {
             return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
         }
     } else { engine.sync_tile_cache_epoch(); }
@@ -123,7 +123,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn composite_and_attach(
-    engine: &TileEngine, scenes: &[Vec<String>], out_bbox: [f64; 4], dst_crs: &cogzilla_proj::CrsModel,
+    engine: &TileEngine, scenes: &[Vec<String>], out_bbox: [f64; 4], dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
     dst_epsg: u16, out_w: u32, out_h: u32, mask: Option<&PolygonMask>, pq: &ParsedQuery,
     ext: &str, last_seg: Option<&str>, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
 ) -> Result<(Bytes, &'static str), EngineError> {
@@ -226,7 +226,7 @@ pub(super) async fn handle_mosaic_get(
         ["bbox", bbox_seg, dims_ext] => handle_mosaic_bbox(engine, endpoint, pq, bbox_seg, Some(dims_ext), last_seg, geo_meta, x_assets).await,
         ["tiles"] => Ok((Bytes::from(build_ogc_tilesets_list(host, forwarded_prefix, &prefix, raw_query, endpoint.resolve_optional(engine).await?.and_then(|m| m.bounds_wgs84())).to_string()), "application/json")),
         ["tiles", tms] => {
-            let tms_def = cogzilla_tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
                 Some(m) => {
                     let info = mosaic_reader(engine, &m, pq).info();
@@ -274,7 +274,7 @@ pub(super) async fn handle_mosaic_get(
         }
         [_, "WMTSCapabilities.xml"] | ["WMTSCapabilities.xml"] => {
             let explicit_tms = (sub.len() == 2).then_some(sub[0]);
-            if let Some(tms) = explicit_tms && cogzilla_tms::lookup_tms(tms).is_none() { return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
+            if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() { return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
             let mosaic = endpoint.resolve(engine).await?;
             let reader = mosaic_reader(engine, &mosaic, pq);
             let info = reader.info();
@@ -283,7 +283,7 @@ pub(super) async fn handle_mosaic_get(
             let xml = if let Some(tms) = explicit_tms {
                 crate::http::dataset::serve_dataset_wmts_with_zooms(&reader, host, &prefix, tms, title, Some(minz), Some(maxz), fmt, scale, &tile_q, raw_query, pq.use_epsg)
             } else {
-                let entries: Vec<(&str, u8, u8)> = cogzilla_tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
+                let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::deps::tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
                 build_wmts_capabilities_multi(host, &prefix, &entries, None, title, bounds, fmt, scale, &tile_q, raw_query, pq.use_epsg)
             };
             Ok((Bytes::from(xml), "application/xml"))

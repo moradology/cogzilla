@@ -1,6 +1,6 @@
 //! OGC API Tiles JSON builders and STAC render entry builders.
 
-pub use cogzilla_raster::text::percent_encode_component;
+pub use cogzilla_tiler::deps::raster::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
 use super::parsing::{filter_tile_template_query, query_key};
@@ -9,13 +9,13 @@ pub fn build_ogc_tileset_json(
     host: &str,
     forwarded_prefix: &str,
     route_prefix: &str,
-    tms_def: &cogzilla_tms::TmsDef,
+    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
     raw_query: &str,
     bounds: Option<[f64; 4]>,
     minzoom: Option<u8>,
     maxzoom: Option<u8>,
 ) -> serde_json::Value {
-    let origin = cogzilla_tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
+    let origin = cogzilla_tiler::deps::tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let q_suffix = if raw_query.is_empty() {
         String::new()
     } else {
@@ -98,7 +98,7 @@ pub fn build_ogc_tilesets_list(
     raw_query: &str,
     bounds: Option<[f64; 4]>,
 ) -> serde_json::Value {
-    let tilesets: Vec<serde_json::Value> = cogzilla_tms::ALL_TMS
+    let tilesets: Vec<serde_json::Value> = cogzilla_tiler::deps::tms::ALL_TMS
         .iter()
         .map(|t| {
             build_ogc_tileset_json(
@@ -156,7 +156,7 @@ pub fn build_stac_render_entry(
     render_id: &str,
     render: &serde_json::Value,
 ) -> serde_json::Value {
-    let origin = cogzilla_tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
+    let origin = cogzilla_tiler::deps::tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let enc_url = percent_encode_component(stac_url);
     let enc_rid = percent_encode_component(render_id);
     let mut qs_parts = vec![format!("url={enc_url}")];

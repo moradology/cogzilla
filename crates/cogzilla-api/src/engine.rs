@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::{CogStore, OpenedCog};
-use cogzilla_proj::CrsModel;
+use cogzilla_tiler::deps::io::{CogStore, OpenedCog};
+use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::TilerContext;
 use dashmap::DashMap;
 
@@ -16,7 +16,7 @@ pub use cogzilla_tiler::cog::{
 };
 pub use cogzilla_tiler::{asset_fetch_error, tolerate_asset_failure};
 
-use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
+use cogzilla_tiler::deps::catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
 
 /// The most scenes of a mosaic that are read at once.
@@ -45,7 +45,7 @@ pub struct TileEngine {
     pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
     pub mosaicjson_cache: DashMap<String, Arc<MosaicJsonCatalog>, ahash::RandomState>,
     pub geoparquet_cache:
-        DashMap<String, Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
+        DashMap<String, Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
     pub tile_cache: Arc<TileCache>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
@@ -127,7 +127,7 @@ impl TileEngine {
             let dir = cfg
                 .disk_cache_dir
                 .unwrap_or_else(|| std::env::temp_dir().join("cogzilla-disk-cache"));
-            match cogzilla_io::DiskBlockCache::open(
+            match cogzilla_tiler::deps::io::DiskBlockCache::open(
                 &dir,
                 cfg.disk_cache_mb.saturating_mul(1024 * 1024),
             ) {

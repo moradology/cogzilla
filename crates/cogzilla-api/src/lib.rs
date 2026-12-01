@@ -20,7 +20,7 @@ pub mod tile_cache;
 pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
 pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
-pub use cogzilla_catalog::catalog::{
+pub use cogzilla_tiler::deps::catalog::catalog::{
     CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry,
     load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
@@ -74,11 +74,11 @@ pub async fn boot_engine(
             tracing::warn!(spec = %spec, "ignoring invalid mosaic spec");
             continue;
         };
-        if cogzilla_catalog::geoparquet::is_geoparquet_path(path) {
-            match cogzilla_catalog::geoparquet::GeoparquetCatalog::open(
+        if cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_path(path) {
+            match cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog::open(
                 std::sync::Arc::clone(&engine.store),
                 path,
-                cogzilla_catalog::geoparquet::GeoparquetOptions::default(),
+                cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
             )
             .await
             {

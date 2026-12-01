@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
-use cogzilla_raster::ComplexMode;
+use cogzilla_tiler::deps::kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, normalize_geographic_lon};
+use cogzilla_tiler::deps::raster::ComplexMode;
 use cogzilla_tiler::zarr::{
     ZarrAlg, ZarrBandSelection, ZarrRenderSpec, compute_contour_grid_dims,
     eval_scalar_plane_expr_f64, parse_lon_lat_pair, resolve_zarr_bbox_request,
@@ -18,8 +18,8 @@ pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::{
     DatasetReader, PointOpts, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat,
 };
-use cogzilla_tms::GeoBox;
-use cogzilla_zarr::ZarrError;
+use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::Response;
 
@@ -35,13 +35,13 @@ use crate::http::responses::json_full_ok as json_ok;
 use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
 use super::ServerZarrReader;
 
-fn io_err_to_zarr_err(io_e: &cogzilla_io::IoError) -> ZarrError {
+fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
     let msg = io_e.to_string();
     match crate::http::responses::classify_io_error(io_e) {
         crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
         crate::http::HttpErrorClass::Forbidden => {
             let status = match io_e.root() {
-                cogzilla_io::IoError::HttpStatus { status, .. } => *status,
+                cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => *status,
                 _ => 403,
             };
             ZarrError::UpstreamRefused { key: msg, status }
@@ -111,7 +111,7 @@ fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
             crs: String::new(),
             detail: e.to_string(),
         },
-        TilerError::Tms(e @ cogzilla_tms::TmsError::UnknownTileMatrixSet(_)) => ZarrError::NotFound {
+        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => ZarrError::NotFound {
             key: e.to_string(),
         },
         TilerError::Tms(e) => ZarrError::InvalidSelection {
@@ -499,7 +499,7 @@ pub(super) fn encode_zarr_plane(
 ) -> Bytes {
     cogzilla_tiler::zarr::encode_zarr_plane_typed(
         plane, out_w, out_h, dst_bounds, dst_epsg, &q.to_render_opts(), spec, fmt,
-        cogzilla_raster::SampleType::Float32, false,
+        cogzilla_tiler::deps::raster::SampleType::Float32, false,
     )
 }
 
@@ -785,7 +785,7 @@ pub(super) async fn handle_get_contours(
 }
 
 pub(super) async fn handle_point(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     coords: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {

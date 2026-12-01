@@ -1,8 +1,8 @@
-use cogzilla_kernel::{ColormapName, ResampleMode};
-use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use cogzilla_pgstac::query_params::{own_error, parse_point_coords, query_value};
-use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
 use crate::http::Resp;
 use crate::http::parsing::percent_decode;
@@ -40,7 +40,7 @@ pub(super) fn render_query_error(pairs: &[(String, String)]) -> Option<Resp> {
         pairs,
         |k, v| resample_method(k, v).is_some(),
         |v| Selection::parse(v).is_some(),
-        |v| cogzilla_kernel::ColorFormula::parse(v).is_ok(),
+        |v| cogzilla_tiler::deps::kernel::ColorFormula::parse(v).is_ok(),
         |v| crate::stats::get_algorithm_json(v).is_ok(),
         |v| ColormapName::from_str_opt(v).is_some(),
     ).map(param_error)
@@ -83,7 +83,7 @@ pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y
 }
 
 pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
-    cogzilla_tms::lookup_tms(tms).map(|_| ())
+    cogzilla_tiler::deps::tms::lookup_tms(tms).map(|_| ())
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
 }
 
@@ -169,12 +169,12 @@ pub(super) fn parse_zxy(zs: &str, xs: &str, y: u32) -> Result<Option<TileCoord>,
 
 #[derive(Clone, Copy)]
 pub(super) struct TmsTileAddr {
-    pub(super) matrix: &'static cogzilla_tms::TileMatrixDef,
+    pub(super) matrix: &'static cogzilla_tiler::deps::tms::TileMatrixDef,
     pub(super) x: u32,
     pub(super) y: u32,
 }
 
-pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tms::TmsDef, zs: &str, xs: &str, y: u32) -> Result<Option<TmsTileAddr>, Resp> {
+pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tiler::deps::tms::TmsDef, zs: &str, xs: &str, y: u32) -> Result<Option<TmsTileAddr>, Resp> {
     parse_tms_tile_addr(tms_def, zs, xs, y)
         .map(|opt| opt.map(|(matrix, x, y)| TmsTileAddr { matrix, x, y }))
         .map_err(|name| invalid_param("path", name, "Input should be a valid integer"))

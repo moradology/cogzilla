@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_catalog::catalog::DatetimeRange;
-use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use cogzilla_kernel::OutputFormat;
+use cogzilla_tiler::deps::catalog::catalog::DatetimeRange;
+use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
+use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_pgstac::mosaic_meta::{
     build_statistics_feature, build_statistics_response, collect_window_hrefs,
     extract_window_scenes, query_temporal_window_items, register_temporal_windows,
 };
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, tile_bounds_3857};
+use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{
     TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
     compute_temporal_feature_stats, pad_degenerate_wgs84_bbox,
@@ -137,7 +137,7 @@ fn build_window_scenes(
     let raw = extract_window_scenes(per_win_items, asset_names, per_win_cap, strict)
         .map_err(|e| match e {
             cogzilla_pgstac::query_params::ParamError::Forbidden(msg) => {
-                EngineError::Io(cogzilla_io::IoError::Forbidden(msg))
+                EngineError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(msg))
             }
             other => EngineError::BadRequest(other.to_string()),
         })?;
@@ -231,7 +231,7 @@ async fn handle_temporal_tile(
     tms: &str, zs: &str, xs: &str, ys: &str, pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Result<Resp, Resp> {
     if let Some(r) = tile_bounds_error(pairs).or_else(|| render_query_error(pairs)) { return Err(r); }
-    let tms_def = cogzilla_tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))?;
     let (y, scale, ext_opt) = parse_y_scale_ext(ys).ok_or_else(|| invalid_param("path", "y", "Input should be a valid integer"))?;
     let side = checked_tile_side(scale, pq.tile_size)?;

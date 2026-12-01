@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{OutputFormat, ResampleMode};
-use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tiler::deps::io::OpenedCog;
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::contours::{
     decode_scalar_f32_bytes, encode_pixel_center_contours, extract_cog_contours,
     extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox, resolve_contours_route_format,
@@ -108,7 +108,7 @@ fn scalar_band_request_for_contours(
 fn resolve_vector_tile_size(
     pq: &ParsedQuery,
     tms: &str,
-    tms_def: &cogzilla_tms::TmsDef,
+    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
     z: u8,
     scale_opt: Option<u32>,
 ) -> Result<u32, EngineError> {
@@ -150,7 +150,7 @@ fn plan_vector_tile_from_query(
 ) -> Result<(VectorTilePlan, CrsModel, CrsModel), EngineError> {
     let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
-    let tms_def = cogzilla_tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let base_ts = resolve_vector_tile_size(pq, tms, tms_def, coord.z, scale_opt)?;
     let plan = build_vector_tile_plan(
@@ -244,7 +244,7 @@ async fn render_stac_scalar_grid(
             resample,
             None,
             stac.pq.unscale,
-            cogzilla_raster::SampleType::Float64,
+            cogzilla_tiler::deps::raster::SampleType::Float64,
             false,
             true,
             true,
@@ -442,12 +442,12 @@ mod tests {
             }
         }
         let bbox = [0.0, 0.0, 4.0, 4.0];
-        let tiff_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
+        let tiff_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
             &grid_vals,
             1,
             w,
             h,
-            cogzilla_raster::SampleType::Float64,
+            cogzilla_tiler::deps::raster::SampleType::Float64,
             bbox,
             4326,
             false,
@@ -521,7 +521,7 @@ mod tests {
 
         // Complex sample types must be rejected consistently with vector.rs.
         let mut complex_ifd = stac.cogs[0].index.full_res().clone();
-        complex_ifd.sample_type = cogzilla_raster::SampleType::CFloat32;
+        complex_ifd.sample_type = cogzilla_tiler::deps::raster::SampleType::CFloat32;
         let mut complex_index = stac.cogs[0].index.clone();
         complex_index.ifds = vec![complex_ifd].into();
         let complex_cog = Arc::new(OpenedCog::from_index(999, "mem://complex.tif", complex_index));

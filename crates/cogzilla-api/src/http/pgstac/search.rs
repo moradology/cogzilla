@@ -1,7 +1,7 @@
 use cogzilla_pgstac::search_meta::register_links;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
 use cogzilla_pgstac::query_params::query_value;
-use cogzilla_proj::TileCoord;
+use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, db_error, detail, engine_error, invalid_param, json_resp, param_error};
@@ -98,7 +98,7 @@ async fn listed_items(
     found.map_err(|e| db_error(&e))
 }
 
-pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {
+pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tiler::deps::tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {
     tms_tile_polygon_wgs84(tms_def, addr.matrix, addr.x, addr.y)
 }
 

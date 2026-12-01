@@ -1,10 +1,10 @@
 
-use cogzilla_kernel::{OutputFormat, ResampleMode};
-use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 use cogzilla_pgstac::PgStac;
 use cogzilla_pgstac::query_params::query_value;
-use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use cogzilla_raster::SampleType;
+use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
+use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, PlanesTile, WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile};
 use crate::engine::BandRequest;
@@ -53,7 +53,7 @@ pub(super) fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> R
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_non_mercator_tms_tile(
-    ctx: &Ctx<'_>, pg: &PgStac, id: &str, tms_def: &'static cogzilla_tms::TmsDef,
+    ctx: &Ctx<'_>, pg: &PgStac, id: &str, tms_def: &'static cogzilla_tiler::deps::tms::TmsDef,
     addr: TmsTileAddr, scale: Option<u32>, ext: &str, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let res: Result<Resp, Resp> = async {
@@ -74,7 +74,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
         let query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
-            .map(|j| cogzilla_kernel::CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .map(|j| cogzilla_tiler::deps::kernel::CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?;
         let names = renderer_assets(&mut pq, &query)?;
         let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
@@ -169,12 +169,12 @@ pub(super) async fn tile(
                 parse_format: |e: &str| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality),
                 numeric_rescales: || pq.numeric_rescales(),
                 first_numeric_rescale: || pq_ref.first_numeric_rescale(),
-                build_tile_request: |default_bands, st, first: &Arc<cogzilla_io::OpenedCog>| {
+                build_tile_request: |default_bands, st, first: &Arc<cogzilla_tiler::deps::io::OpenedCog>| {
                     let (treq, ct) = build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))?;
                     let bands = crate::http::band_request::build_band_request_from_style(&treq.style)?;
                     Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
                 },
-                has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::request_helpers::has_embedded_palette(pq_ref, first, &RenderStyle::from(bands)),
+                has_embedded_palette: |first: &cogzilla_tiler::deps::io::OpenedCog, bands: &BandRequest| crate::http::request_helpers::has_embedded_palette(pq_ref, first, &RenderStyle::from(bands)),
                 reads_whole_numbers: |bands: &BandRequest, st| crate::http::parsing::reads_whole_numbers(pq_ref.unscale, &RenderStyle::from(bands), st),
                 paint_selected: |bands: &BandRequest, sel: &Selected, pixels| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
                 wrap_geotiff: |made, ct, fmt, d, lies| crate::http::format::wrap_geotiff_fmt(made, ct, fmt, d, d, lies, 3857, pq.return_mask, pq.geotiff_write_options()),

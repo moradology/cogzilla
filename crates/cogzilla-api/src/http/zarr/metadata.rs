@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::DatasetReader;
-use cogzilla_zarr::{ZarrError, select_variable};
+use cogzilla_tiler::deps::zarr::{ZarrError, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;
 use serde_json::json;
 
 use crate::stats::build_map_html;
-use cogzilla_tms::{TmsDef, lookup_tms};
+use cogzilla_tiler::deps::tms::{TmsDef, lookup_tms};
 
 use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_reader};
 use crate::http::responses::json_full_ok as json_ok;
@@ -32,7 +32,7 @@ fn text_ok(body: String, content_type: &'static str) -> Response<Full<Bytes>> {
 }
 
 pub(super) async fn handle_info(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     as_geojson: bool,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
@@ -51,7 +51,7 @@ pub(super) async fn handle_info(
 }
 
 pub(super) async fn handle_bounds(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(io, None, q, false, false).await?;
@@ -63,7 +63,7 @@ pub(super) async fn handle_bounds(
 }
 
 pub(super) async fn handle_validate(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
@@ -78,7 +78,7 @@ pub(super) async fn handle_validate(
 }
 
 pub(super) async fn handle_dataset_keys(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(io, q).await?;
@@ -86,7 +86,7 @@ pub(super) async fn handle_dataset_keys(
 }
 
 pub(super) async fn handle_dataset_dimensions(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(io, q).await?;
@@ -94,7 +94,7 @@ pub(super) async fn handle_dataset_dimensions(
 }
 
 pub(super) async fn handle_dataset_dict(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (_, hierarchy, _) = open_store_and_hierarchy(io, q).await?;
@@ -103,7 +103,7 @@ pub(super) async fn handle_dataset_dict(
 }
 
 pub(super) async fn handle_dataset_coordinate(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     coord_name: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
@@ -117,7 +117,7 @@ pub(super) async fn handle_dataset_coordinate(
 }
 
 pub(super) async fn handle_tileset_list(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     host: &str,
     raw_query: &str,
@@ -127,7 +127,7 @@ pub(super) async fn handle_tileset_list(
 }
 
 pub(super) async fn handle_tileset(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     tms_id: &str,
     host: &str,
@@ -138,7 +138,7 @@ pub(super) async fn handle_tileset(
 }
 
 pub(super) async fn handle_tilejson(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     tms_id: &str,
     host: &str,
@@ -154,13 +154,13 @@ pub(super) fn handle_map_html(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let origin = cogzilla_tms::normalize_http_origin(host);
+    let origin = cogzilla_tiler::deps::tms::normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
     Ok(text_ok(build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)), "text/html; charset=utf-8"))
 }
 
 pub(super) async fn handle_wmts(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     q: &ZarrQuery,
     tms_id: &str,
     host: &str,

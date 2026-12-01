@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::OpenedCog;
+use cogzilla_tiler::deps::io::OpenedCog;
 use cogzilla_tiler::stac::native_assets::{
     NativeOpenedZarrAsset, open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
 };
@@ -62,7 +62,7 @@ pub(crate) use cogzilla_tiler::stac::inspect_temporal_window_expr;
 
 #[allow(clippy::too_many_arguments)]
 async fn open_server_zarr(
-    store: Arc<cogzilla_io::CogStore>, href: String, v: Option<String>, g: Option<String>,
+    store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>,
     sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool,
 ) -> Result<Arc<NativeOpenedZarrAsset>, cogzilla_tiler::TilerError> {
     crate::http::zarr::open_zarr_asset(
@@ -121,5 +121,5 @@ pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_asset
     cogzilla_tiler::stac::multi_epoch_slot_epochs(plan, &tiler_assets, asset_as_band)
 }
 
-pub fn list_tms_json(host: &str) -> serde_json::Value { cogzilla_tms::list_all_tms_json(host) }
-pub fn get_tms_json(id: &str) -> Result<serde_json::Value, EngineError> { Ok(cogzilla_tms::get_tms_def_json(id)?) }
+pub fn list_tms_json(host: &str) -> serde_json::Value { cogzilla_tiler::deps::tms::list_all_tms_json(host) }
+pub fn get_tms_json(id: &str) -> Result<serde_json::Value, EngineError> { Ok(cogzilla_tiler::deps::tms::get_tms_def_json(id)?) }

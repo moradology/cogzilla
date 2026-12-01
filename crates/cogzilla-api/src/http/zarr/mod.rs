@@ -5,7 +5,7 @@
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
-use cogzilla_zarr::ZarrError;
+use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -32,10 +32,10 @@ pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
 /// stores into [`ZarrStore`] via [`cogzilla_tiler::zarr::ByteStoreZarrAdapter`] (#855).
-pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_io::CogStore>>;
+pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
-pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_io::CogStore>>;
+pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
 /// Shared per-process [`cogzilla_tiler::zarr::ZarrCaches`] backing `/zarr/*`, `/stac/*` Zarr
 /// assets, `/metrics`, `/stats`, and `POST /admin/clear-cache`.
@@ -57,7 +57,7 @@ pub(crate) fn clear_zarr_cache() {
 }
 
 pub(crate) async fn zarr_validators_hash(
-    io: &Arc<cogzilla_io::CogStore>,
+    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     urls: &[String],
 ) -> Option<String> {
     cogzilla_tiler::zarr::zarr_validators_hash(io, server_zarr_caches(), urls).await
@@ -122,7 +122,7 @@ fn redact_urls_in_text(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
             .unwrap_or(url_slice.len());
         let token = &url_slice[..url_end];
-        out.push_str(&cogzilla_io::redact_http_url(token));
+        out.push_str(&cogzilla_tiler::deps::io::redact_http_url(token));
         rest = &url_slice[url_end..];
     }
     out.push_str(rest);
@@ -135,25 +135,25 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
     match err {
         ZarrError::NotFound { key } => format!(
             "store or key {:?} not found at origin",
-            cogzilla_io::redact_http_url(key)
+            cogzilla_tiler::deps::io::redact_http_url(key)
         ),
         ZarrError::UpstreamRefused { key, status } => format!(
             "origin refused access to {:?} (HTTP {status})",
-            cogzilla_io::redact_http_url(key)
+            cogzilla_tiler::deps::io::redact_http_url(key)
         ),
         ZarrError::UpstreamTimeout { key, detail } => format!(
             "origin timed out reading {:?}: {}",
-            cogzilla_io::redact_http_url(key),
+            cogzilla_tiler::deps::io::redact_http_url(key),
             redact_urls_in_text(detail)
         ),
         ZarrError::UpstreamError { key, detail } => format!(
             "origin error or truncated response reading {:?}: {}",
-            cogzilla_io::redact_http_url(key),
+            cogzilla_tiler::deps::io::redact_http_url(key),
             redact_urls_in_text(detail)
         ),
         ZarrError::Io { key, message } => format!(
             "store I/O error on key {:?}: {}",
-            cogzilla_io::redact_http_url(key),
+            cogzilla_tiler::deps::io::redact_http_url(key),
             redact_urls_in_text(message)
         ),
         ZarrError::Codec {
@@ -162,7 +162,7 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
             detail,
         } => format!(
             "codec {codec:?} failed on chunk {:?}: {}",
-            cogzilla_io::redact_http_url(chunk_key),
+            cogzilla_tiler::deps::io::redact_http_url(chunk_key),
             redact_urls_in_text(detail)
         ),
         ZarrError::UnsupportedCodec {
@@ -171,7 +171,7 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
             supported,
         } => format!(
             "unsupported codec {codec:?} on chunk {:?} (supported: {supported})",
-            cogzilla_io::redact_http_url(chunk_key)
+            cogzilla_tiler::deps::io::redact_http_url(chunk_key)
         ),
         ZarrError::ChunkTooLarge {
             chunk_key,
@@ -179,11 +179,11 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
             cap,
         } => format!(
             "chunk {:?} decoded size {bytes} exceeds cap {cap} bytes",
-            cogzilla_io::redact_http_url(chunk_key)
+            cogzilla_tiler::deps::io::redact_http_url(chunk_key)
         ),
         ZarrError::MissingChunk { chunk_key } => format!(
             "chunk {:?} is missing and array has no fill value",
-            cogzilla_io::redact_http_url(chunk_key)
+            cogzilla_tiler::deps::io::redact_http_url(chunk_key)
         ),
         other => redact_urls_in_text(&other.to_string()),
     }

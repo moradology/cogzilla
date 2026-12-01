@@ -1,8 +1,8 @@
 
 use bytes::Bytes;
-use cogzilla_io::IoError;
-use cogzilla_kernel::{CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_pmtiles::{TerrainEncoding, TileType};
+use cogzilla_tiler::deps::io::IoError;
+use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile_with_retry, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
@@ -69,7 +69,7 @@ where
 use crate::http::responses::json_ok;
 
 fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
-    if cogzilla_tms::lookup_tms(tms_id).is_none() {
+    if cogzilla_tiler::deps::tms::lookup_tms(tms_id).is_none() {
         return Err(TilerError::BadRequest(format!(
             "tile matrix set '{tms_id}' is not supported (see /tileMatrixSets)"
         )));
@@ -82,7 +82,7 @@ fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
     Ok(())
 }
 
-fn attach_optional_meta(obj: &mut Value, meta: &cogzilla_pmtiles::PmTilesMetadata, include_name: bool) {
+fn attach_optional_meta(obj: &mut Value, meta: &cogzilla_tiler::deps::pmtiles::PmTilesMetadata, include_name: bool) {
     if include_name && let Some(ref name) = meta.name { obj["name"] = json!(name); }
     if let Some(ref desc) = meta.description { obj["description"] = json!(desc); }
     if let Some(ref attr) = meta.attribution { obj["attribution"] = json!(attr); }
@@ -90,7 +90,7 @@ fn attach_optional_meta(obj: &mut Value, meta: &cogzilla_pmtiles::PmTilesMetadat
 }
 
 async fn handle_info(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     pq: &ParsedQuery,
@@ -142,7 +142,7 @@ async fn handle_info(
 }
 
 async fn handle_bounds(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     pq: &ParsedQuery,
@@ -159,7 +159,7 @@ async fn handle_bounds(
 }
 
 async fn handle_tilejson(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     tms_id: &str,
@@ -194,7 +194,7 @@ async fn handle_tilejson(
 }
 
 async fn handle_map_html(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     tms_id: &str,
@@ -214,7 +214,7 @@ async fn handle_map_html(
 }
 
 async fn handle_wmts(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     tms_id: &str,
@@ -248,7 +248,7 @@ async fn handle_wmts(
 }
 
 async fn handle_point(
-    io: &cogzilla_io::CogStore,
+    io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
     coords: &str,
@@ -261,8 +261,8 @@ async fn handle_point(
         )));
     };
     let (lon, lat) = pq.coord_crs.as_ref().map_or((px, py), |c| c.to_lonlat_deg(px, py));
-    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon)
-        .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+    let Some(norm_lon) = cogzilla_tiler::deps::proj::normalize_geographic_lon(lon)
+        .filter(|_| lat.is_finite() && lat.abs() <= cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT)
     else {
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };

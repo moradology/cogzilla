@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_io::{ByteBudget, EvictTarget};
+use cogzilla_tiler::deps::io::{ByteBudget, EvictTarget};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::Notify;
@@ -368,7 +368,7 @@ impl TileCache {
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                         let Some(f) = render_opt.take() else {
-                            return Err(EngineError::Io(cogzilla_io::IoError::Fs(
+                            return Err(EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(
                                 std::io::Error::other("render_fn already consumed"),
                             )));
                         };

@@ -1,6 +1,6 @@
 //! OGC WMS 1.1.1 / 1.3.0 capabilities XML builder and format parser.
 
-use cogzilla_kernel::OutputFormat;
+use cogzilla_tiler::deps::kernel::OutputFormat;
 
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::output::select::parse_ext_format;
@@ -47,7 +47,7 @@ pub fn build_wms_capabilities(
     let online_href = wms_online_resource(host, raw_query);
     let href_esc = cogzilla_tiler::metadata::xml_escape(&online_href);
     let [w, s, e, n] = bounds;
-    let [mw, ms, me, mn] = cogzilla_catalog::catalog::wgs84_bbox_to_3857(bounds);
+    let [mw, ms, me, mn] = cogzilla_tiler::deps::catalog::catalog::wgs84_bbox_to_3857(bounds);
     let extra_crs = match native_epsg {
         Some(code) if code != 4326 && code != 3857 => {
             format!("      <CRS>EPSG:{code}</CRS>\n")
