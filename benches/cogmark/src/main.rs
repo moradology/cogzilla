@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use clap::Parser;
 use cogzilla_codec::decode_tile;
+use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, SpectralExpr};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::{TileEngine, serve_listener};
 use cogzilla_tiff::parse_cog;
 use cogzilla_tiler::{
-    CogReader, DatasetReader, MultiCogReader, RenderPath, RenderPlan, RenderStyle,
+    CogReader, DatasetReader, MultiCogReader, RenderPath, RenderPlan, RenderStyle, TilerContext,
     TilerOutputFormat,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
@@ -35,6 +36,25 @@ struct Args {
     /// Optional directory to dump raw f32 + PNG tiles for GDAL pixel parity verification
     #[arg(long)]
     dump_parity: Option<PathBuf>,
+    /// Optional benchmark ID filter(s), e.g. `--only BM-13` or `--only BM-13,BM-14`
+    #[arg(long, value_delimiter = ',')]
+    only: Vec<String>,
+}
+
+impl Args {
+    fn should_run(&self, section_id: &str) -> bool {
+        if self.only.is_empty() {
+            return true;
+        }
+        let sec = section_id.to_ascii_uppercase();
+        self.only.iter().any(|raw| {
+            let f = raw.trim().to_ascii_uppercase();
+            !f.is_empty()
+                && (sec == f
+                    || sec.starts_with(&format!("{f}-"))
+                    || f.starts_with(&format!("{sec}-")))
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -263,7 +283,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-01: ColdHeader
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-01") {
         let path = args.fixtures.join("mercator_4k_zstd_p3.tif");
         let bytes = std::fs::read(&path).unwrap();
         for _ in 0..20 {
@@ -291,7 +311,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-02: UnshufflePred3 (all 8 codec x predictor combinations, 512x512 f32 = 1 MiB)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-02") {
         let codecs = [
             ("NONE_P1", "codec_none_p1.tif"),
             ("DEFLATE_P1", "codec_deflate_p1.tif"),
@@ -336,32 +356,57 @@ async fn main() {
         }
     }
 
-    // Shared TileEngine for BM-03..BM-06
-    let engine = Arc::new(TileEngine::new(512 * 1024 * 1024));
-    let cog_merc = engine
-        .store
-        .register_local("mercator", args.fixtures.join("mercator_4k_zstd_p3.tif"))
-        .unwrap();
-    let cog_4326 = engine
-        .store
-        .register_local("geo4326", args.fixtures.join("geo4326_4k_deflate_p3.tif"))
-        .unwrap();
-    let cog_sat = engine
-        .store
-        .register_local("sat_rgb", args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif"))
-        .unwrap();
-    let cog_utm_lzw = engine
-        .store
-        .register_local("utm_lzw", args.fixtures.join("utm10n_2k_lzw_p3.tif"))
-        .unwrap();
-    let cog_albers = engine
-        .store
-        .register_local("albers", args.fixtures.join("albers5070_2k_zstd_p3.tif"))
-        .unwrap();
-    let cog_coast = engine
-        .store
-        .register_local("coastal", args.fixtures.join("coastal_sparse_4k_zstd_p3.tif"))
-        .unwrap();
+    // Shared TileEngine for BM-03..BM-07 and BM-09..BM-12
+    let need_shared_engine = args.dump_parity.is_some()
+        || [
+            "BM-03", "BM-04", "BM-05", "BM-06", "BM-07", "BM-09", "BM-10", "BM-11", "BM-12",
+        ]
+        .iter()
+        .any(|id| args.should_run(id));
+    let shared = if need_shared_engine {
+        let engine = Arc::new(TileEngine::new(512 * 1024 * 1024));
+        let cog_merc = engine
+            .store
+            .register_local("mercator", args.fixtures.join("mercator_4k_zstd_p3.tif"))
+            .unwrap();
+        let cog_4326 = engine
+            .store
+            .register_local("geo4326", args.fixtures.join("geo4326_4k_deflate_p3.tif"))
+            .unwrap();
+        let cog_sat = engine
+            .store
+            .register_local("sat_rgb", args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif"))
+            .unwrap();
+        let cog_utm_lzw = engine
+            .store
+            .register_local("utm_lzw", args.fixtures.join("utm10n_2k_lzw_p3.tif"))
+            .unwrap();
+        let cog_albers = engine
+            .store
+            .register_local("albers", args.fixtures.join("albers5070_2k_zstd_p3.tif"))
+            .unwrap();
+        let cog_coast = engine
+            .store
+            .register_local("coastal", args.fixtures.join("coastal_sparse_4k_zstd_p3.tif"))
+            .unwrap();
+        Some((
+            engine,
+            cog_merc,
+            cog_4326,
+            cog_sat,
+            cog_utm_lzw,
+            cog_albers,
+            cog_coast,
+        ))
+    } else {
+        None
+    };
+
+    let merc_tile = TileCoord { z: 12, x: 657, y: 1582 };
+
+    if let Some((engine, cog_merc, cog_4326, cog_sat, cog_utm_lzw, cog_albers, cog_coast)) =
+        shared.clone()
+    {
 
     // Optional parity dump for GDAL oracle comparison
     if let Some(dump_dir) = &args.dump_parity {
@@ -470,7 +515,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-03: NativeMercator (PNG, WebP lossy, WebP lossless, Raw f32 - warm & cold)
     // ------------------------------------------------------------------------
-    let merc_tile = TileCoord { z: 12, x: 657, y: 1582 };
+    if args.should_run("BM-03") {
     for (label, fmt) in [
         ("PNG", OutputFormat::Png),
         ("WebP_Lossy82", OutputFormat::Webp { quality: Some(82.0) }),
@@ -510,11 +555,12 @@ async fn main() {
             extra: serde_json::json!({"bytes": bytes_len}),
         });
     }
+    }
 
     // ------------------------------------------------------------------------
     // BM-04: Reproj4326 (EPSG:4326 DEFLATE+Pred3 -> Web Mercator PNG & RawF32)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-04") {
         let req = BenchTile::new(
             TileCoord { z: 12, x: 657, y: 1583 },
             256,
@@ -550,7 +596,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-05: ReprojProjected (Satellite 3-band UTM 10N RGB, UTM LZW, Albers 5070)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-05") {
         let req_sat_png = BenchTile::new(
             TileCoord { z: 12, x: 652, y: 1583 },
             256,
@@ -680,7 +726,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-06: SparseCoastline (32-tile mixed 50% NaN ocean + 50% land viewport)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-06") {
         engine.store.cache.clear();
         let mut tiles = Vec::with_capacity(32);
         for y in 1581..1585 {
@@ -730,7 +776,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-07: PanBurst32 (End-to-End HTTP server, 32 concurrent tiles across all cores)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-07") {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv_eng = engine.clone();
@@ -852,11 +898,12 @@ async fn main() {
             extra: serde_json::json!({"cold_32_ms": sat_cold_ms, "warm_32_ms": sat_warm_ms, "qps": sat_qps}),
         });
     }
+    }
 
     // ------------------------------------------------------------------------
     // BM-08: RemoteRangeRTT (Injected 20ms per HTTP Range RTT)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-08") {
         let file_bytes = Arc::new(std::fs::read(args.fixtures.join("mercator_4k_zstd_p3.tif")).unwrap());
         let (url, req_count, bytes_sent) = start_delayed_range_server(file_bytes, 20).await;
         let remote_eng = TileEngine::new(128 * 1024 * 1024);
@@ -917,8 +964,13 @@ async fn main() {
     // BM-10: OPERA RTC-S1 Dual-Pol SAR (2 separate f32 linear COGs -> fused SAR-RGB PNG & dB PNG)
     // BM-11: Multi-Zoom Pyramid (z=5, 8, 10, 12, 14, 16 across overviews & deep over-zoom)
     // ------------------------------------------------------------------------
+    if let Some((engine, cog_merc, cog_4326, cog_sat, _, _, _)) = shared {
+    let run_landsat_sar = args.dump_parity.is_some()
+        || args.should_run("BM-09")
+        || args.should_run("BM-10")
+        || args.should_run("BM-11");
     let lsat_b4 = args.fixtures.join("landsat_c2_B4.tif");
-    if lsat_b4.exists() {
+    if run_landsat_sar && lsat_b4.exists() {
         let landsat_scene = engine
             .register_local_scene(
                 "landsat_c2",
@@ -953,6 +1005,7 @@ async fn main() {
             OutputFormat::Png,
         );
         let lsat_geobox = lsat_req.geobox();
+        if args.should_run("BM-09") {
         // Cold + Warm BM-09
         let mut cold_s = Vec::new();
         for _ in 0..30 {
@@ -992,6 +1045,7 @@ async fn main() {
             throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
             extra: serde_json::json!({"bytes": lsat_sz}),
         });
+        }
 
         // BM-10: OPERA RTC-S1 Dual-Pol SAR False-Color RGB ([VV_dB, VH_dB, VV_dB - VH_dB])
         let sar_req = BenchTile::new(
@@ -1006,6 +1060,7 @@ async fn main() {
             OutputFormat::Png,
         );
         let sar_geobox = sar_req.geobox();
+        if args.should_run("BM-10") {
         let mut cold_s = Vec::new();
         for _ in 0..30 {
             engine.store.cache.clear();
@@ -1044,9 +1099,11 @@ async fn main() {
             throughput_note: format!("{:.0} tiles/s/core", 1e6 / mw),
             extra: serde_json::json!({"bytes": sar_sz}),
         });
+        }
 
         // BM-11: Multi-Zoom Pyramid across z = 5, 8, 10, 12, 14, 16 on Landsat C2 3-file RGB!
         // Center lon=-122.650, lat=37.773 mapped down/up the XYZ pyramid:
+        if args.should_run("BM-11") {
         let zoom_tiles = [
             (5u8, 5u32, 12u32),
             (8, 40, 98),
@@ -1089,6 +1146,7 @@ async fn main() {
                 extra: serde_json::json!({"z": z, "x": x, "y": y, "bytes": b0.len()}),
             });
         }
+        }
 
         // Dump parity tiles for Landsat uint16 RGB, OPERA SAR-RGB, and multi-zoom z=8 & z=14!
         if let Some(dump_dir) = &args.dump_parity {
@@ -1123,7 +1181,7 @@ async fn main() {
     // ------------------------------------------------------------------------
     // BM-12: Reader-Route (`CogReader::render` fast-path verification, #871)
     // ------------------------------------------------------------------------
-    {
+    if args.should_run("BM-12") {
         let reader_cases: Vec<(&str, &Arc<cogzilla_io::OpenedCog>, BenchTile)> = vec![
             (
                 "NativeMercator-PNG",
@@ -1197,6 +1255,288 @@ async fn main() {
             });
         }
     }
+    }
+
+    // ------------------------------------------------------------------------
+    // BM-13: CogRouteWarm (HTTP GET /cog/tiles/WebMercatorQuad/... warm & cold bursts, #945)
+    // ------------------------------------------------------------------------
+    if args.should_run("BM-13") {
+        let cog_engine = Arc::new(TileEngine::new(512 * 1024 * 1024));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_eng = cog_engine.clone();
+        tokio::spawn(async move {
+            let _ = serve_listener(srv_eng, listener).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(64)
+            .tcp_nodelay(true)
+            .build()
+            .unwrap();
+
+        let sat_path = args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif");
+        let sat_url_param = std::fs::canonicalize(&sat_path)
+            .unwrap_or(sat_path)
+            .to_string_lossy()
+            .into_owned();
+        let mut urls_cog_sat = Vec::with_capacity(32);
+        for y in 3164..3168 {
+            for x in 1301..1309 {
+                let u = reqwest::Url::parse_with_params(
+                    &format!("http://{addr}/cog/tiles/WebMercatorQuad/13/{x}/{y}.png"),
+                    &[
+                        ("url", sat_url_param.as_str()),
+                        ("bidx", "1,2,3"),
+                        ("rescale", "0,0.35"),
+                        ("resampling", "bilinear"),
+                    ],
+                )
+                .unwrap();
+                urls_cog_sat.push(u.to_string());
+            }
+        }
+
+        // Cold 32-tile burst on /cog/tiles (Sat UTM10N RGB)
+        cog_engine.store.cache.clear();
+        let t0 = Instant::now();
+        let mut js = tokio::task::JoinSet::new();
+        for u in &urls_cog_sat {
+            let c = client.clone();
+            let u = u.clone();
+            js.spawn(async move {
+                let r = c.get(&u).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200, "GET {u} failed");
+                let body = r.bytes().await.unwrap();
+                assert!(!body.is_empty(), "empty PNG body for {u}");
+                body.len()
+            });
+        }
+        while js.join_next().await.is_some() {}
+        let sat_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Warm sustained HTTP burst: 30 rounds of 32 concurrent requests = 960 tiles
+        let rounds_sat = 30usize;
+        let t_start = Instant::now();
+        for _ in 0..rounds_sat {
+            let mut js = tokio::task::JoinSet::new();
+            for u in &urls_cog_sat {
+                let c = client.clone();
+                let u = u.clone();
+                js.spawn(async move {
+                    let r = c.get(&u).send().await.unwrap();
+                    assert_eq!(r.status().as_u16(), 200);
+                    r.bytes().await.unwrap().len()
+                });
+            }
+            while js.join_next().await.is_some() {}
+        }
+        let elapsed_s = t_start.elapsed().as_secs_f64();
+        let sat_qps = ((rounds_sat * 32) as f64) / elapsed_s;
+        let sat_warm_ms = (elapsed_s * 1e3) / (rounds_sat as f64);
+        println!(
+            "BM-13 CogRouteWarm HTTP [/cog/tiles Sat RGB PNG]: cold_32={sat_cold_ms:.2} ms  warm_32={sat_warm_ms:.2} ms  ({sat_qps:.0} tiles/sec)"
+        );
+        results.push(BenchResult {
+            id: "BM-13-CogRouteWarm-SatRGB".into(),
+            name: "CogRouteWarm HTTP /cog/tiles Satellite UTM10N RGB PNG".into(),
+            median_us: sat_warm_ms * 1000.0,
+            p99_us: sat_cold_ms * 1000.0,
+            throughput_note: format!("{sat_qps:.0} tiles/sec"),
+            extra: serde_json::json!({
+                "route": "/cog/tiles/WebMercatorQuad/13/{x}/{y}.png",
+                "cold_32_ms": sat_cold_ms,
+                "warm_32_ms": sat_warm_ms,
+                "qps": sat_qps,
+            }),
+        });
+
+        // Also benchmark single-band-with-colormap on /cog/tiles (Mercator PNG)
+        let merc_path = args.fixtures.join("mercator_4k_zstd_p3.tif");
+        let merc_url_param = std::fs::canonicalize(&merc_path)
+            .unwrap_or(merc_path)
+            .to_string_lossy()
+            .into_owned();
+        let mut urls_cog_merc = Vec::with_capacity(32);
+        for y in 1581..1585 {
+            for x in 654..662 {
+                let u = reqwest::Url::parse_with_params(
+                    &format!("http://{addr}/cog/tiles/WebMercatorQuad/12/{x}/{y}.png"),
+                    &[
+                        ("url", merc_url_param.as_str()),
+                        ("rescale", "0,1000"),
+                        ("colormap_name", "viridis"),
+                        ("resampling", "bilinear"),
+                    ],
+                )
+                .unwrap();
+                urls_cog_merc.push(u.to_string());
+            }
+        }
+
+        cog_engine.store.cache.clear();
+        let t0 = Instant::now();
+        let mut js = tokio::task::JoinSet::new();
+        for u in &urls_cog_merc {
+            let c = client.clone();
+            let u = u.clone();
+            js.spawn(async move {
+                let r = c.get(&u).send().await.unwrap();
+                assert_eq!(r.status().as_u16(), 200, "GET {u} failed");
+                let body = r.bytes().await.unwrap();
+                assert!(!body.is_empty(), "empty PNG body for {u}");
+                body.len()
+            });
+        }
+        while js.join_next().await.is_some() {}
+        let merc_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let rounds_merc = 50usize;
+        let t_start = Instant::now();
+        for _ in 0..rounds_merc {
+            let mut js = tokio::task::JoinSet::new();
+            for u in &urls_cog_merc {
+                let c = client.clone();
+                let u = u.clone();
+                js.spawn(async move {
+                    let r = c.get(&u).send().await.unwrap();
+                    assert_eq!(r.status().as_u16(), 200);
+                    r.bytes().await.unwrap().len()
+                });
+            }
+            while js.join_next().await.is_some() {}
+        }
+        let elapsed_s = t_start.elapsed().as_secs_f64();
+        let merc_qps = ((rounds_merc * 32) as f64) / elapsed_s;
+        let merc_warm_ms = (elapsed_s * 1e3) / (rounds_merc as f64);
+        println!(
+            "BM-13 CogRouteWarm HTTP [/cog/tiles Mercator PNG]: cold_32={merc_cold_ms:.2} ms  warm_32={merc_warm_ms:.2} ms  ({merc_qps:.0} tiles/sec)"
+        );
+        results.push(BenchResult {
+            id: "BM-13-CogRouteWarm-Mercator".into(),
+            name: "CogRouteWarm HTTP /cog/tiles Mercator PNG".into(),
+            median_us: merc_warm_ms * 1000.0,
+            p99_us: merc_cold_ms * 1000.0,
+            throughput_note: format!("{merc_qps:.0} tiles/sec"),
+            extra: serde_json::json!({
+                "route": "/cog/tiles/WebMercatorQuad/12/{x}/{y}.png",
+                "cold_32_ms": merc_cold_ms,
+                "warm_32_ms": merc_warm_ms,
+                "qps": merc_qps,
+            }),
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // BM-14: CogReaderRender (Direct `CogReader::render` over standalone `TilerContext`, #945)
+    // ------------------------------------------------------------------------
+    if args.should_run("BM-14") {
+        let ctx = Arc::new(TilerContext::from_cog_store(CogStore::new(512 * 1024 * 1024)));
+        let merc_path = args.fixtures.join("mercator_4k_zstd_p3.tif");
+        let sat_path = args.fixtures.join("satellite_utm10n_rgb_zstd_p3.tif");
+        let merc_uri = std::fs::canonicalize(&merc_path)
+            .unwrap_or(merc_path)
+            .to_string_lossy()
+            .into_owned();
+        let sat_uri = std::fs::canonicalize(&sat_path)
+            .unwrap_or(sat_path)
+            .to_string_lossy()
+            .into_owned();
+
+        let direct_cases = vec![
+            (
+                "Mercator-PNG",
+                merc_uri,
+                BenchTile::new(
+                    merc_tile,
+                    256,
+                    RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Viridis,
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
+            ),
+            (
+                "SatRGB-z13-PNG",
+                sat_uri,
+                BenchTile::new(
+                    TileCoord { z: 13, x: 1304, y: 3166 },
+                    256,
+                    RenderStyle::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0; 3],
+                        rescale_max: [0.35; 3],
+                    },
+                    ResampleMode::Bilinear,
+                    OutputFormat::Png,
+                ),
+            ),
+        ];
+
+        for (label, uri, req) in direct_cases {
+            let reader = ctx.open_cog_reader(&uri).await.unwrap();
+            let geobox = req.geobox();
+            let first = reader.render(&geobox, &req.plan).await.unwrap();
+            assert_ne!(
+                first.path,
+                RenderPath::Generic,
+                "BM-14 CogReader::render fell back to RenderPath::Generic for {label}"
+            );
+            let path = first.path;
+            let bytes_len = first.bytes.len();
+
+            // Cold iterations (clearing block cache before each render)
+            for _ in 0..5 {
+                ctx.store.cache.clear();
+                let _ = reader.render(&geobox, &req.plan).await.unwrap();
+            }
+            let mut cold_samples = Vec::with_capacity(50);
+            for _ in 0..50 {
+                ctx.store.cache.clear();
+                let t0 = Instant::now();
+                let out = reader.render(&geobox, &req.plan).await.unwrap();
+                std::hint::black_box(&out.bytes);
+                cold_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            let (med_cold, p99_cold) = summarize_us(cold_samples);
+
+            // Warm iterations (block cache hot)
+            for _ in 0..5 {
+                let _ = reader.render(&geobox, &req.plan).await.unwrap();
+            }
+            let mut warm_samples = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t0 = Instant::now();
+                let out = reader.render(&geobox, &req.plan).await.unwrap();
+                std::hint::black_box(&out.bytes);
+                warm_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            let (med_warm, p99_warm) = summarize_us(warm_samples);
+
+            println!(
+                "BM-14 CogReaderRender [{label:14}] ({path:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={bytes_len} B)"
+            );
+            results.push(BenchResult {
+                id: format!("BM-14-CogReaderRender-{label}-cold"),
+                name: format!("CogReaderRender {label} (cold)"),
+                median_us: med_cold,
+                p99_us: p99_cold,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
+                extra: serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
+            });
+            results.push(BenchResult {
+                id: format!("BM-14-CogReaderRender-{label}-warm"),
+                name: format!("CogReaderRender {label} (warm)"),
+                median_us: med_warm,
+                p99_us: p99_warm,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
+                extra: serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
+            });
+        }
+    }
 
     let out_json = args.results_dir.join("cogzilla_results.json");
     std::fs::write(&out_json, serde_json::to_string_pretty(&results).unwrap()).unwrap();
@@ -1213,6 +1553,25 @@ mod tests {
         ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
     };
     use cogzilla_tiler::TilerContext;
+
+    #[test]
+    fn only_filter_matches_expected_sections() {
+        let all = Args::try_parse_from(["cogmark"]).unwrap();
+        assert!(all.should_run("BM-01"));
+        assert!(all.should_run("BM-13"));
+        assert!(all.should_run("BM-14"));
+
+        let single = Args::try_parse_from(["cogmark", "--only", "BM-13"]).unwrap();
+        assert!(!single.should_run("BM-01"));
+        assert!(single.should_run("BM-13"));
+        assert!(!single.should_run("BM-14"));
+
+        let multi = Args::try_parse_from(["cogmark", "--only", "bm-13,BM-14-CogReaderRender"]).unwrap();
+        assert!(!multi.should_run("BM-07"));
+        assert!(multi.should_run("BM-13"));
+        assert!(multi.should_run("BM-14"));
+        assert!(!multi.should_run("BM-1"));
+    }
 
     #[tokio::test]
     async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
