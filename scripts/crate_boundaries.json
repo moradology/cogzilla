@@ -56,9 +56,7 @@
     ],
     "cogzilla-pgstac": [
       "cogzilla-catalog",
-      "cogzilla-proj",
-      "cogzilla-raster",
-      "cogzilla-tms"
+      "cogzilla-raster"
     ],
     "cogzilla-pmtiles": [
       "cogzilla-codec",
@@ -116,8 +114,8 @@
     ]
   },
   "ratchets": {
-    "cogstore_in_non_io_signatures": 87,
-    "url_vocab_in_lib_signatures": 34,
+    "cogstore_in_non_io_signatures": 25,
+    "url_vocab_in_lib_signatures": 17,
     "frontend_direct_lower_crate_deps": 0
   }
 }
