@@ -42,6 +42,62 @@ fn local_store_validator(root: &std::path::Path) -> String {
     "fs:none".to_string()
 }
 
+/// Read at most `cap` bytes from `reader`, returning [`ZarrError::CapExceeded`] if more than
+/// `cap` bytes are available.
+///
+/// Uses [`std::io::Read::take`] with `cap + 1` so pseudo-files (such as Linux `/proc/self/pagemap`,
+/// which report `metadata().len() == 0`) and files that grow after `stat` cannot cause an
+/// unbounded allocation.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn read_capped<R: std::io::Read>(
+    reader: R,
+    key: &str,
+    cap: usize,
+    initial_hint: usize,
+) -> Result<Vec<u8>, ZarrError> {
+    use std::io::Read as _;
+
+    let limit = (cap as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(initial_hint.min(cap));
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| ZarrError::Io {
+            key: key.to_string(),
+            message: e.to_string(),
+        })?;
+    if buf.len() > cap {
+        return Err(ZarrError::CapExceeded {
+            kind: "kerchunk_manifest_bytes",
+            computed: buf.len(),
+            cap,
+        });
+    }
+    Ok(buf)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn read_local_file_capped(
+    path: &std::path::Path,
+    key: &str,
+    cap: usize,
+) -> Result<Vec<u8>, ZarrError> {
+    let file = std::fs::File::open(path).map_err(|e| ZarrError::Io {
+        key: key.to_string(),
+        message: e.to_string(),
+    })?;
+    let reported_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    if reported_len > cap as u64 {
+        return Err(ZarrError::CapExceeded {
+            kind: "kerchunk_manifest_bytes",
+            computed: usize::try_from(reported_len).unwrap_or(usize::MAX),
+            cap,
+        });
+    }
+    let hint = usize::try_from(reported_len).unwrap_or(0);
+    read_capped(file, key, cap, hint)
+}
+
 async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
     store: &ByteStoreZarrAdapter<S>,
     manifest_uri: &str,
@@ -238,21 +294,11 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 let path_owned = file_path.to_path_buf();
                 let url_owned = url.to_string();
                 let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
-                    let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
-                        return Err(ZarrError::CapExceeded {
-                            kind: "kerchunk_manifest_bytes",
-                            computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                            cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                        });
-                    }
-                    std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned,
-                        message: e.to_string(),
-                    })
+                    read_local_file_capped(
+                        &path_owned,
+                        &url_owned,
+                        cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+                    )
                 })
                 .await
                 .map_err(|e| ZarrError::Io {
@@ -471,4 +517,148 @@ pub async fn zarr_validators_hash<S: ZarrByteStore>(
         }
     }
     (!parts.is_empty()).then(|| parts.join(","))
+}
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    struct TempFileGuard(std::path::PathBuf);
+
+    impl TempFileGuard {
+        fn new(name: &str, contents: &[u8]) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "cogzilla_store_open_{name}_{}_{id}.bin",
+                std::process::id()
+            ));
+            std::fs::write(&path, contents).expect("write temp file");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: usize,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_local_file_capped_enforces_exact_cap_plus_one() {
+        let cap = 64;
+        let exact_payload = vec![b'a'; cap];
+        let exact_file = TempFileGuard::new("exact", &exact_payload);
+        let got = read_local_file_capped(&exact_file.0, "exact", cap).expect("exact cap allowed");
+        assert_eq!(got, exact_payload);
+
+        let over_payload = vec![b'b'; cap + 1];
+        let over_file = TempFileGuard::new("over", &over_payload);
+        let err = read_local_file_capped(&over_file.0, "over", cap)
+            .expect_err("cap + 1 must be rejected");
+        assert!(
+            matches!(
+                err,
+                ZarrError::CapExceeded {
+                    kind: "kerchunk_manifest_bytes",
+                    computed,
+                    cap: c,
+                } if computed == cap + 1 && c == cap
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn read_capped_stops_infinite_stream_at_cap_plus_one() {
+        let cap = 64;
+        let mut reader = CountingReader {
+            inner: std::io::repeat(0u8),
+            bytes_read: 0,
+        };
+        let err = read_capped(&mut reader, "infinite", cap, 0)
+            .expect_err("infinite stream must hit cap without OOM");
+        assert_eq!(reader.bytes_read, cap + 1);
+        assert!(
+            matches!(
+                err,
+                ZarrError::CapExceeded {
+                    kind: "kerchunk_manifest_bytes",
+                    computed,
+                    cap: c,
+                } if computed == cap + 1 && c == cap
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn read_capped_allows_under_and_exact_cap_with_zero_hint() {
+        let cap = 32;
+        let exact = vec![42u8; cap];
+        let got = read_capped(std::io::Cursor::new(&exact), "cursor_exact", cap, 0)
+            .expect("exact cap should succeed");
+        assert_eq!(got, exact);
+
+        let over = vec![42u8; cap + 1];
+        let err = read_capped(std::io::Cursor::new(&over), "cursor_over", cap, 0)
+            .expect_err("cap + 1 should fail even when hint is 0");
+        assert!(
+            matches!(
+                err,
+                ZarrError::CapExceeded {
+                    kind: "kerchunk_manifest_bytes",
+                    computed,
+                    cap: c,
+                } if computed == cap + 1 && c == cap
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_local_file_capped_rejects_procfs_pseudo_files_without_oom() {
+        let cap = 64;
+        let mut tested = 0usize;
+        for proc_path in ["/proc/self/maps", "/proc/self/pagemap"] {
+            let path = std::path::Path::new(proc_path);
+            if std::fs::File::open(path).is_err() {
+                continue;
+            }
+            tested += 1;
+            let meta = std::fs::metadata(path).expect("stat procfs file");
+            assert_eq!(meta.len(), 0, "{proc_path} should report 0-byte st_size");
+            let err = read_local_file_capped(path, proc_path, cap)
+                .expect_err("procfs pseudo-file must be rejected by bounded read");
+            assert!(
+                matches!(
+                    err,
+                    ZarrError::CapExceeded {
+                        kind: "kerchunk_manifest_bytes",
+                        computed,
+                        cap: c,
+                    } if computed == cap + 1 && c == cap
+                ),
+                "unexpected error for {proc_path}: {err:?}"
+            );
+        }
+        assert!(
+            tested > 0,
+            "expected at least one /proc/self file to be readable"
+        );
+    }
 }
