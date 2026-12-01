@@ -704,8 +704,10 @@ fn normalize_timestamp(text: &str) -> String {
     if !matches!(text.as_bytes().get(10), Some(b'T' | b' ')) {
         return text.to_string();
     }
-    // The library keeps a leap second as written; normalizing would roll it into the next minute.
-    if text.as_bytes().get(16..19) == Some(b":60") {
+    // The library keeps an already-canonical UTC leap second as written; normalizing would roll
+    // it into the next minute. Non-canonical forms (space separator, timezone offset, implicit
+    // UTC) still go through `normalize_rfc3339_timestamp` so `is_timestamp` accepts them.
+    if text.as_bytes().get(16..19) == Some(b":60") && is_timestamp(text) {
         return text.to_string();
     }
     normalize_rfc3339_timestamp(text).unwrap_or_else(|| text.to_string())
@@ -977,10 +979,21 @@ mod tests {
             ("2024-01-01T00:00:00+01:00", "2023-12-31T23:00:00Z"),
             ("2024-02-29T23:30:00-05:30", "2024-03-01T05:00:00Z"),
             ("2024-12-01T00:00:00", "2024-12-01T00:00:00Z"),
+            ("2024-12-01T23:59:60Z", "2024-12-01T23:59:60Z"),
+            ("2016-12-31 23:59:60Z", "2017-01-01T00:00:00Z"),
+            ("2017-01-01T05:29:60+05:30", "2017-01-01T00:00:00Z"),
+            ("2016-12-31T23:59:60", "2017-01-01T00:00:00Z"),
             ("2024-02-30T00:00:00Z", "2024-02-30T00:00:00Z"),
             ("nope", "nope"),
         ] {
             assert_eq!(normalize_timestamp(given), expected, "{given}");
+        }
+        for expr in [
+            "a = TIMESTAMP('2016-12-31 23:59:60Z')",
+            "a = TIMESTAMP('2017-01-01T05:29:60+05:30')",
+            "a = TIMESTAMP('2016-12-31T23:59:60')",
+        ] {
+            assert!(to_json(expr).is_ok(), "{expr}");
         }
         assert_eq!(crate::datetime::civil_from_days(crate::datetime::days_from_civil(2000, 2, 29)), (2000, 2, 29));
         assert_eq!(crate::datetime::days_from_civil(1970, 1, 1), 0);
