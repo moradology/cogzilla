@@ -396,10 +396,10 @@ def test_burn_zones_arrow_c_stream_soundness():
     assert int(burned_dict_int[8, 4]) == 100
     assert int(burned_dict_int[8, 12]) == 200
 
-    # 5. Non-struct Arrow stream (e.g., ChunkedArray of binary with top-level format 'z') -> ValueError
+    # 5. Non-struct Arrow stream (e.g., a binary ChunkedArray) -> ValueError
     non_struct = pa.chunked_array([pa.array([poly_left], type=pa.binary())])
     assert hasattr(non_struct, "__arrow_c_stream__")
-    with pytest.raises(ValueError, match=r"\+s"):
+    with pytest.raises(ValueError, match="struct"):
         cogzilla.burn_zones(gbox, non_struct, attribute="class_id", mode="class_id")
 
 
