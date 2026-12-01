@@ -146,7 +146,7 @@ pub(crate) fn canonical_codec_name(raw: &str) -> &str {
 pub fn max_decoded_bytes_per_sample(meta: &ArrayMeta) -> Result<usize, ZarrError> {
     // Reads size their caps here before any fetch, so an unreadable array costs no request.
     meta.require_readable()?;
-    let cur_dtype = meta.numeric_dtype()?;
+    let cur_dtype = meta.stored_dtype()?;
     let mut max_bps = cur_dtype.bytes_per_sample();
     let sharding = crate::ShardingConfig::from_meta(meta)?;
     let codecs = sharding
@@ -189,7 +189,7 @@ fn resolve_stage_plan(
     codecs: &[CodecSpec],
     chunk_key: &str,
 ) -> Result<(usize, Vec<StageLayout>), ZarrError> {
-    let mut cur_dtype = meta.numeric_dtype()?;
+    let mut cur_dtype = meta.stored_dtype()?;
     let mut cur_endian = meta.endianness;
     let mut cur_bytes = expected_chunk_bytes(chunk_shape, cur_dtype, chunk_key)?;
     let logical_bytes = cur_bytes;
@@ -1123,6 +1123,7 @@ mod tests {
             dimension_names: None,
             attributes: Default::default(),
             unreadable: None,
+            cf_unsigned: false,
         }
     }
 

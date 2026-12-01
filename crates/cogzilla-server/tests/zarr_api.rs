@@ -1650,3 +1650,198 @@ async fn kerchunk_missing_target_returns_error_not_cached_fill_1277() {
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn zarr_cf_unsigned_and_missing_value_beside_fill_value_issue_1282() {
+    let engine = test_engine();
+    let tmp = TempDir::new("zarr_cf_unsigned_1282");
+    let store_dir = tmp.join("cf_unsigned.zarr");
+    std::fs::create_dir_all(store_dir.join("lat")).unwrap();
+    std::fs::create_dir_all(store_dir.join("lon")).unwrap();
+    std::fs::create_dir_all(store_dir.join("u16_raw")).unwrap();
+    std::fs::create_dir_all(store_dir.join("u16_scaled")).unwrap();
+    std::fs::create_dir_all(store_dir.join("u16_fill")).unwrap();
+    std::fs::create_dir_all(store_dir.join("both_mask")).unwrap();
+    std::fs::write(store_dir.join(".zgroup"), br#"{"zarr_format":2}"#).unwrap();
+
+    // 2x2 grid covering lon [-20, 20], lat [20, -20] with pixel centers at (-10, 10), (10, 10), (-10, -10), (10, -10).
+    let lat = [10.0_f64, -10.0];
+    let lon = [-10.0_f64, 10.0];
+    std::fs::write(
+        store_dir.join("lat/.zarray"),
+        br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        store_dir.join("lat/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lat"],"units":"degrees_north"}"#,
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("lat/0"), f64_le(&lat)).unwrap();
+
+    std::fs::write(
+        store_dir.join("lon/.zarray"),
+        br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        store_dir.join("lon/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lon"],"units":"degrees_east"}"#,
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("lon/0"), f64_le(&lon)).unwrap();
+
+    let i16_zarray = br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<i2","fill_value":null,"order":"C","compressor":null}"#;
+    let i16_bytes: Vec<u8> = [-1_i16, -2, -32768, 42]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+
+    // Variable 1: int16 with _Unsigned = "true"
+    std::fs::write(store_dir.join("u16_raw/.zarray"), i16_zarray).unwrap();
+    std::fs::write(
+        store_dir.join("u16_raw/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lat","lon"],"_Unsigned":"true"}"#,
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("u16_raw/0.0"), &i16_bytes).unwrap();
+
+    // Variable 2: int16 with _Unsigned = "true", scale_factor = 0.01, add_offset = 100
+    std::fs::write(store_dir.join("u16_scaled/.zarray"), i16_zarray).unwrap();
+    std::fs::write(
+        store_dir.join("u16_scaled/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lat","lon"],"_Unsigned":"true","scale_factor":0.01,"add_offset":100.0}"#,
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("u16_scaled/0.0"), &i16_bytes).unwrap();
+
+    // Variable 3: int16 with _Unsigned = "true" and _FillValue = -1 (masks 65535)
+    std::fs::write(store_dir.join("u16_fill/.zarray"), i16_zarray).unwrap();
+    std::fs::write(
+        store_dir.join("u16_fill/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lat","lon"],"_Unsigned":"true","_FillValue":-1}"#,
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("u16_fill/0.0"), &i16_bytes).unwrap();
+
+    // Variable 4: float32 with BOTH _FillValue = -9999 and missing_value = -999
+    std::fs::write(
+        store_dir.join("both_mask/.zarray"),
+        br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":-9999.0,"order":"C","compressor":null}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        store_dir.join("both_mask/.zattrs"),
+        br#"{"_ARRAY_DIMENSIONS":["lat","lon"],"_FillValue":-9999.0,"missing_value":-999.0}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        store_dir.join("both_mask/0.0"),
+        f32_le(&[-9999.0, -999.0, 10.0, 20.0]),
+    )
+    .unwrap();
+
+    let url = store_dir.to_string_lossy().to_string();
+
+    // 1) /zarr/info reports uint16 dtype and reinterpreted nodata_value
+    let info_raw = get_ok_json(&engine, &format!("/zarr/info?url={url}&variable=u16_raw")).await;
+    assert_eq!(info_raw["dtype"], "uint16", "info_raw={info_raw}");
+
+    let info_fill = get_ok_json(&engine, &format!("/zarr/info?url={url}&variable=u16_fill")).await;
+    assert_eq!(info_fill["dtype"], "uint16");
+    assert_eq!(info_fill["nodata_value"], 65535.0);
+
+    // 2) /zarr/point reads stored -1, -2, -32768 as 65535, 65534, 32768
+    assert_eq!(
+        get_ok_point(&engine, &format!("/zarr/point/-10.0,10.0?url={url}&variable=u16_raw")).await,
+        65535.0
+    );
+    assert_eq!(
+        get_ok_point(&engine, &format!("/zarr/point/10.0,10.0?url={url}&variable=u16_raw")).await,
+        65534.0
+    );
+    assert_eq!(
+        get_ok_point(&engine, &format!("/zarr/point/-10.0,-10.0?url={url}&variable=u16_raw")).await,
+        32768.0
+    );
+
+    // 3) /zarr/point with unscale=true computes 65535 * 0.01 + 100 = 755.35 (not 99.99)
+    let scaled_pt = get_ok_point(
+        &engine,
+        &format!("/zarr/point/-10.0,10.0?url={url}&variable=u16_scaled&unscale=true"),
+    )
+    .await;
+    assert!((scaled_pt - 755.35).abs() < 1e-3, "got {scaled_pt}");
+
+    // 4) _FillValue = -1 with _Unsigned = "true" masks stored -1 (65535)
+    let fill_pt = get_ok_json(&engine, &format!("/zarr/point/-10.0,10.0?url={url}&variable=u16_fill")).await;
+    assert_eq!(fill_pt["values"][0], Value::Null);
+    assert_eq!(
+        get_ok_point(&engine, &format!("/zarr/point/10.0,10.0?url={url}&variable=u16_fill")).await,
+        65534.0
+    );
+
+    // 5) BOTH _FillValue = -9999 and missing_value = -999 are masked in point, statistics, and tiles
+    let pt_fill = get_ok_json(&engine, &format!("/zarr/point/-10.0,10.0?url={url}&variable=both_mask")).await;
+    assert_eq!(pt_fill["values"][0], Value::Null, "_FillValue=-9999 must be masked");
+    let pt_miss = get_ok_json(&engine, &format!("/zarr/point/10.0,10.0?url={url}&variable=both_mask")).await;
+    assert_eq!(pt_miss["values"][0], Value::Null, "missing_value=-999 must also be masked");
+    assert_eq!(
+        get_ok_point(&engine, &format!("/zarr/point/-10.0,-10.0?url={url}&variable=both_mask")).await,
+        10.0
+    );
+
+    let stats = get_ok_json(&engine, &format!("/zarr/statistics?url={url}&variable=both_mask")).await;
+    let b1 = &stats["b1"];
+    assert_eq!(b1["min"].as_f64().unwrap(), 10.0, "stats={b1}");
+    assert_eq!(b1["max"].as_f64().unwrap(), 20.0, "stats={b1}");
+    assert_eq!(b1["valid_pixels"].as_u64().unwrap(), 2, "stats={b1}");
+
+    let tile_vals = get_ok_npy_f32(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0.npy?url={url}&variable=both_mask&resampling=nearest"),
+    )
+    .await;
+    let npix = 256 * 256;
+    assert_eq!(tile_vals.len(), 2 * npix, "expected data + mask planes");
+    let (data_plane, mask_plane) = tile_vals.split_at(npix);
+    for (&v, &m) in data_plane.iter().zip(mask_plane.iter()) {
+        if m <= 0.0 {
+            assert!(v.is_nan() || v == 0.0, "masked pixel had unexpected value {v}");
+        } else {
+            assert!(
+                v == 10.0 || v == 20.0,
+                "unmasked tile pixel must be 10.0 or 20.0 (not -999 or -9999), got {v}"
+            );
+        }
+    }
+    assert!(
+        data_plane
+            .iter()
+            .zip(mask_plane.iter())
+            .any(|(&v, &m)| m > 0.0 && v == 10.0)
+            && data_plane
+                .iter()
+                .zip(mask_plane.iter())
+                .any(|(&v, &m)| m > 0.0 && v == 20.0),
+        "tile must still contain valid 10.0 and 20.0 pixels"
+    );
+
+    // 6) Nonsensical _Unsigned = "true" on float32 returns HTTP 400 naming _Unsigned
+    let bad_dir = tmp.join("bad_unsigned.zarr");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(
+        bad_dir.join(".zarray"),
+        br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":"NaN","order":"C","compressor":null}"#,
+    )
+    .unwrap();
+    std::fs::write(bad_dir.join(".zattrs"), br#"{"_Unsigned":"true"}"#).unwrap();
+    let bad_url = bad_dir.to_string_lossy().to_string();
+    let bad_resp = get(&engine, &format!("/zarr/info?url={bad_url}")).await;
+    assert_eq!(bad_resp.status, StatusCode::BAD_REQUEST);
+    let bad_body = String::from_utf8_lossy(&bad_resp.body);
+    assert!(
+        bad_body.contains("_Unsigned"),
+        "expected 400 naming _Unsigned, got: {bad_body}"
+    );
+}

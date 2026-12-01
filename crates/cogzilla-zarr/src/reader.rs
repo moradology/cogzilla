@@ -353,7 +353,11 @@ pub(crate) fn exact_u64_from_f64(v: f64) -> Option<u64> {
     }
 }
 
-fn exact_int64_from_json(v: &serde_json::Value, dtype: SampleType) -> Option<ExactInt64Nodata> {
+fn exact_int64_from_json(
+    v: &serde_json::Value,
+    dtype: SampleType,
+    cf_unsigned: bool,
+) -> Option<ExactInt64Nodata> {
     match (dtype, v) {
         (SampleType::Int64, serde_json::Value::Number(n)) => n
             .as_i64()
@@ -361,7 +365,23 @@ fn exact_int64_from_json(v: &serde_json::Value, dtype: SampleType) -> Option<Exa
             .map(ExactInt64Nodata::I64),
         (SampleType::Uint64, serde_json::Value::Number(n)) => n
             .as_u64()
-            .or_else(|| n.as_f64().and_then(exact_u64_from_f64))
+            .or_else(|| {
+                if cf_unsigned {
+                    n.as_i64().map(|i| i as u64)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                n.as_f64().and_then(|f| {
+                    let f = if cf_unsigned {
+                        crate::reinterpret_unsigned_f64(f, SampleType::Uint64)
+                    } else {
+                        f
+                    };
+                    exact_u64_from_f64(f)
+                })
+            })
             .map(ExactInt64Nodata::U64),
         (SampleType::Int64, serde_json::Value::Bool(b)) => {
             Some(ExactInt64Nodata::I64(i64::from(*b)))
@@ -373,49 +393,103 @@ fn exact_int64_from_json(v: &serde_json::Value, dtype: SampleType) -> Option<Exa
     }
 }
 
+fn exact_int64_list_from_json(
+    v: &serde_json::Value,
+    dtype: SampleType,
+    cf_unsigned: bool,
+) -> Vec<ExactInt64Nodata> {
+    match v {
+        serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|elem| exact_int64_from_json(elem, dtype, cf_unsigned))
+            .collect(),
+        scalar => exact_int64_from_json(scalar, dtype, cf_unsigned)
+            .into_iter()
+            .collect(),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExactInt64NodataList {
+    I64(Vec<i64>),
+    U64(Vec<u64>),
+}
+
+impl ExactInt64NodataList {
+    fn push(&mut self, item: ExactInt64Nodata) {
+        match (self, item) {
+            (Self::I64(list), ExactInt64Nodata::I64(v)) if !list.contains(&v) => list.push(v),
+            (Self::U64(list), ExactInt64Nodata::U64(v)) if !list.contains(&v) => list.push(v),
+            _ => {}
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::I64(list) => list.is_empty(),
+            Self::U64(list) => list.is_empty(),
+        }
+    }
+}
+
 async fn resolve_exact_int64_nodata(
     store: &dyn ZarrStore,
     prefix: &str,
     meta: &ArrayMeta,
-) -> Option<ExactInt64Nodata> {
-    if !matches!(meta.dtype, SampleType::Int64 | SampleType::Uint64) {
-        return None;
-    }
-    if let Some(v) = meta.attributes.get("_FillValue").filter(|v| !v.is_null()) {
-        return exact_int64_from_json(v, meta.dtype);
-    }
-    if let Some(v) = meta.attributes.get("missing_value").filter(|v| !v.is_null()) {
-        return exact_int64_from_json(v, meta.dtype);
-    }
-    let fv = meta.fill_value?;
-    // For values with |fv| >= 2^53, `ArrayMeta::fill_value: Option<f64>` may have rounded the
-    // JSON integer; re-read the raw metadata JSON from `store` when available so exact 64-bit
-    // fill values like `9007199254740993` or `u64::MAX` are preserved.
-    if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
-        let meta_file = match meta.version {
-            ZarrVersion::V3 => "zarr.json",
-            ZarrVersion::V2 => ".zarray",
-        };
-        let meta_key = if prefix.is_empty() {
-            meta_file.to_string()
-        } else {
-            format!("{prefix}/{meta_file}")
-        };
-        if let Ok(Some(raw)) = store.get(&meta_key).await
-            && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
-            && let Some(exact) = parsed
-                .get("fill_value")
-                .filter(|v| !v.is_null())
-                .and_then(|v| exact_int64_from_json(v, meta.dtype))
-        {
-            return Some(exact);
+) -> Option<ExactInt64NodataList> {
+    let mut out = match meta.dtype {
+        SampleType::Int64 => ExactInt64NodataList::I64(Vec::new()),
+        SampleType::Uint64 => ExactInt64NodataList::U64(Vec::new()),
+        _ => return None,
+    };
+    let cf_fill = meta
+        .attributes
+        .get("_FillValue")
+        .filter(|v| !v.is_null())
+        .and_then(|v| exact_int64_from_json(v, meta.dtype, meta.cf_unsigned));
+    if let Some(exact) = cf_fill {
+        out.push(exact);
+    } else if let Some(fv) = meta.fill_value {
+        // For values with |fv| >= 2^53, `ArrayMeta::fill_value: Option<f64>` may have rounded the
+        // JSON integer; re-read the raw metadata JSON from `store` when available so exact 64-bit
+        // fill values like `9007199254740993` or `u64::MAX` are preserved.
+        let mut resolved = None;
+        if fv.is_finite() && fv.abs() >= 9_007_199_254_740_992.0 {
+            let meta_file = match meta.version {
+                ZarrVersion::V3 => "zarr.json",
+                ZarrVersion::V2 => ".zarray",
+            };
+            let meta_key = if prefix.is_empty() {
+                meta_file.to_string()
+            } else {
+                format!("{prefix}/{meta_file}")
+            };
+            if let Ok(Some(raw)) = store.get(&meta_key).await
+                && let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw)
+                && let Some(exact) = parsed
+                    .get("fill_value")
+                    .filter(|v| !v.is_null())
+                    .and_then(|v| exact_int64_from_json(v, meta.dtype, meta.cf_unsigned))
+            {
+                resolved = Some(exact);
+            }
+        }
+        let fallback = resolved.or_else(|| match meta.dtype {
+            SampleType::Int64 => exact_i64_from_f64(fv).map(ExactInt64Nodata::I64),
+            SampleType::Uint64 => exact_u64_from_f64(fv).map(ExactInt64Nodata::U64),
+            _ => None,
+        });
+        if let Some(exact) = fallback {
+            out.push(exact);
         }
     }
-    match meta.dtype {
-        SampleType::Int64 => exact_i64_from_f64(fv).map(ExactInt64Nodata::I64),
-        SampleType::Uint64 => exact_u64_from_f64(fv).map(ExactInt64Nodata::U64),
-        _ => None,
+    if let Some(v) = meta.attributes.get("missing_value").filter(|v| !v.is_null()) {
+        for exact in exact_int64_list_from_json(v, meta.dtype, meta.cf_unsigned) {
+            out.push(exact);
+        }
     }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Decoded 64-bit integer chunk storage preserving exact values beyond `±2^53`.
@@ -424,13 +498,13 @@ pub enum ExactInt64BlockData {
     /// Exact signed 64-bit integer chunk samples with optional exact nodata values.
     I64 {
         data: Box<[i64]>,
-        nodata: Option<i64>,
+        nodata: Vec<i64>,
         nodata_override: Option<i64>,
     },
     /// Exact unsigned 64-bit integer chunk samples with optional exact nodata values.
     U64 {
         data: Box<[u64]>,
-        nodata: Option<u64>,
+        nodata: Vec<u64>,
         nodata_override: Option<u64>,
     },
 }
@@ -519,7 +593,7 @@ impl ZarrExactInt64Window {
                 nodata_override,
             } => {
                 let v = *data.get(pidx)?;
-                if *nodata == Some(v) || *nodata_override == Some(v) {
+                if nodata.contains(&v) || *nodata_override == Some(v) {
                     None
                 } else {
                     Some(v)
@@ -566,7 +640,7 @@ impl ZarrExactInt64Window {
                 nodata_override,
             } => {
                 let v = *data.get(pidx)?;
-                if *nodata == Some(v) || *nodata_override == Some(v) {
+                if nodata.contains(&v) || *nodata_override == Some(v) {
                     None
                 } else {
                     Some(v)
@@ -876,7 +950,7 @@ impl<'a> ChunkWindowRequest<'a> {
                     window.tile_h,
                     valid_w,
                     valid_h,
-                    exact_nodata,
+                    exact_nodata.as_ref(),
                     nodata_override,
                 )
             },
@@ -1208,7 +1282,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     pinned: &[(usize, u64)],
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
-    let nodata = req.meta.effective_nodata();
+    let nodata_values = req.meta.nodata_values();
     let prefix = req.array_prefix.trim_matches('/');
     let exact_int64_nodata = resolve_exact_int64_nodata(store, prefix, req.meta).await;
     let tile_w = req.grid.tile_w;
@@ -1226,8 +1300,8 @@ async fn read_chunk_coords_with_slices_and_caps(
                 tile_h,
                 valid_w,
                 valid_h,
-                nodata,
-                exact_int64_nodata,
+                &nodata_values,
+                exact_int64_nodata.as_ref(),
             )
         },
     )
@@ -1549,7 +1623,9 @@ pub struct TemporalChunkPlan {
     pub chunk_bytes: usize,
     pub dtype: SampleType,
     pub nodata: Option<f64>,
+    pub nodata_values: Vec<f64>,
     pub nd_f16: Option<f32>,
+    pub nd_f16_values: Vec<f32>,
     pub scale_offset_f64: Option<(f64, f64)>,
     pub has_fill: bool,
     pub tz_groups: Vec<(u64, Vec<TemporalSlabSlice>)>,
@@ -1699,10 +1775,21 @@ impl TemporalChunkPlan {
             base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
         }
 
-        let nodata = nodata_override.or_else(|| meta.effective_nodata());
-        let nd_f16 = (dtype == SampleType::Float16)
-            .then(|| nodata.map(|v| cogzilla_codec::quantize_f16_nodata(v as f32)))
-            .flatten();
+        let nodata_values: Vec<f64> = match nodata_override {
+            Some(nd) => vec![nd],
+            None => meta.nodata_values(),
+        };
+        let nodata = nodata_values.first().copied();
+        let nd_f16_values: Vec<f32> = if dtype == SampleType::Float16 {
+            nodata_values
+                .iter()
+                .filter(|v| !v.is_nan())
+                .map(|&v| cogzilla_codec::quantize_f16_nodata(v as f32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let nd_f16 = nd_f16_values.first().copied();
         let scale_offset_f64 = if unscale {
             let scale = meta
                 .attributes
@@ -1739,7 +1826,9 @@ impl TemporalChunkPlan {
             chunk_bytes,
             dtype,
             nodata,
+            nodata_values,
             nd_f16,
+            nd_f16_values,
             scale_offset_f64,
             has_fill: meta.fill_value.is_some(),
             tz_groups,
@@ -1793,8 +1882,8 @@ impl TemporalChunkPlan {
             bytes,
             elem_idx,
             self.dtype,
-            self.nodata,
-            self.nd_f16,
+            &self.nodata_values,
+            &self.nd_f16_values,
             self.scale_offset_f64,
         )
     }
@@ -2499,7 +2588,7 @@ fn bytes_to_exact_int64_block(
     tile_h: u32,
     valid_w: u32,
     valid_h: u32,
-    exact_nodata: Option<ExactInt64Nodata>,
+    exact_nodata: Option<&ExactInt64NodataList>,
     nodata_override: Option<f64>,
 ) -> ExactInt64Block {
     let total = (tile_w as usize) * (tile_h as usize);
@@ -2510,8 +2599,8 @@ fn bytes_to_exact_int64_block(
                 vals.push(i64::from_ne_bytes(c));
             }
             let nodata = match exact_nodata {
-                Some(ExactInt64Nodata::I64(v)) => Some(v),
-                _ => None,
+                Some(ExactInt64NodataList::I64(list)) => list.clone(),
+                _ => Vec::new(),
             };
             let nodata_override = nodata_override.and_then(exact_i64_from_f64);
             ExactInt64BlockData::I64 {
@@ -2526,8 +2615,8 @@ fn bytes_to_exact_int64_block(
                 vals.push(u64::from_ne_bytes(c));
             }
             let nodata = match exact_nodata {
-                Some(ExactInt64Nodata::U64(v)) => Some(v),
-                _ => None,
+                Some(ExactInt64NodataList::U64(list)) => list.clone(),
+                _ => Vec::new(),
             };
             let nodata_override = nodata_override.and_then(exact_u64_from_f64);
             ExactInt64BlockData::U64 {
@@ -2555,8 +2644,19 @@ fn bytes_to_decoded_band(
     valid_h: u32,
     nodata: Option<f64>,
 ) -> DecodedBand {
+    let nodata_slice: &[f64] = match nodata {
+        Some(ref v) => std::slice::from_ref(v),
+        None => &[],
+    };
     bytes_to_decoded_band_with_exact_nodata(
-        bytes, dtype, tile_w, tile_h, valid_w, valid_h, nodata, None,
+        bytes,
+        dtype,
+        tile_w,
+        tile_h,
+        valid_w,
+        valid_h,
+        nodata_slice,
+        None,
     )
 }
 
@@ -2571,8 +2671,8 @@ fn bytes_to_decoded_band_with_exact_nodata(
     tile_h: u32,
     valid_w: u32,
     valid_h: u32,
-    nodata: Option<f64>,
-    exact_int64_nodata: Option<ExactInt64Nodata>,
+    nodata_values: &[f64],
+    exact_int64_nodata: Option<&ExactInt64NodataList>,
 ) -> DecodedBand {
     let tw = tile_w as usize;
     let th = tile_h as usize;
@@ -2582,71 +2682,129 @@ fn bytes_to_decoded_band_with_exact_nodata(
 
     match dtype {
         SampleType::Uint8 | SampleType::Bool => {
-            let nd_u8 = nodata.and_then(|v| {
+            let mut nd_u8s: Vec<u8> = Vec::new();
+            for &v in nodata_values {
                 if v.is_finite() && (0.0..=255.0).contains(&v) && v.fract() == 0.0 {
-                    Some(v as u8)
-                } else {
-                    None
+                    let u = v as u8;
+                    if !nd_u8s.contains(&u) {
+                        nd_u8s.push(u);
+                    }
                 }
-            });
-            let data: Box<[u8]> = bytes[..total].into();
-            let stats = compute_stats_u8(&data, tw, vw, vh, nd_u8);
-            DecodedBand {
-                data: BandData::U8 { data, nodata: nd_u8 },
-                width: valid_w,
-                height: valid_h,
-                stats,
+            }
+            if nd_u8s.len() <= 1 {
+                let nd_u8 = nd_u8s.first().copied();
+                let data: Box<[u8]> = bytes[..total].into();
+                let stats = compute_stats_u8(&data, tw, vw, vh, nd_u8);
+                DecodedBand {
+                    data: BandData::U8 { data, nodata: nd_u8 },
+                    width: valid_w,
+                    height: valid_h,
+                    stats,
+                }
+            } else {
+                // Multiple distinct u8 nodata sentinels (e.g. `_FillValue` + `missing_value`):
+                // promote to `F32` (lossless for u8) with all sentinels masked to `NaN`.
+                let mut slab = AlignedF32Slab::new_uninit(total);
+                for (d, &b) in slab.as_mut_slice().iter_mut().zip(&bytes[..total]) {
+                    *d = if nd_u8s.contains(&b) {
+                        f32::NAN
+                    } else {
+                        f32::from(b)
+                    };
+                }
+                let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                DecodedBand {
+                    data: BandData::F32(slab),
+                    width: valid_w,
+                    height: valid_h,
+                    stats,
+                }
             }
         }
         SampleType::Uint16 => {
-            let nd_u16 = nodata.and_then(|v| {
+            let mut nd_u16s: Vec<u16> = Vec::new();
+            for &v in nodata_values {
                 if v.is_finite() && (0.0..=65535.0).contains(&v) && v.fract() == 0.0 {
-                    Some(v as u16)
-                } else {
-                    None
+                    let u = v as u16;
+                    if !nd_u16s.contains(&u) {
+                        nd_u16s.push(u);
+                    }
                 }
-            });
-            let mut data = Vec::with_capacity(total);
-            for chunk in bytes[..total * 2].chunks_exact(2) {
-                data.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
             }
-            let data = data.into_boxed_slice();
-            let stats = compute_stats_u16(&data, tw, vw, vh, nd_u16);
-            DecodedBand {
-                data: BandData::U16 { data, nodata: nd_u16 },
-                width: valid_w,
-                height: valid_h,
-                stats,
+            if nd_u16s.len() <= 1 {
+                let nd_u16 = nd_u16s.first().copied();
+                let mut data = Vec::with_capacity(total);
+                for chunk in bytes[..total * 2].chunks_exact(2) {
+                    data.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
+                }
+                let data = data.into_boxed_slice();
+                let stats = compute_stats_u16(&data, tw, vw, vh, nd_u16);
+                DecodedBand {
+                    data: BandData::U16 { data, nodata: nd_u16 },
+                    width: valid_w,
+                    height: valid_h,
+                    stats,
+                }
+            } else {
+                // Multiple distinct u16 nodata sentinels: promote to `F32` (lossless for u16)
+                // with all sentinels masked to `NaN`.
+                let mut slab = AlignedF32Slab::new_uninit(total);
+                for (d, chunk) in slab
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(bytes[..total * 2].chunks_exact(2))
+                {
+                    let u = u16::from_ne_bytes([chunk[0], chunk[1]]);
+                    *d = if nd_u16s.contains(&u) {
+                        f32::NAN
+                    } else {
+                        f32::from(u)
+                    };
+                }
+                let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                DecodedBand {
+                    data: BandData::F32(slab),
+                    width: valid_w,
+                    height: valid_h,
+                    stats,
+                }
             }
         }
         SampleType::Float32 | SampleType::Float16 | SampleType::Int8 | SampleType::Int16 => {
             let mut slab = AlignedF32Slab::new_uninit(total);
             let dst = slab.as_mut_slice();
-            let nd_f32 = nodata.and_then(|v| if v.is_nan() { None } else { Some(v as f32) });
+            let nd_f32s: Vec<f32> = nodata_values
+                .iter()
+                .filter(|v| !v.is_nan())
+                .map(|&v| v as f32)
+                .collect();
             match dtype {
                 SampleType::Float32 => {
                     for (d, c) in dst.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
                         let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                        *d = if nd_f32 == Some(v) { f32::NAN } else { v };
+                        *d = if nd_f32s.contains(&v) { f32::NAN } else { v };
                     }
                 }
                 SampleType::Float16 => {
-                    let nd_f16 = nd_f32.map(cogzilla_codec::quantize_f16_nodata);
+                    let nd_f16s: Vec<f32> = nd_f32s
+                        .iter()
+                        .map(|&v| cogzilla_codec::quantize_f16_nodata(v))
+                        .collect();
                     for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
                         let v = half::f16::from_bits(u16::from_ne_bytes([c[0], c[1]])).to_f32();
-                        *d = if nd_f16 == Some(v) { f32::NAN } else { v };
+                        *d = if nd_f16s.contains(&v) { f32::NAN } else { v };
                     }
                 }
                 SampleType::Int8 => {
                     for (d, &b) in dst.iter_mut().zip(&bytes[..total]) {
                         let v = (b as i8) as f32;
-                        *d = if nd_f32 == Some(v) { f32::NAN } else { v };
+                        *d = if nd_f32s.contains(&v) { f32::NAN } else { v };
                     }
                 }
                 SampleType::Int16 => {
                     for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
                         let v = i16::from_ne_bytes([c[0], c[1]]) as f32;
-                        *d = if nd_f32 == Some(v) { f32::NAN } else { v };
+                        *d = if nd_f32s.contains(&v) { f32::NAN } else { v };
                     }
                 }
                 _ => unreachable!(),
@@ -2666,28 +2824,36 @@ fn bytes_to_decoded_band_with_exact_nodata(
         | SampleType::Uint64
         | SampleType::Float64 => {
             let mut data = Vec::with_capacity(total);
-            let nd_f64 = nodata.filter(|v| !v.is_nan());
+            let nd_f64s: Vec<f64> = nodata_values
+                .iter()
+                .copied()
+                .filter(|v| !v.is_nan())
+                .collect();
             match dtype {
                 SampleType::Int32 => {
                     for c in bytes[..total * 4].chunks_exact(4) {
                         let v = i32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                        data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
+                        data.push(if nd_f64s.contains(&v) { f64::NAN } else { v });
                     }
                 }
                 SampleType::Uint32 => {
                     for c in bytes[..total * 4].chunks_exact(4) {
                         let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                        data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
+                        data.push(if nd_f64s.contains(&v) { f64::NAN } else { v });
                     }
                 }
                 SampleType::Int64 => {
-                    let nd_i64 = match exact_int64_nodata {
-                        Some(ExactInt64Nodata::I64(v)) => Some(v),
-                        _ => nd_f64.and_then(exact_i64_from_f64),
+                    let nd_i64s: Vec<i64> = match exact_int64_nodata {
+                        Some(ExactInt64NodataList::I64(list)) => list.clone(),
+                        _ => nd_f64s
+                            .iter()
+                            .copied()
+                            .filter_map(exact_i64_from_f64)
+                            .collect(),
                     };
                     for &c in bytes[..total * 8].as_chunks::<8>().0 {
                         let raw = i64::from_ne_bytes(c);
-                        data.push(if nd_i64 == Some(raw) {
+                        data.push(if nd_i64s.contains(&raw) {
                             f64::NAN
                         } else {
                             raw as f64
@@ -2695,13 +2861,17 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     }
                 }
                 SampleType::Uint64 => {
-                    let nd_u64 = match exact_int64_nodata {
-                        Some(ExactInt64Nodata::U64(v)) => Some(v),
-                        _ => nd_f64.and_then(exact_u64_from_f64),
+                    let nd_u64s: Vec<u64> = match exact_int64_nodata {
+                        Some(ExactInt64NodataList::U64(list)) => list.clone(),
+                        _ => nd_f64s
+                            .iter()
+                            .copied()
+                            .filter_map(exact_u64_from_f64)
+                            .collect(),
                     };
                     for &c in bytes[..total * 8].as_chunks::<8>().0 {
                         let raw = u64::from_ne_bytes(c);
-                        data.push(if nd_u64 == Some(raw) {
+                        data.push(if nd_u64s.contains(&raw) {
                             f64::NAN
                         } else {
                             raw as f64
@@ -2711,7 +2881,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                 SampleType::Float64 => {
                     for &c in bytes[..total * 8].as_chunks::<8>().0 {
                         let v = f64::from_ne_bytes(c);
-                        data.push(if nd_f64 == Some(v) { f64::NAN } else { v });
+                        data.push(if nd_f64s.contains(&v) { f64::NAN } else { v });
                     }
                 }
                 _ => unreachable!(),
@@ -2730,7 +2900,11 @@ fn bytes_to_decoded_band_with_exact_nodata(
             let mut im_slab = AlignedF32Slab::new_uninit(total);
             let re_dst = re_slab.as_mut_slice();
             let im_dst = im_slab.as_mut_slice();
-            let nd_f32 = nodata.filter(|v| !v.is_nan()).map(|v| v as f32);
+            let nd_f32s: Vec<f32> = nodata_values
+                .iter()
+                .filter(|v| !v.is_nan())
+                .map(|&v| v as f32)
+                .collect();
             match dtype {
                 SampleType::CFloat32 => {
                     for ((r_slot, i_slot), c) in re_dst
@@ -2742,7 +2916,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         let iv = f32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
                         if !rv.is_finite()
                             || !iv.is_finite()
-                            || nd_f32.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
                         {
                             *r_slot = f32::NAN;
                             *i_slot = f32::NAN;
@@ -2760,7 +2934,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     {
                         let rv = i16::from_ne_bytes([c[0], c[1]]) as f32;
                         let iv = i16::from_ne_bytes([c[2], c[3]]) as f32;
-                        if nd_f32.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                        if nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd)) {
                             *r_slot = f32::NAN;
                             *i_slot = f32::NAN;
                         } else {
@@ -2785,7 +2959,11 @@ fn bytes_to_decoded_band_with_exact_nodata(
         SampleType::CInt32 | SampleType::CFloat64 => {
             let mut re_vec = Vec::with_capacity(total);
             let mut im_vec = Vec::with_capacity(total);
-            let nd_f64 = nodata.filter(|v| !v.is_nan());
+            let nd_f64s: Vec<f64> = nodata_values
+                .iter()
+                .copied()
+                .filter(|v| !v.is_nan())
+                .collect();
             match dtype {
                 SampleType::CFloat64 => {
                     for &[re_b, im_b] in bytes[..total * 16].as_chunks::<8>().0.as_chunks::<2>().0 {
@@ -2793,7 +2971,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         let iv = f64::from_ne_bytes(im_b);
                         if !rv.is_finite()
                             || !iv.is_finite()
-                            || nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd))
+                            || nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
                         {
                             re_vec.push(f64::NAN);
                             im_vec.push(f64::NAN);
@@ -2807,7 +2985,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     for &[re_b, im_b] in bytes[..total * 8].as_chunks::<4>().0.as_chunks::<2>().0 {
                         let rv = f64::from(i32::from_ne_bytes(re_b));
                         let iv = f64::from(i32::from_ne_bytes(im_b));
-                        if nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                        if nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd)) {
                             re_vec.push(f64::NAN);
                             im_vec.push(f64::NAN);
                         } else {
@@ -3044,6 +3222,7 @@ mod tests {
             dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
             attributes: Default::default(),
             unreadable: None,
+            cf_unsigned: false,
         }
     }
 
@@ -3327,6 +3506,7 @@ mod tests {
             dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
             attributes: attrs,
             unreadable: None,
+            cf_unsigned: false,
         };
         let dims = arrange_dims(&meta).unwrap();
 
@@ -3460,6 +3640,7 @@ mod tests {
             ]),
             attributes: Default::default(),
             unreadable: None,
+            cf_unsigned: false,
         };
         let dims4 = arrange_dims(&meta4).unwrap();
         let mut store4 = MemoryStore::new();
@@ -3525,6 +3706,7 @@ mod tests {
             ]),
             attributes: Default::default(),
             unreadable: None,
+            cf_unsigned: false,
         };
         let dims_nc = arrange_dims(&meta_nc).unwrap();
         assert!(!dims_nc.is_canonical());
@@ -3712,6 +3894,7 @@ mod tests {
             ]),
             attributes: BTreeMap::new(),
             unreadable: None,
+            cf_unsigned: false,
         };
         let dims = arrange_dims(&meta).unwrap();
         let mut store = MemoryStore::new();
@@ -4208,5 +4391,203 @@ mod tests {
         assert!(!wb.sample_f64_checked(1, 0).is_nan());
         assert!(!wb.sample_f64_checked(0, 1).is_nan());
         assert!(!wb.sample_f64_checked(1, 1).is_nan());
+    }
+
+    #[tokio::test]
+    async fn cf_unsigned_int16_reinterprets_values_scale_offset_and_fill_value() {
+        // 1) int16 with _Unsigned = "true": stored -1, -2, -32768, 42 -> 65535, 65534, 32768, 42
+        let zarray = br#"{
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<i2",
+            "fill_value": null,
+            "order": "C",
+            "compressor": null
+        }"#;
+        let zattrs = br#"{"_ARRAY_DIMENSIONS": ["y", "x"], "_Unsigned": "true"}"#;
+        let meta = ArrayMeta::from_v2(zarray, Some(zattrs)).unwrap();
+        assert_eq!(meta.dtype, SampleType::Uint16);
+
+        let samples: [i16; 4] = [-1, -2, -32768, 42];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut store = MemoryStore::new();
+        store.insert("u16/0.0", raw.clone());
+
+        let wb = read_chunk_window(&store, "u16", &meta, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(wb.sample_f64_checked(0, 0), 65535.0);
+        assert_eq!(wb.sample_f64_checked(1, 0), 65534.0);
+        assert_eq!(wb.sample_f64_checked(0, 1), 32768.0);
+        assert_eq!(wb.sample_f64_checked(1, 1), 42.0);
+
+        // 2) Same values with scale_factor = 0.01, add_offset = 100 -> -1 becomes 65535 * 0.01 + 100 = 755.35
+        let zattrs_scaled = br#"{
+            "_ARRAY_DIMENSIONS": ["y", "x"],
+            "_Unsigned": "true",
+            "scale_factor": 0.01,
+            "add_offset": 100.0
+        }"#;
+        let meta_scaled = ArrayMeta::from_v2(zarray, Some(zattrs_scaled)).unwrap();
+        let wb_scaled = read_chunk_window(&store, "u16", &meta_scaled, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!((wb_scaled.sample_f64_checked(0, 0) - 755.35).abs() < 1e-3);
+        assert!((wb_scaled.sample_f64_checked(1, 0) - 755.34).abs() < 1e-3);
+        assert!((wb_scaled.sample_f64_checked(0, 1) - 427.68).abs() < 1e-3);
+
+        // 3) _FillValue = -1 with _Unsigned = "true" masks stored -1 (65535) and keeps -2 (65534)
+        let zattrs_fill = br#"{
+            "_ARRAY_DIMENSIONS": ["y", "x"],
+            "_Unsigned": "true",
+            "_FillValue": -1
+        }"#;
+        let meta_fill = ArrayMeta::from_v2(zarray, Some(zattrs_fill)).unwrap();
+        assert_eq!(meta_fill.effective_nodata(), Some(65535.0));
+        let wb_fill = read_chunk_window(&store, "u16", &meta_fill, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb_fill.sample_f64_checked(0, 0).is_nan());
+        assert_eq!(wb_fill.sample_f64_checked(1, 0), 65534.0);
+        assert_eq!(wb_fill.sample_f64_checked(0, 1), 32768.0);
+        assert_eq!(wb_fill.sample_f64_checked(1, 1), 42.0);
+    }
+
+    #[tokio::test]
+    async fn missing_value_and_fill_value_both_mask_across_dtypes_and_temporal() {
+        // 1) Float32 with _FillValue = -9999 and missing_value = -999
+        let zarray_f32 = br#"{
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<f4",
+            "fill_value": -9999.0,
+            "order": "C",
+            "compressor": null
+        }"#;
+        let zattrs_both = br#"{
+            "_ARRAY_DIMENSIONS": ["y", "x"],
+            "_FillValue": -9999.0,
+            "missing_value": -999.0
+        }"#;
+        let meta_f32 = ArrayMeta::from_v2(zarray_f32, Some(zattrs_both)).unwrap();
+        let f32_raw: Vec<u8> = [-9999.0_f32, -999.0, 10.0, 20.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut store = MemoryStore::new();
+        store.insert("f32v/0.0", f32_raw);
+        let wb = read_chunk_window(&store, "f32v", &meta_f32, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb.sample_f64_checked(0, 0).is_nan());
+        assert!(wb.sample_f64_checked(1, 0).is_nan());
+        assert_eq!(wb.sample_f64_checked(0, 1), 10.0);
+        assert_eq!(wb.sample_f64_checked(1, 1), 20.0);
+
+        // 2) Uint16 (from int16 + _Unsigned = "true") with BOTH _FillValue = -1 (65535) and missing_value = -2 (65534)
+        let zarray_i16 = br#"{
+            "zarr_format": 2,
+            "shape": [2, 2],
+            "chunks": [2, 2],
+            "dtype": "<i2",
+            "fill_value": -1,
+            "order": "C",
+            "compressor": null
+        }"#;
+        let zattrs_u16_both = br#"{
+            "_ARRAY_DIMENSIONS": ["y", "x"],
+            "_Unsigned": "true",
+            "_FillValue": -1,
+            "missing_value": -2
+        }"#;
+        let meta_u16 = ArrayMeta::from_v2(zarray_i16, Some(zattrs_u16_both)).unwrap();
+        let i16_raw: Vec<u8> = [-1_i16, -2, -32768, 7]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("u16v/0.0", i16_raw);
+        let wb_u16 = read_chunk_window(&store, "u16v", &meta_u16, 0, 0, 2, 2)
+            .await
+            .unwrap();
+        assert!(wb_u16.sample_f64_checked(0, 0).is_nan());
+        assert!(wb_u16.sample_f64_checked(1, 0).is_nan());
+        assert_eq!(wb_u16.sample_f64_checked(0, 1), 32768.0);
+        assert_eq!(wb_u16.sample_f64_checked(1, 1), 7.0);
+
+        // 3) Int64 exact path with _FillValue = -9999 and missing_value = -999
+        let zarr_i64 = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2],
+            "data_type": "int64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": -9999,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y", "x"],
+            "attributes": {"_FillValue": -9999, "missing_value": -999}
+        }"#;
+        let meta_i64 = ArrayMeta::from_v3(zarr_i64).unwrap();
+        let i64_raw: Vec<u8> = [-9999_i64, -999, 9_007_199_254_740_993, 42]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("i64both/zarr.json", zarr_i64.to_vec());
+        store.insert("i64both/c/0/0", i64_raw);
+        let exact = ChunkWindowRequest::new("i64both", &meta_i64, 0, 0, 2, 2)
+            .read_chunk_window_exact_int64(&store, None)
+            .await
+            .unwrap();
+        assert_eq!(exact.sample_i64_checked(0, 0), None);
+        assert_eq!(exact.sample_i64_checked(1, 0), None);
+        assert_eq!(exact.sample_i64_checked(0, 1), Some(9_007_199_254_740_993));
+        assert_eq!(exact.sample_i64_checked(1, 1), Some(42));
+
+        // 4) 3-D temporal mean with _FillValue = -9999 and missing_value = -999
+        let zarr_t = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [3, 1, 1],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 1, 1]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": -9999.0,
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["time", "y", "x"],
+            "attributes": {"_FillValue": -9999.0, "missing_value": -999.0}
+        }"#;
+        let meta_t = ArrayMeta::from_v3(zarr_t).unwrap();
+        let dims_t = arrange_dims(&meta_t).unwrap();
+        let t_raw: Vec<u8> = [-9999.0_f32, -999.0, 25.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        store.insert("t3d/c/0/0/0", t_raw);
+        let slices = vec![
+            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 2, t_val: 2.0, is_last: true },
+        ];
+        let wb_t = read_temporal_window_with_caps(
+            &store,
+            "t3d",
+            &meta_t,
+            &dims_t,
+            TemporalOp::Mean,
+            &slices,
+            0,
+            0,
+            1,
+            1,
+            4,
+            &ZarrCaps::default(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wb_t.sample_f64_checked(0, 0), 25.0);
     }
 }

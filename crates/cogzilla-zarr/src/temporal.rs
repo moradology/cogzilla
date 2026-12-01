@@ -717,45 +717,45 @@ impl TileTemporalAccumulator {
     }
 }
 
-/// Decode one sample from native-endian Zarr bytes as `f64`, turning matching nodata into `NaN`.
+/// Decode one sample from native-endian Zarr bytes as `f64`, turning any matching nodata into `NaN`.
 #[inline(always)]
 pub(crate) fn decode_sample_f64(
     bytes: &[u8],
     elem_idx: usize,
     dtype: SampleType,
-    nodata: Option<f64>,
-    nd_f16: Option<f32>,
+    nodata: &[f64],
+    nd_f16: &[f32],
     scale_offset: Option<(f64, f64)>,
 ) -> f64 {
     let raw = match dtype {
         SampleType::Uint8 | SampleType::Bool => {
             let v = f64::from(bytes[elem_idx]);
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Int8 => {
             let v = f64::from(bytes[elem_idx] as i8);
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Uint16 => {
             let off = elem_idx * 2;
             let v = f64::from(u16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Int16 => {
             let off = elem_idx * 2;
             let v = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Float16 => {
             let off = elem_idx * 2;
             let bits = u16::from_ne_bytes([bytes[off], bytes[off + 1]]);
             let v = half::f16::from_bits(bits).to_f32();
-            if nd_f16 == Some(v) { f64::NAN } else { f64::from(v) }
+            if nd_f16.contains(&v) { f64::NAN } else { f64::from(v) }
         }
         SampleType::Float32 => {
             let off = elem_idx * 4;
             let v = f32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-            if nodata.is_some_and(|nd| (nd as f32) == v) {
+            if nodata.iter().any(|&nd| (nd as f32) == v) {
                 f64::NAN
             } else {
                 f64::from(v)
@@ -764,16 +764,19 @@ pub(crate) fn decode_sample_f64(
         SampleType::Int32 => {
             let off = elem_idx * 4;
             let v = f64::from(i32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Uint32 => {
             let off = elem_idx * 4;
             let v = f64::from(u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::Int64 => {
             let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata.and_then(crate::reader::exact_i64_from_f64) == Some(raw) {
+            if nodata
+                .iter()
+                .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw))
+            {
                 f64::NAN
             } else {
                 raw as f64
@@ -781,7 +784,10 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Uint64 => {
             let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata.and_then(crate::reader::exact_u64_from_f64) == Some(raw) {
+            if nodata
+                .iter()
+                .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw))
+            {
                 f64::NAN
             } else {
                 raw as f64
@@ -789,13 +795,13 @@ pub(crate) fn decode_sample_f64(
         }
         SampleType::Float64 => {
             let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata == Some(v) { f64::NAN } else { v }
+            if nodata.contains(&v) { f64::NAN } else { v }
         }
         SampleType::CInt16 => {
             let off = elem_idx * 4;
             let re = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
             let im = f64::from(i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]]));
-            if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -805,7 +811,7 @@ pub(crate) fn decode_sample_f64(
             let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
             let re = f64::from(i32::from_ne_bytes(re_b));
             let im = f64::from(i32::from_ne_bytes(im_b));
-            if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
+            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd)) {
                 f64::NAN
             } else {
                 re.hypot(im)
@@ -817,7 +823,7 @@ pub(crate) fn decode_sample_f64(
             let im = f64::from(f32::from_ne_bytes(im_b));
             if !re.is_finite()
                 || !im.is_finite()
-                || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
+                || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
             {
                 f64::NAN
             } else {
@@ -830,7 +836,7 @@ pub(crate) fn decode_sample_f64(
             let im = f64::from_ne_bytes(im_b);
             if !re.is_finite()
                 || !im.is_finite()
-                || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
+                || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
             {
                 f64::NAN
             } else {
