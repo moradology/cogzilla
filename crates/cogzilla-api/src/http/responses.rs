@@ -177,6 +177,13 @@ fn binary_or_plain_response(
     if_none_match: Option<&str>,
 ) -> Resp {
     let Some(etag_hv) = etag else {
+        if if_none_match.is_some_and(|inm| inm.trim() == "*") {
+            engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
+            let mut resp = Response::new(RespBody::empty());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+            return resp;
+        }
         return plain_resp(StatusCode::OK, bytes, content_type);
     };
     if let Some(inm) = if_none_match
@@ -371,5 +378,52 @@ mod tests {
         let resp_304 = to_http_response(&engine, Ok((payload, "application/x-npy")), Some(&etag));
         assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+    }
+
+    #[tokio::test]
+    async fn uncached_mvt_response_receives_etag_and_304() {
+        use http_body_util::BodyExt;
+
+        let engine = TileEngine::new(1024 * 1024);
+        let payload = Bytes::from_static(b"\x1a\x04test");
+        let ct = "application/vnd.mapbox-vector-tile";
+
+        let resp = to_http_response(&engine, Ok((payload.clone(), ct)), None);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .expect("MVT response must include an ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with("W/\"cgz-"));
+        assert!(resp.headers().contains_key(CACHE_CONTROL));
+
+        let resp_304 = to_http_response(&engine, Ok((payload.clone(), ct)), Some(&etag));
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+        assert!(resp_304.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        let resp_star = to_http_response(&engine, Ok((payload, ct)), Some("*"));
+        assert_eq!(resp_star.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_star.headers().get(ETAG).unwrap(), etag.as_str());
+        assert!(resp_star.into_body().collect().await.unwrap().to_bytes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn if_none_match_wildcard_returns_304_without_etag() {
+        use http_body_util::BodyExt;
+
+        let engine = TileEngine::new(1024 * 1024);
+        let payload = Bytes::from_static(br#"{"type":"FeatureCollection","features":[]}"#);
+
+        let resp_star = to_http_response(&engine, Ok((payload.clone(), "application/geo+json")), Some(" * "));
+        assert_eq!(resp_star.status(), StatusCode::NOT_MODIFIED);
+        assert!(resp_star.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        let resp_miss = to_http_response(&engine, Ok((payload.clone(), "application/geo+json")), Some("\"other\""));
+        assert_eq!(resp_miss.status(), StatusCode::OK);
+        assert_eq!(resp_miss.into_body().collect().await.unwrap().to_bytes(), payload);
     }
 }

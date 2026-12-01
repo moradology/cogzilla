@@ -19,14 +19,18 @@ fn etag_hasher() -> ahash::RandomState {
     )
 }
 
-/// Returns `true` for binary raster/image media types that should be ETag-hashed and
+/// Returns `true` for binary tile/image media types that should be ETag-hashed and
 /// (in AWS Lambda) base64-encoded as `Body::Binary`.
 pub fn is_binary_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or(ct).trim();
     media.starts_with("image/")
         || matches!(
             media,
-            "application/octet-stream" | "application/x-binary" | "application/x-npy"
+            "application/octet-stream"
+                | "application/x-binary"
+                | "application/x-npy"
+                | "application/vnd.mapbox-vector-tile"
+                | "application/x-protobuf"
         )
 }
 
@@ -508,14 +512,18 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn binary_content_type_includes_npy_and_images() {
+    fn binary_content_type_includes_npy_mvt_and_images() {
         assert!(is_binary_content_type("application/x-npy"));
         assert!(is_binary_content_type("application/x-npy; charset=binary"));
+        assert!(is_binary_content_type("application/vnd.mapbox-vector-tile"));
+        assert!(is_binary_content_type("application/vnd.mapbox-vector-tile; charset=binary"));
+        assert!(is_binary_content_type("application/x-protobuf"));
         assert!(is_binary_content_type("image/png"));
         assert!(is_binary_content_type("image/webp"));
         assert!(is_binary_content_type("application/octet-stream"));
         assert!(is_binary_content_type("application/x-binary"));
         assert!(!is_binary_content_type("application/json"));
+        assert!(!is_binary_content_type("application/geo+json"));
         assert!(!is_binary_content_type("text/plain; charset=utf-8"));
     }
 
