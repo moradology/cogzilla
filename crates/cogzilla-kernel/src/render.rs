@@ -150,18 +150,18 @@ impl std::str::FromStr for ResampleMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "nearest" => Ok(Self::Nearest),
-            "bilinear" => Ok(Self::Bilinear),
+            "nearest" | "near" => Ok(Self::Nearest),
+            "bilinear" | "linear" => Ok(Self::Bilinear),
             "cubic" => Ok(Self::Cubic),
             "cubic_spline" | "cubicspline" => Ok(Self::CubicSpline),
             "lanczos" => Ok(Self::Lanczos),
-            "average" => Ok(Self::Average),
+            "average" | "avg" => Ok(Self::Average),
             "mode" => Ok(Self::Mode),
             "gauss" => Ok(Self::Gauss),
             "rms" => Ok(Self::Rms),
             "min" => Ok(Self::Min),
             "max" => Ok(Self::Max),
-            "med" => Ok(Self::Med),
+            "med" | "median" => Ok(Self::Med),
             "q1" => Ok(Self::Q1),
             "q3" => Ok(Self::Q3),
             "sum" => Ok(Self::Sum),

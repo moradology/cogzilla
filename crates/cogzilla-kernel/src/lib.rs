@@ -223,6 +223,33 @@ mod standard_traits_tests {
             assert_eq!(fmt.to_string().parse::<OutputFormat>().unwrap(), fmt);
         }
         assert!("bogus".parse::<OutputFormat>().unwrap_err().to_string().contains("png"));
+
+        // Case-insensitivity, whitespace trimming, and canonical aliases across all four enums.
+        assert_eq!(" NEAR ".parse::<ResampleMode>().unwrap(), ResampleMode::Nearest);
+        assert_eq!("Linear".parse::<ResampleMode>().unwrap(), ResampleMode::Bilinear);
+        assert_eq!("AVG".parse::<ResampleMode>().unwrap(), ResampleMode::Average);
+        assert_eq!("Median".parse::<ResampleMode>().unwrap(), ResampleMode::Med);
+        assert_eq!("CubicSpline".parse::<ResampleMode>().unwrap(), ResampleMode::CubicSpline);
+
+        assert_eq!(" VIRIDIS ".parse::<ColormapName>().unwrap(), ColormapName::Viridis);
+        assert_eq!("NDVI".parse::<ColormapName>().unwrap(), ColormapName::Ndvi);
+        assert_eq!("grey".parse::<ColormapName>().unwrap(), "gray".parse::<ColormapName>().unwrap());
+
+        assert_eq!(" JPG ".parse::<OutputFormat>().unwrap(), OutputFormat::Jpeg { quality: 85 });
+        assert_eq!("PNG".parse::<OutputFormat>().unwrap(), OutputFormat::Png);
+
+        assert_eq!(" Highest ".parse::<Selection>().unwrap(), Selection::Highest);
+        assert_eq!("std".parse::<Selection>().unwrap(), Selection::Stdev);
+        assert_eq!("STD".parse::<Selection>().unwrap(), Selection::Stdev);
+        assert_eq!("PERCENTILE_25".parse::<Selection>().unwrap(), Selection::Percentile(25));
+        assert_eq!("QualityHigh".parse::<Selection>().unwrap(), Selection::QualityHigh);
+
+        // Verify typed error values implement std::error::Error.
+        fn assert_error<E: std::error::Error + std::fmt::Debug + std::fmt::Display>(_: &E) {}
+        assert_error(&"bogus".parse::<ResampleMode>().unwrap_err());
+        assert_error(&"bogus".parse::<ColormapName>().unwrap_err());
+        assert_error(&"bogus".parse::<OutputFormat>().unwrap_err());
+        assert_error(&"bogus".parse::<Selection>().unwrap_err());
     }
 
     #[test]
