@@ -632,7 +632,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn read_local_file_capped_rejects_procfs_pseudo_files_without_oom() {
-        let cap = 64;
+        // Use cap = 63 so `cap + 1 = 64` is 8-byte aligned (required by `/proc/self/pagemap`
+        // reads on Linux; an unaligned read returns EINVAL before reaching the cap).
+        let cap = 63;
         let mut tested = 0usize;
         for proc_path in ["/proc/self/maps", "/proc/self/pagemap"] {
             let path = std::path::Path::new(proc_path);
