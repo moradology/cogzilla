@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "LZ4 block decoder: a Rust port of the reference C decoder's fast loop and copy routines"
+description = "Safe, no_std LZ4 block decoder matching lz4 1.10.0 acceptance rules"
 
 [dependencies]
 

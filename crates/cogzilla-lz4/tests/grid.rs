@@ -92,3 +92,33 @@ fn damaged_and_truncated_blocks_never_panic() {
         }
     }
 }
+
+#[test]
+fn reference_c_edge_and_capacity_acceptance_rules() {
+    // Empty input is always rejected.
+    assert!(cogzilla_lz4::decompress_into(&[], &mut []).is_err());
+    assert!(cogzilla_lz4::decompress_into(&[], &mut [0u8; 16]).is_err());
+
+    // Zero output capacity accepts exactly `[0x00]`.
+    assert_eq!(cogzilla_lz4::decompress_into(&[0x00], &mut []), Ok(0));
+    assert!(cogzilla_lz4::decompress_into(&[0x01], &mut []).is_err());
+
+    // Positive capacity accepts `[0x01]` as 0 bytes (final token low nibble ignored).
+    assert_eq!(cogzilla_lz4::decompress_into(&[0x01], &mut [0u8; 1]), Ok(0));
+    assert_eq!(cogzilla_lz4::decompress_into(&[0x01], &mut [0u8; 16]), Ok(0));
+
+    // Capacity-dependent acceptance matching lz4 1.10.0 guards:
+    // capacity 10 is rejected by the near-end guard; capacity 13 succeeds and returns 10 bytes.
+    let cap_dep = [0x10, b'A', 1, 0, 0x50, b'1', b'2', b'3', b'4', b'5'];
+    let mut out10 = [0xCCu8; 10];
+    assert!(cogzilla_lz4::decompress_into(&cap_dep, &mut out10).is_err());
+    let mut out13 = [0xCCu8; 13];
+    assert_eq!(cogzilla_lz4::decompress_into(&cap_dep, &mut out13), Ok(10));
+    assert_eq!(&out13[..10], b"AAAAA12345");
+
+    // Exact-capacity 4 KiB 1-byte RLE (hits tail path when dst is exact length).
+    let (rle4k, expected) = block(1, 4096);
+    let mut out = vec![0xCCu8; expected.len()];
+    assert_eq!(cogzilla_lz4::decompress_into(&rle4k, &mut out), Ok(expected.len()));
+    assert_eq!(out, expected);
+}
