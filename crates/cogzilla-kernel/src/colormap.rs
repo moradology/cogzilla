@@ -384,9 +384,10 @@ impl std::str::FromStr for ColormapName {
     type Err = cogzilla_raster::ParseEnumError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::from_str_opt(s).ok_or_else(|| {
+        let trimmed = s.trim();
+        Self::from_str_opt(trimmed).ok_or_else(|| {
             cogzilla_raster::ParseEnumError(format!(
-                "unknown colormap '{s}' (expected a rio-tiler colormap name such as viridis, magma, plasma, inferno, turbo, terrain, coolwarm, rdylgn)"
+                "unknown colormap '{trimmed}' (expected a rio-tiler colormap name such as viridis, magma, plasma, inferno, turbo, terrain, coolwarm, rdylgn)"
             ))
         })
     }

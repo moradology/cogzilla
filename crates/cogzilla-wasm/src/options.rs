@@ -1,13 +1,15 @@
 //! JavaScript/JSON option DTOs and canonical request builders backed by `cogzilla-tiler`.
 //!
-//! All algorithm names, parameter defaults, rescale windows, and colormaps come directly from
-//! [`cogzilla_tiler::algorithms`] (`lookup_algorithm`, `DemParams`, `resolve_dem_spec`) and
-//! [`cogzilla_kernel::pixel_selection::Selection::parse`] — zero duplicated default tables (#818).
+//! All algorithm names, parameter defaults, rescale windows, colormaps, resampling modes, and
+//! pixel-selection methods come directly from [`cogzilla_tiler::algorithms`] (`lookup_algorithm`,
+//! `DemParams`, `resolve_dem_spec`) and the canonical `std::str::FromStr` implementations
+//! re-exported by `cogzilla_tiler` — zero duplicated default tables or hand-rolled parsers
+//! (#818, #973).
 
 use cogzilla_tiler::{
     AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
     RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, Selection,
-    lookup_tms, parse_resample_mode, resolve_dem_spec,
+    lookup_tms, resolve_dem_spec,
 };
 use serde::{Deserialize, Serialize};
 
@@ -123,37 +125,39 @@ pub struct ZarrMetadata {
     pub selected_time_idx: u64,
 }
 
-/// Parse a resampling mode string via [`cogzilla_tiler::parse_resample_mode`]
+/// Parse a resampling mode string via the canonical [`ResampleMode`] `FromStr` implementation
 /// (defaulting to [`DEFAULT_RESAMPLE_MODE`] when omitted or blank).
 ///
 /// Returns an error on unrecognized resampling mode names instead of silently falling back.
 pub fn parse_resample(s: Option<&str>) -> Result<ResampleMode, String> {
     match s.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => Ok(DEFAULT_RESAMPLE_MODE),
-        Some(raw) => parse_resample_mode(raw).map_err(|e| e.to_string()),
+        Some(raw) => raw.parse::<ResampleMode>().map_err(|e| e.to_string()),
     }
 }
 
-/// Parse a colormap name with an explicit fallback when omitted or blank.
+/// Parse a colormap name via the canonical [`ColormapName`] `FromStr` implementation,
+/// with an explicit fallback when omitted or blank.
 ///
 /// Returns an error on unrecognized colormap names instead of silently falling back.
 pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<ColormapName, String> {
     match s.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => Ok(fallback),
-        Some(raw) => cogzilla_tiler::parse_colormap(raw).map_err(|e| e.to_string()),
+        Some(raw) => raw.parse::<ColormapName>().map_err(|e| e.to_string()),
     }
 }
 
-/// Parse a mosaic pixel-selection string via [`cogzilla_kernel::pixel_selection::Selection::parse`].
+/// Parse a mosaic pixel-selection string via the canonical [`Selection`] `FromStr` implementation.
 ///
 /// Returns `Ok(None)` when omitted or blank, and an error on unrecognized values instead of
 /// silently ignoring them.
 pub fn parse_pixel_selection(s: Option<&str>) -> Result<Option<Selection>, String> {
     match s.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => Ok(None),
-        Some(raw) => Selection::parse(&raw.to_ascii_lowercase())
+        Some(raw) => raw
+            .parse::<Selection>()
             .map(Some)
-            .ok_or_else(|| format!("unknown pixel_selection '{raw}'")),
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -192,7 +196,7 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     if let Some(kind) = opts
         .curvature_kind
         .as_deref()
-        .and_then(CurvatureKind::from_str_opt)
+        .and_then(|raw| raw.parse::<CurvatureKind>().ok())
     {
         p.curvature_kind = kind;
     }
@@ -252,10 +256,8 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
 }
 
 fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
-    if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref())
-        && CurvatureKind::from_str_opt(&raw).is_none()
-    {
-        return Err(format!("unknown curvature_kind '{raw}'"));
+    if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref()) {
+        raw.parse::<CurvatureKind>().map_err(|e| e.to_string())?;
     }
     Ok(TilerRenderOptions {
         bands: opts.bidx.map(|b| vec![b]),
@@ -429,5 +431,86 @@ mod tests {
             ..Default::default()
         };
         assert!(build_render_plan(&bad_curv, 1, 1).is_err());
+    }
+
+    #[test]
+    fn wasm_option_parsers_match_canonical_fromstr() {
+        for raw in [
+            "nearest",
+            "near",
+            "BILINEAR",
+            " linear ",
+            "cubic",
+            "cubic_spline",
+            "cubicspline",
+            "lanczos",
+            "average",
+            "avg",
+            "mode",
+            "gauss",
+            "rms",
+            "min",
+            "max",
+            "med",
+            "median",
+            "q1",
+            "q3",
+            "sum",
+        ] {
+            let expected = raw.parse::<ResampleMode>().unwrap();
+            assert_eq!(parse_resample(Some(raw)).unwrap(), expected, "resample '{raw}'");
+        }
+
+        for raw in [
+            "viridis",
+            " VIRIDIS ",
+            "inferno",
+            "magma",
+            "terrain",
+            "rdylgn",
+            "ndvi",
+            "gray",
+            "grey",
+            "grayscale",
+            "rdbu_r",
+        ] {
+            let expected = raw.parse::<ColormapName>().unwrap();
+            assert_eq!(
+                parse_colormap(Some(raw), ColormapName::Grayscale).unwrap(),
+                expected,
+                "colormap '{raw}'"
+            );
+        }
+
+        for raw in [
+            "first",
+            "HIGHEST",
+            " lowest ",
+            "mean",
+            "median",
+            "p50",
+            "percentile_50",
+            "stdev",
+            "std",
+            "STD",
+            "count",
+            "lastbandlow",
+            "LastBandHigh",
+            "p25",
+            "percentile_25",
+            "iqr",
+            "medoid",
+            "quality_high",
+            "qualityhigh",
+            "quality_low",
+            "qualitylow",
+        ] {
+            let expected = raw.parse::<Selection>().unwrap();
+            assert_eq!(
+                parse_pixel_selection(Some(raw)).unwrap(),
+                Some(expected),
+                "pixel_selection '{raw}'"
+            );
+        }
     }
 }

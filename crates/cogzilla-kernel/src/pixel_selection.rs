@@ -50,9 +50,12 @@ impl std::str::FromStr for Selection {
     type Err = PixelSelectionError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s).ok_or_else(|| {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let normalized = if lower == "std" { "stdev" } else { lower.as_str() };
+        Self::parse(normalized).ok_or_else(|| {
             PixelSelectionError(format!(
-                "unknown pixel selection method '{s}' (expected one of: first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, or p1..p99)"
+                "unknown pixel selection method '{trimmed}' (expected one of: first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, or p1..p99)"
             ))
         })
     }

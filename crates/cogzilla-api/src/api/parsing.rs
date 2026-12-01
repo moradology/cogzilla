@@ -154,9 +154,10 @@ pub fn parse_bbox4(seg: &str) -> Option<([f64; 4], Option<&str>)> {
 }
 
 /// A `pixel_selection` by name: TiTiler's names in any case, and `std` for `stdev`.
+///
+/// Delegates to the canonical [`Selection`] `FromStr` implementation.
 pub fn parse_pixel_selection(name: &str) -> Option<Selection> {
-    let name = name.to_ascii_lowercase();
-    Selection::parse(if name == "std" { "stdev" } else { &name })
+    name.parse::<Selection>().ok()
 }
 
 /// Rewrite `/mosaic/{name}/...` (when `{name}` is neither `"tiles"` nor `"register"`) into
@@ -734,5 +735,48 @@ mod profile_param_tests {
         assert!(parse_profile_params("samples=64&step_m=100", ResampleMode::Nearest, false).is_err());
         assert!(parse_profile_params("mode=native&samples=64", ResampleMode::Nearest, false).is_err());
         assert!(parse_profile_params("mode=bogus", ResampleMode::Nearest, false).is_err());
+    }
+
+    #[test]
+    fn parse_pixel_selection_matches_canonical_fromstr() {
+        for raw in [
+            "first",
+            "highest",
+            "Highest",
+            "lowest",
+            "mean",
+            "median",
+            "stdev",
+            "std",
+            "STD",
+            "StDev",
+            "count",
+            "LastBandLow",
+            "LASTBANDHIGH",
+            "p10",
+            "p25",
+            "p50",
+            "percentile_25",
+            "PERCENTILE_50",
+            "iqr",
+            "IQR",
+            "medoid",
+            "MEDOID",
+            "quality_high",
+            "qualityhigh",
+            "quality_low",
+            "qualitylow",
+            "sum",
+            "",
+            "stddev",
+            "p0",
+            "p100",
+        ] {
+            assert_eq!(
+                parse_pixel_selection(raw),
+                raw.parse::<Selection>().ok(),
+                "pixel_selection '{raw}'"
+            );
+        }
     }
 }
