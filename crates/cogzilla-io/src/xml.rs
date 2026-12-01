@@ -303,11 +303,19 @@ where
     let capped = max_keys.clamp(1, MAX_LIST_KEYS);
     let mut keys = Vec::new();
     let mut cursor = None;
+    let mut seen_cursors = std::collections::HashSet::new();
     for _ in 0..MAX_LIST_PAGES {
         let page = fetch_page(cursor.take(), (capped - keys.len()).min(LIST_PAGE_KEYS)).await?;
         keys.extend(page.keys);
         match page.next {
-            Some(next) if keys.len() < capped => cursor = Some(next),
+            Some(next) if keys.len() < capped => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err(IoError::Transport(
+                        "bucket listing repeated continuation cursor".to_string(),
+                    ));
+                }
+                cursor = Some(next);
+            }
             _ => {
                 keys.sort();
                 keys.dedup();

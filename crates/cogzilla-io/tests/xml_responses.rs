@@ -452,16 +452,31 @@ async fn store_listing_does_not_count_the_directory_marker() {
     assert!(targets[0].contains("&max-keys=3&"), "{}", targets[0]);
 }
 
-/// A store that keeps answering "truncated" must end in an error, not a short list.
+/// A store that keeps answering "truncated" with distinct cursors must end in an error at the
+/// page cap, not a short list.
 #[tokio::test]
 async fn listing_that_never_completes_is_an_error() {
-    let (endpoint, targets) = serve_pages(vec![s3_page(&[], Some("again"))]).await;
+    let pages: Vec<String> = (0..260).map(|i| s3_page(&[], Some(&format!("p{i}")))).collect();
+    let (endpoint, targets) = serve_pages(pages).await;
     let result = list_with(Provider::S3, endpoint, "", 1000).await;
     assert!(
         matches!(&result, Err(IoError::Transport(message)) if message.contains("256 pages")),
         "{result:?}"
     );
     assert_eq!(targets.lock().unwrap().len(), 256);
+}
+
+/// A store that repeats a continuation cursor (even on non-empty pages) must fail immediately on
+/// the second page instead of spinning or silently deduplicating into a truncated `Ok`.
+#[tokio::test]
+async fn listing_with_repeated_cursor_fails_immediately() {
+    let (endpoint, targets) = serve_pages(vec![s3_page(&["a.tif", "b.tif"], Some("stuck"))]).await;
+    let result = list_with(Provider::S3, endpoint, "", 10).await;
+    assert!(
+        matches!(&result, Err(IoError::Transport(message)) if message.contains("repeated continuation cursor")),
+        "{result:?}"
+    );
+    assert_eq!(targets.lock().unwrap().len(), 2);
 }
 
 /// The first page is a response captured from the GCS XML API (`ListObjects` version 1).
