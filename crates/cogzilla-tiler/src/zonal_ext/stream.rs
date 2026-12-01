@@ -233,41 +233,39 @@ fn validate_geoparquet_projjson(
     } else {
         Some(obj)
     };
-    if let Some(geog) = geog_obj {
-        if let Some(datum) = geog
-            .get("datum")
+    if let Some(datum) = geog_obj.and_then(|geog| {
+        geog.get("datum")
             .or_else(|| geog.get("datum_ensemble"))
             .and_then(|v| v.as_object())
-        {
-            params.datum_name = datum
+    }) {
+        params.datum_name = datum
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        if let Some(ellip) = datum.get("ellipsoid").and_then(|v| v.as_object()) {
+            params.ellipsoid_name = ellip
                 .get("name")
                 .and_then(|v| v.as_str())
                 .map(String::from);
-            if let Some(ellip) = datum.get("ellipsoid").and_then(|v| v.as_object()) {
-                params.ellipsoid_name = ellip
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                if let Some(a) = ellip
-                    .get("semi_major_axis")
-                    .or_else(|| ellip.get("radius"))
+            if let Some(a) = ellip
+                .get("semi_major_axis")
+                .or_else(|| ellip.get("radius"))
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite())
+            {
+                let rf = ellip
+                    .get("inverse_flattening")
                     .and_then(|v| v.as_f64())
                     .filter(|v| v.is_finite())
-                {
-                    let rf = ellip
-                        .get("inverse_flattening")
-                        .and_then(|v| v.as_f64())
-                        .filter(|v| v.is_finite())
-                        .or_else(|| {
-                            ellip
-                                .get("semi_minor_axis")
-                                .and_then(|v| v.as_f64())
-                                .filter(|v| v.is_finite())
-                                .map(|b| if (a - b).abs() < 1e-9 { 0.0 } else { a / (a - b) })
-                        })
-                        .unwrap_or(0.0);
-                    params.ellipsoid = Some((a, rf));
-                }
+                    .or_else(|| {
+                        ellip
+                            .get("semi_minor_axis")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite())
+                            .map(|b| if (a - b).abs() < 1e-9 { 0.0 } else { a / (a - b) })
+                    })
+                    .unwrap_or(0.0);
+                params.ellipsoid = Some((a, rf));
             }
         }
     }
