@@ -15,6 +15,7 @@ pub mod http;
 pub mod openapi;
 #[cfg(feature = "pgstac")]
 pub mod pgstac_http;
+pub mod service;
 pub mod stac;
 pub mod stats;
 pub mod tile_cache;
@@ -30,6 +31,7 @@ pub use engine::{
     BandRequest, EngineBootConfig, EngineError, EngineStats, TileEngine, TileRequest,
 };
 pub use http::{handle_bytes_request, handle_request};
+pub use service::{Api, ApiBody};
 pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};
 
 /// Boot a [`TileEngine`] from `boot_cfg` (or [`Config::global()`] when `None`), attach pgSTAC

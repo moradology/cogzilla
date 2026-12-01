@@ -12,10 +12,12 @@ description = "TiTiler-compatible HTTP API library for Cogzilla, shared by cogzi
 default = ["gpu", "pgstac"]
 gpu = ["cogzilla-tiler/gpu"]
 pgstac = ["dep:cogzilla-pgstac"]
+tower = ["dep:tower-service"]
 
 [dependencies]
 cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
 cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
+tower-service = { version = "0.3", optional = true }
 thiserror.workspace = true
 bytes.workspace = true
 dashmap.workspace = true
