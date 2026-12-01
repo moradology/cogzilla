@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::engine::EngineError;
 
-use super::server_zarr_caches;
+use super::zarr_caches_for_store;
 
 pub(crate) type OpenedZarrAsset =
     cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_tiler::deps::io::CogStore>>;
@@ -21,8 +21,9 @@ pub(crate) async fn open_zarr_asset(
     cube_vars_hint: Option<&[String]>,
     require_pinned: bool,
 ) -> Result<Arc<OpenedZarrAsset>, EngineError> {
+    let caches = zarr_caches_for_store(io);
     Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
-        io, server_zarr_caches(), href, variable_hint, group_hint, sel, bidx_0based,
+        io, &caches, href, variable_hint, group_hint, sel, bidx_0based,
         decode_times, cube_vars_hint, require_pinned,
     ))
     .await

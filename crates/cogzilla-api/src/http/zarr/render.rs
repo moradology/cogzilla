@@ -692,7 +692,7 @@ pub(super) async fn handle_get_contours(
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let contour_spec = zarr_contour_spec(q)?;
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, true).await?;
+    let reader = open_zarr_reader(engine, q, true, true).await?;
     let render_spec = zarr_render_spec_from_query(q)?;
 
     let mode_extract = cogzilla_tiler::vector::VectorExtractMode::from_contours_route_algorithm(
@@ -785,7 +785,7 @@ pub(super) async fn handle_get_contours(
 }
 
 pub(super) async fn handle_point(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     coords: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
@@ -793,7 +793,7 @@ pub(super) async fn handle_point(
         validate_point_query_spec(&zarr_render_spec_from_query(q)?)?;
     }
     let (px, py) = parse_lon_lat_pair(coords, "/zarr/point/{lon},{lat}")?;
-    let reader = open_zarr_reader(io, None, q, true, false).await?;
+    let reader = open_zarr_reader(engine, q, true, false).await?;
     let pt = if q.common.complex_mode.is_none() {
         let (lon, lat) = if let Some(epsg) = q.coord_crs {
             let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
@@ -840,7 +840,7 @@ async fn handle_rect_common(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
+    let reader = open_zarr_reader(engine, q, true, false).await?;
     let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => (crs, epsg, bounds, dims.unwrap_or((256, 256))),

@@ -14,7 +14,7 @@ use cogzilla_tiler::deps::zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrH
 use crate::engine::TileEngine;
 
 use super::super::query::{RequestParams, RescaleSpec, ZarrParams};
-use super::{ServerZarrReader, ServerZarrStore, server_zarr_caches};
+use super::{ServerZarrReader, ServerZarrStore};
 
 #[derive(Clone)]
 pub(super) struct ZarrQuery {
@@ -232,31 +232,30 @@ pub(super) fn parse_output_format(
 }
 
 pub(super) async fn open_store_and_hierarchy(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
+    engine: &TileEngine,
     q: &ZarrQuery,
 ) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
     let ice_ref = IcechunkRef::from_parts(
         q.zp.snapshot.as_deref(), q.zp.branch.as_deref(), q.zp.tag.as_deref(),
     )?;
     cogzilla_tiler::zarr::open_store_and_hierarchy_with_ref(
-        io, server_zarr_caches(), q.url().unwrap_or(""), &ice_ref,
+        &engine.store, &engine.tiler.zarr_caches, q.url().unwrap_or(""), &ice_ref,
     )
     .await
 }
 
 pub(super) async fn open_zarr_reader(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
-    engine: Option<&Arc<TileEngine>>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     require_pinned: bool,
     default_multiscale: bool,
 ) -> Result<Arc<ServerZarrReader>, ZarrError> {
     let opts = q.to_open_opts(require_pinned, default_multiscale)?;
     ServerZarrReader::open_zarr(
-        io,
-        server_zarr_caches(),
-        engine.and_then(|e| e.gpu.clone()),
-        engine.map(|e| Arc::clone(&e.stats)),
+        &engine.store,
+        &engine.tiler.zarr_caches,
+        engine.gpu.clone(),
+        Some(Arc::clone(&engine.stats)),
         q.url().unwrap_or(""),
         q.zp.variable.as_deref(),
         q.zp.group.as_deref(),
@@ -275,7 +274,7 @@ pub(super) async fn open_zarr_reader_for_tile(
     let opts = q.to_open_opts(true, false)?;
     ServerZarrReader::open_zarr_for_tile(
         &engine.store,
-        server_zarr_caches(),
+        &engine.tiler.zarr_caches,
         engine.gpu.clone(),
         Some(Arc::clone(&engine.stats)),
         q.url().unwrap_or(""),

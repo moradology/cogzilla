@@ -2,10 +2,12 @@
 //! Prometheus/JSON metrics, and thin route handlers delegating engine work to
 //! `cogzilla_tiler::zarr`.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::zarr::ZarrError;
+use cogzilla_tiler::zarr::ZarrCaches;
+use dashmap::DashMap;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -37,30 +39,74 @@ pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzil
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
 pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
-/// Shared per-process [`cogzilla_tiler::zarr::ZarrCaches`] backing `/zarr/*`, `/stac/*` Zarr
-/// assets, `/metrics`, `/stats`, and `POST /admin/clear-cache`.
-fn server_zarr_caches() -> &'static Arc<cogzilla_tiler::zarr::ZarrCaches> {
-    static CACHES: OnceLock<Arc<cogzilla_tiler::zarr::ZarrCaches>> = OnceLock::new();
-    CACHES.get_or_init(|| Arc::new(cogzilla_tiler::zarr::ZarrCaches::new()))
+/// Weak registry mapping each live [`TileEngine`]'s monotonic `CogStore` ID (`ByteStore::store_id`)
+/// to its single [`TilerContext::zarr_caches`] instance (#1022).
+///
+/// This eliminates the old duplicate process-global `static ZarrCaches` while still allowing
+/// store-only bridges (`open_zarr_asset`, `zarr_validators_hash`) to route into the owning
+/// engine's unified `engine.tiler.zarr_caches`.
+fn engine_zarr_registry() -> &'static DashMap<u64, Weak<ZarrCaches>, ahash::RandomState> {
+    static REGISTRY: OnceLock<DashMap<u64, Weak<ZarrCaches>, ahash::RandomState>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
 }
 
-pub(crate) fn append_zarr_metrics(out: &mut String) {
-    cogzilla_tiler::zarr::format_zarr_metrics_prometheus(&server_zarr_caches().stats(), out);
+#[inline]
+fn store_cache_key(io: &cogzilla_tiler::deps::io::CogStore) -> u64 {
+    cogzilla_tiler::deps::io::ByteStore::store_id(io)
 }
 
-pub(crate) fn zarr_stats_json() -> Value {
-    cogzilla_tiler::zarr::format_zarr_stats_json(&server_zarr_caches().stats())
+pub(crate) fn register_engine_zarr_caches(
+    io: &cogzilla_tiler::deps::io::CogStore,
+    caches: &Arc<ZarrCaches>,
+) {
+    engine_zarr_registry().insert(store_cache_key(io), Arc::downgrade(caches));
 }
 
-pub(crate) fn clear_zarr_cache() {
-    server_zarr_caches().clear();
+pub(crate) fn unregister_engine_zarr_caches(
+    io: &cogzilla_tiler::deps::io::CogStore,
+    caches: &Arc<ZarrCaches>,
+) {
+    let key = store_cache_key(io);
+    let target = Arc::downgrade(caches);
+    engine_zarr_registry().remove_if(&key, |_, existing| {
+        existing.ptr_eq(&target) || existing.strong_count() == 0
+    });
 }
+
+/// Resolve the unified [`ZarrCaches`] owned by the [`TileEngine`] backing `io`.
+///
+/// Falls back to a short-lived unshared [`ZarrCaches`] only when called with a standalone
+/// `CogStore` outside any `TileEngine` (e.g., isolated unit tests).
+pub(crate) fn zarr_caches_for_store(io: &cogzilla_tiler::deps::io::CogStore) -> Arc<ZarrCaches> {
+    let key = store_cache_key(io);
+    if let Some(hit) = engine_zarr_registry()
+        .get(&key)
+        .and_then(|weak| weak.value().upgrade())
+    {
+        return hit;
+    }
+    Arc::new(ZarrCaches::new())
+}
+
+pub(crate) fn append_zarr_metrics(caches: &ZarrCaches, out: &mut String) {
+    cogzilla_tiler::zarr::format_zarr_metrics_prometheus(&caches.stats(), out);
+}
+
+pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
+    cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
+}
+
+/// No-op compatibility shim retained for `POST /admin/clear-cache`, which clears the unified
+/// `engine.tiler.zarr_caches` via `cogzilla_tiler::clear_zarr_caches(&engine.tiler)`.
+pub(crate) fn clear_zarr_cache() {}
 
 pub(crate) async fn zarr_validators_hash(
     io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     urls: &[String],
 ) -> Option<String> {
-    cogzilla_tiler::zarr::zarr_validators_hash(io, server_zarr_caches(), urls).await
+    let caches = zarr_caches_for_store(io);
+    cogzilla_tiler::zarr::zarr_validators_hash(io, &caches, urls).await
 }
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388).
@@ -189,10 +235,21 @@ fn redact_zarr_error_detail(err: &ZarrError) -> String {
     }
 }
 
-pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
+pub(super) fn record_zarr_cap_refusal(caches: &ZarrCaches, err: &ZarrError) {
     if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
-        server_zarr_caches().record_cap_refusal();
+        caches.record_cap_refusal();
     }
+}
+
+pub(super) fn zarr_error_to_response_with_caches(
+    caches: &ZarrCaches,
+    err: &ZarrError,
+) -> Response<Full<Bytes>> {
+    record_zarr_cap_refusal(caches, err);
+    zarr_error_to_response(err)
+}
+
+pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");

@@ -24,7 +24,7 @@ use super::query::{
 };
 use super::render::{render_zarr_via_reader, resolve_zarr_auto_rescale};
 use crate::http::responses::json_ok;
-use super::{ServerZarrReader, server_zarr_caches};
+use super::ServerZarrReader;
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
     code.map(|c| {
@@ -73,7 +73,7 @@ pub(super) async fn handle_statistics(
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
     super::super::statistics::reject_zones_url_with_body(q.common.zones_url.as_deref(), &body_bytes)?;
 
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, true).await?;
+    let reader = open_zarr_reader(engine, q, true, true).await?;
     let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.clone()))?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
@@ -134,11 +134,11 @@ pub(super) async fn handle_statistics(
 }
 
 pub(super) async fn handle_post_points(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
-    let reader = open_zarr_reader(io, None, q, true, true).await?;
+    let reader = open_zarr_reader(engine, q, true, true).await?;
     let band_idx = match &reader.selection {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -160,12 +160,12 @@ pub(super) async fn handle_post_points(
 }
 
 pub(super) async fn handle_post_profile(
-    io: &Arc<cogzilla_tiler::deps::io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     raw_query: &str,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
-    let reader = open_zarr_reader(io, None, q, true, true).await?;
+    let reader = open_zarr_reader(engine, q, true, true).await?;
     let band_idx = match &reader.selection {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -185,7 +185,7 @@ pub(super) async fn handle_post_profile(
         &body,
     )?;
     let target = resolve_zarr_profile_target(
-        server_zarr_caches(), q.url(), &reader.asset.validator, &reader.asset.store,
+        &engine.tiler.zarr_caches, q.url(), &reader.asset.validator, &reader.asset.store,
         &reader.hierarchy, q.zp.group.as_deref(), &sel_var, Arc::clone(&reader.asset.geo),
         band_idx, &q.zp.sel, q.zp.bidx, q.zp.decode_times, q.zp.temporal_op.as_deref(),
         q.zp.trend_unit.as_deref(), q.zp.threshold_explicit, ds_m,
@@ -213,7 +213,7 @@ pub(super) async fn handle_post_feature(
         .map_err(|e| super::render::tiler_err_to_zarr_err(e.into()))?;
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
-    let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
+    let reader = open_zarr_reader(engine, q, true, false).await?;
     let (q_res, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
