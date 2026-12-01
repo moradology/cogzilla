@@ -234,6 +234,8 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
         ("blosc_blosclz_shuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)),
         ("blosc_blosclz_noshuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.NOSHUFFLE)),
         ("blosc_blosclz_bitshuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
+        ("blosc_zlib_shuffle", None, numcodecs.Blosc(cname="zlib", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)),
+        ("blosc_zlib_bitshuffle", None, numcodecs.Blosc(cname="zlib", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
         ("shuffle_zstd", [numcodecs.Shuffle(elementsize=4)], numcodecs.Zstd(level=3)),
         ("lz4", None, numcodecs.LZ4()),
         ("shuffle_zlib", [numcodecs.Shuffle(elementsize=4)], numcodecs.Zlib(level=5)),
@@ -284,6 +286,8 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
         ("blosc_blosclz_shuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="shuffle")),
         ("blosc_blosclz_noshuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="noshuffle")),
         ("blosc_blosclz_bitshuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="bitshuffle")),
+        ("blosc_zlib_shuffle", None, BloscCodec(cname="zlib", clevel=5, shuffle="shuffle")),
+        ("blosc_zlib_bitshuffle", None, BloscCodec(cname="zlib", clevel=5, shuffle="bitshuffle")),
         ("transpose_f_order", [TransposeCodec(order=(1, 0))], ZstdCodec(level=3)),
         ("zstd_crc32c", None, [ZstdCodec(level=3), zarr.codecs.Crc32cCodec()]),
     ]

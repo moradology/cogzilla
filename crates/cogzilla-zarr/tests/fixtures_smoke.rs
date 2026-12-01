@@ -283,7 +283,7 @@ async fn codec_matrix_decodes_to_reference() {
 
     let mut failures = Vec::new();
     // Array totals from gen_codecs in benches/generate_zarr_fixtures.py, including both references.
-    for (store_name, expected_arrays) in [("codecs_v2.zarr", 22), ("codecs_v3.zarr", 22)] {
+    for (store_name, expected_arrays) in [("codecs_v2.zarr", 24), ("codecs_v3.zarr", 24)] {
         let store = FsStore::new(dir.join(store_name));
         let hierarchy = match ZarrHierarchy::open(&store).await {
             Ok(hierarchy) => hierarchy,
