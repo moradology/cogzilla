@@ -484,7 +484,7 @@ pub enum SourceFreshness {
         revalidate_lock: tokio::sync::Mutex<()>,
     },
     /// Cloud object store (`s3://`, `gs://`, `az://`, `abfs(s)://`): cached without 5s TTL
-    /// thrashing (clearable via `/admin/clear-cache` or LRU eviction).
+    /// thrashing (clearable via `CogStore::clear_open_uris` or LRU eviction).
     Cloud,
 }
 
@@ -658,6 +658,66 @@ impl OpenedCog {
     #[inline]
     pub fn cached_wgs84_bounds(&self, compute: impl FnOnce() -> [f64; 4]) -> [f64; 4] {
         *self.wgs84_bounds.get_or_init(compute)
+    }
+
+    /// Compute the TIFF tile or strip indices covering pixel window `[x0..x1, y0..y1]` in IFD
+    /// `ifd_idx`.
+    ///
+    /// Coordinates are half-open (`x0..x1`, `y0..y1`) and clamped to the IFD dimensions; an
+    /// out-of-range `ifd_idx` or empty/inverted window returns an empty `Vec`. For planar TIFFs
+    /// (`PlanarConfig::Planar`), indices for every band plane (`0..samples_per_pixel`) are
+    /// returned in plane-major, then row-major order. The returned indices can be passed directly
+    /// (wrapped in `Some`) to `CogStore::get_blocks` or [`fetch_cog_blocks_with_store`].
+    pub fn block_indices_for_window(
+        &self,
+        ifd_idx: usize,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> Vec<u32> {
+        let Some(ifd) = self.index.ifds.get(ifd_idx) else {
+            return Vec::new();
+        };
+        if ifd.width == 0
+            || ifd.height == 0
+            || ifd.tile_width == 0
+            || ifd.tile_height == 0
+            || ifd.tiles_across == 0
+            || ifd.tiles_down == 0
+        {
+            return Vec::new();
+        }
+        let x_start = x0.min(ifd.width);
+        let x_end = x1.min(ifd.width);
+        let y_start = y0.min(ifd.height);
+        let y_end = y1.min(ifd.height);
+        if x_start >= x_end || y_start >= y_end {
+            return Vec::new();
+        }
+        let tx0 = (x_start / ifd.tile_width).min(ifd.tiles_across - 1);
+        let tx1 = ((x_end - 1) / ifd.tile_width).min(ifd.tiles_across - 1);
+        let ty0 = (y_start / ifd.tile_height).min(ifd.tiles_down - 1);
+        let ty1 = ((y_end - 1) / ifd.tile_height).min(ifd.tiles_down - 1);
+
+        let planes: u16 = match ifd.planar_config {
+            cogzilla_tiff::PlanarConfig::Chunky => 1,
+            cogzilla_tiff::PlanarConfig::Planar => ifd.samples_per_pixel,
+        };
+        let count = (planes as usize)
+            .saturating_mul((ty1 - ty0 + 1) as usize)
+            .saturating_mul((tx1 - tx0 + 1) as usize);
+        let mut out = Vec::with_capacity(count);
+        for band in 0..planes {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if let Ok(idx) = u32::try_from(ifd.tile_index(tx, ty, band)) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn with_validator(mut self, validator: Option<crate::backend::RemoteValidator>) -> Self {
@@ -1482,8 +1542,111 @@ impl ByteStore for CogStore {
     }
 }
 
+/// Default decoded block-cache capacity used by [`CogStoreBuilder::new`] (256 MiB).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const DEFAULT_BUILDER_CACHE_MB: usize = 256;
+
+/// Ergonomic builder for constructing a [`CogStore`] with named options.
+///
+/// Start via [`CogStore::builder()`] or [`CogStoreBuilder::new()`]. All options have sensible
+/// defaults:
+/// - `cache_mb`: `256` MiB decoded L1 block cache
+/// - `raw_cache_mb`: half of `cache_mb` (compressed L1 raw-block cache)
+/// - `disk_cache`: disabled (`None`)
+/// - `allowlist`: inherited from `COGZILLA_ALLOWED_URL_PREFIXES`
+/// - `range_coalescing`: enabled (`true`)
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
+pub struct CogStoreBuilder {
+    cache_bytes: usize,
+    raw_cache_bytes: Option<usize>,
+    disk_cache: Option<Arc<DiskBlockCache>>,
+    allowlist: Option<crate::allowlist::UrlAllowlist>,
+    range_coalescing: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl Default for CogStoreBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl CogStoreBuilder {
+    /// Start a new builder with default settings (256 MiB decoded cache, range coalescing on).
+    pub fn new() -> Self {
+        Self {
+            cache_bytes: DEFAULT_BUILDER_CACHE_MB * 1024 * 1024,
+            raw_cache_bytes: None,
+            disk_cache: None,
+            allowlist: None,
+            range_coalescing: true,
+        }
+    }
+
+    /// Set the decoded block cache budget in MiB.
+    pub fn cache_mb(mut self, mb: usize) -> Self {
+        self.cache_bytes = mb.saturating_mul(1024 * 1024);
+        self
+    }
+
+    /// Set the compressed raw-block cache budget in MiB.
+    ///
+    /// When omitted, defaults to half of the decoded block cache budget.
+    pub fn raw_cache_mb(mut self, mb: usize) -> Self {
+        self.raw_cache_bytes = Some(mb.saturating_mul(1024 * 1024));
+        self
+    }
+
+    /// Attach a persistent tier-2 compressed-block disk cache for remote sources.
+    pub fn disk_cache(mut self, disk_cache: Arc<DiskBlockCache>) -> Self {
+        self.disk_cache = Some(disk_cache);
+        self
+    }
+
+    /// Configure an explicit URL/path allowlist (also enforced on HTTP redirects).
+    pub fn allowlist(mut self, allowlist: crate::allowlist::UrlAllowlist) -> Self {
+        self.allowlist = Some(allowlist);
+        self
+    }
+
+    /// Enable or disable cross-request remote range coalescing (default: `true`).
+    pub fn range_coalescing(mut self, enabled: bool) -> Self {
+        self.range_coalescing = enabled;
+        self
+    }
+
+    /// Construct the [`CogStore`] with the configured options.
+    pub fn build(self) -> CogStore {
+        let mut store = CogStore::new(self.cache_bytes);
+        if let Some(raw_bytes) = self.raw_cache_bytes {
+            let raw_cache = Arc::new(crate::cache::RawBlockCache::new(raw_bytes));
+            store.cache = Arc::new(SingleflightBlockCache::new_with_peer(
+                self.cache_bytes,
+                Some(raw_cache.clone()),
+            ));
+            store.raw_cache = raw_cache;
+        }
+        if let Some(disk_cache) = self.disk_cache {
+            store = store.with_disk_cache(disk_cache);
+        }
+        if let Some(allowlist) = self.allowlist {
+            store = store.with_allowlist(allowlist);
+        }
+        if !self.range_coalescing {
+            store = store.without_range_coalescing();
+        }
+        store
+    }
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogStore {
+    /// Return a [`CogStoreBuilder`] for configuring a store with named options.
+    pub fn builder() -> CogStoreBuilder {
+        CogStoreBuilder::new()
+    }
     fn cached_or_open_source(&self, uri: &str) -> Result<CogSource, IoError> {
         if let Some(slot) = self.inner.datasets_by_uri.get(uri)
             && let OpenSlot::Ready { cog, .. } = &*slot
@@ -1691,7 +1854,7 @@ impl CogStore {
     }
 
     /// Run a heavy synchronous CPU closure on Tokio's blocking pool gated by `heavy_cpu_sem`
-    /// (`num_cpus` permits) so large blocks, `/cog/statistics`, and giant bbox crops never stall
+    /// (`num_cpus` permits) so large blocks, full-dataset statistics, and large bbox crops never stall
     /// Tokio's async I/O reactor threads or oversubscribe the blocking pool.
     pub async fn run_heavy_cpu<F, R>(&self, f: F) -> Result<R, IoError>
     where
@@ -1884,8 +2047,8 @@ impl CogStore {
     }
 
     /// Evict all cached `Ready` `OpenedCog` entries (leaving any `InFlight` opens intact) and
-    /// advance `invalidation_epoch`. Called by `POST /admin/clear-cache` so overwritten Cloud COGs
-    /// (`s3://`, `gs://`, `az://`) re-read fresh IFD headers on the next request.
+    /// advance `invalidation_epoch`. Useful when overwritten Cloud COGs (`s3://`, `gs://`, `az://`)
+    /// need to re-read fresh IFD headers on the next request.
     pub fn clear_open_uris(&self) {
         self.inner
             .datasets_by_uri
@@ -1984,7 +2147,7 @@ impl CogStore {
     }
 
     /// Validate freshness of any already-cached URIs in `uris` (without opening uncached ones).
-    /// Used before encoded tile-cache lookups so warm `--tile-cache-mb > 0` hits still detect
+    /// Useful before higher-level encoded tile-cache lookups so warm cache hits still detect
     /// overwritten/deleted local files and TTL-expired remote changes.
     pub async fn ensure_uris_fresh(&self, uris: &[String]) -> Result<(), IoError> {
         for uri in uris {
@@ -4983,5 +5146,103 @@ mod tests {
             }),
             DEFAULT_RANGE_GAP_KB * 1024
         );
+    }
+
+    #[test]
+    fn block_indices_for_window_covers_tiled_planar_and_stripped_layouts() {
+        let base_bytes = build_sparse_tiled_tiff(256, 8, 1);
+
+        // 1. Tiled chunky: 1000x800 with 256x256 tiles -> 4 across x 4 down.
+        let mut chunky_idx = parse_cog(&base_bytes).unwrap();
+        let mut ifd = chunky_idx.ifds[0].clone();
+        ifd.width = 1000;
+        ifd.height = 800;
+        ifd.tile_width = 256;
+        ifd.tile_height = 256;
+        ifd.tiles_across = 4;
+        ifd.tiles_down = 4;
+        ifd.planar_config = cogzilla_tiff::PlanarConfig::Chunky;
+        ifd.samples_per_pixel = 3;
+        ifd.is_stripped = false;
+        chunky_idx.ifds = Arc::from([ifd]);
+        let chunky = OpenedCog::from_index(1, "mem://chunky.tif", chunky_idx);
+
+        // Single interior tile (tx=1, ty=1 -> idx 5).
+        assert_eq!(chunky.block_indices_for_window(0, 256, 256, 512, 512), vec![5]);
+        // Straddling 2x2 tiles (tx=0..=1, ty=1..=2 -> row 1: 4, 5; row 2: 8, 9).
+        assert_eq!(
+            chunky.block_indices_for_window(0, 200, 300, 400, 600),
+            vec![4, 5, 8, 9]
+        );
+        // Window exceeding image bounds clamps cleanly to right/bottom edge.
+        assert_eq!(
+            chunky.block_indices_for_window(0, 900, 700, 5000, 5000),
+            vec![11, 15]
+        );
+        // Empty, inverted, out-of-bounds, and invalid IFD windows return empty.
+        assert!(chunky.block_indices_for_window(0, 100, 100, 100, 200).is_empty());
+        assert!(chunky.block_indices_for_window(0, 300, 100, 200, 200).is_empty());
+        assert!(chunky.block_indices_for_window(0, 1000, 0, 1200, 100).is_empty());
+        assert!(chunky.block_indices_for_window(99, 0, 0, 100, 100).is_empty());
+
+        // 2. Tiled planar: 512x512 with 256x256 tiles (2x2 = 4 per plane), 3 bands.
+        let mut planar_idx = parse_cog(&base_bytes).unwrap();
+        let mut ifd = planar_idx.ifds[0].clone();
+        ifd.width = 512;
+        ifd.height = 512;
+        ifd.tile_width = 256;
+        ifd.tile_height = 256;
+        ifd.tiles_across = 2;
+        ifd.tiles_down = 2;
+        ifd.planar_config = cogzilla_tiff::PlanarConfig::Planar;
+        ifd.samples_per_pixel = 3;
+        ifd.is_stripped = false;
+        planar_idx.ifds = Arc::from([ifd]);
+        let planar = OpenedCog::from_index(2, "mem://planar.tif", planar_idx);
+        // Bottom-right tile (tx=1, ty=1 -> xy=3) across 3 planes: 3, 7, 11.
+        assert_eq!(
+            planar.block_indices_for_window(0, 256, 256, 512, 512),
+            vec![3, 7, 11]
+        );
+
+        // 3. Stripped chunky: 500x100 with 32 rows per strip -> 1 across x 4 strips.
+        let mut stripped_idx = parse_cog(&base_bytes).unwrap();
+        let mut ifd = stripped_idx.ifds[0].clone();
+        ifd.width = 500;
+        ifd.height = 100;
+        ifd.tile_width = 500;
+        ifd.tile_height = 32;
+        ifd.tiles_across = 1;
+        ifd.tiles_down = 4;
+        ifd.planar_config = cogzilla_tiff::PlanarConfig::Chunky;
+        ifd.samples_per_pixel = 1;
+        ifd.is_stripped = true;
+        stripped_idx.ifds = Arc::from([ifd]);
+        let stripped = OpenedCog::from_index(3, "mem://stripped.tif", stripped_idx);
+        // Rows 30..70 touch strips 0 (0..32), 1 (32..64), and 2 (64..96).
+        assert_eq!(
+            stripped.block_indices_for_window(0, 10, 30, 200, 70),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn cog_store_builder_configures_caches_allowlist_and_coalescing() {
+        let allowlist = crate::allowlist::UrlAllowlist::new(
+            vec!["https://example.com/public/".to_string()],
+            false,
+        );
+        let store = CogStore::builder()
+            .cache_mb(32)
+            .raw_cache_mb(8)
+            .allowlist(allowlist)
+            .range_coalescing(false)
+            .build();
+
+        assert_eq!(store.cache.current_bytes(), 0);
+        assert_eq!(store.raw_cache.current_bytes(), 0);
+        assert!(store.disk_cache.is_none());
+        assert!(store.allowlist().check_url("https://example.com/public/a.tif").is_ok());
+        assert!(store.allowlist().check_url("https://evil.example/a.tif").is_err());
     }
 }

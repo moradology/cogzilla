@@ -1,16 +1,40 @@
 //! `wgpu`-based GPU compute acceleration for Cogzilla raster rendering and analytics.
 //!
-//! Provides a hardware-accelerated Metal / Vulkan / DX12 compute backend covering:
-//! - **Tile rendering & resampling** ([`coalesce`], [`batch`], [`resample`], [`colormap`]):
-//!   heterogeneous command-buffer micro-batching (`GpuCoalescer`) and 3D homogeneous tile
-//!   batching (`GpuTileBatcher`) across single-band colormaps, RGB/SAR/pansharpening,
-//!   band-math expressions ([`expr`]), DEM terrain derivatives, and SAR speckle filtering.
+//! `cogzilla-gpu` is the optional native hardware-acceleration crate backing Metal, Vulkan, and
+//! DX12 compute pipelines across the workspace. Callers that want automatic CPU fallback typically
+//! access it through higher-level crates (`cogzilla-tiler` / `cogzilla-server`), while direct
+//! library consumers can drive GPU compute pipelines explicitly via the types below.
+//!
+//! ## Core Types
+//!
+//! - [`GpuContext`] — shared `wgpu` device, queue, and [`GpuAdapterInfo`] created via
+//!   [`GpuContext::new`] (which blocks on adapter/device selection and honors `COGZILLA_GPU_INDEX`
+//!   unless overridden in [`GpuOptions`]).
+//! - [`GpuCoalescer`] — heterogeneous command-buffer micro-batcher that amortizes GPU submission
+//!   overhead across concurrent single-band, RGB/SAR/pansharpening, band-math ([`expr`]), DEM
+//!   terrain, and speckle-filtering jobs (complemented by [`GpuTileBatcher`] for homogeneous 3D
+//!   batches).
+//! - [`DispatchPolicy`] & [`PolicyOverride`] — startup-calibrated CPU-vs-GPU cost model that
+//!   decides whether a given [`DispatchRequest`] is faster on GPU or CPU, with process-wide
+//!   override via `COGZILLA_GPU_POLICY` (`auto` / `always` / `never`).
+//!
+//! ## Modules
+//!
+//! - **Tile rendering & resampling** ([`coalesce`], [`batch`], [`resample`], [`colormap`],
+//!   [`expr`]): micro-batched and 3D-batched resampling, colormaps, band-math expressions, DEM
+//!   derivatives, and SAR speckle filtering.
 //! - **Compositing & reductions** ([`mosaic`], [`stats`], [`weighted_stats`], [`temporal`]):
 //!   multi-scene mosaic compositing, 3-stage histogram/percentile statistics, polygon-weighted
 //!   zonal statistics, and temporal stack reductions.
-//! - **VRAM residency & dispatch policy** ([`context`], [`cache`], [`policy`], [`jpeg`]):
-//!   shared `wgpu` device/queue management, LRU GPU slab caches, CPU/GPU dispatch heuristics,
-//!   and fused VRAM-to-DCT JPEG encoding.
+//! - **VRAM residency & encoding** ([`context`], [`cache`], [`policy`], [`jpeg`]): shared device
+//!   lifecycle, LRU GPU slab caches, dispatch heuristics, and fused VRAM-to-DCT JPEG encoding.
+//!
+//! ## Feature Gates & Platform Support
+//!
+//! This crate has no optional Cargo features of its own — compiling `cogzilla-gpu` always enables
+//! the full `wgpu` Metal / Vulkan / DX12 compute backend (native targets only; not compiled for
+//! `wasm32`). Downstream workspace crates gate it behind their own `gpu` Cargo feature (disabled by
+//! default) so CPU-only and WebAssembly builds never pull in `wgpu` or GPU drivers.
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]

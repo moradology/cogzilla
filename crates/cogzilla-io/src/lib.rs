@@ -6,18 +6,26 @@
 //!
 //! ## Entry Points
 //!
-//! Most callers only need a small surface of this crate:
+//! Most library callers only need a small surface of this crate:
 //!
 //! - [`ByteStore`] — target-portable async range-read trait implemented by [`MemoryByteStore`]
 //!   everywhere, `FetchByteStore` on `wasm32`, and `CogStore` on native targets.
-//! - `CogStore` *(native `native-io` feature)* — high-level COG/object store with URI allowlist
-//!   enforcement, HTTP/S3/GCS/Azure + local `mmap` backends, adaptive AIMD concurrency limiting,
-//!   cross-request range coalescing, and L1/L2/disk caching.
+//! - [`MemoryByteStore`] — in-memory [`ByteStore`] for tests, embedded fixtures, and custom
+//!   pipelines.
+//! - `CogStore` & `CogStoreBuilder` *(native `native-io` feature)* — high-level COG/object store
+//!   constructed via `CogStore::builder()` with URI allowlist enforcement, HTTP/S3/GCS/Azure +
+//!   local `mmap` backends, adaptive AIMD concurrency limiting, cross-request range coalescing,
+//!   and L1/L2/disk caching.
+//! - [`OpenedCog`] — parsed COG handle holding the TIFF IFD index, cache validators, and
+//!   [`OpenedCog::block_indices_for_window`] for mapping a pixel window `[x0..x1, y0..y1]` to
+//!   TIFF tile/strip indices without manual tile-grid math.
+//! - [`UrlAllowlist`] — prefix-based SSRF/path allowlist enforced on opens and HTTP redirects
+//!   (from `COGZILLA_ALLOWED_URL_PREFIXES` or explicit prefixes via `CogStoreBuilder::allowlist`).
 //! - [`open_cog_with_store`] and [`fetch_cog_blocks_with_store`] — target-portable COG header
 //!   parsing and block fetching over any [`ByteStore`].
 //! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
 //!
-//! ## Runtime
+//! ## Runtime & Feature Gates
 //!
 //! With the default `native-io` feature enabled, async storage backends (`CogStore`, HTTP/S3/GCS/Azure
 //! clients, retry backoff, and `DiskBlockCache::get`) require an active Tokio runtime with the
@@ -30,7 +38,9 @@
 //! When using `DiskBlockCache`, call `DiskBlockCache::flush()` during graceful shutdown to drain
 //! all queued background `DiskBlockCache::put_async` writes to disk before process exit.
 //!
-//! # Example
+//! # Examples
+//!
+//! Reading ranges from an in-memory [`ByteStore`]:
 //!
 //! ```
 //! use cogzilla_io::{ByteStore, MemoryByteStore, strip_file_uri_prefix};
@@ -44,6 +54,33 @@
 //! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
 //! let resp = rt.block_on(store.get_range("mem://scene.tif", 4, 5)).unwrap();
 //! assert_eq!(&resp.bytes[..], b"hello");
+//! # }
+//! ```
+//!
+//! Configuring a native `CogStore` with `CogStoreBuilder`, an explicit [`UrlAllowlist`], and
+//! fetching blocks for a pixel window via [`OpenedCog::block_indices_for_window`]:
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+//! # async fn example() -> Result<(), cogzilla_io::IoError> {
+//! use cogzilla_io::{CogStore, UrlAllowlist};
+//!
+//! let allowlist = UrlAllowlist::new(vec!["https://example.com/cogs/".into()], false);
+//! let store = CogStore::builder()
+//!     .cache_mb(128)
+//!     .raw_cache_mb(64)
+//!     .allowlist(allowlist)
+//!     .range_coalescing(true)
+//!     .build();
+//!
+//! let cog = store.open_uri("https://example.com/cogs/scene.tif").await?;
+//! let indices: Vec<Option<u32>> = cog
+//!     .block_indices_for_window(0, 0, 0, 512, 512)
+//!     .into_iter()
+//!     .map(Some)
+//!     .collect();
+//! let _blocks = store.get_blocks(&cog, 0, &indices).await?;
+//! # Ok(())
 //! # }
 //! ```
 
@@ -120,7 +157,7 @@ pub use limiter::{AimdLimiter, AimdPermit};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use store::CogStore;
+pub use store::{CogStore, CogStoreBuilder};
 pub use store::{
     CoarseBlockSample, OpenedCog, fetch_cog_blocks_with_store, ifd_has_alpha_or_mask,
     open_cog_with_store, pick_strided_coords,
