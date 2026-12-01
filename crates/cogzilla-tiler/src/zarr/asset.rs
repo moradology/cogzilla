@@ -11,10 +11,7 @@ use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, IcechunkRef, SelectedVariable, ZarrCaps, ZarrGeo, ZarrGrid,
     read_chunk_window_with_slices_and_caps, select_variable,
 };
-use cogzilla_zonal::{
-    BandHistogram, BandStats, PolygonMask, StatCount, StatScalar, StatsOptions,
-    compute_f64_band_stats,
-};
+use cogzilla_zonal::{PolygonMask, StatsOptions, compute_f64_band_stats};
 use serde_json::{Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_gpu;
@@ -23,6 +20,7 @@ use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
+use crate::reader::json_to_band_stats;
 
 use super::cache::ZarrCaches;
 use super::grid::plan_zarr_rect_uv;
@@ -526,67 +524,6 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         values: vec![val],
         band_names: vec!["b1".into()],
     })
-}
-
-pub(super) fn json_to_band_stats(v: &Value) -> BandStats {
-    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
-    let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-    let hist = v
-        .get("histogram")
-        .and_then(|h| h.as_array())
-        .and_then(|arr| {
-            let counts: Vec<u64> = arr
-                .first()?
-                .as_array()?
-                .iter()
-                .map(|x| x.as_u64().unwrap_or(0))
-                .collect();
-            let edges: Vec<f64> = arr
-                .get(1)?
-                .as_array()?
-                .iter()
-                .filter_map(|x| x.as_f64())
-                .collect();
-            Some(BandHistogram::NumericInt(counts, edges))
-        })
-        .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()));
-
-    let mut percentiles = Vec::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            if let Some(rest) = k.strip_prefix("percentile_")
-                && let Ok(p) = rest.parse::<f64>()
-            {
-                percentiles.push((p, val.as_f64().map(StatScalar::F64)));
-            }
-        }
-    }
-
-    BandStats {
-        min: f("min").map(StatScalar::F64),
-        max: f("max").map(StatScalar::F64),
-        mean: f("mean"),
-        count: StatCount::Int(u("count")),
-        sum: f("sum").unwrap_or(0.0),
-        std: f("std"),
-        median: f("median").map(StatScalar::F64),
-        majority: f("majority").map(StatScalar::F64),
-        minority: f("minority").map(StatScalar::F64),
-        unique: StatCount::Int(u("unique")),
-        valid_percent: f("valid_percent").unwrap_or(0.0),
-        masked_pixels: StatCount::Int(u("masked_pixels")),
-        valid_pixels: StatCount::Int(u("valid_pixels")),
-        percentiles,
-        histogram: hist,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: v
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(String::from),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

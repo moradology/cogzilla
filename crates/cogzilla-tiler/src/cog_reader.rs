@@ -14,7 +14,6 @@ use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon, tile_bounds_3
 use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
 use crate::bbox::{render_crs_bbox_style_with_ortho, render_crs_bbox_style_with_ortho_and_path};
 use crate::block_store::CogBlockStore;
@@ -29,7 +28,7 @@ use crate::plan::{
     VectorExtractMode,
 };
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
-use crate::reader::DatasetReader;
+use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
 use crate::vector::{
     ContourExtractSpec as VectorContourSpec, VectorExtractMode as VecMode, expanded_corner_bbox,
@@ -606,68 +605,6 @@ pub(crate) fn raw_f32_bytes_to_contiguous_slab(
         }
     };
     Ok((slab, mask))
-}
-
-pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
-    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
-    let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-    let hist = v
-        .get("histogram")
-        .and_then(|h| h.as_array())
-        .and_then(|arr| {
-            let counts: Vec<u64> = arr
-                .first()?
-                .as_array()?
-                .iter()
-                .map(|x| x.as_u64().unwrap_or(0))
-                .collect();
-            let edges: Vec<f64> = arr
-                .get(1)?
-                .as_array()?
-                .iter()
-                .filter_map(|x| x.as_f64())
-                .collect();
-            Some(BandHistogram::NumericInt(counts, edges))
-        })
-        .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()));
-
-    let mut percentiles = Vec::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            if let Some(rest) = k.strip_prefix("percentile_")
-                && let Ok(p) = rest.parse::<f64>()
-            {
-                percentiles.push((p, val.as_f64().map(StatScalar::F64)));
-            }
-        }
-    }
-    percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    BandStats {
-        min: f("min").map(StatScalar::F64),
-        max: f("max").map(StatScalar::F64),
-        mean: f("mean"),
-        count: StatCount::Int(u("count")),
-        sum: f("sum").unwrap_or(0.0),
-        std: f("std"),
-        median: f("median").map(StatScalar::F64),
-        majority: f("majority").map(StatScalar::F64),
-        minority: f("minority").map(StatScalar::F64),
-        unique: StatCount::Int(u("unique")),
-        valid_percent: f("valid_percent").unwrap_or(0.0),
-        masked_pixels: StatCount::Int(u("masked_pixels")),
-        valid_pixels: StatCount::Int(u("valid_pixels")),
-        percentiles,
-        histogram: hist,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: v
-            .get("description")
-            .and_then(|d| d.as_str())
-            .map(String::from),
-    }
 }
 
 /// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`], passing all `H * W` pixels
@@ -1357,6 +1294,9 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let opts = opts.clone();
         async move {
+            let cog = ctx
+                .store
+                .with_nodata(&cog, opts.nodata_override.map(f64::from));
             let json = compute_statistics_with_options_and_ortho(
                 &ctx,
                 &cog,
@@ -1921,5 +1861,157 @@ mod tests {
         // Ungeoreferenced COG -> crs is None
         let r_none = make_reader(2004, false, GeoKeys::default());
         assert_eq!(r_none.info().crs, None);
+    }
+
+    #[tokio::test]
+    async fn statistics_categorical_preserves_categories_and_histogram() {
+        let w = 4u32;
+        let h = 4u32;
+        // 4x4 uint8 raster with categories: 1 (x6), 2 (x6), 3 (x4)
+        let data: Vec<u8> = vec![
+            1, 1, 1, 1, //
+            1, 1, 2, 2, //
+            2, 2, 2, 2, //
+            3, 3, 3, 3, //
+        ];
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: false,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            epsg: 4326,
+        };
+        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&data)).to_vec();
+        let store = MemoryByteStore::new();
+        store.insert("mem://cat.tif", bytes);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://cat.tif").await.unwrap();
+
+        let mut opts = DatasetStatsOpts::default();
+        opts.stats.categorical = true;
+
+        let stats = reader.statistics(&opts).await.unwrap();
+        let b1 = stats.bands.get("b1").expect("b1 stats present");
+
+        let cats = b1
+            .categories
+            .as_ref()
+            .expect("categories must be preserved when categorical=true");
+        assert_eq!(cats.get("1").and_then(|v| v.as_u64()), Some(6));
+        assert_eq!(cats.get("2").and_then(|v| v.as_u64()), Some(6));
+        assert_eq!(cats.get("3").and_then(|v| v.as_u64()), Some(4));
+        assert!(
+            matches!(b1.histogram, cogzilla_zonal::BandHistogram::Categorical(_)),
+            "expected categorical histogram, got {:?}",
+            b1.histogram
+        );
+
+        // Verify parity with direct JSON statistics output (GET /cog/statistics?categorical=true).
+        let direct_json = compute_statistics_with_options_and_ortho(
+            &reader.ctx,
+            &reader.cog,
+            opts.max_size,
+            None,
+            opts.unscale,
+            None,
+            &opts.stats,
+            &opts.ortho,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            b1.to_json().get("categories"),
+            direct_json["b1"].get("categories")
+        );
+        assert_eq!(
+            b1.to_json().get("histogram"),
+            direct_json["b1"].get("histogram")
+        );
+    }
+
+    #[tokio::test]
+    async fn statistics_nodata_override_replaces_declared_file_nodata() {
+        let w = 4u32;
+        let h = 4u32;
+        // File declares nodata = -9999.0.
+        // Pixels: 4x (-9999.0), 4x (0.0), 4x (10.0), 4x (20.0).
+        let vals: [f32; 16] = [
+            -9999.0, -9999.0, -9999.0, -9999.0, //
+            0.0, 0.0, 0.0, 0.0, //
+            10.0, 10.0, 10.0, 10.0, //
+            20.0, 20.0, 20.0, 20.0, //
+        ];
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: Some("-9999"),
+            bbox: [0.0, 0.0, 4.0, 4.0],
+            epsg: 4326,
+        };
+        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let store = MemoryByteStore::new();
+        store.insert("mem://nd_override.tif", bytes);
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let reader = CogReader::open(ctx, "mem://nd_override.tif").await.unwrap();
+
+        // Without override: -9999.0 is masked (4 masked, 12 valid: 0, 10, 20).
+        let base = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .unwrap();
+        let base_json = base.bands["b1"].to_json();
+        assert_eq!(base_json["valid_pixels"].as_u64(), Some(12));
+        assert_eq!(base_json["masked_pixels"].as_u64(), Some(4));
+        assert_eq!(base_json["min"].as_f64(), Some(0.0));
+
+        // With nodata_override = Some(0.0): 0.0 replaces -9999.0 as nodata
+        // (matching GET /cog/statistics?nodata=0 via with_nodata).
+        // So 0.0 is masked (4 masked) and -9999.0 is valid (12 valid, min == -9999.0).
+        let opts = DatasetStatsOpts {
+            nodata_override: Some(0.0),
+            ..Default::default()
+        };
+        let overridden = reader.statistics(&opts).await.unwrap();
+        let ov_json = overridden.bands["b1"].to_json();
+        assert_eq!(ov_json["valid_pixels"].as_u64(), Some(12));
+        assert_eq!(ov_json["masked_pixels"].as_u64(), Some(4));
+        assert_eq!(ov_json["min"].as_f64(), Some(-9999.0));
+        assert_eq!(ov_json["max"].as_f64(), Some(20.0));
+
+        // Exact parity with server path (`with_nodata` + `compute_statistics_with_options_and_ortho`).
+        let server_cog = reader.ctx.store.with_nodata(&reader.cog, Some(0.0));
+        let server_json = compute_statistics_with_options_and_ortho(
+            &reader.ctx,
+            &server_cog,
+            opts.max_size,
+            None,
+            opts.unscale,
+            None,
+            &opts.stats,
+            &opts.ortho,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ov_json["valid_pixels"], server_json["b1"]["valid_pixels"]);
+        assert_eq!(ov_json["masked_pixels"], server_json["b1"]["masked_pixels"]);
+        assert_eq!(ov_json["min"], server_json["b1"]["min"]);
+        assert_eq!(ov_json["max"], server_json["b1"]["max"]);
+        assert_eq!(ov_json["sum"], server_json["b1"]["sum"]);
     }
 }

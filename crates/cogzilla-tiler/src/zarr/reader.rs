@@ -23,15 +23,13 @@ use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
 };
-use crate::reader::DatasetReader;
+use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::vector::{
     ContourExtractSpec as VecContourSpec, VectorExtractMode as VecExtractMode,
     extract_vector_geojson, extract_vector_mvt,
 };
 
-use super::asset::{
-    OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed, json_to_band_stats,
-};
+use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
 use super::cache::ZarrCaches;
 use super::grid_coords::build_zarr_rect_coords;
 use super::grid_plan::{wgs84_bounds_for_geo, zoom_range_for_zarr_geo};
