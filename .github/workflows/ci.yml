@@ -268,6 +268,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
+      - name: Run differential oracle library unit tests
+        run: uv run --no-project --python 3.12 --with numpy --with pillow --with rasterio --with httpx python -m unittest -v benches/test_oracle_lib.py
       - name: Build cogzilla-py wheel and run pytest
         run: |
           uv venv --python 3.12 .venv

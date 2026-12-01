@@ -149,7 +149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_fams = ",".join(k for k, v in FAMILIES.items() if v["default"])
     parser.add_argument(
         "--families",
-        default=default_fams,
+        default=None,
         help=f"Comma-separated route families to test (available: {','.join(FAMILIES)}; default: {default_fams})",
     )
     parser.add_argument(
@@ -220,18 +220,12 @@ def ensure_dtype_fixtures() -> dict[str, tuple[str, str]]:
     return paths
 
 
-def main(argv: list[str] | None = None):
-    args = parse_args(argv)
-    if args.list_families:
-        print(f"{'family':12s} | {'prefix':12s} | {'default':7s} | {'reference_pkg'}")
-        print("-" * 60)
-        for name, spec in FAMILIES.items():
-            needs = spec["needs"] or "titiler.core"
-            avail = importlib.util.find_spec(str(needs)) is not None
-            print(f"{name:12s} | {str(spec['prefix']):12s} | {str(spec['default']):7s} | {needs} (installed={avail})")
-        return
-
-    requested_families = [f.strip() for f in args.families.split(",") if f.strip()]
+def resolve_families(families_arg: str | None) -> set[str]:
+    """Validate requested route families and verify required TiTiler reference packages."""
+    default_fams = ",".join(k for k, v in FAMILIES.items() if v["default"])
+    explicit_request = families_arg is not None
+    raw_families = families_arg if explicit_request else default_fams
+    requested_families = [f.strip() for f in raw_families.split(",") if f.strip()]
     if not requested_families:
         raise SystemExit("No route families requested (--families was empty)")
     unknown = [f for f in requested_families if f not in FAMILIES]
@@ -242,8 +236,6 @@ def main(argv: list[str] | None = None):
             "Family 'searches' requires PostgreSQL/pgSTAC; run benches/pgstac_diff_oracle.py instead"
         )
 
-    default_fams = ",".join(k for k, v in FAMILIES.items() if v["default"])
-    explicit_request = args.families != default_fams
     active_families: set[str] = set()
     for fam in requested_families:
         needs = FAMILIES[fam]["needs"]
@@ -257,6 +249,21 @@ def main(argv: list[str] | None = None):
         active_families.add(fam)
     if not active_families:
         raise SystemExit("No active route families left to test after dependency checks")
+    return active_families
+
+
+def main(argv: list[str] | None = None):
+    args = parse_args(argv)
+    if args.list_families:
+        print(f"{'family':12s} | {'prefix':12s} | {'default':7s} | {'reference_pkg'}")
+        print("-" * 60)
+        for name, spec in FAMILIES.items():
+            needs = spec["needs"] or "titiler.core"
+            avail = importlib.util.find_spec(str(needs)) is not None
+            print(f"{name:12s} | {str(spec['prefix']):12s} | {str(spec['default']):7s} | {needs} (installed={avail})")
+        return
+
+    active_families = resolve_families(args.families)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     if not COGZILLA_BIN.exists():
@@ -921,7 +928,7 @@ def main(argv: list[str] | None = None):
                             ok = im_cw.mode == "L" and im_tt.mode == "L"
                         parity = f"mode cw={im_cw.mode} vs tt={im_tt.mode}"
                     else:
-                        ok, parity = True, "ok"
+                        ok, parity = False, f"FAIL unknown kind {kind!r}"
 
                 tag = "PASS" if ok else "FAIL"
                 if not ok:
