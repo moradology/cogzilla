@@ -1320,7 +1320,7 @@ pub fn open_catalog(
         if let Ok(mosaic) = MosaicJsonCatalog::from_json_str(text) {
             Arc::new(mosaic)
         } else {
-            load_catalog_json_str(text).map_err(PyValueError::new_err)?
+            load_catalog_json_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?
         }
     };
 

@@ -839,8 +839,7 @@ pub async fn query_mosaic_point_assets(
 pub fn validate_mosaicjson_bytes(body: &[u8]) -> Result<Value, TilerError> {
     let text = std::str::from_utf8(body)
         .map_err(|e| TilerError::BadRequest(format!("invalid UTF-8 body: {e}")))?;
-    let mj = cogzilla_catalog::MosaicJsonCatalog::from_json_str(text)
-        .map_err(TilerError::BadRequest)?;
+    let mj = cogzilla_catalog::MosaicJsonCatalog::from_json_str(text)?;
     Ok(mj.raw_json)
 }
 

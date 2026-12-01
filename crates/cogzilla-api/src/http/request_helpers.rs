@@ -150,8 +150,7 @@ pub(super) async fn load_mosaicjson(
     };
     let content_hash = fnv1a64(json_bytes);
     let entry_bytes = (json_bytes.len().saturating_add(uri.len()).max(1)) as u64;
-    let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
-        .map_err(EngineError::BadRequest)?;
+    let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))?;
     cat.validate_for_parent_uri(uri).map_err(|e| match e {
         cogzilla_tiler::deps::catalog::CatalogError::Io(io) => EngineError::Io(io),
         other => EngineError::BadRequest(other.to_string()),

@@ -136,8 +136,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .datetime
             .as_deref()
             .map(DatetimeRange::parse)
-            .transpose()
-            .map_err(CatalogError::BadRequest)?;
+            .transpose()?;
         self.query_scenes_wgs84_with_opts_and_range(wgs84_bbox, grid, q, dt_range)
             .await
     }
@@ -663,8 +662,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             &mut col_map,
             n_rows,
             wanted_assets,
-        )
-        .map_err(CatalogError::BadRequest)?;
+        )?;
 
         let mut out = Vec::new();
         for row in 0..n_rows {
