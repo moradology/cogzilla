@@ -26,13 +26,15 @@ import argparse
 import gzip
 import hashlib
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import dsn_from_env
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "benches" / "fixtures" / "pgstac"
@@ -41,18 +43,6 @@ DEFAULT_API = "https://earth-search.aws.element84.com/v1"
 DEFAULT_COLLECTION = "sentinel-2-l2a"
 DEFAULT_BBOX = "5.0,43.5,12.0,48.0"
 DEFAULT_DATETIME = "2024-01-01T00:00:00Z/2024-12-31T23:59:59Z"
-
-
-def dsn_from_env() -> str:
-    if os.environ.get("DATABASE_URL"):
-        return os.environ["DATABASE_URL"]
-    # Escaped so a "/" or "@" in either does not break the URL.
-    user = quote(os.environ.get("PGUSER", "username"), safe="")
-    password = quote(os.environ.get("PGPASSWORD", "password"), safe="")
-    host = os.environ.get("PGHOST", "127.0.0.1")
-    port = os.environ.get("PGPORT", os.environ.get("PGSTAC_PORT", "5439"))
-    db = os.environ.get("PGDATABASE", "postgis")
-    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
 
 def normalize_api(api: str) -> str:

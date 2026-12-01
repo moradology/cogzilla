@@ -26,6 +26,9 @@ import httpx
 import numpy as np
 import rasterio
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import wait_ready
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_FIXTURE = REPO_ROOT / "benches" / "fixtures" / "satellite_utm10n_rgb_zstd_p3.tif"
@@ -72,19 +75,6 @@ def build_geometries(fixture: Path) -> list[tuple[str, dict]]:
     return [("1M", big_1m), ("circle", circle_10k), ("small", small_quad), ("fc1000", fc_1000)]
 
 
-def wait_ready(client: httpx.Client, base_url: str, timeout_s: float = 10.0) -> None:
-    deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        try:
-            r = client.get(f"{base_url}/healthz", timeout=1.0)
-            if r.status_code == 200:
-                return
-        except Exception:
-            pass
-        time.sleep(0.1)
-    raise RuntimeError(f"server at {base_url} did not become ready within {timeout_s}s")
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Benchmark POST /cog/statistics zonal performance.")
     ap.add_argument("--url", default=None, help="Existing server base URL (spawns release binary if omitted)")
@@ -116,7 +106,7 @@ def main() -> int:
                 env=os.environ.copy(),
             )
         client = httpx.Client(timeout=30.0)
-        wait_ready(client, base_url)
+        wait_ready(f"{base_url}/healthz", timeout_s=10.0, client=client)
         endpoint = f"{base_url}/cog/statistics?url={fixture}&bidx=1&max_size=0&coord_crs=EPSG:32610"
 
         medians: dict[str, float] = {}

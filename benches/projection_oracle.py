@@ -22,7 +22,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 import httpx
@@ -31,6 +30,9 @@ import rasterio
 from rasterio.crs import CRS
 from rasterio.transform import from_origin
 from rasterio.warp import transform
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from oracle_lib import wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "target" / "release" / "cogzilla-server"
@@ -163,18 +165,13 @@ def main() -> int:
     )
     base = f"http://127.0.0.1:{PORT}"
     client = httpx.Client(timeout=30)
-    for _ in range(50):
-        try:
-            if client.get(f"{base}/healthz").status_code == 200:
-                break
-        except httpx.HTTPError:
-            time.sleep(0.1)
 
     rng = np.random.default_rng(7)
     wrong = 0
     server_errors = 0
     print(f"{'CRS':44s} {'result':9s} detail")
     try:
+        wait_ready(f"{base}/healthz", timeout_s=5.0, client=client)
         for i, (label, crs_def, lon, lat, res) in enumerate(CASES):
             path = tmp / f"case_{i:02d}.tif"
             try:

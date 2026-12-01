@@ -28,7 +28,6 @@ Exits non-zero when any check fails.
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import math
 import os
@@ -39,17 +38,15 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-import xml.etree.ElementTree as ET
-
 import httpx
 import psycopg
 import mercantile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oracle_lib import (
-    DEFAULT_VOLATILE_KEYS as VOLATILE,
     compare_response,
     compare_wmts_xml,
+    dsn_from_env,
     first_json_diff as first_diff,
     normalize_json as normalize,
     same_place,
@@ -66,18 +63,6 @@ COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
 PORT_COGZILLA = 18823
 TITILER = f"http://127.0.0.1:{os.environ.get('TITILER_PGSTAC_PORT', '18821')}"
 COGZILLA = f"http://127.0.0.1:{PORT_COGZILLA}"
-
-
-def dsn_from_env() -> str:
-    if os.environ.get("DATABASE_URL"):
-        return os.environ["DATABASE_URL"]
-    # A name or a password may hold `/` or `@`, which a URL would read as its own.
-    user = quote(os.environ.get("PGUSER", "username"), safe="")
-    password = quote(os.environ.get("PGPASSWORD", "password"), safe="")
-    host = os.environ.get("PGHOST", "127.0.0.1")
-    port = os.environ.get("PGPORT", os.environ.get("PGSTAC_PORT", "5439"))
-    db = os.environ.get("PGDATABASE", "postgis")
-    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
 
 class Oracle:
