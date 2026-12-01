@@ -64,13 +64,14 @@ impl ZarrQuery {
     }
 
     pub(super) fn validate_resample(&self) -> Result<(), ZarrError> {
-        if let Some(err) = self.common.errors.iter().find(|e| {
-            e.starts_with("invalid resample=")
-                || e.starts_with("invalid resampling=")
-                || e.starts_with("invalid reproject=")
-        }) {
+        if let Some(err) = self
+            .common
+            .errors
+            .iter()
+            .find(|e| e.is_invalid_param_in(&["resample", "resampling", "reproject"]))
+        {
             return Err(ZarrError::InvalidSelection {
-                detail: err.clone(),
+                detail: err.message.clone(),
             });
         }
         Ok(())
@@ -144,7 +145,19 @@ impl ZarrQuery {
 pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
     q.validate_resample()?;
     let c = &q.common;
-    let tiff_error = c.errors.iter().find(|e| e.starts_with("invalid tiff_")).map(String::as_str);
+    let tiff_error = c
+        .errors
+        .iter()
+        .find(|e| {
+            e.is_invalid_param_in(&[
+                "tiff_compression",
+                "tiff_predictor",
+                "tiff_tile_size",
+                "tiff_tiled",
+                "tiff_overviews",
+            ])
+        })
+        .map(|e| e.message.as_str());
     build_zarr_render_spec(ZarrRenderSpecParams {
         buffer: c.buffer,
         algorithm: c.algorithm.as_deref(),
@@ -194,14 +207,9 @@ pub(super) fn parse_output_format(
     ext: Option<&str>,
     q: &ZarrQuery,
 ) -> Result<(OutputFormat, &'static str), ZarrError> {
-    if let Some(err) = q
-        .common
-        .errors
-        .iter()
-        .find(|e| e.starts_with("invalid quality="))
-    {
+    if let Some(err) = q.common.errors.iter().find(|e| e.is_invalid_param("quality")) {
         return Err(ZarrError::InvalidSelection {
-            detail: err.clone(),
+            detail: err.message.clone(),
         });
     }
     let raw_ext = ext
@@ -293,4 +301,54 @@ pub(super) async fn resolve_temporal_axis_and_slices(
         store, hierarchy, group, sel_var, &q.zp.sel, q.zp.decode_times, require_numeric_time,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::query::{QueryParseError, parse_query};
+
+    fn zarr_query_with_error(err: QueryParseError) -> ZarrQuery {
+        let mut common = parse_query(None);
+        common.errors.push(err);
+        ZarrQuery::from_parts(common, ZarrParams::default())
+    }
+
+    #[test]
+    fn zarr_query_error_routing_is_message_invariant() {
+        let q_resample = zarr_query_with_error(QueryParseError::invalid_value(
+            "resampling",
+            "reworded resample diagnostic",
+        ));
+        assert!(matches!(
+            q_resample.validate_resample(),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "reworded resample diagnostic"
+        ));
+
+        let q_quality = zarr_query_with_error(QueryParseError::invalid_value(
+            "quality",
+            "reworded quality diagnostic",
+        ));
+        assert!(matches!(
+            parse_output_format(Some("webp"), &q_quality),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "reworded quality diagnostic"
+        ));
+
+        let q_tiff = zarr_query_with_error(QueryParseError::invalid_value(
+            "tiff_compression",
+            "reworded tiff diagnostic",
+        ));
+        assert!(matches!(
+            zarr_render_spec_from_query(&q_tiff),
+            Err(ZarrError::InvalidSelection { detail }) if detail == "reworded tiff diagnostic"
+        ));
+
+        // Unrelated error mentioning "invalid quality=" in prose must not trip quality check.
+        let q_red_herring = zarr_query_with_error(QueryParseError::invalid_value(
+            "nodata",
+            "invalid quality=999 invalid resample=bogus invalid tiff_tiled=nope",
+        ));
+        assert!(q_red_herring.validate_resample().is_ok());
+        assert!(parse_output_format(Some("png"), &q_red_herring).is_ok());
+    }
 }

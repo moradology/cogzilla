@@ -248,7 +248,11 @@
             "tiff_tile_size=100", "tiff_tile_size=8", "tiff_tile_size=8192", "tiff_overviews=nope",
         ] {
             let bad = parse_query(Some(bad_qs));
-            assert!(bad.errors.iter().any(|e| e.starts_with("invalid tiff_")), "expected invalid tiff_* error for {bad_qs}, got {:?}", bad.errors);
+            assert!(
+                bad.errors.iter().any(|e| e.is_invalid_value() && e.param_name().is_some_and(|p| p.starts_with("tiff_"))),
+                "expected invalid tiff_* error for {bad_qs}, got {:?}",
+                bad.errors
+            );
         }
     }
 

@@ -19,6 +19,8 @@ use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png,
 use crate::http::ogc::{build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
+#[cfg(feature = "pgstac")]
+use crate::http::query::QueryErrorKind;
 use crate::http::request_helpers::{plain_resp, resolve_custom_lut, web_mercator_buffered_3857_bbox};
 use crate::http::responses::{attach_tile_geo_headers, json_error_resp, to_http_response, to_http_response_cached};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
@@ -508,7 +510,7 @@ where
         pgstac::ItemRoute::Done(resp) => PgStacItemOutcome::Done(pgstac_cacheable(resp, method)),
         pgstac::ItemRoute::Stac(item, extent) => {
             pq.keys.retain(|k| k != "pixel_selection" && !pgstac::item_passes_over(method, rest, k));
-            pq.errors.retain(|e| !e.starts_with("unsupported pixel_selection") && !pgstac::item_passes_over_error(method, rest, e));
+            pq.errors.retain(|e| e.kind != QueryErrorKind::UnsupportedPixelSelection && !pgstac::item_passes_over_error(method, rest, e));
             if pgstac::item_passes_over(method, rest, "algorithm") {
                 (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
             }
@@ -549,25 +551,20 @@ where
 }
 
 fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool) -> Option<Resp> {
-    if let Err(msg) = validate_query(segs, pq) {
+    if let Err(err) = validate_query(segs, pq) {
         if !is_pgstac_item {
-            let param = msg
-                .strip_prefix("invalid query parameter '")
-                .or_else(|| msg.strip_prefix("invalid parameter '"))
-                .and_then(|s| s.split('\'').next())
-                .or_else(|| msg.starts_with("algorithm '").then_some("algorithm"));
-            let loc = match param {
+            let loc = match err.param_name() {
                 Some(name) => serde_json::json!(["query", name]),
                 None => serde_json::json!(["query"]),
             };
-            let body = serde_json::json!({ "detail": [{ "type": "value_error", "loc": loc, "msg": msg }] }).to_string();
+            let body = serde_json::json!({ "detail": [{ "type": "value_error", "loc": loc, "msg": err.message }] }).to_string();
             return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body), "application/json"));
         }
-        if !(segs.get(1) == Some(&"point") && msg.contains("'expression'")) {
+        if !(segs.get(1) == Some(&"point") && err.param_name() == Some("expression")) {
             #[cfg(feature = "pgstac")]
-            return Some(pgstac::bad_request(msg));
+            return Some(pgstac::bad_request(err.message));
             #[cfg(not(feature = "pgstac"))]
-            return Some(json_error_resp(StatusCode::BAD_REQUEST, &msg));
+            return Some(json_error_resp(StatusCode::BAD_REQUEST, &err.message));
         }
     }
 
@@ -841,5 +838,56 @@ mod tests {
         let resp_open = admin_clear_cache_response(&engine, &HeaderMap::new(), None);
         assert_eq!(resp_open.status(), StatusCode::OK);
         assert!(engine.stac_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn validate_request_query_preserves_status_and_loc_across_message_rewording() {
+        use crate::http::query::{QueryErrorKind, QueryParseError};
+        use http_body_util::BodyExt;
+
+        let mut pq = query::parse_query(None);
+        pq.errors.push(QueryParseError::invalid_value(
+            "width",
+            "completely reworded diagnostic without any prefix",
+        ));
+        let resp = validate_request_query(&["cog", "preview.png"], &pq, false).unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["detail"][0]["loc"], serde_json::json!(["query", "width"]));
+        assert_eq!(
+            body["detail"][0]["msg"],
+            serde_json::json!("completely reworded diagnostic without any prefix")
+        );
+
+        // Unattributed errors (e.g. minzoom > maxzoom or unknown TMS) keep loc=["query"].
+        let mut pq_range = query::parse_query(None);
+        pq_range.errors.push(QueryParseError::unattributed(
+            QueryErrorKind::InvalidRange,
+            "reworded range failure",
+        ));
+        let resp_range = validate_request_query(&["cog", "WebMercatorQuad", "tilejson.json"], &pq_range, false).unwrap();
+        assert_eq!(resp_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes_range = resp_range.into_body().collect().await.unwrap().to_bytes();
+        let body_range: serde_json::Value = serde_json::from_slice(&bytes_range).unwrap();
+        assert_eq!(body_range["detail"][0]["loc"], serde_json::json!(["query"]));
+
+        // pgSTAC item point route skips expression parameter errors regardless of message wording.
+        let mut pq_expr = query::parse_query(None);
+        pq_expr.errors.push(QueryParseError::with_kind(
+            "expression",
+            QueryErrorKind::UnsupportedParam,
+            "reworded without the word in quotes",
+        ));
+        assert!(validate_request_query(&["stac", "point", "0,0"], &pq_expr, true).is_none());
+
+        // Non-expression errors on pgSTAC item point route still return 400 Bad Request.
+        let mut pq_other = query::parse_query(None);
+        pq_other.errors.push(QueryParseError::invalid_value(
+            "nodata",
+            "contains 'expression' as a red herring",
+        ));
+        let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, true).unwrap();
+        assert_eq!(resp_other.status(), StatusCode::BAD_REQUEST);
     }
 }

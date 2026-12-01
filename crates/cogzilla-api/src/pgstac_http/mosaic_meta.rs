@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::api::parsing::QueryParseError;
 use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
 use super::search_meta::{
     bounding_box, encoded_query, info_links, is_doc_negotiation_param, quote_plus, render_wmts_xml,
@@ -326,7 +327,7 @@ pub fn validate_mosaic_query_raw(
     has_percentile_rescale: bool,
     buffer: f32,
     unscale: bool,
-    first_non_own_error: Option<&str>,
+    first_non_own_error: Option<&QueryParseError>,
     pairs: &[(String, String)],
     max_assets_per_item: usize,
     is_valid_colormap: impl Fn(&str) -> bool,
@@ -494,7 +495,7 @@ pub fn validate_item_path_errors(
     is_post: bool,
     rest: &[&str],
     pairs: &[(String, String)],
-    pq_errors: &[String],
+    pq_errors: &[QueryParseError],
     is_known_tms: impl Fn(&str) -> bool,
     parse_y_ext: impl Fn(&str) -> Option<(u32, Option<&str>)>,
     decode_seg: impl Fn(&str) -> String,
@@ -522,9 +523,8 @@ pub fn validate_item_path_errors(
     };
     of_path.or_else(|| {
         pq_errors.iter().find_map(|e| {
-            let parsed = super::query_params::SharedParseError::parse(e);
-            let name = parsed
-                .parameter()
+            let name = e
+                .param_name()
                 .filter(|name| super::item_meta::item_route_reads(is_post, rest, name))?;
             if matches!(name, "max_size" | "width" | "height") {
                 let unread = pairs
@@ -539,7 +539,8 @@ pub fn validate_item_path_errors(
                 };
                 return unread.then(|| ParamError::invalid("query", static_name, "Input should be a valid value"));
             }
-            parsed.is_invalid_value().then(|| parsed.into_param_error(e))
+            e.is_invalid_value()
+                .then(|| super::query_params::classify_parse_error(e))
         })
     })
 }
@@ -596,5 +597,27 @@ mod tests {
             resolve_asset_hrefs(&remote_ok, ["visual"]).unwrap(),
             vec!["https://cdn.example/ok.tif"]
         );
+    }
+
+    #[test]
+    fn validate_item_path_errors_is_message_invariant() {
+        let errs = vec![QueryParseError::invalid_value(
+            "dst_crs",
+            "completely reworded crs error without prefix",
+        )];
+        let err = validate_item_path_errors(
+            false,
+            &["bbox", "0,0,1,1.png"],
+            &[("dst_crs".into(), "bogus".into())],
+            &errs,
+            |_| true,
+            |_| None,
+            |s| s.to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            err,
+            ParamError::Invalid { loc: "query", name: "dst_crs", ref msg } if msg.contains("CRS")
+        ));
     }
 }

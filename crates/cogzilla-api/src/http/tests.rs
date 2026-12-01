@@ -276,9 +276,13 @@ fn pixel_selection_names_keep_their_aliases_and_any_case() {
     for name in ["sum", "", "stddev", "last", "p0", "p100", "percentile_0", "percentile_100", "p-5"] {
         assert_eq!(parse_pixel_selection(name), None, "{name}");
     }
+    let ps_errors = parse_query(Some("pixel_selection=sum")).errors;
+    assert_eq!(ps_errors.len(), 1);
+    assert_eq!(ps_errors[0].param_name(), Some("pixel_selection"));
+    assert_eq!(ps_errors[0].kind, crate::http::query::QueryErrorKind::UnsupportedPixelSelection);
     assert_eq!(
-        parse_query(Some("pixel_selection=sum")).errors,
-        ["unsupported pixel_selection 'sum' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"]
+        ps_errors[0].message,
+        "unsupported pixel_selection 'sum' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
     );
 }
 

@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 
+use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use super::item_meta::CHECKED_PARAMS;
 use super::search_meta::{list_item_links, quote_plus, search_json};
 use cogzilla_pgstac::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
@@ -202,106 +203,32 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
         .collect()
 }
 
-/// Structured view of an error string emitted by the shared HTTP query parser.
-///
-/// Centralizes string-format parsing in one place so classification helpers
-/// ([`error_parameter`], [`own_error`], [`own_size_error`], [`classify_parse_error`])
-/// and [`super::mosaic_meta::validate_item_path_errors`] match on typed variants
-/// instead of repeating ad-hoc string prefix/suffix checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SharedParseError<'a> {
-    /// `"invalid {name}={detail}"`
-    InvalidValue { name: &'a str, detail: &'a str },
-    /// `"parameter '{name}' ..."`
-    UnsupportedParam { name: &'a str },
-    /// `"unsupported pixel_selection ..."`
-    UnsupportedPixelSelection,
-    /// Any other unrecognised parser message.
-    Other(&'a str),
-}
-
-impl<'a> SharedParseError<'a> {
-    /// Parse a raw error message from the shared HTTP query parser into a typed variant.
-    pub fn parse(raw: &'a str) -> Self {
-        if let Some(rest) = raw.strip_prefix("invalid ") {
-            if let Some((name, detail)) = rest.split_once('=') {
-                return Self::InvalidValue { name, detail };
-            }
-        } else if let Some(rest) = raw.strip_prefix("parameter '") {
-            if let Some((name, _)) = rest.split_once('\'') {
-                return Self::UnsupportedParam { name };
-            }
-        } else if raw.starts_with("unsupported pixel_selection") {
-            return Self::UnsupportedPixelSelection;
-        }
-        Self::Other(raw)
-    }
-
-    /// The parameter name referenced by this error, if any.
-    pub fn parameter(self) -> Option<&'a str> {
-        match self {
-            Self::InvalidValue { name, .. } | Self::UnsupportedParam { name } => Some(name),
-            Self::UnsupportedPixelSelection | Self::Other(_) => None,
-        }
-    }
-
-    /// Whether this error is an `"invalid {name}={detail}"` value error.
-    pub fn is_invalid_value(self) -> bool {
-        matches!(self, Self::InvalidValue { .. })
-    }
-
-    /// Whether this complaint is about something pgSTAC routes read themselves.
-    pub fn is_pgstac_own(self) -> bool {
-        match self {
-            Self::UnsupportedPixelSelection => true,
-            Self::InvalidValue { name: "colormap", detail } => detail.starts_with(':'),
-            Self::InvalidValue { name: "assets", detail } => detail.ends_with("in |bidx="),
-            Self::InvalidValue { name, .. } | Self::UnsupportedParam { name } => {
-                matches!(name, "reproject" | "resampling" | "asset_as_band" | "histogram_bins")
-            }
-            Self::Other(_) => false,
-        }
-    }
-
-    /// Whether this complaint is about `width` or `height`.
-    pub fn is_size_error(self) -> bool {
-        matches!(self.parameter(), Some("width" | "height"))
-    }
-
-    /// Map this parsed complaint to a 422 `ParamError::Invalid` (for FastAPI-checked params)
-    /// or 400 `ParamError::BadRequest`.
-    pub fn into_param_error(self, raw: &str) -> ParamError {
-        match self {
-            Self::InvalidValue { name, .. } => {
-                if let Some(&static_name) = CHECKED_PARAMS.iter().find(|&&c| c == name) {
-                    let msg = if static_name.ends_with("crs") {
-                        "Value error, invalid CRS format"
-                    } else {
-                        "Input should be a valid value"
-                    };
-                    ParamError::invalid("query", static_name, msg)
-                } else {
-                    ParamError::BadRequest(raw.to_string())
-                }
-            }
-            _ => ParamError::BadRequest(raw.to_string()),
-        }
-    }
-}
-
-/// Extract the parameter name from a shared-parser error string.
-pub fn error_parameter(e: &str) -> Option<&str> {
-    SharedParseError::parse(e).parameter()
+/// Extract the parameter name from a typed shared-parser error.
+pub fn error_parameter(e: &QueryParseError) -> Option<&str> {
+    e.param_name()
 }
 
 /// Whether the shared parser's complaint is about something pgSTAC routes read themselves.
-pub fn own_error(e: &str) -> bool {
-    SharedParseError::parse(e).is_pgstac_own()
+pub fn own_error(e: &QueryParseError) -> bool {
+    match e.kind {
+        QueryErrorKind::UnsupportedPixelSelection
+        | QueryErrorKind::EmptyColormap
+        | QueryErrorKind::InvalidAssetBidx => true,
+        QueryErrorKind::InvalidValue | QueryErrorKind::UnsupportedParam => {
+            matches!(
+                e.param_name(),
+                Some("reproject" | "resampling" | "asset_as_band" | "histogram_bins")
+            )
+        }
+        QueryErrorKind::UnsupportedAlgorithm
+        | QueryErrorKind::UnsupportedTms
+        | QueryErrorKind::InvalidRange => false,
+    }
 }
 
 /// Whether the shared parser's complaint is about `width` or `height`.
-pub fn own_size_error(e: &str) -> bool {
-    SharedParseError::parse(e).is_size_error()
+pub fn own_size_error(e: &QueryParseError) -> bool {
+    matches!(e.param_name(), Some("width" | "height"))
 }
 
 /// The request's `expression`, under any alias (`expression`, `expr`, `index`).
@@ -615,9 +542,21 @@ pub fn validate_render_query(
     None
 }
 
-/// Map a shared-parser complaint to 422 (for FastAPI-checked params) or 400.
-pub fn classify_parse_error(e: &str) -> ParamError {
-    SharedParseError::parse(e).into_param_error(e)
+/// Map a typed shared-parser complaint to 422 (for FastAPI-checked params) or 400.
+pub fn classify_parse_error(e: &QueryParseError) -> ParamError {
+    if e.is_invalid_value()
+        && let Some(name) = e.param_name()
+        && let Some(&static_name) = CHECKED_PARAMS.iter().find(|&&c| c == name)
+    {
+        let msg = if static_name.ends_with("crs") {
+            "Value error, invalid CRS format"
+        } else {
+            "Input should be a valid value"
+        };
+        ParamError::invalid("query", static_name, msg)
+    } else {
+        ParamError::BadRequest(e.message.clone())
+    }
 }
 
 /// Reject band math expressions referencing asset names (`b1..bn` only).
@@ -896,54 +835,71 @@ mod param_error_tests {
     }
 
     #[test]
-    fn shared_parse_error_classifies_all_variants() {
-        assert_eq!(
-            SharedParseError::parse("invalid width=wide: expected width in 1..=4096"),
-            SharedParseError::InvalidValue {
-                name: "width",
-                detail: "wide: expected width in 1..=4096",
-            }
+    fn typed_parse_error_classification_is_message_invariant() {
+        // Rewording error messages must never change parameter attribution, own-error routing,
+        // or 422 vs 400 classification.
+        let width_err = QueryParseError::invalid_value("width", "totally reworded width failure");
+        let cover_err = QueryParseError::with_kind(
+            "cover_scale",
+            QueryErrorKind::UnsupportedParam,
+            "completely different cover_scale wording",
         );
-        assert_eq!(
-            SharedParseError::parse("parameter 'cover_scale' is not supported by cogzilla"),
-            SharedParseError::UnsupportedParam { name: "cover_scale" }
+        let ps_err = QueryParseError::with_kind(
+            "pixel_selection",
+            QueryErrorKind::UnsupportedPixelSelection,
+            "reworded selection complaint",
         );
-        assert_eq!(
-            SharedParseError::parse("unsupported pixel_selection 'sum'"),
-            SharedParseError::UnsupportedPixelSelection
+        let empty_cm = QueryParseError::with_kind(
+            "colormap",
+            QueryErrorKind::EmptyColormap,
+            "reworded empty colormap",
         );
-        assert_eq!(
-            SharedParseError::parse("something else"),
-            SharedParseError::Other("something else")
+        let bad_cm = QueryParseError::invalid_value("colormap", "reworded bad colormap");
+        let asset_bidx = QueryParseError::with_kind(
+            "assets",
+            QueryErrorKind::InvalidAssetBidx,
+            "reworded pipe bidx failure without suffix",
+        );
+        let asset_other = QueryParseError::invalid_value("assets", "reworded other asset failure");
+        let as_band = QueryParseError::invalid_value("asset_as_band", "reworded bool failure");
+        let nodata_tricky = QueryParseError::invalid_value(
+            "nodata",
+            "invalid width=3 histogram_bins in |bidx= unsupported pixel_selection",
+        );
+        let dst_crs = QueryParseError::invalid_value("dst_crs", "reworded crs failure");
+        let unsupported_nodata = QueryParseError::with_kind(
+            "nodata",
+            QueryErrorKind::UnsupportedParam,
+            "reworded unsupported nodata",
         );
 
-        assert_eq!(error_parameter("invalid width=wide: bad"), Some("width"));
-        assert_eq!(error_parameter("parameter 'cover_scale' is not supported"), Some("cover_scale"));
-        assert_eq!(error_parameter("unsupported pixel_selection 'sum'"), None);
+        assert_eq!(error_parameter(&width_err), Some("width"));
+        assert_eq!(error_parameter(&cover_err), Some("cover_scale"));
+        assert_eq!(error_parameter(&ps_err), Some("pixel_selection"));
 
-        assert!(own_error("unsupported pixel_selection 'sum'"));
-        assert!(own_error("invalid colormap=: expected json"));
-        assert!(!own_error("invalid colormap=bad: expected json"));
-        assert!(own_error("invalid asset_as_band=perhaps: expected boolean"));
-        assert!(own_error("invalid assets=visual|bidx=x: expected positive integer band indices in |bidx="));
-        assert!(!own_error("invalid assets=visual: other error"));
-        assert!(!own_error("invalid nodata=histogram_bins: expected a number"));
+        assert!(own_error(&ps_err));
+        assert!(own_error(&empty_cm));
+        assert!(!own_error(&bad_cm));
+        assert!(own_error(&as_band));
+        assert!(own_error(&asset_bidx));
+        assert!(!own_error(&asset_other));
+        assert!(!own_error(&nodata_tricky));
 
-        assert!(own_size_error("invalid width=wide: bad"));
-        assert!(own_size_error("invalid height=tall: bad"));
-        assert!(!own_size_error("invalid nodata=width=3: expected a number"));
+        assert!(own_size_error(&width_err));
+        assert!(own_size_error(&QueryParseError::invalid_value("height", "reworded")));
+        assert!(!own_size_error(&nodata_tricky));
 
         assert!(matches!(
-            classify_parse_error("invalid dst_crs=bogus: unknown"),
+            classify_parse_error(&dst_crs),
             ParamError::Invalid { loc: "query", name: "dst_crs", ref msg } if msg.contains("CRS")
         ));
         assert!(matches!(
-            classify_parse_error("invalid nodata=oops: bad"),
+            classify_parse_error(&nodata_tricky),
             ParamError::Invalid { loc: "query", name: "nodata", ref msg } if msg == "Input should be a valid value"
         ));
         assert!(matches!(
-            classify_parse_error("parameter 'nodata' is not supported"),
-            ParamError::BadRequest(ref msg) if msg.contains("nodata")
+            classify_parse_error(&unsupported_nodata),
+            ParamError::BadRequest(ref msg) if msg == "reworded unsupported nodata"
         ));
     }
 }

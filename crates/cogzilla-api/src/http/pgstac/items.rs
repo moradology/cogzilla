@@ -14,7 +14,7 @@ use crate::http::pgstac::collections::{WmtsSource, tileset, tilesets, wmts};
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::routes::{item_path_error, mosaic_route};
 use crate::http::pgstac::validation::{check_tms, parse_zxy, point_query_error, query_pairs, tile_bounds_error, tileset_format_error};
-use crate::http::query::ParsedQuery;
+use crate::http::query::{ParsedQuery, QueryParseError};
 use crate::stac::{StacItem, stac_item_from_json};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ pub(in crate::http) fn item_passes_over(method: &Method, rest: &[&str], name: &s
     (CHECKED.contains(&name) || matches!(name, "algorithm" | "algorithm_params")) && !item_route_reads(method, rest, name)
 }
 
-pub(in crate::http) fn item_passes_over_error(method: &Method, rest: &[&str], e: &str) -> bool {
+pub(in crate::http) fn item_passes_over_error(method: &Method, rest: &[&str], e: &QueryParseError) -> bool {
     error_parameter(e).is_some_and(|name| item_passes_over(method, rest, name))
 }
 
