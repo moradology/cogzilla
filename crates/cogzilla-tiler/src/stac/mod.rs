@@ -31,7 +31,6 @@ pub use assets::{
 };
 pub use colormaps::{
     AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
-    list_colormaps_json,
 };
 pub use item::{
     AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MAX_STAC_EPOCHS,

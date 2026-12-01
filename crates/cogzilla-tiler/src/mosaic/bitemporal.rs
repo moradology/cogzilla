@@ -49,8 +49,7 @@ pub struct TemporalRasterOpts<'a> {
 }
 
 pub fn cache_key_for_windows(
-    path: &str,
-    raw_query: &str,
+    base_key: &str,
     windows: &[TemporalWindow],
     window_urls: &[Vec<String>],
 ) -> String {
@@ -69,7 +68,7 @@ pub fn cache_key_for_windows(
             )
         })
         .collect();
-    format!("{path}?{raw_query}|twin=[{}]", win_part.join(";"))
+    format!("{base_key}|twin=[{}]", win_part.join(";"))
 }
 
 pub async fn query_catalog_windows(

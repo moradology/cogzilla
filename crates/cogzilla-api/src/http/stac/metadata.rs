@@ -3,7 +3,8 @@
 use crate::http::stac::helpers::{asset_info_json, compute_epochs_wgs84_bounds, resolve_stac_epochs_raw};
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
-use cogzilla_tiler::metadata::build_tilejson_with_ortho;
+use crate::api::metadata::{build_stac_zarr_tilejson, build_tilejson_with_ortho};
+use crate::api::ogc::build_renders_collection_json;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::{build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry, percent_encode_component};
@@ -11,8 +12,7 @@ use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query,
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
 use crate::stats::{build_wmts_capabilities, build_wmts_capabilities_multi};
-use cogzilla_tiler::stac::server_helpers::{build_zarr_tilejson, combined_item_id, list_item_asset_keys};
-use cogzilla_tiler::stac::server_render::build_renders_collection_json;
+use cogzilla_tiler::stac::server_helpers::{combined_item_id, list_item_asset_keys};
 
 
 async fn load_optional_bounds(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery) -> Result<Option<[f64; 4]>, EngineError> {
@@ -72,7 +72,7 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
         StacRasterAsset::Zarr(z) => {
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
-            build_zarr_tilejson(&raw.items[0].id, host, stac_prefix, tms, raw_query, minz, maxz, z.wgs84_bounds)
+            build_stac_zarr_tilejson(&raw.items[0].id, host, stac_prefix, tms, raw_query, minz, maxz, z.wgs84_bounds)
         }
     };
     if raw.items.len() > 1 {

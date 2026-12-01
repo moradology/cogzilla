@@ -17,7 +17,7 @@ use crate::point_batch::SampledPointMatrix;
 use crate::profile::discretize_native_profile_zarr;
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
-    discretize_native_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
+    discretize_native_profile, normalize_profile_parts, parse_profile_body,
 };
 
 pub(crate) fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
@@ -330,20 +330,16 @@ pub fn discretize_cog_profile<S: CogBlockStore>(
     }
 }
 
-/// Discretize Zarr profile query + body and optionally pick multiscale resolution via `avg_step_m`.
-#[allow(clippy::too_many_arguments)]
+/// Discretize Zarr profile params + body and optionally pick multiscale resolution via `avg_step_m`.
 #[cfg(feature = "zarr")]
 pub fn prepare_zarr_profile(
-    raw_query: &str,
-    parsed_resample: ResampleMode,
-    resample_explicit: bool,
+    params: crate::profile::ProfileParams,
     coord_crs: Option<&CrsModel>,
     base_geo: &ZarrGeo,
     base_w: u32,
     base_h: u32,
     body_bytes: &[u8],
 ) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), TilerError> {
-    let params = parse_profile_params(raw_query, parsed_resample, resample_explicit)?;
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
     let eff_crs = coord_crs.or(body_crs.as_ref());
     let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;

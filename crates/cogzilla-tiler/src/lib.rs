@@ -229,7 +229,7 @@ pub use cogzilla_zonal::{
 pub use crate::algorithms::{
     ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams, OutputDtype,
     ParamDef, ParamDefault, ParamKind, SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json,
-    is_supported_algorithm, list_algorithms_json, lookup_algorithm, resolve_dem_algorithm,
+    is_supported_algorithm, lookup_algorithm, resolve_dem_algorithm,
     resolve_dem_spec,
 };
 pub use crate::auto_rescale::AutoRescaleCache;

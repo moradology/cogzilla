@@ -177,8 +177,14 @@ pub(super) async fn handle_post_profile(
     };
     let sel_var = reader.asset.selected_variable();
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
+    let params = crate::api::parsing::parse_profile_params(
+        raw_query,
+        q.zp.resample,
+        q.resample_explicit(),
+    )?;
     let (prof, resample, ds_m) = super::super::analytics::prepare_zarr_profile(
-        raw_query, q.zp.resample, q.resample_explicit(), coord_crs_model.as_ref(),
+        params,
+        coord_crs_model.as_ref(),
         &reader.asset.geo,
         reader.asset.meta.shape[reader.asset.dims.x_axis].min(u32::MAX as u64) as u32,
         reader.asset.meta.shape[reader.asset.dims.y_axis].min(u32::MAX as u64) as u32,

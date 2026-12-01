@@ -26,9 +26,10 @@ use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
 use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 use hyper::Request;
 use std::sync::Arc;
+use crate::api::build_register_response_json;
 use cogzilla_tiler::mosaic::catalog_ops::{
     build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
-    build_register_response_json, query_mosaic_point_assets, query_mosaic_tile_assets,
+    query_mosaic_point_assets, query_mosaic_tile_assets,
     resolve_catalog_from_register_spec, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
     validate_catalog_name, validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };

@@ -78,89 +78,6 @@ impl DiscretizedProfile {
     }
 }
 
-/// Parse `samples=`, `step_m=`, `mode=`, and default `resampling=bilinear` for `POST /*/profile`.
-pub fn parse_profile_params(
-    raw_query: &str,
-    parsed_resample: ResampleMode,
-    resample_explicit: bool,
-) -> Result<ProfileParams, TilerError> {
-    let mut samples: Option<usize> = None;
-    let mut step_m: Option<f64> = None;
-    let mut mode_native = false;
-
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = cogzilla_raster::text::percent_decode_lossy(k_raw, true);
-        let v = cogzilla_raster::text::percent_decode_lossy(v_raw, true);
-        match k.as_str() {
-            "samples" => {
-                let n: usize = v.trim().parse().map_err(|_| {
-                    TilerError::BadRequest(format!(
-                        "invalid query parameter 'samples': expected integer {MIN_PROFILE_SAMPLES}..={MAX_PROFILE_SAMPLES_PARAM}"
-                    ))
-                })?;
-                if !(MIN_PROFILE_SAMPLES..=MAX_PROFILE_SAMPLES_PARAM).contains(&n) {
-                    return Err(TilerError::BadRequest(format!(
-                        "invalid query parameter 'samples': {n} outside {MIN_PROFILE_SAMPLES}..={MAX_PROFILE_SAMPLES_PARAM}"
-                    )));
-                }
-                samples = Some(n);
-            }
-            "step_m" => {
-                let d: f64 = v.trim().parse().map_err(|_| {
-                    TilerError::BadRequest(
-                        "invalid query parameter 'step_m': expected positive finite number (metres)".into(),
-                    )
-                })?;
-                if !d.is_finite() || d <= 0.0 {
-                    return Err(TilerError::BadRequest(format!(
-                        "invalid query parameter 'step_m': {d} must be finite and > 0"
-                    )));
-                }
-                step_m = Some(d);
-            }
-            "mode" => {
-                if v.trim().eq_ignore_ascii_case("native") {
-                    mode_native = true;
-                } else {
-                    return Err(TilerError::BadRequest(format!(
-                        "unsupported query parameter 'mode': '{v}' (expected 'native')"
-                    )));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if samples.is_some() && step_m.is_some() {
-        return Err(TilerError::BadRequest(
-            "specify either 'samples' or 'step_m', not both".into(),
-        ));
-    }
-    if mode_native && (samples.is_some() || step_m.is_some()) {
-        return Err(TilerError::BadRequest(
-            "mode=native cannot be combined with 'samples' or 'step_m'".into(),
-        ));
-    }
-
-    let sampling = if mode_native {
-        ProfileSampling::NativeGrid
-    } else if let Some(d) = step_m {
-        ProfileSampling::StepMeters(d)
-    } else {
-        ProfileSampling::FixedSamples(samples.unwrap_or(DEFAULT_PROFILE_SAMPLES))
-    };
-
-    // Profiles default to bilinear for smooth continuous curves unless caller overrides resampling=.
-    let resample = if resample_explicit {
-        parsed_resample
-    } else {
-        ResampleMode::Bilinear
-    };
-
-    Ok(ProfileParams { sampling, resample })
-}
-
 fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, TilerError> {
     let arr = val
         .as_array()
@@ -885,25 +802,6 @@ fn _unique_tiles(pts: &[(f64, f64)], tw: f64, th: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn profile_param_parser_enforces_defaults_and_bounds() {
-        let p = parse_profile_params("", ResampleMode::Nearest, false).unwrap();
-        assert_eq!(p.sampling, ProfileSampling::FixedSamples(256));
-        assert_eq!(p.resample, ResampleMode::Bilinear);
-
-        let p2 = parse_profile_params("samples=512&resampling=nearest", ResampleMode::Nearest, true)
-            .unwrap();
-        assert_eq!(p2.sampling, ProfileSampling::FixedSamples(512));
-        assert_eq!(p2.resample, ResampleMode::Nearest);
-
-        assert!(parse_profile_params("samples=1", ResampleMode::Nearest, false).is_err());
-        assert!(parse_profile_params("samples=5000", ResampleMode::Nearest, false).is_err());
-        assert!(parse_profile_params("step_m=0", ResampleMode::Nearest, false).is_err());
-        assert!(parse_profile_params("samples=64&step_m=100", ResampleMode::Nearest, false).is_err());
-        assert!(parse_profile_params("mode=native&samples=64", ResampleMode::Nearest, false).is_err());
-        assert!(parse_profile_params("mode=bogus", ResampleMode::Nearest, false).is_err());
-    }
 
     #[test]
     fn step_m_always_appends_exact_terminal_endpoint() {

@@ -584,26 +584,6 @@ pub fn validate_catalog_name(spec: &Value) -> Result<String, TilerError> {
         .ok_or_else(|| TilerError::BadRequest("missing valid 'name' for mosaic catalog".into()))
 }
 
-/// Build the JSON response for `POST /mosaic/register`.
-pub fn build_register_response_json(
-    name: &str,
-    scenes: usize,
-    bounds: Option<[f64; 4]>,
-    forwarded_prefix: &str,
-) -> Value {
-    let mut resp_json = json!({
-        "name": name,
-        "scenes": scenes,
-        "tiles_url": format!("{forwarded_prefix}/mosaic/{name}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}.png"),
-    });
-    if let Some(b) = bounds
-        && let Some(obj) = resp_json.as_object_mut()
-    {
-        obj.insert("bounds".into(), json!(b));
-    }
-    resp_json
-}
-
 /// Build GeoJSON Feature for `/{prefix}/info.geojson`.
 pub fn build_mosaic_info_geojson(bounds: [f64; 4], props: Value) -> Value {
     let [w, s, e, n] = bounds;
