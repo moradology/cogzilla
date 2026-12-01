@@ -3,4 +3,6 @@
 /benches/fixtures
 /benches/results
 /examples/wasm-demo/pkg
+crates/cogzilla-py/python/cogzilla/*.so
+crates/cogzilla-py/python/cogzilla/*.pyd
 **/*.DS_Store
