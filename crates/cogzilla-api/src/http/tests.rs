@@ -777,8 +777,8 @@ async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
         r#"href="/tiles/docs""#, r#"const BASE_PATH = "/tiles";"#, r#"id="demo-search""#, r#"id="cat-pills""#,
         r#"id="show-upcoming""#, r#"id="demos""#, r#"id="compare-toggle""#, r#"id="split-curtain""#,
         r#"id="custom""#, r#"id="point-hud""#, r#"id="tile-url""#, "/algorithms?f=json", "/openapi.json",
-        // The 3D demos' `raster-dem` tiles are opaque where the DEM has no sample (#1049).
-        r#"'algorithm=terrarium&algorithm_params=' + encodeURIComponent('{"nodata_height":0}')"#,
+        // The 3D demos ask for `raster-dem` tiles as PNG, with 0 m where the DEM has no sample (#1049).
+        r#"'algorithm=terrarium&tile_format=png&algorithm_params=' + encodeURIComponent('{"nodata_height":0}')"#,
     ] {
         assert!(html.contains(needle), "landing.html missing: {needle}");
     }

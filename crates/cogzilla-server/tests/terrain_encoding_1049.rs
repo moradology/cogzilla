@@ -1,12 +1,13 @@
 //! Elevation encodings (`algorithm=terrarium`, `algorithm=terrainrgb`) as a terrain mesh reads
-//! them, for GitHub issue #1049:
-//! - No extension and no `format=` -> PNG, never JPEG, on every tile and image route: the colour
-//!   is an elevation, and a lossy codec moves it by kilometres.
-//! - A pixel the DEM does not cover stays masked, and under the mask carries the encoding of 0 m
-//!   rather than the encoding's floor (-32,768 m / -10,000 m).
+//! them, for GitHub issue #1049. The behaviour is TiTiler's (2.4.1):
+//! - A pixel the DEM does not cover is masked, transparent black.
 //! - `algorithm_params={"nodata_height":h}` writes `h` there instead and marks the pixel as data.
-//!   A `raster-dem` layer in a browser needs this: the browser drops the colour under a
-//!   transparent pixel, so only an opaque pixel reaches MapLibre with its elevation.
+//!   A `raster-dem` layer needs this: a map renderer decodes the colour and takes no account of
+//!   the mask, so a masked pixel reads as the encoding's floor (-32,768 m / -10,000 m).
+//! - In a mosaic the height goes into what no scene covers, never over another scene's data.
+//! - The output format is the client's to name. With no extension and no `format=` the auto
+//!   rule applies as to any picture (JPEG when nothing is masked), so a terrain client asks
+//!   for `.png`.
 
 mod common;
 
@@ -29,11 +30,11 @@ fn decode_m(alg: &str, px: &[u8]) -> f64 {
     }
 }
 
-/// The colour of 0 m: what a masked pixel carries.
-fn sea_level(alg: &str) -> [u8; 3] {
+/// 250 m, as data: what `nodata_height=250` writes.
+fn nodata_250(alg: &str) -> [u8; 4] {
     match alg {
-        "terrarium" => [128, 0, 0],
-        _ => [1, 134, 160],
+        "terrarium" => [128, 250, 0, 255],
+        _ => [1, 144, 100, 255],
     }
 }
 
@@ -45,11 +46,16 @@ fn quadkey(t: TileCoord) -> String {
 }
 
 fn write_mosaicjson(path: &Path, cogs: &[&Path]) {
+    write_mosaicjson_for(path, TILE, cogs);
+}
+
+/// A MosaicJSON that lists `cogs` for `tile`, whether or not they reach it.
+fn write_mosaicjson_for(path: &Path, tile: TileCoord, cogs: &[&Path]) {
     let scenes: Vec<_> = cogs.iter().map(|cog| cog.to_string_lossy()).collect();
     let doc = json!({
-        "mosaicjson": "0.0.3", "minzoom": TILE.z, "maxzoom": TILE.z, "quadkey_zoom": TILE.z,
+        "mosaicjson": "0.0.3", "minzoom": tile.z, "maxzoom": tile.z, "quadkey_zoom": tile.z,
         "bounds": [-180.0, -85.0, 180.0, 85.0],
-        "tiles": { quadkey(TILE): scenes },
+        "tiles": { quadkey(tile): scenes },
     });
     fs::write(path, doc.to_string()).unwrap();
 }
@@ -72,50 +78,38 @@ fn write_dem(path: &Path, full: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn elevation_encodings_are_never_auto_encoded_as_jpeg() {
+async fn the_output_format_is_the_clients_to_name_as_in_titiler() {
     let dir = TempDir::new("terrain_1049_auto");
-    let cog = dir.join("dem_full.tif");
-    write_dem(&cog, true);
-    let mj = dir.join("dem_full.json");
-    write_mosaicjson(&mj, &[&cog]);
+    let (full, west) = (dir.join("dem_full.tif"), dir.join("dem_west.tif"));
+    write_dem(&full, true);
+    write_dem(&west, false);
     let engine = test_engine();
-    engine.store.register_local("demfull", &cog).unwrap();
-    let (cog_url, mj_url) = (cog.to_string_lossy(), mj.to_string_lossy());
     let (z, x, y) = (TILE.z, TILE.x, TILE.y);
-
-    // The picture is opaque throughout, which is when the auto rule picks JPEG.
-    let hill = get(&engine, &format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm=hillshade")).await;
-    assert_eq!((hill.status, hill.content_type()), (StatusCode::OK, Some("image/jpeg")), "auto format is still JPEG for a picture");
+    let nodata_0 = "&algorithm_params=%7B%22nodata_height%22%3A0%7D";
+    let kind = |cog: &Path, ext: &str, alg: &str, more: &str| {
+        let uri = format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}{ext}?url={}&algorithm={alg}{more}", cog.to_string_lossy());
+        let engine = &engine;
+        async move {
+            let r = get(engine, &uri).await;
+            assert_eq!(r.status, StatusCode::OK, "GET {uri}: {}", String::from_utf8_lossy(&r.body));
+            r.content_type().map(str::to_string)
+        }
+    };
 
     for alg in ["terrarium", "terrainrgb"] {
-        let routes = [
-            ("cog tile", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}")),
-            ("registered tile", format!("/tiles/demfull/{z}/{x}/{y}?algorithm={alg}")),
-            ("mosaicjson tile", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url={mj_url}&algorithm={alg}")),
-            ("mosaic tile", format!("/mosaic/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}")),
-            ("cog preview", format!("/cog/preview?url={cog_url}&algorithm={alg}&max_size=64")),
-            ("cog bbox", format!("/cog/bbox/{}?url={cog_url}&algorithm={alg}", tile_lonlat_bbox())),
-        ];
-        for (label, uri) in &routes {
-            let r = get(&engine, uri).await;
-            assert_eq!(r.status, StatusCode::OK, "{alg} {label} GET {uri}: {}", String::from_utf8_lossy(&r.body));
-            assert_eq!(r.content_type(), Some("image/png"), "{alg} {label} must be lossless");
-            let (w, h, rgba) = decode_png_rgba(&r.body);
-            let mid = ((h / 2 * w + w / 2) * 4) as usize;
-            assert!(
-                (decode_m(alg, &rgba[mid..mid + 4]) - f64::from(ELEV_M)).abs() <= 0.05,
-                "{alg} {label} centre decodes to {} m",
-                decode_m(alg, &rgba[mid..mid + 4])
-            );
-        }
-        // An explicit `.jpg` is what was asked for, and is still honoured.
-        let jpg = get(&engine, &format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.jpg?url={cog_url}&algorithm={alg}")).await;
-        assert_eq!((jpg.status, jpg.content_type()), (StatusCode::OK, Some("image/jpeg")));
+        // Named: what was asked for.
+        assert_eq!(kind(&full, ".png", alg, "").await.as_deref(), Some("image/png"), "{alg}");
+        assert_eq!(kind(&full, "", alg, "&format=png").await.as_deref(), Some("image/png"), "{alg}");
+        // Not named: JPEG when nothing is masked, PNG otherwise.
+        assert_eq!(kind(&full, "", alg, "").await.as_deref(), Some("image/jpeg"), "{alg} nothing masked");
+        assert_eq!(kind(&west, "", alg, "").await.as_deref(), Some("image/png"), "{alg} east half masked");
+        // A `nodata_height` leaves nothing masked.
+        assert_eq!(kind(&west, "", alg, nodata_0).await.as_deref(), Some("image/jpeg"), "{alg} east half filled");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pixels_without_elevation_read_as_sea_level_or_nodata_height() {
+async fn pixels_without_elevation_are_masked_or_take_nodata_height() {
     let dir = TempDir::new("terrain_1049_missing");
     let cog = dir.join("dem_west.tif");
     write_dem(&cog, false);
@@ -132,7 +126,7 @@ async fn pixels_without_elevation_read_as_sea_level_or_nodata_height() {
     for alg in ["terrarium", "terrainrgb"] {
         let routes = [
             ("cog tile", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}")),
-            ("cog tile, no extension", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}")),
+            ("cog tile, format=png", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url={cog_url}&algorithm={alg}&format=png")),
             ("cog tile, bilinear", format!("/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={cog_url}&algorithm={alg}&resampling=bilinear")),
             ("registered tile", format!("/tiles/demwest/{z}/{x}/{y}.png?algorithm={alg}")),
             ("mosaicjson tile", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}")),
@@ -140,7 +134,7 @@ async fn pixels_without_elevation_read_as_sea_level_or_nodata_height() {
             ("cog bbox", format!("/cog/bbox/{}/256x256.png?url={cog_url}&algorithm={alg}", tile_lonlat_bbox())),
         ];
         for (label, uri) in &routes {
-            // Masked, with sea level under the mask.
+            // Unasked: masked, transparent black.
             let r = get(&engine, uri).await;
             assert_eq!(r.status, StatusCode::OK, "{alg} {label} GET {uri}: {}", String::from_utf8_lossy(&r.body));
             assert_eq!(r.content_type(), Some("image/png"), "{alg} {label}");
@@ -148,18 +142,12 @@ async fn pixels_without_elevation_read_as_sea_level_or_nodata_height() {
             assert_eq!((w, h), (256, 256), "{alg} {label}");
             assert!((decode_m(alg, &rgba[west..west + 4]) - f64::from(ELEV_M)).abs() <= 0.05, "{alg} {label} west");
             assert_eq!(rgba[west + 3], 255, "{alg} {label} west is data");
-            assert_eq!(rgba[east..east + 3], sea_level(alg), "{alg} {label} east carries 0 m, not the encoding's floor");
-            assert_eq!(rgba[east + 3], 0, "{alg} {label} east stays masked");
-
-            // The same with no mask in the picture: the colour is all a reader has.
-            let r = get(&engine, &format!("{uri}&return_mask=false")).await;
-            assert_eq!(r.status, StatusCode::OK, "{alg} {label} return_mask=false");
-            let (_, _, rgba) = decode_png_rgba(&r.body);
-            assert_eq!(rgba[east..east + 4], [sea_level(alg)[0], sea_level(alg)[1], sea_level(alg)[2], 255], "{alg} {label} return_mask=false");
+            assert_eq!(rgba[east..east + 4], [0, 0, 0, 0], "{alg} {label} east is masked");
 
             // `nodata_height` writes that height and marks the pixel as data.
             let r = get(&engine, &format!("{uri}{nodata_250}")).await;
             assert_eq!(r.status, StatusCode::OK, "{alg} {label} nodata_height: {}", String::from_utf8_lossy(&r.body));
+            assert_eq!(r.content_type(), Some("image/png"), "{alg} {label} nodata_height");
             let (_, _, rgba) = decode_png_rgba(&r.body);
             assert!((decode_m(alg, &rgba[east..east + 4]) - 250.0).abs() <= 0.05, "{alg} {label} nodata_height east decodes to {}", decode_m(alg, &rgba[east..east + 4]));
             assert_eq!(rgba[east + 3], 255, "{alg} {label} nodata_height east is data");
@@ -195,11 +183,11 @@ async fn nodata_height_fills_only_what_no_mosaic_scene_covers() {
     for alg in ["terrarium", "terrainrgb"] {
         let routes = [
             ("mosaicjson tile", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}")),
-            ("mosaicjson tile, no extension", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url={mj_url}&algorithm={alg}")),
+            ("mosaicjson tile, format=png", format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url={mj_url}&algorithm={alg}&format=png")),
             ("mosaicjson bbox", format!("/mosaicjson/bbox/{}/256x256.png?url={mj_url}&algorithm={alg}", tile_lonlat_bbox())),
         ];
         for (label, uri) in &routes {
-            for (asked, gap_m, gap_alpha) in [("", 0.0, 0u8), ("&algorithm_params=%7B%22nodata_height%22%3A250%7D", 250.0, 255)] {
+            for (asked, gap) in [("", [0u8, 0, 0, 0]), ("&algorithm_params=%7B%22nodata_height%22%3A250%7D", nodata_250(alg))] {
                 let r = get(&engine, &format!("{uri}{asked}")).await;
                 assert_eq!(r.status, StatusCode::OK, "{alg} {label}{asked}: {}", String::from_utf8_lossy(&r.body));
                 assert_eq!(r.content_type(), Some("image/png"), "{alg} {label}{asked}");
@@ -207,9 +195,35 @@ async fn nodata_height_fills_only_what_no_mosaic_scene_covers() {
                 let at = |col: usize| (decode_m(alg, &rgba[px(col)..px(col) + 4]), rgba[px(col) + 3]);
                 let near = |(m, a): (f64, u8), want_m: f64, want_a: u8| (m - want_m).abs() <= 0.05 && a == want_a;
                 assert!(near(at(32), f64::from(ELEV_M), 255), "{alg} {label}{asked} first scene: {:?}", at(32));
-                assert!(near(at(160), gap_m, gap_alpha), "{alg} {label}{asked} gap: {:?}", at(160));
+                assert_eq!(rgba[px(160)..px(160) + 4], gap, "{alg} {label}{asked} gap");
                 assert!(near(at(224), f64::from(EAST_M), 255), "{alg} {label}{asked} second scene: {:?}", at(224));
             }
         }
+    }
+}
+
+/// A mosaic tile whose scenes open but have no elevation in it: with a `nodata_height` the
+/// whole tile is that height, not an empty picture a terrain mesh would read as the floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn nodata_height_fills_a_mosaic_tile_no_scene_reaches() {
+    let dir = TempDir::new("terrain_1049_mosaic_empty");
+    let west = dir.join("dem_west.tif");
+    write_dem(&west, false);
+    // The tile east of the DEM's, listed as if the DEM reached it.
+    let beside = TileCoord { x: TILE.x + 1, ..TILE };
+    let mj = dir.join("dem_beside.json");
+    write_mosaicjson_for(&mj, beside, &[&west]);
+    let engine = test_engine();
+    let mj_url = mj.to_string_lossy();
+    let (z, x, y) = (beside.z, beside.x, beside.y);
+
+    for alg in ["terrarium", "terrainrgb"] {
+        let uri = format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url={mj_url}&algorithm={alg}&algorithm_params=%7B%22nodata_height%22%3A250%7D");
+        let r = get(&engine, &uri).await;
+        assert_eq!(r.status, StatusCode::OK, "{alg} GET {uri}: {}", String::from_utf8_lossy(&r.body));
+        assert_eq!(r.content_type(), Some("image/png"), "{alg}");
+        let (w, h, rgba) = decode_png_rgba(&r.body);
+        assert_eq!((w, h), (256, 256), "{alg}");
+        assert!(rgba.chunks_exact(4).all(|p| p == nodata_250(alg)), "{alg}: every pixel is 250 m, as data");
     }
 }

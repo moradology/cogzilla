@@ -568,28 +568,21 @@ pub fn encode_zarr_plane_with_halo_typed(
 
     if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
         let mut rgba = vec![0u8; final_plane.len() * 4];
-        // A `nodata_height` is written here as data. A pixel left clear takes its colour in
-        // `encode_terrain_rgba_output`.
-        let missing = cogzilla_kernel::terrain_missing_rgba(alg);
         for (i, &val) in final_plane.iter().enumerate() {
             if val.is_finite() {
                 let [r, g, b] = encode_terrain_pixel(alg, val);
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-            } else if missing[3] != 0 {
-                rgba[i * 4..i * 4 + 4].copy_from_slice(&missing);
             }
+        }
+        // A `nodata_height` is written as data where there was no sample.
+        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
+        if fill[3] == 255 {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
-        return match fmt {
-            OutputFormat::Npy | OutputFormat::RawF32 => {
-                encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt)
-            }
-            _ => crate::encode::encode_terrain_rgba_output(
-                alg, out_w as usize, out_h as usize, &rgba, fmt, opts.return_mask,
-            ),
-        };
+        return encode_rgba_for_format(&rgba, out_w, out_h, dst_bounds, dst_epsg, opts, fmt);
     }
 
     let styled_tif = fmt == OutputFormat::RawF32

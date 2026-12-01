@@ -1096,10 +1096,11 @@ new PerformanceObserver((list) => {
   showTimes();
 }).observe({ type: 'resource', buffered: false });
 
-// Elevation tiles for a `raster-dem` source. `nodata_height` makes the pixels a DEM does not
-// cover opaque at 0 m: the browser drops the colour under a transparent pixel when it decodes
-// the tile, and MapLibre would read what is left as the encoding's floor, -32,768 m.
-const TERRAIN_DEM_PARAMS = 'algorithm=terrarium&algorithm_params=' + encodeURIComponent('{"nodata_height":0}');
+// Elevation tiles for a `raster-dem` source, which MapLibre decodes by colour alone.
+// `tile_format=png` names a lossless format: left to the auto rule, a tile with nothing masked
+// is a JPEG, and its colour no longer decodes to the elevation. `nodata_height` writes the
+// pixels a DEM does not cover as 0 m: left masked they read as the encoding's floor, -32,768 m.
+const TERRAIN_DEM_PARAMS = 'algorithm=terrarium&tile_format=png&algorithm_params=' + encodeURIComponent('{"nodata_height":0}');
 
 function query(urls, params) {
   const q = urls.map((u) => 'url=' + encodeURIComponent(u)).join('&');

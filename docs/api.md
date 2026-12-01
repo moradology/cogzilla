@@ -230,7 +230,7 @@ The same maps as direct links, with a server on `localhost:8080` (public AWS S3 
   GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif&algorithm=terrarium
   GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif&algorithm=terrainrgb
   ```
-  Without an extension these two algorithms answer PNG, never JPEG. Pixels the DEM does not cover are masked. For a `raster-dem` layer add `&algorithm_params={"nodata_height":0}` (URL-encoded), which writes them as opaque 0 m: a browser drops the colour under a transparent pixel, and MapLibre reads what is left as -32,768 m.
+  These behave as TiTiler's do. Ask for `.png` (or `tile_format=png` on TileJSON): with no extension the auto rule answers JPEG when nothing is masked, and a JPEG's colour no longer decodes to the elevation. Pixels the DEM does not cover are masked. For a `raster-dem` layer add `&algorithm_params={"nodata_height":0}` (URL-encoded), which writes them as opaque 0 m: a map renderer decodes the colour alone, so a masked pixel reads as -32,768 m (Terrarium) or -10,000 m (Terrain-RGB).
 
 Or request tiles from any COG reachable over HTTP, S3 (`s3://`), GCS (`gs://`), or Azure Blob (`az://`, `abfs://`):
 

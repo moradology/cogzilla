@@ -405,7 +405,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
     );
 
     // East of the DEM there is no sample: the shader writes what the CPU writes there, which is
-    // 0 m under the mask, or a `nodata_height` as data (#1049).
+    // transparent black, or a `nodata_height` as data (#1049).
     for nodata_height in [None, Some(250.0f32)] {
         let algorithm = DemAlgorithm::Terrarium { nodata_height };
         let (mut u, mut v) = (Box::new([0.0f32; N]), Box::new([0.0f32; N]));
@@ -433,7 +433,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             OutputFormat::RawRgba,
         );
         let missing = cogzilla_kernel::terrain_missing_rgba(algorithm);
-        assert_eq!(missing, if nodata_height.is_some() { [128, 250, 0, 255] } else { [128, 0, 0, 0] });
+        assert_eq!(missing, if nodata_height.is_some() { [128, 250, 0, 255] } else { [0, 0, 0, 0] });
         let last = (N / 2 * N + N - 1) * 4;
         assert_eq!(gpu_east[last..last + 4], missing, "GPU pixel east of the DEM ({nodata_height:?})");
         assert_eq!(cpu_east[last..last + 4], missing, "CPU pixel east of the DEM ({nodata_height:?})");

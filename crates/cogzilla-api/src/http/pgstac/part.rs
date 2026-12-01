@@ -100,7 +100,7 @@ pub(super) async fn part_image_of(
         if mercator && mask.is_some() && !(planes_can && pq.algorithm.is_none()) {
             return Err(detail(StatusCode::BAD_REQUEST, "dst_crs 'epsg:3857' is not drawn for a posted shape with `algorithm`, or with band math only the renderer reads"));
         }
-        let explicit = pq.explicit_format(ext);
+        let explicit = ext.map(str::to_string).or_else(|| pq.format_param.clone());
         let format = explicit.as_deref().map(|e| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality)).transpose().map_err(|e| engine_error(&e))?;
         if matches!(format, Some((OutputFormat::RawF32, _))) {
             return Err(detail(StatusCode::BAD_REQUEST, "bare arrays are not written on pgSTAC bbox and feature routes; ask for `.npy`"));

@@ -356,7 +356,7 @@ async fn render_cog_raster_tile(
         return Err(EngineError::NotFound(format!("Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]", b[0], b[1], b[2], b[3])));
     }
 
-    let auto_fmt = pq.auto_format(ext);
+    let auto_fmt = ext.is_none() && pq.format_param.is_none();
     if auto_fmt {
         treq.format = OutputFormat::RawRgba;
     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
@@ -538,7 +538,7 @@ async fn handle_cog_preview(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, ext_opt: Option<&str>, explicit_dims: Option<(u32, u32)>,
     cog_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let auto_fmt = explicit_dims.is_none() && pq.auto_format(ext_opt);
+    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let full = grid_cog.index.full_res();
@@ -600,7 +600,7 @@ async fn handle_cog_bbox(
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
-    let auto_fmt = explicit_dims.is_none() && pq.auto_format(ext_opt);
+    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
@@ -633,7 +633,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let auto_fmt = explicit_dims.is_none() && pq.auto_format(ext_opt);
+    let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let body_bytes = read_limited_body(req.into_body()).await?;
     let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;

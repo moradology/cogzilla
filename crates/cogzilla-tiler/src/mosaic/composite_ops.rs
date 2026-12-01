@@ -300,7 +300,7 @@ pub async fn render_mosaic_scenes_bbox_composite(
             paint_bands,
             first_lut.as_ref(),
         )?;
-        let data = crate::encode::encode_styled_rgba_output(
+        let data = crate::encode::encode_mosaic_rgba_output(
             paint_bands,
             out_w as usize,
             out_h as usize,
@@ -310,18 +310,10 @@ pub async fn render_mosaic_scenes_bbox_composite(
         );
         return Ok((wrap_output(data, final_fmt, false), used_assets));
     }
-    let acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
-    // A terrain encoding: pixels no scene reached take its missing-sample colour.
-    if let Some(algorithm) = first_bands.as_ref().and_then(RenderStyle::terrain_encoding) {
-        let data = crate::encode::encode_terrain_rgba_output(
-            algorithm,
-            out_w as usize,
-            out_h as usize,
-            &acc,
-            final_fmt,
-            opts.return_mask,
-        );
-        return Ok((wrap_output(data, final_fmt, false), used_assets));
+    let mut acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
+    // A terrain encoding's `nodata_height` goes into the pixels no scene reached.
+    if let Some(fill) = first_bands.as_ref().and_then(RenderStyle::terrain_nodata_fill) {
+        crate::encode::fill_clear_pixels(&mut acc, fill);
     }
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     let data = if let Some(gpu) = tiler.accelerated() {

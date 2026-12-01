@@ -77,7 +77,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             .map(|j| cogzilla_kernel::CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?;
         let names = renderer_assets(&mut pq, &query)?;
-        let explicit = pq.explicit_format(ext_opt);
+        let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
         let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
         let format = explicit.as_deref().map(|e| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality)).transpose().map_err(|e| engine_error(&e))?;
         if matches!(format, Some((OutputFormat::RawF32, _))) {
@@ -142,7 +142,7 @@ pub(super) async fn tile(
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
 
-        let explicit = pq.explicit_format((!ext.is_empty()).then_some(ext)).unwrap_or_default();
+        let explicit = if ext.is_empty() { pq.format_param.clone().unwrap_or_default() } else { ext.to_string() };
         let tiff = matches!(explicit.as_str(), "tif" | "tiff");
         let explicit = if tiff { "npy".to_string() } else { explicit };
         let auto_format = explicit.is_empty();

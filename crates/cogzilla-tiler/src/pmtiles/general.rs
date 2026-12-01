@@ -268,16 +268,19 @@ pub fn render_pmtiles_general_terrain(
 
     let mut rgba = vec![0u8; w * h * 4];
     if let Some(alg) = is_terrain_rgb_alg {
-        // A `nodata_height` is written here as data. A pixel left clear takes its colour in
-        // `encode_terrain_rgba_output`.
-        let missing = cogzilla_kernel::terrain_missing_rgba(alg);
         for (i, &val) in out_plane.iter().enumerate() {
             if val.is_finite() {
                 let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(alg, val);
-                rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-            } else if missing[3] != 0 {
-                rgba[i * 4..i * 4 + 4].copy_from_slice(&missing);
+                rgba[i * 4] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = 255;
             }
+        }
+        // A `nodata_height` is written as data where there was no sample.
+        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
+        if fill[3] == 255 {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
     } else {
         let (rmin, rmax) = default_rescale;
@@ -309,10 +312,7 @@ pub fn render_pmtiles_general_terrain(
     if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
-    Ok(match is_terrain_rgb_alg.filter(|alg| alg.is_terrain_rgb_encoding()) {
-        Some(alg) => crate::encode::encode_terrain_rgba_output(alg, w, h, &rgba, format, opts.return_mask),
-        None => encode_rgba_output(w, h, &rgba, format, opts.return_mask),
-    })
+    Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
 }
 
 #[allow(clippy::too_many_arguments)]

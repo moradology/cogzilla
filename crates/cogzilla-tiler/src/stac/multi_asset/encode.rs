@@ -10,7 +10,7 @@ use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, ExprProgram, O
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
-use crate::encode::encode_styled_rgba_output;
+use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 
 use super::{inv3, wrap_raw_or_npy};
@@ -374,16 +374,15 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
         }
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
-            // A `nodata_height` is written here as data. A pixel left clear takes its colour in
-            // `encode_styled_rgba_output`.
-            let missing = cogzilla_kernel::terrain_missing_rgba(*algorithm);
             for (i, &v) in ev.terrain_plane(*band_1based).iter().enumerate() {
                 if !v.is_nan() {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-                } else if missing[3] != 0 {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&missing);
                 }
+            }
+            // A `nodata_height` is written as data where there was no sample.
+            if let Some(fill) = bands.terrain_nodata_fill() {
+                crate::encode::fill_clear_pixels(&mut rgba, fill);
             }
         }
         RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {
@@ -538,5 +537,5 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
-    Ok(encode_styled_rgba_output(bands, w, h, &rgba, format, return_mask))
+    Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }

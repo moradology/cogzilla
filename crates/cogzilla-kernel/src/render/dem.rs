@@ -175,20 +175,17 @@ pub fn encode_terrain_rgb(elev_m: f32) -> [u8; 3] {
 /// What a terrain encoding writes for a sample with no elevation, as `[r, g, b, a]`.
 ///
 /// `Terrarium` and `TerrainRgb` write the encoding of [`DemAlgorithm::nodata_height`] at full
-/// alpha when one was asked for. Otherwise they write the encoding of 0 m at alpha 0: the pixel
-/// stays masked, and a reader that takes no account of alpha sees sea level rather than the
-/// encoding's floor of -32,768 m or -10,000 m. Every other algorithm writes transparent black.
+/// alpha when one was asked for, as TiTiler does. Otherwise, and for every other algorithm, the
+/// pixel is transparent black: masked.
 #[inline]
 pub fn terrain_missing_rgba(algorithm: DemAlgorithm) -> [u8; 4] {
-    if !algorithm.is_terrain_rgb_encoding() {
-        return [0, 0, 0, 0];
+    match algorithm.nodata_height().filter(|h| h.is_finite()) {
+        Some(height) => {
+            let [r, g, b] = encode_terrain_pixel(algorithm, height);
+            [r, g, b, 255]
+        }
+        None => [0, 0, 0, 0],
     }
-    let (height, alpha) = match algorithm.nodata_height().filter(|h| h.is_finite()) {
-        Some(h) => (h, 255),
-        None => (0.0, 0),
-    };
-    let [r, g, b] = encode_terrain_pixel(algorithm, height);
-    [r, g, b, alpha]
 }
 
 /// [`terrain_missing_rgba`] for an output of three `f32` planes: the encoded
@@ -201,8 +198,9 @@ pub fn terrain_missing_planes(algorithm: DemAlgorithm) -> [f32; 3] {
     }
 }
 
-/// A terrain tile in which no sample has an elevation: every pixel is `missing`. The last one
-/// made is kept per thread, since a DEM's empty tiles all share one answer.
+/// A terrain tile in which no sample has an elevation and a `nodata_height` was asked for: every
+/// pixel is `missing`. The last one made is kept per thread, since a DEM's empty tiles all share
+/// one answer.
 fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Bytes {
     thread_local! {
         static LAST: std::cell::RefCell<Option<(usize, [u8; 4], OutputFormat, Bytes)>> =
@@ -215,7 +213,7 @@ fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Byt
         {
             return bytes.clone();
         }
-        let bytes = encode_rgba_tile(&missing.repeat(n * n), n as u32, missing[3] == 255, format);
+        let bytes = encode_rgba_tile(&missing.repeat(n * n), n as u32, true, format);
         *last = Some((n, missing, format, bytes.clone()));
         bytes
     })
@@ -235,16 +233,16 @@ pub fn render_terrain_tile<const N: usize>(
     let missing = terrain_missing_rgba(algorithm);
     let missing_planes = terrain_missing_planes(algorithm);
     if src.all_nodata() {
-        match format {
-            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
-                if algorithm.is_terrain_rgb_encoding() =>
-            {
-                return missing_terrain_tile(N, missing, format);
-            }
-            // Raw planes with a `nodata_height` are filled by the pass below.
-            _ if missing[3] == 255 => {}
-            _ => return empty_tile_bytes(N as u32, format, 3),
+        if missing[3] == 0 {
+            return empty_tile_bytes(N as u32, format, 3);
         }
+        if matches!(
+            format,
+            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+        ) {
+            return missing_terrain_tile(N, missing, format);
+        }
+        // Raw planes with a `nodata_height` are filled by the pass below.
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);

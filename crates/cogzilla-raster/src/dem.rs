@@ -423,13 +423,12 @@ impl DemAlgorithm {
     /// The elevation, in metres, that a terrain encoding (`Terrarium`, `TerrainRgb`) was asked
     /// to write where the DEM has no sample: outside the raster, or on a nodata pixel.
     ///
-    /// `Some(h)` writes `h` there and marks the pixel as data, as TiTiler's `nodata_height`
-    /// does. A `raster-dem` layer in a browser needs this: the browser drops the colour under
-    /// a transparent pixel, and what is left decodes as the encoding's floor.
+    /// This is TiTiler's `nodata_height`. `Some(h)` writes `h` there and marks the pixel as
+    /// data. A `raster-dem` layer needs this: a map renderer decodes the colour and takes no
+    /// account of the mask, so a masked pixel reads as the encoding's floor of -32,768 m or
+    /// -10,000 m.
     ///
-    /// `None` (the default) leaves the pixel masked. The colour under the mask is then the
-    /// encoding of 0 m, so a reader that decodes the picture itself and takes no account of
-    /// alpha sees sea level rather than that floor of -32,768 m or -10,000 m.
+    /// `None` (the default) leaves the pixel masked.
     #[inline(always)]
     pub const fn nodata_height(self) -> Option<f32> {
         match self {

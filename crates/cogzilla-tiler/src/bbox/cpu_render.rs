@@ -6,7 +6,7 @@ use cogzilla_kernel::{
 };
 
 use crate::plan::RenderStyle;
-use crate::encode::encode_styled_rgba_output;
+use crate::encode::encode_rgba_output;
 
 use super::coord_map::BboxCoordMap;
 use super::sampler::BboxSampler;
@@ -397,18 +397,17 @@ pub(super) fn render_cpu_rgba(
                 Some(blocks) => sampler.make_raw_src(blocks),
                 None => sampler.make_src(&refs),
             };
-            // A `nodata_height` is written here as data. A pixel left clear takes its colour in
-            // `encode_styled_rgba_output`.
-            let missing = cogzilla_kernel::terrain_missing_rgba(*algorithm);
             sampler.coord_map.for_each_uv(w, h, |i, u, v| {
                 let val = sampler.sample(&src, u, v);
                 if !val.is_nan() {
                     let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, val);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-                } else if missing[3] != 0 {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&missing);
                 }
             });
+            // A `nodata_height` is written as data where there was no sample.
+            if let Some(fill) = bands.terrain_nodata_fill() {
+                crate::encode::fill_clear_pixels(&mut rgba, fill);
+            }
         }
         RenderStyle::Dem {
             band_1based,
@@ -694,5 +693,5 @@ pub(super) fn render_cpu_rgba(
         cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
     }
 
-    encode_styled_rgba_output(bands, w, h, &rgba, format, return_mask)
+    encode_rgba_output(w, h, &rgba, format, return_mask)
 }

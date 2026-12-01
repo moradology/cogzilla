@@ -186,33 +186,6 @@ const PERCENTILE_RESCALE_ERR: &str =
     "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max";
 
 impl ParsedQuery {
-    /// True when `algorithm` is an elevation encoding (`terrarium`, `terrainrgb`). Its colour
-    /// is data, so a route left to pick a codec writes PNG for it and never JPEG.
-    pub(in crate::http) fn wants_lossless_output(&self) -> bool {
-        use cogzilla_tiler::algorithms::{AlgorithmId, lookup_algorithm};
-        self.algorithm
-            .as_deref()
-            .and_then(lookup_algorithm)
-            .is_some_and(|def| matches!(def.id, AlgorithmId::Terrarium | AlgorithmId::TerrainRgb))
-    }
-
-    /// True when neither the path (`ext`) nor `format=` names an output format, leaving the
-    /// route to pick JPEG or PNG by the picture's mask as TiTiler does. Never true for an
-    /// elevation encoding ([`Self::wants_lossless_output`]), which falls to the PNG default.
-    pub(in crate::http) fn auto_format(&self, ext: Option<&str>) -> bool {
-        ext.is_none() && self.format_param.is_none() && !self.wants_lossless_output()
-    }
-
-    /// The output format the request names, by the path (`ext`) or else `format=`; `png` for
-    /// an elevation encoding that names none; otherwise `None`, and the route picks
-    /// ([`Self::auto_format`]).
-    #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
-    pub(in crate::http) fn explicit_format(&self, ext: Option<&str>) -> Option<String> {
-        ext.map(str::to_string)
-            .or_else(|| self.format_param.clone())
-            .or_else(|| self.wants_lossless_output().then(|| "png".to_string()))
-    }
-
     #[inline]
     pub(in crate::http) fn has_explicit_tile_size(&self) -> bool {
         self.keys

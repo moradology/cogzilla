@@ -603,19 +603,15 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
     }
 }
 
-/// What Terrarium (alg_mode == 3) and Terrain-RGB (alg_mode == 4) write for a sample with no
-/// elevation: the encoding of `_pad1` metres, opaque when `_pad2` says a `nodata_height` was
-/// asked for and clear otherwise (0 m under the mask, not the encoding's floor). Mirrors
-/// `terrain_missing_rgba` on the CPU. Contours write transparent black.
+/// What a sample with no elevation is written as. Terrarium (alg_mode == 3) and Terrain-RGB
+/// (alg_mode == 4) write the encoding of `_pad1` metres, opaque, when `_pad2` says a
+/// `nodata_height` was asked for. Otherwise the pixel is transparent black. Mirrors
+/// `terrain_missing_rgba` on the CPU.
 fn terrain_missing_u32() -> u32 {
-    if (params.alg_mode != 3u && params.alg_mode != 4u) {
-        return 0u;
+    if ((params.alg_mode == 3u || params.alg_mode == 4u) && params._pad2 > 0.5) {
+        return eval_terrain_rgb_u32(params._pad1);
     }
-    let word = eval_terrain_rgb_u32(params._pad1);
-    if (params._pad2 > 0.5) {
-        return word;
-    }
-    return word & 0x00ffffffu;
+    return 0u;
 }
 
 /// Fused resample -> Terrarium RGB (alg_mode == 3), Mapbox Terrain-RGB (alg_mode == 4), or Contours (alg_mode == 11) packed RGBA8.

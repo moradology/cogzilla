@@ -8,7 +8,7 @@ use cogzilla_kernel::png_fast::{
     filter_sub_rgba_row, filter_sub_u8_row,
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
-use cogzilla_kernel::{ColorFormula, DemAlgorithm, OutputFormat};
+use cogzilla_kernel::{ColorFormula, OutputFormat};
 use cogzilla_raster::SampleType;
 
 use crate::error::TilerError;
@@ -57,9 +57,24 @@ pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: Output
     encode_rgba_output_as(w, h, rgba, format, return_mask, false)
 }
 
-/// [`encode_rgba_output`] for the picture of `style`: a terrain encoding
-/// ([`RenderStyle::terrain_encoding`]) goes through [`encode_terrain_rgba_output`].
-pub fn encode_styled_rgba_output(
+/// Give every clear pixel (alpha 0) of an RGBA picture the colour `fill`.
+///
+/// A mosaic draws each scene of a terrain encoding masked and then gives what no scene covered
+/// the `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) with this, so that one scene's
+/// fill cannot hide the next scene's data.
+pub fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
+    let fill = u32::from_ne_bytes(fill);
+    for p in rgba.chunks_exact_mut(4) {
+        // No branch on the store, so that it vectorises.
+        let word = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
+        p.copy_from_slice(&(if p[3] == 0 { fill } else { word }).to_ne_bytes());
+    }
+}
+
+/// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
+/// asked for a `nodata_height` has it written into the clear pixels first
+/// ([`fill_clear_pixels`]).
+pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
     h: usize,
@@ -67,109 +82,15 @@ pub fn encode_styled_rgba_output(
     format: OutputFormat,
     return_mask: bool,
 ) -> Bytes {
-    match style.terrain_encoding() {
-        Some(algorithm) => encode_terrain_rgba_output(algorithm, w, h, rgba, format, return_mask),
+    match style.terrain_nodata_fill() {
+        Some(fill) => {
+            let mut filled = rgba[..w.saturating_mul(h) * 4].to_vec();
+            fill_clear_pixels(&mut filled, fill);
+            encode_rgba_output(w, h, &filled, format, return_mask)
+        }
         None => encode_rgba_output(w, h, rgba, format, return_mask),
     }
 }
-
-/// Give every clear pixel (alpha 0) of a `Terrarium` or `TerrainRgb` picture
-/// [`cogzilla_kernel::terrain_missing_rgba`], so that one no sample or scene reached reads as
-/// that height and not as the encoding's floor.
-pub fn fill_terrain_missing(algorithm: DemAlgorithm, rgba: &mut [u8]) {
-    let missing = u32::from_ne_bytes(cogzilla_kernel::terrain_missing_rgba(algorithm));
-    for p in rgba.chunks_exact_mut(4) {
-        // No branch on the store, so that it vectorises.
-        let word = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]);
-        p.copy_from_slice(&(if p[3] == 0 { missing } else { word }).to_ne_bytes());
-    }
-}
-
-/// Encode a `Terrarium` or `TerrainRgb` picture, whose colour is an elevation at every pixel.
-///
-/// A clear pixel (alpha 0) is written as [`cogzilla_kernel::terrain_missing_rgba`], so that one
-/// no sample or scene reached reads as that height and not as the encoding's floor. Colour is
-/// otherwise written as given, masked or not, and never folded to grey, since a reader may
-/// decode it whatever the alpha says.
-pub fn encode_terrain_rgba_output(
-    algorithm: DemAlgorithm,
-    w: usize,
-    h: usize,
-    rgba: &[u8],
-    format: OutputFormat,
-    return_mask: bool,
-) -> Bytes {
-    let pixels = w.saturating_mul(h);
-    let rgba = &rgba[..pixels * 4];
-    let missing = cogzilla_kernel::terrain_missing_rgba(algorithm);
-    if format == OutputFormat::Png {
-        return encode_terrain_png(w, h, rgba, missing, return_mask);
-    }
-    let mut filled = rgba.to_vec();
-    fill_terrain_missing(algorithm, &mut filled);
-    match format {
-        OutputFormat::Webp { quality } if !return_mask => {
-            let rgb: Vec<u8> = filled.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-            encode_webp_rgb(w as u32, h as u32, &rgb, quality)
-        }
-        _ => encode_rgba_output_as(w, h, &filled, format, return_mask, false),
-    }
-}
-
-/// The PNG of [`encode_terrain_rgba_output`]: RGBA with `alpha`, RGB without. The clear pixels
-/// are given `missing` a row at a time on the way to the filter, which costs less than looking
-/// for them first or rewriting the picture.
-fn encode_terrain_png(w: usize, h: usize, rgba: &[u8], missing: [u8; 4], alpha: bool) -> Bytes {
-    let missing_word = u32::from_ne_bytes(missing);
-    PNG_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let (ref mut filtered, ref mut row_buf) = *guard;
-        let out = if alpha {
-            let stride = 1 + w * 4;
-            filtered.resize(h * stride, 0);
-            row_buf.resize(w * 4, 0);
-            for (src, out) in rgba.chunks_exact(w * 4).zip(filtered.chunks_exact_mut(stride)) {
-                substitute_clear(src, row_buf, missing_word);
-                filter_sub_rgba_row(row_buf, out);
-            }
-            encode_filtered_png(w as u32, h as u32, 6, filtered)
-        } else {
-            let stride = 1 + w * 3;
-            filtered.resize(h * stride, 0);
-            row_buf.resize(w * 3, 0);
-            for (src, out) in rgba.chunks_exact(w * 4).zip(filtered.chunks_exact_mut(stride)) {
-                for (s, d) in src.chunks_exact(4).zip(row_buf.chunks_exact_mut(3)) {
-                    d.copy_from_slice(if s[3] == 0 { &missing[..3] } else { &s[..3] });
-                }
-                filter_sub_rgb_row(row_buf, out);
-            }
-            encode_filtered_png(w as u32, h as u32, 2, filtered)
-        };
-        if filtered.capacity() > MAX_TLS_SCRATCH {
-            *filtered = Vec::new();
-        }
-        if row_buf.capacity() > MAX_TLS_SCRATCH {
-            *row_buf = Vec::new();
-        }
-        out
-    })
-}
-
-/// `src` into `dst` with every clear pixel replaced by `missing`. A function of its own, with
-/// no branch on the store, so that it vectorises.
-fn substitute_clear(src: &[u8], dst: &mut [u8], missing: u32) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let word = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
-        d.copy_from_slice(&(if s[3] == 0 { missing } else { word }).to_ne_bytes());
-    }
-}
-
-thread_local! {
-    /// The filtered rows and one row of scratch for the PNG encoders here.
-    static PNG_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
-}
-const MAX_TLS_SCRATCH: usize = 4 * 1024 * 1024;
 
 /// A grey PNG of an RGBA picture whose red is the grey: one channel, or two with `alpha`.
 pub fn grey_png(rgba: &[u8], width: usize, height: usize, alpha: bool) -> Bytes {
@@ -177,6 +98,11 @@ pub fn grey_png(rgba: &[u8], width: usize, height: usize, alpha: bool) -> Bytes 
 }
 
 fn encode_png_rgba_impl(w: usize, h: usize, rgba: &[u8], is_gray: bool, alpha: bool) -> Bytes {
+    thread_local! {
+        static PNG_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    const MAX_TLS_SCRATCH: usize = 4 * 1024 * 1024;
     PNG_SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (ref mut filtered, ref mut row_buf) = *guard;
@@ -395,55 +321,33 @@ pub fn encode_npy_f32_planes(planes: &[&[f32]], width: usize, height: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_codec::png::decode_png_rgba;
+    use cogzilla_kernel::DemAlgorithm;
 
     #[test]
-    fn terrain_pictures_keep_their_colour_under_the_mask() {
-        let terrarium = DemAlgorithm::Terrarium { nodata_height: None };
-        let data = [133u8, 133, 133, 255]; // 1413.52 m, and grey: r == g == b.
-        let px = |rgba: &[u8], i: usize| -> [u8; 4] { rgba[i * 4..i * 4 + 4].try_into().unwrap() };
-
-        // A canvas no scene reached: every pixel reads as 0 m, masked.
-        let png = encode_terrain_rgba_output(terrarium, 4, 4, &[0u8; 64], OutputFormat::Png, true);
-        let (_, _, rgba) = decode_png_rgba(&png).unwrap();
-        assert!(rgba.chunks_exact(4).all(|p| p == [128, 0, 0, 0]), "{rgba:?}");
-        // The ordinary encoder folds the same canvas to grey and blanks it.
-        let (_, _, plain) = decode_png_rgba(&encode_rgba_output(4, 4, &[0u8; 64], OutputFormat::Png, true)).unwrap();
-        assert!(plain.chunks_exact(4).all(|p| p == [0, 0, 0, 0]));
-
-        // Grey data beside a clear pixel is not folded to grey, which would blank the clear one.
+    fn a_mosaic_fills_clear_pixels_only_when_nodata_height_is_asked() {
+        let data = [133u8, 20, 7, 255];
         let mut half = data.repeat(16);
         half[4..8].fill(0);
-        let (_, _, rgba) = decode_png_rgba(&encode_terrain_rgba_output(terrarium, 4, 4, &half, OutputFormat::Png, true)).unwrap();
-        assert_eq!((px(&rgba, 0), px(&rgba, 1)), (data, [128, 0, 0, 0]));
+        let style = |nodata_height| RenderStyle::Terrain {
+            band_1based: 1,
+            algorithm: DemAlgorithm::Terrarium { nodata_height },
+            math: None,
+        };
 
-        // With no mask in the picture the colour is all there is.
-        let (_, _, rgba) = decode_png_rgba(&encode_terrain_rgba_output(terrarium, 4, 4, &half, OutputFormat::Png, false)).unwrap();
-        assert_eq!((px(&rgba, 0), px(&rgba, 1)), (data, [128, 0, 0, 255]));
+        // Unasked: the picture is encoded as it stands, the clear pixel still clear.
+        assert_eq!(style(None).terrain_nodata_fill(), None);
+        let raw = encode_mosaic_rgba_output(&style(None), 4, 4, &half, OutputFormat::RawRgba, true);
+        assert_eq!(raw[..], half[..]);
 
-        // A `nodata_height` is data.
-        let asked = DemAlgorithm::Terrarium { nodata_height: Some(250.0) };
-        let (_, _, rgba) = decode_png_rgba(&encode_terrain_rgba_output(asked, 4, 4, &half, OutputFormat::Png, true)).unwrap();
-        assert_eq!(px(&rgba, 1), [128, 250, 0, 255]);
+        // Asked: the clear pixel is that height, as data; data pixels are untouched.
+        assert_eq!(style(Some(250.0)).terrain_nodata_fill(), Some([128, 250, 0, 255]));
+        let raw = encode_mosaic_rgba_output(&style(Some(250.0)), 4, 4, &half, OutputFormat::RawRgba, true);
+        assert_eq!(raw[..8], [133, 20, 7, 255, 128, 250, 0, 255]);
+        assert!(raw.chunks_exact(4).skip(2).all(|p| p == data));
 
-        // Other codecs are handed the filled picture.
-        let raw = encode_terrain_rgba_output(terrarium, 4, 4, &half, OutputFormat::RawRgba, true);
-        assert_eq!(raw[..8], [133, 133, 133, 255, 128, 0, 0, 0]);
-        let mut whole = half.clone();
-        fill_terrain_missing(terrarium, &mut whole);
-        assert_eq!(raw[..], whole[..]);
-
-        // Only an elevation encoding takes this path.
-        let style = RenderStyle::Terrain { band_1based: 1, algorithm: terrarium, math: None };
-        assert_eq!(
-            encode_styled_rgba_output(&style, 4, 4, &half, OutputFormat::Png, true),
-            encode_terrain_rgba_output(terrarium, 4, 4, &half, OutputFormat::Png, true)
-        );
+        // Not an elevation encoding: nothing to fill.
         let contours = DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 };
-        let style = RenderStyle::Terrain { band_1based: 1, algorithm: contours, math: None };
-        assert_eq!(
-            encode_styled_rgba_output(&style, 4, 4, &half, OutputFormat::Png, true),
-            encode_rgba_output(4, 4, &half, OutputFormat::Png, true)
-        );
+        let contours = RenderStyle::Terrain { band_1based: 1, algorithm: contours, math: None };
+        assert_eq!(contours.terrain_nodata_fill(), None);
     }
 }

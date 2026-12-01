@@ -250,7 +250,7 @@ async fn handle_temporal_tile(
         .map(|(p, items)| (p.range.normalized_key(), p.selection.name().into_owned(), items.iter().map(item_name).collect()))
         .collect();
     let cache_key = format!("pgstac_twin:{base}:{}?{}|[{}]", rest.join("/"), ctx.raw_query, temporal_window_cache_sig(&sig_entries));
-    let auto_fmt = pq.auto_format((!ext.is_empty()).then_some(ext));
+    let auto_fmt = ext.is_empty() && pq.format_param.is_none();
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 
