@@ -44,16 +44,196 @@ pub const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
 ];
 
 #[inline]
-fn is_raster_tiff_asset(href: &str, mime_type: Option<&str>) -> bool {
-    if let Some(mt) = mime_type {
-        let lower = mt.to_ascii_lowercase();
-        if lower.contains("geotiff") || lower.contains("image/tiff") {
-            return true;
-        }
-    }
+fn is_raster_mime(mime_type: &str) -> bool {
+    let lower = mime_type.to_ascii_lowercase();
+    lower.contains("geotiff")
+        || lower.contains("image/tiff")
+        || lower.contains("image/jp2")
+        || lower.contains("application/x-netcdf")
+        || lower.contains("application/x-hdf")
+        || lower.contains("application/vnd.zarr")
+}
+
+#[inline]
+fn is_cog_mime(mime_type: &str) -> bool {
+    let lower = mime_type.to_ascii_lowercase();
+    lower.contains("profile=cloud-optimized")
+        && (lower.contains("geotiff") || lower.contains("image/tiff"))
+}
+
+#[inline]
+fn is_non_raster_mime(mime_type: &str) -> bool {
+    let media = mime_type
+        .split(';')
+        .next()
+        .unwrap_or(mime_type)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/svg+xml"
+            | "application/json"
+            | "application/geo+json"
+            | "application/xml"
+            | "text/xml"
+            | "application/pdf"
+            | "application/xhtml+xml"
+    ) || media.starts_with("text/")
+}
+
+#[inline]
+fn is_raster_extension(href: &str) -> bool {
     let path_part = href.split(['?', '#']).next().unwrap_or(href);
     let lower = path_part.to_ascii_lowercase();
-    lower.ends_with(".tif") || lower.ends_with(".tiff")
+    lower.ends_with(".tif")
+        || lower.ends_with(".tiff")
+        || lower.ends_with(".vrt")
+        || lower.ends_with(".cog")
+        || lower.ends_with(".jp2")
+        || lower.ends_with(".img")
+}
+
+#[inline]
+fn is_non_raster_extension(href: &str) -> bool {
+    let path_part = href.split(['?', '#']).next().unwrap_or(href);
+    let lower = path_part.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".xml")
+        || lower.ends_with(".json")
+        || lower.ends_with(".geojson")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".md")
+        || lower.ends_with(".csv")
+}
+
+#[inline]
+fn is_non_raster_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "thumbnail" | "rendered_preview" | "preview" | "metadata" | "tilejson" | "info"
+    )
+}
+
+#[inline]
+fn is_raster_tiff_asset(href: &str, mime_type: Option<&str>) -> bool {
+    if let Some(mt) = mime_type
+        && is_raster_mime(mt)
+    {
+        return true;
+    }
+    is_raster_extension(href)
+}
+
+struct StacAssetCandidate<'a> {
+    key: &'a str,
+    href: &'a str,
+    mime: Option<&'a str>,
+    roles: Vec<&'a str>,
+}
+
+/// Select the best raster asset href from STAC feature asset candidates.
+///
+/// Explicitly excludes non-raster / auxiliary assets (thumbnails, metadata, PNG/JPEG/XML/JSON
+/// media types or extensions) and prefers raster media types (COG > GeoTIFF/TIFF > raster
+/// extensions) and `data`/`visual` roles over overviews or untyped fallbacks.
+fn select_stac_raster_asset_href<'a>(assets: &[StacAssetCandidate<'a>]) -> Option<&'a str> {
+    let mut best: Option<((u8, usize, u8, &str), &'a str)> = None;
+
+    for asset in assets {
+        if asset.href.is_empty() {
+            continue;
+        }
+        let has_data_role = asset
+            .roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("data") || r.eq_ignore_ascii_case("visual"));
+        let has_excluded_role = asset.roles.iter().any(|r| {
+            matches!(
+                r.to_ascii_lowercase().as_str(),
+                "thumbnail" | "metadata" | "graphic"
+            )
+        });
+        let has_overview_role = asset
+            .roles
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("overview"));
+
+        if has_excluded_role && !has_data_role {
+            continue;
+        }
+        if asset.mime.is_some_and(is_non_raster_mime) {
+            continue;
+        }
+        let has_raster_mime = asset.mime.is_some_and(is_raster_mime);
+        let has_raster_ext = is_raster_extension(asset.href);
+        let is_raster = has_raster_mime || has_raster_ext;
+
+        if !has_raster_mime && is_non_raster_extension(asset.href) {
+            continue;
+        }
+        if is_non_raster_key(asset.key) && !has_raster_mime && !has_data_role {
+            continue;
+        }
+        if has_overview_role && !has_data_role && !is_raster {
+            continue;
+        }
+
+        let preferred_pos = DEFAULT_SCENE_ASSET_PRIORITY
+            .iter()
+            .position(|&p| p == asset.key)
+            .unwrap_or(usize::MAX);
+        let is_preferred_key = preferred_pos != usize::MAX;
+
+        let tier: u8 = if is_raster && is_preferred_key && (!has_overview_role || has_data_role) {
+            0
+        } else if is_raster && has_data_role {
+            1
+        } else if is_raster && !has_overview_role {
+            2
+        } else if is_raster {
+            3
+        } else if is_preferred_key || has_data_role {
+            4
+        } else {
+            5
+        };
+
+        let mime_rank: u8 = if asset.mime.is_some_and(is_cog_mime) {
+            0
+        } else if has_raster_mime {
+            1
+        } else if has_raster_ext {
+            2
+        } else {
+            3
+        };
+
+        let key_pos = if tier == 0 || tier == 4 {
+            preferred_pos
+        } else {
+            usize::MAX
+        };
+
+        let rank = (tier, key_pos, mime_rank, asset.key);
+        if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+            best = Some((rank, asset.href));
+        }
+    }
+
+    best.map(|(_, href)| href)
 }
 
 /// Select the canonical primary asset href from `(key, href, optional_mime_type)` entries:
@@ -549,21 +729,25 @@ impl InMemoryCatalog {
 
         if let Some(arr) = val.as_array() {
             for (i, item) in arr.iter().enumerate() {
+                if !item.is_object() {
+                    return Err(crate::CatalogError::InvalidJson(format!(
+                        "catalog entry {i} must be a JSON object"
+                    )));
+                }
                 let uri = item
                     .get("url")
                     .or_else(|| item.get("uri"))
                     .or_else(|| item.get("href"))
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
                         crate::CatalogError::InvalidJson(format!(
                             "catalog entry {i} missing url/uri/href"
                         ))
                     })?
                     .to_string();
-                let bbox_3857 = parse_entry_bbox(item).ok_or_else(|| {
-                    crate::CatalogError::InvalidJson(format!(
-                        "catalog entry {i} missing valid bbox or bbox_3857"
-                    ))
+                let bbox_3857 = parse_entry_bbox_checked(item).map_err(|reason| {
+                    crate::CatalogError::InvalidJson(format!("catalog entry {i} {reason}"))
                 })?;
                 let dt = extract_json_datetime_interval(item);
                 let priority = item
@@ -580,17 +764,31 @@ impl InMemoryCatalog {
                     dt,
                 ));
             }
+            if entries.is_empty() {
+                return Err(crate::CatalogError::InvalidJson(
+                    "catalog contains no scenes".into(),
+                ));
+            }
             return Ok(Self::new_with_datetimes(entries));
         }
 
-        if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
-            for feat in features {
-                let Some(bbox_3857) = parse_entry_bbox(feat) else {
-                    continue;
-                };
-                let Some(uri) = extract_stac_feature_uri(feat) else {
-                    continue;
-                };
+        if let Some(features_val) = val.get("features") {
+            let features = features_val.as_array().ok_or_else(|| {
+                crate::CatalogError::InvalidJson("catalog 'features' must be a JSON array".into())
+            })?;
+            for (i, feat) in features.iter().enumerate() {
+                if !feat.is_object() {
+                    return Err(crate::CatalogError::InvalidJson(format!(
+                        "catalog feature {i} must be a JSON object"
+                    )));
+                }
+                let label = format_feature_label(i, feat);
+                let bbox_3857 = parse_entry_bbox_checked(feat).map_err(|reason| {
+                    crate::CatalogError::InvalidJson(format!("{label} {reason}"))
+                })?;
+                let uri = extract_stac_feature_uri(feat).ok_or_else(|| {
+                    crate::CatalogError::InvalidJson(format!("{label} has no usable raster asset"))
+                })?;
                 let dt = extract_json_datetime_interval(feat);
                 let priority = feat
                     .get("properties")
@@ -604,6 +802,11 @@ impl InMemoryCatalog {
                         priority,
                     },
                     dt,
+                ));
+            }
+            if entries.is_empty() {
+                return Err(crate::CatalogError::InvalidJson(
+                    "catalog contains no scenes".into(),
                 ));
             }
             return Ok(Self::new_with_datetimes(entries));
@@ -704,14 +907,139 @@ pub(crate) fn parse_bbox4(v: &serde_json::Value) -> Option<[f64; 4]> {
     cogzilla_parquet::geoparquet::parse_bbox_json(v)
 }
 
-fn parse_entry_bbox(obj: &serde_json::Value) -> Option<[f64; 4]> {
-    if let Some(bb) = obj.get("bbox_3857").and_then(parse_bbox4) {
-        return Some(bb);
+fn format_feature_label(i: usize, feat: &serde_json::Value) -> String {
+    match feat.get("id") {
+        Some(serde_json::Value::String(id)) if !id.is_empty() => {
+            format!("catalog feature {i} (id '{id}')")
+        }
+        Some(serde_json::Value::Number(n)) => format!("catalog feature {i} (id {n})"),
+        _ => format!("catalog feature {i}"),
     }
-    if let Some(bb) = obj.get("bbox").and_then(parse_bbox4) {
-        return Some(wgs84_bbox_to_3857(bb));
+}
+
+struct BboxAcc {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    count: usize,
+}
+
+impl BboxAcc {
+    fn new() -> Self {
+        Self {
+            min_x: f64::INFINITY,
+            min_y: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            max_y: f64::NEG_INFINITY,
+            count: 0,
+        }
     }
-    None
+
+    fn push_pos(&mut self, v: &serde_json::Value) -> bool {
+        let Some(arr) = v.as_array() else {
+            return false;
+        };
+        if arr.len() < 2 {
+            return false;
+        }
+        let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+            return false;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+        self.count += 1;
+        true
+    }
+
+    fn push_positions(&mut self, v: &serde_json::Value) -> bool {
+        let Some(arr) = v.as_array() else {
+            return false;
+        };
+        arr.iter().all(|p| self.push_pos(p))
+    }
+
+    fn push_position_lists(&mut self, v: &serde_json::Value) -> bool {
+        let Some(arr) = v.as_array() else {
+            return false;
+        };
+        arr.iter().all(|l| self.push_positions(l))
+    }
+
+    fn push_polygons(&mut self, v: &serde_json::Value) -> bool {
+        let Some(arr) = v.as_array() else {
+            return false;
+        };
+        arr.iter().all(|p| self.push_position_lists(p))
+    }
+
+    fn finish(self) -> Option<[f64; 4]> {
+        (self.count > 0).then_some([self.min_x, self.min_y, self.max_x, self.max_y])
+    }
+}
+
+fn accumulate_geometry_bbox(geom: &serde_json::Value, acc: &mut BboxAcc, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(obj) = geom.as_object() else {
+        return false;
+    };
+    let Some(ty) = obj.get("type").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    match ty {
+        "Point" => obj.get("coordinates").is_some_and(|c| acc.push_pos(c)),
+        "MultiPoint" | "LineString" => obj.get("coordinates").is_some_and(|c| acc.push_positions(c)),
+        "MultiLineString" | "Polygon" => obj
+            .get("coordinates")
+            .is_some_and(|c| acc.push_position_lists(c)),
+        "MultiPolygon" => obj.get("coordinates").is_some_and(|c| acc.push_polygons(c)),
+        "GeometryCollection" => obj
+            .get("geometries")
+            .and_then(|g| g.as_array())
+            .is_some_and(|gs| {
+                gs.iter()
+                    .all(|g| accumulate_geometry_bbox(g, acc, depth + 1))
+            }),
+        _ => false,
+    }
+}
+
+/// Derive a WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounding box from a GeoJSON geometry.
+fn geojson_geometry_bbox(geom: &serde_json::Value) -> Option<[f64; 4]> {
+    let mut acc = BboxAcc::new();
+    if accumulate_geometry_bbox(geom, &mut acc, 0) {
+        acc.finish()
+    } else {
+        None
+    }
+}
+
+fn parse_entry_bbox_checked(obj: &serde_json::Value) -> Result<[f64; 4], &'static str> {
+    if let Some(v) = obj.get("bbox_3857")
+        && !v.is_null()
+    {
+        return parse_bbox4(v).ok_or("has invalid bbox_3857");
+    }
+    if let Some(v) = obj.get("bbox")
+        && !v.is_null()
+    {
+        let bb = parse_bbox4(v).ok_or("has invalid bbox")?;
+        return Ok(wgs84_bbox_to_3857(bb));
+    }
+    if let Some(geom) = obj.get("geometry")
+        && !geom.is_null()
+    {
+        let bb = geojson_geometry_bbox(geom).ok_or("has invalid geometry")?;
+        return Ok(wgs84_bbox_to_3857(bb));
+    }
+    Err("missing valid bbox, bbox_3857, or geometry")
 }
 
 fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
@@ -719,20 +1047,30 @@ fn extract_stac_feature_uri(feat: &serde_json::Value) -> Option<String> {
         .get("url")
         .or_else(|| feat.get("href"))
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
     {
         return Some(u.to_string());
     }
     let assets = feat.get("assets")?.as_object()?;
-    let mut entries: Vec<(&str, &str, Option<&str>)> = assets
+    let entries: Vec<StacAssetCandidate<'_>> = assets
         .iter()
         .filter_map(|(k, v)| {
             let href = v.get("href").and_then(|h| h.as_str())?;
             let mime = v.get("type").and_then(|t| t.as_str());
-            Some((k.as_str(), href, mime))
+            let roles = v
+                .get("roles")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            Some(StacAssetCandidate {
+                key: k.as_str(),
+                href,
+                mime,
+                roles,
+            })
         })
         .collect();
-    entries.sort_unstable_by_key(|&(k, _, _)| k);
-    select_primary_asset_href(&entries).map(str::to_string)
+    select_stac_raster_asset_href(&entries).map(str::to_string)
 }
 
 /// Encode an XYZ WebMercator tile `(z, x, y)` into a Bing/Mercantile quadkey string.
@@ -1649,5 +1987,270 @@ mod tests {
             }]
         }"#;
         load_catalog_json_str_for_uri(fc_remote, "https://stac.example/search").unwrap();
+    }
+
+    #[test]
+    fn feature_collection_derives_bbox_from_all_geojson_geometry_types() {
+        let cases: &[(&str, serde_json::Value, [f64; 4])] = &[
+            (
+                "point",
+                serde_json::json!({ "type": "Point", "coordinates": [-122.4, 37.8, 15.0] }),
+                [-122.4, 37.8, -122.4, 37.8],
+            ),
+            (
+                "multipoint",
+                serde_json::json!({ "type": "MultiPoint", "coordinates": [[-122.5, 37.5], [-122.1, 37.9]] }),
+                [-122.5, 37.5, -122.1, 37.9],
+            ),
+            (
+                "linestring",
+                serde_json::json!({ "type": "LineString", "coordinates": [[-122.6, 37.4], [-122.0, 38.0]] }),
+                [-122.6, 37.4, -122.0, 38.0],
+            ),
+            (
+                "multilinestring",
+                serde_json::json!({
+                    "type": "MultiLineString",
+                    "coordinates": [[[-123.0, 37.0], [-122.5, 37.5]], [[-122.2, 37.8], [-121.8, 38.2]]]
+                }),
+                [-123.0, 37.0, -121.8, 38.2],
+            ),
+            (
+                "polygon",
+                serde_json::json!({
+                    "type": "Polygon",
+                    "coordinates": [[[-122.5, 37.5], [-122.1, 37.5], [-122.1, 37.9], [-122.5, 37.9], [-122.5, 37.5]]]
+                }),
+                [-122.5, 37.5, -122.1, 37.9],
+            ),
+            (
+                "multipolygon",
+                serde_json::json!({
+                    "type": "MultiPolygon",
+                    "coordinates": [
+                        [[[-122.5, 37.5], [-122.3, 37.5], [-122.3, 37.7], [-122.5, 37.5]]],
+                        [[[-122.2, 37.8], [-121.9, 37.8], [-121.9, 38.1], [-122.2, 37.8]]]
+                    ]
+                }),
+                [-122.5, 37.5, -121.9, 38.1],
+            ),
+            (
+                "geometrycollection",
+                serde_json::json!({
+                    "type": "GeometryCollection",
+                    "geometries": [
+                        { "type": "Point", "coordinates": [-123.5, 36.5] },
+                        {
+                            "type": "Polygon",
+                            "coordinates": [[[-122.5, 37.5], [-122.0, 37.5], [-122.0, 38.5], [-122.5, 37.5]]]
+                        }
+                    ]
+                }),
+                [-123.5, 36.5, -122.0, 38.5],
+            ),
+        ];
+
+        for (name, geom, expected_wgs84) in cases {
+            let fc = serde_json::json!({
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "id": name,
+                    "geometry": geom,
+                    "assets": {
+                        "data": {
+                            "href": format!("https://cdn.example/{name}.tif"),
+                            "type": "image/tiff; application=geotiff"
+                        }
+                    }
+                }]
+            })
+            .to_string();
+            let cat = InMemoryCatalog::from_json_str(&fc)
+                .unwrap_or_else(|e| panic!("geometry '{name}' should derive bbox: {e}"));
+            assert_eq!(cat.len(), 1);
+            let b = cat.bounds_wgs84().expect("derived bounds");
+            for i in 0..4 {
+                assert!(
+                    (b[i] - expected_wgs84[i]).abs() < 1e-4,
+                    "{name}: axis {i} expected {} got {}",
+                    expected_wgs84[i],
+                    b[i]
+                );
+            }
+        }
+
+        // Explicit null bbox also falls back to geometry.
+        let fc_null_bbox = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "null-bbox",
+                "bbox": null,
+                "geometry": { "type": "Point", "coordinates": [-122.4, 37.8] },
+                "assets": { "visual": { "href": "/scene.tif" } }
+            }]
+        })
+        .to_string();
+        assert_eq!(InMemoryCatalog::from_json_str(&fc_null_bbox).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn feature_collection_rejects_unusable_features_and_empty_catalogs() {
+        // 1. Malformed string bbox -> error naming index and id (even if geometry is present).
+        let bad_bbox = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "bad-bbox-scene",
+                "bbox": ["-122.5", "37.5", "-122.1", "37.9"],
+                "geometry": { "type": "Point", "coordinates": [-122.3, 37.7] },
+                "assets": { "data": { "href": "/a.tif" } }
+            }]
+        })
+        .to_string();
+        let err = InMemoryCatalog::from_json_str(&bad_bbox).unwrap_err().to_string();
+        assert!(err.contains("feature 0"), "missing index: {err}");
+        assert!(err.contains("bad-bbox-scene"), "missing id: {err}");
+
+        // 2. Empty assets: {} -> error naming index and id.
+        let empty_assets = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "ok-0",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "assets": { "visual": { "href": "/ok.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "id": "empty-assets-1",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "assets": {}
+                }
+            ]
+        })
+        .to_string();
+        let err = InMemoryCatalog::from_json_str(&empty_assets).unwrap_err().to_string();
+        assert!(err.contains("feature 1"), "missing index: {err}");
+        assert!(err.contains("empty-assets-1"), "missing id: {err}");
+
+        // 3. Bare string in features -> error naming index.
+        let bare_str = r#"{"type":"FeatureCollection","features":["not-a-feature"]}"#;
+        let err = InMemoryCatalog::from_json_str(bare_str).unwrap_err().to_string();
+        assert!(err.contains("feature 0"), "missing index: {err}");
+
+        // 4. Missing both bbox and geometry -> error naming index and id.
+        let no_spatial = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "no-geom",
+                "assets": { "data": { "href": "/a.tif" } }
+            }]
+        })
+        .to_string();
+        let err = InMemoryCatalog::from_json_str(&no_spatial).unwrap_err().to_string();
+        assert!(err.contains("feature 0"), "missing index: {err}");
+        assert!(err.contains("no-geom"), "missing id: {err}");
+
+        // 5. Empty FeatureCollection and empty array -> refused as zero-scene catalog.
+        let err = InMemoryCatalog::from_json_str(r#"{"type":"FeatureCollection","features":[]}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no scenes"), "unexpected error: {err}");
+
+        let err = InMemoryCatalog::from_json_str("[]").unwrap_err().to_string();
+        assert!(err.contains("no scenes"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn feature_collection_asset_selection_prefers_rasters_and_rejects_thumbnail_only() {
+        // 1. PNG thumbnail only -> rejected with index and id.
+        let thumb_only = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "thumb-only-scene",
+                "bbox": [-122.5, 37.5, -122.1, 37.9],
+                "assets": {
+                    "thumbnail": {
+                        "href": "https://cdn.example/thumb.png",
+                        "type": "image/png",
+                        "roles": ["thumbnail"]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let err = InMemoryCatalog::from_json_str(&thumb_only).unwrap_err().to_string();
+        assert!(err.contains("feature 0"), "missing index: {err}");
+        assert!(err.contains("thumb-only-scene"), "missing id: {err}");
+
+        // 2. Thumbnail + GeoTIFF -> picks GeoTIFF (even when thumbnail sorts alphabetically first).
+        let mixed = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "mixed-scene",
+                "bbox": [-122.5, 37.5, -122.1, 37.9],
+                "assets": {
+                    "a_thumbnail": {
+                        "href": "https://cdn.example/thumb.png",
+                        "type": "image/png",
+                        "roles": ["thumbnail"]
+                    },
+                    "b_metadata": {
+                        "href": "https://cdn.example/meta.xml",
+                        "type": "application/xml",
+                        "roles": ["metadata"]
+                    },
+                    "c_overview": {
+                        "href": "https://cdn.example/overview.tif",
+                        "type": "image/tiff",
+                        "roles": ["overview"]
+                    },
+                    "z_analytic": {
+                        "href": "https://cdn.example/analytic.tif",
+                        "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+                        "roles": ["data"]
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let cat = InMemoryCatalog::from_json_str(&mixed).unwrap();
+        let bb = wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+        assert_eq!(
+            cat.query_bbox_3857(bb[0], bb[1], bb[2], bb[3]),
+            vec!["https://cdn.example/analytic.tif".to_string()]
+        );
+
+        // 3. Key named "visual" that is actually a PNG must NOT beat a real GeoTIFF asset.
+        let png_visual = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": "png-visual",
+                "bbox": [-122.5, 37.5, -122.1, 37.9],
+                "assets": {
+                    "visual": {
+                        "href": "https://cdn.example/visual.png",
+                        "type": "image/png"
+                    },
+                    "band1": {
+                        "href": "https://cdn.example/band1.tif",
+                        "type": "image/tiff; application=geotiff"
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let cat = InMemoryCatalog::from_json_str(&png_visual).unwrap();
+        assert_eq!(
+            cat.query_bbox_3857(bb[0], bb[1], bb[2], bb[3]),
+            vec!["https://cdn.example/band1.tif".to_string()]
+        );
     }
 }

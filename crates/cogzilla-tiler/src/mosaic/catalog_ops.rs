@@ -317,9 +317,9 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     store: &Arc<S>,
     spec: &Value,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
-    if let Some(cat_val) = spec.get("catalog") {
+    let catalog = if let Some(cat_val) = spec.get("catalog") {
         load_catalog_json_str_for_uri(&cat_val.to_string(), "")
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
     } else if let Some(search_url) = spec.get("stac_api_url").and_then(|v| v.as_str()) {
         cogzilla_io::check_uri_allowed(search_url)?;
         let mut search_body = serde_json::Map::new();
@@ -343,7 +343,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
                 other => TilerError::BadRequest(format!("STAC API search failed: {other}")),
             })?;
         load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
     } else if let Some(gp_url) = spec
         .get("geoparquet_url")
         .and_then(|v| v.as_str())
@@ -357,13 +357,17 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
         let cat = GeoparquetCatalog::open(Arc::clone(store), gp_url, opts)
             .await
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-        Ok(cat as Arc<dyn SceneCatalog>)
+        cat as Arc<dyn SceneCatalog>
     } else {
-        Err(TilerError::BadRequest(
+        return Err(TilerError::BadRequest(
             "expected 'catalog', 'stac_api_url', or 'geoparquet_url' in /mosaic/register body"
                 .into(),
-        ))
+        ));
+    };
+    if catalog.is_empty() {
+        return Err(TilerError::BadRequest("catalog contains no scenes".into()));
     }
+    Ok(catalog)
 }
 
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
