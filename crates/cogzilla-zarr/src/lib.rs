@@ -45,6 +45,7 @@ mod codec_primitives;
 pub mod codecs;
 pub mod crs;
 pub mod curvilinear;
+pub mod decode_pool;
 pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
