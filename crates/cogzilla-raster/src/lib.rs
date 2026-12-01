@@ -15,7 +15,7 @@
 //! |---|---|
 //! | Represent and inspect pixel sample types | [`SampleType`], [`SampleType::from_numpy_name`], [`SampleType::bytes_per_sample`] |
 //! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`] |
-//! | Work with bounding boxes, sizes, ranges, and CRS tags | [`Bounds`], [`Size`], [`ValueRange`], [`Crs`], [`bboxes_intersect`] |
+//! | Work with bounding boxes, sizes, ranges, bands, and CRS tags | [`Bounds`], [`Size`], [`ValueRange`], [`ByteRange`], [`BandIndex`], [`Crs`], [`bboxes_intersect`] |
 //! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`lonlat_deg_to_mercator`], [`mercator_to_lonlat_deg`] |
 //! | Store 64-byte SIMD-aligned decoded raster tiles | [`AlignedF32Slab`], [`BandData`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
 //! | Carry GeoTIFF GeoKeys, GCP polynomials, and RPCs | [`GeoKeys`], [`GcpPoly`], [`fit_gcps`], [`RpcCoeffs`] |
@@ -64,7 +64,7 @@ pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
-pub use vocab::{Bounds, Crs, Size, ValueRange};
+pub use vocab::{BandIndex, Bounds, ByteRange, Crs, Size, ValueRange};
 
 /// Whether a floating-point validity mask sample represents a valid pixel.
 ///

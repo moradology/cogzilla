@@ -4093,6 +4093,8 @@ impl CogStore {
     ///
     /// Note: takes half-open `[start, end)` bounds (matching `CogSource::fetch_range`), unlike
     /// [`Self::fetch_uri_ranges`] and [`ByteStore::get_range`], which take `(offset, len)`.
+    /// Prefer [`Self::fetch_uri_byte_range`] with [`crate::ByteRange`] to avoid mixing up the
+    /// two conventions.
     pub async fn fetch_uri_range(
         &self,
         uri: &str,
@@ -4125,18 +4127,55 @@ impl CogStore {
         source.fetch_range(start, end).await
     }
 
+    /// Fetch a typed [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
+    ///
+    /// Zero-overhead wrapper around [`Self::fetch_uri_range`] that eliminates ambiguity between
+    /// half-open `[start, end)` bounds and `(offset, len)` pairs.
+    #[inline]
+    pub async fn fetch_uri_byte_range(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+    ) -> Result<bytes::Bytes, IoError> {
+        self.fetch_uri_range(uri, range.start, range.end).await
+    }
+
     /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order, coalescing
     /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
     /// even when cross-request `COGZILLA_RANGE_COALESCE_MS` is disabled (`0`).
     ///
     /// Note: each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
     /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
-    /// Ranges with `len > u32::MAX` are fetched directly via `CogSource::fetch_range` without
-    /// truncating to `u32`.
+    /// Prefer [`Self::fetch_uri_byte_ranges`] with [`crate::ByteRange`] to avoid mixing up the
+    /// two conventions. Ranges with `len > u32::MAX` are fetched directly via
+    /// `CogSource::fetch_range` without truncating to `u32`.
     pub async fn fetch_uri_ranges(
         &self,
         uri: &str,
         ranges: &[(u64, u64)],
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        self.fetch_uri_ranges_with(uri, ranges, |&r| r).await
+    }
+
+    /// Fetch multiple typed [`crate::ByteRange`]s from `uri` in caller order, coalescing
+    /// nearby ranges into fewer upstream `Range` GETs.
+    ///
+    /// Zero-overhead wrapper around the same coalesced batch path as [`Self::fetch_uri_ranges`]
+    /// that eliminates ambiguity between half-open `[start, end)` bounds and `(offset, len)` pairs.
+    pub async fn fetch_uri_byte_ranges(
+        &self,
+        uri: &str,
+        ranges: &[crate::ByteRange],
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        self.fetch_uri_ranges_with(uri, ranges, |r| r.to_offset_len())
+            .await
+    }
+
+    async fn fetch_uri_ranges_with<T>(
+        &self,
+        uri: &str,
+        ranges: &[T],
+        to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
 
@@ -4148,7 +4187,7 @@ impl CogStore {
         let source = self.open_source_unchecked(uri)?;
 
         if ranges.len() == 1 && self.range_coalescer.is_enabled() {
-            let (offset, len) = ranges[0];
+            let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
             }
@@ -4175,7 +4214,8 @@ impl CogStore {
 
         let mut reqs = Vec::with_capacity(ranges.len());
         let mut oversized = Vec::new();
-        for (slot, &(offset, len)) in ranges.iter().enumerate() {
+        for (slot, item) in ranges.iter().enumerate() {
+            let (offset, len) = to_offset_len(item);
             if len == 0 {
                 continue;
             }
@@ -5269,5 +5309,61 @@ mod tests {
         assert!(store.disk_cache.is_none());
         assert!(store.allowlist().check_url("https://example.com/public/a.tif").is_ok());
         assert!(store.allowlist().check_url("https://evil.example/a.tif").is_err());
+    }
+
+    #[tokio::test]
+    async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
+        use crate::ByteRange;
+        use crate::byte_store::{ByteStore, MemoryByteStore};
+
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let r1 = ByteRange::from_start_end(4, 10).unwrap();
+        let r2 = ByteRange::from_offset_len(10, 6).unwrap();
+        let r_empty = ByteRange::from_start_end(12, 12).unwrap();
+        let r3 = ByteRange::from_start_end(30, 36).unwrap();
+
+        // 1. MemoryByteStore (offset, len) via ByteRange::to_offset_len
+        let mem = MemoryByteStore::new();
+        mem.insert("mem://blob.bin", payload.as_slice());
+        for range in [r1, r2, r_empty, r3] {
+            let (offset, len) = range.to_offset_len();
+            let resp = mem.get_range("mem://blob.bin", offset, len).await.unwrap();
+            assert_eq!(
+                &resp.bytes[..],
+                &payload[range.start as usize..range.end as usize]
+            );
+        }
+
+        // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cogzilla-io-byte-range-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, payload).unwrap();
+        let uri = tmp_path.to_str().unwrap();
+
+        let store = CogStore::builder().range_coalescing(false).build();
+
+        // Single range matches fetch_uri_range
+        let single = store.fetch_uri_byte_range(uri, r1).await.unwrap();
+        let single_raw = store.fetch_uri_range(uri, r1.start, r1.end).await.unwrap();
+        assert_eq!(single, single_raw);
+        assert_eq!(&single[..], b"456789");
+
+        // Empty slice returns empty vec
+        assert!(store.fetch_uri_byte_ranges(uri, &[]).await.unwrap().is_empty());
+
+        // Multi-range matches fetch_uri_ranges and preserves caller order + empty ranges
+        let ranges = [r3, r_empty, r1, r2];
+        let offset_lens: Vec<(u64, u64)> = ranges.iter().map(|r| r.to_offset_len()).collect();
+        let batch = store.fetch_uri_byte_ranges(uri, &ranges).await.unwrap();
+        let batch_raw = store.fetch_uri_ranges(uri, &offset_lens).await.unwrap();
+        assert_eq!(batch, batch_raw);
+        assert_eq!(&batch[0][..], b"uvwxyz");
+        assert!(batch[1].is_empty());
+        assert_eq!(&batch[2][..], b"456789");
+        assert_eq!(&batch[3][..], b"abcdef");
+
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
