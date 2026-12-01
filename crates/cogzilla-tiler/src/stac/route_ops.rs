@@ -43,25 +43,6 @@ pub struct StacPreviewPlan {
     pub use_default_ortho: bool,
 }
 
-impl StacPreviewPlan {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        render_bbox: [f64; 4],
-        out_bbox: [f64; 4],
-        dst_crs: CrsModel,
-        out_epsg: u16,
-        native_preview: bool,
-        (out_w, out_h): (u32, u32),
-        use_primary_resample: bool,
-        use_default_ortho: bool,
-    ) -> Self {
-        Self {
-            render_bbox, out_bbox, dst_crs, out_epsg, native_preview, out_w, out_h,
-            use_primary_resample, use_default_ortho,
-        }
-    }
-}
-
 /// Choose the CRS, bounding boxes, dimensions, and native-preview mode for `/stac/preview`.
 #[allow(clippy::too_many_arguments)]
 pub fn choose_stac_preview_plan<S: CogBlockStore>(
@@ -96,8 +77,18 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
 
     if let Some((dst_crs, dst_epsg)) = dst_crs_opt {
         let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-        let dims = explicit_dims.unwrap_or_else(|| resolve_dst_dims(dst_crs, dst_bbox));
-        return Ok(StacPreviewPlan::new(dst_bbox, dst_bbox, dst_crs.clone(), *dst_epsg, false, dims, true, false));
+        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| resolve_dst_dims(dst_crs, dst_bbox));
+        return Ok(StacPreviewPlan {
+            render_bbox: dst_bbox,
+            out_bbox: dst_bbox,
+            dst_crs: dst_crs.clone(),
+            out_epsg: *dst_epsg,
+            native_preview: false,
+            out_w,
+            out_h,
+            use_primary_resample: true,
+            use_default_ortho: false,
+        });
     }
     if multi_epoch && (!all_same_cog_grid || footprint_mode == EpochFootprintMode::Union) {
         let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, CrsModel::Geographic) {
@@ -106,14 +97,25 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
             (CrsModel::Geographic, 4326)
         };
         let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
-        let dims = explicit_dims.unwrap_or_else(|| {
+        let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
             let (dw, dh) = aspect_preserving_dims(eval_bbox, max_size);
             resolve_query_dims(dw, dh, req_w, req_h)
         });
-        return Ok(StacPreviewPlan::new(eval_bbox, eval_bbox, eval_crs, eval_epsg, false, dims, true, true));
+        return Ok(StacPreviewPlan {
+            render_bbox: eval_bbox,
+            out_bbox: eval_bbox,
+            dst_crs: eval_crs,
+            out_epsg: eval_epsg,
+            native_preview: false,
+            out_w,
+            out_h,
+            use_primary_resample: true,
+            use_default_ortho: true,
+        });
     }
 
-    let dims = explicit_dims.unwrap_or_else(|| preview_scaled_dims(full_w, full_h, max_size, req_w, req_h));
+    let (out_w, out_h) = explicit_dims
+        .unwrap_or_else(|| preview_scaled_dims(full_w, full_h, max_size, req_w, req_h));
     let north_up_aligned = first_cog.is_none_or(|c| {
         let f = c.index.full_res();
         f.pixel_to_crs.is_axis_aligned() && f.pixel_to_crs.a > 0.0 && f.pixel_to_crs.e < 0.0
@@ -127,11 +129,41 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
     if (style_ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active))
         || (rpc_active && ortho.is_explicitly_requested())
     {
-        Ok(StacPreviewPlan::new(bbox, bbox, CrsModel::Geographic, 4326, false, dims, true, false))
+        Ok(StacPreviewPlan {
+            render_bbox: bbox,
+            out_bbox: bbox,
+            dst_crs: CrsModel::Geographic,
+            out_epsg: 4326,
+            native_preview: false,
+            out_w,
+            out_h,
+            use_primary_resample: true,
+            use_default_ortho: false,
+        })
     } else if style_ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
-        Ok(StacPreviewPlan::new(nat_bbox, nat_bbox, crs, nat_epsg.unwrap_or(4326), false, dims, false, false))
+        Ok(StacPreviewPlan {
+            render_bbox: nat_bbox,
+            out_bbox: nat_bbox,
+            dst_crs: crs,
+            out_epsg: nat_epsg.unwrap_or(4326),
+            native_preview: false,
+            out_w,
+            out_h,
+            use_primary_resample: false,
+            use_default_ortho: false,
+        })
     } else {
-        Ok(StacPreviewPlan::new(bbox, nat_bbox, CrsModel::Geographic, nat_epsg.unwrap_or(4326), true, dims, false, false))
+        Ok(StacPreviewPlan {
+            render_bbox: bbox,
+            out_bbox: nat_bbox,
+            dst_crs: CrsModel::Geographic,
+            out_epsg: nat_epsg.unwrap_or(4326),
+            native_preview: true,
+            out_w,
+            out_h,
+            use_primary_resample: false,
+            use_default_ortho: false,
+        })
     }
 }
 

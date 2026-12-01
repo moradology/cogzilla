@@ -7,7 +7,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zarr::ZarrGeo;
 use cogzilla_zonal::PolygonMask;
 
-use super::grid::{ZarrRectPlan, plan_zarr_rect_uv};
+use super::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 
 pub fn sample_zarr_scalar(
     src: &BandSource<'_>,
@@ -180,21 +180,31 @@ pub struct BuiltZarrRectCoords {
     pub lon_wrap_shift: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`build_zarr_rect_coords`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZarrRectCoordsParams<'a> {
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub geo: &'a ZarrGeo,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub halo: usize,
+    pub poly_mask: Option<&'a PolygonMask>,
+}
+
 pub fn build_zarr_rect_coords(
-    dst_crs: &CrsModel,
-    _dst_epsg: Option<u16>,
-    dst_bounds: [f64; 4],
-    geo: &ZarrGeo,
-    _ifd_w: u32,
-    _ifd_h: u32,
-    out_w: u32,
-    out_h: u32,
-    halo: usize,
-    poly_mask: Option<&PolygonMask>,
-    _mask_mode_all_touched: bool,
+    params: &ZarrRectCoordsParams<'_>,
 ) -> Result<Option<BuiltZarrRectCoords>, cogzilla_zarr::ZarrError> {
-    let Some(plan) = plan_zarr_rect_uv(
+    let ZarrRectCoordsParams {
+        dst_crs,
+        dst_bounds,
+        geo,
+        out_w,
+        out_h,
+        halo,
+        poly_mask,
+    } = *params;
+    let Some(plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo,
         dst_crs,
         dst_bounds,
@@ -202,9 +212,9 @@ pub fn build_zarr_rect_coords(
         out_h,
         halo,
         poly_mask,
-        false,
-        2,
-    ) else {
+        native_preview: false,
+        pad: 2,
+    }) else {
         return Ok(None);
     };
     let grid_w = (out_w as usize) + 2 * halo;

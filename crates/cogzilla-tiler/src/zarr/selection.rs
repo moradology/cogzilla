@@ -288,18 +288,42 @@ pub async fn coord_range_hint<Z: ZarrStore>(
     format!("indices [0..{}] (len={len})", len.saturating_sub(1))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`resolve_non_spatial_slices_parts`].
+pub struct ZarrNonSpatialSliceParams<'a, Z: ZarrStore> {
+    pub store: &'a Z,
+    pub hierarchy: &'a ZarrHierarchy,
+    pub group: &'a GroupView<'a>,
+    pub var_name: &'a str,
+    pub rank: usize,
+    pub dims: &'a ArrangedDims,
+    pub sel_params: &'a [String],
+    pub bidx_0based: Option<u64>,
+    pub decode_times: bool,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrNonSpatialSliceParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrNonSpatialSliceParams")
+            .field("var_name", &self.var_name)
+            .field("rank", &self.rank)
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
-    store: &Z,
-    hierarchy: &ZarrHierarchy,
-    group: &GroupView<'_>,
-    var_name: &str,
-    rank: usize,
-    dims: &ArrangedDims,
-    sel_params: &[String],
-    bidx_0based: Option<u64>,
-    decode_times: bool,
+    params: &ZarrNonSpatialSliceParams<'_, Z>,
 ) -> Result<Vec<(usize, u64)>, ZarrError> {
+    let ZarrNonSpatialSliceParams {
+        store,
+        hierarchy,
+        group,
+        var_name,
+        rank,
+        dims,
+        sel_params,
+        bidx_0based,
+        decode_times,
+    } = *params;
     let specs = if sel_params.is_empty() {
         Vec::new()
     } else {
@@ -417,7 +441,6 @@ pub fn find_coord_meta<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
     store: &Z,
     hierarchy: &ZarrHierarchy,
@@ -689,19 +712,43 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`resolve_zarr_selection`].
+pub struct ZarrSelectionParams<'a, Z: ZarrStore> {
+    pub store: &'a Z,
+    pub hierarchy: &'a ZarrHierarchy,
+    pub group: &'a GroupView<'a>,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub sel_params: &'a [String],
+    pub bidx_0based: Option<u64>,
+    pub decode_times: bool,
+    pub temporal_op: Option<&'a str>,
+    pub trend_unit: Option<&'a str>,
+    pub threshold_explicit: Option<f64>,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrSelectionParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrSelectionParams")
+            .field("temporal_op", &self.temporal_op)
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn resolve_zarr_selection<Z: ZarrStore>(
-    store: &Z,
-    hierarchy: &ZarrHierarchy,
-    group: &GroupView<'_>,
-    sel_var: &SelectedVariable<'_>,
-    sel_params: &[String],
-    bidx_0based: Option<u64>,
-    decode_times: bool,
-    temporal_op: Option<&str>,
-    trend_unit: Option<&str>,
-    threshold_explicit: Option<f64>,
+    params: &ZarrSelectionParams<'_, Z>,
 ) -> Result<ZarrBandSelection, ZarrError> {
+    let ZarrSelectionParams {
+        store,
+        hierarchy,
+        group,
+        sel_var,
+        sel_params,
+        bidx_0based,
+        decode_times,
+        temporal_op,
+        trend_unit,
+        threshold_explicit,
+    } = *params;
     let parsed_op = temporal_op.map(parse_temporal_op).transpose()?;
     let parsed_unit = trend_unit.map(TrendUnit::parse).transpose()?;
 
@@ -711,17 +758,17 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
                 detail: "parameter 'trend_unit' requires ?temporal_op=...".into(),
             });
         }
-        let pinned = resolve_non_spatial_slices_parts(
+        let pinned = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
             store,
             hierarchy,
             group,
-            &sel_var.name,
-            sel_var.meta.rank(),
-            &sel_var.dims,
+            var_name: &sel_var.name,
+            rank: sel_var.meta.rank(),
+            dims: &sel_var.dims,
             sel_params,
             bidx_0based,
             decode_times,
-        )
+        })
         .await?;
         return Ok(ZarrBandSelection::Single(pinned));
     };
@@ -759,22 +806,52 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`read_zarr_window`].
+pub struct ZarrWindowReadParams<'a, Z: ZarrStore> {
+    pub store: &'a Z,
+    pub caches: &'a ZarrCaches,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub selection: &'a ZarrBandSelection,
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub max_concurrency: usize,
+    pub caps: &'a ZarrCaps,
+    pub nodata: Option<f64>,
+    pub unscale: bool,
+    pub gpu: Option<&'a dyn TemporalCubeGpu>,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrWindowReadParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrWindowReadParams")
+            .field("x0", &self.x0)
+            .field("y0", &self.y0)
+            .field("x1", &self.x1)
+            .field("y1", &self.y1)
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn read_zarr_window<Z: ZarrStore>(
-    store: &Z,
-    caches: &ZarrCaches,
-    sel_var: &SelectedVariable<'_>,
-    selection: &ZarrBandSelection,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata: Option<f64>,
-    unscale: bool,
-    gpu: Option<&dyn TemporalCubeGpu>,
+    params: &ZarrWindowReadParams<'_, Z>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
+    let ZarrWindowReadParams {
+        store,
+        caches,
+        sel_var,
+        selection,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        nodata,
+        unscale,
+        gpu,
+    } = *params;
     let wb = match selection {
         ZarrBandSelection::Single(pinned) => {
             read_chunk_window_with_slices_and_caps(

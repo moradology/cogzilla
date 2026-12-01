@@ -186,20 +186,34 @@ pub(super) fn map_separable_y_val(geo: &ZarrGeo, dst_crs: &CrsModel, mid_x: f64,
     })
 }
 
+/// Parameters for [`plan_zarr_rect_uv`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZarrRectUvParams<'a> {
+    pub geo: &'a ZarrGeo,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub out_w: u32,
+    pub out_h: u32,
+    pub halo: usize,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub native_preview: bool,
+    pub pad: u32,
+}
+
 /// Plan `(u, v)` source pixel coordinates and covering chunk window `[wx0..wx1, wy0..wy1]`
 /// for any rectangular output grid `(out_w × out_h)` with `halo` border pixels.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_zarr_rect_uv(
-    geo: &ZarrGeo,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    out_w: u32,
-    out_h: u32,
-    halo: usize,
-    poly_mask: Option<&PolygonMask>,
-    native_preview: bool,
-    pad: u32,
-) -> Option<ZarrRectPlan> {
+pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> {
+    let ZarrRectUvParams {
+        geo,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        halo,
+        poly_mask,
+        native_preview,
+        pad,
+    } = *params;
     let ifd_w = geo.width;
     let ifd_h = geo.height;
     let grid_w = (out_w as usize) + 2 * halo;

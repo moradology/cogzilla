@@ -42,18 +42,32 @@ pub fn zarr_wide_f64_dtype(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_zarr_f64_plane(
-    vals: &[f64],
-    out_w: u32,
-    out_h: u32,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_dtype: SampleType,
-    return_mask: bool,
-    tiff_options: GeoTiffWriteOptions,
-    fmt: OutputFormat,
-) -> Bytes {
+/// Parameters for [`encode_zarr_f64_plane`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZarrF64EncodeParams<'a> {
+    pub vals: &'a [f64],
+    pub out_w: u32,
+    pub out_h: u32,
+    pub dst_bounds: [f64; 4],
+    pub dst_epsg: u16,
+    pub out_dtype: SampleType,
+    pub return_mask: bool,
+    pub tiff_options: GeoTiffWriteOptions,
+    pub fmt: OutputFormat,
+}
+
+pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
+    let ZarrF64EncodeParams {
+        vals,
+        out_w,
+        out_h,
+        dst_bounds,
+        dst_epsg,
+        out_dtype,
+        return_mask,
+        tiff_options,
+        fmt,
+    } = *params;
     match fmt {
         OutputFormat::Npy => encode_npy_typed_f64(
             vals,
@@ -168,7 +182,6 @@ pub fn resolve_zarr_tif_dtype(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn encode_zarr_raw_tif(
     raw_f32_le: &[u8],
     out_w: u32,

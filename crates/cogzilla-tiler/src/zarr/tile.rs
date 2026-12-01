@@ -27,122 +27,83 @@ use crate::vector::{
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
-    ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, configure_band_source, encode_zarr_npy,
+    ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
+    ZarrRenderSpec, ZarrWindowReadParams, configure_band_source, encode_zarr_npy,
     encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window,
     render_zarr_coords_to_bytes_with_path, render_zarr_rect_scalar_plane, resolve_zarr_tif_dtype,
     zarr_wide_f64_dtype,
 };
 
-/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
-/// and falling back to general rendering otherwise, returning both encoded bytes and [`RenderPath`].
-#[allow(clippy::too_many_arguments)]
-pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    tms_id: &str,
-    tms_epsg: u16,
-    coord: TileCoord,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    tile_size: u32,
-    out_dim: u32,
-    buffer: f32,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Result<(Bytes, RenderPath), ZarrError> {
-    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
-        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
-    let styled_tif = fmt == OutputFormat::RawF32
-        && (opts.rescale.is_some()
-            || opts.colormap_explicit
-            || opts.has_colormap_override
-            || opts.has_color_formula);
-    let needs_general = opts.has_algorithm
-        || opts.has_expression
-        || opts.has_color_formula
-        || opts.has_colormap_override
-        || buffer > 0.0
-        || !opts.return_mask;
+/// Parameters for [`render_zarr_tile_raster_bytes`] and [`render_zarr_tile_raster_bytes_with_path`].
+pub struct ZarrTileRenderParams<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store_url: &'a str,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub tms_id: &'a str,
+    pub tms_epsg: u16,
+    pub coord: TileCoord,
+    pub dst_crs: &'a CrsModel,
+    pub tile_bounds: [f64; 4],
+    pub tile_size: u32,
+    pub out_dim: u32,
+    pub buffer: f32,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: &'a ZarrRenderSpec,
+    pub fmt: OutputFormat,
+}
 
-    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
-        render_zarr_tile_fast_256_with_path(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            tms_id,
-            tms_epsg,
-            coord,
-            dst_crs,
-            tile_bounds,
-            opts,
-            fmt,
-        )
-        .await
-    } else {
-        render_zarr_coords_to_bytes_with_path(
-            gpu,
-            stats,
-            caches,
-            store_url,
-            validator,
-            store,
-            sel_var,
-            geo,
-            selection,
-            dst_crs,
-            tile_bounds,
-            tms_epsg,
-            out_dim,
-            out_dim,
-            None,
-            opts,
-            spec,
-            fmt,
-        )
-        .await
+impl<Z: ZarrStore> std::fmt::Debug for ZarrTileRenderParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrTileRenderParams")
+            .field("store_url", &self.store_url)
+            .field("tms_id", &self.tms_id)
+            .field("coord", &self.coord)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters for [`render_zarr_tile_fast_256`].
+pub struct ZarrTileFast256Params<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store_url: &'a str,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub tms_id: &'a str,
+    pub tms_epsg: u16,
+    pub coord: TileCoord,
+    pub dst_crs: &'a CrsModel,
+    pub tile_bounds: [f64; 4],
+    pub opts: &'a ZarrRenderOpts,
+    pub fmt: OutputFormat,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrTileFast256Params<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrTileFast256Params")
+            .field("store_url", &self.store_url)
+            .field("tms_id", &self.tms_id)
+            .field("coord", &self.coord)
+            .finish_non_exhaustive()
     }
 }
 
 /// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
-/// and falling back to general rendering otherwise.
-#[allow(clippy::too_many_arguments)]
-pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    tms_id: &str,
-    tms_epsg: u16,
-    coord: TileCoord,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    tile_size: u32,
-    out_dim: u32,
-    buffer: f32,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Result<Bytes, ZarrError> {
-    render_zarr_tile_raster_bytes_with_path(
+/// and falling back to general rendering otherwise, returning both encoded bytes and [`RenderPath`].
+pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
+    params: &ZarrTileRenderParams<'_, Z>,
+) -> Result<(Bytes, RenderPath), ZarrError> {
+    let ZarrTileRenderParams {
         gpu,
         stats,
         caches,
@@ -163,33 +124,90 @@ pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
         opts,
         spec,
         fmt,
-    )
-    .await
-    .map(|(b, _)| b)
+    } = *params;
+    let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, opts, selection).is_some()
+        && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || opts.has_colormap_override
+            || opts.has_color_formula);
+    let needs_general = opts.has_algorithm
+        || opts.has_expression
+        || opts.has_color_formula
+        || opts.has_colormap_override
+        || buffer > 0.0
+        || !opts.return_mask;
+
+    if !use_wide_f64 && tile_size == 256 && !needs_general && !styled_tif {
+        render_zarr_tile_fast_256_with_path(&ZarrTileFast256Params {
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            tms_id,
+            tms_epsg,
+            coord,
+            dst_crs,
+            tile_bounds,
+            opts,
+            fmt,
+        })
+        .await
+    } else {
+        render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
+            gpu,
+            stats,
+            caches,
+            store_url,
+            validator,
+            store,
+            sel_var,
+            geo,
+            selection,
+            dst_crs,
+            dst_bounds: tile_bounds,
+            dst_epsg: tms_epsg,
+            out_w: out_dim,
+            out_h: out_dim,
+            poly_mask: None,
+            opts,
+            spec,
+            fmt,
+        })
+        .await
+    }
+}
+
+/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
+/// and falling back to general rendering otherwise.
+pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
+    params: &ZarrTileRenderParams<'_, Z>,
+) -> Result<Bytes, ZarrError> {
+    render_zarr_tile_raster_bytes_with_path(params)
+        .await
+        .map(|(b, _)| b)
 }
 
 /// Fast-path 256×256 Zarr tile renderer (CPU + optional GPU slab cache), returning encoded bytes
 /// for PNG/WebP/JPEG, GeoTIFF (`OutputFormat::RawF32`), or NumPy (`OutputFormat::Npy`).
-#[allow(clippy::too_many_arguments)]
 pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    tms_id: &str,
-    tms_epsg: u16,
-    coord: TileCoord,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    opts: &ZarrRenderOpts,
-    fmt: OutputFormat,
+    params: &ZarrTileFast256Params<'_, Z>,
 ) -> Result<Bytes, ZarrError> {
-    render_zarr_tile_fast_256_with_path(
+    render_zarr_tile_fast_256_with_path(params)
+        .await
+        .map(|(b, _)| b)
+}
+
+async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
+    params: &ZarrTileFast256Params<'_, Z>,
+) -> Result<(Bytes, RenderPath), ZarrError> {
+    let ZarrTileFast256Params {
         gpu,
         stats,
         caches,
@@ -206,30 +224,7 @@ pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
         tile_bounds,
         opts,
         fmt,
-    )
-    .await
-    .map(|(b, _)| b)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    tms_id: &str,
-    tms_epsg: u16,
-    coord: TileCoord,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    opts: &ZarrRenderOpts,
-    fmt: OutputFormat,
-) -> Result<(Bytes, RenderPath), ZarrError> {
+    } = *params;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let (rmin, rmax) = opts.rescale.unwrap_or((0.0, 255.0));
@@ -259,21 +254,21 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
 
     let caps = ZarrCaps::from_env();
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-        16,
-        &caps,
-        opts.nodata,
-        opts.unscale,
-        temporal_gpu,
-    )
+        x0: wx0,
+        y0: wy0,
+        x1: wx1,
+        y1: wy1,
+        max_concurrency: 16,
+        caps: &caps,
+        nodata: opts.nodata,
+        unscale: opts.unscale,
+        gpu: temporal_gpu,
+    })
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -397,21 +392,47 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
 }
 
 /// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
+/// Parameters for [`query_zarr_point_result`] and [`query_zarr_point_single`].
+pub struct ZarrPointQueryParams<'a, Z: ZarrStore> {
+    pub caches: &'a ZarrCaches,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub px: f64,
+    pub py: f64,
+    pub coord_crs: Option<u16>,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub complex_mode: Option<ComplexMode>,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrPointQueryParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrPointQueryParams")
+            .field("px", &self.px)
+            .field("py", &self.py)
+            .finish_non_exhaustive()
+    }
+}
+
 /// returning a typed [`PointResult`].
-#[allow(clippy::too_many_arguments)]
 pub async fn query_zarr_point_result<Z: ZarrStore>(
-    caches: &ZarrCaches,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    px: f64,
-    py: f64,
-    coord_crs: Option<u16>,
-    unscale: bool,
-    nodata: Option<f64>,
-    complex_mode: Option<ComplexMode>,
+    params: &ZarrPointQueryParams<'_, Z>,
 ) -> Result<PointResult, ZarrError> {
+    let ZarrPointQueryParams {
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        px,
+        py,
+        coord_crs,
+        unscale,
+        nodata,
+        complex_mode,
+    } = *params;
     let (lon, lat) = if let Some(epsg) = coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
@@ -445,21 +466,21 @@ pub async fn query_zarr_point_result<Z: ZarrStore>(
     }
 
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        col as u32,
-        row as u32,
-        (col as u32) + 1,
-        (row as u32) + 1,
-        1,
-        &caps,
+        x0: col as u32,
+        y0: row as u32,
+        x1: (col as u32) + 1,
+        y1: (row as u32) + 1,
+        max_concurrency: 1,
+        caps: &caps,
         nodata,
         unscale,
-        None,
-    )
+        gpu: None,
+    })
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
@@ -486,34 +507,10 @@ pub async fn query_zarr_point_result<Z: ZarrStore>(
 
 /// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
 /// returning `{ "coordinates": [px, py], "values": [val], "band_names": ["b1"] }`.
-#[allow(clippy::too_many_arguments)]
 pub async fn query_zarr_point_single<Z: ZarrStore>(
-    caches: &ZarrCaches,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    px: f64,
-    py: f64,
-    coord_crs: Option<u16>,
-    unscale: bool,
-    nodata: Option<f64>,
-    complex_mode: Option<ComplexMode>,
+    params: &ZarrPointQueryParams<'_, Z>,
 ) -> Result<Value, ZarrError> {
-    let pt = query_zarr_point_result(
-        caches,
-        store,
-        sel_var,
-        geo,
-        selection,
-        px,
-        py,
-        coord_crs,
-        unscale,
-        nodata,
-        complex_mode,
-    )
-    .await?;
+    let pt = query_zarr_point_result(params).await?;
     Ok(json!(pt))
 }
 
@@ -591,28 +588,59 @@ pub fn compute_contour_grid_dims(
     Ok(dims)
 }
 
+/// Parameters for [`extract_zarr_contours_bytes`].
+pub struct ZarrContourExtractParams<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub caches: &'a ZarrCaches,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub out_w: u32,
+    pub out_h: u32,
+    pub opts: &'a ZarrRenderOpts,
+    pub render_spec: ZarrRenderSpec,
+    pub mode: ResampleMode,
+    pub mode_extract: VectorExtractMode,
+    pub vfmt: VectorTileFormat,
+    pub contour_spec: &'a ContourExtractSpec,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrContourExtractParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrContourExtractParams")
+            .field("out_w", &self.out_w)
+            .field("out_h", &self.out_h)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Extract vector contours / isolines / polygonized features from a Zarr variable over `dst_bounds`,
 /// returning encoded GeoJSON or MVT bytes.
-#[allow(clippy::too_many_arguments)]
 pub async fn extract_zarr_contours_bytes<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    caches: &ZarrCaches,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    out_w: u32,
-    out_h: u32,
-    opts: &ZarrRenderOpts,
-    render_spec: ZarrRenderSpec,
-    mode: ResampleMode,
-    mode_extract: VectorExtractMode,
-    vfmt: VectorTileFormat,
-    contour_spec: &ContourExtractSpec,
+    params: ZarrContourExtractParams<'_, Z>,
 ) -> Result<Vec<u8>, ZarrError> {
-    let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(
+    let ZarrContourExtractParams {
+        gpu,
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        opts,
+        render_spec,
+        mode,
+        mode_extract,
+        vfmt,
+        contour_spec,
+    } = params;
+    let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(ZarrRectScalarParams {
         store,
         caches,
         sel_var,
@@ -623,10 +651,10 @@ pub async fn extract_zarr_contours_bytes<Z: ZarrStore>(
         out_w,
         out_h,
         opts,
-        render_spec,
-        Some(mode),
-        gpu.and_then(|g| g.temporal_cube_gpu()),
-    )
+        spec: render_spec,
+        mode_override: Some(mode),
+        gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
+    })
     .await?;
 
     let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
@@ -664,40 +692,66 @@ pub async fn extract_zarr_contours_bytes<Z: ZarrStore>(
     })
 }
 
+/// Parameters for [`compute_zarr_whole_stats_json`].
+pub struct ZarrWholeStatsParams<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store_url: &'a str,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub selection: &'a ZarrBandSelection,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub opts: &'a StatsOptions,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrWholeStatsParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrWholeStatsParams")
+            .field("store_url", &self.store_url)
+            .field("unscale", &self.unscale)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Compute whole-array TiTiler band statistics JSON (`{ "b1": ... }`) for a Zarr variable,
 /// using the GPU reducer when available and beneficial.
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_whole_stats_json<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    selection: &ZarrBandSelection,
-    unscale: bool,
-    nodata: Option<f64>,
-    opts: &StatsOptions,
+    params: &ZarrWholeStatsParams<'_, Z>,
 ) -> Result<Value, ZarrError> {
+    let ZarrWholeStatsParams {
+        gpu,
+        stats,
+        caches,
+        store_url,
+        validator,
+        store,
+        sel_var,
+        selection,
+        unscale,
+        nodata,
+        opts,
+    } = *params;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        0,
-        0,
-        ifd_w,
-        ifd_h,
-        16,
-        &caps,
+        x0: 0,
+        y0: 0,
+        x1: ifd_w,
+        y1: ifd_h,
+        max_concurrency: 16,
+        caps: &caps,
         nodata,
         unscale,
-        gpu.and_then(|g| g.temporal_cube_gpu()),
-    )
+        gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
+    })
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
@@ -814,31 +868,66 @@ pub fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
     (seg.to_string(), None)
 }
 
+/// Parameters for [`render_zarr_contours_full`].
+pub struct ZarrContoursFullParams<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub caches: &'a ZarrCaches,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub algorithm: Option<&'a str>,
+    pub format_param: Option<&'a str>,
+    pub contour_spec: &'a ContourExtractSpec,
+    pub bbox_param: Option<[f64; 4]>,
+    pub bbox_crs: Option<&'a (CrsModel, u16)>,
+    pub coord_crs: Option<u16>,
+    pub dst_crs_epsg: Option<u16>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub max_size: Option<u32>,
+    pub resample_explicit: bool,
+    pub resample_mode: ResampleMode,
+    pub opts: &'a ZarrRenderOpts,
+    pub render_spec: ZarrRenderSpec,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrContoursFullParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrContoursFullParams")
+            .field("algorithm", &self.algorithm)
+            .field("format_param", &self.format_param)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Parse `/zarr/contours` extraction mode and output format, resolve bounds and grid dimensions,
 /// and extract encoded GeoJSON/MVT bytes along with `(dst_bounds, dst_epsg, out_w, out_h, content_type)`.
-#[allow(clippy::too_many_arguments)]
 pub async fn render_zarr_contours_full<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    caches: &ZarrCaches,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    algorithm: Option<&str>,
-    format_param: Option<&str>,
-    contour_spec: &ContourExtractSpec,
-    bbox_param: Option<[f64; 4]>,
-    bbox_crs: Option<&(CrsModel, u16)>,
-    coord_crs: Option<u16>,
-    dst_crs_epsg: Option<u16>,
-    width: Option<u32>,
-    height: Option<u32>,
-    max_size: Option<u32>,
-    resample_explicit: bool,
-    resample_mode: ResampleMode,
-    opts: &ZarrRenderOpts,
-    render_spec: ZarrRenderSpec,
+    params: ZarrContoursFullParams<'_, Z>,
 ) -> Result<(Vec<u8>, [f64; 4], u16, u32, u32, &'static str), ZarrError> {
+    let ZarrContoursFullParams {
+        gpu,
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        algorithm,
+        format_param,
+        contour_spec,
+        bbox_param,
+        bbox_crs,
+        coord_crs,
+        dst_crs_epsg,
+        width,
+        height,
+        max_size,
+        resample_explicit,
+        resample_mode,
+        opts,
+        render_spec,
+    } = params;
     let mode_extract = VectorExtractMode::from_contours_route_algorithm(algorithm).map_err(|e| {
         ZarrError::InvalidSelection {
             detail: e.to_string(),
@@ -872,14 +961,14 @@ pub async fn render_zarr_contours_full<Z: ZarrStore>(
     } else {
         ResampleMode::Bilinear
     };
-    let bytes = extract_zarr_contours_bytes(
+    let bytes = extract_zarr_contours_bytes(ZarrContourExtractParams {
         gpu,
         caches,
         store,
         sel_var,
         geo,
         selection,
-        &dst_crs,
+        dst_crs: &dst_crs,
         dst_bounds,
         out_w,
         out_h,
@@ -889,7 +978,7 @@ pub async fn render_zarr_contours_full<Z: ZarrStore>(
         mode_extract,
         vfmt,
         contour_spec,
-    )
+    })
     .await?;
     Ok((bytes, dst_bounds, dst_epsg, out_w, out_h, vfmt.content_type()))
 }

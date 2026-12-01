@@ -23,16 +23,18 @@ use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult}
 use crate::reader::json_to_band_stats;
 
 use super::cache::ZarrCaches;
-use super::grid::plan_zarr_rect_uv;
-use super::grid_coords::build_zarr_rect_coords;
+use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
+use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{
     sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
     zoom_range_for_zarr_geo,
 };
-use super::render::{effective_zarr_nodata, resolve_non_spatial_slices_parts};
+use super::render::{
+    ZarrNonSpatialSliceParams, effective_zarr_nodata, resolve_non_spatial_slices_parts,
+};
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
-use super::zonal::compute_zarr_mask_stats_for_asset;
+use super::zonal::{ZarrAssetMaskStatsParams, compute_zarr_mask_stats_for_asset};
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
 #[derive(Debug, Clone)]
@@ -268,30 +270,30 @@ pub async fn open_zarr_asset<S: ZarrByteStore>(
     let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
         .map_err(zarr_err_to_tiler_err)?;
     let geo = caches
-        .resolve_geo_cached(
-            Some(href),
-            &validator,
-            &adapter,
-            &group,
-            group_hint,
-            &sel_var.name,
-            sel_var.meta,
-        )
+        .resolve_geo_cached(&super::cache::ZarrGeoResolveParams {
+            url: Some(href),
+            validator: &validator,
+            store: &adapter,
+            group: &group,
+            group_path: group_hint,
+            variable: &sel_var.name,
+            meta: sel_var.meta,
+        })
         .await
         .map_err(zarr_err_to_tiler_err)?;
 
     let pinned = if require_pinned {
-        resolve_non_spatial_slices_parts(
-            &adapter,
-            &hierarchy,
-            &group,
-            &sel_var.name,
-            sel_var.meta.rank(),
-            &sel_var.dims,
-            sel,
+        resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
+            store: &adapter,
+            hierarchy: &hierarchy,
+            group: &group,
+            var_name: &sel_var.name,
+            rank: sel_var.meta.rank(),
+            dims: &sel_var.dims,
+            sel_params: sel,
             bidx_0based,
             decode_times,
-        )
+        })
         .await
         .map_err(zarr_err_to_tiler_err)?
     } else {
@@ -398,17 +400,17 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
 ) -> Result<Vec<f32>, TilerError> {
     let n_px = (out_w as usize) * (out_h as usize);
     let use_native_swath = native_preview && matches!(z.geo.grid, ZarrGrid::Curvilinear2D(_));
-    let Some(plan) = plan_zarr_rect_uv(
-        &z.geo,
+    let Some(plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
+        geo: &z.geo,
         dst_crs,
         dst_bounds,
         out_w,
         out_h,
-        0,
+        halo: 0,
         poly_mask,
-        use_native_swath,
-        2,
-    ) else {
+        native_preview: use_native_swath,
+        pad: 2,
+    }) else {
         return Ok(vec![f32::NAN; n_px]);
     };
     let (wx0, wy0, wx1, wy1) = plan.window_bounds();
@@ -526,7 +528,6 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn read_asset_window<S: ZarrByteStore>(
     z: &OpenedZarrAsset<S>,
     x0: u32,
@@ -554,7 +555,6 @@ async fn read_asset_window<S: ZarrByteStore>(
 }
 
 /// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
@@ -588,19 +588,15 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
             let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
             let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
             let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
-            let Some(built) = build_zarr_rect_coords(
-                &z.geo.crs.model,
-                z.geo.crs.epsg,
-                z.geo.bounds,
-                &z.geo,
-                ifd_w,
-                ifd_h,
-                ow,
-                oh,
-                0,
-                None,
-                false,
-            )
+            let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
+                dst_crs: &z.geo.crs.model,
+                dst_bounds: z.geo.bounds,
+                geo: &z.geo,
+                out_w: ow,
+                out_h: oh,
+                halo: 0,
+                poly_mask: None,
+            })
             .map_err(zarr_err_to_tiler_err)?
             else {
                 let st = compute_f64_band_stats(&[], &z.variable, opts);
@@ -665,7 +661,6 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
 }
 
 /// Compute typed [`DatasetStatistics`] for an [`OpenedZarrAsset`].
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_asset_stats_typed<S: ZarrByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
@@ -703,23 +698,23 @@ pub async fn compute_zarr_polygon_stats<S: ZarrByteStore>(
     nodata_override: Option<f64>,
     opts: &StatsOptions,
 ) -> Result<Value, TilerError> {
-    compute_zarr_mask_stats_for_asset(
-        gpu,
+    compute_zarr_mask_stats_for_asset(&ZarrAssetMaskStatsParams {
+        gpu_backend: gpu,
         stats,
-        &z.caches,
-        &z.store,
-        &z.store_prefix,
-        &z.variable,
-        &z.meta,
-        &z.dims,
-        &z.geo,
-        &z.pinned,
+        caches: &z.caches,
+        store: &z.store,
+        store_prefix: &z.store_prefix,
+        var_name: &z.variable,
+        meta: &z.meta,
+        dims: &z.dims,
+        geo: &z.geo,
+        pinned: &z.pinned,
         mask,
         area_weighted,
         unscale,
-        nodata_override,
+        nodata: nodata_override,
         opts,
-    )
+    })
     .await
     .map_err(zarr_err_to_tiler_err)
 }

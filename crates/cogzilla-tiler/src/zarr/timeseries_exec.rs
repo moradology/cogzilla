@@ -52,11 +52,10 @@ impl std::fmt::Debug for TimeseriesOutput {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_points_ts_impl(
+struct PointsTimeseriesExecParams<'a> {
     caches: Arc<ZarrCaches>,
     store: Arc<dyn ZarrStore>,
-    sel_var: &SelectedVariable<'_>,
+    sel_var: &'a SelectedVariable<'a>,
     plan: Arc<TemporalChunkPlan>,
     prepared: Arc<PreparedPointTimeseries>,
     time_dim_name: String,
@@ -65,7 +64,24 @@ async fn run_points_ts_impl(
     coords_json: Value,
     is_batch: bool,
     ndjson: bool,
+}
+
+async fn run_points_ts_impl(
+    params: PointsTimeseriesExecParams<'_>,
 ) -> Result<TimeseriesOutput, TilerError> {
+    let PointsTimeseriesExecParams {
+        caches,
+        store,
+        sel_var,
+        plan,
+        prepared,
+        time_dim_name,
+        time_labels,
+        num_slices,
+        coords_json,
+        is_batch,
+        ndjson,
+    } = params;
     let caps = ZarrCaps::from_env();
     let meta_arc = Arc::new(sel_var.meta.clone());
     let slab_stream = stream_timeseries_chunks(
@@ -166,7 +182,7 @@ pub async fn run_point_timeseries(
         coord_crs,
         mode,
     )?);
-    run_points_ts_impl(
+    run_points_ts_impl(PointsTimeseriesExecParams {
         caches,
         store,
         sel_var,
@@ -175,10 +191,10 @@ pub async fn run_point_timeseries(
         time_dim_name,
         time_labels,
         num_slices,
-        json!([px, py]),
-        false,
+        coords_json: json!([px, py]),
+        is_batch: false,
         ndjson,
-    )
+    })
     .await
 }
 
@@ -205,7 +221,7 @@ pub async fn run_batch_points_timeseries(
         lonlat_pts,
         mode,
     )?);
-    run_points_ts_impl(
+    run_points_ts_impl(PointsTimeseriesExecParams {
         caches,
         store,
         sel_var,
@@ -214,10 +230,10 @@ pub async fn run_batch_points_timeseries(
         time_dim_name,
         time_labels,
         num_slices,
-        json!(raw_coords),
-        true,
+        coords_json: json!(raw_coords),
+        is_batch: true,
         ndjson,
-    )
+    })
     .await
 }
 

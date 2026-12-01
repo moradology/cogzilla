@@ -714,17 +714,19 @@ impl ZarrCaches {
     /// inside `ZarrHierarchyCache` so 1D rectilinear tables and 2D curvilinear 16x16-patch
     /// BVHs are built once per store validator and reused across every open/tile/bbox/preview/
     /// contours/point/stats/timeseries/STAC-open request (#820, #855).
-    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_geo_cached<Z: ZarrStore>(
         &self,
-        url: Option<&str>,
-        validator: &str,
-        store: &Z,
-        group: &GroupView<'_>,
-        group_path: Option<&str>,
-        variable: &str,
-        meta: &ArrayMeta,
+        params: &ZarrGeoResolveParams<'_, Z>,
     ) -> Result<Arc<ZarrGeo>, ZarrError> {
+        let ZarrGeoResolveParams {
+            url,
+            validator,
+            store,
+            group,
+            group_path,
+            variable,
+            meta,
+        } = *params;
         let Some(gc) = url.and_then(|u| self.hierarchies.geo_cache_for(u, validator)) else {
             self.metrics
                 .geo_cache_misses
@@ -769,6 +771,27 @@ impl ZarrCaches {
         gc.inflight
             .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
         out
+    }
+}
+
+/// Parameters for [`ZarrCaches::resolve_geo_cached`].
+pub struct ZarrGeoResolveParams<'a, Z: ZarrStore> {
+    pub url: Option<&'a str>,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub group: &'a GroupView<'a>,
+    pub group_path: Option<&'a str>,
+    pub variable: &'a str,
+    pub meta: &'a ArrayMeta,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrGeoResolveParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrGeoResolveParams")
+            .field("url", &self.url)
+            .field("group_path", &self.group_path)
+            .field("variable", &self.variable)
+            .finish_non_exhaustive()
     }
 }
 
