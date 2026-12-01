@@ -15,6 +15,21 @@
 //! - [`StacReader`] & [`StacMultiEpochReader`] — STAC items with mixed COG/Zarr assets & band math
 //! - [`MosaicReader`] & [`MosaicDiffReader`] — catalog-backed streaming scene mosaics
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Open and read a single COG | [`CogReader`], [`DatasetReader::read`], [`ReadOpts`], [`RasterBuffer`] |
+//! | Render a styled PNG/WebP/JPEG/NPY tile | [`DatasetReader::render`], [`RenderPlan`], [`RenderStyle`], [`EncodedOutput`] |
+//! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`] |
+//! | Read a multi-asset COG stack (RGB / SAR) | [`MultiCogReader`], [`BandSelection`] |
+//! | Read a Zarr v2/v3 spatiotemporal cube | [`ZarrReader`], [`ZarrOpenOpts`], [`ZarrBandSelection`] |
+//! | Read a STAC item or multi-epoch stack | [`StacReader`], [`StacMultiEpochReader`], [`StacItem`] |
+//! | Stream and composite a scene mosaic | [`MosaicReader`], [`MosaicDiffReader`], [`MosaicQuery`], [`Selection`] |
+//! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
+//! | Configure stores, caches, and runtime context | [`TilerContext`], [`CogStore`], [`ByteStore`], [`GpuBackend`] |
+//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
+//!
 //! # Feature Flags
 //!
 //! - `default` = `["native", "gpu"]`
@@ -140,6 +155,7 @@ server_compat_mod!(
     style,
     vector,
     #[cfg(feature = "zarr")]
+    #[allow(rustdoc::private_intra_doc_links)]
     zarr,
     zonal_ext,
     zonal_grid,

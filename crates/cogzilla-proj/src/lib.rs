@@ -6,6 +6,21 @@
 //! Pure-Rust closed-form coordinate reference system (CRS) projections, EPSG lookups,
 //! geodesic math, and adaptive reprojection grids.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Resolve an EPSG code or WKT string to a CRS | [`CrsModel::from_epsg`], [`parse_coord_crs_with_epsg`], [`extract_epsg_from_wkt`] |
+//! | Transform between a CRS and WGS84 lon/lat | [`CrsModel::from_lonlat_deg`], [`CrsModel::to_lonlat_deg`], [`normalize_geographic_lon`] |
+//! | Build a tile/bbox reprojection coordinate plan | [`CoordPlan`], [`fill_adaptive_grid`], [`AdaptiveGridConfig`] |
+//! | Look up built-in EPSG projection definitions | [`lookup_epsg`], [`EpsgDef`], [`epsg_table`] |
+//! | Use closed-form map projections directly | [`TransverseMercator`], [`LambertConformalConic`], [`AlbersEqualArea`], [`PolarStereographic`], [`ellipsoid`] |
+//! | Apply ellipsoid & 7-parameter Helmert datum shifts | [`Ellipsoid`], [`HelmertTransform`] |
+//! | Solve WGS84 forward & inverse geodesics | [`geodesic_inverse`], [`geodesic_direct`], [`unwrap_lon_near`] |
+//! | Orthorectify & project RPC sensor models | [`RpcModel`], [`ElevationSampler`], [`rpc`] |
+//! | Fit and evaluate Ground Control Point (GCP) warps | [`fit_gcps`], [`GcpPoly`], [`gcp_pixel_to_crs`], [`gcp_crs_to_pixel`] |
+//! | Compute Web Mercator XYZ tile bounds & ground scale | [`TileCoord`], [`tile_bounds_3857`], [`tile_ground_dxy_3857`], [`mercator`] |
+//!
 //! # Example
 //!
 //! ```

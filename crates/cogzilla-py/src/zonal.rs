@@ -491,7 +491,7 @@ enum ZonesInput {
 }
 
 /// Compute zonal statistics over vector zones against any Cogzilla reader (`CogReader`,
-/// `ZarrReader`, `StacReader`, or `MosaicReader`), returning a [`Table`] implementing
+/// `ZarrReader`, `StacReader`, or `MosaicReader`), returning a [`PyTable`] implementing
 /// `__arrow_c_stream__` and `.to_dicts()`.
 ///
 /// When `exact=True` (default), uses analytical sub-pixel fractional coverage weighting;

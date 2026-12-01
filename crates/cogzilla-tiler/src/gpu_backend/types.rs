@@ -282,7 +282,7 @@ pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u
 }
 
 
-/// Input planes for [`GpuBackend::try_composite_mosaic`].
+/// Input planes for `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]
 pub enum MosaicCompositeInput<'a> {
     /// Single band across `2..=32` aligned scenes.
@@ -293,7 +293,7 @@ pub enum MosaicCompositeInput<'a> {
     Rgb(&'a [&'a [&'a [f32]]; 3]),
 }
 
-/// Desired output mode for [`GpuBackend::try_composite_mosaic`].
+/// Desired output mode for `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]
 pub enum MosaicCompositeOutput {
     /// Raw reduced `f32` plane(s).
@@ -314,7 +314,7 @@ pub enum MosaicCompositeOutput {
     },
 }
 
-/// Request descriptor for [`GpuBackend::try_composite_mosaic`].
+/// Request descriptor for `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]
 pub struct MosaicCompositeRequest<'a> {
     pub width: u32,
@@ -324,7 +324,7 @@ pub struct MosaicCompositeRequest<'a> {
     pub output: MosaicCompositeOutput,
 }
 
-/// Output produced by [`GpuBackend::try_composite_mosaic`].
+/// Output produced by `GpuBackend::try_composite_mosaic`.
 #[derive(Debug)]
 pub enum MosaicCompositeResult {
     F32(Vec<f32>),
@@ -369,7 +369,7 @@ pub struct ZarrGpuSourceKey<'a> {
     pub lon_wrap_shift: u32,
 }
 
-/// Band shape + resolved source planes for [`GpuBackend::try_render_bbox`].
+/// Band shape + resolved source planes for `GpuBackend::try_render_bbox`.
 #[derive(Debug)]
 pub enum GpuBboxBands<'a> {
     Single {
@@ -446,7 +446,7 @@ pub enum GpuBboxBands<'a> {
     },
 }
 
-/// Desired output mode for [`GpuBackend::try_render_bbox`].
+/// Desired output mode for `GpuBackend::try_render_bbox`.
 #[derive(Debug)]
 pub enum GpuBboxOutput<'a> {
     /// Styled single-band / DEM / Spectral / Expr output via a resolved 256-entry RGB LUT.
@@ -520,7 +520,7 @@ pub enum GpuBboxOutput<'a> {
     },
 }
 
-/// Output produced by [`GpuBackend::try_render_bbox`].
+/// Output produced by `GpuBackend::try_render_bbox`.
 #[derive(Debug)]
 pub enum GpuBboxResult {
     Bytes(Bytes),

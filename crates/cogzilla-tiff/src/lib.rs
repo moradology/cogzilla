@@ -6,6 +6,21 @@
 //!
 //! Core raster primitives ([`Affine2D`] and [`SampleType`]) are re-exported at the crate root so
 //! callers can work with [`IfdMeta`] without depending on `cogzilla-raster` directly.
+//!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Parse a COG / BigTIFF from a contiguous buffer | [`parse_cog`], [`CogIndex`], [`TiffError`] |
+//! | Parse a COG / BigTIFF from sparse byte-range fetches | [`parse_cog_sparse`] |
+//! | Inspect IFD dimensions, bands, dtype, and geotransform | [`IfdMeta`], [`SampleType`], [`Affine2D`] |
+//! | Look up a compressed tile or strip byte range | [`IfdMeta::tile`], [`TileLocation`] |
+//! | Read CRS, EPSG code, and GeoKey directory metadata | [`CogIndex::epsg`], [`GeoKeys`] |
+//! | Access internal transparency mask IFDs | [`MaskIfdMeta`] |
+//! | Parse Ground Control Points (GCPs) from tiepoints | [`fit_gcps`], [`GcpPoly`], [`GcpFit`], [`gcp`] |
+//! | Parse Rational Polynomial Coefficients (RPC) metadata | [`RpcCoeffs`], [`rpc::parse_rpc_tag_50844`], [`rpc::parse_rpc_rpb`] |
+//! | Write uncompressed, DEFLATE, or ZSTD GeoTIFFs / COGs | [`geotiff::write_geotiff`], [`geotiff::write_geotiff_with_options`], [`geotiff::GeoTiffWriteOptions`] |
+//! | Encode RGBA, `f32`, or `.npy` arrays to GeoTIFF | [`geotiff::encode_geotiff_rgba`], [`geotiff::encode_geotiff_f32`], [`geotiff::encode_geotiff_from_f32_npy`] |
 
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
