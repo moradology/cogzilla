@@ -125,9 +125,25 @@ jobs:
           WGPU_BACKEND: vulkan
           RUST_MIN_STACK: "16777216"
         run: |
-          cargo test -p cogzilla-gpu --locked
-          cargo test -p cogzilla-tiler --features gpu --lib gpu_backend --locked
-          cargo test -p cogzilla-tiler --features gpu --lib dem_with_expr_gpu_cpu_parity_at_high_latitude --locked
+          set -euo pipefail
+          run_nonzero_test() {
+            local log status=0
+            log="$(mktemp)"
+            "$@" 2>&1 | tee "$log" || status=$?
+            if [[ $status -ne 0 ]]; then
+              rm -f "$log"
+              return "$status"
+            fi
+            if ! sed -E $'s/\x1b\\[[0-9;]*m//g' "$log" | grep -Eq '^test result: ok\. [1-9][0-9]* passed;'; then
+              echo "::error::Expected at least one passing test, but 0 tests ran for: $*" >&2
+              rm -f "$log"
+              return 1
+            fi
+            rm -f "$log"
+          }
+          run_nonzero_test cargo test -p cogzilla-gpu --locked
+          run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib gpu_impl --locked
+          run_nonzero_test cargo test -p cogzilla-tiler --features gpu --lib dem_with_expr_gpu_cpu_parity_at_high_latitude --locked
 
   feature-matrix:
     name: Pure-Rust Feature Matrix
