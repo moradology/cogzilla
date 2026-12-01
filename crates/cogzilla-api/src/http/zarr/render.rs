@@ -392,14 +392,14 @@ pub(super) fn resolve_zarr_tile_size(
     base_tile_size: u32,
     scale_opt: Option<u32>,
 ) -> Result<u32, ZarrError> {
-    if let Some(err) = q.common.errors.iter().find(|e| {
-        e.starts_with("invalid tile_size=")
-            || e.starts_with("invalid tilesize=")
-            || e.starts_with("invalid size=")
-            || e.starts_with("invalid scale=")
-    }) {
+    if let Some(err) = q
+        .common
+        .errors
+        .iter()
+        .find(|e| e.is_invalid_param_in(&["tile_size", "tilesize", "size", "scale"]))
+    {
         return Err(ZarrError::InvalidSelection {
-            detail: err.clone(),
+            detail: err.message.clone(),
         });
     }
     let max_ts = crate::config::Config::global().max_tilesize;

@@ -19,7 +19,7 @@ pub(super) use core_parsing::{
 };
 
 
-pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
+pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), core_parsing::QueryParseError> {
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
         algorithm: pq.algorithm.as_deref(),

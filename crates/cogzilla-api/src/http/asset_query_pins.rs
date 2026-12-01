@@ -7,9 +7,10 @@ use crate::http::query::parse_query;
 /// The fields of the parsed query that the asset parameters fill, written on one line.
 fn seen(query: &str) -> String {
     let pq = parse_query(Some(query));
+    let errors: Vec<&str> = pq.errors.iter().map(|e| e.message.as_str()).collect();
     format!(
         "assets={:?} bidx={:?} exprs={:?} as_band={} top_bidx={:?} errors={:?}",
-        pq.assets, pq.asset_bidx, pq.asset_exprs, pq.asset_as_band, pq.bidx, pq.errors
+        pq.assets, pq.asset_bidx, pq.asset_exprs, pq.asset_as_band, pq.bidx, errors
     )
 }
 

@@ -1,6 +1,7 @@
 
 use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+pub(crate) use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use crate::engine::EngineError;
 use crate::http::parsing::percent_decode;
 #[derive(Clone, Debug, PartialEq)]
@@ -173,7 +174,7 @@ pub(crate) struct ParsedQuery {
     pub(crate) tiff_tile_size: Option<u32>,
     pub(crate) tiff_overviews: bool,
     pub(in crate::http) keys: Vec<String>,
-    pub(in crate::http) errors: Vec<String>,
+    pub(in crate::http) errors: Vec<QueryParseError>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

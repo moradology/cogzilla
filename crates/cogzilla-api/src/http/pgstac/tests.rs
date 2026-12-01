@@ -100,12 +100,13 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(resample_method("resampling", "sum"), None);
 }
 #[test] fn complaints_are_matched_by_the_parameter_they_name() {
-    assert_eq!(error_parameter("invalid width=wide: expected width in 1..=4096"), Some("width"));
-    assert_eq!(error_parameter("parameter 'cover_scale' is not supported by cogzilla"), Some("cover_scale"));
-    assert!(own_error("invalid asset_as_band=perhaps: expected a boolean"));
-    assert!(own_error("invalid assets=visual|bidx=x: expected positive integer band indices in |bidx="));
-    assert!(!own_error("invalid nodata=histogram_bins: expected a number"));
-    assert!(!own_size_error("invalid nodata=width=3: expected a number"));
+    use crate::http::query::{QueryErrorKind, QueryParseError};
+    assert_eq!(error_parameter(&QueryParseError::invalid_value("width", "expected width in 1..=4096")), Some("width"));
+    assert_eq!(error_parameter(&QueryParseError::with_kind("cover_scale", QueryErrorKind::UnsupportedParam, "not supported")), Some("cover_scale"));
+    assert!(own_error(&QueryParseError::invalid_value("asset_as_band", "expected a boolean")));
+    assert!(own_error(&QueryParseError::with_kind("assets", QueryErrorKind::InvalidAssetBidx, "expected positive integer band indices")));
+    assert!(!own_error(&QueryParseError::invalid_value("nodata", "histogram_bins: expected a number")));
+    assert!(!own_size_error(&QueryParseError::invalid_value("nodata", "width=3: expected a number")));
     assert_eq!(request_expression(&query_pairs("assets=red&expr=b1*2")), Some("b1*2"));
     assert_eq!(request_expression(&query_pairs("expression=b1&index=b2")), Some("b2"));
     assert_eq!(request_expression(&query_pairs("assets=red")), None);

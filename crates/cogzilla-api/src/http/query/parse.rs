@@ -5,7 +5,7 @@ use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
 use crate::http::query::push_sel_spec;
 use crate::http::query::parse_ext::parse_extended_param;
-use crate::http::query::types::{AssetEntry, ParsedQuery, parse_bool_encoded};
+use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_bool_encoded(v) {
         Some(b) => *dst = b,
@@ -179,13 +179,18 @@ fn apply_algorithm_params_obj(
 pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
-    let mut pq_errors: Vec<String> = Vec::new();
+    let mut pq_errors: Vec<QueryParseError> = Vec::new();
     for pair in q.split('&').filter(|s| !s.is_empty()) {
         let Some((k, v)) = pair.split_once('=') else { continue };
         let k = query_key(k);
         let k = k.as_ref();
         pq.keys.push(k.to_string());
-        let mut bad = |what: &str| pq_errors.push(format!("invalid {k}={}: {what}", percent_decode(v)));
+        let mut bad = |what: &str| {
+            pq_errors.push(QueryParseError::invalid_value(
+                k.to_string(),
+                format!("invalid {k}={}: {what}", percent_decode(v)),
+            ));
+        };
         match k {
             "url" => pq.urls.push(percent_decode(v)),
             "assets" => {
@@ -197,7 +202,14 @@ pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     let (mut entry_variable, mut entry_group, mut entry_sel) = (None, None, Vec::new());
                     for opt in parts {
                         if let Some(s) = opt.strip_prefix("bidx=").or_else(|| opt.strip_prefix("indexes=")) {
-                            let these = parse_pos_u16s(s, "expected positive integer band indices in |bidx=", &mut bad);
+                            let mut bad_bidx = |what: &str| {
+                                pq_errors.push(QueryParseError::with_kind(
+                                    "assets",
+                                    QueryErrorKind::InvalidAssetBidx,
+                                    format!("invalid {k}={}: {what}", percent_decode(v)),
+                                ));
+                            };
+                            let these = parse_pos_u16s(s, "expected positive integer band indices in |bidx=", &mut bad_bidx);
                             parsed.extend_from_slice(&these);
                             entry_bands = Some(these);
                         } else if let Some(s) = opt.strip_prefix("expression=") {
@@ -205,14 +217,26 @@ pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
                             if !s.is_empty() { entry_expr = Some(s); }
                         } else if let Some(s) = opt.strip_prefix("variable=") {
                             let s = s.trim();
-                            if s.is_empty() { bad("expected variable name in |variable="); }
-                            else { entry_variable = Some(s.to_string()); }
+                            if s.is_empty() {
+                                pq_errors.push(QueryParseError::invalid_value(
+                                    "assets",
+                                    format!("invalid {k}={}: expected variable name in |variable=", percent_decode(v)),
+                                ));
+                            } else {
+                                entry_variable = Some(s.to_string());
+                            }
                         } else if let Some(s) = opt.strip_prefix("group=") {
                             entry_group = Some(s.trim().to_string());
                         } else if let Some(s) = opt.strip_prefix("sel=") {
                             let s = s.trim();
-                            if s.is_empty() { bad("expected dim=value in |sel="); }
-                            else { push_sel_spec(&mut entry_sel, s); }
+                            if s.is_empty() {
+                                pq_errors.push(QueryParseError::invalid_value(
+                                    "assets",
+                                    format!("invalid {k}={}: expected dim=value in |sel=", percent_decode(v)),
+                                ));
+                            } else {
+                                push_sel_spec(&mut entry_sel, s);
+                            }
                         }
                     }
                     if !asset_name.is_empty() {

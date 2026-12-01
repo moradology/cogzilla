@@ -2,7 +2,7 @@ use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{decode_non_empty, push_sel_spec};
-use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
+use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
 use super::parse::{set_bool, set_opt_bool};
 
 const EXPR_PLUS_MARKERS: &[&str] = &[
@@ -31,8 +31,13 @@ fn set_crs(dst: &mut Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>, v: &st
     }
 }
 
-pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_errors: &mut Vec<String>) {
-    let mut bad = |what: &str| pq_errors.push(format!("invalid {k}={}: {what}", percent_decode(v)));
+pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_errors: &mut Vec<QueryParseError>) {
+    let mut bad = |what: &str| {
+        pq_errors.push(QueryParseError::invalid_value(
+            k.to_string(),
+            format!("invalid {k}={}: {what}", percent_decode(v)),
+        ));
+    };
     match k {
         "rescale" => {
             for group in percent_decode(v).split(';') {
@@ -79,8 +84,17 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
             } else if let Some(cm) = ColormapName::from_str_opt(&dec) {
                 pq.colormap = cm;
                 pq.colormap_explicit = true;
+            } else if dec.is_empty() {
+                pq_errors.push(QueryParseError::with_kind(
+                    "colormap",
+                    QueryErrorKind::EmptyColormap,
+                    "invalid colormap=: expected a JSON colormap or a colormap name",
+                ));
             } else {
-                bad("expected a JSON colormap or a colormap name");
+                pq_errors.push(QueryParseError::invalid_value(
+                    "colormap",
+                    format!("invalid {k}={dec}: expected a JSON colormap or a colormap name"),
+                ));
             }
         }
         "colormap_name" => match ColormapName::from_str_opt(&percent_decode(v)) {
@@ -245,8 +259,12 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
         }
         "pixel_selection" => match parse_pixel_selection(v) {
             Some(ps) => pq.pixel_selection = ps,
-            None => pq_errors.push(format!(
-                "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
+            None => pq_errors.push(QueryParseError::with_kind(
+                "pixel_selection",
+                QueryErrorKind::UnsupportedPixelSelection,
+                format!(
+                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
+                ),
             )),
         },
         "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d" => {

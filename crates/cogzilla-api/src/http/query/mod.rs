@@ -218,6 +218,8 @@ mod parse_ext;
 mod types;
 
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
+#[cfg(any(feature = "pgstac", test))]
+pub(crate) use self::types::{QueryErrorKind, QueryParseError};
 pub(super) use self::types::{parse_bool_encoded, parse_resample_mode};
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use self::types::{

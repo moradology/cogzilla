@@ -214,17 +214,116 @@ pub fn route_applies_algorithm(segs: &[&str]) -> bool {
             .any(|r| named(r))
 }
 
+/// Classification of a query-parameter parsing or route-validation failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryErrorKind {
+    /// Parameter value failed to parse or fell outside its valid range.
+    InvalidValue,
+    /// `colormap=` was provided with an empty value (ignored by pgSTAC routes).
+    EmptyColormap,
+    /// `assets=...|bidx=...` had invalid band indices (handled separately by pgSTAC routes).
+    InvalidAssetBidx,
+    /// `pixel_selection` was given an unknown selection method.
+    UnsupportedPixelSelection,
+    /// Parameter is not supported on the requested route.
+    UnsupportedParam,
+    /// `algorithm` was given an unknown algorithm name.
+    UnsupportedAlgorithm,
+    /// TileMatrixSet path segment is not supported.
+    UnsupportedTms,
+    /// Cross-parameter range constraint violated (e.g. `minzoom > maxzoom`).
+    InvalidRange,
+}
+
+/// Typed query-parameter parsing or route-validation error.
+///
+/// Carries the offending parameter name and error kind separately from the
+/// human-readable [`message`](Self::message) so HTTP status codes, FastAPI
+/// `loc` paths, and route-specific filters never parse error message text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryParseError {
+    pub param: Option<std::borrow::Cow<'static, str>>,
+    pub kind: QueryErrorKind,
+    pub message: String,
+}
+
+impl QueryParseError {
+    pub fn invalid_value(
+        param: impl Into<std::borrow::Cow<'static, str>>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            param: Some(param.into()),
+            kind: QueryErrorKind::InvalidValue,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_kind(
+        param: impl Into<std::borrow::Cow<'static, str>>,
+        kind: QueryErrorKind,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            param: Some(param.into()),
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn unattributed(kind: QueryErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            param: None,
+            kind,
+            message: message.into(),
+        }
+    }
+
+    #[inline]
+    pub fn param_name(&self) -> Option<&str> {
+        self.param.as_deref()
+    }
+
+    #[inline]
+    pub fn is_invalid_value(&self) -> bool {
+        matches!(
+            self.kind,
+            QueryErrorKind::InvalidValue
+                | QueryErrorKind::EmptyColormap
+                | QueryErrorKind::InvalidAssetBidx
+        )
+    }
+
+    #[inline]
+    pub fn is_invalid_param(&self, name: &str) -> bool {
+        self.is_invalid_value() && self.param_name() == Some(name)
+    }
+
+    #[inline]
+    pub fn is_invalid_param_in(&self, names: &[&str]) -> bool {
+        self.is_invalid_value() && self.param_name().is_some_and(|p| names.contains(&p))
+    }
+}
+
+impl std::fmt::Display for QueryParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for QueryParseError {}
+
 /// Borrowed view of query fields needed by [`validate_query`].
 #[derive(Debug)]
 pub struct ValidateQueryInput<'a> {
-    pub errors: &'a [String],
+    pub errors: &'a [QueryParseError],
     pub algorithm: Option<&'a str>,
     pub keys: &'a [String],
     pub minzoom: Option<u8>,
     pub maxzoom: Option<u8>,
 }
 
-pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), String> {
+pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), QueryParseError> {
     let norm = normalize_mosaic_segs(segs);
     let segs = norm.as_ref();
     let family = segs.first().copied().unwrap_or("");
@@ -240,9 +339,13 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     if let Some(alg) = pq.algorithm
         && !cogzilla_tiler::algorithms::is_supported_algorithm(alg)
     {
-        return Err(format!(
-            "algorithm '{alg}' is not supported (supported: {})",
-            cogzilla_tiler::algorithms::supported_algorithms_display()
+        return Err(QueryParseError::with_kind(
+            "algorithm",
+            QueryErrorKind::UnsupportedAlgorithm,
+            format!(
+                "algorithm '{alg}' is not supported (supported: {})",
+                cogzilla_tiler::algorithms::supported_algorithms_display()
+            ),
         ));
     }
 
@@ -268,12 +371,16 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         if let Some(tms) = tms
             && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none()
         {
-            return Err(format!(
-                "tile matrix set '{tms}' is not supported (see /tileMatrixSets)"
+            return Err(QueryParseError::unattributed(
+                QueryErrorKind::UnsupportedTms,
+                format!("tile matrix set '{tms}' is not supported (see /tileMatrixSets)"),
             ));
         }
     }
 
+    let unsupported = |k: &str, msg: String| {
+        QueryParseError::with_kind(k.to_string(), QueryErrorKind::UnsupportedParam, msg)
+    };
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
     let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic");
     let route = |name: &str| {
@@ -291,8 +398,9 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     if family != "colorMaps"
         && let Some(k) = has(&["orientation"])
     {
-        return Err(format!(
-            "parameter '{k}' is only supported on /colorMaps routes"
+        return Err(unsupported(
+            k,
+            format!("parameter '{k}' is only supported on /colorMaps routes"),
         ));
     }
     if !(route("preview")
@@ -305,8 +413,11 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || family == "colorMaps")
         && let Some(k) = has(&["width", "height"])
     {
-        return Err(format!(
-            "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
+        return Err(unsupported(
+            k,
+            format!(
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
+            ),
         ));
     }
     if !(route("preview")
@@ -318,8 +429,11 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || route("statistics"))
         && let Some(k) = has(&["dst_crs"])
     {
-        return Err(format!(
-            "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
+        return Err(unsupported(
+            k,
+            format!(
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
+            ),
         ));
     }
     if !(route("bounds")
@@ -330,35 +444,44 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || is_tileset_meta)
         && let Some(k) = has(&["crs"])
     {
-        return Err(format!(
-            "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
+        return Err(unsupported(
+            k,
+            format!(
+                "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
+            ),
         ));
     }
     if route("statistics") || route("asset_statistics") {
         if let Some(k) = has(&["algorithm"])
             && !(segs[0] == "cog" || (segs[0] == "stac" && route("statistics")))
         {
-            return Err(format!(
-                "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
+            return Err(unsupported(
+                k,
+                format!("parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"),
             ));
         }
         if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson")
             || (segs[0] == "stac" && route("statistics")))
             && let Some(k) = has(&["expression", "expr", "index"])
         {
-            return Err(format!(
-                "parameter '{k}' is only supported on /cog/statistics, /stac/statistics, and mosaic statistics routes"
+            return Err(unsupported(
+                k,
+                format!(
+                    "parameter '{k}' is only supported on /cog/statistics, /stac/statistics, and mosaic statistics routes"
+                ),
             ));
         }
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
-        return Err(format!(
-            "parameter '{k}' is only supported on statistics routes"
+        return Err(unsupported(
+            k,
+            format!("parameter '{k}' is only supported on statistics routes"),
         ));
     }
     if route("point") || route("points") || route("profile") {
         if let Some(k) = has(&["algorithm"]) {
-            return Err(format!(
-                "parameter '{k}' is not supported on point/profile routes"
+            return Err(unsupported(
+                k,
+                format!("parameter '{k}' is not supported on point/profile routes"),
             ));
         }
     } else if !(route("bbox")
@@ -368,24 +491,27 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || (matches!(segs[0], "mosaicjson" | "mosaic") && route("assets")))
         && let Some(k) = has(&["coord_crs"])
     {
-        return Err(format!(
-            "parameter '{k}' is not supported on this route"
+        return Err(unsupported(
+            k,
+            format!("parameter '{k}' is not supported on this route"),
         ));
     }
     if route("bbox")
         && segs.len() >= 4
         && let Some(k) = has(&["width", "height"])
     {
-        return Err(format!(
-            "parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"
+        return Err(unsupported(
+            k,
+            format!("parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"),
         ));
     }
     if (route("preview") || route("feature"))
         && segs.len() >= 3
         && let Some(k) = has(&["width", "height"])
     {
-        return Err(format!(
-            "parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"
+        return Err(unsupported(
+            k,
+            format!("parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"),
         ));
     }
     let last_seg = segs.last().copied().unwrap_or("");
@@ -395,14 +521,20 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     ) && !is_tileset_meta
     {
         if let Some(k) = has(&["minzoom", "maxzoom", "tile_format", "tile_scale"]) {
-            return Err(format!(
-                "parameter '{k}' is only supported on tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes"
+            return Err(unsupported(
+                k,
+                format!(
+                    "parameter '{k}' is only supported on tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes"
+                ),
             ));
         }
     } else if let (Some(minz), Some(maxz)) = (pq.minzoom, pq.maxzoom)
         && minz > maxz
     {
-        return Err(format!("minzoom ({minz}) must be <= maxzoom ({maxz})"));
+        return Err(QueryParseError::unattributed(
+            QueryErrorKind::InvalidRange,
+            format!("minzoom ({minz}) must be <= maxzoom ({maxz})"),
+        ));
     }
     Ok(())
 }
