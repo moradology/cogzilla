@@ -502,3 +502,183 @@ pub async fn is_cached_archive_fresh<S: CogBlockStore>(
         PmTilesFreshness::Cloud => Ok(true),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
+    use cogzilla_pmtiles::{Compression, TileType};
+
+    struct DummyRangeReader;
+
+    impl PmTilesRangeReader for DummyRangeReader {
+        fn fetch_range_validated<'a>(
+            &'a self,
+            _start: u64,
+            _end: u64,
+            _validator: Option<&'a RemoteValidator>,
+        ) -> Pin<Box<dyn Future<Output = Result<RangeResponse, IoError>> + Send + 'a>> {
+            Box::pin(async { Err(IoError::Transport("dummy".into())) })
+        }
+    }
+
+    fn dummy_header() -> PmTilesHeader {
+        PmTilesHeader {
+            root_dir_offset: 127,
+            root_dir_bytes: 0,
+            json_metadata_offset: 0,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: 127,
+            tile_data_bytes: 0,
+            addressed_tiles_count: 0,
+            tile_entries_count: 0,
+            tile_contents_count: 0,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        }
+    }
+
+    fn dummy_opened(store_id: u64, url: &str, stamp: u64) -> Arc<OpenedPmTiles> {
+        Arc::new(OpenedPmTiles {
+            store_id,
+            url: url.to_string(),
+            backend: PmTilesBackend::Generic(Arc::new(DummyRangeReader)),
+            header: dummy_header(),
+            root_dir: Vec::new(),
+            metadata: tokio::sync::OnceCell::new(),
+            validator: "v1".to_string(),
+            remote_validator: None,
+            freshness: PmTilesFreshness::Cloud,
+            last_used: AtomicU64::new(stamp),
+        })
+    }
+
+    #[test]
+    fn archive_cache_evicts_cold_entries_and_preserves_hot_entries() {
+        let cache = PmTilesArchiveCache::new();
+        let max_entries = 4usize;
+
+        for url in ["a.pmtiles", "b.pmtiles", "c.pmtiles", "d.pmtiles"] {
+            let stamp = cache.budget.touch();
+            cache.insert_and_evict(
+                archive_cache_key(1, url),
+                dummy_opened(1, url, stamp),
+                max_entries,
+            );
+        }
+        assert_eq!(cache.len(), max_entries);
+
+        // Touch a.pmtiles so b.pmtiles becomes the coldest entry.
+        let entry_a = cache.get_entry(1, "a.pmtiles").expect("a.pmtiles present");
+        cache.touch(&entry_a);
+
+        // Insert past capacity: only cold b.pmtiles is evicted; hot a.pmtiles survives.
+        let stamp_e = cache.budget.touch();
+        cache.insert_and_evict(
+            archive_cache_key(1, "e.pmtiles"),
+            dummy_opened(1, "e.pmtiles", stamp_e),
+            max_entries,
+        );
+        assert_eq!(cache.len(), max_entries);
+        assert!(cache.get_entry(1, "b.pmtiles").is_none());
+        assert!(cache.get_entry(1, "a.pmtiles").is_some());
+        assert!(cache.get_entry(1, "c.pmtiles").is_some());
+        assert!(cache.get_entry(1, "d.pmtiles").is_some());
+        assert!(cache.get_entry(1, "e.pmtiles").is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn leaf_dir_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        let entry_size = (4 * std::mem::size_of::<DirEntry>() + "leaf_a".len() + 64) as u64;
+        let max_bytes = entry_size * 4;
+        let cache = PmTilesLeafDirCache::new(max_bytes);
+        let mk_dir = || {
+            Arc::new(vec![
+                DirEntry {
+                    tile_id: 0,
+                    offset: 0,
+                    length: 10,
+                    run_length: 1,
+                };
+                4
+            ])
+        };
+
+        for key in ["leaf_a", "leaf_b", "leaf_c", "leaf_d"] {
+            cache.put(Arc::from(key), mk_dir());
+        }
+        assert_eq!(cache.current_bytes(), max_bytes);
+
+        // Touch leaf_a so leaf_b is coldest.
+        assert!(cache.get("leaf_a").is_some());
+
+        // Insert past budget: cold leaf_b evicts while hot leaf_a and new leaf_e survive.
+        cache.put(Arc::from("leaf_e"), mk_dir());
+        assert!(cache.current_bytes() <= max_bytes);
+        assert!(cache.get("leaf_b").is_none());
+        assert!(cache.get("leaf_a").is_some());
+        assert!(cache.get("leaf_e").is_some());
+
+        cache.clear();
+        assert_eq!(cache.current_bytes(), 0);
+        assert!(cache.get("leaf_a").is_none());
+    }
+
+    #[test]
+    fn decoded_tile_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        let mk_tile = || {
+            let mut slab = AlignedF32Slab::new_uninit(64);
+            slab.as_mut_slice().fill(1.0);
+            Some(CachedDecodedTile::Elevation(Arc::new(DecodedBand {
+                width: 8,
+                height: 8,
+                data: BandData::F32(slab),
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 1.0,
+                    max: 1.0,
+                },
+            })))
+        };
+        let entry_size = (64 * std::mem::size_of::<f32>() + "tile_a".len() + 64) as u64;
+        let max_bytes = entry_size * 4;
+        let cache = PmTilesDecodedTileCache::new(max_bytes);
+
+        for key in ["tile_a", "tile_b", "tile_c", "tile_d"] {
+            cache.put(Arc::from(key), mk_tile());
+        }
+        assert_eq!(cache.current_bytes(), max_bytes);
+
+        // Touch tile_a so tile_b is coldest.
+        assert!(cache.get("tile_a").is_some());
+
+        // Insert past budget: cold tile_b evicts while hot tile_a and new tile_e survive.
+        cache.put(Arc::from("tile_e"), mk_tile());
+        assert!(cache.current_bytes() <= max_bytes);
+        assert!(cache.get("tile_b").is_none());
+        assert!(cache.get("tile_a").is_some());
+        assert!(cache.get("tile_e").is_some());
+
+        cache.clear();
+        assert_eq!(cache.current_bytes(), 0);
+        assert!(cache.get("tile_a").is_none());
+    }
+}

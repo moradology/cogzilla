@@ -46,6 +46,9 @@ impl Timestamp {
 
 pub const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 pub const MAX_ZARR_SHARD_INDEX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ZARR_GEO_CACHE_ENTRIES: usize = 256;
+pub const MAX_ZARR_REF_CACHE_ENTRIES: usize = 1024;
+pub const MAX_ZARR_SIZE_CACHE_ENTRIES: usize = 8192;
 
 /// Observability counters for Zarr reads, holes, decoded bytes, cap refusals, and geo cache hits.
 #[derive(Debug, Default)]
@@ -74,12 +77,23 @@ pub struct ZarrCacheStats {
     pub shard_index_cache_bytes: u64,
 }
 
-/// Per-store-validator cache of resolved [`ZarrGeo`] (1D rectilinear lookup tables and 2D
-/// curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
-#[derive(Default)]
+struct ZarrGeoEntry {
+    value: Arc<ZarrGeo>,
+    last_used: AtomicU64,
+}
+
+/// Per-store-validator bounded LRU cache of resolved [`ZarrGeo`] (1D rectilinear lookup tables
+/// and 2D curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
 pub struct ZarrGeoCache {
-    map: SyncMap<(String, String), Arc<ZarrGeo>>,
+    map: SyncMap<(String, String), ZarrGeoEntry>,
     inflight: SyncMap<(String, String), FlightLock>,
+    budget: ByteBudget,
+}
+
+impl Default for ZarrGeoCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for ZarrGeoCache {
@@ -92,7 +106,15 @@ impl std::fmt::Debug for ZarrGeoCache {
 
 impl ZarrGeoCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(MAX_ZARR_GEO_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            map: SyncMap::new(),
+            inflight: SyncMap::new(),
+            budget: ByteBudget::new(max_entries.max(1) as u64),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -101,6 +123,57 @@ impl ZarrGeoCache {
 
     pub fn is_empty(&self) -> bool {
         self.map.len() == 0
+    }
+
+    pub fn clear(&self) {
+        self.map.clear();
+        self.inflight.clear();
+    }
+
+    pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
+        self.map.with_value(key, |entry| {
+            self.budget.touch_hit(&entry.last_used);
+            Arc::clone(&entry.value)
+        })
+    }
+
+    pub(crate) fn insert(&self, key: (String, String), value: Arc<ZarrGeo>) {
+        let stamp = self.budget.touch();
+        self.map.insert(
+            key,
+            ZarrGeoEntry {
+                value,
+                last_used: AtomicU64::new(stamp),
+            },
+        );
+        if (self.map.len() as u64) > self.budget.max_bytes() {
+            self.budget.evict_to_budget(self);
+        }
+    }
+}
+
+impl EvictTarget for ZarrGeoCache {
+    type Key = (String, String);
+
+    fn current_usage(&self) -> Option<u64> {
+        Some(self.map.len() as u64)
+    }
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        self.map
+            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
+            .map(|_| 1)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        self.map.remove(key).map(|_| 1)
     }
 }
 
@@ -140,10 +213,22 @@ impl std::fmt::Debug for CachedZarrRef {
     }
 }
 
-/// Cache of resolved Icechunk snapshot IDs for immutable tags and TTL-bounded mutable branches.
-#[derive(Default)]
+struct ZarrRefEntry {
+    entry: CachedZarrRef,
+    last_used: AtomicU64,
+}
+
+/// Bounded LRU cache of resolved Icechunk snapshot IDs for immutable tags and TTL-bounded mutable
+/// branches.
 pub struct ZarrRefCache {
-    map: SyncMap<String, CachedZarrRef>,
+    map: SyncMap<String, ZarrRefEntry>,
+    budget: ByteBudget,
+}
+
+impl Default for ZarrRefCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for ZarrRefCache {
@@ -156,33 +241,82 @@ impl std::fmt::Debug for ZarrRefCache {
 
 impl ZarrRefCache {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(MAX_ZARR_REF_CACHE_ENTRIES)
+    }
+
+    pub(crate) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            map: SyncMap::new(),
+            budget: ByteBudget::new(max_entries.max(1) as u64),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.len() == 0
     }
 
     pub fn get_fresh(&self, key: &str, is_remote: bool, ttl: Duration) -> Option<String> {
         self.map.with_value(key, |e| {
-            let fresh = e.immutable
-                || (is_remote && ttl > Duration::ZERO && e.fetched_at.elapsed() < ttl);
-            fresh.then(|| e.snapshot_id.clone())
+            let fresh = e.entry.immutable
+                || (is_remote && ttl > Duration::ZERO && e.entry.fetched_at.elapsed() < ttl);
+            if fresh {
+                self.budget.touch_hit(&e.last_used);
+                Some(e.entry.snapshot_id.clone())
+            } else {
+                None
+            }
         })?
     }
 
     pub fn insert(&self, key: String, snapshot_id: String, immutable: bool) {
-        if self.map.len() >= 1024 {
-            self.map.clear();
-        }
+        let stamp = self.budget.touch();
         self.map.insert(
             key,
-            CachedZarrRef {
-                snapshot_id,
-                fetched_at: Timestamp::now(),
-                immutable,
+            ZarrRefEntry {
+                entry: CachedZarrRef {
+                    snapshot_id,
+                    fetched_at: Timestamp::now(),
+                    immutable,
+                },
+                last_used: AtomicU64::new(stamp),
             },
         );
+        if (self.map.len() as u64) > self.budget.max_bytes() {
+            self.budget.evict_to_budget(self);
+        }
     }
 
     pub fn clear(&self) {
         self.map.clear();
+    }
+}
+
+impl EvictTarget for ZarrRefCache {
+    type Key = String;
+
+    fn current_usage(&self) -> Option<u64> {
+        Some(self.map.len() as u64)
+    }
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        self.map
+            .collect_candidates(|k, v| (v.last_used.load(Ordering::Relaxed), k.clone()))
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
+            .map(|_| 1)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        self.map.remove(key).map(|_| 1)
     }
 }
 
@@ -318,10 +452,10 @@ impl EvictTarget for ZarrHierarchyCache {
 }
 
 /// Bounded LRU remote Zarr chunk & shard-range cache backed by [`SingleflightLruCache`] with
-/// per-key singleflight deduplication and a bounded `size_cache` (up to 8,192 entries).
+/// per-key singleflight deduplication and a bounded LRU `size_cache` (up to 8,192 entries).
 pub struct ZarrRemoteChunkCache {
     inner: SingleflightLruCache<Bytes>,
-    size_cache: SyncMap<Arc<str>, Option<u64>>,
+    size_cache: SingleflightLruCache<Option<u64>>,
 }
 
 impl std::fmt::Debug for ZarrRemoteChunkCache {
@@ -336,9 +470,13 @@ impl std::fmt::Debug for ZarrRemoteChunkCache {
 
 impl ZarrRemoteChunkCache {
     pub fn new(max_bytes: u64) -> Self {
+        Self::with_size_cache_capacity(max_bytes, MAX_ZARR_SIZE_CACHE_ENTRIES as u64)
+    }
+
+    pub(crate) fn with_size_cache_capacity(max_bytes: u64, max_size_entries: u64) -> Self {
         Self {
             inner: SingleflightLruCache::with_max_entry_bytes(max_bytes, 16 * 1024 * 1024),
-            size_cache: SyncMap::new(),
+            size_cache: SingleflightLruCache::new(max_size_entries.max(1)),
         }
     }
 
@@ -366,34 +504,11 @@ impl ZarrRemoteChunkCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<u64>, ZarrError>>,
     {
-        if let Some(sz) = self.size_cache.with_value(uri, |v| *v) {
-            return Ok(sz);
-        }
-        let arc_key: Arc<str> = Arc::from(format!("sz:{uri}"));
-        let lock = self.inner.acquire_lock(&arc_key);
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        let _guard = lock.lock().await;
-        if let Some(sz) = self.size_cache.with_value(uri, |v| *v) {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            drop(_guard);
-            self.inner.release_lock(&arc_key, &lock);
-            return Ok(sz);
-        }
-        let res = fetch().await;
-        if let Ok(sz) = &res {
-            self.record_size(uri, *sz);
-        }
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        drop(_guard);
-        self.inner.release_lock(&arc_key, &lock);
-        res
+        self.size_cache.get_or_try_fetch(uri, |_, _| 1, fetch).await
     }
 
     pub fn record_size(&self, uri: &str, sz: Option<u64>) {
-        if self.size_cache.len() >= 8192 {
-            self.size_cache.clear();
-        }
-        self.size_cache.insert(Arc::from(uri), sz);
+        self.size_cache.put(Arc::from(uri), sz, 1);
     }
 
     pub fn put(&self, uri: Arc<str>, bytes: Bytes) {
@@ -416,7 +531,7 @@ impl ZarrRemoteChunkCache {
         self.inner.is_empty()
     }
     pub fn inflight_len(&self) -> usize {
-        self.inner.inflight_len()
+        self.inner.inflight_len() + self.size_cache.inflight_len()
     }
 }
 
@@ -620,7 +735,7 @@ impl ZarrCaches {
             group_path.unwrap_or("").trim_matches('/').to_string(),
             variable.to_string(),
         );
-        if let Some(hit) = gc.map.with_value(&key, Arc::clone) {
+        if let Some(hit) = gc.get(&key) {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
@@ -629,7 +744,7 @@ impl ZarrCaches {
             .get_or_insert_with(key.clone(), new_flight_lock);
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let _guard = lock.lock().await;
-        if let Some(hit) = gc.map.with_value(&key, Arc::clone) {
+        if let Some(hit) = gc.get(&key) {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             drop(_guard);
             gc.inflight
@@ -644,10 +759,7 @@ impl ZarrCaches {
         let out = match resolved {
             Ok(geo) => {
                 let arc = Arc::new(geo);
-                if gc.map.len() >= 256 {
-                    gc.map.clear();
-                }
-                gc.map.insert(key.clone(), Arc::clone(&arc));
+                gc.insert(key.clone(), Arc::clone(&arc));
                 Ok(arc)
             }
             Err(e) => Err(e),
@@ -702,5 +814,153 @@ mod tests {
         assert!(cache.get_if("store_a", |_| Some(())).is_some());
         assert!(cache.get_if("store_c", |_| Some(())).is_some());
         assert!(cache.get_if("store_d", |_| Some(())).is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn ref_cache_evicts_cold_entries_and_preserves_hot_entries() {
+        let cache = ZarrRefCache::with_capacity(4);
+        let ttl = Duration::from_secs(60);
+
+        for name in ["ref_a", "ref_b", "ref_c", "ref_d"] {
+            cache.insert(name.into(), format!("snap_{name}"), true);
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Touch ref_a so ref_b becomes the coldest entry.
+        assert_eq!(
+            cache.get_fresh("ref_a", false, ttl).as_deref(),
+            Some("snap_ref_a")
+        );
+
+        // Inserting past capacity evicts ref_b without wiping the cache.
+        cache.insert("ref_e".into(), "snap_ref_e".into(), true);
+        assert!(cache.len() <= 4);
+        assert!(cache.get_fresh("ref_b", false, ttl).is_none());
+        assert_eq!(
+            cache.get_fresh("ref_a", false, ttl).as_deref(),
+            Some("snap_ref_a")
+        );
+        assert_eq!(
+            cache.get_fresh("ref_e", false, ttl).as_deref(),
+            Some("snap_ref_e")
+        );
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn geo_cache_evicts_cold_entries_and_preserves_hot_entries() {
+        let cache = ZarrGeoCache::with_capacity(4);
+        let mk_geo = || {
+            Arc::new(ZarrGeo {
+                crs: cogzilla_zarr::ZarrCrs {
+                    model: cogzilla_proj::CrsModel::Geographic,
+                    epsg: Some(4326),
+                    description: "EPSG:4326".into(),
+                },
+                grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D::from_gdal([
+                    0.0, 1.0, 0.0, 0.0, 0.0, -1.0,
+                ])),
+                width: 16,
+                height: 16,
+                bounds: [0.0, -16.0, 16.0, 0.0],
+                x_dim: "x".into(),
+                y_dim: "y".into(),
+                lon_0_360: false,
+                lon_wrap_shift: 0,
+            })
+        };
+
+        for var in ["var_a", "var_b", "var_c", "var_d"] {
+            cache.insert(("".into(), var.into()), mk_geo());
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Touch var_a so var_b becomes the coldest entry.
+        let key_a = ("".to_string(), "var_a".to_string());
+        let key_b = ("".to_string(), "var_b".to_string());
+        let key_e = ("".to_string(), "var_e".to_string());
+        assert!(cache.get(&key_a).is_some());
+
+        // Inserting past capacity evicts var_b while preserving hot var_a and new var_e.
+        cache.insert(key_e.clone(), mk_geo());
+        assert!(cache.len() <= 4);
+        assert!(cache.get(&key_b).is_none());
+        assert!(cache.get(&key_a).is_some());
+        assert!(cache.get(&key_e).is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn remote_chunk_and_size_caches_evict_cold_entries_and_clear_resets_accounting() {
+        let cache = ZarrRemoteChunkCache::with_size_cache_capacity(256, 4);
+
+        // Byte-budgeted chunk cache: 4 x 64-byte chunks fill the 256-byte budget.
+        for name in ["c_a", "c_b", "c_c", "c_d"] {
+            cache.put(Arc::from(name), Bytes::from(vec![1u8; 64]));
+        }
+        assert_eq!(cache.current_bytes(), 256);
+        assert_eq!(cache.len(), 4);
+
+        // Touch c_a so c_b is coldest.
+        assert!(cache.get("c_a").is_some());
+
+        // Insert past budget: c_b evicts while c_a and c_e remain.
+        cache.put(Arc::from("c_e"), Bytes::from(vec![2u8; 64]));
+        assert!(cache.current_bytes() <= 256);
+        assert!(cache.get("c_b").is_none());
+        assert!(cache.get("c_a").is_some());
+        assert!(cache.get("c_e").is_some());
+
+        // Size cache: 4 entries fill the cap of 4.
+        for (i, name) in ["sz_a", "sz_b", "sz_c", "sz_d"].into_iter().enumerate() {
+            cache.record_size(name, Some((i as u64) + 10));
+        }
+        assert_eq!(cache.size_cache.len(), 4);
+        assert_eq!(cache.size_cache.get("sz_a"), Some(Some(10)));
+
+        // Insert past cap: sz_b evicts while hot sz_a and new sz_e survive.
+        cache.record_size("sz_e", Some(99));
+        assert!(cache.size_cache.len() <= 4);
+        assert!(cache.size_cache.get("sz_b").is_none());
+        assert_eq!(cache.size_cache.get("sz_a"), Some(Some(10)));
+        assert_eq!(cache.size_cache.get("sz_e"), Some(Some(99)));
+
+        cache.clear();
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.size_cache.len(), 0);
+        assert_eq!(cache.size_cache.current_bytes(), 0);
+    }
+
+    #[test]
+    fn shard_index_cache_evicts_cold_entries_and_clear_resets_accounting() {
+        let cache = ZarrShardIndexCache::new(256);
+        for name in ["s_a", "s_b", "s_c", "s_d"] {
+            cache.put(Arc::from(name), Bytes::from(vec![7u8; 64]), 1024);
+        }
+        assert_eq!(cache.current_bytes(), 256);
+        assert_eq!(cache.len(), 4);
+
+        assert!(cache.get("s_a").is_some());
+        cache.put(Arc::from("s_e"), Bytes::from(vec![8u8; 64]), 2048);
+        assert!(cache.current_bytes() <= 256);
+        assert!(cache.get("s_b").is_none());
+        assert!(cache.get("s_a").is_some());
+        assert!(cache.get("s_e").is_some());
+
+        cache.clear();
+        assert_eq!(cache.current_bytes(), 0);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
     }
 }
