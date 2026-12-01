@@ -23,6 +23,7 @@ tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 cogzilla-parquet = { path = "../crates/cogzilla-parquet" }
 cogzilla-zarr = { path = "../crates/cogzilla-zarr" }
 cogzilla-codec = { path = "../crates/cogzilla-codec" }
+cogzilla-kernel = { path = "../crates/cogzilla-kernel" }
 cogzilla-tiff = { path = "../crates/cogzilla-tiff", features = ["c-codecs"] }
 cogzilla-api = { path = "../crates/cogzilla-api", default-features = false, optional = true }
 
@@ -73,6 +74,27 @@ bench = false
 name = "http_file"
 path = "fuzz_targets/http_file.rs"
 required-features = ["http"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expr_row"
+path = "fuzz_targets/expr_row.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expr_engines"
+path = "fuzz_targets/expr_engines.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "predictor"
+path = "fuzz_targets/predictor.rs"
 test = false
 doc = false
 bench = false

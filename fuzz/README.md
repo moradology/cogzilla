@@ -4,6 +4,9 @@ Coverage-guided fuzzing of the code that parses bytes and strings a client contr
 opens any URL it is given and release builds abort on panic, so a panic, stack overflow, hang or
 runaway allocation in these paths takes the whole process down.
 
+Three of the targets are differentials: they run two implementations of the same thing on the
+same input and stop when the answers differ, which finds wrong pixels as well as crashes.
+
 The targets use [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) with
 AddressSanitizer. They need a nightly toolchain and are not part of the workspace.
 
@@ -15,6 +18,9 @@ AddressSanitizer. They need a nightly toolchain and are not part of the workspac
 | `strings` | `sel=`, CF time units and calendars, dtype strings, Kerchunk URIs, Icechunk refs, WKT CRS |
 | `tiff_block` | TIFF block decode: every compression, predictor, sample type and layout, with masks |
 | `http_file` | A whole file through the real router: info, preview, tile, statistics (feature `http`) |
+| `expr_row` | Differential: the tile VM's vectorised scanline evaluator against its one-pixel evaluator |
+| `expr_engines` | Differential: the `expression=` point evaluator (f64) against the tile VM (f32) |
+| `predictor` | Differential: TIFF predictor 2 and 3 reconstruction (AVX2, NEON) against a plain reference, and encode then decode |
 
 ## Running
 
@@ -41,10 +47,30 @@ To replay the seed files without fuzzing, which is what CI does:
 cargo +nightly fuzz run -O parquet_footer seeds/parquet_footer -- -runs=0
 ```
 
+## Differential targets
+
+`expr_row` and `expr_engines` build expressions from the fuzzer's bytes with the generator in
+`src/exprgen.rs`, fully parenthesised so the text means the same thing to any precedence table.
+
+- `expr_row` uses everything the tile VM compiles point-wise, over band values that include
+  NaN, infinities, signed zero and denormals, and requires the two evaluators to agree bit for
+  bit.
+- `expr_engines` keeps to whole numbers below 2^24 and operations that are exact on them in
+  both `f32` and `f64`, so the two engines have to return the same value and accept the same
+  text. Division by zero is left out because the engines differ there on purpose (see
+  `point_expr::Program::eval`), and so are `~isnan()`, `~isinf()` and `~isfinite()` (#1184).
+  A rejection for size (ops in the VM, bytes in the point evaluator) is not a difference.
+- `predictor` covers widths 1 to 80 and 1 to 5 samples per pixel, which reaches every vector
+  width, its remainder and each stride.
+
+The kernels pick AVX2 or NEON from the machine they run on, so a run covers only that machine's
+paths. CI runs on x86-64; run `predictor` and `expr_row` on an ARM machine to cover NEON.
+
 ## Seeds
 
 `seeds/<target>/` holds small valid inputs: files written by pyarrow, zarr, numcodecs and
-rasterio, cut down to the form each target reads. `cargo fuzz` keeps what it discovers in
+rasterio, cut down to the form each target reads. The differential targets' seeds are a
+sample of a short run's corpus. `cargo fuzz` keeps what it discovers in
 `corpus/`, which is not committed.
 
 ## When a target finds something
