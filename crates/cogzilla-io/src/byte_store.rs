@@ -1350,4 +1350,209 @@ mod tests {
         }
         let _ = std::fs::remove_file(&planar_path);
     }
+
+    fn is_not_found_error(err: &IoError) -> bool {
+        match err.root() {
+            IoError::HttpStatus { status: 404, .. } => true,
+            IoError::Fs(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+            _ => false,
+        }
+    }
+
+    fn is_too_large_error(err: &IoError) -> bool {
+        match err.root() {
+            IoError::ResponseTooLarge { .. } => true,
+            IoError::Fs(io_err) => io_err.to_string().contains("exceeds limit"),
+            _ => false,
+        }
+    }
+
+    /// Reusable `ByteStore` contract conformance suite (#1021).
+    ///
+    /// Exercises size/head, range reads (start, middle, end, clamped past EOF, zero-length),
+    /// suffix reads, capped full reads, coalesced multi-range reads, missing-URI handling,
+    /// and `store_id()` invariants against any `ByteStore` implementation.
+    async fn assert_byte_store_conformance<S: ByteStore>(
+        store: &S,
+        uri: &str,
+        expected: &[u8],
+        missing_uri: &str,
+    ) {
+        assert!(
+            expected.len() >= 64,
+            "conformance fixture must be at least 64 bytes"
+        );
+        let total = expected.len() as u64;
+
+        // 1. store_id() is non-zero and preserved across Clone
+        let id = store.store_id();
+        assert_ne!(id, 0, "ByteStore::store_id() must be non-zero");
+        assert_eq!(
+            store.clone().store_id(),
+            id,
+            "ByteStore::store_id() must be preserved across Clone"
+        );
+
+        // 2. get_size / head matches expected length
+        assert_eq!(
+            store.get_size(uri).await.unwrap(),
+            Some(total),
+            "get_size() must match expected payload length"
+        );
+
+        // 3. get_range: start, middle, end, clamped past EOF, past-EOF empty, zero-length
+        let start = store.get_range(uri, 0, 16).await.unwrap();
+        assert_eq!(start.bytes.as_ref(), &expected[..16]);
+
+        let mid_off = (expected.len() / 2) as u64;
+        let mid = store.get_range(uri, mid_off, 32).await.unwrap();
+        assert_eq!(
+            mid.bytes.as_ref(),
+            &expected[mid_off as usize..mid_off as usize + 32]
+        );
+
+        let end_off = total - 16;
+        let end = store.get_range(uri, end_off, 16).await.unwrap();
+        assert_eq!(end.bytes.as_ref(), &expected[expected.len() - 16..]);
+
+        let clamped_off = total - 8;
+        let clamped = store.get_range(uri, clamped_off, 64).await.unwrap();
+        assert_eq!(clamped.bytes.as_ref(), &expected[expected.len() - 8..]);
+
+        let past_eof = store.get_range(uri, total + 128, 16).await.unwrap();
+        assert!(
+            past_eof.bytes.is_empty(),
+            "get_range starting past EOF must return empty bytes"
+        );
+
+        let zero_len = store.get_range(uri, 10, 0).await.unwrap();
+        assert!(
+            zero_len.bytes.is_empty(),
+            "zero-length get_range must return empty bytes"
+        );
+
+        // 4. get_suffix (when supported by backend)
+        if let Some(suf) = store.get_suffix(uri, 24).await.unwrap() {
+            assert_eq!(suf.total_size, Some(total));
+            assert_eq!(suf.bytes.as_ref(), &expected[expected.len() - 24..]);
+        }
+        if let Some(suf_all) = store.get_suffix(uri, total + 64).await.unwrap() {
+            assert_eq!(suf_all.total_size, Some(total));
+            assert_eq!(suf_all.bytes.as_ref(), expected);
+        }
+
+        // 5. get_bytes_capped full read + cap enforcement
+        let full = store.get_bytes_capped(uri, expected.len()).await.unwrap();
+        assert_eq!(full.as_ref(), expected);
+        let too_small = store.get_bytes_capped(uri, expected.len() - 1).await;
+        assert!(
+            too_small.as_ref().is_err_and(is_too_large_error),
+            "expected ResponseTooLarge/limit error when max_bytes < payload length, got {too_small:?}"
+        );
+
+        // 6. get_ranges preserves input order and slices accurately
+        let reqs = [
+            TileByteReq {
+                slot: 0,
+                offset: total - 12,
+                len: 12,
+            },
+            TileByteReq {
+                slot: 1,
+                offset: 0,
+                len: 10,
+            },
+            TileByteReq {
+                slot: 2,
+                offset: mid_off,
+                len: 18,
+            },
+        ];
+        let batch = store.get_ranges(uri, &reqs, 2).await.unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].as_ref(), &expected[expected.len() - 12..]);
+        assert_eq!(batch[1].as_ref(), &expected[..10]);
+        assert_eq!(
+            batch[2].as_ref(),
+            &expected[mid_off as usize..mid_off as usize + 18]
+        );
+
+        // 7. Missing URI returns NotFound (404 or fs::ErrorKind::NotFound)
+        let missing_range = store.get_range(missing_uri, 0, 16).await;
+        assert!(
+            missing_range.as_ref().is_err_and(is_not_found_error),
+            "expected NotFound for missing URI get_range, got {missing_range:?}"
+        );
+        let missing_full = store.get_bytes_capped(missing_uri, 1024).await;
+        assert!(
+            missing_full.as_ref().is_err_and(is_not_found_error),
+            "expected NotFound for missing URI get_bytes_capped, got {missing_full:?}"
+        );
+        match store.get_size(missing_uri).await {
+            Ok(None) => {}
+            Err(ref e) if is_not_found_error(e) => {}
+            other => panic!("expected Ok(None) or NotFound for missing URI get_size, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn byte_store_conformance_memory_byte_store() {
+        let store1 = MemoryByteStore::new();
+        let store2 = MemoryByteStore::new();
+        assert_ne!(
+            store1.store_id(),
+            store2.store_id(),
+            "distinct MemoryByteStore instances must have distinct store_id()"
+        );
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        store1.insert("mem://conformance/blob.bin", payload.clone());
+
+        assert_byte_store_conformance(
+            &store1,
+            "mem://conformance/blob.bin",
+            &payload,
+            "mem://conformance/does_not_exist.bin",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn byte_store_conformance_cog_store_local_file() {
+        let store1 = CogStore::new(4 * 1024 * 1024);
+        let store2 = CogStore::new(4 * 1024 * 1024);
+        assert_ne!(
+            store1.store_id(),
+            store2.store_id(),
+            "distinct CogStore instances must have distinct store_id()"
+        );
+        let mem = MemoryByteStore::new();
+        assert_ne!(
+            store1.store_id(),
+            mem.store_id(),
+            "CogStore and MemoryByteStore store_id() spaces must be disjoint"
+        );
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "cogzilla_byte_store_conformance_{}.bin",
+            std::process::id()
+        ));
+        let missing_path = std::env::temp_dir().join(format!(
+            "cogzilla_byte_store_conformance_missing_{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing_path);
+        std::fs::write(&tmp_path, &payload).unwrap();
+
+        assert_byte_store_conformance(
+            &store1,
+            tmp_path.to_str().unwrap(),
+            &payload,
+            missing_path.to_str().unwrap(),
+        )
+        .await;
+
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }
