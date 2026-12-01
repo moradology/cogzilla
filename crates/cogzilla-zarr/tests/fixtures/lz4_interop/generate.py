@@ -34,6 +34,32 @@ def main():
             raw_x5, block_size=lz4.frame.BLOCKSIZE_MAX64KB, block_linked=True
         ),
     }
+    # 70,000 bytes LZ4 cannot compress, then the last 10,000 of them twice more. The first
+    # 64 KiB block is stored uncompressed; the second is compressed and its matches reach back
+    # into the first, which needs linked blocks. Every optional field is on. The test rebuilds
+    # the payload from the same generator instead of reading it from a file.
+    state, noise = 0x9E3779B97F4A7C15, bytearray()
+    for _ in range(70_000):
+        state ^= (state << 13) & 0xFFFFFFFFFFFFFFFF
+        state ^= state >> 7
+        state ^= (state << 17) & 0xFFFFFFFFFFFFFFFF
+        noise.append(state & 0xFF)
+    fixtures["frame_stored_then_linked.bin"] = lz4.frame.compress(
+        bytes(noise + noise[60_000:] * 2),
+        block_size=lz4.frame.BLOCKSIZE_MAX64KB,
+        block_linked=True,
+        content_checksum=True,
+        block_checksum=True,
+        store_size=True,
+    )
+    # Barely compressible, as unshuffled floats are: long literal runs with two matches between.
+    fixtures["numcodecs_lz4_sparse_matches.bin"] = numcodecs.LZ4().encode(
+        bytes(noise[:8000] + noise[2000:2400] + noise[8000:11000] + noise[9000:9100])
+    )
+    # No optional field: no content size, no checksums.
+    fixtures["frame_no_content_size.bin"] = lz4.frame.compress(raw, store_size=False)
+    fixtures["frame_empty.bin"] = lz4.frame.compress(b"")
+
     for name, cname, shuffle, blocksize in (
         ("blosc_lz4_noshuffle.bin", "lz4", 0, 0),
         ("blosc_lz4_shuffle.bin", "lz4", 1, 0),
