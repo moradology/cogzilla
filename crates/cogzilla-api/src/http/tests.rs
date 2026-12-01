@@ -663,7 +663,7 @@ fn attach_x_assets_redacts_secrets_and_preserves_plain_names() {
 
 #[tokio::test]
 async fn forwarded_prefix_rejects_protocol_relative_and_invalid_host() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024).with_trust_proxy_headers(true));
     let (st, _, body) = send_req(&engine, Method::GET, "/docs", &[("x-forwarded-prefix", "//evil.com"), ("x-forwarded-host", "attacker@evil.com/bad"), ("host", "127.0.0.1:8080")], Bytes::new()).await;
     assert_eq!(st, StatusCode::OK);
     let html = std::str::from_utf8(&body).unwrap();
@@ -791,7 +791,7 @@ fn a_cast_to_float_over_band_math_keeps_the_band_math_s_range() {
 
 #[tokio::test]
 async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
-    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024).with_trust_proxy_headers(true));
     let (st, hdrs, body) = send_req(&engine, Method::GET, "/", &[("host", "example.com"), ("x-forwarded-prefix", "/tiles"), ("accept", "text/html,application/xhtml+xml,*/*;q=0.8")], Bytes::new()).await;
     assert_eq!(st, StatusCode::OK);
     assert_ct_vary(&hdrs, "text/html", "/");
@@ -1476,6 +1476,133 @@ async fn mvt_and_pbf_tiles_emit_stable_etag_and_honour_if_none_match() {
     .await;
     assert_eq!(st_c_star, StatusCode::NOT_MODIFIED);
     assert!(body_c_star.is_empty());
+
+    let _ = std::fs::remove_file(&tmp_cog);
+}
+
+#[tokio::test]
+async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
+    let world = 20_037_508.342_789_244_f64;
+    let raw: Vec<u8> = (0..64 * 64).flat_map(|_| 42.0f32.to_le_bytes()).collect();
+    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_1216_vary_{}.tif", std::process::id()));
+    std::fs::write(
+        &tmp_cog,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(64, 64, &raw, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+    let cog_url = tmp_cog.display().to_string();
+
+    let vary_tokens = |hdrs: &hyper::HeaderMap| -> Vec<String> {
+        hdrs.get(hyper::header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let forged_hdrs = [
+        ("host", "good.example"),
+        ("x-forwarded-host", "evil.example"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-prefix", "/forged"),
+    ];
+
+    // 1. Default config (trust_proxy_headers = false): ignore forged X-Forwarded-* headers,
+    //    use Host, and emit Vary: Host (without X-Forwarded-*).
+    let default_engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    assert!(!default_engine.trust_proxy_headers());
+    assert_eq!(default_engine.public_url(), None);
+
+    let tj_uri = format!("/cog/WebMercatorQuad/tilejson.json?url={cog_url}");
+    let (st, hdrs, body) = send_req(&default_engine, Method::GET, &tj_uri, &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tile_url = tj["tiles"][0].as_str().unwrap();
+    assert!(tile_url.starts_with("http://good.example/cog/tiles/WebMercatorQuad/"), "got {tile_url}");
+    assert!(!tile_url.contains("evil.example") && !tile_url.contains("/forged"), "got {tile_url}");
+    let v = vary_tokens(&hdrs);
+    assert!(v.iter().any(|t| t == "host"), "expected Vary to include Host: {v:?}");
+    assert!(!v.iter().any(|t| t == "x-forwarded-host"), "default Vary must not include X-Forwarded-Host: {v:?}");
+
+    let wmts_uri = format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={cog_url}");
+    let (st, hdrs, body) = send_req(&default_engine, Method::GET, &wmts_uri, &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(xml.contains("http://good.example/cog/"), "WMTS missing good.example: {xml}");
+    assert!(!xml.contains("evil.example") && !xml.contains("/forged"), "WMTS leaked forged header: {xml}");
+    let v = vary_tokens(&hdrs);
+    assert!(v.iter().any(|t| t == "host"), "WMTS expected Vary to include Host: {v:?}");
+
+    // OGC tilesets + map HTML also ignore forged headers and send Vary: Host.
+    let (st, hdrs, body) = send_req(&default_engine, Method::GET, &format!("/cog/tiles?url={cog_url}"), &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let tiles_body = std::str::from_utf8(&body).unwrap();
+    assert!(tiles_body.contains("http://good.example/cog/tiles/") && !tiles_body.contains("evil.example"));
+    assert!(vary_tokens(&hdrs).iter().any(|t| t == "host"));
+
+    let (st, hdrs, body) = send_req(&default_engine, Method::GET, &format!("/cog/WebMercatorQuad/map.html?url={cog_url}"), &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let map_html = std::str::from_utf8(&body).unwrap();
+    assert!(!map_html.contains("/forged/"));
+    assert!(vary_tokens(&hdrs).iter().any(|t| t == "host"));
+
+    // 2. trust_proxy_headers = true: honors X-Forwarded-* and emits all proxy headers in Vary
+    //    without duplicating existing tokens (Accept, Accept-Encoding).
+    let trusted_engine = Arc::new(TileEngine::new(8 * 1024 * 1024).with_trust_proxy_headers(true));
+    let proxy_hdrs = [
+        ("host", "internal.local:8080"),
+        ("x-forwarded-host", "proxy.example"),
+        ("x-forwarded-proto", "https"),
+        ("x-forwarded-prefix", "/tiles"),
+    ];
+    let (st, hdrs, body) = send_req(&trusted_engine, Method::GET, &tj_uri, &proxy_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tile_url = tj["tiles"][0].as_str().unwrap();
+    assert!(tile_url.starts_with("https://proxy.example/tiles/cog/tiles/WebMercatorQuad/"), "got {tile_url}");
+    let v = vary_tokens(&hdrs);
+    for expected in ["host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"] {
+        assert_eq!(
+            v.iter().filter(|t| t.as_str() == expected).count(),
+            1,
+            "expected exactly one '{expected}' in Vary: {v:?}"
+        );
+    }
+
+    let (st, hdrs, body) = send_req(&trusted_engine, Method::GET, &wmts_uri, &proxy_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(xml.contains("https://proxy.example/tiles/cog/"), "WMTS missing proxy URL: {xml}");
+    let v = vary_tokens(&hdrs);
+    for expected in ["host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"] {
+        assert!(v.iter().any(|t| t == expected), "WMTS missing '{expected}' in Vary: {v:?}");
+    }
+
+    // 3. public_url = Some("https://cdn.example.com/tiles"): overrides Host and X-Forwarded-*
+    //    and omits Host / X-Forwarded-* from Vary.
+    let fixed_engine = Arc::new(
+        TileEngine::new(8 * 1024 * 1024)
+            .with_trust_proxy_headers(true)
+            .with_public_url(Some("https://cdn.example.com/tiles".into())),
+    );
+    let (st, hdrs, body) = send_req(&fixed_engine, Method::GET, &tj_uri, &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let tj: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tile_url = tj["tiles"][0].as_str().unwrap();
+    assert!(tile_url.starts_with("https://cdn.example.com/tiles/cog/tiles/WebMercatorQuad/"), "got {tile_url}");
+    let v = vary_tokens(&hdrs);
+    for forbidden in ["host", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-prefix"] {
+        assert!(!v.iter().any(|t| t == forbidden), "fixed public_url should not vary on '{forbidden}': {v:?}");
+    }
+
+    let (st, hdrs, body) = send_req(&fixed_engine, Method::GET, &wmts_uri, &forged_hdrs, Bytes::new()).await;
+    assert_eq!(st, StatusCode::OK);
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(xml.contains("https://cdn.example.com/tiles/cog/"), "WMTS missing fixed public_url: {xml}");
+    let v = vary_tokens(&hdrs);
+    assert!(!v.iter().any(|t| t == "host" || t == "x-forwarded-host"), "fixed public_url WMTS vary: {v:?}");
 
     let _ = std::fs::remove_file(&tmp_cog);
 }

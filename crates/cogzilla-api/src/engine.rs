@@ -35,6 +35,11 @@ pub struct EngineBootConfig {
     pub tile_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
+    /// Whether to honor `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix`
+    /// when building absolute URLs (default `false`).
+    pub trust_proxy_headers: bool,
+    /// Optional fixed public base URL overriding request `Host` / `X-Forwarded-*` headers.
+    pub public_url: Option<String>,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -239,6 +244,8 @@ pub struct TileEngine {
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
     pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
+    trust_proxy_headers: bool,
+    public_url: Option<String>,
 }
 
 impl Drop for TileEngine {
@@ -257,6 +264,8 @@ impl std::fmt::Debug for TileEngine {
             .field("tile_cache", &self.tile_cache)
             .field("aimd", &self.aimd)
             .field("gpu_enabled", &self.gpu.is_some())
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .field("public_url", &self.public_url)
             .finish_non_exhaustive()
     }
 }
@@ -299,7 +308,35 @@ impl TileEngine {
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
             gpu,
+            trust_proxy_headers: false,
+            public_url: None,
         }
+    }
+
+    /// Configure whether this engine honors `X-Forwarded-Host`, `X-Forwarded-Proto`, and
+    /// `X-Forwarded-Prefix` headers (default `false`).
+    pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_proxy_headers = trust;
+        self
+    }
+
+    /// Configure a fixed public base URL (e.g. `https://tiles.example.com` or
+    /// `https://tiles.example.com/prefix`), overriding request `Host` and `X-Forwarded-*` headers.
+    pub fn with_public_url(mut self, public_url: Option<String>) -> Self {
+        self.public_url = public_url.and_then(|u| crate::config::normalize_public_url(&u).ok());
+        self
+    }
+
+    /// Whether `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix` are honored.
+    #[inline]
+    pub fn trust_proxy_headers(&self) -> bool {
+        self.trust_proxy_headers
+    }
+
+    /// Configured fixed public base URL, if any.
+    #[inline]
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
     }
 
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
@@ -347,10 +384,14 @@ impl TileEngine {
                 }
             }
         }
-        Arc::new(Self::with_store_and_tile_cache(
-            Arc::new(store),
-            cfg.tile_cache_mb.saturating_mul(1024 * 1024),
-        ))
+        Arc::new(
+            Self::with_store_and_tile_cache(
+                Arc::new(store),
+                cfg.tile_cache_mb.saturating_mul(1024 * 1024),
+            )
+            .with_trust_proxy_headers(cfg.trust_proxy_headers)
+            .with_public_url(cfg.public_url),
+        )
     }
 
     /// Attach the pgSTAC database behind the `/searches` routes. The first call wins.

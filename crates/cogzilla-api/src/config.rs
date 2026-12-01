@@ -37,6 +37,17 @@ pub const MOSAIC_ENV: &str = "COGZILLA_MOSAIC";
 ///   exposed to untrusted networks should set `COGZILLA_ADMIN_TOKEN` or restrict `/admin/*`
 ///   at the reverse proxy.
 pub const ADMIN_TOKEN_ENV: &str = "COGZILLA_ADMIN_TOKEN";
+/// Whether to honor `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix`
+/// when constructing absolute URLs in TileJSON, WMTS, WMS, OGC API, and HTML responses.
+///
+/// Default is `false` so untrusted clients cannot poison shared proxy caches by forging
+/// `X-Forwarded-*` headers. Enable only behind a trusted reverse proxy that strips or
+/// overwrites client-supplied `X-Forwarded-*` headers.
+pub const TRUST_PROXY_HEADERS_ENV: &str = "COGZILLA_TRUST_PROXY_HEADERS";
+/// Optional fixed public base URL (e.g. `https://tiles.example.com` or
+/// `https://tiles.example.com/prefix`) overriding `Host` and `X-Forwarded-*` headers
+/// in TileJSON, WMTS, WMS, OGC API, and HTML responses.
+pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 
 /// Default decoded block cache size in MiB (tier 1, RAM).
 pub const DEFAULT_CACHE_MB: usize = 256;
@@ -44,6 +55,8 @@ pub const DEFAULT_CACHE_MB: usize = 256;
 pub const DEFAULT_TILE_CACHE_MB: usize = 0;
 /// Default compressed-block disk cache size in MiB (`0` = tier-2 disk cache disabled).
 pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
+/// Default for [`TRUST_PROXY_HEADERS_ENV`] (`false` — safe by default).
+pub const DEFAULT_TRUST_PROXY_HEADERS: bool = false;
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -117,6 +130,8 @@ pub struct CliOverrides {
     pub disk_cache_mb: Option<u64>,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     pub mosaics: Vec<String>,
+    pub trust_proxy_headers: Option<bool>,
+    pub public_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +155,8 @@ struct ConfigSources {
     disk_cache_dir: ConfigSource,
     mosaics: ConfigSource,
     admin_token: ConfigSource,
+    trust_proxy_headers: ConfigSource,
+    public_url: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
@@ -165,6 +182,12 @@ pub struct Config {
     pub mosaics: Vec<String>,
     /// Optional secret token protecting `POST /admin/clear-cache` (from `COGZILLA_ADMIN_TOKEN`).
     pub admin_token: Option<String>,
+    /// Whether to honor `X-Forwarded-Host`, `X-Forwarded-Proto`, and `X-Forwarded-Prefix`
+    /// (from `COGZILLA_TRUST_PROXY_HEADERS`, default `false`).
+    pub trust_proxy_headers: bool,
+    /// Optional fixed public base URL overriding request `Host` / `X-Forwarded-*` headers
+    /// (from `COGZILLA_PUBLIC_URL`).
+    pub public_url: Option<String>,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
@@ -192,11 +215,64 @@ impl fmt::Debug for Config {
             .field("disk_cache_dir", &self.disk_cache_dir)
             .field("mosaics", &self.mosaics)
             .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .field("public_url", &self.public_url)
             .field("cache_control", &self.cache_control)
             .field("zarr_cache_control", &self.zarr_cache_control)
             .field("sources", &self.sources)
             .finish()
     }
+}
+
+/// Validate and normalize a configured `COGZILLA_PUBLIC_URL` base URL (e.g.
+/// `https://tiles.example.com` or `https://tiles.example.com/prefix`).
+///
+/// Strips trailing slashes and lowercases the scheme. Rejects non-HTTP(S) schemes,
+/// embedded userinfo (`@`), query strings, fragments, and unsafe path segments (`//`, `..`).
+pub fn normalize_public_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL is empty".into());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("must not contain query string or fragment".into());
+    }
+    let uri: hyper::Uri = trimmed
+        .parse()
+        .map_err(|_| "invalid URI syntax".to_string())?;
+    let scheme = match uri.scheme_str() {
+        Some(s) if s.eq_ignore_ascii_case("https") => "https",
+        Some(s) if s.eq_ignore_ascii_case("http") => "http",
+        _ => return Err("expected http:// or https:// scheme".into()),
+    };
+    let authority = uri
+        .authority()
+        .map(|a| a.as_str())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| "missing host authority".to_string())?;
+    if authority.contains('@') {
+        return Err("must not contain userinfo (@)".into());
+    }
+    let path = uri.path().trim_end_matches('/');
+    if !path.is_empty()
+        && (!path.starts_with('/')
+            || path.contains("//")
+            || path.contains("..")
+            || !path.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            }))
+    {
+        return Err("invalid base path".into());
+    }
+    Ok(format!("{scheme}://{authority}{path}"))
+}
+
+/// Split a valid `public_url` into `(origin_with_prefix, prefix)` for URL builders.
+pub(crate) fn split_public_url(raw: &str) -> Option<(String, String)> {
+    let normalized = normalize_public_url(raw).ok()?;
+    let uri: hyper::Uri = normalized.parse().ok()?;
+    let prefix = uri.path().trim_end_matches('/').to_string();
+    Some((normalized, prefix))
 }
 
 fn format_cache_control(secs: u64) -> HeaderValue {
@@ -476,6 +552,26 @@ impl Config {
         } else {
             ConfigSource::Default
         };
+        let (trust_proxy_headers, trust_proxy_headers_src) = parse_bool_enabled(
+            get,
+            TRUST_PROXY_HEADERS_ENV,
+            DEFAULT_TRUST_PROXY_HEADERS,
+            &mut warnings,
+        );
+        let (public_url, public_url_src) = match get(PUBLIC_URL_ENV) {
+            Some(raw) if !raw.trim().is_empty() => match normalize_public_url(&raw) {
+                Ok(norm) => (Some(norm), ConfigSource::Env),
+                Err(reason) => {
+                    warnings.push(ConfigWarning {
+                        var: PUBLIC_URL_ENV,
+                        raw,
+                        reason: format!("{reason}; ignoring {PUBLIC_URL_ENV}"),
+                    });
+                    (None, ConfigSource::Default)
+                }
+            },
+            _ => (None, ConfigSource::Default),
+        };
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -497,6 +593,8 @@ impl Config {
             disk_cache_dir,
             mosaics,
             admin_token,
+            trust_proxy_headers,
+            public_url,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources: ConfigSources {
@@ -519,6 +617,8 @@ impl Config {
                 disk_cache_dir: disk_cache_dir_src,
                 mosaics: mosaics_src,
                 admin_token: admin_token_src,
+                trust_proxy_headers: trust_proxy_headers_src,
+                public_url: public_url_src,
             },
         };
         (cfg, warnings)
@@ -547,6 +647,16 @@ impl Config {
         if !overrides.mosaics.is_empty() {
             cfg.mosaics = overrides.mosaics.clone();
             cfg.sources.mosaics = ConfigSource::Flag;
+        }
+        if let Some(trust) = overrides.trust_proxy_headers {
+            cfg.trust_proxy_headers = trust;
+            cfg.sources.trust_proxy_headers = ConfigSource::Flag;
+        }
+        if let Some(ref url) = overrides.public_url
+            && let Ok(norm) = normalize_public_url(url)
+        {
+            cfg.public_url = Some(norm);
+            cfg.sources.public_url = ConfigSource::Flag;
         }
         cfg
     }
@@ -589,13 +699,15 @@ impl Config {
         &self.zarr_cache_control
     }
 
-    /// Build an [`crate::EngineBootConfig`] from this configuration's cache settings.
+    /// Build an [`crate::EngineBootConfig`] from this configuration's cache and HTTP origin settings.
     pub fn engine_boot_config(&self) -> crate::EngineBootConfig {
         crate::EngineBootConfig {
             cache_mb: self.cache_mb,
             tile_cache_mb: self.tile_cache_mb,
             disk_cache_mb: self.disk_cache_mb,
             disk_cache_dir: self.disk_cache_dir.clone(),
+            trust_proxy_headers: self.trust_proxy_headers,
+            public_url: self.public_url.clone(),
         }
     }
 
@@ -710,6 +822,18 @@ impl Config {
                     "none".into()
                 },
                 self.sources.admin_token,
+            ),
+            (
+                TRUST_PROXY_HEADERS_ENV,
+                self.trust_proxy_headers.to_string(),
+                self.sources.trust_proxy_headers,
+            ),
+            (
+                PUBLIC_URL_ENV,
+                self.public_url
+                    .clone()
+                    .unwrap_or_else(|| "none".into()),
+                self.sources.public_url,
             ),
         ]
     }
@@ -831,7 +955,9 @@ mod tests {
         assert_eq!(cfg.disk_cache_dir, None);
         assert!(cfg.mosaics.is_empty());
         assert_eq!(cfg.admin_token, None);
-        assert_eq!(cfg.effective_entries().len(), 19);
+        assert!(!cfg.trust_proxy_headers);
+        assert_eq!(cfg.public_url, None);
+        assert_eq!(cfg.effective_entries().len(), 21);
     }
 
     #[test]
@@ -1088,6 +1214,8 @@ mod tests {
             disk_cache_mb: Some(256),
             disk_cache_dir: None,
             mosaics: vec!["c=/c.json".into()],
+            trust_proxy_headers: None,
+            public_url: None,
         });
         let eff_map: HashMap<&str, (String, ConfigSource)> = effective
             .effective_entries_with_sources()
@@ -1117,5 +1245,54 @@ mod tests {
             .unwrap();
         assert_eq!(bad_entry.1, DEFAULT_CACHE_MB.to_string());
         assert_eq!(bad_entry.2, ConfigSource::Default);
+    }
+
+    #[test]
+    fn trust_proxy_headers_and_public_url_parsing() {
+        // Safe defaults: trust_proxy_headers is false and public_url is None.
+        let (def, w0) = lookup(&[]);
+        assert!(!def.trust_proxy_headers);
+        assert_eq!(def.public_url, None);
+        assert!(w0.is_empty());
+
+        // Valid env vars normalize trailing slashes and scheme casing.
+        let (cfg, w1) = lookup(&[
+            (TRUST_PROXY_HEADERS_ENV, "true"),
+            (PUBLIC_URL_ENV, "HTTPS://cdn.example.com/tiles/"),
+        ]);
+        assert!(w1.is_empty(), "unexpected warnings: {w1:?}");
+        assert!(cfg.trust_proxy_headers);
+        assert_eq!(cfg.public_url.as_deref(), Some("https://cdn.example.com/tiles"));
+        assert_eq!(
+            split_public_url(cfg.public_url.as_deref().unwrap()),
+            Some(("https://cdn.example.com/tiles".into(), "/tiles".into()))
+        );
+
+        // Root public_url has empty prefix.
+        let (root_cfg, w2) = lookup(&[(PUBLIC_URL_ENV, "https://tiles.example.com/")]);
+        assert!(w2.is_empty());
+        assert_eq!(root_cfg.public_url.as_deref(), Some("https://tiles.example.com"));
+        assert_eq!(
+            split_public_url(root_cfg.public_url.as_deref().unwrap()),
+            Some(("https://tiles.example.com".into(), String::new()))
+        );
+
+        // Invalid public URLs emit warnings and fall back to None.
+        for bad in [
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "https://example.com/tiles?a=1",
+            "https://example.com/tiles#frag",
+            "https://example.com//evil",
+            "https://example.com/../evil",
+            "not a url",
+        ] {
+            let (c, w) = lookup(&[(PUBLIC_URL_ENV, bad)]);
+            assert_eq!(c.public_url, None, "should reject {bad:?}");
+            assert!(
+                w.iter().any(|w| w.var == PUBLIC_URL_ENV),
+                "expected warning for {bad:?}"
+            );
+        }
     }
 }
