@@ -379,9 +379,9 @@ impl PmTilesHeader {
         } else {
             [
                 -180.0,
-                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                -cogzilla_raster::WEB_MERCATOR_MAX_LAT,
                 180.0,
-                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                cogzilla_raster::WEB_MERCATOR_MAX_LAT,
             ]
         }
     }
@@ -427,7 +427,7 @@ impl PmTilesHeader {
     pub fn point_within_bounds(&self, lon: f64, lat: f64) -> bool {
         if !lon.is_finite()
             || !lat.is_finite()
-            || !(-cogzilla_proj::WEB_MERCATOR_MAX_LAT..=cogzilla_proj::WEB_MERCATOR_MAX_LAT)
+            || !(-cogzilla_raster::WEB_MERCATOR_MAX_LAT..=cogzilla_raster::WEB_MERCATOR_MAX_LAT)
                 .contains(&lat)
         {
             return false;
@@ -443,9 +443,9 @@ impl PmTilesHeader {
 /// WGS84 `[min_lon, min_lat, max_lon, max_lat]` of WebMercator XYZ tile `(z, x, y)`.
 pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
     let (min_x, min_y, max_x, max_y) =
-        cogzilla_proj::mercator::tile_bounds_3857(cogzilla_proj::mercator::TileCoord { z, x, y });
-    let (min_lon, min_lat) = cogzilla_proj::mercator::mercator_to_lonlat_deg(min_x, min_y);
-    let (max_lon, max_lat) = cogzilla_proj::mercator::mercator_to_lonlat_deg(max_x, max_y);
+        cogzilla_raster::tile_bounds_3857(cogzilla_raster::TileCoord { z, x, y });
+    let (min_lon, min_lat) = cogzilla_raster::mercator_to_lonlat_deg(min_x, min_y);
+    let (max_lon, max_lat) = cogzilla_raster::mercator_to_lonlat_deg(max_x, max_y);
     [min_lon, min_lat, max_lon, max_lat]
 }
 
@@ -489,13 +489,13 @@ mod tests {
             h.wgs84_bounds(),
             [
                 -180.0,
-                -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                -cogzilla_raster::WEB_MERCATOR_MAX_LAT,
                 180.0,
-                cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+                cogzilla_raster::WEB_MERCATOR_MAX_LAT,
             ]
         );
-        assert!(h.point_within_bounds(0.0, cogzilla_proj::WEB_MERCATOR_MAX_LAT));
-        assert!(h.point_within_bounds(0.0, -cogzilla_proj::WEB_MERCATOR_MAX_LAT));
+        assert!(h.point_within_bounds(0.0, cogzilla_raster::WEB_MERCATOR_MAX_LAT));
+        assert!(h.point_within_bounds(0.0, -cogzilla_raster::WEB_MERCATOR_MAX_LAT));
         assert!(!h.point_within_bounds(0.0, 85.051129));
         assert!(!h.point_within_bounds(0.0, -85.051129));
     }
