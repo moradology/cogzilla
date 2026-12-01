@@ -48,8 +48,8 @@ expression: "xml_document(&format!(\"/zarr/WebMercatorQuad/WMTSCapabilities.xml?
             <ows:Title>data</ows:Title>
             <ows:Identifier>data</ows:Identifier>
             <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
-                <ows:LowerCorner>-123.06919392437445 36.93463743215874</ows:LowerCorner>
-                <ows:UpperCorner>-121.72172099819515 38.286654502781104</ows:UpperCorner>
+                <ows:LowerCorner>-123.0691939 36.93463743</ows:LowerCorner>
+                <ows:UpperCorner>-121.721721 38.2866545</ows:UpperCorner>
             </ows:WGS84BoundingBox>
             <Style isDefault="true">
                 <ows:Identifier>default</ows:Identifier>
@@ -75,8 +75,8 @@ expression: "xml_document(&format!(\"/zarr/WebMercatorQuad/WMTSCapabilities.xml?
             <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>7</ows:Identifier>
-                <ScaleDenominator>4367830.187724</ScaleDenominator>
-                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <ScaleDenominator>4367830.188</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>128</MatrixWidth>

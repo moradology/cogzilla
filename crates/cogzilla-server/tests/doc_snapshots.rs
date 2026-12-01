@@ -1,8 +1,9 @@
 //! Pins the metadata documents each route family returns for local fixtures.
 //! Redacts URL schemes and authorities to mask request origins, absolute fixture
 //! roots to mask checkout and temporary paths, and the package version to avoid
-//! release-only diffs. Rounds fractional JSON numbers to 10 significant decimal
-//! digits to absorb platform-dependent differences in the last digits.
+//! release-only diffs. Rounds fractional numbers, in JSON values and in XML text,
+//! to 10 significant decimal digits to absorb platform-dependent differences in
+//! the last digits.
 //! After an intended change, run `INSTA_UPDATE=always cargo test -p cogzilla-server --test doc_snapshots`,
 //! then review the `.snap` diff in git.
 
@@ -107,9 +108,47 @@ async fn json_document_with_engine(engine: &Arc<TileEngine>, uri: &str) -> Value
     value
 }
 
+/// Rounds every fractional decimal number that stands alone between XML
+/// delimiters, the same way `redact_json` rounds JSON numbers.
+fn round_text_floats(text: &str) -> String {
+    let delimiter = |c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '=');
+    let mut rounded = String::with_capacity(text.len());
+    for part in text.split_inclusive(delimiter) {
+        let token = part.trim_end_matches(delimiter);
+        let is_decimal = token.contains('.')
+            && token
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+' | b'e' | b'E'));
+        match token.parse::<f64>() {
+            Ok(x) if is_decimal && x.is_finite() && x.fract() != 0.0 => {
+                let x = format!("{:.9e}", x).parse::<f64>().expect("rounded float");
+                rounded.push_str(&x.to_string());
+            }
+            _ => rounded.push_str(token),
+        }
+        rounded.push_str(&part[token.len()..]);
+    }
+    rounded
+}
+
 async fn xml_document(uri: &str) -> String {
     let body = document(&test_engine(), uri).await;
-    redact_text(std::str::from_utf8(&body).expect("UTF-8 XML response"))
+    let text = std::str::from_utf8(&body).expect("UTF-8 XML response");
+    round_text_floats(&redact_text(text))
+}
+
+#[test]
+fn round_text_floats_rounds_only_standalone_fractions() {
+    assert_eq!(
+        round_text_floats("<a>-123.06919392437445 36.934637432158766</a>"),
+        "<a>-123.0691939 36.93463743</a>"
+    );
+    assert_eq!(
+        round_text_floats("<a>36.93463743215874</a>"),
+        round_text_floats("<a>36.934637432158766</a>")
+    );
+    let untouched = r#"<a version="1.0.0" n="256">559082264 2.0 EPSG:3857 v1.2</a>"#;
+    assert_eq!(round_text_floats(untouched), untouched);
 }
 
 fn temp_fixtures() -> (TempDir, PathBuf) {

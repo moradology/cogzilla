@@ -48,8 +48,8 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             <ows:Title>Cloud Optimized GeoTIFF</ows:Title>
             <ows:Identifier>cogeo</ows:Identifier>
             <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
-                <ows:LowerCorner>-123.00000000000001 37.49487858303096</ows:LowerCorner>
-                <ows:UpperCorner>-122.29974823267558 38.050697164378235</ows:UpperCorner>
+                <ows:LowerCorner>-123 37.49487858</ows:LowerCorner>
+                <ows:UpperCorner>-122.2997482 38.05069716</ows:UpperCorner>
             </ows:WGS84BoundingBox>
             <Style isDefault="true">
                 <ows:Identifier>default</ows:Identifier>
@@ -96,8 +96,8 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>9</ows:Identifier>
-                <ScaleDenominator>1091957.546931</ScaleDenominator>
-                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <ScaleDenominator>1091957.547</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>512</MatrixWidth>
@@ -105,8 +105,8 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             </TileMatrix>
             <TileMatrix>
                 <ows:Identifier>10</ows:Identifier>
-                <ScaleDenominator>545978.773466</ScaleDenominator>
-                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <ScaleDenominator>545978.7735</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>1024</MatrixWidth>
@@ -114,8 +114,8 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             </TileMatrix>
             <TileMatrix>
                 <ows:Identifier>11</ows:Identifier>
-                <ScaleDenominator>272989.386733</ScaleDenominator>
-                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <ScaleDenominator>272989.3867</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>2048</MatrixWidth>
@@ -123,8 +123,8 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             </TileMatrix>
             <TileMatrix>
                 <ows:Identifier>12</ows:Identifier>
-                <ScaleDenominator>136494.693366</ScaleDenominator>
-                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>
+                <ScaleDenominator>136494.6934</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>4096</MatrixWidth>
