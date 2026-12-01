@@ -1,9 +1,11 @@
 //! Shared helpers for `cogzilla-server` integration tests.
-#![allow(dead_code, unused_imports)]
+#![allow(dead_code)]
 
 mod mock_http;
 mod tiff;
+#[allow(unused_imports)]
 pub use mock_http::*;
+#[allow(unused_imports)]
 pub use tiff::*;
 
 use std::fs;
@@ -28,11 +30,6 @@ pub fn fixture(name: &str) -> PathBuf {
 
 pub fn fixture_str(name: &str) -> String {
     fixture(name).to_string_lossy().into_owned()
-}
-
-pub fn zarr_fixtures_dir() -> Option<PathBuf> {
-    let dir = fixture("zarr");
-    dir.is_dir().then_some(dir)
 }
 
 /// RAII temporary directory deleted on drop.
