@@ -7,12 +7,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::point_expr::Program;
-use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
+use crate::block_store::CogBlockStore;
 use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
 use crate::array_type::{default_rescale_for_dtype, wider_type};
@@ -125,9 +125,9 @@ impl Window {
 
     /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
     #[allow(clippy::too_many_arguments)]
-    pub async fn read(
+    pub async fn read<S: CogBlockStore>(
         &self,
-        tiler: &TilerContext<CogStore>,
+        tiler: &TilerContext<S>,
         href: &str,
         bands_1based: &[u16],
         resampling: ResampleMode,
@@ -138,7 +138,7 @@ impl Window {
     ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
-                let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+                let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
                 let Some(res) = warped_resolution(&crs, &cog, true).filter(|_| resample == ResampleMode::Nearest) else {
@@ -194,7 +194,7 @@ impl Window {
                 (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
             }
         };
-        let cog = tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
+        let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
@@ -280,9 +280,9 @@ impl Window {
 }
 
 impl PlanesTile {
-    pub async fn asset(
+    pub async fn asset<S: CogBlockStore>(
         &self,
-        tiler: &TilerContext<CogStore>,
+        tiler: &TilerContext<S>,
         href: &str,
         spec: &AssetSpec,
     ) -> Result<AssetRead, TilerError> {
@@ -304,7 +304,7 @@ impl PlanesTile {
         Ok((planes, sample_type, spec.expression.is_none()))
     }
 
-    pub async fn item(&self, tiler: &TilerContext<CogStore>, hrefs: &[String]) -> Result<ItemBands, TilerError> {
+    pub async fn item<S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands, TilerError> {
         let mut reads: Vec<Reading<'_, AssetRead>> = Vec::with_capacity(hrefs.len());
         for (href, spec) in hrefs.iter().zip(&self.assets) {
             reads.push(Box::pin(self.asset(tiler, href, spec)));
@@ -328,9 +328,9 @@ impl PlanesTile {
         Ok(ItemBands { bands, stacked, integer, sample_type, widest })
     }
 
-    pub async fn mosaic(
+    pub async fn mosaic<S: CogBlockStore>(
         &self,
-        tiler: &TilerContext<CogStore>,
+        tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
     ) -> Result<Option<(Selected, SampleType, SampleType)>, TilerError> {
         use futures_util::StreamExt;
@@ -400,9 +400,9 @@ impl PlanesTile {
 
     /// The mosaic as a picture of `width` by `height`, using `resolve_kind` to determine
     /// the array output dtype when writing `.npy` or 16-bit `.png`.
-    pub async fn picture(
+    pub async fn picture<S: CogBlockStore>(
         &self,
-        tiler: &TilerContext<CogStore>,
+        tiler: &TilerContext<S>,
         scenes: &[Vec<String>],
         width: usize,
         height: usize,

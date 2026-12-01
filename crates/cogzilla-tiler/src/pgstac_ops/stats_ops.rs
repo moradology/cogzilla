@@ -4,13 +4,13 @@ use std::borrow::Cow;
 
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
-use cogzilla_io::CogStore;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 
@@ -89,8 +89,8 @@ pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
 }
 
 /// Read, warp, composite, and post-process all scenes for a feature statistics query.
-pub async fn compute_feature_stats_planes(
-    tiler: &TilerContext<CogStore>,
+pub async fn compute_feature_stats_planes<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     scenes: Vec<(String, Vec<String>)>,
     mask: &PolygonMask,
     params: &StatsPlanesParams<'_>,
@@ -112,7 +112,7 @@ pub async fn compute_feature_stats_planes(
     for (name, hrefs) in scenes {
         let mut cogs = Vec::with_capacity(hrefs.len());
         for href in &hrefs {
-            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata.map(f64::from)))?);
+            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata.map(f64::from)))?);
         }
         let mut planes: Vec<Vec<f64>> = Vec::new();
         let mut names: Vec<String> = Vec::new();

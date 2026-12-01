@@ -9,12 +9,13 @@ use cogzilla_catalog::catalog::{
 };
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
-use cogzilla_io::{ByteStore, CogStore, OpenedCog};
+use cogzilla_io::{ByteStore, IoError, OpenedCog};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_catalog::coverage::SampleGrid;
 use dashmap::DashMap;
 use serde_json::{Value, json};
 
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::OrthoOptions;
@@ -366,8 +367,8 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
 }
 
 /// Resolve a `SceneCatalog` from a JSON registration body (`catalog`, `stac_api_url`, or `geoparquet_url`).
-pub async fn resolve_catalog_from_register_spec(
-    store: &Arc<CogStore>,
+pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
+    store: &Arc<S>,
     spec: &Value,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
     if let Some(cat_val) = spec.get("catalog") {
@@ -381,26 +382,20 @@ pub async fn resolve_catalog_from_register_spec(
                 search_body.insert(k.to_string(), v.clone());
             }
         }
-        let resp = store
-            .client
-            .post(search_url)
-            .header("content-type", "application/json")
-            .body(Value::Object(search_body).to_string())
-            .send()
+        let body_bytes = store
+            .post_json_capped(
+                search_url,
+                &Value::Object(search_body).to_string(),
+                MAX_CATALOG_BODY_BYTES,
+            )
             .await
-            .map_err(|e| match cogzilla_io::io_error_from_reqwest(e) {
-                io_err if io_err.is_fatal() => TilerError::Io(io_err),
+            .map_err(|io_err| match io_err {
+                e if e.is_fatal() => TilerError::Io(e),
+                IoError::HttpStatus { status, .. } => {
+                    TilerError::BadRequest(format!("STAC API search returned HTTP {status}"))
+                }
                 other => TilerError::BadRequest(format!("STAC API search failed: {other}")),
             })?;
-        if !resp.status().is_success() {
-            return Err(TilerError::BadRequest(format!(
-                "STAC API search returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let body_bytes = cogzilla_io::read_response_capped(resp, MAX_CATALOG_BODY_BYTES)
-            .await
-            .map_err(|e| TilerError::BadRequest(format!("STAC API response read failed: {e}")))?;
         load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)
             .map_err(crate::mosaic::engine::catalog_err_to_tiler)
     } else if let Some(gp_url) = spec
@@ -450,26 +445,29 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)
 }
 
-async fn open_scene_cogs(
-    store: &CogStore,
+async fn open_scene_cogs<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     hrefs: &[String],
     nodata: Option<f64>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut out = Vec::with_capacity(hrefs.len());
     for h in hrefs {
-        let cog = store
-            .open_uri(h)
+        let cog = ctx
+            .open_cog(h)
             .await
-            .map_err(|e| asset_fetch_error(h, e))?;
-        out.push(store.with_nodata(&cog, nodata));
+            .map_err(|e| match e {
+                TilerError::Io(io_err) => asset_fetch_error(h, io_err),
+                other => other,
+            })?;
+        out.push(ctx.store.with_nodata(&cog, nodata));
     }
     Ok(out)
 }
 
 /// Query a point against a [`ResolvedMosaic`] across up to 16 overlapping scenes.
 #[allow(clippy::too_many_arguments)]
-pub async fn query_mosaic_point_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn query_mosaic_point_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     mosaic: &ResolvedMosaic,
     params: &CatalogFilterParams,
     (x, y): (f64, f64),
@@ -487,7 +485,7 @@ pub async fn query_mosaic_point_native(
     let default_ortho = OrthoOptions::default();
 
     for (scene_meta, scene_hrefs) in scenes.into_iter().zip(grouped).take(16) {
-        let cogs = match open_scene_cogs(&ctx.store, &scene_hrefs, nodata).await {
+        let cogs = match open_scene_cogs(ctx, &scene_hrefs, nodata).await {
             Ok(c) => {
                 opened_any = true;
                 c

@@ -1,11 +1,11 @@
 //! Multi-window temporal mosaic composite differencing (`datetime_a`..`datetime_d`)
-//! raster compositing and statistics over [`TilerContext<CogStore>`] and [`SceneCatalog`].
+//! raster compositing and statistics over [`TilerContext`] and [`SceneCatalog`].
 
 use std::sync::Arc;
 
 use cogzilla_catalog::catalog::{DatetimeRange, SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -146,8 +147,8 @@ fn reads_whole_numbers(unscale: bool, bands: &RenderStyle, st: SampleType) -> bo
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn composite_temporal_windows_raster(
-    ctx: &TilerContext<CogStore>,
+pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     opts: &TemporalRasterOpts<'_>,
     windows: &[TemporalWindow],
     window_urls: &[Vec<String>],
@@ -190,15 +191,18 @@ pub async fn composite_temporal_windows_raster(
                 tokio::task::consume_budget().await;
             }
             let cog = match ctx
-                .store
-                .open_uri(u)
+                .open_cog(u)
                 .await
                 .map(|c| ctx.store.with_nodata(&c, opts.nodata.map(f64::from)))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
-                Err(e) => {
+                Err(e) if e.is_fatal() => return Err(e),
+                Err(TilerError::Io(e)) => {
                     last_err = Some(asset_fetch_error(u, e));
+                    continue;
+                }
+                Err(e) => {
+                    last_err = Some(e);
                     continue;
                 }
             };
@@ -366,8 +370,8 @@ pub async fn composite_temporal_windows_raster(
 
 /// Compute polygon zonal statistics for a multi-window temporal mosaic.
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_temporal_mask_stats_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     opts: &TemporalRasterOpts<'_>,
@@ -420,8 +424,8 @@ pub async fn compute_temporal_mask_stats_native(
 
 /// Compute global statistics for a multi-window temporal mosaic over `wgs_bbox`.
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_temporal_global_stats_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     opts: &TemporalRasterOpts<'_>,

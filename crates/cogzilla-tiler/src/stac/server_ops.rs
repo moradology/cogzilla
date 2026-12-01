@@ -1,10 +1,10 @@
-//! Native async STAC operations (`JoinSet` fanout for point queries and per-asset stats,
+//! Async STAC operations (`JoinSet` fanout for point queries and per-asset stats,
 //! expression & DEM/spatial algorithm statistics, and polygon zonal stats) over
-//! [`TilerContext<CogStore>`] and [`NativeStacAsset`].
+//! [`TilerContext`] and [`NativeStacAsset`].
 
 use std::sync::Arc;
 
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{render_native_preview_stats_style, render_wgs84_bbox_stats_style_with_ortho};
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
@@ -50,9 +51,9 @@ pub(crate) fn is_single_band_fast_stats(bands: &RenderStyle) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_expr_f32_plane(
-    ctx: &TilerContext<CogStore>,
-    tiler_assets: &[crate::stac::StacRasterAsset<Arc<CogStore>>],
+async fn render_expr_f32_plane<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    tiler_assets: &[crate::stac::StacRasterAsset<Arc<S>>],
     bbox: [f64; 4],
     eval_crs: &CrsModel,
     native_preview: bool,
@@ -75,8 +76,8 @@ async fn render_expr_f32_plane(
 }
 
 /// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
-pub async fn query_cog_point_json(
-    ctx: &TilerContext<CogStore>,
+pub async fn query_cog_point_json<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     cog: &OpenedCog,
     lon: f64,
     lat: f64,
@@ -110,9 +111,9 @@ pub async fn query_cog_point_json(
 
 /// Concurrent point query fanout across format-polymorphic STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_stac_point_queries(
-    ctx: &Arc<TilerContext<CogStore>>,
-    assets: Vec<NativeStacAsset>,
+pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &Arc<TilerContext<S>>,
+    assets: Vec<NativeStacAsset<S>>,
     (x, y): (f64, f64),
     (lon, lat): (f64, f64),
     unscale: bool,
@@ -163,9 +164,9 @@ pub async fn fanout_stac_point_queries(
 
 /// Concurrent per-asset statistics fanout across COG and Zarr STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_per_asset_stats_native(
-    ctx: &Arc<TilerContext<CogStore>>,
-    assets: Vec<NativeStacAsset>,
+pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &Arc<TilerContext<S>>,
+    assets: Vec<NativeStacAsset<S>>,
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
     stats_opts: &StatsOptions,
     max_size: u32,
@@ -242,9 +243,9 @@ pub async fn fanout_per_asset_stats_native(
 
 /// Check whether a single STAC asset (COG or Zarr) intersects a tile.
 #[allow(clippy::too_many_arguments)]
-pub fn asset_intersects_tile_native(
-    ctx: &TilerContext<CogStore>,
-    asset: &NativeStacAsset,
+pub fn asset_intersects_tile_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    asset: &NativeStacAsset<S>,
     _tms: &str,
     _coord: TileCoord,
     _buffer: f32,
@@ -270,9 +271,9 @@ pub fn asset_intersects_tile_native(
 
 /// Check whether multi-epoch STAC assets intersect a tile under the requested footprint mode.
 #[allow(clippy::too_many_arguments)]
-pub fn check_epochs_intersect_tile_native(
-    ctx: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub fn check_epochs_intersect_tile_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     slot_epochs: &[usize],
     referenced_epochs: &[usize],
     footprint_mode: EpochFootprintMode,
@@ -308,9 +309,9 @@ pub fn check_epochs_intersect_tile_native(
 
 /// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_compiled_expr_stats_native(
-    ctx: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
     compiled: Vec<(String, ExprProgram)>,
     bbox: [f64; 4],
@@ -358,9 +359,9 @@ pub async fn eval_compiled_expr_stats_native(
 
 /// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_post_dem_polygon_stats_native(
-    ctx: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
     dem_slots: Option<&[u16]>,
     bands: &RenderStyle,
@@ -406,9 +407,9 @@ pub async fn eval_post_dem_polygon_stats_native(
 
 /// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_post_expr_polygon_stats_native(
-    ctx: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
     slots: Option<&[u16]>,
     compiled: Vec<(String, ExprProgram)>,
@@ -515,9 +516,9 @@ pub async fn eval_post_expr_polygon_stats_native(
 }
 
 /// Compute union WGS84 bounds across a slice of [`NativeStacAsset`]s.
-pub fn union_native_assets_bounds(
-    ctx: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub fn union_native_assets_bounds<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     ortho: &OrthoOptions,
 ) -> Result<[f64; 4], TilerError> {
     let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -534,10 +535,10 @@ pub fn union_native_assets_bounds(
 /// Compute single- or multi-epoch WGS84 bounds for STAC items, resolving fallback assets lazily
 /// when items omit top-level `bbox`.
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_epochs_wgs84_bounds_native<F, Fut>(
-    ctx: &TilerContext<CogStore>,
+pub async fn compute_epochs_wgs84_bounds_native<S: CogBlockStore, F, Fut>(
+    ctx: &TilerContext<S>,
     items: &[Arc<crate::stac::StacItem>],
-    pre_resolved: Option<(&[NativeStacAsset], &[usize], &[usize], EpochFootprintMode)>,
+    pre_resolved: Option<(&[NativeStacAsset<S>], &[usize], &[usize], EpochFootprintMode)>,
     requested_assets: &[String],
     asset_specs: &[crate::stac::AssetSpec],
     asset_bidx_by_name: &[(String, Vec<u16>)],
@@ -548,7 +549,7 @@ pub async fn compute_epochs_wgs84_bounds_native<F, Fut>(
 ) -> Result<[f64; 4], TilerError>
 where
     F: Fn(Arc<crate::stac::StacItem>, Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<NativeStacAsset>, TilerError>>,
+    Fut: std::future::Future<Output = Result<Vec<NativeStacAsset<S>>, TilerError>>,
 {
     if items.len() <= 1 {
         let item = items
@@ -587,7 +588,7 @@ where
             per_epoch.push(b);
             continue;
         }
-        let mut ep_assets: Vec<NativeStacAsset> = pre_resolved
+        let mut ep_assets: Vec<NativeStacAsset<S>> = pre_resolved
             .map(|(assets, epochs, _, _)| {
                 assets
                     .iter()

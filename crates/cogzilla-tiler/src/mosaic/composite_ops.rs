@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -14,6 +14,7 @@ use cogzilla_zonal::{
 };
 use serde_json::{Map, Value};
 
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
@@ -67,8 +68,8 @@ use crate::plan::dims::resolve_query_dims_f64;
 /// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
 /// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.
 #[allow(clippy::too_many_arguments)]
-pub async fn render_mosaic_scenes_bbox_composite(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     bbox: [f64; 4],
     dst_crs: &CrsModel,
@@ -330,8 +331,8 @@ pub async fn render_mosaic_scenes_bbox_composite(
 /// (honouring all 9 `pixel_selection` methods, `bidx`, `unscale`, `nodata`, `width`/`height`,
 /// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_mosaic_scenes_statistics_with_fold(
-    tiler: &TilerContext<CogStore>,
+pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     wgs_bbox: [f64; 4],
     poly_mask: Option<&PolygonMask>,
@@ -360,14 +361,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold(
         for scene in scenes {
             let u = &scene[0];
             match tiler
-                .store
-                .open_uri(u)
+                .open_cog(u)
                 .await
                 .map(|c| tiler.store.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => opened.push((u.clone(), c)),
-                Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
-                Err(e) => open_err = Some(asset_fetch_error(u, e)),
+                Err(e) if e.is_fatal() => return Err(e),
+                Err(TilerError::Io(e)) => open_err = Some(asset_fetch_error(u, e)),
+                Err(e) => open_err = Some(e),
             }
         }
         if opened.is_empty() {
