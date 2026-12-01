@@ -294,13 +294,7 @@ pub fn encode_raster_buffer(
                 }
             }
             let fmt = match &plan.format {
-                TilerOutputFormat::Auto => {
-                    if plan.return_mask && alpha.iter().any(|&a| a < 255) {
-                        OutputFormat::Png
-                    } else {
-                        OutputFormat::Jpeg { quality: 85 }
-                    }
-                }
+                TilerOutputFormat::Auto => plan.auto_format(alpha.iter().all(|&a| a == 255)),
                 TilerOutputFormat::Raster(f) => *f,
                 _ => OutputFormat::Png,
             };

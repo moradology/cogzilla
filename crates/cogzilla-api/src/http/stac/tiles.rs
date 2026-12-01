@@ -70,7 +70,7 @@ pub(super) async fn handle_tile(
             };
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
             let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), stac_prefix != "stac");
-            let auto_fmt = ext.is_none() && pq_stac.format_param.is_none();
+            let auto_fmt = pq_stac.auto_format(ext);
             let item_auto_format = item_route && auto_fmt;
             let (coord, first_cog) = (TileCoord { z, x, y }, r.assets[0].as_cog().map(|c| c.as_ref()));
             let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };

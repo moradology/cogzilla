@@ -1096,6 +1096,11 @@ new PerformanceObserver((list) => {
   showTimes();
 }).observe({ type: 'resource', buffered: false });
 
+// Elevation tiles for a `raster-dem` source. `nodata_height` makes the pixels a DEM does not
+// cover opaque at 0 m: the browser drops the colour under a transparent pixel when it decodes
+// the tile, and MapLibre would read what is left as the encoding's floor, -32,768 m.
+const TERRAIN_DEM_PARAMS = 'algorithm=terrarium&algorithm_params=' + encodeURIComponent('{"nodata_height":0}');
+
 function query(urls, params) {
   const q = urls.map((u) => 'url=' + encodeURIComponent(u)).join('&');
   return params ? q + '&' + params : q;
@@ -1217,7 +1222,7 @@ async function applyCompareState(enabled) {
   try {
     const resolvedBaseParams = await resolveLayerParams(base);
     const baseTj = await tilejson(base.urls, resolvedBaseParams, base.kind);
-    const baseDem = activeLayer.terrain ? await tilejson(activeLayer.urls, 'algorithm=terrarium', activeLayer.kind) : null;
+    const baseDem = activeLayer.terrain ? await tilejson(activeLayer.urls, TERRAIN_DEM_PARAMS, activeLayer.kind) : null;
     if (mine !== generation || !compareActive) return;
     const renderBase = () => {
       if (mine !== generation || !compareActive) return;
@@ -1354,7 +1359,7 @@ async function show(layer, button) {
   try {
     const resolvedParams = await resolveLayerParams(layer);
     const tj = await tilejson(layer.urls, resolvedParams, layer.kind);
-    const dem = layer.terrain ? await tilejson(layer.urls, 'algorithm=terrarium', layer.kind) : null;
+    const dem = layer.terrain ? await tilejson(layer.urls, TERRAIN_DEM_PARAMS, layer.kind) : null;
     if (mine !== generation) return;
 
     map.setTerrain(null);

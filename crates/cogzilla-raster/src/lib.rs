@@ -837,8 +837,8 @@ mod tests {
         );
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.gpu_mode(), Some(1));
         assert_eq!(DemAlgorithm::Aspect.gpu_mode(), Some(2));
-        assert_eq!(DemAlgorithm::Terrarium.gpu_mode(), Some(3));
-        assert_eq!(DemAlgorithm::TerrainRgb.gpu_mode(), Some(4));
+        assert_eq!(DemAlgorithm::Terrarium { nodata_height: None }.gpu_mode(), Some(3));
+        assert_eq!(DemAlgorithm::TerrainRgb { nodata_height: None }.gpu_mode(), Some(4));
         assert_eq!(
             DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 }.gpu_mode(),
             Some(5)
@@ -886,7 +886,7 @@ mod tests {
         );
         assert_eq!(DemAlgorithm::Tri { normalize: false }.halo_pixels(), 1);
         assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
-        assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
+        assert_eq!(DemAlgorithm::Terrarium { nodata_height: None }.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
         assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
@@ -977,15 +977,15 @@ mod tests {
         assert_eq!(OpennessKind::from_str_opt("positive"), Some(OpennessKind::Positive));
         assert_eq!(OpennessKind::from_str_opt("negative"), Some(OpennessKind::Negative));
         assert_eq!(OpennessKind::from_str_opt("bogus"), None);
-        assert!(DemAlgorithm::Terrarium.is_colorized_rgba());
+        assert!(DemAlgorithm::Terrarium { nodata_height: None }.is_colorized_rgba());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
         assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
             Some(14)
         );
 
-        assert!(DemAlgorithm::Terrarium.is_terrain_rgb_encoding());
-        assert!(DemAlgorithm::TerrainRgb.is_terrain_rgb_encoding());
+        assert!(DemAlgorithm::Terrarium { nodata_height: None }.is_terrain_rgb_encoding());
+        assert!(DemAlgorithm::TerrainRgb { nodata_height: None }.is_terrain_rgb_encoding());
         assert!(!DemAlgorithm::Aspect.is_terrain_rgb_encoding());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_terrain_rgb_encoding());
 

@@ -375,7 +375,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             0,
             &plan,
             &src,
-            DemAlgorithm::Terrarium,
+            DemAlgorithm::Terrarium { nodata_height: None },
             ResampleMode::Lanczos,
             OutputFormat::RawRgba,
         )
@@ -384,7 +384,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
     let cpu_terr = cogzilla_kernel::render_terrain_tile::<N>(
         &plan,
         &src,
-        DemAlgorithm::Terrarium,
+        DemAlgorithm::Terrarium { nodata_height: None },
         ResampleMode::Lanczos,
         OutputFormat::RawRgba,
     );
@@ -403,6 +403,43 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
         max_elev_diff <= 0.01,
         "derived terrain GPU elevation must match CPU within 0.01m (got {max_elev_diff:.6}m)"
     );
+
+    // East of the DEM there is no sample: the shader writes what the CPU writes there, which is
+    // 0 m under the mask, or a `nodata_height` as data (#1049).
+    for nodata_height in [None, Some(250.0f32)] {
+        let algorithm = DemAlgorithm::Terrarium { nodata_height };
+        let (mut u, mut v) = (Box::new([0.0f32; N]), Box::new([0.0f32; N]));
+        for i in 0..N {
+            (u[i], v[i]) = ((i + N / 2) as f32, i as f32);
+        }
+        let plan_east = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: (N / 2) as i32,
+            src_max_col: (N + N / 2 - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: false,
+        };
+        let gpu_east = gpu
+            .try_render_terrain::<N>(None, 0, 0, &plan_east, &src, algorithm, ResampleMode::Bilinear, OutputFormat::RawRgba)
+            .await
+            .expect("GPU must execute a terrain tile that runs off the DEM");
+        let cpu_east = cogzilla_kernel::render_terrain_tile::<N>(
+            &plan_east,
+            &src,
+            algorithm,
+            ResampleMode::Bilinear,
+            OutputFormat::RawRgba,
+        );
+        let missing = cogzilla_kernel::terrain_missing_rgba(algorithm);
+        assert_eq!(missing, if nodata_height.is_some() { [128, 250, 0, 255] } else { [128, 0, 0, 0] });
+        let last = (N / 2 * N + N - 1) * 4;
+        assert_eq!(gpu_east[last..last + 4], missing, "GPU pixel east of the DEM ({nodata_height:?})");
+        assert_eq!(cpu_east[last..last + 4], missing, "CPU pixel east of the DEM ({nodata_height:?})");
+        let first = (N / 2 * N) * 4;
+        assert_eq!((gpu_east[first + 3], cpu_east[first + 3]), (255, 255), "pixel over the DEM is data");
+    }
 
     let style = SingleBandStyle {
         rescale_min: 0.0,
@@ -823,7 +860,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             &plan,
             &expr_srcs,
             &prog,
-            DemAlgorithm::Terrarium,
+            DemAlgorithm::Terrarium { nodata_height: None },
             ResampleMode::Bilinear,
             OutputFormat::RawRgba,
         )
@@ -832,7 +869,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     let cpu_terr_expr = cogzilla_kernel::render_terrain_tile::<N>(
         &plan,
         &cpu_math_src,
-        DemAlgorithm::Terrarium,
+        DemAlgorithm::Terrarium { nodata_height: None },
         ResampleMode::Bilinear,
         OutputFormat::RawRgba,
     );

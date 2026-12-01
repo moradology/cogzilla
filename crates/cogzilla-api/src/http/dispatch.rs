@@ -263,7 +263,7 @@ async fn handle_registered_tile(
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, cogs.len() == 1);
         }
-        let auto_fmt = ext.is_none() && pq.format_param.is_none();
+        let auto_fmt = pq.auto_format(ext);
         if auto_fmt {
             treq.format = OutputFormat::RawRgba;
         } else if wants_u16_png(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st) {

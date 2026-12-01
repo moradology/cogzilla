@@ -160,7 +160,7 @@ fn a_pixel_selection_paints_whatever_bands_the_request_leaves() {
     let prog = || ExprProgram::compile("b1").unwrap();
     let math = RenderStyle::ExprRgb { progs: [prog(), prog(), prog()], rescale_min: [0.0; 3], rescale_max: [100.0, 200.0, 400.0] };
     assert_eq!(paint_selected(selected(3, &[100.0, 100.0, 100.0]), 1, &math, &pq, None).unwrap(), [255, 127, 63, 255]);
-    let terrain = RenderStyle::Terrain { band_1based: 1, algorithm: DemAlgorithm::Terrarium, math: None };
+    let terrain = RenderStyle::Terrain { band_1based: 1, algorithm: DemAlgorithm::Terrarium { nodata_height: None }, math: None };
     assert_eq!(paint_selected(selected(3, &[128.0, 7.0, 255.0]), 1, &terrain, &pq, None).unwrap(), [128, 7, 255, 255]);
     let four = RenderStyle::MultiBand { bands_1based: vec![1, 2, 3, 4] };
     assert_eq!(paint_selected(selected(4, &[1.0, 2.0, 3.0, 4.0]), 1, &four, &pq, None).unwrap(), [1, 2, 3, 255]);
@@ -777,6 +777,8 @@ async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
         r#"href="/tiles/docs""#, r#"const BASE_PATH = "/tiles";"#, r#"id="demo-search""#, r#"id="cat-pills""#,
         r#"id="show-upcoming""#, r#"id="demos""#, r#"id="compare-toggle""#, r#"id="split-curtain""#,
         r#"id="custom""#, r#"id="point-hud""#, r#"id="tile-url""#, "/algorithms?f=json", "/openapi.json",
+        // The 3D demos' `raster-dem` tiles are opaque where the DEM has no sample (#1049).
+        r#"'algorithm=terrarium&algorithm_params=' + encodeURIComponent('{"nodata_height":0}')"#,
     ] {
         assert!(html.contains(needle), "landing.html missing: {needle}");
     }

@@ -1280,7 +1280,14 @@ impl TerrainAlgUniforms {
                 u.horizon_dirs = 1;
                 u.penumbra_deg = penumbra_deg.max(0.0);
             }
-            DemAlgorithm::Aspect | DemAlgorithm::Terrarium | DemAlgorithm::TerrainRgb => {}
+            DemAlgorithm::Terrarium { nodata_height } | DemAlgorithm::TerrainRgb { nodata_height } => {
+                // What a sample with no elevation is written as: the height in `pad1`, and in
+                // `pad2` whether it counts as data (`nodata_height` asked for) or stays masked.
+                let asked = nodata_height.filter(|h| h.is_finite());
+                u.pad1 = asked.unwrap_or(0.0);
+                u.pad2 = if asked.is_some() { 1.0 } else { 0.0 };
+            }
+            DemAlgorithm::Aspect => {}
         }
         u
     }
@@ -4208,8 +4215,8 @@ mod tests {
             ),
             ("Slope", DemAlgorithm::Slope { z_factor: 1.0 }, Some(1)),
             ("Aspect", DemAlgorithm::Aspect, Some(2)),
-            ("Terrarium", DemAlgorithm::Terrarium, Some(3)),
-            ("TerrainRgb", DemAlgorithm::TerrainRgb, Some(4)),
+            ("Terrarium", DemAlgorithm::Terrarium { nodata_height: None }, Some(3)),
+            ("TerrainRgb", DemAlgorithm::TerrainRgb { nodata_height: None }, Some(4)),
             (
                 "MultidirectionalHillshade",
                 DemAlgorithm::MultidirectionalHillshade {

@@ -14,7 +14,7 @@ use crate::array_type::wider_type;
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::plan::RenderStyle;
-use crate::encode::encode_rgba_output;
+use crate::encode::{encode_rgba_output, encode_styled_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{
@@ -389,6 +389,7 @@ pub async fn render_mosaic_scenes_pixel_selection(
         };
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut scene_bands = treq.style.clone();
+        scene_bands.drop_terrain_nodata_height();
         if method.by_last_band()
             && opts.bidx_empty
             && !opts.has_expr
@@ -482,6 +483,16 @@ pub async fn render_mosaic_scenes_pixel_selection(
         }
 
         let rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
+        if let Some(algorithm) = treq.style.terrain_encoding() {
+            return Ok(crate::encode::encode_terrain_rgba_output(
+                algorithm,
+                out_dim as usize,
+                out_dim as usize,
+                &rgba,
+                treq.format,
+                opts.return_mask,
+            ));
+        }
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         if let Some(gpu) = tiler.accelerated() {
             return Ok(gpu.encode_rgba_output(
@@ -585,6 +596,7 @@ pub async fn render_mosaic_scenes_styled(
                     continue;
                 };
                 let mut scene_bands = treq.style.clone();
+                scene_bands.drop_terrain_nodata_height();
                 if opts.unscale {
                     apply_unscale(&mut scene_bands, &cogs);
                 }
@@ -736,7 +748,8 @@ pub async fn render_mosaic_scenes_styled(
         {
             return Err(err);
         }
-        return Ok(encode_rgba_output(
+        return Ok(encode_styled_rgba_output(
+            &treq.style,
             out_dim as usize,
             out_dim as usize,
             &comp,
@@ -767,9 +780,9 @@ pub async fn render_mosaic_scenes_styled(
         let data = if let Some(cf) = opts.color_formula {
             let mut buf = raw.to_vec();
             cf.apply_buffer_in_place(&mut buf, 4);
-            encode_rgba_output(dim, dim, &buf, orig_format, opts.return_mask)
+            encode_styled_rgba_output(&treq.style, dim, dim, &buf, orig_format, opts.return_mask)
         } else {
-            encode_rgba_output(dim, dim, &raw, orig_format, opts.return_mask)
+            encode_styled_rgba_output(&treq.style, dim, dim, &raw, orig_format, opts.return_mask)
         };
         Ok(data)
     } else {

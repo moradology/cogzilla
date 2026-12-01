@@ -100,7 +100,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     engine.sync_tile_cache_epoch();
 
     let cache_key = cache_key_for_windows(path, raw_query, &windows, &plan.window_urls);
-    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+    let auto_fmt = pq.auto_format(ext);
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
     let (buf_bbox, dst_crs, dst_epsg, out_dim) = (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 

@@ -87,7 +87,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             return Err(EngineError::BadRequest(format!("invalid /{}/tiles coordinate path", endpoint.prefix())));
         };
         if z > 30 { return Err(EngineError::NotFound(format!("invalid zoom level z={z} (expected 0..=30)"))); }
-        let (tile, auto_fmt) = (TileCoord { z, x, y }, ext.is_none() && pq.format_param.is_none());
+        let (tile, auto_fmt) = (TileCoord { z, x, y }, pq.auto_format(ext));
         let query_ts = match sc { Some(s) if (1..=4).contains(&s) => s * 256, _ => pq.tile_size };
 
         if tms != "WebMercatorQuad" {

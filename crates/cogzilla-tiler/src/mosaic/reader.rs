@@ -18,7 +18,7 @@ use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::cog_reader::{
     CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
 };
-use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
+use crate::encode::{encode_npy_f32_planes, encode_styled_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
     MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, composite_rgba_first, is_skippable_scene_error,
@@ -580,9 +580,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             if let Some(cf) = plan.color_formula.as_ref() {
                 let mut buf = raw.to_vec();
                 cf.apply_buffer_in_place(&mut buf, 4);
-                crate::encode::encode_rgba_output(dim, dim, &buf, fmt, plan.return_mask)
+                encode_styled_rgba_output(&plan.style, dim, dim, &buf, fmt, plan.return_mask)
             } else {
-                crate::encode::encode_rgba_output(dim, dim, &raw, fmt, plan.return_mask)
+                encode_styled_rgba_output(&plan.style, dim, dim, &raw, fmt, plan.return_mask)
             }
         } else {
             raw
@@ -771,6 +771,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut filled = 0usize;
         let mut opaque = 0usize;
         let mut first_nodata: Option<f64> = None;
+        let scene_style = plan.style.for_mosaic_scene();
 
         for hrefs in &scene_hrefs {
             let open_res =
@@ -795,7 +796,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     target_geobox.width,
                     target_geobox.height,
                     None,
-                    &plan.style,
+                    &scene_style,
                     plan.resample,
                     scene_fmt,
                     plan.nodata_override,
@@ -824,7 +825,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     w,
                     h,
                     None,
-                    &plan.style,
+                    &scene_style,
                     plan.resample,
                     scene_fmt,
                     plan.nodata_override,
@@ -964,17 +965,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
         let out_fmt = match plan.format {
             TilerOutputFormat::Raster(f) => f,
-            TilerOutputFormat::Auto => {
-                if plan.return_mask && opaque < n_px {
-                    OutputFormat::Png
-                } else {
-                    OutputFormat::Jpeg { quality: 85 }
-                }
-            }
+            TilerOutputFormat::Auto => plan.auto_format(opaque >= n_px),
             _ => OutputFormat::Png,
         };
         Ok(EncodedOutput {
-            bytes: encode_rgba_output(w, h, &acc_rgba, out_fmt, plan.return_mask),
+            bytes: encode_styled_rgba_output(&plan.style, w, h, &acc_rgba, out_fmt, plan.return_mask),
             content_type: raster_content_type(out_fmt),
             path: RenderPath::FusedCpu,
         })
@@ -1671,9 +1666,10 @@ fn encode_mosaic_composited_buffer(
             vec![r, g, b]
         }
         RenderStyle::Terrain { algorithm, .. } => {
-            let mut r = vec![f32::NAN; n];
-            let mut g = vec![f32::NAN; n];
-            let mut b = vec![f32::NAN; n];
+            let [miss_r, miss_g, miss_b] = cogzilla_kernel::terrain_missing_planes(*algorithm);
+            let mut r = vec![miss_r; n];
+            let mut g = vec![miss_g; n];
+            let mut b = vec![miss_b; n];
             for i in 0..n {
                 let v = planes[0][i];
                 if alpha[i] != 0 && v.is_finite() {
@@ -1924,18 +1920,12 @@ fn encode_mosaic_composited_buffer(
     }
 
     let fmt = match &plan.format {
-        TilerOutputFormat::Auto => {
-            if plan.return_mask && alpha.iter().any(|&a| a < 255) {
-                OutputFormat::Png
-            } else {
-                OutputFormat::Jpeg { quality: 85 }
-            }
-        }
+        TilerOutputFormat::Auto => plan.auto_format(alpha.iter().all(|&a| a == 255)),
         TilerOutputFormat::Raster(f) => *f,
         _ => OutputFormat::Png,
     };
     Ok(EncodedOutput {
-        bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
+        bytes: encode_styled_rgba_output(&plan.style, w, h, &rgba, fmt, plan.return_mask),
         content_type: raster_content_type(fmt),
         path: RenderPath::Generic,
     })
@@ -2237,7 +2227,7 @@ mod tests {
         let terrain_plan = RenderPlan::new(
             RenderStyle::Terrain {
                 band_1based: 1,
-                algorithm: DemAlgorithm::Terrarium,
+                algorithm: DemAlgorithm::Terrarium { nodata_height: None },
                 math: None,
             },
             TilerOutputFormat::Raster(OutputFormat::RawRgba),

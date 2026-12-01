@@ -999,6 +999,7 @@ mod tests {
                 contour_thickness: 1,
                 contour_minz: 0.0,
                 contour_maxz: 1000.0,
+                nodata_height: None,
             },
             speckle_window: 5,
             speckle_looks: 1.0,

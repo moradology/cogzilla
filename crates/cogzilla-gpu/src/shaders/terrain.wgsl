@@ -603,6 +603,21 @@ fn eval_terrain_rgb_u32(elev: f32) -> u32 {
     }
 }
 
+/// What Terrarium (alg_mode == 3) and Terrain-RGB (alg_mode == 4) write for a sample with no
+/// elevation: the encoding of `_pad1` metres, opaque when `_pad2` says a `nodata_height` was
+/// asked for and clear otherwise (0 m under the mask, not the encoding's floor). Mirrors
+/// `terrain_missing_rgba` on the CPU. Contours write transparent black.
+fn terrain_missing_u32() -> u32 {
+    if (params.alg_mode != 3u && params.alg_mode != 4u) {
+        return 0u;
+    }
+    let word = eval_terrain_rgb_u32(params._pad1);
+    if (params._pad2 > 0.5) {
+        return word;
+    }
+    return word & 0x00ffffffu;
+}
+
 /// Fused resample -> Terrarium RGB (alg_mode == 3), Mapbox Terrain-RGB (alg_mode == 4), or Contours (alg_mode == 11) packed RGBA8.
 @compute @workgroup_size(16, 16, 1)
 fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -616,7 +631,7 @@ fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let elev = sample_elev(uv.x, uv.y);
     let out_idx = py * params.dst_w + px;
     if (!is_finite_f32(elev)) {
-        dst_words[out_idx] = 0u;
+        dst_words[out_idx] = terrain_missing_u32();
         return;
     }
     dst_words[out_idx] = eval_terrain_rgb_u32(elev);
@@ -635,14 +650,20 @@ fn dem_terrain_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let elev = sample_elev(uv.x, uv.y);
     let plane_pix = params.dst_w * params.dst_h;
     let pix = py * params.dst_w + px;
+    var height = elev;
     if (!is_finite_f32(elev)) {
-        let nan_bits = bitcast<u32>(nan_f32());
-        dst_words[pix] = nan_bits;
-        dst_words[plane_pix + pix] = nan_bits;
-        dst_words[2u * plane_pix + pix] = nan_bits;
-        return;
+        // A `nodata_height` (see `terrain_missing_u32`) is written as data; otherwise NaN.
+        if ((params.alg_mode == 3u || params.alg_mode == 4u) && params._pad2 > 0.5) {
+            height = params._pad1;
+        } else {
+            let nan_bits = bitcast<u32>(nan_f32());
+            dst_words[pix] = nan_bits;
+            dst_words[plane_pix + pix] = nan_bits;
+            dst_words[2u * plane_pix + pix] = nan_bits;
+            return;
+        }
     }
-    let word = eval_terrain_rgb_u32(elev);
+    let word = eval_terrain_rgb_u32(height);
     dst_words[pix] = bitcast<u32>(f32(word & 0xffu));
     dst_words[plane_pix + pix] = bitcast<u32>(f32((word >> 8u) & 0xffu));
     dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));

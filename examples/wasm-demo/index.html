@@ -558,7 +558,9 @@ async function showDemo(d) {
 
     if (d.terrain) {
       const demId = 'd' + (++cfgCounter);
-      activeConfigs.set(demId, { kind: 'cog', url: d.url, optsJson: JSON.stringify({ algorithm: 'terrarium' }) });
+      activeConfigs.set(demId, { kind: 'cog', url: d.url, // `nodata_height` makes pixels the DEM does not cover opaque at 0 m; the browser drops
+      // the colour under a transparent pixel, which MapLibre would read as -32,768 m.
+      optsJson: JSON.stringify({ algorithm: 'terrarium', nodata_height: 0 }) });
       map.addSource('dem', {
         type: 'raster-dem',
         tiles: [`cogzilla://${demId}/{z}/{x}/{y}`],

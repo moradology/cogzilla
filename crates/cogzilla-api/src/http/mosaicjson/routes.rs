@@ -85,7 +85,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.return_mask && pq.pixel_selection == Selection::First);
         }
-        let auto_fmt = ext.is_none() && pq.format_param.is_none();
+        let auto_fmt = pq.auto_format(ext);
         if auto_fmt {
             treq.format = OutputFormat::RawRgba;
         } else if wants_u16_png(treq.format, ct, pq, Some(&first_cog), &treq.style, st) {

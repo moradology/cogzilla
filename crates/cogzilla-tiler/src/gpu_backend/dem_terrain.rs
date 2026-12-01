@@ -499,7 +499,7 @@ impl GpuBackend {
             format,
             active,
         )?;
-        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        self.submit_terrain_rgba(job, algorithm, dst_w, dst_h, format, return_mask)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -518,7 +518,26 @@ impl GpuBackend {
         let (job, dst_w, dst_h) = self.prepare_bbox_terrain_from_expr(
             cache_key, coords, srcs, prog, algorithm, resample, format, active,
         )?;
-        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        self.submit_terrain_rgba(job, algorithm, dst_w, dst_h, format, return_mask)
+    }
+
+    /// `submit_rgba` for a pointwise terrain job: a `Terrarium` / `TerrainRgb` picture is
+    /// encoded by [`crate::encode::encode_terrain_rgba_output`], which keeps the colour the
+    /// shader wrote under masked pixels.
+    fn submit_terrain_rgba(
+        &self,
+        job: CoalescedJob,
+        algorithm: DemAlgorithm,
+        dst_w: usize,
+        dst_h: usize,
+        format: OutputFormat,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        if !algorithm.is_terrain_rgb_encoding() {
+            return self.submit_rgba(job, dst_w, dst_h, format, return_mask);
+        }
+        let raw = self.submit_rgba(job, dst_w, dst_h, OutputFormat::RawRgba, return_mask)?;
+        Some(crate::encode::encode_terrain_rgba_output(algorithm, dst_w, dst_h, &raw, format, return_mask))
     }
 
     #[allow(clippy::too_many_arguments)]

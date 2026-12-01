@@ -151,6 +151,32 @@ fn terrain_encodings_round_trip_accurately() {
 }
 
 #[test]
+fn terrain_encodings_write_sea_level_or_nodata_height_where_there_is_no_sample() {
+    use super::dem::{terrain_missing_planes, terrain_missing_rgba};
+    let terrarium = |nodata_height| DemAlgorithm::Terrarium { nodata_height };
+    let terrain_rgb = |nodata_height| DemAlgorithm::TerrainRgb { nodata_height };
+
+    // Unasked: masked, with 0 m under the mask rather than the encoding's floor.
+    assert_eq!(terrain_missing_rgba(terrarium(None)), [128, 0, 0, 0]);
+    assert_eq!(terrain_missing_rgba(terrain_rgb(None)), [1, 134, 160, 0]);
+    assert!(terrain_missing_planes(terrarium(None)).iter().all(|v| v.is_nan()));
+    // A height that is not a number is no height.
+    assert_eq!(terrain_missing_rgba(terrarium(Some(f32::NAN))), [128, 0, 0, 0]);
+
+    // Asked: that height, as data.
+    let [r, g, b] = encode_terrarium_rgb(-12.5);
+    assert_eq!(terrain_missing_rgba(terrarium(Some(-12.5))), [r, g, b, 255]);
+    assert_eq!(terrain_missing_planes(terrarium(Some(-12.5))), [f32::from(r), f32::from(g), f32::from(b)]);
+    let [r, g, b] = encode_terrain_rgb(250.0);
+    assert_eq!(terrain_missing_rgba(terrain_rgb(Some(250.0))), [r, g, b, 255]);
+
+    // Not an elevation encoding: transparent black, as before.
+    let contours = DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 };
+    assert_eq!(terrain_missing_rgba(contours), [0, 0, 0, 0]);
+    assert_eq!(terrain_missing_rgba(DemAlgorithm::Aspect), [0, 0, 0, 0]);
+}
+
+#[test]
 fn dem_stencil_matches_analytical_flat_and_45deg_east_ramp() {
     let inv_dx = 0.1f32;
     let flat = |alg| eval_dem_stencil(DemStencil3x3::cross(500.0, 500.0, 500.0, 500.0, 500.0), inv_dx, inv_dx, alg);

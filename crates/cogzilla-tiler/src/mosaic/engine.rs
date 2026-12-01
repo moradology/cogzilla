@@ -560,6 +560,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut last_err: Option<TilerError> = None;
         let mut failed_assets: Vec<String> = Vec::new();
         let mut scene_i = 0usize;
+        let scene_style = scene_req.style.for_mosaic_scene();
+        let scene_req = TileDispatch { style: &scene_style, ..scene_req };
         let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, unscale, ahead);
 
         while filled < total_pixels {
@@ -816,6 +818,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         {
             cogzilla_kernel::encode_grey_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         } else {
+            if !opaque && let Some(algorithm) = req.style.terrain_encoding() {
+                // Pixels no scene reached take the encoding's missing-sample colour.
+                crate::encode::fill_terrain_missing(algorithm, &mut canvas);
+            }
             encode_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         };
         Ok((bytes, outcome.failed_assets, RenderPath::FusedCpu))

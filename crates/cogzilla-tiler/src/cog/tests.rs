@@ -311,7 +311,7 @@ fn value_bands_covers_custom_expr_and_terrain() {
     assert_eq!(
         crate::plan::RenderStyle::Terrain {
             band_1based: 1,
-            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium,
+            algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None },
             math: None,
         }
         .output_bands(),

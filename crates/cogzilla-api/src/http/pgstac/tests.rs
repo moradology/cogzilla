@@ -328,7 +328,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
     assert_eq!(rgb.rgba(&Selected { bands: 3, values: vec![255.0, nan, nan, 50.0, 50.0, nan, 5.0, nan, nan] }, 3), [255, 127, 127, 255, 0, 127, 0, 255, 0, 0, 0, 0]);
     assert_eq!(rgb.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2), [0, 0, 0, 255, 255, 255, 255, 255]);
-    assert!(Paint::of(&RenderStyle::Terrain { band_1based: 1, algorithm: cogzilla_kernel::DemAlgorithm::Terrarium, math: None }).is_none());
+    assert!(Paint::of(&RenderStyle::Terrain { band_1based: 1, algorithm: cogzilla_kernel::DemAlgorithm::Terrarium { nodata_height: None }, math: None }).is_none());
 }
 #[test] fn bands_are_painted_as_titiler_encodes_them() {
     let nan = f32::NAN;

@@ -362,6 +362,38 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// The algorithm, when this style is a `Terrarium` or `TerrainRgb` elevation encoding.
+    ///
+    /// Such a picture's colour is data at every pixel: it must not go through a lossy codec
+    /// (see [`RenderPlan::auto_format`]) and is encoded by
+    /// [`crate::encode::encode_styled_rgba_output`].
+    pub fn terrain_encoding(&self) -> Option<cogzilla_kernel::DemAlgorithm> {
+        match self {
+            Self::Terrain { algorithm, .. } if algorithm.is_terrain_rgb_encoding() => Some(*algorithm),
+            _ => None,
+        }
+    }
+
+    /// Drop a terrain encoding's `nodata_height`, for one scene of a mosaic: where the scene
+    /// has no elevation the pixel then stays clear, and the next scene can fill it. The
+    /// mosaic's encoder writes the height into what no scene filled.
+    pub(crate) fn drop_terrain_nodata_height(&mut self) {
+        if let Self::Terrain { algorithm, .. } = self {
+            *algorithm = algorithm.without_nodata_height();
+        }
+    }
+
+    /// This style as one scene of a mosaic is drawn in it ([`Self::drop_terrain_nodata_height`]).
+    pub(crate) fn for_mosaic_scene(&self) -> std::borrow::Cow<'_, Self> {
+        if self.terrain_encoding().is_some_and(|algorithm| algorithm.nodata_height().is_some()) {
+            let mut scene = self.clone();
+            scene.drop_terrain_nodata_height();
+            std::borrow::Cow::Owned(scene)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
     pub(crate) fn fold_unscale(&mut self, mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32)) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {
@@ -732,6 +764,17 @@ impl Default for RenderStyle {
 }
 
 impl RenderPlan {
+    /// The codec [`TilerOutputFormat::Auto`] settles on for a picture that is `all_opaque` or
+    /// not: PNG when there is a mask to keep or the colour is data
+    /// ([`RenderStyle::terrain_encoding`]), JPEG otherwise.
+    pub fn auto_format(&self, all_opaque: bool) -> OutputFormat {
+        if (self.return_mask && !all_opaque) || self.style.terrain_encoding().is_some() {
+            OutputFormat::Png
+        } else {
+            OutputFormat::Jpeg { quality: 85 }
+        }
+    }
+
     /// Construct a [`RenderPlan`] with the given `style` and `format` and default rendering options
     /// (`ResampleMode::Bilinear`, `unscale: false`, `return_mask: true`, `buffer_px: 0`).
     pub fn new(style: RenderStyle, format: TilerOutputFormat) -> Self {
