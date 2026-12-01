@@ -1590,6 +1590,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "c-codecs"),
+        ignore = "builds its chunks with the zstd encoder, which needs c-codecs"
+    )]
     fn v2_and_v3_metadata_decode_identically() {
         use serde_json::json;
 
