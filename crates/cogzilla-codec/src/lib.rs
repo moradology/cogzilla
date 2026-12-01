@@ -1,4 +1,5 @@
 #![warn(missing_debug_implementations)]
+#![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Tile/chunk decompression and general-purpose compression codecs (Deflate, Gzip, Zstd, Brotli,
