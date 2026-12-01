@@ -1,6 +1,6 @@
 //! Core async Zarr store and virtual chunk resolution traits.
 //!
-//! Leaf module shared by `hierarchy`, `virtual_store`, `sharding`, `kerchunk`, `kerchunk_parquet`,
+//! Leaf module shared by `hierarchy`, `virtual_store`, `sharding`, `kerchunk`,
 //! `icechunk`, `reader`, and `geo`.
 
 use std::future::Future;

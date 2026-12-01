@@ -17,11 +17,11 @@ use cogzilla_parquet::{
 };
 use serde_json::Value;
 
-use crate::codecs::MAX_DECODED_CHUNK_BYTES;
-use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
-use crate::kerchunk::resolve_target_uri;
-use crate::virtual_store::{ChunkLocation, VirtualChunkResolver};
-use crate::{ChunkKeyEncoding, ZarrError};
+use cogzilla_zarr::codecs::MAX_DECODED_CHUNK_BYTES;
+use cogzilla_zarr::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
+use cogzilla_zarr::kerchunk::resolve_target_uri;
+use cogzilla_zarr::virtual_store::{ChunkLocation, VirtualChunkResolver};
+use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
 
 pub const DEFAULT_PARQUET_RECORD_SIZE: u64 = 100_000;
 const MAX_CACHED_FOOTERS: usize = 256;
@@ -618,16 +618,16 @@ fn parquet_err(key: &str, err: ParquetError) -> ZarrError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::codecs::hdf5_fletcher32;
-    use crate::hierarchy::MemoryStore;
-    use crate::reader::read_chunk_window;
     use cogzilla_parquet::CompressionCodec;
     use cogzilla_parquet::writer::{
         ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
     };
+    use cogzilla_zarr::codecs::hdf5_fletcher32;
+    use cogzilla_zarr::hierarchy::MemoryStore;
+    use cogzilla_zarr::reader::read_chunk_window;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn run_async<F: std::future::Future>(fut: F) -> F::Output {

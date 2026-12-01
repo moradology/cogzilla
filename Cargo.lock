@@ -834,7 +834,6 @@ dependencies = [
  "base64 0.22.1",
  "cogzilla-codec",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",

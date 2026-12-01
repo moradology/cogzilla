@@ -501,7 +501,7 @@ fn intern_uri(interner: &mut HashMap<String, Arc<str>>, uri: String) -> Arc<str>
 
 /// Resolve a relative target path against `manifest_uri` without letting remote manifests resolve
 /// absolute local paths (`/...`, `file://...`) into remote URLs.
-pub(crate) fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, ZarrError> {
+pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, ZarrError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(ZarrError::BadField {
