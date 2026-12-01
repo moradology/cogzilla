@@ -45,6 +45,7 @@ expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.3.0&
       <BoundingBox CRS="CRS:84" minx="-123" miny="37.49487858" maxx="-122.2997482" maxy="38.05069716"/>
       <BoundingBox CRS="EPSG:4326" minx="37.49487858" miny="-123" maxx="38.05069716" maxy="-122.2997482"/>
       <BoundingBox CRS="EPSG:3857" minx="-13692297.37" miny="4508312.805" maxx="-13614345.7" maxy="4586590.099"/>
+      <BoundingBox CRS="EPSG:32610" minx="500000" miny="4150000" maxx="561440" maxy="4211440"/>
     </Layer>
   </Capability>
 </WMS_Capabilities>

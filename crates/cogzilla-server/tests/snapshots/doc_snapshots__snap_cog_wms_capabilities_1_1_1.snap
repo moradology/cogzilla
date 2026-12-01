@@ -1,0 +1,41 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "xml_document(&temp,\n&format!(\"/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities&url={url}\")).await"
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<WMT_MS_Capabilities version="1.1.1">
+  <Service>
+    <Name>OGC:WMS</Name>
+    <Title>cogzilla COG WMS</Title>
+    <OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/>
+  </Service>
+  <Capability>
+    <Request>
+      <GetCapabilities>
+        <Format>application/vnd.ogc.wms_xml</Format>
+        <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/></Get></HTTP></DCPType>
+      </GetCapabilities>
+      <GetMap>
+        <Format>image/png</Format>
+        <Format>image/jpeg</Format>
+        <Format>image/webp</Format>
+        <Format>image/tiff</Format>
+        <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="http://SERVER/cog/wms?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;"/></Get></HTTP></DCPType>
+      </GetMap>
+    </Request>
+    <Exception>
+      <Format>application/vnd.ogc.se_xml</Format>
+    </Exception>
+    <Layer queryable="0">
+      <Name>cog</Name>
+      <Title>Cloud Optimized GeoTIFF</Title>
+      <SRS>EPSG:4326</SRS>
+      <SRS>EPSG:3857</SRS>
+      <SRS>EPSG:32610</SRS>
+      <LatLonBoundingBox minx="-123" miny="37.49487858" maxx="-122.2997482" maxy="38.05069716"/>
+      <BoundingBox SRS="EPSG:4326" minx="-123" miny="37.49487858" maxx="-122.2997482" maxy="38.05069716"/>
+      <BoundingBox SRS="EPSG:3857" minx="-13692297.37" miny="4508312.805" maxx="-13614345.7" maxy="4586590.099"/>
+      <BoundingBox SRS="EPSG:32610" minx="500000" miny="4150000" maxx="561440" maxy="4211440"/>
+    </Layer>
+  </Capability>
+</WMT_MS_Capabilities>

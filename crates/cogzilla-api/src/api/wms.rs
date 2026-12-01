@@ -1,4 +1,4 @@
-//! OGC WMS 1.1.1 / 1.3.0 capabilities XML builder and format parser.
+//! OGC WMS 1.1.1 / 1.3.0 capabilities XML builders, version negotiation and format parser.
 
 use cogzilla_tiler::deps::kernel::OutputFormat;
 
@@ -32,12 +32,55 @@ pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
     }
 }
 
-/// Build an OGC WMS 1.3.0 `WMS_Capabilities` XML document for a COG dataset.
+/// The WMS versions `GetCapabilities` can answer in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WmsVersion {
+    V1_1_1,
+    V1_3_0,
+}
+
+/// The version a `GetCapabilities` response is written in, by the negotiation rules of
+/// OGC WMS 1.3.0 §6.2.4 (the same as WMS 1.1.1 §6.1.4): no `VERSION` gets the highest
+/// supported version, a supported one gets itself, an unknown one gets the highest supported
+/// version below it, and one below every supported version gets the lowest. A `VERSION` that
+/// is not dot-separated integers has no place in that order and is an error.
+pub fn negotiate_wms_version(requested: Option<&str>) -> Result<WmsVersion, TilerError> {
+    let Some(raw) = requested.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(WmsVersion::V1_3_0);
+    };
+    let mut parts = [0u32; 3];
+    for (at, part) in raw.split('.').enumerate() {
+        match part.parse::<u32>() {
+            Ok(n) if at < 3 => parts[at] = n,
+            _ => {
+                return Err(TilerError::BadRequest(format!(
+                    "invalid WMS VERSION '{raw}' (supported versions: 1.1.1, 1.3.0)"
+                )));
+            }
+        }
+    }
+    Ok(if parts >= [1, 3, 0] { WmsVersion::V1_3_0 } else { WmsVersion::V1_1_1 })
+}
+
+/// A dataset's own CRS as a WMS layer CRS: its EPSG code, the dataset's extent in it as
+/// `[min_x, min_y, max_x, max_y]` (east or longitude first), and whether WMS 1.3.0 takes its
+/// coordinates latitude first, as `GetMap` does for a geographic `EPSG` CRS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WmsNativeCrs {
+    pub epsg: u16,
+    pub bounds: [f64; 4],
+    pub latitude_first: bool,
+}
+
+/// Build the OGC WMS `GetCapabilities` document for a COG dataset: `WMS_Capabilities` for
+/// 1.3.0, `WMT_MS_Capabilities` for 1.1.1. `bounds` is the WGS84 extent; `native` adds the
+/// dataset's own CRS with its bounding box (WMS 1.3.0 §7.2.4.6.8).
 pub fn build_wms_capabilities(
     host: &str,
     raw_query: &str,
     bounds: [f64; 4],
-    native_epsg: Option<u16>,
+    native: Option<WmsNativeCrs>,
+    version: WmsVersion,
 ) -> String {
     let bounds = if bounds.iter().all(|v| v.is_finite()) {
         bounds
@@ -48,11 +91,64 @@ pub fn build_wms_capabilities(
     let href_esc = cogzilla_tiler::metadata::xml_escape(&online_href);
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_tiler::deps::catalog::catalog::wgs84_bbox_to_3857(bounds);
-    let extra_crs = match native_epsg {
-        Some(code) if code != 4326 && code != 3857 => {
-            format!("      <CRS>EPSG:{code}</CRS>\n")
+    let native = native.filter(|c| c.epsg != 4326 && c.epsg != 3857);
+    if version == WmsVersion::V1_1_1 {
+        // WMS 1.1.1 has no CRS:84, and every bounding box is east or longitude first (§6.5.5.1).
+        let (native_srs, native_bbox) = match native {
+            Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], .. }) => (
+                format!("      <SRS>EPSG:{epsg}</SRS>\n"),
+                format!("      <BoundingBox SRS=\"EPSG:{epsg}\" minx=\"{x0}\" miny=\"{y0}\" maxx=\"{x1}\" maxy=\"{y1}\"/>\n"),
+            ),
+            None => (String::new(), String::new()),
+        };
+        return format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<WMT_MS_Capabilities version="1.1.1">
+  <Service>
+    <Name>OGC:WMS</Name>
+    <Title>cogzilla COG WMS</Title>
+    <OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/>
+  </Service>
+  <Capability>
+    <Request>
+      <GetCapabilities>
+        <Format>application/vnd.ogc.wms_xml</Format>
+        <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
+      </GetCapabilities>
+      <GetMap>
+        <Format>image/png</Format>
+        <Format>image/jpeg</Format>
+        <Format>image/webp</Format>
+        <Format>image/tiff</Format>
+        <DCPType><HTTP><Get><OnlineResource xmlns:xlink="http://www.w3.org/1999/xlink" xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
+      </GetMap>
+    </Request>
+    <Exception>
+      <Format>application/vnd.ogc.se_xml</Format>
+    </Exception>
+    <Layer queryable="0">
+      <Name>cog</Name>
+      <Title>Cloud Optimized GeoTIFF</Title>
+      <SRS>EPSG:4326</SRS>
+      <SRS>EPSG:3857</SRS>
+{native_srs}      <LatLonBoundingBox minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
+      <BoundingBox SRS="EPSG:4326" minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
+      <BoundingBox SRS="EPSG:3857" minx="{mw}" miny="{ms}" maxx="{me}" maxy="{mn}"/>
+{native_bbox}    </Layer>
+  </Capability>
+</WMT_MS_Capabilities>"#
+        );
+    }
+    // WMS 1.3.0 §6.7.4: x is the first axis of the layer CRS and y the second.
+    let (extra_crs, native_bbox) = match native {
+        Some(WmsNativeCrs { epsg, bounds: [x0, y0, x1, y1], latitude_first }) => {
+            let [minx, miny, maxx, maxy] = if latitude_first { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
+            (
+                format!("      <CRS>EPSG:{epsg}</CRS>\n"),
+                format!("      <BoundingBox CRS=\"EPSG:{epsg}\" minx=\"{minx}\" miny=\"{miny}\" maxx=\"{maxx}\" maxy=\"{maxy}\"/>\n"),
+            )
         }
-        _ => String::new(),
+        None => (String::new(), String::new()),
     };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -97,7 +193,7 @@ pub fn build_wms_capabilities(
       <BoundingBox CRS="CRS:84" minx="{w}" miny="{s}" maxx="{e}" maxy="{n}"/>
       <BoundingBox CRS="EPSG:4326" minx="{s}" miny="{w}" maxx="{n}" maxy="{e}"/>
       <BoundingBox CRS="EPSG:3857" minx="{mw}" miny="{ms}" maxx="{me}" maxy="{mn}"/>
-    </Layer>
+{native_bbox}    </Layer>
   </Capability>
 </WMS_Capabilities>"#
     )

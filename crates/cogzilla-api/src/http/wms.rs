@@ -6,6 +6,7 @@ use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
 
 use super::{parse_coord_crs_with_epsg, query_key};
+use crate::http::geo::cog_native_epsg_and_bounds;
 use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
@@ -14,7 +15,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
 use crate::http::query::parse_bool_encoded as parse_bool_param;
 
-pub(super) use crate::api::wms::{build_wms_capabilities, parse_wms_format};
+pub(super) use crate::api::wms::{WmsNativeCrs, WmsVersion, build_wms_capabilities, negotiate_wms_version, parse_wms_format};
 
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
 pub(super) async fn handle_cog_wms(
@@ -61,6 +62,7 @@ pub(super) async fn handle_cog_wms(
 
     match wms_request.as_deref() {
         Some("getcapabilities") => {
+            let version = negotiate_wms_version(wms_version.as_deref())?;
             let cogs = open_query_urls(engine, &pq.urls, None).await?;
             let crs = engine.get_or_build_crs(&cogs[0])?;
             let full = cogs[0].index.full_res();
@@ -70,14 +72,23 @@ pub(super) async fn handle_cog_wms(
                 full.width,
                 full.height,
             );
-            let native_epsg = cogs[0]
-                .index
-                .geo_keys
-                .projected_cs_type
-                .or(cogs[0].index.geo_keys.geographic_type)
-                .filter(|&c| c != 32767);
-            let xml = build_wms_capabilities(host, raw_query, bounds, native_epsg);
-            Ok((Bytes::from(xml), "application/xml"))
+            // The dataset's own CRS is listed only when GetMap accepts it and the dataset has
+            // an extent in it to state.
+            let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(&cogs[0]);
+            let native = native_epsg.filter(|_| full.gcp_poly.is_none()).and_then(|epsg| {
+                let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
+                let [x0, y0, x1, y1] = native_bounds;
+                let has_area = native_bounds.iter().all(|v| v.is_finite()) && x0 < x1 && y0 < y1;
+                has_area.then_some(WmsNativeCrs { epsg, bounds: native_bounds, latitude_first: model.is_geographic() })
+            });
+            let xml = build_wms_capabilities(host, raw_query, bounds, native, version);
+            // WMS 1.1.1 §6.5.3 gives its capabilities document a MIME type of its own, and §6.6
+            // has the server return it.
+            let content_type = match version {
+                WmsVersion::V1_1_1 => "application/vnd.ogc.wms_xml",
+                WmsVersion::V1_3_0 => "application/xml",
+            };
+            Ok((Bytes::from(xml), content_type))
         }
         Some("getmap") => {
             let bbox_str = wms_bbox_raw

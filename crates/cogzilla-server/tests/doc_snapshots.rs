@@ -771,6 +771,180 @@ async fn snap_cog_wms_capabilities_1_3_0() {
     );
 }
 
+#[tokio::test]
+async fn snap_cog_wms_capabilities_1_1_1() {
+    let (temp, url) = cog_fixture();
+    insta::assert_snapshot!(
+        xml_document(
+            &temp,
+            &format!("/cog/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetCapabilities&url={url}")
+        )
+        .await
+    );
+}
+
+// OGC WMS 1.3.0 §6.2.4 (and WMS 1.1.1 §6.1.4): no VERSION gets the highest supported
+// version, a supported one gets itself, an unknown one gets the highest supported version
+// below it, and one below every supported version gets the lowest.
+#[tokio::test]
+async fn wms_getcapabilities_answers_in_the_negotiated_version() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    let v130 = ("<WMS_Capabilities version=\"1.3.0\"", "application/xml");
+    let v111 = ("<WMT_MS_Capabilities version=\"1.1.1\"", "application/vnd.ogc.wms_xml");
+    for (version, (root, content_type)) in [
+        ("", v130),
+        ("&VERSION=1.3.0", v130),
+        ("&VERSION=1.1.1", v111),
+        ("&version=1.1.1", v111),
+        ("&VERSION=1.2.0", v111),
+        ("&VERSION=1.1.0", v111),
+        ("&VERSION=1.0.0", v111),
+        ("&VERSION=0.9", v111),
+        ("&VERSION=1.3.1", v130),
+        ("&VERSION=2.0.0", v130),
+    ] {
+        let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&url={url}{version}");
+        let response = get_hdrs(&engine, &uri, &[("host", SERVER_HOST)]).await;
+        assert_eq!(response.status, StatusCode::OK, "{version}");
+        let text = String::from_utf8_lossy(&response.body);
+        assert!(text.contains(root), "{version}: {text}");
+        assert_eq!(response.content_type(), Some(content_type), "{version}");
+        // The two documents share no layer vocabulary.
+        let (crs, srs) = (text.contains("<CRS>"), text.contains("<SRS>"));
+        assert_eq!((crs, srs), (root == v130.0, root == v111.0), "{version}");
+        assert_eq!(text.contains("<EX_GeographicBoundingBox>"), root == v130.0, "{version}");
+        assert_eq!(text.contains("<LatLonBoundingBox "), root == v111.0, "{version}");
+        assert_eq!(text.contains("CRS:84"), root == v130.0, "{version}");
+    }
+    let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=latest&url={url}");
+    assert_eq!(get_hdrs(&engine, &uri, &[]).await.status, StatusCode::BAD_REQUEST);
+}
+
+/// The value of `name="..."` in an XML start tag.
+fn xml_attribute<'a>(tag: &'a str, name: &str) -> &'a str {
+    let start = tag.find(&format!("{name}=\"")).unwrap_or_else(|| panic!("{name} in {tag}")) + name.len() + 2;
+    &tag[start..start + tag[start..].find('"').unwrap()]
+}
+
+// WMS 1.3.0 §7.2.4.6.8: "The server should provide BoundingBox information for at least the
+// native CRS of the Layer", with x the first axis of that CRS (§6.7.4). Every CRS the layer
+// lists has one here, and GetMap over each stated box returns the dataset's pixels.
+#[tokio::test]
+async fn wms_layer_has_a_bounding_box_for_every_crs_it_lists_and_serves_each() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    for (version, crs_element, crs_attribute) in [("1.3.0", "CRS", "CRS"), ("1.1.1", "SRS", "SRS")] {
+        let uri = format!("/cog/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION={version}&url={url}");
+        let body = document(&engine, &uri).await;
+        let text = std::str::from_utf8(&body).unwrap();
+        let listed: Vec<&str> = text
+            .split(&format!("<{crs_element}>"))
+            .skip(1)
+            .map(|rest| &rest[..rest.find('<').unwrap()])
+            .collect();
+        let boxes: Vec<&str> = text
+            .split("<BoundingBox ")
+            .skip(1)
+            .map(|rest| &rest[..rest.find("/>").unwrap()])
+            .collect();
+        assert!(listed.contains(&"EPSG:32610"), "{version}: {listed:?}");
+        assert_eq!(
+            listed,
+            boxes.iter().map(|tag| xml_attribute(tag, crs_attribute)).collect::<Vec<_>>(),
+            "{version}"
+        );
+        // The fixture is 2048 x 2048 pixels of 30 m from (500000, 4211440) in EPSG:32610,
+        // whose first axis is the easting; rasterio reports the same bounds.
+        let native = boxes.iter().find(|tag| xml_attribute(tag, crs_attribute) == "EPSG:32610").unwrap();
+        let corner = |name| xml_attribute(native, name).parse::<f64>().unwrap();
+        assert_eq!(
+            [corner("minx"), corner("miny"), corner("maxx"), corner("maxy")],
+            [500_000.0, 4_150_000.0, 561_440.0, 4_211_440.0],
+            "{version}"
+        );
+        for tag in &boxes {
+            let (crs, bbox) = (
+                xml_attribute(tag, crs_attribute),
+                ["minx", "miny", "maxx", "maxy"].map(|name| xml_attribute(tag, name)).join(","),
+            );
+            let uri = format!(
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs_attribute}={crs}&BBOX={bbox}&WIDTH=64&HEIGHT=64&FORMAT=image/tiff&url={url}&bidx=1"
+            );
+            let response = get_hdrs(&engine, &uri, &[]).await;
+            assert_eq!(response.status, StatusCode::OK, "{version} {crs}: {}", String::from_utf8_lossy(&response.body));
+            let values = geotiff_f32_values(&response.body);
+            let valid = values.iter().filter(|v| !v.is_nan()).count();
+            assert!(valid * 2 > values.len(), "{version} {crs} {bbox}: {valid} of {} pixels", values.len());
+        }
+    }
+}
+
+/// The first sample of every pixel of an uncompressed, single-strip, pixel-interleaved
+/// float32 GeoTIFF, as GetMap writes one (the data band, then a mask).
+fn geotiff_f32_values(tiff: &[u8]) -> Vec<f32> {
+    assert_eq!(&tiff[..4], b"II*\0");
+    let u16_at = |at: usize| u16::from_le_bytes([tiff[at], tiff[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(tiff[at..at + 4].try_into().unwrap()) as usize;
+    let ifd = u32_at(4);
+    let mut tags = std::collections::HashMap::new();
+    for entry in 0..u16_at(ifd) {
+        let at = ifd + 2 + entry * 12;
+        let value = if u16_at(at + 2) == 3 { u16_at(at + 8) } else { u32_at(at + 8) };
+        tags.insert(u16_at(at), (u32_at(at + 4), value));
+    }
+    assert_eq!((tags[&258].1, tags[&259].1, tags[&339].1), (32, 1, 3), "float32, uncompressed");
+    let ((strips, offset), (_, bytes)) = (tags[&273], tags[&279]);
+    assert_eq!(strips, 1, "one strip");
+    let samples = tags.get(&277).map_or(1, |tag| tag.1);
+    assert!(samples == 1 || tags.get(&284).is_none_or(|tag| tag.1 == 1), "pixel-interleaved");
+    tiff[offset..offset + bytes]
+        .chunks_exact(4 * samples)
+        .map(|c| f32::from_le_bytes(c[..4].try_into().unwrap()))
+        .collect()
+}
+
+// WMS 1.3.0 §6.7.3.3: "EPSG:4326 refers to WGS 84 geographic latitude, then longitude", and
+// §6.7.3.2: CRS:84 is longitude then latitude. WMS 1.1.1 §6.5.5.1: BBOX for a geographic
+// SRS is "minimum longitude, minimum latitude, maximum longitude, maximum latitude".
+#[tokio::test]
+async fn wms_getmap_reads_epsg_4326_bbox_in_the_axis_order_of_its_version() {
+    let (_temp, url) = cog_fixture();
+    let engine = test_engine();
+    let (lon_lat, lat_lon) = ("-122.9,37.6,-122.5,37.8", "37.6,-122.9,37.8,-122.5");
+    let map = |version: &'static str, crs: &'static str, bbox: &'static str| {
+        let (engine, url) = (Arc::clone(&engine), url.clone());
+        async move {
+            let uri = format!(
+                "/cog/wms?SERVICE=WMS&REQUEST=GetMap&VERSION={version}&{crs}&BBOX={bbox}&WIDTH=64&HEIGHT=32&FORMAT=image/tiff&url={url}&bidx=1"
+            );
+            get_hdrs(&engine, &uri, &[]).await
+        }
+    };
+    let reference = map("1.3.0", "CRS=CRS:84", lon_lat).await;
+    assert_eq!(reference.status, StatusCode::OK);
+    let reference = geotiff_f32_values(&reference.body);
+    assert_eq!(reference.len(), 64 * 32);
+    assert!(reference.iter().all(|v| !v.is_nan()), "the box lies inside the dataset");
+    for (version, crs, bbox) in [
+        ("1.3.0", "CRS=EPSG:4326", lat_lon),
+        ("1.1.1", "SRS=EPSG:4326", lon_lat),
+        ("1.1.1", "CRS=EPSG:4326", lon_lat),
+        ("1.0.0", "SRS=EPSG:4326", lon_lat),
+    ] {
+        let response = map(version, crs, bbox).await;
+        assert_eq!(response.status, StatusCode::OK, "{version} {crs}");
+        assert_eq!(geotiff_f32_values(&response.body), reference, "{version} {crs} {bbox}");
+    }
+    // The other order names a box with latitudes near -122: nothing of the dataset is in it.
+    for (version, crs, bbox) in [("1.3.0", "CRS=EPSG:4326", lon_lat), ("1.1.1", "SRS=EPSG:4326", lat_lon)] {
+        let response = map(version, crs, bbox).await;
+        let nothing = response.status != StatusCode::OK
+            || geotiff_f32_values(&response.body).iter().all(|v| v.is_nan());
+        assert!(nothing, "{version} {crs} {bbox}: {}", response.status);
+    }
+}
+
 /// Whether an OpenAPI path belongs to the pgSTAC route families, which the server documents
 /// only when built with the `pgstac` feature.
 fn is_pgstac_path(path: &str) -> bool {
