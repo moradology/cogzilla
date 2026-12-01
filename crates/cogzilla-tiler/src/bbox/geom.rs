@@ -131,27 +131,48 @@ fn is_separable_crs(crs: &CrsModel) -> bool {
 
 pub(super) use crate::geo::{dst_to_src_crs, project_dst_to_ifd_uv};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct BboxGridGeomParams<'a> {
+    pub crs: &'a CrsModel,
+    pub ifd_idx: usize,
+    pub bbox: [f64; 4],
+    pub dst_crs: &'a CrsModel,
+    pub native_preview: bool,
+    pub w: usize,
+    pub h: usize,
+    pub dlx: f64,
+    pub dly: f64,
+    pub target_rx: f64,
+    pub target_ry: f64,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub resample: ResampleMode,
+    pub halo_out_px: usize,
+    pub ortho: &'a OrthoOptions,
+    pub rpc_ctx: Option<ResolvedCogRpc>,
+}
+
 pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     engine: &TilerContext<S>,
     primary: &OpenedCog,
-    crs: &CrsModel,
-    ifd_idx: usize,
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    dlx: f64,
-    dly: f64,
-    target_rx: f64,
-    target_ry: f64,
-    poly_mask: Option<&PolygonMask>,
-    resample: ResampleMode,
-    halo_out_px: usize,
-    ortho: &OrthoOptions,
-    rpc_ctx: Option<ResolvedCogRpc>,
+    params: BboxGridGeomParams<'_>,
 ) -> Result<BboxGridGeom, TilerError> {
+    let BboxGridGeomParams {
+        crs,
+        ifd_idx,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        dlx,
+        dly,
+        target_rx,
+        target_ry,
+        poly_mask,
+        resample,
+        halo_out_px,
+        ortho,
+        rpc_ctx,
+    } = params;
     let ifd = &primary.index.ifds[ifd_idx];
     let dem: Option<Arc<PrefetchedDem>> = if rpc_ctx.is_some() {
         if let Some(ref dem_url) = ortho.dem_url {

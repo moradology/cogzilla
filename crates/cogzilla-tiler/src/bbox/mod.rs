@@ -32,7 +32,7 @@ use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
-use self::core::render_bbox_core_with_ortho;
+use self::core::{BboxRenderRequest, render_bbox_core_with_ortho};
 use self::render::BboxRenderOutput;
 
 /// Native pixel-space preview renderer taking [`RenderStyle`] directly.
@@ -263,21 +263,23 @@ pub(crate) async fn render_crs_bbox_style_with_ortho_and_path<S: CogBlockStore>(
     render_bbox_style_impl_with_ortho_and_path(
         engine,
         cogs,
-        bbox,
-        dst_crs,
-        false,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        ortho,
+        &BboxRenderRequest {
+            bbox,
+            dst_crs,
+            native_preview: false,
+            width,
+            height,
+            poly_mask,
+            style,
+            resample,
+            format,
+            nodata_override,
+            custom_lut,
+            color_formula,
+            return_mask,
+            unscale,
+            ortho,
+        },
     )
     .await
 }
@@ -324,43 +326,19 @@ pub async fn render_mercator_bbox_with_ortho<S: CogBlockStore>(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn render_bbox_stats_core<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    style: &RenderStyle,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    unscale: bool,
+    req: &BboxRenderRequest<'_>,
     description: &str,
     stats_opts: &StatsOptions,
-    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
+    let n_px = (req.width.clamp(1, 4096) as usize) * (req.height.clamp(1, 4096) as usize);
     match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
-        bbox,
-        &cogzilla_proj::CrsModel::Geographic,
-        native_preview,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        OutputFormat::RawF32,
-        nodata_override,
-        None,
-        None,
-        true,
-        unscale,
+        *req,
         Some((stats_opts, description)),
-        ortho,
     ))
     .await?
     {
@@ -396,21 +374,29 @@ pub async fn render_native_preview_stats_style<S: CogBlockStore>(
     description: &str,
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
+    let ortho = crate::ortho::OrthoOptions::default();
     render_bbox_stats_core(
         engine,
         cogs,
-        bbox,
-        true,
-        width,
-        height,
-        None,
-        style,
-        resample,
-        nodata_override,
-        unscale,
+        &BboxRenderRequest {
+            bbox,
+            dst_crs: &cogzilla_proj::CrsModel::Geographic,
+            native_preview: true,
+            width,
+            height,
+            poly_mask: None,
+            style,
+            resample,
+            format: OutputFormat::RawF32,
+            nodata_override,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: true,
+            unscale,
+            ortho: &ortho,
+        },
         description,
         stats_opts,
-        &crate::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -467,18 +453,25 @@ pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
     render_bbox_stats_core(
         engine,
         cogs,
-        bbox,
-        false,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        nodata_override,
-        unscale,
+        &BboxRenderRequest {
+            bbox,
+            dst_crs: &cogzilla_proj::CrsModel::Geographic,
+            native_preview: false,
+            width,
+            height,
+            poly_mask,
+            style,
+            resample,
+            format: OutputFormat::RawF32,
+            nodata_override,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: true,
+            unscale,
+            ortho,
+        },
         description,
         stats_opts,
-        ortho,
     )
     .await
 }
@@ -543,21 +536,23 @@ pub async fn render_bbox_style_impl_with_ortho<S: CogBlockStore>(
     Ok(render_bbox_style_impl_with_ortho_and_path(
         engine,
         cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        ortho,
+        &BboxRenderRequest {
+            bbox,
+            dst_crs,
+            native_preview,
+            width,
+            height,
+            poly_mask,
+            style,
+            resample,
+            format,
+            nodata_override,
+            custom_lut,
+            color_formula,
+            return_mask,
+            unscale,
+            ortho,
+        },
     )
     .await?
     .0)
@@ -606,74 +601,38 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn render_bbox_style_impl_with_ortho_and_path<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    style: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    req: &BboxRenderRequest<'_>,
 ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
         let bytes = Box::pin(
             self::mixed_grid::render_mixed_grid_bbox_with_ortho(
                 engine,
                 cogs,
-                bbox,
-                dst_crs,
-                native_preview,
-                width as usize,
-                height as usize,
-                poly_mask,
-                style,
-                resample,
-                format,
-                nodata_override,
-                custom_lut,
-                color_formula,
-                return_mask,
-                unscale,
+                req.bbox,
+                req.dst_crs,
+                req.native_preview,
+                req.width as usize,
+                req.height as usize,
+                req.poly_mask,
+                req.style,
+                req.resample,
+                req.format,
+                req.nodata_override,
+                req.custom_lut,
+                req.color_formula,
+                req.return_mask,
+                req.unscale,
                 None,
-                ortho,
+                req.ortho,
             ),
         )
         .await?;
         return Ok((bytes, crate::plan::RenderPath::FusedCpu));
     }
-    match Box::pin(render_bbox_core_with_ortho(
-        engine,
-        cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        None,
-        ortho,
-    ))
-    .await?
-    {
+    match Box::pin(render_bbox_core_with_ortho(engine, cogs, *req, None)).await? {
         BboxRenderOutput::Bytes(b, path) => Ok((b, path)),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }

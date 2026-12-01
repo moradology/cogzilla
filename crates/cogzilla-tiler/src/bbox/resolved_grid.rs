@@ -13,7 +13,7 @@ use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
 use crate::exact_f64::fetch_blocks_for_mask_mode;
-use super::geom::{build_bbox_grid_geom, select_ifd_for_bbox};
+use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox};
 use super::grid::validate_multi_cog_grid;
 
 #[derive(Debug)]
@@ -117,25 +117,28 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     if cogs.len() > 1 && validate_multi_cog_grid(cogs, ifd_idx).is_err() {
         return Ok(None);
     }
+    let ortho = crate::ortho::OrthoOptions::default();
     let geom = build_bbox_grid_geom(
         engine,
         primary,
-        &crs,
-        ifd_idx,
-        bbox,
-        dst_crs,
-        false,
-        w,
-        h,
-        dlx,
-        dly,
-        target_rx,
-        target_ry,
-        poly_mask,
-        resample,
-        0,
-        &crate::ortho::OrthoOptions::default(),
-        None,
+        BboxGridGeomParams {
+            crs: &crs,
+            ifd_idx,
+            bbox,
+            dst_crs,
+            native_preview: false,
+            w,
+            h,
+            dlx,
+            dly,
+            target_rx,
+            target_ry,
+            poly_mask,
+            resample,
+            halo_out_px: 0,
+            ortho: &ortho,
+            rpc_ctx: None,
+        },
     )
     .await?;
     let ifd = &primary.index.ifds[ifd_idx];

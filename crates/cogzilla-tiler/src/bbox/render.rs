@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
+use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
@@ -14,11 +14,12 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
+use super::core::BboxRenderRequest;
 use super::cpu_render::{render_cpu_raw_f32, render_cpu_rgba};
 use crate::exact_f64::fetch_blocks_for_mask_mode;
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
-use super::sampler::BboxSampler;
+use super::sampler::{BboxSampler, BboxSamplerParams};
 
 pub(super) enum BboxRenderOutput {
     Bytes(Bytes, crate::plan::RenderPath),
@@ -115,31 +116,46 @@ fn validate_and_collect_planar_bands(
     Ok(planar_bands)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct BboxResolvedRender {
+    pub w: usize,
+    pub h: usize,
+    pub crs: cogzilla_proj::CrsModel,
+    pub ifd_idx: usize,
+    pub dlx: f64,
+    pub dly: f64,
+    pub geom: BboxGridGeom,
+}
+
 pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    _poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    req: &BboxRenderRequest<'_>,
+    resolved: BboxResolvedRender,
     fused_stats: Option<(&StatsOptions, &str)>,
-    crs: cogzilla_proj::CrsModel,
-    ifd_idx: usize,
-    dlx: f64,
-    dly: f64,
-    geom: BboxGridGeom,
 ) -> Result<BboxRenderOutput, TilerError> {
+    let BboxRenderRequest {
+        bbox,
+        dst_crs,
+        native_preview,
+        style: bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        ..
+    } = *req;
+    let BboxResolvedRender {
+        w,
+        h,
+        crs,
+        ifd_idx,
+        dlx,
+        dly,
+        geom,
+    } = resolved;
     let BboxGridGeom {
         coord_map,
         footprint_sx,
@@ -312,7 +328,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let apply_source_unscale = unscale
             && (bands.needs_source_unscale(format)
                 || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
-        let sampler = BboxSampler::new(
+        let sampler = BboxSampler::new(BboxSamplerParams {
             w,
             h,
             ifd_width,
@@ -325,8 +341,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             grid_h,
             num_cogs,
             is_single_planar,
-            &planar_bands,
-            &band_scale_offsets,
+            planar_bands: &planar_bands,
+            band_scale_offsets: &band_scale_offsets,
             apply_source_unscale,
             nodata_override,
             resample,
@@ -337,9 +353,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             dlx,
             dly,
             ground_meters_scale,
-            &coord_map,
-            &cog_tiles,
-        );
+            coord_map: &coord_map,
+            cog_tiles: &cog_tiles,
+        });
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
 
         if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {

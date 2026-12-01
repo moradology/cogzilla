@@ -13,80 +13,66 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use crate::exact_f64::render_exact_f64_array_with_ortho;
-use super::geom::build_bbox_grid_geom;
+use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
-use super::render::{BboxRenderOutput, render_bbox_with_geom};
+use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
+
+/// Zero-overhead borrowed parameter bundle for internal bbox/preview renders.
+#[derive(Copy, Clone)]
+pub(crate) struct BboxRenderRequest<'a> {
+    pub bbox: [f64; 4],
+    pub dst_crs: &'a cogzilla_proj::CrsModel,
+    pub native_preview: bool,
+    pub width: u32,
+    pub height: u32,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub style: &'a RenderStyle,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub nodata_override: Option<f32>,
+    pub custom_lut: Option<&'a CustomColormap>,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+    pub unscale: bool,
+    pub ortho: &'a crate::ortho::OrthoOptions,
+}
 
 /// Render a single-COG or already-validated same-grid multi-COG bbox directly without
 /// dispatching to `stac::multi_asset` mixed-grid compositing.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    style: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    match Box::pin(render_bbox_core_with_ortho(
-        engine,
-        cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        width,
-        height,
-        poly_mask,
-        style,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        None,
-        ortho,
-    ))
-    .await?
-    {
+    match Box::pin(render_bbox_core_with_ortho(engine, cogs, *req, None)).await? {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    mut bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    mut req: BboxRenderRequest<'_>,
     fused_stats: Option<(&StatsOptions, &str)>,
-    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<BboxRenderOutput, TilerError> {
+    let BboxRenderRequest {
+        ref mut bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        style: bands,
+        resample,
+        ref mut format,
+        nodata_override,
+        custom_lut: _,
+        color_formula,
+        return_mask,
+        unscale,
+        ortho,
+    } = req;
     if cogs.is_empty() || cogs.len() > 16 {
         return Err(TilerError::BadRequest(format!(
             "render_bbox supports 1..=16 assets, got {}",
@@ -94,9 +80,9 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         )));
     }
     if !native_preview {
-        bbox = crate::geo::normalize_render_bbox(bbox, dst_crs)?;
+        *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
-    if !matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
+    if !matches!(*format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64) {
         match bands {
             RenderStyle::MultiBand { bands_1based } => {
                 return Err(TilerError::BadRequest(format!(
@@ -121,7 +107,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         && !unscale
         && color_formula.is_none()
         && matches!(resample, ResampleMode::Nearest | ResampleMode::Bilinear)
-        && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
+        && matches!(*format, OutputFormat::RawF64 | OutputFormat::NpyF64)
     {
         let bands_1based: Option<Vec<u16>> = match bands {
             RenderStyle::SingleBand { band_1based, .. } => Some(vec![*band_1based]),
@@ -135,7 +121,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 return render_exact_f64_array_with_ortho(
                     engine,
                     &cogs[0],
-                    bbox,
+                    *bbox,
                     dst_crs,
                     native_preview,
                     width,
@@ -147,7 +133,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     unscale,
                     kind,
                     return_mask,
-                    matches!(format, OutputFormat::RawF64),
+                    matches!(*format, OutputFormat::RawF64),
                     false,
                     ortho,
                 )
@@ -173,7 +159,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 let plane_bytes = render_exact_f64_array_with_ortho(
                     engine,
                     cog,
-                    bbox,
+                    *bbox,
                     dst_crs,
                     native_preview,
                     width,
@@ -198,7 +184,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     vals.resize(vals.len() + n_px, f64::NAN);
                 }
             }
-            if format == OutputFormat::RawF64 {
+            if *format == OutputFormat::RawF64 {
                 let mut out = BytesMut::with_capacity(vals.len() * 8);
                 for v in vals {
                     out.put_slice(&v.to_le_bytes());
@@ -223,11 +209,12 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
         }
     }
     // Never fall through to the RGBA path with `RawF64` / `NpyF64`.
-    let format = match format {
+    *format = match *format {
         OutputFormat::RawF64 => OutputFormat::RawF32,
         OutputFormat::NpyF64 => OutputFormat::Npy,
         other => other,
     };
+    let bbox = *bbox;
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
     let primary = &cogs[0];
@@ -258,47 +245,40 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     let geom = build_bbox_grid_geom(
         engine,
         primary,
-        &crs,
-        ifd_idx,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        dlx,
-        dly,
-        target_rx,
-        target_ry,
-        poly_mask,
-        resample,
-        bands.halo_out_px(),
-        ortho,
-        rpc_ctx,
+        BboxGridGeomParams {
+            crs: &crs,
+            ifd_idx,
+            bbox,
+            dst_crs,
+            native_preview,
+            w,
+            h,
+            dlx,
+            dly,
+            target_rx,
+            target_ry,
+            poly_mask,
+            resample,
+            halo_out_px: bands.halo_out_px(),
+            ortho,
+            rpc_ctx,
+        },
     )
     .await?;
     render_bbox_with_geom(
         engine,
         cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
+        &req,
+        BboxResolvedRender {
+            w,
+            h,
+            crs,
+            ifd_idx,
+            dlx,
+            dly,
+            geom,
+        },
         fused_stats,
-        crs,
-        ifd_idx,
-        dlx,
-        dly,
-        geom,
     )
     .await
 }

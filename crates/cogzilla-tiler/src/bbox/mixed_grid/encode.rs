@@ -88,7 +88,6 @@ fn put_expr_plane_bytes(
 
 /// Encode `OutputFormat::RawF32` or `OutputFormat::Npy` (using `wrap_raw_f32_as_npy_with_mask`
 /// to preserve the TiTiler mask plane when `return_mask` is true).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     bands: &RenderStyle,
@@ -294,20 +293,31 @@ fn paint_rgb_planes(
     }
 }
 
+pub(super) struct VisualEncodeParams<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub format: OutputFormat,
+    pub custom_lut: Option<&'a CustomColormap>,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+}
+
 /// Encode visual RGBA formats (`Png`, `Webp`, `Jpeg`, `RawRgba`), applying `MapAfterFormula`
 /// (`color_formula` before colormap) for single-band requests and `255.0 / (hi - lo)` scaling.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_visual_rgba<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     bands: &RenderStyle,
     ev: &EvaluatedPlanes<'_>,
-    w: usize,
-    h: usize,
-    format: OutputFormat,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
+    params: &VisualEncodeParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    let VisualEncodeParams {
+        w,
+        h,
+        format,
+        custom_lut,
+        color_formula,
+        return_mask,
+    } = *params;
     let npix = w * h;
     let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
         && matches!(
