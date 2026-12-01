@@ -258,8 +258,13 @@ def test_all_readers_point_and_statistics_consistency(tmp_path):
         pt_masked = reader.point(4.5, 9.5, nodata=expected_val)
         assert pt_masked["values"] == [None]
 
-        with pytest.raises(cogzilla.OutOfBoundsError):
-            reader.point(120.0, 60.0)
+        if isinstance(reader, cogzilla.MosaicReader):
+            # MosaicReader returns a masked/None sample when no catalog scene covers the point.
+            pt_oob = reader.point(120.0, 60.0)
+            assert pt_oob["values"] == [None]
+        else:
+            with pytest.raises(cogzilla.OutOfBoundsError):
+                reader.point(120.0, 60.0)
 
         stats = reader.statistics()
         assert len(stats) == 1
