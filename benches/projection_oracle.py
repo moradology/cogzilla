@@ -6,9 +6,9 @@ Writes a small tiled GeoTIFF in each CRS below (band 1 = column, band 2 = row),
 asks a running cogzilla-server for the pixel at lon/lat positions that PROJ says
 fall on known pixel centres, and reports how far off the answer is in metres.
 
-Each CRS must end up in one of two states: answered correctly, or refused with
-an error. A wrong answer served with a 200 is the failure this script exists
-to catch.
+Each CRS must end up in one of two states: answered correctly, or cleanly
+refused with a 4xx client error (excluding 404). A wrong answer served with a
+200, a misplaced raster (404), or any 5xx server error is a failure.
 
 Requires a release build: cargo build --release -p cogzilla-server
 
@@ -126,6 +126,29 @@ def write_case(path: Path, crs_def: str, lon: float, lat: float, res: float) -> 
     return crs
 
 
+def classify_case_result(
+    status: int | None,
+    worst: float,
+    misses: int,
+    px_m: float,
+    msg: str,
+) -> tuple[str, bool, str]:
+    """Classify a single CRS probe as (tag, failed, detail)."""
+    if status == 404:
+        # The CRS was accepted but the raster was placed somewhere else.
+        return "WRONG", True, f"raster misplaced: {msg}"
+    if status is None or status >= 500:
+        return "ERROR", True, f"{status} {msg}".strip()
+    if status != 200:
+        return "REFUSED", False, f"{status} {msg}".strip()
+    if misses or worst > 0.5:
+        detail = f"up to {worst * px_m:,.0f} m off" if worst > 0.5 else ""
+        if misses:
+            detail += f" {misses}/40 points returned no data"
+        return "WRONG", True, detail.strip()
+    return "ok", False, f"within one {px_m:g} m pixel"
+
+
 def main() -> int:
     keep = None
     if "--keep" in sys.argv:
@@ -149,6 +172,7 @@ def main() -> int:
 
     rng = np.random.default_rng(7)
     wrong = 0
+    server_errors = 0
     print(f"{'CRS':44s} {'result':9s} detail")
     try:
         for i, (label, crs_def, lon, lat, res) in enumerate(CASES):
@@ -180,24 +204,17 @@ def main() -> int:
                     continue
                 worst = max(worst, math.hypot(vals[0] - c, vals[1] - r))
             px_m = res * metres_per_unit
-            if status == 404:
-                # The CRS was accepted but the raster was placed somewhere else.
-                wrong += 1
-                print(f"{label:44s} {'WRONG':9s} raster misplaced: {msg}")
-            elif status != 200:
-                print(f"{label:44s} {'REFUSED':9s} {status} {msg}")
-            elif misses or worst > 0.5:
-                wrong += 1
-                detail = f"up to {worst * px_m:,.0f} m off" if worst > 0.5 else ""
-                if misses:
-                    detail += f" {misses}/40 points returned no data"
-                print(f"{label:44s} {'WRONG':9s} {detail.strip()}")
-            else:
-                print(f"{label:44s} {'ok':9s} within one {px_m:g} m pixel")
+            tag, failed, detail = classify_case_result(status, worst, misses, px_m, msg)
+            if failed:
+                if tag == "ERROR":
+                    server_errors += 1
+                else:
+                    wrong += 1
+            print(f"{label:44s} {tag:9s} {detail}")
     finally:
         srv.terminate()
-    print(f"\n{wrong} CRS(s) answered incorrectly with a 200.")
-    return 1 if wrong else 0
+    print(f"\n{wrong} CRS(s) answered incorrectly, {server_errors} returned 5xx.")
+    return 1 if (wrong or server_errors) else 0
 
 
 if __name__ == "__main__":

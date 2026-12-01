@@ -13230,6 +13230,13 @@ def main() -> int:
                     "gpu_diffs": gpu_diffs,
                     "failures": failures,
                 }, indent=2))
+            if total_checks == 0:
+                filter_note = f" for --only {args.only!r}" if args.only else ""
+                print(
+                    f"\nERROR: 0 checks matched{filter_note}; refusing to pass an empty run.",
+                    file=sys.stderr,
+                )
+                return 1
             print(f"\nSummary ({mode_str}): {total_checks - len(failures)}/{total_checks} passed, {len(failures)} failed" + (f", {len(gpu_diffs)} CPU-vs-GPU diffs" if args.check_cpu_vs_gpu else ""))
             return 1 if (failures or gpu_diffs) else 0
         finally:

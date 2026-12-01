@@ -9,6 +9,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -31,6 +32,16 @@ try:
     from rasterio.transform import from_bounds
 except ImportError:
     rasterio = None
+
+try:
+    import projection_oracle as poracle
+except ImportError:
+    poracle = None
+
+try:
+    import titiler_diff_oracle as toracle
+except ImportError:
+    toracle = None
 
 
 class OracleLibTests(unittest.TestCase):
@@ -156,6 +167,42 @@ class OracleLibTests(unittest.TestCase):
         b = json.dumps({"x": 1, "lastused": "t2"}).encode()
         ok, _ = olib.compare_response("application/json", a, b)
         self.assertTrue(ok)
+
+    @unittest.skipIf(toracle is None, "titiler_diff_oracle dependencies not installed")
+    def test_titiler_resolve_families_fails_when_explicit_mosaic_missing(self):
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            # Explicitly passing the default family list (e.g. CI --families cog,stac,mosaicjson)
+            # must fail rather than silently skipping mosaicjson (#950).
+            with self.assertRaises(SystemExit) as ctx_all:
+                toracle.resolve_families("cog,stac,mosaicjson")
+            self.assertIn("titiler.mosaic", str(ctx_all.exception))
+
+            with self.assertRaises(SystemExit) as ctx_one:
+                toracle.resolve_families("mosaicjson")
+            self.assertIn("titiler.mosaic", str(ctx_one.exception))
+
+            # Omitting --families (None) still allows skipping optional mosaicjson locally.
+            active = toracle.resolve_families(None)
+            self.assertEqual(active, {"cog", "stac"})
+
+    @unittest.skipIf(poracle is None, "projection_oracle dependencies not installed")
+    def test_projection_oracle_5xx_is_failure_not_refused(self):
+        for code in (500, 502, 503, None):
+            tag, failed, _ = poracle.classify_case_result(code, 0.0, 0, 10.0, "internal error")
+            self.assertEqual(tag, "ERROR")
+            self.assertTrue(failed)
+
+        tag_404, failed_404, _ = poracle.classify_case_result(404, 0.0, 0, 10.0, "outside bounds")
+        self.assertEqual(tag_404, "WRONG")
+        self.assertTrue(failed_404)
+
+        tag_422, failed_422, _ = poracle.classify_case_result(422, 0.0, 0, 10.0, "unsupported CRS")
+        self.assertEqual(tag_422, "REFUSED")
+        self.assertFalse(failed_422)
+
+        tag_ok, failed_ok, _ = poracle.classify_case_result(200, 0.1, 0, 10.0, "")
+        self.assertEqual(tag_ok, "ok")
+        self.assertFalse(failed_ok)
 
 
 if __name__ == "__main__":
