@@ -13,105 +13,29 @@ pub fn decompress_lz4_block(
     max_out: usize,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    let mut i = 0usize;
-    let start_len = out.len();
-    let limit = start_len.saturating_add(max_out);
-    while i < src.len() {
-        let token = src[i];
-        i += 1;
+    if src.is_empty() {
+        return Ok(());
+    }
 
-        // Literal length
-        let mut lit_len = (token >> 4) as usize;
-        if lit_len == 15 {
-            loop {
-                if i >= src.len() {
-                    return Err(ZarrError::Codec {
-                        codec: "lz4".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "truncated literal length extension".into(),
-                    });
-                }
-                let b = src[i] as usize;
-                i += 1;
-                lit_len = lit_len.saturating_add(b);
-                if b != 255 {
-                    break;
-                }
-            }
+    let codec_error = |detail| ZarrError::Codec {
+        codec: "lz4".into(),
+        chunk_key: chunk_key.into(),
+        detail,
+    };
+    let start = out.len();
+    out.try_reserve_exact(max_out)
+        .map_err(|error| codec_error(error.to_string()))?;
+    out.resize(start + max_out, 0);
+    match lz4_flex::block::decompress_into(src, &mut out[start..]) {
+        Ok(written) => {
+            out.truncate(start + written);
+            Ok(())
         }
-        if i + lit_len > src.len() {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated literal run".into(),
-            });
-        }
-        if out.len() + lit_len > limit {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "lz4 output exceeds declared bound".into(),
-            });
-        }
-        out.extend_from_slice(&src[i..i + lit_len]);
-        i += lit_len;
-
-        // End of block (last sequence has no match)
-        if i >= src.len() {
-            break;
-        }
-
-        // Match offset (2 bytes little-endian)
-        if i + 2 > src.len() {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated match offset".into(),
-            });
-        }
-        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
-        i += 2;
-        if offset == 0 || offset > out.len() - start_len {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: format!("invalid lz4 match offset {offset}"),
-            });
-        }
-
-        // Match length
-        let mut match_len = ((token & 0x0F) as usize) + 4;
-        if (token & 0x0F) == 15 {
-            loop {
-                if i >= src.len() {
-                    return Err(ZarrError::Codec {
-                        codec: "lz4".into(),
-                        chunk_key: chunk_key.into(),
-                        detail: "truncated match length extension".into(),
-                    });
-                }
-                let b = src[i] as usize;
-                i += 1;
-                match_len = match_len.saturating_add(b);
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        if out.len() + match_len > limit {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "lz4 match exceeds declared bound".into(),
-            });
-        }
-        // Byte-by-byte copy handles overlapping matches (offset < match_len) safely.
-        for _ in 0..match_len {
-            let b = out[out.len() - offset];
-            out.push(b);
+        Err(error) => {
+            out.truncate(start);
+            Err(codec_error(error.to_string()))
         }
     }
-    Ok(())
 }
 
 /// Byte-unshuffle (inverse of `numcodecs.Shuffle` and Blosc byte-shuffle).
