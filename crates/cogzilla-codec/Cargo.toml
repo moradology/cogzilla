@@ -9,22 +9,30 @@ homepage.workspace = true
 description = "Raster tile decompression and image encoding codecs (Deflate, LZW, Zstd, JPEG, WebP, JXL, LERC, PNG, predictors)"
 
 [features]
-default = ["c-codecs"]
+default = ["all-pure", "c-codecs"]
+all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]
 c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
+deflate = ["dep:flate2"]
+zstd = ["dep:ruzstd"]
+brotli = ["dep:brotli"]
+jpeg = ["dep:zune-jpeg"]
+webp = ["dep:image-webp"]
+jxl = ["dep:jxl-oxide", "dep:jxl-render"]
+lerc = ["dep:lerc-core", "dep:lerc-reader"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 crc32fast.workspace = true
 thiserror.workspace = true
-brotli.workspace = true
-zune-jpeg.workspace = true
-lerc-core.workspace = true
-lerc-reader.workspace = true
-jxl-oxide.workspace = true
-jxl-render.workspace = true
-flate2.workspace = true
-ruzstd.workspace = true
-image-webp.workspace = true
+brotli = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
+lerc-core = { workspace = true, optional = true }
+lerc-reader = { workspace = true, optional = true }
+jxl-oxide = { workspace = true, optional = true }
+jxl-render = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libdeflater = { workspace = true, optional = true }
