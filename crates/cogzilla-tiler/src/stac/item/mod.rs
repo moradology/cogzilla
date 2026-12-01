@@ -481,29 +481,28 @@ pub const MAX_STAC_CACHE_ENTRIES: usize = 1024;
 /// validators atomically, and inserts at capacity evict only the least-recently-used entry.
 pub type BoundedStacCache = crate::context::BoundedValidatedCache<StacItem, MAX_STAC_CACHE_ENTRIES>;
 
-/// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.
-pub async fn load_stac_item<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
+/// Load (or hit `cache` for) a STAC Item JSON via `ByteStore::get_bytes_capped`, revalidating
+/// local files on `stat` change and remote items after the 60 s catalog TTL on non-WASM targets.
+pub async fn load_stac_item_with_cache<S: cogzilla_io::ByteStore>(
+    cache: &BoundedStacCache,
+    store: &S,
     uri: &str,
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((hit, validator)) = ctx.catalog_caches.stac_cache.get_with_validator(uri) {
+    if let Some((hit, validator)) = cache.get_with_validator(uri) {
         if validator.is_some_and(|v| v.is_fresh(uri)) {
             return Ok(hit);
         }
-        ctx.catalog_caches.stac_cache.remove(uri);
+        cache.remove(uri);
     }
     #[cfg(target_arch = "wasm32")]
-    if let Some(hit) = ctx.catalog_caches.stac_cache.get(uri) {
+    if let Some(hit) = cache.get(uri) {
         return Ok(hit);
     }
     #[cfg(not(target_arch = "wasm32"))]
     let pre_stamp = crate::context::local_file_stamp(uri);
-    let raw_bytes = ctx
-        .store
-        .get_bytes_capped(uri, MAX_STAC_JSON_BYTES)
-        .await?;
+    let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
     let item = stac_item_from_json(&val, uri);
@@ -512,15 +511,19 @@ pub async fn load_stac_item<S: CogBlockStore>(
     #[cfg(not(target_arch = "wasm32"))]
     {
         let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
-        ctx.catalog_caches
-            .stac_cache
-            .insert_with_validator(uri.to_string(), Arc::clone(&item), validator);
+        cache.insert_with_validator(uri.to_string(), Arc::clone(&item), validator);
     }
     #[cfg(target_arch = "wasm32")]
-    ctx.catalog_caches
-        .stac_cache
-        .insert(uri.to_string(), Arc::clone(&item));
+    cache.insert(uri.to_string(), Arc::clone(&item));
     Ok(item)
+}
+
+/// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.
+pub async fn load_stac_item<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    uri: &str,
+) -> Result<Arc<StacItem>, TilerError> {
+    load_stac_item_with_cache(&ctx.catalog_caches.stac_cache, &ctx.store, uri).await
 }
 
 /// Concurrently load `1..=4` STAC items in deterministic epoch order (`t1..=tN`).
