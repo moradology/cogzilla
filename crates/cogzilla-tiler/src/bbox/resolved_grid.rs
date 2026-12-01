@@ -94,20 +94,33 @@ impl ResolvedCogGrid {
     }
 }
 
+/// Parameters for [`resolve_cog_grid_for_bbox`].
+#[derive(Debug, Clone, Copy)]
+pub struct ResolveCogGridRequest<'a> {
+    /// Target bounding box in `dst_crs`.
+    pub bbox: [f64; 4],
+    /// Destination coordinate reference system.
+    pub dst_crs: &'a cogzilla_proj::CrsModel,
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Optional polygon mask in `dst_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Whether to preserve an alpha mask.
+    pub return_mask: bool,
+}
+
 /// Resolve coordinate grid + overview IFD + tile blocks for 1 COG (multi-band) or N aligned COGs.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     src_bands_1based: &[u16],
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    resample: ResampleMode,
-    return_mask: bool,
+    req: &ResolveCogGridRequest<'_>,
 ) -> Result<Option<ResolvedCogGrid>, TilerError> {
+    let ResolveCogGridRequest { bbox, dst_crs, w, h, poly_mask, resample, return_mask } = *req;
     if cogs.is_empty() {
         return Ok(None);
     }

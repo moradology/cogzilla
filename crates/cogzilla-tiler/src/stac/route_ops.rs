@@ -202,8 +202,16 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
         .and_then(|d| d.crs_model().ok())
         .unwrap_or(CrsModel::Epsg3857);
     if !check_epochs_intersect_tile_native(
-        tiler, assets, slot_epochs, referenced_epochs, footprint_mode, tms, coord, buffer,
-        tile_size, &tile_crs_chk, tile_bbox_chk, ortho,
+        tiler,
+        assets,
+        slot_epochs,
+        referenced_epochs,
+        footprint_mode,
+        &crate::stac::server_ops::StacTileCheck {
+            dst_crs: &tile_crs_chk,
+            tile_bbox: tile_bbox_chk,
+            ortho,
+        },
     )? {
         let b = assets[0]
             .wgs84_bounds_with_ortho(tiler, ortho)
@@ -250,15 +258,49 @@ pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore + crate::stac:
 ) -> Result<Value, TilerError> {
     if let Some(bands) = dem_bands {
         return eval_post_dem_polygon_stats_native(
-            tiler, assets, cogs_opt, dem_slots, bands, alg_name, &mask, poly_bbox, max_size,
-            width, height, resample, nodata.map(|v| v as f32), unscale, stats_opts, ortho,
+            tiler,
+            assets,
+            &crate::stac::server_ops::PostDemPolygonStatsParams {
+                cogs_opt,
+                dem_slots,
+                bands,
+                alg_name,
+                mask: &mask,
+                poly_bbox,
+                max_size,
+                width,
+                height,
+                resample,
+                nodata: nodata.map(|v| v as f32),
+                unscale,
+                stats_opts,
+                ortho,
+            },
         )
         .await;
     }
     if let Some(compiled) = expr_progs {
         return eval_post_expr_polygon_stats_native(
-            tiler, assets, cogs_opt, post_slots, compiled, &mask, poly_bbox, dst_crs, coord_crs,
-            max_size, width, height, resample, nodata.map(|v| v as f32), unscale, stats_opts, ortho, apply_unscale,
+            tiler,
+            assets,
+            compiled,
+            &crate::stac::server_ops::PostExprPolygonStatsParams {
+                cogs_opt,
+                slots: post_slots,
+                mask: &mask,
+                poly_bbox,
+                dst_crs,
+                coord_crs,
+                max_size,
+                width,
+                height,
+                resample,
+                nodata: nodata.map(|v| v as f32),
+                unscale,
+                stats_opts,
+                ortho,
+            },
+            apply_unscale,
         )
         .await;
     }

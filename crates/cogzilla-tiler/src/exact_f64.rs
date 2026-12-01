@@ -171,6 +171,17 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
             None
         };
         let lon_domain = crs.lon_domain(&ifd.pixel_to_crs, ifd.width);
+        let uv_ctx = crate::geo::DstToIfdUvContext {
+            dst_crs,
+            src_crs: &crs,
+            lon_domain,
+            crs_to_pixel: &ifd.crs_to_pixel,
+            gcp_poly: ifd.gcp_poly.as_deref(),
+            rpc_ctx: rpc_ctx.as_ref(),
+            dem: dem.as_ref(),
+            rpc_scale_x,
+            rpc_scale_y,
+        };
         for py in 0..h {
             let y = bbox[3] - (py as f64 + 0.5) * dly;
             for px in 0..w {
@@ -178,19 +189,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     continue;
                 }
                 let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (u, v) = crate::geo::project_dst_to_ifd_uv(
-                    dst_crs,
-                    &crs,
-                    lon_domain,
-                    &ifd.crs_to_pixel,
-                    ifd.gcp_poly.as_deref(),
-                    rpc_ctx.as_ref(),
-                    dem.as_ref(),
-                    rpc_scale_x,
-                    rpc_scale_y,
-                    x,
-                    y,
-                );
+                let (u, v) = crate::geo::project_dst_to_ifd_uv(&uv_ctx, x, y);
                 if u.is_finite() && v.is_finite() {
                     us[py * w + px] = u;
                     vs[py * w + px] = v;

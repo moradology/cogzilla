@@ -286,7 +286,19 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), TilerError> {
     let values = sample_cog_scalar_grid_with_ortho(
-        tiler, cogs, dst_bbox, dst_crs, out_w, out_h, bands, resample, nodata, unscale, ortho,
+        tiler,
+        cogs,
+        &crate::vector::CogScalarGridRequest {
+            render_bbox: dst_bbox,
+            grid_crs: dst_crs,
+            width: out_w,
+            height: out_h,
+            bands,
+            resample,
+            nodata_override: nodata,
+            unscale,
+            ortho,
+        },
     )
     .await?;
     encode_pixel_center_contours(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
@@ -328,15 +340,17 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
     let values = sample_cog_scalar_grid_with_ortho(
         tiler,
         cogs,
-        plan.render_bbox,
-        tms_crs,
-        plan.sample_w,
-        plan.sample_h,
-        bands,
-        plan.resample,
-        nodata,
-        unscale,
-        ortho,
+        &crate::vector::CogScalarGridRequest {
+            render_bbox: plan.render_bbox,
+            grid_crs: tms_crs,
+            width: plan.sample_w,
+            height: plan.sample_h,
+            bands,
+            resample: plan.resample,
+            nodata_override: nodata,
+            unscale,
+            ortho,
+        },
     )
     .await?;
     encode_vector_tile_bytes(plan, values, tms_crs, dst_crs, fmt)

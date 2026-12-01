@@ -760,41 +760,46 @@ pub(crate) fn dst_to_src_crs(
     (lon_domain.wrap_lon_into_domain(sx), sy)
 }
 
+/// Context for [`project_dst_to_ifd_uv`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DstToIfdUvContext<'a> {
+    pub(crate) dst_crs: &'a CrsModel,
+    pub(crate) src_crs: &'a CrsModel,
+    pub(crate) lon_domain: cogzilla_proj::LonDomain,
+    pub(crate) crs_to_pixel: &'a cogzilla_raster::Affine2D,
+    pub(crate) gcp_poly: Option<&'a cogzilla_tiff::GcpPoly>,
+    pub(crate) rpc_ctx: Option<&'a crate::ortho::ResolvedCogRpc>,
+    pub(crate) dem: Option<&'a crate::ortho::PrefetchedDem>,
+    pub(crate) rpc_scale_x: f64,
+    pub(crate) rpc_scale_y: f64,
+}
+
 /// Project a destination CRS coordinate `(x_coord, y_coord)` to continuous IFD pixel coordinates `(u, v)`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn project_dst_to_ifd_uv(
-    dst_crs: &CrsModel,
-    src_crs: &CrsModel,
-    lon_domain: cogzilla_proj::LonDomain,
-    crs_to_pixel: &cogzilla_raster::Affine2D,
-    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
-    rpc_ctx: Option<&crate::ortho::ResolvedCogRpc>,
-    dem: Option<&crate::ortho::PrefetchedDem>,
-    rpc_scale_x: f64,
-    rpc_scale_y: f64,
+    ctx: &DstToIfdUvContext<'_>,
     x_coord: f64,
     y_coord: f64,
 ) -> (f64, f64) {
     use cogzilla_proj::ElevationSampler;
 
-    if let Some(resolved) = rpc_ctx {
-        let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(dst_crs, x_coord, y_coord);
+    if let Some(resolved) = ctx.rpc_ctx {
+        let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(ctx.dst_crs, x_coord, y_coord);
         if !lon.is_finite() || !lat.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        let elev = match dem {
+        let elev = match ctx.dem {
             Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
             None => resolved.base_height,
         };
         return resolved
             .model
-            .forward_to_ifd_uv(lon, lat, elev, rpc_scale_x, rpc_scale_y);
+            .forward_to_ifd_uv(lon, lat, elev, ctx.rpc_scale_x, ctx.rpc_scale_y);
     }
-    let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, x_coord, y_coord);
+    let (sx, sy) = dst_to_src_crs(ctx.dst_crs, ctx.src_crs, ctx.lon_domain, x_coord, y_coord);
     if sx.is_finite() && sy.is_finite() {
-        let (col, row) = match gcp_poly {
+        let (col, row) = match ctx.gcp_poly {
             Some(poly) => cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy),
-            None => crs_to_pixel.forward(sx, sy),
+            None => ctx.crs_to_pixel.forward(sx, sy),
         };
         (col - 0.5, row - 0.5)
     } else {

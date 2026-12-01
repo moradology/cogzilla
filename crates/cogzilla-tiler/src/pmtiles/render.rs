@@ -14,9 +14,13 @@ use cogzilla_raster::SampleType;
 use futures_util::future::join_all;
 
 use super::cache::OpenedPmTiles;
-use super::dispatch::{dispatch_raster_n, dispatch_terrain_n, render_alpha_plane_n};
+use super::dispatch::{
+    PmTilesGridLayout, RasterDispatchParams, TerrainDispatchParams, dispatch_raster_n,
+    dispatch_terrain_n, render_alpha_plane_n,
+};
 use super::general::{
-    PmTilesGeneralOpts, render_pmtiles_general_raster, render_pmtiles_general_terrain,
+    PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
+    render_pmtiles_general_raster, render_pmtiles_general_terrain,
 };
 use super::io::{fetch_and_decode_elevation, fetch_and_decode_raster};
 use super::{
@@ -40,15 +44,19 @@ struct PmTilesGrid<T> {
     items: Vec<Option<Arc<T>>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid>(
-    center: Arc<T>,
+#[derive(Debug, Clone, Copy)]
+struct PmTilesGridCenter {
     center_w: u32,
     center_h: u32,
     x: u32,
     y: u32,
     n_tiles: u32,
     needs_neighbors: bool,
+}
+
+async fn assemble_pmtiles_grid<T, Fut, Fetch, Valid>(
+    center: Arc<T>,
+    meta: PmTilesGridCenter,
     params: &PmTilesRenderParams<'_>,
     mut fetch_neighbor: Fetch,
     is_valid_neighbor: Valid,
@@ -58,6 +66,7 @@ where
     Fut: std::future::Future<Output = Result<Option<Arc<T>>, TilerError>>,
     Valid: Fn(&T, u32) -> bool,
 {
+    let PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors } = meta;
     let tile_px = center_w.max(1);
     if center_h != tile_px {
         return Err(TilerError::BadRequest(format!(
@@ -211,12 +220,7 @@ where
             items: grid_bands,
         } = assemble_pmtiles_grid(
             center_band,
-            center_w,
-            center_h,
-            x,
-            y,
-            n_tiles,
-            needs_neighbors,
+            PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors },
             params,
             |nx, ny| {
                 let arch = Arc::clone(archive);
@@ -284,60 +288,46 @@ where
             || (out_dim != 256 && out_dim != 512);
 
         let raw_bytes = if !needs_post_rgba && (out_dim == 256 || out_dim == 512) {
+            let terrain_params = TerrainDispatchParams {
+                src: &src,
+                bands: &bands,
+                layout: PmTilesGridLayout {
+                    tile_px,
+                    tile_size,
+                    buffer: params.buffer,
+                    ox: gx_center * tile_px,
+                    oy: gy_center * tile_px,
+                    grid_w,
+                    grid_h,
+                },
+                pixel_size_m,
+                resample: params.resample,
+                format: eff_fmt,
+            };
             if out_dim == 256 {
-                dispatch_terrain_n::<256>(
-                    gpu,
-                    stats,
-                    cpu_render_sem,
-                    &src,
-                    &bands,
-                    tile_px,
-                    tile_size,
-                    params.buffer,
-                    gx_center * tile_px,
-                    gy_center * tile_px,
-                    grid_w,
-                    grid_h,
-                    pixel_size_m,
-                    params.resample,
-                    eff_fmt,
-                )
-                .await?
+                dispatch_terrain_n::<256>(gpu, stats, cpu_render_sem, &terrain_params).await?
             } else {
-                dispatch_terrain_n::<512>(
-                    gpu,
-                    stats,
-                    cpu_render_sem,
-                    &src,
-                    &bands,
-                    tile_px,
-                    tile_size,
-                    params.buffer,
-                    gx_center * tile_px,
-                    gy_center * tile_px,
-                    grid_w,
-                    grid_h,
-                    pixel_size_m,
-                    params.resample,
-                    eff_fmt,
-                )
-                .await?
+                dispatch_terrain_n::<512>(gpu, stats, cpu_render_sem, &terrain_params).await?
             }
         } else {
             render_pmtiles_general_terrain(
                 &src,
                 &bands,
-                tile_px,
-                tile_size,
-                out_dim,
-                params.buffer,
-                gx_center * tile_px,
-                gy_center * tile_px,
+                PmTilesGeneralLayout {
+                    tile_px,
+                    tile_size,
+                    out_dim,
+                    buffer: params.buffer,
+                    ox: gx_center * tile_px,
+                    oy: gy_center * tile_px,
+                },
                 pixel_size_m,
-                general_opts,
-                eff_fmt,
-                params.color_formula,
-                params.custom_cmap,
+                PmTilesGeneralOutput {
+                    opts: general_opts,
+                    format: eff_fmt,
+                    color_formula: params.color_formula,
+                    custom_cmap: params.custom_cmap,
+                },
             )?
         };
 
@@ -374,12 +364,7 @@ where
         items: grid_tiles,
     } = assemble_pmtiles_grid(
         center_tile,
-        center_w,
-        center_h,
-        x,
-        y,
-        n_tiles,
-        needs_neighbors,
+        PmTilesGridCenter { center_w, center_h, x, y, n_tiles, needs_neighbors },
         params,
         |nx, ny| {
             let arch = Arc::clone(archive);
@@ -435,42 +420,28 @@ where
         } else {
             eff_fmt
         };
+        let layout = PmTilesGridLayout {
+            tile_px,
+            tile_size,
+            buffer: params.buffer,
+            ox: gx_center * tile_px,
+            oy: gy_center * tile_px,
+            grid_w,
+            grid_h,
+        };
+        let raster_params = RasterDispatchParams {
+            grid_tiles: &grid_tiles,
+            n_channels,
+            bands: &bands,
+            layout,
+            resample: params.resample,
+            nodata_override: params.nodata,
+            format: target_fmt,
+        };
         let rendered = if out_dim == 256 {
-            dispatch_raster_n::<256>(
-                cpu_render_sem,
-                &grid_tiles,
-                n_channels,
-                &bands,
-                tile_px,
-                tile_size,
-                params.buffer,
-                gx_center * tile_px,
-                gy_center * tile_px,
-                grid_w,
-                grid_h,
-                params.resample,
-                params.nodata,
-                target_fmt,
-            )
-            .await?
+            dispatch_raster_n::<256>(cpu_render_sem, &raster_params).await?
         } else {
-            dispatch_raster_n::<512>(
-                cpu_render_sem,
-                &grid_tiles,
-                n_channels,
-                &bands,
-                tile_px,
-                tile_size,
-                params.buffer,
-                gx_center * tile_px,
-                gy_center * tile_px,
-                grid_w,
-                grid_h,
-                params.resample,
-                params.nodata,
-                target_fmt,
-            )
-            .await?
+            dispatch_raster_n::<512>(cpu_render_sem, &raster_params).await?
         };
         if needs_post_rgba {
             let mut rgba = rendered.to_vec();
@@ -478,29 +449,9 @@ where
                 && let Some(ref a_src) = alpha_src
             {
                 let a_plane = if out_dim == 256 {
-                    render_alpha_plane_n::<256>(
-                        a_src,
-                        tile_px,
-                        tile_size,
-                        params.buffer,
-                        gx_center * tile_px,
-                        gy_center * tile_px,
-                        grid_w,
-                        grid_h,
-                        params.resample,
-                    )
+                    render_alpha_plane_n::<256>(a_src, layout, params.resample)
                 } else {
-                    render_alpha_plane_n::<512>(
-                        a_src,
-                        tile_px,
-                        tile_size,
-                        params.buffer,
-                        gx_center * tile_px,
-                        gy_center * tile_px,
-                        grid_w,
-                        grid_h,
-                        params.resample,
-                    )
+                    render_alpha_plane_n::<512>(a_src, layout, params.resample)
                 };
                 let alpha_f32: Vec<f32> = a_plane
                     .chunks_exact(4)
@@ -523,23 +474,29 @@ where
         }
     } else {
         render_pmtiles_general_raster(
-            &grid_tiles,
-            grid_w,
-            grid_h,
-            n_channels,
-            alpha_src.as_ref(),
-            continuous_alpha,
+            &PmTilesRasterGrid {
+                grid_tiles: &grid_tiles,
+                grid_w,
+                grid_h,
+                n_channels,
+                alpha_src: alpha_src.as_ref(),
+                continuous_alpha,
+            },
             &bands,
-            tile_px,
-            tile_size,
-            out_dim,
-            params.buffer,
-            gx_center * tile_px,
-            gy_center * tile_px,
-            general_opts,
-            eff_fmt,
-            params.color_formula,
-            params.custom_cmap,
+            PmTilesGeneralLayout {
+                tile_px,
+                tile_size,
+                out_dim,
+                buffer: params.buffer,
+                ox: gx_center * tile_px,
+                oy: gy_center * tile_px,
+            },
+            PmTilesGeneralOutput {
+                opts: general_opts,
+                format: eff_fmt,
+                color_formula: params.color_formula,
+                custom_cmap: params.custom_cmap,
+            },
         )?
     };
 

@@ -33,7 +33,8 @@ pub use self::cache::{
     is_cached_archive_fresh,
 };
 pub use self::general::{
-    PmTilesGeneralOpts, render_pmtiles_general_raster, render_pmtiles_general_terrain,
+    PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
+    render_pmtiles_general_raster, render_pmtiles_general_terrain,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::io::{
@@ -42,7 +43,10 @@ pub use self::io::{
     lookup_tile_byte_range, open_pmtiles, sample_pmtiles_point_elevation,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use self::dispatch::{dispatch_raster_n, dispatch_terrain_n};
+pub use self::dispatch::{
+    PmTilesGridLayout, RasterDispatchParams, TerrainDispatchParams, dispatch_raster_n,
+    dispatch_terrain_n,
+};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::render::{PmTilesRenderParams, PmTilesRenderedTile, render_pmtiles_decoded};
 

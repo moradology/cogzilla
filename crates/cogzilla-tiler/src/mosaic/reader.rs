@@ -815,30 +815,32 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 render_mixed_grid_bbox_with_ortho(
                     &self.ctx,
                     &cogs,
-                    target_geobox.bounds(),
-                    &target_geobox.crs,
-                    false,
-                    w,
-                    h,
-                    None,
-                    &scene_style,
-                    plan.resample,
-                    scene_fmt,
-                    plan.nodata_override,
-                    if is_f32_out {
-                        None
-                    } else {
-                        plan.custom_colormap.as_ref()
+                    &crate::bbox::BboxRenderRequest {
+                        bbox: target_geobox.bounds(),
+                        dst_crs: &target_geobox.crs,
+                        native_preview: false,
+                        width: w as u32,
+                        height: h as u32,
+                        poly_mask: None,
+                        style: &scene_style,
+                        resample: plan.resample,
+                        format: scene_fmt,
+                        nodata_override: plan.nodata_override,
+                        custom_lut: if is_f32_out {
+                            None
+                        } else {
+                            plan.custom_colormap.as_ref()
+                        },
+                        color_formula: if is_f32_out {
+                            None
+                        } else {
+                            plan.color_formula.as_ref()
+                        },
+                        return_mask: true,
+                        unscale: plan.unscale,
+                        ortho: &plan.ortho,
                     },
-                    if is_f32_out {
-                        None
-                    } else {
-                        plan.color_formula.as_ref()
-                    },
-                    true,
-                    plan.unscale,
                     None,
-                    &plan.ortho,
                 )
                 .await
             };
@@ -1060,15 +1062,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
                 return encode_vector_grid(
                     grid_vals,
-                    &target_geobox,
-                    geobox.bounds(),
-                    sample_geobox.width,
-                    sample_geobox.height,
-                    mode,
-                    &spec,
-                    mvt_buffer,
-                    corner_lattice,
-                    &plan.format,
+                    &crate::cog_reader::EncodeVectorGridParams {
+                        target_geobox: &target_geobox,
+                        clip_bbox: geobox.bounds(),
+                        grid_w: sample_geobox.width,
+                        grid_h: sample_geobox.height,
+                        mode,
+                        spec: &spec,
+                        mvt_buffer,
+                        corner_lattice,
+                        format: &plan.format,
+                    },
                 );
             }
 

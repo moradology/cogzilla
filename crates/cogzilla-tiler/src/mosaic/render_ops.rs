@@ -318,25 +318,28 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     } = *p;
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
+        let default_ortho = OrthoOptions::default();
         return render_multi_asset_bbox_with_ortho(
             tiler,
             cogs,
             &slot_bands,
-            bbox,
-            dst_crs,
-            false,
-            out_w,
-            out_h,
-            poly_mask,
-            bands,
-            resample,
-            fmt,
-            nodata,
-            custom_lut,
-            cf,
-            return_mask,
-            unscale,
-            &OrthoOptions::default(),
+            &crate::bbox::BboxRenderRequest {
+                bbox,
+                dst_crs,
+                native_preview: false,
+                width: out_w,
+                height: out_h,
+                poly_mask,
+                style: bands,
+                resample,
+                format: fmt,
+                nodata_override: nodata,
+                custom_lut,
+                color_formula: cf,
+                return_mask,
+                unscale,
+                ortho: &default_ortho,
+            },
         )
         .await;
     }

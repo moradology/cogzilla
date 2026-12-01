@@ -17,23 +17,38 @@ use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
 use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
 
-/// Zero-overhead borrowed parameter bundle for internal bbox/preview renders.
-#[derive(Copy, Clone)]
-pub(crate) struct BboxRenderRequest<'a> {
+/// Zero-overhead borrowed parameter bundle for bbox/preview renders.
+#[derive(Debug, Copy, Clone)]
+pub struct BboxRenderRequest<'a> {
+    /// Target bounding box in `dst_crs` (or WGS84 when `native_preview` is `true`).
     pub bbox: [f64; 4],
+    /// Destination coordinate reference system.
     pub dst_crs: &'a cogzilla_proj::CrsModel,
+    /// When `true`, render directly in native pixel space without CRS reprojection.
     pub native_preview: bool,
+    /// Output width in pixels.
     pub width: u32,
+    /// Output height in pixels.
     pub height: u32,
+    /// Optional polygon/line/point mask in `dst_crs`.
     pub poly_mask: Option<&'a PolygonMask>,
+    /// Band/expression/algorithm rendering style.
     pub style: &'a RenderStyle,
+    /// Resampling kernel.
     pub resample: ResampleMode,
+    /// Encoded output format.
     pub format: OutputFormat,
+    /// Optional nodata override.
     pub nodata_override: Option<f32>,
+    /// Optional custom colormap lookup table.
     pub custom_lut: Option<&'a CustomColormap>,
+    /// Optional color formula applied to RGBA output.
     pub color_formula: Option<&'a ColorFormula>,
+    /// Whether to preserve an alpha channel in encoded raster output.
     pub return_mask: bool,
+    /// Whether to apply band scale/offset unscaling.
     pub unscale: bool,
+    /// Orthorectification options (RPC00B height / DEM).
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 

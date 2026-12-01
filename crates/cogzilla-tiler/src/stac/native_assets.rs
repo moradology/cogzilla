@@ -276,16 +276,21 @@ struct NativeOpenSlot {
 }
 
 #[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
-async fn open_native_slots_with_zarr<S: CogBlockStore, F, Fut>(
-    store: &Arc<S>,
-    slots: Vec<NativeOpenSlot>,
-    top_variable: Option<&str>,
-    top_group: Option<&str>,
-    top_sel: &[String],
+#[derive(Debug, Clone, Copy)]
+struct NativeZarrOpenOpts<'a> {
+    top_variable: Option<&'a str>,
+    top_group: Option<&'a str>,
+    top_sel: &'a [String],
     decode_times: bool,
     nodata: Option<f64>,
     require_pinned: bool,
+}
+
+#[cfg(feature = "zarr")]
+async fn open_native_slots_with_zarr<S: CogBlockStore, F, Fut>(
+    store: &Arc<S>,
+    slots: Vec<NativeOpenSlot>,
+    opts: NativeZarrOpenOpts<'_>,
     open_zarr: F,
 ) -> Result<NativeResolvedAssets<S>, TilerError>
 where
@@ -303,6 +308,14 @@ where
         + Clone,
     Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
 {
+    let NativeZarrOpenOpts {
+        top_variable,
+        top_group,
+        top_sel,
+        decode_times,
+        nodata,
+        require_pinned,
+    } = opts;
     let futs = slots.into_iter().map(|slot| {
         let store_c = Arc::clone(store);
         let top_var = top_variable.map(str::to_string);
@@ -387,7 +400,16 @@ where
         });
     }
     let resolved = open_native_slots_with_zarr(
-        store, slots, top_variable, top_group, top_sel, decode_times, nodata, require_pinned,
+        store,
+        slots,
+        NativeZarrOpenOpts {
+            top_variable,
+            top_group,
+            top_sel,
+            decode_times,
+            nodata,
+            require_pinned,
+        },
         open_zarr,
     )
     .await?;
@@ -447,7 +469,16 @@ where
         });
     }
     open_native_slots_with_zarr(
-        store, slots, top_variable, top_group, top_sel, decode_times, nodata, require_pinned,
+        store,
+        slots,
+        NativeZarrOpenOpts {
+            top_variable,
+            top_group,
+            top_sel,
+            decode_times,
+            nodata,
+            require_pinned,
+        },
         open_zarr,
     )
     .await

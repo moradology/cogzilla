@@ -198,18 +198,31 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
     ctx.store.with_nodata(&cog, nodata.map(f64::from))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone)]
+struct OpenOneAssetOpts<'a> {
+    slot_opt: &'a StacZarrSlotOpts,
+    top_variable: Option<&'a str>,
+    top_group: Option<&'a str>,
+    cube_hint: Option<&'a [String]>,
+    item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    sidecar_href: Option<&'a str>,
+    nodata: Option<f32>,
+}
+
 async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     ctx: &TilerContext<S>,
     meta: &StacAssetMeta,
-    slot_opt: &StacZarrSlotOpts,
-    top_variable: Option<&str>,
-    top_group: Option<&str>,
-    cube_hint: Option<&[String]>,
-    item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
-    sidecar_href: Option<&str>,
-    nodata: Option<f32>,
+    opts: OpenOneAssetOpts<'_>,
 ) -> Result<StacRasterAsset<S>, TilerError> {
+    let OpenOneAssetOpts {
+        slot_opt,
+        top_variable,
+        top_group,
+        cube_hint,
+        item_rpc,
+        sidecar_href,
+        nodata,
+    } = opts;
     match meta.format {
         AssetFormat::Cog => {
             let cog = ctx.open_cog(&meta.href).await.map_err(|e| match e {
@@ -265,19 +278,36 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     }
 }
 
+/// Options for [`open_stac_assets`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenStacAssetsOpts<'a> {
+    /// Per-slot Zarr variable/group/selection options.
+    pub slot_zarr_opts: &'a [StacZarrSlotOpts],
+    /// Top-level Zarr variable hint.
+    pub top_variable: Option<&'a str>,
+    /// Top-level Zarr group hint.
+    pub top_group: Option<&'a str>,
+    /// Optional raw expression string (used for asset selection and rewriting).
+    pub expr_raw: Option<&'a str>,
+    /// Optional nodata override.
+    pub nodata: Option<f32>,
+}
+
 /// Resolve requested STAC asset names and open all referenced COG and Zarr assets concurrently
 /// via `try_join_all` (works identically on native and `wasm32`).
-#[allow(clippy::too_many_arguments)]
 pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
     ctx: &TilerContext<S>,
     item: &StacItem,
     requested_assets: &[String],
-    slot_zarr_opts: &[StacZarrSlotOpts],
-    top_variable: Option<&str>,
-    top_group: Option<&str>,
-    expr_raw: Option<&str>,
-    nodata: Option<f32>,
+    opts: &OpenStacAssetsOpts<'_>,
 ) -> Result<(Vec<String>, ResolvedAssets<S>, Option<String>), TilerError> {
+    let OpenStacAssetsOpts {
+        slot_zarr_opts,
+        top_variable,
+        top_group,
+        expr_raw,
+        nodata,
+    } = *opts;
     let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
     let cube_hint = (!item.cube_data_variables.is_empty()).then_some(item.cube_data_variables.as_slice());
     let default_slot = StacZarrSlotOpts::default();
@@ -295,13 +325,15 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
         open_one_asset(
             ctx,
             meta,
-            slot_opt,
-            top_variable,
-            top_group,
-            cube_hint,
-            item.item_rpc.clone(),
-            item.rpc_sidecar_href.as_deref(),
-            nodata,
+            OpenOneAssetOpts {
+                slot_opt,
+                top_variable,
+                top_group,
+                cube_hint,
+                item_rpc: item.item_rpc.clone(),
+                sidecar_href: item.rpc_sidecar_href.as_deref(),
+                nodata,
+            },
         )
     }))
     .await?;
@@ -341,13 +373,15 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
             open_one_asset(
                 ctx,
                 meta,
-                slot_opt,
-                top_variable,
-                top_group,
-                cube_hint,
-                item_rpc,
-                sidecar_href,
-                nodata,
+                OpenOneAssetOpts {
+                    slot_opt,
+                    top_variable,
+                    top_group,
+                    cube_hint,
+                    item_rpc,
+                    sidecar_href,
+                    nodata,
+                },
             )
         },
     ))

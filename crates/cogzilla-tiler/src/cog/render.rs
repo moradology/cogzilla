@@ -93,56 +93,57 @@ impl FetchedTileBands {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BandSourceGrid<'a> {
+    ifd: &'a IfdMeta,
+    tx0: u32,
+    ty0: u32,
+    grid_w: u32,
+    grid_h: u32,
+    cog: &'a OpenedCog,
+}
+
+impl FetchedTileBands {
     fn make_source<'a>(
         &self,
         slot_idx: usize,
-        ifd: &IfdMeta,
-        tx0: u32,
-        ty0: u32,
-        grid_w: u32,
-        grid_h: u32,
+        grid: BandSourceGrid<'_>,
         refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
-        cog: &OpenedCog,
         apply_unscale: bool,
     ) -> BandSource<'a> {
         let band = self.b0[slot_idx];
         let (sc, off) = if apply_unscale {
             (
-                cog.index.scales.get(band as usize).copied().unwrap_or(1.0),
-                cog.index.offsets.get(band as usize).copied().unwrap_or(0.0),
+                grid.cog.index.scales.get(band as usize).copied().unwrap_or(1.0),
+                grid.cog.index.offsets.get(band as usize).copied().unwrap_or(0.0),
             )
         } else {
             (1.0, 0.0)
         };
         BandSource::new(
-            ifd.width,
-            ifd.height,
-            ifd.tile_width,
-            ifd.tile_height,
-            tx0,
-            ty0,
-            grid_w,
-            grid_h,
+            grid.ifd.width,
+            grid.ifd.height,
+            grid.ifd.tile_width,
+            grid.ifd.tile_height,
+            grid.tx0,
+            grid.ty0,
+            grid.grid_w,
+            grid.grid_h,
             refs,
         )
         .with_scale_offset(sc, off)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn band_sources<'a>(
         &self,
-        ifd: &IfdMeta,
-        tx0: u32,
-        ty0: u32,
-        grid_w: u32,
-        grid_h: u32,
+        grid: BandSourceGrid<'_>,
         refs: &'a [Vec<Option<&'a cogzilla_codec::DecodedBand>>],
-        cog: &OpenedCog,
         apply_unscale: bool,
     ) -> Vec<BandSource<'a>> {
         (0..self.b0.len())
-            .map(|i| self.make_source(i, ifd, tx0, ty0, grid_w, grid_h, &refs[i], cog, apply_unscale))
+            .map(|i| self.make_source(i, grid, &refs[i], apply_unscale))
             .collect()
     }
 }
@@ -348,17 +349,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 .fetch_tile_bands(cog, ifd_idx, tile_range, &[elev.band_1based], false, false)
                 .await?;
             fetched_refs = fetched.band_refs();
-            fetched.make_source(
-                0,
-                ifd,
-                tx0,
-                ty0,
-                grid_w,
-                grid_h,
-                &fetched_refs[0],
-                cog,
-                req.unscale,
-            )
+            let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+            fetched.make_source(0, grid, &fetched_refs[0], req.unscale)
         };
 
         if src.all_nodata() {
@@ -505,17 +497,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .await?;
                 let refs = fetched.band_refs();
                 let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
-                let src = fetched.make_source(
-                    0,
-                    ifd,
-                    tx0,
-                    ty0,
-                    grid_w,
-                    grid_h,
-                    &refs[0],
-                    cog,
-                    apply_unscale,
-                );
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let src = fetched.make_source(0, grid, &refs[0], apply_unscale);
                 if src.all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
@@ -629,16 +612,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, active_1based, false, false)
                     .await?;
                 let refs = fetched.band_refs();
-                let srcs = fetched.band_sources(
-                    ifd,
-                    tx0,
-                    ty0,
-                    grid_w,
-                    grid_h,
-                    &refs,
-                    cog,
-                    req.unscale,
-                );
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let srcs = fetched.band_sources(grid, &refs, req.unscale);
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_spectral::<N>(
@@ -673,10 +648,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, false, false)
                     .await?;
                 let refs = fetched.band_refs();
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = [
-                    fetched.make_source(0, ifd, tx0, ty0, grid_w, grid_h, &refs[0], cog, req.unscale),
-                    fetched.make_source(1, ifd, tx0, ty0, grid_w, grid_h, &refs[1], cog, req.unscale),
-                    fetched.make_source(2, ifd, tx0, ty0, grid_w, grid_h, &refs[2], cog, req.unscale),
+                    fetched.make_source(0, grid, &refs[0], req.unscale),
+                    fetched.make_source(1, grid, &refs[1], req.unscale),
+                    fetched.make_source(2, grid, &refs[2], req.unscale),
                 ];
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
@@ -720,9 +696,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, false, false)
                     .await?;
                 let refs = fetched.band_refs();
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = [
-                    fetched.make_source(0, ifd, tx0, ty0, grid_w, grid_h, &refs[0], cog, req.unscale),
-                    fetched.make_source(1, ifd, tx0, ty0, grid_w, grid_h, &refs[1], cog, req.unscale),
+                    fetched.make_source(0, grid, &refs[0], req.unscale),
+                    fetched.make_source(1, grid, &refs[1], req.unscale),
                 ];
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
@@ -763,10 +740,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .await?;
                 let refs = fetched.band_refs();
                 let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = [
-                    fetched.make_source(0, ifd, tx0, ty0, grid_w, grid_h, &refs[0], cog, apply_unscale),
-                    fetched.make_source(1, ifd, tx0, ty0, grid_w, grid_h, &refs[1], cog, apply_unscale),
-                    fetched.make_source(2, ifd, tx0, ty0, grid_w, grid_h, &refs[2], cog, apply_unscale),
+                    fetched.make_source(0, grid, &refs[0], apply_unscale),
+                    fetched.make_source(1, grid, &refs[1], apply_unscale),
+                    fetched.make_source(2, grid, &refs[2], apply_unscale),
                 ];
                 if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
@@ -816,16 +794,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, &prog.used_bands, true, true)
                     .await?;
                 let refs = fetched.band_refs();
-                let srcs = fetched.band_sources(
-                    ifd,
-                    tx0,
-                    ty0,
-                    grid_w,
-                    grid_h,
-                    &refs,
-                    cog,
-                    req.unscale,
-                );
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let srcs = fetched.band_sources(grid, &refs, req.unscale);
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style)
@@ -867,16 +837,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
                     .await?;
                 let refs = fetched.band_refs();
-                let srcs = fetched.band_sources(
-                    ifd,
-                    tx0,
-                    ty0,
-                    grid_w,
-                    grid_h,
-                    &refs,
-                    cog,
-                    req.unscale,
-                );
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let srcs = fetched.band_sources(grid, &refs, req.unscale);
                 if let Some(ref gpu) = self.gpu
                     && let Some(bytes) = gpu
                         .try_render_speckle::<N>(
@@ -925,7 +887,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, &[*band_1based], true, false)
                     .await?;
                 let refs = fetched.band_refs();
-                let src = fetched.make_source(0, ifd, tx0, ty0, grid_w, grid_h, &refs[0], cog, false);
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let src = fetched.make_source(0, grid, &refs[0], false);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -952,8 +915,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
                     .await?;
                 let refs = fetched.band_refs();
-                let src0 = fetched.make_source(0, ifd, tx0, ty0, grid_w, grid_h, &refs[0], cog, false);
-                let src1 = fetched.make_source(1, ifd, tx0, ty0, grid_w, grid_h, &refs[1], cog, false);
+                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
+                let src0 = fetched.make_source(0, grid, &refs[0], false);
+                let src1 = fetched.make_source(1, grid, &refs[1], false);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,

@@ -234,18 +234,29 @@ fn encode_rgba_output_as(
     }
 }
 
+/// Options for [`encode_picture`].
+#[derive(Debug, Clone, Copy)]
+pub struct EncodePictureOptions<'a> {
+    /// Optional color formula applied to the RGBA buffer before encoding.
+    pub formula: Option<&'a ColorFormula>,
+    /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
+    pub asked: Option<(OutputFormat, &'static str)>,
+    /// JPEG quality when auto-selecting JPEG for opaque frames.
+    pub jpeg_quality: u8,
+    /// Whether to preserve an alpha channel when requested.
+    pub return_mask: bool,
+    /// Whether the image is greyscale (enabling single-channel PNG/JPEG shortcuts).
+    pub grey: bool,
+}
+
 /// An RGBA picture as the response's bytes and media type (optional colour formula, auto JPEG/PNG, grey shortcut).
-#[allow(clippy::too_many_arguments)]
 pub fn encode_picture(
     mut rgba: Vec<u8>,
     width: usize,
     height: usize,
-    formula: Option<&ColorFormula>,
-    asked: Option<(OutputFormat, &'static str)>,
-    jpeg_quality: u8,
-    return_mask: bool,
-    grey: bool,
+    opts: EncodePictureOptions<'_>,
 ) -> Result<(Bytes, &'static str), TilerError> {
+    let EncodePictureOptions { formula, asked, jpeg_quality, return_mask, grey } = opts;
     if let Some(formula) = formula {
         formula.apply_buffer_in_place(&mut rgba, 4);
         if grey {

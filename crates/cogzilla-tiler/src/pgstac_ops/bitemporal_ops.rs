@@ -123,10 +123,27 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     apply_unscale(&mut band_req, &single);
                 }
                 scene_integer &= reads_whole(&band_req, st);
+                let default_ortho = OrthoOptions::default();
                 let raw = match render_crs_bbox_with_ortho(
-                    tiler, &single, p.bbox, p.dst_crs, out_w, out_h, p.poly_mask,
-                    &band_req, resample, OutputFormat::RawF32, p.nodata, None, None, true, p.unscale,
-                    &OrthoOptions::default(),
+                    tiler,
+                    &single,
+                    &crate::bbox::BboxBandRenderRequest {
+                        bbox: p.bbox,
+                        dst_crs: p.dst_crs,
+                        native_preview: false,
+                        width: out_w,
+                        height: out_h,
+                        poly_mask: p.poly_mask,
+                        bands: &band_req,
+                        resample,
+                        format: OutputFormat::RawF32,
+                        nodata_override: p.nodata,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: true,
+                        unscale: p.unscale,
+                        ortho: &default_ortho,
+                    },
                 )
                 .await
                 {

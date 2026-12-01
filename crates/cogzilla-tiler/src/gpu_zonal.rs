@@ -77,16 +77,28 @@ fn prepare_gpu_zonal_weights(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn weighted_gpu_stats_to_json(
-    gs: &GpuWeightedBandStats,
+#[derive(Debug, Clone, Copy)]
+struct WeightedGpuStatsFormat<'a> {
     area_scale: f64,
     total_poly_area_px: Option<f64>,
-    description: &str,
-    opts: &StatsOptions,
+    description: &'a str,
+    opts: &'a StatsOptions,
     dtype: HistDtype,
-    values: Option<(&[f32], &[f64])>,
+    values: Option<(&'a [f32], &'a [f64])>,
+}
+
+fn weighted_gpu_stats_to_json(
+    gs: &GpuWeightedBandStats,
+    fmt: WeightedGpuStatsFormat<'_>,
 ) -> serde_json::Value {
+    let WeightedGpuStatsFormat {
+        area_scale,
+        total_poly_area_px,
+        description,
+        opts,
+        dtype,
+        values,
+    } = fmt;
     let edges = opts.histogram_bin_edges(Some((gs.min, gs.max)), dtype);
     let counts = match values {
         Some((v, cov)) => unsorted_weighted_counts(v, cov, COV_EPS, &edges),
@@ -178,33 +190,57 @@ pub fn try_gpu_weighted_polygon_bands(
                     .unwrap_or_else(|| HistDtype::infer(values.iter().copied()));
                 weighted_gpu_stats_to_json(
                     gs,
-                    weights.area_scale,
-                    total_poly_area_px,
-                    desc,
-                    opts,
-                    dtype,
-                    Some((values, cov)),
+                    WeightedGpuStatsFormat {
+                        area_scale: weights.area_scale,
+                        total_poly_area_px,
+                        description: desc,
+                        opts,
+                        dtype,
+                        values: Some((values, cov)),
+                    },
                 )
             })
             .collect(),
     )
 }
 
+/// Parameters for [`try_gpu_weighted_polygon_exprs`].
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+pub struct GpuWeightedExprParams<'a> {
+    /// Per-pixel polygon coverage weights.
+    pub cov: &'a [f64],
+    /// Window width in pixels.
+    pub win_w: usize,
+    /// Window height in pixels.
+    pub win_h: usize,
+    /// Ellipsoidal pixel area model.
+    pub area_model: &'a PixelAreaModel,
+    /// Total polygon area in pixels (when known).
+    pub total_poly_area_px: Option<f64>,
+    /// Statistics options.
+    pub opts: &'a StatsOptions,
+    /// Histogram dtype for the source bands.
+    pub band_dtype: HistDtype,
+}
+
 /// Try GPU-accelerated coverage- and area-weighted zonal stats over `ExprProgram` expressions.
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub fn try_gpu_weighted_polygon_exprs(
     gpu: &GpuBackend,
     band_bufs: &[(u16, Vec<f32>)],
     exprs: &[(String, cogzilla_kernel::ExprProgram)],
-    cov: &[f64],
-    win_w: usize,
-    win_h: usize,
-    area_model: &PixelAreaModel,
-    total_poly_area_px: Option<f64>,
-    opts: &StatsOptions,
-    band_dtype: HistDtype,
+    params: &GpuWeightedExprParams<'_>,
 ) -> Option<Vec<serde_json::Value>> {
+    let GpuWeightedExprParams {
+        cov,
+        win_w,
+        win_h,
+        area_model,
+        total_poly_area_px,
+        opts,
+        band_dtype,
+    } = *params;
     if opts.categorical
         || opts.histogram_edges.is_some()
         || exprs.is_empty()
@@ -265,12 +301,14 @@ pub fn try_gpu_weighted_polygon_exprs(
                     .unwrap_or(HistDtype::for_expression(desc, band_dtype));
                 weighted_gpu_stats_to_json(
                     gs,
-                    weights.area_scale,
-                    total_poly_area_px,
-                    desc,
-                    opts,
-                    dtype,
-                    None,
+                    WeightedGpuStatsFormat {
+                        area_scale: weights.area_scale,
+                        total_poly_area_px,
+                        description: desc,
+                        opts,
+                        dtype,
+                        values: None,
+                    },
                 )
             })
             .collect(),

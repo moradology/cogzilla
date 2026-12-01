@@ -348,9 +348,26 @@ pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::st
     let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<S>>> =
         assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     render_mixed_raster_bbox_with_ortho(
-        tiler, &tiler_assets, bbox, dst_crs, native_preview, out_w as usize, out_h as usize,
-        poly_mask, bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, slot_bands,
-        ortho,
+        tiler,
+        &tiler_assets,
+        &crate::bbox::BboxRenderRequest {
+            bbox,
+            dst_crs,
+            native_preview,
+            width: out_w,
+            height: out_h,
+            poly_mask,
+            style: bands,
+            resample,
+            format: fmt,
+            nodata_override: nodata,
+            custom_lut,
+            color_formula: cf,
+            return_mask,
+            unscale,
+            ortho,
+        },
+        slot_bands,
     )
     .await
 }
@@ -379,8 +396,26 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
 ) -> Result<Bytes, TilerError> {
     if let Some(ab) = slot_bands {
         render_multi_asset_bbox_with_ortho(
-            tiler, cogs, ab, bbox, dst_crs, native_preview, out_w, out_h, poly_mask, bands,
-            resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho,
+            tiler,
+            cogs,
+            ab,
+            &crate::bbox::BboxRenderRequest {
+                bbox,
+                dst_crs,
+                native_preview,
+                width: out_w,
+                height: out_h,
+                poly_mask,
+                style: bands,
+                resample,
+                format: fmt,
+                nodata_override: nodata,
+                custom_lut,
+                color_formula: cf,
+                return_mask,
+                unscale,
+                ortho,
+            },
         )
         .await
     } else if native_preview {
@@ -450,8 +485,23 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate
         && crate::stac::server_ops::is_single_band_fast_stats(bands)
     {
         let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+        let default_ortho = OrthoOptions::default();
         let stat = crate::bbox::render_native_preview_stats_style(
-            tiler, &cogs, bbox, out_w, out_h, bands, resample, nodata, unscale, alg_name, stats_opts,
+            tiler,
+            &cogs,
+            &crate::bbox::BboxStatsRequest {
+                bbox,
+                width: out_w,
+                height: out_h,
+                poly_mask: None,
+                style: bands,
+                resample,
+                nodata_override: nodata,
+                unscale,
+                description: alg_name,
+                stats_opts,
+                ortho: &default_ortho,
+            },
         )
         .await?;
         return Ok(serde_json::json!({ "b1": stat }));

@@ -49,22 +49,43 @@ pub fn burn_zones_to_geobox(
     .map_err(Into::into)
 }
 
+/// Parameters for [`compute_native_exact_multi_cog_expr_stats`].
+#[derive(Debug, Clone, Copy)]
+pub struct MultiCogExprStatsParams<'a> {
+    /// Optional 1-based band index per COG slot (defaults to band 1 when `None`).
+    pub slot_bands: Option<&'a [u16]>,
+    /// Target polygon/line/point geometry mask.
+    pub pm: &'a PolygonMask,
+    /// Maximum window dimension when downsampling via overviews.
+    pub max_size: u32,
+    /// Whether to apply band scale/offset unscaling.
+    pub unscale: bool,
+    /// Optional nodata override.
+    pub nodata_override: Option<f32>,
+    /// Compiled expressions `(description, program)` to evaluate.
+    pub exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
+    /// Statistics computation options.
+    pub opts: &'a StatsOptions,
+}
+
 /// Compute exact analytical coverage-weighted & ellipsoidal area-weighted expression statistics
 /// across 1 or more same-grid STAC assets (`cogs[0]` = `b1`, `cogs[1]` = `b2`, ...) on their
 /// native pixel grid. Returns `Ok(None)` if `cogs` have heterogeneous grids (so the caller can
 /// fall back to reprojected bbox rendering).
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    slot_bands: Option<&[u16]>,
-    pm: &PolygonMask,
-    max_size: u32,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    exprs: &[(String, cogzilla_kernel::ExprProgram)],
-    opts: &StatsOptions,
+    params: &MultiCogExprStatsParams<'_>,
 ) -> Result<Option<serde_json::Value>, TilerError> {
+    let MultiCogExprStatsParams {
+        slot_bands,
+        pm,
+        max_size,
+        unscale,
+        nodata_override,
+        exprs,
+        opts,
+    } = *params;
     if cogs.is_empty() {
         return Err(TilerError::BadRequest("no assets provided".into()));
     }
@@ -178,22 +199,46 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     Ok(Some(val))
 }
 
+/// Parameters for [`compute_native_exact_mosaic_fold_stats`].
+#[cfg(feature = "mosaic")]
+#[derive(Debug, Clone, Copy)]
+pub struct MosaicFoldStatsParams<'a> {
+    /// Target polygon/line/point geometry mask.
+    pub pm: &'a PolygonMask,
+    /// Maximum window dimension when downsampling via overviews.
+    pub max_size: u32,
+    /// Whether to apply band scale/offset unscaling.
+    pub unscale: bool,
+    /// Optional nodata override.
+    pub nodata_override: Option<f32>,
+    /// Pixel-selection / compositing method.
+    pub method: Selection,
+    /// Optional quality expression for `QualityHigh` / `QualityLow` selection.
+    pub quality_expr: Option<&'a str>,
+    /// Maximum working buffer size in bytes.
+    pub max_fold_bytes: usize,
+    /// Statistics computation options.
+    pub opts: &'a StatsOptions,
+}
+
 /// Exact analytical zonal statistics for a mosaic polygon/line/point query when all
 /// contributing assets share one native pixel grid (always true for a single-asset mosaic).
 #[cfg(feature = "mosaic")]
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[(String, Arc<OpenedCog>)],
-    pm: &PolygonMask,
-    max_size: u32,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    method: Selection,
-    quality_expr: Option<&str>,
-    max_fold_bytes: usize,
-    opts: &StatsOptions,
+    params: &MosaicFoldStatsParams<'_>,
 ) -> Result<Option<(serde_json::Value, Vec<String>)>, TilerError> {
+    let MosaicFoldStatsParams {
+        pm,
+        max_size,
+        unscale,
+        nodata_override,
+        method,
+        quality_expr,
+        max_fold_bytes,
+        opts,
+    } = *params;
     if assets.is_empty() {
         return Ok(None);
     }
@@ -361,8 +406,15 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             };
             let dst_plane = &mut scene_buf[plane_i * win.n_px..(plane_i + 1) * win.n_px];
             win.stitch_tiles_into(
-                slice, band_in_tile, win.tw, win.th, eff_nodata,
-                scale_offset(asset_cog, b0, unscale), dst_plane,
+                slice,
+                crate::zonal_native::StitchTileSpec {
+                    band_in_tile,
+                    tile_w: win.tw,
+                    tile_h: win.th,
+                    eff_nodata,
+                    scale_off: scale_offset(asset_cog, b0, unscale),
+                },
+                dst_plane,
             );
         }
         fold.add(scene_buf.iter().copied());
