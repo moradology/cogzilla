@@ -160,4 +160,121 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
+        use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, TileType};
+        use cogzilla_tiler::deps::proj::CrsModel;
+        use crate::engine::TileEngine;
+        use crate::http::geo::reproject_wgs84_bounds;
+        use crate::http::router::handle_request;
+        use http_body_util::{BodyExt, Full};
+        use hyper::{Method, Request};
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+
+        let expected_wgs84 = [-122.5, 37.5, -122.0, 38.0];
+        let mut builder = PmTilesBuilder::new(TileType::Png).with_metadata(json!({
+            "name": "sf-bounds-test",
+            "bounds": expected_wgs84,
+        }));
+        builder
+            .add_tile(2, 0, 1, vec![0x89, b'P', b'N', b'G'])
+            .unwrap();
+        let archive_bytes = builder.build().unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla_pmtiles_info_crs_{}.pmtiles",
+            std::process::id()
+        ));
+        std::fs::write(&path, &archive_bytes).unwrap();
+        struct CleanFile(std::path::PathBuf);
+        impl Drop for CleanFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = CleanFile(path.clone());
+
+        let engine = Arc::new(TileEngine::new(0));
+        let url = path.to_str().unwrap();
+
+        let get_json = |uri: String| {
+            let engine = engine.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&uri)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+                let resp = handle_request(engine, req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        };
+
+        let parse_bounds = |v: &Value| -> [f64; 4] {
+            let arr = v.as_array().expect("bounds array");
+            assert_eq!(arr.len(), 4);
+            [
+                arr[0].as_f64().unwrap(),
+                arr[1].as_f64().unwrap(),
+                arr[2].as_f64().unwrap(),
+                arr[3].as_f64().unwrap(),
+            ]
+        };
+
+        let assert_bounds_close = |actual: [f64; 4], expected: [f64; 4], ctx: &str| {
+            for i in 0..4 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 1e-3,
+                    "{ctx}: bounds[{i}] mismatch: actual={actual:?} expected={expected:?}"
+                );
+            }
+        };
+
+        let expected_3857 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::Epsg3857).unwrap();
+        let expected_4326 = reproject_wgs84_bounds(expected_wgs84, &CrsModel::Geographic).unwrap();
+
+        let cases: [(&str, &str, [f64; 4]); 3] = [
+            ("", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", expected_wgs84),
+            ("&crs=EPSG:3857", "http://www.opengis.net/def/crs/EPSG/0/3857", expected_3857),
+            ("&crs=EPSG:4326", "http://www.opengis.net/def/crs/EPSG/0/4326", expected_4326),
+        ];
+
+        for (qs, expected_crs, expected_bounds) in cases {
+            let info = get_json(format!("/pmtiles/info?url={url}{qs}")).await;
+            assert_eq!(info["crs"].as_str(), Some(expected_crs), "info crs for '{qs}'");
+            assert_bounds_close(parse_bounds(&info["bounds"]), expected_bounds, &format!("info bounds '{qs}'"));
+            assert_bounds_close(parse_bounds(&info["wgs84_bounds"]), expected_wgs84, &format!("info wgs84_bounds '{qs}'"));
+
+            let gj = get_json(format!("/pmtiles/info.geojson?url={url}{qs}")).await;
+            assert_eq!(gj["type"].as_str(), Some("Feature"));
+            assert_bounds_close(parse_bounds(&gj["bbox"]), expected_wgs84, &format!("geojson bbox '{qs}'"));
+            let ring = gj["geometry"]["coordinates"][0].as_array().unwrap();
+            assert_eq!(ring.len(), 5);
+            assert_bounds_close(
+                [
+                    ring[0][0].as_f64().unwrap(),
+                    ring[0][1].as_f64().unwrap(),
+                    ring[2][0].as_f64().unwrap(),
+                    ring[2][1].as_f64().unwrap(),
+                ],
+                expected_wgs84,
+                &format!("geojson geometry '{qs}'"),
+            );
+            assert_eq!(gj["properties"]["crs"].as_str(), Some(expected_crs), "geojson properties.crs for '{qs}'");
+            assert_bounds_close(
+                parse_bounds(&gj["properties"]["bounds"]),
+                expected_bounds,
+                &format!("geojson properties.bounds '{qs}'"),
+            );
+            assert_bounds_close(
+                parse_bounds(&gj["properties"]["wgs84_bounds"]),
+                expected_wgs84,
+                &format!("geojson properties.wgs84_bounds '{qs}'"),
+            );
+        }
+    }
 }

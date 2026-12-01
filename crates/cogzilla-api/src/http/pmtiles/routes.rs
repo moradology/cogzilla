@@ -106,7 +106,7 @@ async fn handle_info(
             format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"),
         )
     } else {
-        (wgs84, "http://www.opengis.net/def/crs/EPSG/0/3857".to_string())
+        (wgs84, "http://www.opengis.net/def/crs/OGC/1.3/CRS84".to_string())
     };
     let mut info = json!({
         "bounds": bounds,
