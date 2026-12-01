@@ -151,15 +151,10 @@ pub fn decompress_blosc(
     let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
     let do_delta = (hdr.flags & BLOSC_DODELTA) != 0;
     let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
-    let needs_filter = do_bitshuffle || do_shuffle;
 
     let mut out = vec![0u8; hdr.nbytes];
-    let mut block_scratch = if needs_filter {
-        // A chunk smaller than its declared block size only has a partial block.
-        vec![0u8; hdr.blocksize.min(hdr.nbytes)]
-    } else {
-        Vec::new()
-    };
+    // Allocated lazily on the first block that actually decompresses into a filtered layout.
+    let mut block_scratch: Vec<u8> = Vec::new();
     // Second buffer for bitshuffle with typesize > 1, sized on first use and reused.
     let mut bit_scratch = Vec::new();
 
@@ -213,7 +208,51 @@ pub fn decompress_blosc(
         // A bitshuffle block whose element count is not a multiple of 8 was stored as-is.
         let filter_block =
             do_shuffle || (do_bitshuffle && blosc_block_is_bitshuffled(bsize, hdr.typesize));
+
+        // Fast path: unsplit verbatim filtered block — unshuffle/unbitshuffle directly from the
+        // borrowed input slice into `out_block`, skipping `block_scratch` entirely.
+        if filter_block && nstreams == 1 {
+            let Some(&ct_bytes) = src
+                .get(pos..hdr.cbytes)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
+                return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
+            };
+            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
+            if ctbytes_raw < 0 {
+                return Err(blosc_err(
+                    chunk_key,
+                    format!("negative stream cbytes {ctbytes_raw} in block {j}"),
+                ));
+            }
+            let ctbytes = ctbytes_raw as usize;
+            if ctbytes == bsize {
+                pos += 4;
+                if pos + ctbytes > hdr.cbytes {
+                    return Err(blosc_err(
+                        chunk_key,
+                        format!("truncated stream payload in block {j} (need {ctbytes})"),
+                    ));
+                }
+                let comp_slice = &src[pos..pos + ctbytes];
+                if do_shuffle {
+                    unshuffle_into(comp_slice, out_block, hdr.typesize);
+                } else {
+                    unbitshuffle_into(comp_slice, out_block, hdr.typesize, &mut bit_scratch);
+                }
+                continue;
+            }
+            if ctbytes == 0 {
+                // Zero-run optimization: filtering all zeros produces all zeros.
+                out_block.fill(0);
+                continue;
+            }
+        }
+
         let block_dst = if filter_block {
+            if block_scratch.len() < bsize {
+                block_scratch.resize(hdr.blocksize.min(hdr.nbytes).max(bsize), 0);
+            }
             &mut block_scratch[..bsize]
         } else {
             &mut *out_block
@@ -430,8 +469,19 @@ fn decompress_blosclz(
             if match_len > dst.len() - op {
                 return Err(blosc_err(chunk_key, "blosclz match exceeds block size"));
             }
-            for i in op..op + match_len {
-                dst[i] = dst[i - dist];
+            if dist >= match_len {
+                dst.copy_within(op - dist..op - dist + match_len, op);
+            } else if dist == 1 {
+                let b = dst[op - 1];
+                dst[op..op + match_len].fill(b);
+            } else {
+                dst.copy_within(op - dist..op, op);
+                let mut copied = dist;
+                while copied < match_len {
+                    let take = copied.min(match_len - copied);
+                    dst.copy_within(op..op + take, op + copied);
+                    copied += take;
+                }
             }
             op += match_len;
         }
