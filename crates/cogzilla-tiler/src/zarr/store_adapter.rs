@@ -478,6 +478,7 @@ fn redact_urls_in_text(text: &str) -> String {
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
+        ZarrError::OutOfBounds { detail } => TilerError::NotFound(redact_urls_in_text(&detail)),
         ZarrError::UpstreamRefused { key, status } => {
             let safe = cogzilla_io::redact_http_url(&key);
             TilerError::Io(IoError::Forbidden(format!(

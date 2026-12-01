@@ -369,3 +369,219 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         used,
     }))
 }
+
+/// Derive `(band_key, description)` pairs for an empty/out-of-bounds pgSTAC feature statistics
+/// response, probing a representative scene when one is available so band count, descriptions,
+/// and `bidx`/`expression` validation match an intersecting feature on the same collection/search.
+pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    probe_scenes: &[(String, Vec<String>)],
+    assets: &[AssetSpec],
+    asset_as_band: bool,
+    expression: Option<&str>,
+    selection: Option<Selection>,
+    nodata: Option<f32>,
+) -> Result<Vec<(String, String)>, TilerError> {
+    let mut descriptions: Option<Vec<String>> = None;
+    for (_, hrefs) in probe_scenes {
+        let mut names: Vec<String> = Vec::new();
+        let mut opened_all = true;
+        for (asset, href) in assets.iter().zip(hrefs) {
+            let Ok(cog) = tiler
+                .open_cog(href)
+                .await
+                .map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))
+            else {
+                opened_all = false;
+                break;
+            };
+            let bands = usize::from(cog.index.full_res().samples_per_pixel);
+            let (_, described) = asset_bands(asset, bands, asset_as_band)?;
+            names.extend(described);
+        }
+        if !opened_all {
+            continue;
+        }
+        let mut descs = if let Some(expr) = expression {
+            let parsed = Program::parse(expr, names.len()).map_err(TilerError::BadRequest)?;
+            parsed.describe(&names)
+        } else {
+            names
+        };
+        if let Some(method) = selection {
+            if method.by_last_band() {
+                if descs.len() < 2 {
+                    return Err(TilerError::BadRequest(
+                        "pixel_selection by the last band needs at least two bands".into(),
+                    ));
+                }
+                descs.truncate(descs.len() - 1);
+            } else if method == Selection::Count {
+                descs = vec!["count".to_string()];
+            }
+        }
+        descriptions = Some(descs);
+        break;
+    }
+
+    let descs = descriptions.unwrap_or_else(|| {
+        if selection == Some(Selection::Count) {
+            return vec!["count".to_string()];
+        }
+        if let Some(expr) = expression {
+            let parts: Vec<String> = expr
+                .split(';')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect();
+            return if parts.is_empty() {
+                vec!["b1".to_string()]
+            } else {
+                parts
+            };
+        }
+        let mut names = Vec::new();
+        for asset in assets {
+            if let Some(expr) = &asset.expression {
+                let parts: Vec<String> = expr
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| format!("{}_{p}", asset.name))
+                    .collect();
+                if parts.is_empty() {
+                    names.push(asset.name.clone());
+                } else {
+                    names.extend(parts);
+                }
+            } else if let Some(idxs) = &asset.indexes {
+                for &i in idxs {
+                    if asset_as_band && idxs.len() == 1 {
+                        names.push(asset.name.clone());
+                    } else {
+                        names.push(format!("{}_b{i}", asset.name));
+                    }
+                }
+            } else if asset_as_band {
+                names.push(asset.name.clone());
+            } else {
+                names.push(format!("{}_b1", asset.name));
+            }
+        }
+        if names.is_empty() {
+            names.push("b1".to_string());
+        }
+        names
+    });
+
+    Ok(descs
+        .into_iter()
+        .enumerate()
+        .map(|(i, desc)| (format!("b{}", i + 1), desc))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_tiff::geotiff::{
+        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+    };
+
+    #[tokio::test]
+    async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_pgstac_empty_stats_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cog_path = dir.join("rgb.tif");
+        let mut raw = Vec::with_capacity(3 * 16 * 16 * 4);
+        for _ in 0..(3 * 16 * 16) {
+            raw.extend_from_slice(&10.0f32.to_le_bytes());
+        }
+        let bytes = write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            SampleType::Uint8,
+            None,
+            None,
+            |v| v,
+            GeoTiffGridSpec {
+                width: 16,
+                height: 16,
+                bbox: [0.0, 0.0, 1.0, 1.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
+        );
+        std::fs::write(&cog_path, bytes).unwrap();
+
+        let store = cogzilla_io::CogStore::new(1024 * 1024);
+        let tiler = TilerContext::new(store, 1024 * 1024);
+        let asset = AssetSpec {
+            name: "visual".into(),
+            indexes: None,
+            expression: None,
+        };
+        let probe = vec![("item-1".into(), vec![cog_path.to_string_lossy().into_owned()])];
+
+        // Probing a 3-band COG yields all 3 bands matching an intersecting feature.
+        let probed = resolve_empty_stats_descriptions(
+            &tiler,
+            &probe,
+            std::slice::from_ref(&asset),
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            probed,
+            vec![
+                ("b1".into(), "visual_b1".into()),
+                ("b2".into(), "visual_b2".into()),
+                ("b3".into(), "visual_b3".into()),
+            ]
+        );
+
+        // Bad bidx against a probed COG is rejected with BadRequest.
+        let bad_asset = AssetSpec {
+            name: "visual".into(),
+            indexes: Some(vec![99]),
+            expression: None,
+        };
+        let err = resolve_empty_stats_descriptions(
+            &tiler,
+            &probe,
+            &[bad_asset],
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
+
+        // Empty search (no probe scenes) falls back cleanly to 1 band per requested asset.
+        let fallback = resolve_empty_stats_descriptions(
+            &tiler,
+            &[],
+            &[asset],
+            false,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback, vec![("b1".into(), "visual_b1".into())]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

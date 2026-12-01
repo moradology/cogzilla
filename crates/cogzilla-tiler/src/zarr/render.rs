@@ -564,8 +564,8 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         poly_mask,
     })?
     else {
-        return Err(ZarrError::NotFound {
-            key: if poly_mask.is_some() {
+        return Err(ZarrError::OutOfBounds {
+            detail: if poly_mask.is_some() {
                 "GeoJSON feature does not intersect Zarr dataset bounds".into()
             } else {
                 "requested bbox/tile lies outside Zarr dataset bounds".into()

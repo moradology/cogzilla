@@ -2,7 +2,6 @@
 //! [`MosaicReader`](cogzilla_tiler::MosaicReader) (`DatasetReader`).
 
 use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
-use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84};
 use crate::http::statistics::dispatch_geojson_stats;
 use bytes::Bytes;
@@ -14,7 +13,10 @@ use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, attach_x_assets, finalize_image_output, mosaic_array_in_its_type};
 use crate::http::format::{geotiff_render_format, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::bbox_to_wgs84;
-use crate::http::mosaic_composite::{MosaicCompositeTarget, compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite};
+use crate::http::mosaic_composite::{
+    MosaicCompositeTarget, compute_mosaic_empty_polygon_stats,
+    compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite,
+};
 use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq, render_mosaic_scenes_styled, scene_data_bands_and_dtype, validate_mosaic_tile_params};
 use crate::http::ogc::{TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
@@ -26,10 +28,9 @@ use hyper::{Method, Request, StatusCode};
 use std::borrow::Cow;
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
-    empty_mosaic_b1_stats, empty_mosaic_tile_bytes, empty_mosaic_tile_error,
+    empty_mosaic_tile_bytes, empty_mosaic_tile_error,
 };
 use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
-use cogzilla_tiler::mosaic::render_ops::compute_mosaic_empty_mask_stats;
 use cogzilla_tiler::{RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
 use cogzilla_tiler::deps::tms::GeoBox;
 
@@ -312,15 +313,15 @@ where
         Arc::new(move |mask: Arc<PolygonMask>, bbox: [f64; 4]| {
             let (eng, mosaic_c, opts, pq_c) = (Arc::clone(&eng_m), Arc::clone(&mosaic_m), opts_m.clone(), Arc::clone(&pq_m));
             async move {
-                if mask.is_empty() {
-                    return compute_mosaic_empty_mask_stats(&eng.tiler, &mosaic_c, &filter_params_from_pq(&pq_c), &mask, pq_c.max_size, pq_c.unscale, pq_c.nodata, &opts).await;
+                let (_, scenes) = if mask.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    query_scenes_wgs84(&mosaic_c, bbox, &pq_c, None).await?
+                };
+                if scenes.is_empty() {
+                    return compute_mosaic_empty_polygon_stats(&eng, &mosaic_c, &mask, &pq_c, &opts).await;
                 }
-                let (_, scenes) = query_scenes_wgs84(&mosaic_c, bbox, &pq_c, None).await?;
-                match compute_mosaic_scenes_statistics_with_fold(&eng, &scenes, bbox, Some(&mask), &pq_c, &opts).await {
-                    Ok(res) => Ok(res),
-                    Err(EngineError::NotFound(_)) if pq_c.zones_url.is_some() => Ok(empty_mosaic_b1_stats(&opts)),
-                    Err(e) => Err(e),
-                }
+                compute_mosaic_scenes_statistics_with_fold(&eng, &scenes, bbox, Some(&mask), &pq_c, &opts).await
             }
         })
     };

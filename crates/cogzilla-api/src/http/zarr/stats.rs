@@ -133,9 +133,9 @@ pub(super) async fn handle_statistics(
         ));
     }
 
-    let (mask, _) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
+    let (mask, _) = crate::http::request_helpers::parse_feature_mask_or_null(&geojson, coord_crs_model.as_ref())?;
     let stats = reader
-        .mask_statistics_json(&mask, q.area_weighted, q.common.unscale, q.common.nodata, opts, false)
+        .mask_statistics_json(&mask, q.area_weighted, q.common.unscale, q.common.nodata, opts, true)
         .await?;
     Ok(super::super::statistics::format_statistics_response(
         wrap_feature_statistics(geojson, stats), q.common.return_geometry, ndjson, None,

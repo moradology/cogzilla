@@ -115,7 +115,9 @@ fn zarr_err_ref(err: &ZarrError) -> PyErr {
                 NotFoundError::new_err(err.to_string())
             }
         }
-        ZarrError::SelOutOfRange { .. } => OutOfBoundsError::new_err(err.to_string()),
+        ZarrError::OutOfBounds { .. } | ZarrError::SelOutOfRange { .. } => {
+            OutOfBoundsError::new_err(err.to_string())
+        }
         ZarrError::GroupNotFound { .. }
         | ZarrError::VariableNotFound { .. }
         | ZarrError::MissingChunk { .. } => NotFoundError::new_err(err.to_string()),
