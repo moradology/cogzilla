@@ -1,0 +1,26 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/zarr/WebMercatorQuad/tilejson.json?url={url}\")).await"
+---
+{
+  "bounds": [
+    -123.0691939,
+    36.93463743,
+    -121.721721,
+    38.2866545
+  ],
+  "center": [
+    -122.3954575,
+    37.61064597,
+    7
+  ],
+  "maxzoom": 7,
+  "minzoom": 7,
+  "name": "data",
+  "scheme": "xyz",
+  "tilejson": "3.0.0",
+  "tiles": [
+    "http://HOST/zarr/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/geotiff_twin.zarr"
+  ],
+  "version": "1.0.0"
+}

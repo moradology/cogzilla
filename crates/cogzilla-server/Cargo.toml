@@ -50,6 +50,7 @@ cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
 http-body-util.workspace = true
+insta = { version = "1.49", default-features = false, features = ["json"] }
 libdeflater.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true

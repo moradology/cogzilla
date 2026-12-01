@@ -1,0 +1,26 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/stac/tilejson.json?url={url}&assets=temp_zarr\")).await"
+---
+{
+  "bounds": [
+    10.0,
+    20.0,
+    12.0,
+    22.0
+  ],
+  "center": [
+    11.0,
+    21.0,
+    2
+  ],
+  "maxzoom": 2,
+  "minzoom": 2,
+  "name": "zarr-only-item",
+  "scheme": "xyz",
+  "tilejson": "3.0.0",
+  "tiles": [
+    "http://HOST/stac/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/item.json&assets=temp_zarr"
+  ],
+  "version": "1.0.0"
+}
