@@ -153,18 +153,18 @@ pub fn try_gpu_weighted_polygon_bands(
     }
     let weights = prepare_gpu_zonal_weights(cov, win_h, area_model, opts)?;
     let slices: Vec<&[f32]> = bands.iter().map(|&(_, s)| s).collect();
-    let gs_list = gpu.try_reduce_weighted_zonal_stats(
-        &slices,
-        &weights.cov_f32,
+    let cfg = crate::gpu_types::WeightedZonalConfig {
+        covs: &weights.cov_f32,
         win_w,
-        &weights.row_areas,
-        opts.area_weighted,
-        COV_EPS as f32,
-        PIXEL_SET_EPS as f32,
-        opts.histogram_bins.clamp(1, 1000),
-        opts.histogram_range,
-        &weights.pcts,
-    )?;
+        row_areas: &weights.row_areas,
+        area_weighted: opts.area_weighted,
+        cov_eps: COV_EPS as f32,
+        pixel_set_eps: PIXEL_SET_EPS as f32,
+        num_bins: opts.histogram_bins.clamp(1, 1000),
+        hist_range: opts.histogram_range,
+        percentiles: &weights.pcts,
+    };
+    let gs_list = gpu.try_reduce_weighted_zonal_stats(&slices, &cfg)?;
     if gs_list.iter().any(|gs| gs.valid_pixels == 0) {
         return None;
     }
@@ -240,19 +240,18 @@ pub fn try_gpu_weighted_polygon_exprs(
         .iter()
         .map(|(ins, mask)| (ins.as_slice(), *mask))
         .collect();
-    let gs_list = gpu.try_reduce_weighted_zonal_expr_stats(
-        &raw_slices,
-        &expr_refs,
-        &weights.cov_f32,
+    let cfg = crate::gpu_types::WeightedZonalConfig {
+        covs: &weights.cov_f32,
         win_w,
-        &weights.row_areas,
-        opts.area_weighted,
-        COV_EPS as f32,
-        PIXEL_SET_EPS as f32,
-        opts.histogram_bins.clamp(1, 1000),
-        opts.histogram_range,
-        &weights.pcts,
-    )?;
+        row_areas: &weights.row_areas,
+        area_weighted: opts.area_weighted,
+        cov_eps: COV_EPS as f32,
+        pixel_set_eps: PIXEL_SET_EPS as f32,
+        num_bins: opts.histogram_bins.clamp(1, 1000),
+        hist_range: opts.histogram_range,
+        percentiles: &weights.pcts,
+    };
+    let gs_list = gpu.try_reduce_weighted_zonal_expr_stats(&raw_slices, &expr_refs, &cfg)?;
     if gs_list.iter().any(|gs| gs.valid_pixels == 0) {
         return None;
     }

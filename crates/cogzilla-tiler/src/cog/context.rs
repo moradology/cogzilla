@@ -699,9 +699,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .map(|it| (it.u.as_slice(), it.v.as_slice()))
                     .collect();
                 if let Some(batch_out) = gpu.try_render_single_band_batch(
-                    cog.id,
-                    key.ifd_idx,
-                    key.band0,
+                    crate::gpu_types::CogBandSourceId {
+                        cog_id: cog.id,
+                        ifd_idx: key.ifd_idx,
+                        band0: key.band0,
+                    },
                     key.tile_size as usize,
                     &uvs,
                     &src,

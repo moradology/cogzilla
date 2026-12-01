@@ -166,9 +166,11 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
                 v: &v_coords,
             },
             &s0,
-            alg,
-            dx,
-            dy,
+            DemTileParams {
+                algorithm: alg,
+                pixel_size_x_m: dx,
+                pixel_size_y_m: dy,
+            },
             ResampleMode::Bilinear,
         ) {
             assert_eq!(raw.len(), n * n * 4);
@@ -224,13 +226,14 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
             GpuBackend::cog_slab_key(500, 0, 0, &s0),
             coords,
             &s0,
-            DemAlgorithm::Tpi {
-                radius: 16,
-                radius_m: None,
-                normalize: false,
-            },
-            30.0,
-            30.0,
+            DemTileParams::isotropic(
+                DemAlgorithm::Tpi {
+                    radius: 16,
+                    radius_m: None,
+                    normalize: false,
+                },
+                30.0,
+            ),
             ResampleMode::Bilinear,
         )
         .expect("TPI r=16 must run on GPU");
@@ -442,11 +445,13 @@ fn lupton_rgb_matches_cpu() {
             v: &v_coords,
         },
         &srcs,
-        &params,
-        ResampleMode::Bilinear,
-        OutputFormat::RawRgba,
-        Some(&cf),
-        true,
+        LuptonRenderOpts {
+            params: &params,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+            color_formula: Some(&cf),
+            return_mask: true,
+        },
     ) {
         assert_eq!(gpu_rgba.len(), n * n * 4);
         let mut max_diff = 0i32;
@@ -534,7 +539,17 @@ fn batched_single_band_tiles_match_single_render() {
         resample: ResampleMode::Lanczos,
         format: OutputFormat::RawRgba,
     };
-    if let Some(batch) = gpu.try_render_single_band_batch(4242, 0, 0, n, &uvs, &src, &style) {
+    if let Some(batch) = gpu.try_render_single_band_batch(
+        CogBandSourceId {
+            cog_id: 4242,
+            ifd_idx: 0,
+            band0: 0,
+        },
+        n,
+        &uvs,
+        &src,
+        &style,
+    ) {
         assert_eq!(batch.len(), 16);
         // Every tile in the 3D batch must match single-tile GPU render bit-identically
         for idx in [0usize, 5, 10, 15] {
@@ -546,9 +561,11 @@ fn batched_single_band_tiles_match_single_render() {
                         v: &v_vecs[idx],
                     },
                     &src,
-                    &style,
-                    &style.colormap.lut().rgb,
-                    true,
+                    StyledOutput {
+                        style: &style,
+                        rgb_lut: &style.colormap.lut().rgb,
+                        return_mask: true,
+                    },
                 )
                 .expect("warm single tile should render on GPU");
             assert_eq!(batch[idx], single, "batched tile {idx} differed from single render");
@@ -618,8 +635,11 @@ fn sar_rgb_and_color_formula_match_cpu() {
             v: &v_coords,
         },
         &srcs,
-        &style,
-        Some(&cf),
+        RgbRenderOpts {
+            style: &style,
+            lupton: None,
+            color_formula: Some(&cf),
+        },
         true,
     ) {
         assert_eq!(rgba.len(), n * n * 4);
@@ -728,9 +748,11 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
             v: &v_coords,
         },
         &src,
-        &style,
-        &folded,
-        true,
+        StyledOutput {
+            style: &style,
+            rgb_lut: &folded,
+            return_mask: true,
+        },
     ) {
         assert_eq!(rgba.len(), n * n * 4);
         let inv255 = 255.0 / 1300.0;
@@ -819,16 +841,21 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
     let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (246.0 / n as f32)).collect();
 
     if let Some(rgba) = gpu.try_render_bbox_expr_rgb(
-        None,
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &unique_bands,
-        &srcs,
-        &progs,
-        &style,
-        Some(&cf),
+        ExprRgbBands {
+            cache_key: None,
+            unique_bands: &unique_bands,
+            srcs: &srcs,
+            progs: &progs,
+        },
+        RgbRenderOpts {
+            style: &style,
+            lupton: None,
+            color_formula: Some(&cf),
+        },
         true,
     ) {
         assert_eq!(rgba.len(), n * n * 4);

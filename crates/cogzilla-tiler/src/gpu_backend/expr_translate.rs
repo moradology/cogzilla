@@ -8,7 +8,7 @@ use cogzilla_gpu::{
 };
 use cogzilla_kernel::expr_vm::Op;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ExprProgram, ResampleMode, SingleBandStyle, SpectralExpr,
+    BandSource, ColorFormula, ExprProgram, ResampleMode, SpectralExpr,
 };
 
 use super::*;
@@ -122,24 +122,21 @@ impl GpuBackend {
         Self::compile_ops_to_gpu(expr.to_ops()?)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_bbox_instrs(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        out: StyledOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let gpu_mode = map_resample_on(out.style.resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
             return None;
         }
-        let out_kind = styled_pixel_output(style.format, return_mask, false)?;
+        let out_kind = styled_pixel_output(out.style.format, out.return_mask, false)?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -147,13 +144,15 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
-            gpu_mode.to_policy_op(),
-            dst_w * dst_h,
-            coord_upload_bytes,
-            readback_bytes,
-            active,
+            PolicyGate {
+                op: gpu_mode.to_policy_op(),
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes,
+                active,
+            },
         )?;
-        let lut_u32 = pack_rgb_lut(rgb_lut);
+        let lut_u32 = pack_rgb_lut(out.rgb_lut);
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         Some((
             CoalescedJob::Expr {
@@ -161,8 +160,8 @@ impl GpuBackend {
                 plan,
                 mode: gpu_mode,
                 instrs: instrs.to_vec(),
-                rescale_min: style.rescale_min,
-                rescale_max: style.rescale_max,
+                rescale_min: out.style.rescale_min,
+                rescale_max: out.style.rescale_max,
                 lut_u32,
                 output: out_kind.into(),
             },
@@ -173,24 +172,20 @@ impl GpuBackend {
     }
 
     /// Built-in `SpectralExpr` GPU render with an explicit 256-entry RGB LUT.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_spectral_with_lut(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         expr: SpectralExpr,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         let instrs = Self::compile_spectral_to_gpu(expr)?;
-        self.try_render_bbox_instrs(cache_key, coords, srcs, &instrs, style, rgb_lut, return_mask)
+        self.try_render_bbox_instrs(cache_key, coords, srcs, &instrs, out)
     }
 
     /// Attempt GPU-accelerated built-in `SpectralExpr` raw `f32` rendering for `.npy`, `.tif`,
     /// `.f32`, and multi-scene mosaic routes.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_spectral_f32(
         &self,
         cache_key: Option<MultiBandSlabKey>,
@@ -204,49 +199,32 @@ impl GpuBackend {
     }
 
     /// Multi-band `ExprProgram` GPU render with an explicit 256-entry RGB LUT.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_expr_with_lut(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        expr: ExprBands<'_>,
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
-        let instrs = Self::compile_expr_to_gpu(prog)?;
-        self.try_render_bbox_instrs(cache_key, coords, srcs, &instrs, style, rgb_lut, return_mask)
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        self.try_render_bbox_instrs(expr.cache_key, coords, expr.srcs, &instrs, out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_instrs(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_instrs(
-            cache_key,
-            coords,
-            srcs,
-            instrs,
-            style,
-            rgb_lut,
-            return_mask,
-            active,
-        )?;
-        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+        let (job, out_kind, dst_w, dst_h) =
+            self.prepare_bbox_instrs(cache_key, coords, srcs, instrs, out, active)?;
+        self.submit_styled(job, out_kind, (dst_w, dst_h), out)
     }
 
     /// Attempt GPU-accelerated raw `f32` multi-band `ExprProgram` evaluation for `.npy`, `.tif`,
     /// `.f32`, and mosaic routes (reusing `multi_slab_cache`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_expr_f32(
         &self,
         cache_key: Option<MultiBandSlabKey>,
@@ -259,7 +237,6 @@ impl GpuBackend {
         self.try_render_bbox_instrs_f32(cache_key, coords, srcs, &instrs, resample)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_instrs_f32(
         &self,
         cache_key: Option<MultiBandSlabKey>,
@@ -277,11 +254,13 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
             cache_key,
             srcs,
-            gpu_mode.to_policy_op(),
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 4,
-            active,
+            PolicyGate {
+                op: gpu_mode.to_policy_op(),
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 4,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let raw = self

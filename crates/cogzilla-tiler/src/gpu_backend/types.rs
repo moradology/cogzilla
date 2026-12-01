@@ -542,3 +542,106 @@ impl GpuBboxResult {
         }
     }
 }
+
+/// Shared polygon coverage, area-weighting, histogram, and percentile parameters for
+/// `GpuBackend::try_reduce_weighted_zonal_stats` and
+/// `GpuBackend::try_reduce_weighted_zonal_expr_stats`.
+#[derive(Debug, Clone, Copy)]
+pub struct WeightedZonalConfig<'a> {
+    pub covs: &'a [f32],
+    pub win_w: usize,
+    pub row_areas: &'a [f32],
+    pub area_weighted: bool,
+    pub cov_eps: f32,
+    pub pixel_set_eps: f32,
+    pub num_bins: usize,
+    pub hist_range: Option<(f64, f64)>,
+    pub percentiles: &'a [f64],
+}
+
+/// Dual-`CoordPlan` pansharpening request for `GpuBackend::try_render_pansharpen_dual`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PansharpenDualRequest<'a> {
+    pub ms_cache_key: Option<MultiBandSlabKey>,
+    pub ms_coords: BboxCoordSource<'a>,
+    pub ms_srcs: &'a [BandSource<'a>],
+    pub pan_cog_id: u64,
+    pub pan_ifd_idx: usize,
+    pub pan_band0: u16,
+    pub pan_coords: BboxCoordSource<'a>,
+    pub pan_src: &'a BandSource<'a>,
+    pub params: &'a PansharpenParams,
+    pub ms_resample: ResampleMode,
+    pub pan_resample: ResampleMode,
+    pub rescale_min: [f32; 3],
+    pub rescale_max: [f32; 3],
+    pub format: OutputFormat,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+}
+
+/// Already-sampled 3-band `f32` planes and output options for
+/// `GpuBackend::try_eval_lupton_rgb_planes`.
+#[derive(Debug, Clone, Copy)]
+pub struct LuptonPlanesRequest<'a> {
+    pub planes: [&'a [f32]; 3],
+    pub w: usize,
+    pub h: usize,
+    pub params: &'a LuptonParams,
+    pub format: OutputFormat,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+}
+
+/// Single-band COG slab-cache identity `(cog_id, ifd_idx, band0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CogBandSourceId {
+    pub cog_id: u64,
+    pub ifd_idx: usize,
+    pub band0: u16,
+}
+
+/// Multi-band COG slab-cache identity `(cog_id, ifd_idx, bands_1based)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CogMultiBandSourceId<'a> {
+    pub cog_id: u64,
+    pub ifd_idx: usize,
+    pub bands_1based: &'a [u16],
+}
+
+/// Algorithm, optional post-filter expression, and styling for `GpuBackend::try_render_speckle`.
+#[derive(Debug, Clone, Copy)]
+pub struct SpeckleTileSpec<'a> {
+    pub algorithm: SpeckleAlgorithm,
+    pub post: Option<SpectralExpr>,
+    pub single_style: &'a SingleBandStyle,
+    pub rgb_style: Option<&'a RgbStyle>,
+}
+
+/// DEM algorithm and pixel spacing for GPU DEM tile/bbox rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct DemTileParams {
+    pub algorithm: DemAlgorithm,
+    pub pixel_size_x_m: f32,
+    pub pixel_size_y_m: f32,
+}
+
+impl DemTileParams {
+    /// Construct isotropic DEM parameters (`pixel_size_x_m == pixel_size_y_m`).
+    #[inline]
+    pub const fn isotropic(algorithm: DemAlgorithm, pixel_size_m: f32) -> Self {
+        Self {
+            algorithm,
+            pixel_size_x_m: pixel_size_m,
+            pixel_size_y_m: pixel_size_m,
+        }
+    }
+}
+
+/// Pointwise terrain algorithm, resampling mode, and output format for GPU terrain rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainOutputParams {
+    pub algorithm: DemAlgorithm,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+}

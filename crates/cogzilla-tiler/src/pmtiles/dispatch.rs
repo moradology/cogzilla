@@ -53,7 +53,13 @@ pub async fn dispatch_terrain_n<const N: usize>(
             };
             if let Some(gpu) = gpu
                 && let Some(bytes) = gpu
-                    .try_render_dem::<N>(None, 0, 0, &plan, src, *algorithm, pixel_size_m, &style)
+                    .try_render_dem::<N>(
+                        None,
+                        &plan,
+                        src,
+                        crate::gpu_types::DemTileParams::isotropic(*algorithm, pixel_size_m),
+                        &style,
+                    )
                     .await
             {
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
@@ -67,7 +73,16 @@ pub async fn dispatch_terrain_n<const N: usize>(
         BandRequest::Terrain { algorithm, .. } => {
             if let Some(gpu) = gpu
                 && let Some(bytes) = gpu
-                    .try_render_terrain::<N>(None, 0, 0, &plan, src, *algorithm, resample, format)
+                    .try_render_terrain::<N>(
+                        None,
+                        &plan,
+                        src,
+                        crate::gpu_types::TerrainOutputParams {
+                            algorithm: *algorithm,
+                            resample,
+                            format,
+                        },
+                    )
                     .await
             {
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
