@@ -231,7 +231,12 @@ async fn handle_mock_request(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let (range_h, if_range_h, inm_h) = (hdr("range"), hdr("if-range"), hdr("if-none-match"));
+    let (range_h, if_range_h, inm_h, im_h) = (
+        hdr("range"),
+        hdr("if-range"),
+        hdr("if-none-match"),
+        hdr("if-match"),
+    );
     if req.method() == Method::HEAD {
         stats.head_requests.fetch_add(1, Ordering::SeqCst);
     } else {
@@ -266,6 +271,16 @@ async fn handle_mock_request(
     };
 
     let total = entry.data.len();
+    if req.method() == Method::GET
+        && im_h.as_deref().is_some_and(|v| v.trim() != "*" && v.trim() != entry.etag)
+    {
+        stats.request_log.lock().unwrap().push((method, path, None));
+        return Response::builder()
+            .status(StatusCode::PRECONDITION_FAILED)
+            .header("etag", &entry.etag)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+    }
     if req.method() == Method::GET
         && inm_h.as_deref().is_some_and(|v| v.trim() == entry.etag)
     {

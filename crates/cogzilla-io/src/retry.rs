@@ -338,6 +338,102 @@ where
         .bytes)
 }
 
+/// Execute a 1-byte conditional revalidation GET (`Range: bytes=0-0` + `If-None-Match` or
+/// `If-Modified-Since`) through the shared retry, AIMD limiter, and `IoMetrics` pipeline.
+///
+/// Returns `Ok(true)` when the origin reports `304 Not Modified` or returns the same
+/// `ETag`/`Last-Modified`, `Ok(false)` when the validator changed, or `Err` on HTTP/transport
+/// failure (e.g. `404` when deleted).
+pub(crate) async fn execute_revalidate_with_retry<F>(
+    mut build_req: F,
+    validator: &RemoteValidator,
+    max_retries: u32,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+) -> Result<bool, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    if validator.etag.is_none() && validator.last_modified.is_none() {
+        return Ok(false);
+    }
+    let mut attempt = 0u32;
+    loop {
+        let permit = limiter.acquire().await;
+        let (req, redacted_url) = build_req()?;
+        metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if attempt < max_retries && is_retryable_transport_error(&e) => {
+                permit.on_throttle();
+                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                attempt += 1;
+                continue;
+            }
+            Err(e) => {
+                if is_retryable_transport_error(&e) {
+                    permit.on_throttle();
+                }
+                return Err(io_error_from_reqwest(e));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 304 {
+            permit.on_success();
+            return Ok(true);
+        }
+        if status == 200 || status == 206 {
+            let resp_etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let resp_lm = resp
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            permit.on_success();
+            let unchanged = match (&validator.etag, &resp_etag) {
+                (Some(exp), Some(got)) => exp == got,
+                _ => match (&validator.last_modified, &resp_lm) {
+                    (Some(exp), Some(got)) => exp == got,
+                    _ => false,
+                },
+            };
+            // Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) so
+            // reqwest can return the HTTP/1.1 keep-alive connection to the pool instead of
+            // tearing it down. Never drain a `200` (origin may have ignored Range on a huge file).
+            if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
+                let _ = resp.bytes().await;
+            }
+            return Ok(unchanged);
+        }
+        if is_retryable_status(status) && attempt < max_retries {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            permit.on_throttle();
+            tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
+            attempt += 1;
+            continue;
+        }
+        if is_retryable_status(status) {
+            permit.on_throttle();
+        }
+        return Err(IoError::HttpStatus {
+            status,
+            url: redacted_url,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -541,5 +637,190 @@ mod tests {
             .max_retries,
             3
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_backends_capture_etag_enforce_if_match_and_revalidate() {
+        use std::sync::Mutex;
+
+        use crate::cloud::AzureTokenCache;
+        use crate::error::{IoError, RemoteValidator};
+        use crate::s3::DynamicCredsCache;
+
+        #[derive(Clone)]
+        struct ObjState {
+            body: Vec<u8>,
+            etag: String,
+            missing: bool,
+        }
+
+        let state = Arc::new(Mutex::new(ObjState {
+            body: b"0123456789abcdef".to_vec(),
+            etag: "\"v1-cloud\"".into(),
+            missing: false,
+        }));
+        let state_srv = Arc::clone(&state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let st = Arc::clone(&state_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let st = Arc::clone(&st);
+                        async move {
+                            let cur = st.lock().unwrap().clone();
+                            if cur.missing {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::NOT_FOUND)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            let hdr = |k: &str| {
+                                req.headers()
+                                    .get(k)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_string)
+                            };
+                            if hdr("if-match").as_deref().is_some_and(|v| v != cur.etag) {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::PRECONDITION_FAILED)
+                                    .header("etag", &cur.etag)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            if hdr("if-none-match").as_deref().is_some_and(|v| v == cur.etag) {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_MODIFIED)
+                                    .header("etag", &cur.etag)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap());
+                            }
+                            let total = cur.body.len();
+                            let (s, e_inc) = hdr("range")
+                                .and_then(|r| r.strip_prefix("bytes=").map(str::to_string))
+                                .and_then(|r| {
+                                    let (a, b) = r.split_once('-')?;
+                                    Some((
+                                        a.parse::<usize>().ok()?,
+                                        b.parse::<usize>().ok()?.min(total - 1),
+                                    ))
+                                })
+                                .unwrap_or((0, total - 1));
+                            let slice = Bytes::copy_from_slice(&cur.body[s..=e_inc]);
+                            Ok(Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header("content-range", format!("bytes {s}-{e_inc}/{total}"))
+                                .header("etag", &cur.etag)
+                                .header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                                .body(Full::new(slice))
+                                .unwrap())
+                        }
+                    });
+                    let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), svc).await;
+                });
+            }
+        });
+        let ep = format!("http://127.0.0.1:{}", addr.port());
+        let client = reqwest::Client::new();
+
+        let s3_src = CogSource::RemoteS3 {
+            bucket: "bkt".into(),
+            key: "a.pmtiles".into(),
+            client: client.clone(),
+            s3_cfg: S3Config {
+                access_key: String::new(),
+                secret_key: String::new(),
+                session_token: None,
+                region: "us-east-1".into(),
+                endpoint_url: Some(ep.clone()),
+                no_sign_request: true,
+                requester_pays: false,
+                force_path_style: true,
+                max_retries: 0,
+            },
+            dynamic_creds: Arc::new(DynamicCredsCache::default()),
+            metrics: Arc::new(IoMetrics::default()),
+            limiter: Arc::new(AimdLimiter::new(1, 8)),
+        };
+        let gcs_src = CogSource::RemoteGcs {
+            bucket: "bkt".into(),
+            key: "a.pmtiles".into(),
+            client: client.clone(),
+            cfg: GcsConfig {
+                endpoint: ep.clone(),
+                no_sign: true,
+                bearer_token: None,
+                hmac_access_key: None,
+                hmac_secret_key: None,
+                user_project: None,
+                max_retries: 0,
+            },
+            token_cache: Arc::new(GcsTokenCache::default()),
+            metrics: Arc::new(IoMetrics::default()),
+            limiter: Arc::new(AimdLimiter::new(1, 8)),
+        };
+        let az_src = CogSource::RemoteAzure {
+            target: AzureTarget {
+                account: "acct".into(),
+                container: "cont".into(),
+                blob: "a.pmtiles".into(),
+            },
+            client: client.clone(),
+            cfg: AzureConfig {
+                endpoint_override: Some(ep.clone()),
+                no_sign: true,
+                sas_token: None,
+                bearer_token: None,
+                access_key: None,
+                max_retries: 0,
+            },
+            token_cache: Arc::new(AzureTokenCache::default()),
+            metrics: Arc::new(IoMetrics::default()),
+            limiter: Arc::new(AimdLimiter::new(1, 8)),
+        };
+
+        for (label, src) in [("s3", &s3_src), ("gcs", &gcs_src), ("azure", &az_src)] {
+            {
+                let mut g = state.lock().unwrap();
+                g.etag = "\"v1-cloud\"".into();
+                g.missing = false;
+            }
+            // 1. Initial range fetch captures ETag, Last-Modified, and total_size.
+            let rr = src.fetch_range_with_meta(0, 8, None).await.unwrap();
+            assert_eq!(&rr.bytes[..], b"01234567", "{label}");
+            assert_eq!(rr.etag.as_deref(), Some("\"v1-cloud\""), "{label}");
+            assert_eq!(rr.total_size, Some(16), "{label}");
+
+            let v1 = RemoteValidator {
+                etag: rr.etag.clone(),
+                last_modified: rr.last_modified.clone(),
+            };
+
+            // 2. Revalidate unchanged -> Ok(true) via 304 Not Modified.
+            assert!(src.revalidate_remote(&v1).await.unwrap(), "{label} unchanged");
+
+            // 3. Mutate object ETag -> conditional range fetch returns SourceChanged (412),
+            //    and revalidate_remote returns Ok(false).
+            state.lock().unwrap().etag = "\"v2-cloud\"".into();
+            let err = src.fetch_range_with_meta(8, 16, Some(&v1)).await.unwrap_err();
+            assert!(
+                matches!(err.root(), IoError::SourceChanged { .. }),
+                "{label} expected SourceChanged on 412, got {err:?}"
+            );
+            assert!(!src.revalidate_remote(&v1).await.unwrap(), "{label} changed");
+
+            // 4. Deleted object -> revalidate_remote returns 404 error.
+            state.lock().unwrap().missing = true;
+            let del_err = src.revalidate_remote(&v1).await.unwrap_err();
+            assert!(
+                matches!(del_err.root(), IoError::HttpStatus { status: 404, .. }),
+                "{label} expected 404 on delete, got {del_err:?}"
+            );
+        }
     }
 }

@@ -4,8 +4,6 @@ use std::fs::File;
 use std::path::Path;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::Arc;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use std::sync::atomic::Ordering;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use bytes::Bytes;
@@ -14,8 +12,8 @@ use memmap2::Mmap;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cloud::{
-    AzureConfig, AzureTarget, AzureTokenCache, GcsConfig, GcsTokenCache,
-    fetch_azure_range_with_cache, fetch_gcs_range, parse_azure_uri, parse_gcs_uri,
+    AzureConfig, AzureTarget, AzureTokenCache, GcsConfig, GcsTokenCache, parse_azure_uri,
+    parse_gcs_uri,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use crate::error::io_error_from_reqwest;
@@ -27,8 +25,6 @@ pub use crate::error::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::AimdLimiter;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::retry::{is_retryable_status, is_retryable_transport_error, retry_backoff_duration};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::{DynamicCredsCache, S3Config, parse_s3_uri};
 
@@ -358,7 +354,7 @@ impl CogSource {
             } => {
                 let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
                 let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
-                let data = crate::s3::fetch_s3_object_capped(
+                crate::s3::fetch_s3_range_with_meta(
                     &crate::s3::S3RequestContext {
                         client,
                         cfg: s3_cfg,
@@ -368,16 +364,11 @@ impl CogSource {
                     },
                     bucket,
                     key,
-                    Some(&range_hdr),
+                    &range_hdr,
                     expected_len,
+                    validator,
                 )
-                .await?;
-                Ok(RangeResponse {
-                    bytes: data,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                .await
             }
             Self::RemoteHttp {
                 url,
@@ -419,7 +410,7 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let bytes = fetch_gcs_range(
+                crate::cloud::fetch_gcs_range_with_meta(
                     client,
                     bucket,
                     key,
@@ -427,16 +418,11 @@ impl CogSource {
                     token_cache,
                     start,
                     end,
+                    validator,
                     metrics,
                     limiter,
                 )
-                .await?;
-                Ok(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                .await
             }
             Self::RemoteAzure {
                 target,
@@ -446,7 +432,7 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let bytes = fetch_azure_range_with_cache(
+                crate::cloud::fetch_azure_range_with_meta(
                     &crate::cloud::AzureRequestContext {
                         client,
                         cfg,
@@ -457,14 +443,9 @@ impl CogSource {
                     target,
                     start,
                     end,
+                    validator,
                 )
-                .await?;
-                Ok(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                .await
             }
         }
     }
@@ -706,101 +687,104 @@ impl CogSource {
         }
     }
 
-    /// Revalidate a cached remote HTTP source using `If-None-Match` / `If-Modified-Since` on a
-    /// 1-byte `Range: bytes=0-0` GET (avoiding `HEAD`, which some origins forbid).
+    /// Revalidate a cached remote HTTP or cloud (S3, GCS, Azure) source using `If-None-Match` /
+    /// `If-Modified-Since` on a 1-byte `Range: bytes=0-0` GET (avoiding `HEAD`, which some origins
+    /// forbid).
     /// Returns `Ok(true)` if unchanged, `Ok(false)` if modified and must be re-opened, or `Err`
     /// if the origin reports an error (e.g. `404` when deleted).
     pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
-        let Self::RemoteHttp {
-            url,
-            client,
-            metrics,
-            limiter,
-            max_retries,
-        } = self
-        else {
-            return Ok(false);
-        };
-        if validator.etag.is_none() && validator.last_modified.is_none() {
-            return Ok(false);
-        }
-        let mut attempt = 0u32;
-        loop {
-            let permit = limiter.acquire().await;
-            metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
-            let mut req = client.get(url).header("Range", "bytes=0-0");
-            if let Some(ref etag) = validator.etag {
-                req = req.header("If-None-Match", etag);
-            } else if let Some(ref lm) = validator.last_modified {
-                req = req.header("If-Modified-Since", lm);
-            }
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(e) if attempt < *max_retries && is_retryable_transport_error(&e) => {
-                    permit.on_throttle();
-                    tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
-                    attempt += 1;
-                    continue;
-                }
-                Err(e) => {
-                    if is_retryable_transport_error(&e) {
-                        permit.on_throttle();
-                    }
-                    return Err(io_error_from_reqwest(e));
-                }
-            };
-            let status = resp.status().as_u16();
-            if status == 304 {
-                permit.on_success();
-                return Ok(true);
-            }
-            if status == 200 || status == 206 {
-                let resp_etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let resp_lm = resp
-                    .headers()
-                    .get("last-modified")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                permit.on_success();
-                let unchanged = match (&validator.etag, &resp_etag) {
-                    (Some(exp), Some(got)) => exp == got,
-                    _ => match (&validator.last_modified, &resp_lm) {
-                        (Some(exp), Some(got)) => exp == got,
-                        _ => false,
+        match self {
+            Self::LocalMmap { .. } => Ok(false),
+            Self::RemoteHttp {
+                url,
+                client,
+                metrics,
+                limiter,
+                max_retries,
+            } => {
+                let redacted = redact_http_url(url);
+                crate::retry::execute_revalidate_with_retry(
+                    || {
+                        let mut req = client.get(url).header("Range", "bytes=0-0");
+                        if let Some(ref etag) = validator.etag {
+                            req = req.header("If-None-Match", etag);
+                        } else if let Some(ref lm) = validator.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
+                        Ok((req, redacted.clone()))
                     },
-                };
-                // Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) so
-                // reqwest can return the HTTP/1.1 keep-alive connection to the pool instead of
-                // tearing it down. Never drain a `200` (origin may have ignored Range on a huge file).
-                if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
-                    let _ = resp.bytes().await;
-                }
-                return Ok(unchanged);
+                    validator,
+                    *max_retries,
+                    limiter,
+                    metrics,
+                )
+                .await
             }
-            if is_retryable_status(status) && attempt < *max_retries {
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok());
-                permit.on_throttle();
-                tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
-                attempt += 1;
-                continue;
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => {
+                crate::s3::revalidate_s3_object(
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
+                    bucket,
+                    key,
+                    validator,
+                )
+                .await
             }
-            if is_retryable_status(status) {
-                permit.on_throttle();
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::revalidate_gcs_object(
+                    client,
+                    bucket,
+                    key,
+                    cfg,
+                    token_cache,
+                    validator,
+                    metrics,
+                    limiter,
+                )
+                .await
             }
-            return Err(IoError::HttpStatus {
-                status,
-                url: redact_http_url(url),
-            });
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                crate::cloud::revalidate_azure_object(
+                    &crate::cloud::AzureRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
+                    target,
+                    validator,
+                )
+                .await
+            }
         }
     }
 

@@ -301,9 +301,16 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 }
 
                 let open_gen = pmtiles.metrics.archives_opened.load(Ordering::Relaxed) + 1;
+                let scheme_tag = match source {
+                    CogSource::RemoteHttp { .. } => "http",
+                    CogSource::RemoteS3 { .. } => "s3",
+                    CogSource::RemoteGcs { .. } => "gcs",
+                    CogSource::RemoteAzure { .. } => "azure",
+                    CogSource::LocalMmap { .. } => "local",
+                };
                 let validator = if rv.etag.is_some() || rv.last_modified.is_some() {
                     format!(
-                        "http:{}:{}:{}",
+                        "{scheme_tag}:{}:{}:{}",
                         rv.etag.as_deref().unwrap_or(""),
                         rv.last_modified.as_deref().unwrap_or(""),
                         first.total_size.unwrap_or(0)
@@ -311,18 +318,13 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 } else {
                     format!("remote:gen:{open_gen}")
                 };
-                let is_http = matches!(source, CogSource::RemoteHttp { .. });
                 let remote_validator =
                     (rv.etag.is_some() || rv.last_modified.is_some()).then_some(rv.clone());
-                let freshness = if is_http {
-                    PmTilesFreshness::Remote {
-                        validator: rv,
-                        opened_at: Instant::now(),
-                        last_checked_ms: AtomicU64::new(0),
-                        revalidate_lock: tokio::sync::Mutex::new(()),
-                    }
-                } else {
-                    PmTilesFreshness::Cloud
+                let freshness = PmTilesFreshness::Remote {
+                    validator: rv,
+                    opened_at: Instant::now(),
+                    last_checked_ms: AtomicU64::new(0),
+                    revalidate_lock: tokio::sync::Mutex::new(()),
                 };
                 Ok(Arc::new(OpenedPmTiles {
                     store_id,
@@ -471,6 +473,28 @@ pub async fn fetch_uncompressed_tile_payload(
     )
     .map_err(map_pmtiles_err)?;
     Ok(Bytes::from(dec))
+}
+
+/// Fetch a zero-decode pass-through tile payload from `archive` without swallowing
+/// [`IoError::SourceChanged`], so callers caching by `archive.validator` can reopen and retry
+/// with the updated validator and cache key.
+pub async fn fetch_passthrough_tile(
+    pmtiles: &PmTilesState,
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Bytes, TilerError> {
+    let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
+        pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
+        return Err(TilerError::NoContent);
+    };
+    let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
+    pmtiles
+        .metrics
+        .passthrough_hits
+        .fetch_add(1, Ordering::Relaxed);
+    Ok(bytes)
 }
 
 /// Fetch a zero-decode pass-through tile payload, retrying once if the remote archive changed.
