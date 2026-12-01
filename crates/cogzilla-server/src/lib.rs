@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(unreachable_pub)]
 
 //! Thin standalone HTTP/1.1 + HTTP/2 server shell around [`cogzilla_api`].
 //!

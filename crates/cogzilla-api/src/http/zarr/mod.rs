@@ -34,7 +34,7 @@ pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
 /// stores into [`ZarrStore`] via [`cogzilla_tiler::zarr::ByteStoreZarrAdapter`] (#855).
-pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_tiler::deps::io::CogStore>>;
+pub(crate) type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
 pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::deps::io::CogStore>>;
@@ -144,7 +144,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
     }
 }
 
-pub fn zarr_error_status(err: &ZarrError) -> StatusCode {
+pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
     classify_zarr_error(err).status()
 }
 
@@ -249,7 +249,7 @@ pub(super) fn zarr_error_to_response_with_caches(
     zarr_error_to_response(err)
 }
 
-pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
+pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
