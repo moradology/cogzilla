@@ -59,6 +59,21 @@ CASES = [
     ("blosclz_bitshuffle_f8_1001", "blosclz", BITSHUFFLE, "<f8", 1001, 0, None, 0),
     # 100 elements per block: below the 128-element minimum, so c-blosc sets the no-split bit
     ("lz4_shuffle_i4_365_bs400", "lz4", SHUFFLE, "<i4", 365, 400, None, 0),
+    # bit-shuffled and byte-shuffled blocks for each typesize the reader has its own loop for
+    # (1, 2, 4, 8, 16) and two it handles with the general loop (3, 12)
+    ("zstd_bitshuffle_u1_4096", "zstd", BITSHUFFLE, "u1", 4096, 0, None, 0),
+    ("zstd_bitshuffle_u2_4096", "zstd", BITSHUFFLE, "<u2", 4096, 0, None, 0),
+    ("zstd_bitshuffle_f8_1024", "zstd", BITSHUFFLE, "<f8", 1024, 0, None, 0),
+    ("zstd_bitshuffle_c16_512", "zstd", BITSHUFFLE, "<c16", 512, 0, None, 0),
+    ("zstd_bitshuffle_t3_1024", "zstd", BITSHUFFLE, "<i4", 768, 0, 3, 0),
+    ("zstd_bitshuffle_t12_256", "zstd", BITSHUFFLE, "<i4", 768, 0, 12, 0),
+    ("zstd_shuffle_u2_3001", "zstd", SHUFFLE, "<u2", 3001, 0, None, 0),
+    ("zstd_shuffle_f4_2500", "zstd", SHUFFLE, "<f4", 2500, 0, None, 0),
+    ("zstd_shuffle_f8_1001", "zstd", SHUFFLE, "<f8", 1001, 0, None, 0),
+    ("zstd_shuffle_c16_513", "zstd", SHUFFLE, "<c16", 513, 0, None, 0),
+    ("zstd_shuffle_t3_1024_plus2", "zstd", SHUFFLE, "<i4", 768, 0, 3, 2),
+    ("zstd_shuffle_t12_256", "zstd", SHUFFLE, "<i4", 768, 0, 12, 0),
+    ("lz4_shuffle_c16_513", "lz4", SHUFFLE, "<c16", 513, 0, None, 0),
 ]
 
 
@@ -68,6 +83,8 @@ def values(dtype: str, count: int, seed: int) -> np.ndarray:
     dt = np.dtype(dtype)
     if dt.kind == "f":
         return (walk * 0.25).astype(dt)
+    if dt.kind == "c":
+        return (walk * 0.25 + 1j * walk[::-1]).astype(dt)
     return walk.astype(dt)
 
 
