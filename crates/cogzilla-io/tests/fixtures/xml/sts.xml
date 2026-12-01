@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleWithWebIdentityResult>
+    <SubjectFromWebIdentityToken>fixture</SubjectFromWebIdentityToken>
+    <Credentials>
+      <SessionToken> token&#x2B;<![CDATA[&tail=]]> </SessionToken>
+      <SecretAccessKey>synthetic&amp;secret/</SecretAccessKey>
+      <Expiration>2099-01-01T00:00:00Z</Expiration>
+      <AccessKeyId> SYNTHETIC-ACCESS-KEY </AccessKeyId>
+    </Credentials>
+    <AssumedRoleUser><Arn>arn:aws:sts::123456789012:assumed-role/fixture/session</Arn></AssumedRoleUser>
+  </AssumeRoleWithWebIdentityResult>
+  <ResponseMetadata><RequestId>fixture</RequestId></ResponseMetadata>
+</AssumeRoleWithWebIdentityResponse>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<EnumerationResults ServiceEndpoint="https://example.invalid/" ContainerName="fixture">
+  <Blobs>
+    <Blob><Name>café&amp;short.tif</Name><Metadata><Name>unrelated</Name></Metadata></Blob>
+    <BlobPrefix><Name>directory/</Name></BlobPrefix>
+    <Blob><Name Encoded="true">special%EF%BF%BE%2B%2520</Name></Blob>
+  </Blobs>
+  <NextMarker />
+</EnumerationResults>
