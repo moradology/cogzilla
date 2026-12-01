@@ -77,6 +77,10 @@ terraform apply \
 
 The module downloads the matching `cogzilla-lambda-v0.14.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
 
+When `enable_cloudfront = true`, the distribution attaches:
+- A `viewer-request` CloudFront Function ([cloudfront_forwarded_headers.js](terraform/cloudfront_forwarded_headers.js)) and origin request policy that copy the viewer `Host` into `X-Forwarded-Host` and forward `X-Forwarded-Host` + `X-Forwarded-Proto` to Lambda without overriding the origin `Host` header, so TileJSON and OGC links point back to CloudFront (or any custom CNAME alias) instead of the raw Lambda Function URL.
+- A cache policy that whitelists `Accept` in both the cache key and origin request, preserving content negotiation (for example, `GET /colorMaps/viridis` returning `application/json`, `image/png`, or `text/html` as separate cached variants).
+
 ## Configuration
 
 | Env Variable | Default | Purpose |
