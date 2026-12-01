@@ -384,15 +384,7 @@ impl CrsModel {
                 })?;
                 Self::from_epsg(code16)
             }
-            Crs::Wkt(wkt) => {
-                let code = crate::parse::extract_epsg_from_wkt(wkt).ok_or_else(|| {
-                    ProjError::InvalidCrsString {
-                        input: wkt.clone(),
-                        reason: "WKT does not contain a top-level EPSG authority code".into(),
-                    }
-                })?;
-                Self::from_epsg(code)
-            }
+            Crs::Wkt(wkt) => Self::from_wkt(wkt).map(|(model, _)| model),
             Crs::Proj4(proj) => Self::from_user_str(proj).map(|(model, _)| model),
         }
     }

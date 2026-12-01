@@ -211,9 +211,133 @@ pub fn resolve_zone_crs_and_bbox(
 }
 
 #[cfg(feature = "parquet")]
+fn validate_geoparquet_projjson(
+    raw: &serde_json::Value,
+    code: u16,
+    model: &CrsModel,
+) -> Result<(), TilerError> {
+    let Some(obj) = raw.as_object() else {
+        return Ok(());
+    };
+    let mut params = cogzilla_proj::DeclaredCrsParams::default();
+    let crs_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if crs_type.eq_ignore_ascii_case("ProjectedCRS") {
+        params.is_geographic = Some(false);
+    } else if crs_type.eq_ignore_ascii_case("GeographicCRS")
+        || crs_type.eq_ignore_ascii_case("GeodeticCRS")
+    {
+        params.is_geographic = Some(true);
+    }
+    let geog_obj = if params.is_geographic == Some(false) {
+        obj.get("base_crs").and_then(|v| v.as_object())
+    } else {
+        Some(obj)
+    };
+    if let Some(geog) = geog_obj {
+        if let Some(datum) = geog
+            .get("datum")
+            .or_else(|| geog.get("datum_ensemble"))
+            .and_then(|v| v.as_object())
+        {
+            params.datum_name = datum
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if let Some(ellip) = datum.get("ellipsoid").and_then(|v| v.as_object()) {
+                params.ellipsoid_name = ellip
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                if let Some(a) = ellip
+                    .get("semi_major_axis")
+                    .or_else(|| ellip.get("radius"))
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                {
+                    let rf = ellip
+                        .get("inverse_flattening")
+                        .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
+                        .or_else(|| {
+                            ellip
+                                .get("semi_minor_axis")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .map(|b| if (a - b).abs() < 1e-9 { 0.0 } else { a / (a - b) })
+                        })
+                        .unwrap_or(0.0);
+                    params.ellipsoid = Some((a, rf));
+                }
+            }
+        }
+    }
+    if let Some(conv) = obj.get("conversion").and_then(|v| v.as_object()) {
+        if let Some(method) = conv.get("method").and_then(|v| v.as_object()) {
+            params.projection_method = method
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+        }
+        if let Some(ps) = conv.get("parameters").and_then(|v| v.as_array()) {
+            for p in ps {
+                let Some(pobj) = p.as_object() else { continue };
+                let Some(name) = pobj.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(val) = pobj
+                    .get("value")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite())
+                else {
+                    continue;
+                };
+                let norm = name.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+                match norm.as_str() {
+                    "central meridian"
+                    | "longitude of natural origin"
+                    | "longitude of false origin"
+                    | "longitude of origin" => params.lon0_deg = Some(val),
+                    "latitude of origin"
+                    | "latitude of natural origin"
+                    | "latitude of false origin" => params.lat0_deg = Some(val),
+                    "scale factor" | "scale factor at natural origin" => params.k0 = Some(val),
+                    "standard parallel 1" | "latitude of 1st standard parallel" => {
+                        params.std_parallel_1_deg = Some(val);
+                    }
+                    "standard parallel 2" | "latitude of 2nd standard parallel" => {
+                        params.std_parallel_2_deg = Some(val);
+                    }
+                    "false easting" | "easting at false origin" => {
+                        params.false_easting_m = Some(val);
+                    }
+                    "false northing" | "northing at false origin" => {
+                        params.false_northing_m = Some(val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    cogzilla_proj::validate_crs_params_against_epsg(code, model, &params).map_err(|detail| {
+        TilerError::BadRequest(format!(
+            "GeoParquet PROJJSON parameters contradict EPSG:{code}: {detail} (pass ?coord_crs=EPSG:<code>)"
+        ))
+    })
+}
+
+#[cfg(feature = "parquet")]
 fn resolve_geoparquet_crs(
     geo_crs: &cogzilla_parquet::GeoCrs,
 ) -> Result<Option<CrsModel>, TilerError> {
+    if geo_crs
+        .authority
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("EPSG"))
+        && let Some(code) = geo_crs.code.and_then(|c| u16::try_from(c).ok())
+        && let Ok(model) = CrsModel::from_epsg(code)
+    {
+        validate_geoparquet_projjson(&geo_crs.raw, code, &model)?;
+    }
     if geo_crs.is_wgs84() {
         return Ok(None);
     }
@@ -230,10 +354,18 @@ fn resolve_geoparquet_crs(
             ))),
         };
     }
-    if let Some(s) = geo_crs.raw.as_str()
-        && let Ok(model) = parse_crs_identifier(s)
-    {
-        return Ok((!model.is_wgs84_degrees()).then_some(model));
+    if let Some(s) = geo_crs.raw.as_str() {
+        if let Ok(model) = parse_crs_identifier(s) {
+            return Ok((!model.is_wgs84_degrees()).then_some(model));
+        }
+        if s.contains('[') || s.contains('(') {
+            let (model, _) = CrsModel::from_wkt(s).map_err(|e| {
+                TilerError::BadRequest(format!(
+                    "invalid GeoParquet WKT CRS: {e} (pass ?coord_crs=EPSG:<code>)"
+                ))
+            })?;
+            return Ok((!model.is_wgs84_degrees()).then_some(model));
+        }
     }
     Err(TilerError::BadRequest(
         "GeoParquet contains CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
@@ -259,9 +391,24 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
     {
         return Ok(None);
     }
+    let trimmed_wkt = meta.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if meta.code > 0 {
         return match u16::try_from(meta.code) {
-            Ok(code) => non_wgs84_epsg(code, "FlatGeobuf CRS"),
+            Ok(code) => {
+                let model = CrsModel::from_epsg(code).map_err(|e| {
+                    TilerError::BadRequest(format!(
+                        "unsupported FlatGeobuf CRS EPSG:{code}: {e} (pass ?coord_crs=EPSG:<code>)"
+                    ))
+                })?;
+                if let Some(wkt) = trimmed_wkt {
+                    cogzilla_proj::validate_wkt_against_epsg(wkt, code, &model).map_err(|detail| {
+                        TilerError::BadRequest(format!(
+                            "FlatGeobuf WKT parameters contradict EPSG:{code}: {detail} (pass ?coord_crs=EPSG:<code>)"
+                        ))
+                    })?;
+                }
+                Ok((!model.is_wgs84_degrees()).then_some(model))
+            }
             Err(_) => Err(TilerError::BadRequest(format!(
                 "unsupported FlatGeobuf CRS code {} (pass ?coord_crs=EPSG:<code>)",
                 meta.code
@@ -277,14 +424,13 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
     {
         return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
-    if let Some(wkt) = meta.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        return match cogzilla_proj::extract_epsg_from_wkt(wkt) {
-            Some(code) => non_wgs84_epsg(code, "FlatGeobuf WKT CRS"),
-            None => Err(TilerError::BadRequest(
-                "FlatGeobuf contains WKT CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
-                    .into(),
-            )),
-        };
+    if let Some(wkt) = trimmed_wkt {
+        let (model, _) = CrsModel::from_wkt(wkt).map_err(|e| {
+            TilerError::BadRequest(format!(
+                "FlatGeobuf WKT CRS error: {e}; pass ?coord_crs=EPSG:<code>"
+            ))
+        })?;
+        return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
     Ok(None)
 }

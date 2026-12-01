@@ -62,6 +62,26 @@ impl CrsModel {
         let model = Self::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
         Ok((model, code))
     }
+    /// Parse a WKT1 or WKT2 CRS string into `(CrsModel, epsg_code)`, validating that any
+    /// explicit parameters in the WKT (CRS kind, datum/ellipsoid, prime meridian, projection
+    /// method, projection parameters, linear unit) agree with the EPSG code's known definition.
+    ///
+    /// Returns [`ProjError::InvalidCrsString`] when the WKT has no top-level EPSG authority
+    /// code or when its explicit parameters contradict the named EPSG code.
+    pub fn from_wkt(wkt: &str) -> Result<(Self, u16), ProjError> {
+        let code = extract_epsg_from_wkt_raw(wkt).ok_or_else(|| ProjError::InvalidCrsString {
+            input: wkt.to_string(),
+            reason: "WKT does not contain a top-level EPSG authority code".into(),
+        })?;
+        let model = Self::from_epsg(code)?;
+        crate::wkt::validate_wkt_against_epsg(wkt, code, &model).map_err(|detail| {
+            ProjError::InvalidCrsString {
+                input: format!("EPSG:{code}"),
+                reason: format!("WKT parameters contradict EPSG:{code}: {detail}"),
+            }
+        })?;
+        Ok((model, code))
+    }
 }
 
 /// Parse a user CRS string (`EPSG:32610`, `CRS84`, URN, OGC URL, PROJ4 fragment, etc.) into
@@ -439,14 +459,27 @@ fn parse_proj4(
 }
 
 /// Extract the top-level EPSG code from a WKT1 (`AUTHORITY["EPSG","<code>"]`) or WKT2
-/// (`ID["EPSG",<code>]`) CRS string.
+/// (`ID["EPSG",<code>]`) CRS string, returning `None` if no top-level EPSG code is present
+/// or if the WKT's explicit CRS parameters contradict the EPSG code's known definition.
 ///
 /// Tracks bracket nesting depth outside double-quoted strings so only top-level (depth 1)
 /// `AUTHORITY` / `ID` clauses belonging to the outer CRS node are matched. Inner datum,
 /// ellipsoid, prime-meridian, base-CRS, and unit authorities (such as `9001` for metre) are
 /// ignored, even when they appear after the outer CRS authority or when the outer CRS has no
 /// authority clause of its own.
+///
+/// For a detailed mismatch error message, prefer [`CrsModel::from_wkt`].
 pub fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
+    let code = extract_epsg_from_wkt_raw(wkt)?;
+    if let Ok(model) = CrsModel::from_epsg(code)
+        && crate::wkt::validate_wkt_against_epsg(wkt, code, &model).is_err()
+    {
+        return None;
+    }
+    Some(code)
+}
+
+fn extract_epsg_from_wkt_raw(wkt: &str) -> Option<u16> {
     let bytes = wkt.as_bytes();
     let mut depth: usize = 0;
     let mut in_quotes = false;
@@ -846,6 +879,234 @@ mod tests {
                 CrsModel::from_user_str(bad_merc).is_err(),
                 "expected Mercator PROJ string to be refused: {bad_merc}"
             );
+        }
+    }
+
+    #[test]
+    fn wkt_refuses_contradicting_datum_ellipsoid_and_projection_issue_1267() {
+        // 1. NAD27 / Clarke 1866 UTM 11N WKT1 ending with AUTHORITY["EPSG","32611"] (WGS84)
+        let nad27_as_32611_wkt1 = concat!(
+            r#"PROJCS["NAD27 / UTM 11N","#,
+            r#"GEOGCS["NAD27",DATUM["North_American_Datum_1927","#,
+            r#"SPHEROID["Clarke 1866",6378206.4,294.978698213898]],"#,
+            r#"PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-117],"#,
+            r#"PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],"#,
+            r#"PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+        );
+        let err = CrsModel::from_wkt(nad27_as_32611_wkt1).unwrap_err();
+        assert!(err.to_string().contains("32611"), "{err}");
+        assert_eq!(extract_epsg_from_wkt(nad27_as_32611_wkt1), None);
+        assert!(CrsModel::from_crs(&cogzilla_raster::Crs::Wkt(nad27_as_32611_wkt1.into())).is_err());
+
+        // 2. NAD27 / Clarke 1866 UTM 11N WKT2 ending with ID["EPSG",32611]
+        let nad27_as_32611_wkt2 = concat!(
+            r#"PROJCRS["NAD27 / UTM 11N","#,
+            r#"BASEGEOGCRS["NAD27",DATUM["North American Datum 1927","#,
+            r#"ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]]],"#,
+            r#"CONVERSION["UTM 11N",METHOD["Transverse Mercator"],"#,
+            r#"PARAMETER["Latitude of natural origin",0],"#,
+            r#"PARAMETER["Longitude of natural origin",-117],"#,
+            r#"PARAMETER["Scale factor at natural origin",0.9996],"#,
+            r#"PARAMETER["False easting",500000],PARAMETER["False northing",0]],"#,
+            r#"CS[Cartesian,2],AXIS["E",east,LENGTHUNIT["metre",1]],ID["EPSG",32611]]"#,
+        );
+        assert!(CrsModel::from_wkt(nad27_as_32611_wkt2).is_err());
+        assert_eq!(extract_epsg_from_wkt(nad27_as_32611_wkt2), None);
+
+        // 3. Reverse fixture: WGS84 UTM 11N WKT1 & WKT2 ending with EPSG:26711 (NAD27)
+        let wgs84_as_26711_wkt1 = concat!(
+            r#"PROJCS["WGS 84 / UTM 11N","#,
+            r#"GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]],"#,
+            r#"PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-117],PARAMETER["scale_factor",0.9996],"#,
+            r#"PARAMETER["false_easting",500000],PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","26711"]]"#,
+        );
+        assert!(CrsModel::from_wkt(wgs84_as_26711_wkt1).is_err());
+        assert_eq!(extract_epsg_from_wkt(wgs84_as_26711_wkt1), None);
+
+        let wgs84_as_26711_wkt2 = concat!(
+            r#"PROJCRS["WGS 84 / UTM 11N","#,
+            r#"BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984","#,
+            r#"ELLIPSOID["WGS 84",6378137,298.257223563]]],"#,
+            r#"ID["EPSG",26711]]"#,
+        );
+        assert!(CrsModel::from_wkt(wgs84_as_26711_wkt2).is_err());
+
+        // 4. Projection method mismatch (LCC or Mercator with UTM EPSG:32611)
+        let lcc_as_32611 = concat!(
+            r#"PROJCS["Custom LCC",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Lambert_Conformal_Conic_2SP"],AUTHORITY["EPSG","32611"]]"#,
+        );
+        assert!(CrsModel::from_wkt(lcc_as_32611).is_err());
+
+        let merc_as_32611 = concat!(
+            r#"PROJCS["Custom Merc",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Mercator_1SP"],AUTHORITY["EPSG","32611"]]"#,
+        );
+        assert!(CrsModel::from_wkt(merc_as_32611).is_err());
+
+        // 5. UTM zone / central meridian mismatch (-123 for zone 10N vs EPSG:32611 = -117)
+        let zone10_as_32611 = concat!(
+            r#"PROJCS["UTM 10N",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-123],PARAMETER["scale_factor",0.9996],"#,
+            r#"PARAMETER["false_easting",500000],PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+        );
+        assert!(CrsModel::from_wkt(zone10_as_32611).is_err());
+
+        // 6. Hemisphere / false northing mismatch (10_000_000 south vs EPSG:32611 north = 0)
+        let south_as_north = concat!(
+            r#"PROJCS["UTM 11S",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-117],PARAMETER["false_northing",10000000],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+        );
+        assert!(CrsModel::from_wkt(south_as_north).is_err());
+
+        // 7. Geographic vs projected kind mismatch
+        assert!(
+            CrsModel::from_wkt(r#"GEOGCS["WGS 84",AUTHORITY["EPSG","32611"]]"#).is_err()
+        );
+        assert!(
+            CrsModel::from_wkt(r#"PROJCS["Projected",AUTHORITY["EPSG","4326"]]"#).is_err()
+        );
+
+        // 8. Linear unit mismatch (US survey foot vs metre-based EPSG:32611)
+        let foot_as_32611 = concat!(
+            r#"PROJCS["UTM 11N ft",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"UNIT["US survey foot",0.3048006096012192],AUTHORITY["EPSG","32611"]]"#,
+        );
+        assert!(CrsModel::from_wkt(foot_as_32611).is_err());
+    }
+
+    #[test]
+    fn wkt_accepts_valid_consistent_crs_definitions() {
+        let valid_cases: [(&str, u16); 9] = [
+            // WGS84 / UTM 11N (WKT1)
+            (
+                concat!(
+                    r#"PROJCS["WGS 84 / UTM 11N",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+                    r#"SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],"#,
+                    r#"UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],"#,
+                    r#"PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-117],"#,
+                    r#"PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],"#,
+                    r#"PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+                ),
+                32611,
+            ),
+            // NAD27 / UTM 11N (WKT1)
+            (
+                concat!(
+                    r#"PROJCS["NAD27 / UTM 11N",GEOGCS["NAD27",DATUM["North_American_Datum_1927","#,
+                    r#"SPHEROID["Clarke 1866",6378206.4,294.978698213898]],PRIMEM["Greenwich",0],"#,
+                    r#"UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],"#,
+                    r#"PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-117],"#,
+                    r#"PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],"#,
+                    r#"PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","26711"]]"#,
+                ),
+                26711,
+            ),
+            // Web Mercator EPSG:3857 (WKT1 with Mercator_1SP)
+            (
+                concat!(
+                    r#"PROJCS["Web Mercator",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+                    r#"SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],"#,
+                    r#"PROJECTION["Mercator_1SP"],PARAMETER["central_meridian",0],"#,
+                    r#"PARAMETER["scale_factor",1],PARAMETER["false_easting",0],"#,
+                    r#"PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","3857"]]"#,
+                ),
+                3857,
+            ),
+            // ETRS89 / LAEA Europe EPSG:3035 (WKT2 with ENSEMBLE)
+            (
+                concat!(
+                    r#"PROJCRS["ETRS89 / LAEA Europe",BASEGEOGCRS["ETRS89","#,
+                    r#"ENSEMBLE["European Terrestrial Reference System 1989 ensemble","#,
+                    r#"ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]]],"#,
+                    r#"CONVERSION["Europe Equal Area",METHOD["Lambert Azimuthal Equal Area"],"#,
+                    r#"PARAMETER["Latitude of natural origin",52],"#,
+                    r#"PARAMETER["Longitude of natural origin",10],"#,
+                    r#"PARAMETER["False easting",4321000],PARAMETER["False northing",3210000]],"#,
+                    r#"CS[Cartesian,2],AXIS["Y",north,LENGTHUNIT["metre",1]],ID["EPSG",3035]]"#,
+                ),
+                3035,
+            ),
+            // NZGD2000 / NZTM EPSG:2193
+            (
+                concat!(
+                    r#"PROJCS["NZTM",GEOGCS["NZGD2000",DATUM["New_Zealand_Geodetic_Datum_2000","#,
+                    r#"SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0]],"#,
+                    r#"PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],"#,
+                    r#"PARAMETER["central_meridian",173],PARAMETER["scale_factor",0.9996],"#,
+                    r#"PARAMETER["false_easting",1600000],PARAMETER["false_northing",10000000],"#,
+                    r#"UNIT["metre",1],AUTHORITY["EPSG","2193"]]"#,
+                ),
+                2193,
+            ),
+            // WGS84 geographic EPSG:4326
+            (
+                concat!(
+                    r#"GEOGCS["WGS 84",DATUM["WGS_1984","#,
+                    r#"SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],"#,
+                    r#"UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#,
+                ),
+                4326,
+            ),
+            // NAD83 geographic EPSG:4269
+            (
+                concat!(
+                    r#"GEOGCS["NAD83",DATUM["North_American_Datum_1983","#,
+                    r#"SPHEROID["GRS 1980",6378137,298.257222101]],PRIMEM["Greenwich",0],"#,
+                    r#"UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4269"]]"#,
+                ),
+                4269,
+            ),
+            // OSGB36 / British National Grid EPSG:27700
+            (
+                concat!(
+                    r#"PROJCS["OSGB36 / BNG",GEOGCS["OSGB 1936",DATUM["OSGB_1936","#,
+                    r#"SPHEROID["Airy 1830",6377563.396,299.3249646]],PRIMEM["Greenwich",0]],"#,
+                    r#"PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",49],"#,
+                    r#"PARAMETER["central_meridian",-2],PARAMETER["scale_factor",0.9996012717],"#,
+                    r#"PARAMETER["false_easting",400000],PARAMETER["false_northing",-100000],"#,
+                    r#"UNIT["metre",1],AUTHORITY["EPSG","27700"]]"#,
+                ),
+                27700,
+            ),
+            // RGF93 / Lambert-93 EPSG:2154
+            (
+                concat!(
+                    r#"PROJCS["RGF93 / Lambert-93",GEOGCS["RGF93","#,
+                    r#"DATUM["Reseau_Geodesique_Francais_1993","#,
+                    r#"SPHEROID["GRS 1980",6378137,298.257222101]]],"#,
+                    r#"PROJECTION["Lambert_Conformal_Conic_2SP"],"#,
+                    r#"PARAMETER["standard_parallel_1",49],PARAMETER["standard_parallel_2",44],"#,
+                    r#"PARAMETER["latitude_of_origin",46.5],PARAMETER["central_meridian",3],"#,
+                    r#"PARAMETER["false_easting",700000],PARAMETER["false_northing",6600000],"#,
+                    r#"UNIT["metre",1],AUTHORITY["EPSG","2154"]]"#,
+                ),
+                2154,
+            ),
+        ];
+
+        for (wkt, expected_code) in valid_cases {
+            let (model, code) = CrsModel::from_wkt(wkt)
+                .unwrap_or_else(|e| panic!("expected EPSG:{expected_code} WKT to succeed, got {e}"));
+            assert_eq!(code, expected_code);
+            assert_eq!(model, CrsModel::from_epsg(expected_code).unwrap());
+            assert_eq!(extract_epsg_from_wkt(wkt), Some(expected_code));
         }
     }
 }
