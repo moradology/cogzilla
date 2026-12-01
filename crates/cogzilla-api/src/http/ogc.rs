@@ -96,46 +96,54 @@ fn keep_algorithm_bands(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OutputStyleSpec<'a> {
+    pub(super) slot_bands: Option<&'a [u16]>,
+    pub(super) default_bands: u16,
+    pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
+    pub(super) fmt: OutputFormat,
+    pub(super) ct: &'a str,
+}
+
 pub(super) async fn build_resolved_style_for_output(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
     cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
-    slot_bands: Option<&[u16]>,
-    default_bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
-    fmt: OutputFormat,
-    ct: &str,
+    spec: &OutputStyleSpec<'_>,
 ) -> Result<RenderStyle, EngineError> {
     let _ = crate::stats::auto_rescale::resolve_cog_rescale(
-        engine, pq, cogs, slot_bands, default_bands, sample_type, fmt, ct,
+        engine, pq, cogs, spec.slot_bands, spec.default_bands, spec.sample_type,
     )
     .await?;
-    build_style_for_output(pq, default_bands, sample_type, fmt, ct)
+    build_style_for_output(pq, spec.default_bands, spec.sample_type, spec.fmt, spec.ct)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TileRequestParams<'a> {
+    pub(super) tile: TileCoord,
+    pub(super) scale_opt: Option<u32>,
+    pub(super) ext_opt: Option<&'a str>,
+    pub(super) default_bands: u16,
+    pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
+}
+
 pub(super) async fn build_resolved_tile_request_for_tms(
     engine: &TileEngine,
-    tile: TileCoord,
-    scale_opt: Option<u32>,
-    ext_opt: Option<&str>,
     pq: &mut ParsedQuery,
     cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
     slot_bands: Option<&[u16]>,
-    default_bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    params: &TileRequestParams<'_>,
     tms_id: &str,
     typed_arrays: bool,
 ) -> Result<(ResolvedTileRequest, &'static str, Option<String>), EngineError> {
-    let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (format, content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let eff_ext = params.ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+    let (_format, _content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
-        Some(c) if default_bands == c.index.full_res().samples_per_pixel => {
+        Some(c) if params.default_bands == c.index.full_res().samples_per_pixel => {
             data_band_count(c.index.full_res())
         }
-        _ => default_bands,
+        _ => params.default_bands,
     };
     let etag_extra = crate::stats::auto_rescale::resolve_cog_rescale(
         engine,
@@ -143,19 +151,13 @@ pub(super) async fn build_resolved_tile_request_for_tms(
         cogs,
         slot_bands,
         eff_default_bands,
-        sample_type,
-        format,
-        content_type,
+        params.sample_type,
     )
     .await?;
     let (treq, ct) = build_tile_request_for_tms(
         Some(engine),
-        tile,
-        scale_opt,
-        ext_opt,
         pq,
-        default_bands,
-        sample_type,
+        params,
         tms_id,
         source_cog,
         typed_arrays,
@@ -172,6 +174,27 @@ pub(super) struct PreparedRenderStyle {
     pub(super) auto_fmt: bool,
     pub(super) custom_lut: Option<cogzilla_tiler::deps::kernel::CustomColormap>,
     pub(super) cf: Option<cogzilla_tiler::deps::kernel::ColorFormula>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FinalizeOutputSpec {
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+    pub(super) out_bbox: [f64; 4],
+    pub(super) out_epsg: u16,
+    pub(super) has_typed_retype: bool,
+    pub(super) set_geo_meta: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreparedStyleSpec<'a> {
+    pub(super) slot_bands: Option<&'a [u16]>,
+    pub(super) raw_fmt: OutputFormat,
+    pub(super) ct: &'static str,
+    pub(super) auto_fmt: bool,
+    pub(super) sample_type: cogzilla_tiler::deps::raster::SampleType,
+    pub(super) primary_cog: Option<&'a cogzilla_tiler::deps::io::OpenedCog>,
+    pub(super) single_source: bool,
 }
 
 impl PreparedRenderStyle {
@@ -196,17 +219,11 @@ impl PreparedRenderStyle {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn finalize_output(
         &self,
         pq: &ParsedQuery,
         data: Bytes,
-        out_w: u32,
-        out_h: u32,
-        out_bbox: [f64; 4],
-        out_epsg: u16,
-        has_typed_retype: bool,
-        set_geo_meta: bool,
+        spec: FinalizeOutputSpec,
         geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
     ) -> (Bytes, &'static str) {
         let out = crate::http::array_resolve::finalize_image_output(
@@ -214,57 +231,50 @@ impl PreparedRenderStyle {
             self.ct,
             self.fmt,
             self.auto_fmt,
-            out_w,
-            out_h,
-            out_bbox,
-            out_epsg,
+            spec.out_w,
+            spec.out_h,
+            spec.out_bbox,
+            spec.out_epsg,
             pq.jpeg_quality,
             pq.return_mask,
-            crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, has_typed_retype),
+            crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, spec.has_typed_retype),
         );
-        if set_geo_meta {
-            *geo_meta = Some((out_bbox, Some(out_epsg), false));
+        if spec.set_geo_meta {
+            *geo_meta = Some((spec.out_bbox, Some(spec.out_epsg), false));
         }
         out
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLike>(
     pq: &ParsedQuery,
     assets: &[A],
-    slot_bands: Option<&[u16]>,
     mut style: RenderStyle,
-    raw_fmt: OutputFormat,
-    ct: &'static str,
-    auto_fmt: bool,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
-    primary_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
-    single_source: bool,
+    spec: &PreparedStyleSpec<'_>,
 ) -> Result<PreparedRenderStyle, EngineError> {
-    let fmt = if auto_fmt {
+    let fmt = if spec.auto_fmt {
         OutputFormat::RawRgba
     } else {
         crate::http::format::render_output_format(
-            raw_fmt,
-            ct,
+            spec.raw_fmt,
+            spec.ct,
             pq,
-            primary_cog,
+            spec.primary_cog,
             &style,
-            sample_type,
-            single_source,
+            spec.sample_type,
+            spec.single_source,
         )
     };
     if pq.unscale {
-        crate::http::band_request::apply_unscale_cogs(&mut style, assets, slot_bands);
+        crate::http::band_request::apply_unscale_cogs(&mut style, assets, spec.slot_bands);
     }
-    let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, primary_cog, &style)?;
+    let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, spec.primary_cog, &style)?;
     let cf = pq.parse_color_formula()?;
     Ok(PreparedRenderStyle {
         style,
         fmt,
-        ct,
-        auto_fmt,
+        ct: spec.ct,
+        auto_fmt: spec.auto_fmt,
         custom_lut,
         cf,
     })
@@ -282,15 +292,10 @@ pub(super) fn build_style_for_output(
     Ok(keep_algorithm_bands(style, fmt, ct, pq, default_bands))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_tile_request(
     engine: Option<&TileEngine>,
-    tile: TileCoord,
-    scale_opt: Option<u32>,
-    ext_opt: Option<&str>,
     pq: &ParsedQuery,
-    default_bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    params: &TileRequestParams<'_>,
     is_crs84: bool,
     source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
 ) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
@@ -299,29 +304,13 @@ pub(super) fn build_tile_request(
     } else {
         "WebMercatorQuad"
     };
-    build_tile_request_for_tms(
-        engine,
-        tile,
-        scale_opt,
-        ext_opt,
-        pq,
-        default_bands,
-        sample_type,
-        tms_id,
-        source_cog,
-        false,
-    )
+    build_tile_request_for_tms(engine, pq, params, tms_id, source_cog, false)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_tile_request_for_tms(
     engine: Option<&TileEngine>,
-    tile: TileCoord,
-    scale_opt: Option<u32>,
-    ext_opt: Option<&str>,
     pq: &ParsedQuery,
-    default_bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    params: &TileRequestParams<'_>,
     tms_id: &str,
     source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
     typed_arrays: bool,
@@ -343,12 +332,12 @@ pub(super) fn build_tile_request_for_tms(
     };
     let (treq, ct) = core_tile::build_tile_request_for_tms(
         engine.map(|e| e.tiler.as_ref()),
-        tile,
-        scale_opt,
-        ext_opt,
+        params.tile,
+        params.scale_opt,
+        params.ext_opt,
         &view,
-        default_bands,
-        sample_type,
+        params.default_bands,
+        params.sample_type,
         tms_id,
         source_cog,
         typed_arrays,

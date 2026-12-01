@@ -66,28 +66,32 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BboxDimsQuery<'a> {
+    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    pub(super) wgs_bbox: [f64; 4],
+    pub(super) dst_bbox: [f64; 4],
+    pub(super) max_dim: u32,
+    pub(super) q_w: Option<u32>,
+    pub(super) q_h: Option<u32>,
+    pub(super) ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
+}
+
 pub(super) fn resolve_bbox_query_dims_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_tiler::deps::io::OpenedCog,
-    dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
-    wgs_bbox: [f64; 4],
-    dst_bbox: [f64; 4],
-    max_dim: u32,
-    q_w: Option<u32>,
-    q_h: Option<u32>,
-    ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    query: &BboxDimsQuery<'_>,
 ) -> (u32, u32) {
     core_dims::resolve_bbox_query_dims_with_ortho(
         &engine.tiler,
         cog,
-        dst_crs,
-        wgs_bbox,
-        dst_bbox,
-        max_dim,
-        q_w,
-        q_h,
-        ortho,
+        query.dst_crs,
+        query.wgs_bbox,
+        query.dst_bbox,
+        query.max_dim,
+        query.q_w,
+        query.q_h,
+        query.ortho,
     )
 }
 

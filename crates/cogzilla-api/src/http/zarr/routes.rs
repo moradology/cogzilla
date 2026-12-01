@@ -16,7 +16,7 @@ use super::metadata::{
     handle_tileset_list, handle_validate, handle_wmts,
 };
 use super::query::ZarrQuery;
-use super::render::{handle_bbox, handle_get_contours, handle_point, handle_preview, handle_tile};
+use super::render::{ZarrTileReq, handle_bbox, handle_get_contours, handle_point, handle_preview, handle_tile};
 use super::stats::{handle_post_feature, handle_post_points, handle_post_profile, handle_statistics};
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
 use super::{record_zarr_cap_refusal, zarr_error_to_response_with_caches};
@@ -184,10 +184,10 @@ where
             handle_wmts(engine, &q, tms, host, raw_query).await
         }
         (Method::GET, ["tiles", tms, zs, xs, ys]) => {
-            handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match).await
+            handle_tile(engine, &q, &ZarrTileReq { path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }).await
         }
         (Method::GET, ["tiles", zs, xs, ys]) => {
-            handle_tile(engine, &q, path, "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match).await
+            handle_tile(engine, &q, &ZarrTileReq { path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }).await
         }
         (Method::GET, ["point", coords]) => handle_point(engine, &q, &percent_decode(coords)).await,
         (Method::GET, ["preview"]) => {

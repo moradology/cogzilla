@@ -13,17 +13,17 @@ use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::http::{RequestCtx, Resp};
 use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output, geotiff_stage_options};
-use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims, build_band_request_from_style, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_band_request_from_style, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
-use crate::http::ogc::{PreparedRenderStyle, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
+use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
 use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
-use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
+use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
 use hyper::{Method, Request, StatusCode};
 use std::sync::Arc;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
@@ -82,13 +82,18 @@ struct PreparedCogRender {
     ortho: cogzilla_tiler::ortho::OrthoOptions,
 }
 
+struct BboxRenderTarget {
+    bbox: [f64; 4],
+    crs: cogzilla_tiler::deps::proj::CrsModel,
+    w: u32,
+    h: u32,
+}
+
 impl PreparedCogRender {
-    #[allow(clippy::too_many_arguments)]
     async fn render_bbox(
-        &self, engine: &TileEngine, pq: &ParsedQuery, bbox: [f64; 4], crs: cogzilla_tiler::deps::proj::CrsModel,
-        w: u32, h: u32, resample: ResampleMode,
+        &self, engine: &TileEngine, pq: &ParsedQuery, target: BboxRenderTarget, resample: ResampleMode,
     ) -> Result<Bytes, EngineError> {
-        let geobox = GeoBox::from_bbox(bbox, crs, w, h)?;
+        let geobox = GeoBox::from_bbox(target.bbox, target.crs, target.w, target.h)?;
         let plan = self.render.to_render_plan(
             pq,
             resample,
@@ -107,22 +112,29 @@ async fn prepare_cog_render(
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let (raw_fmt, ct) = parse_ext_format(ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"), pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(&cogs);
-    let style = build_resolved_style_for_output(engine, pq, &cogs, None, db, st, raw_fmt, ct).await?;
+    let style = build_resolved_style_for_output(engine, pq, &cogs, &OutputStyleSpec { slot_bands: None, default_bands: db, sample_type: st, fmt: raw_fmt, ct }).await?;
     let render = finalize_prepared_render_style(
-        pq, &cogs, None, style, raw_fmt, ct, auto_fmt, st, Some(&cogs[0]), cogs.len() == 1,
+        pq,
+        &cogs,
+        style,
+        &PreparedStyleSpec {
+            slot_bands: None,
+            raw_fmt,
+            ct,
+            auto_fmt,
+            sample_type: st,
+            primary_cog: Some(&cogs[0]),
+            single_source: cogs.len() == 1,
+        },
     )?;
     Ok(PreparedCogRender { cogs, render, ortho })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn finish_cog_render(
-    pq: &ParsedQuery, r: &PreparedCogRender, data: Bytes, out_w: u32, out_h: u32,
-    out_bbox: [f64; 4], out_epsg: u16, cog_has_typed_retype: bool, set_geo_meta: bool,
+    pq: &ParsedQuery, r: &PreparedCogRender, data: Bytes, spec: FinalizeOutputSpec,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
 ) -> (Bytes, &'static str) {
-    r.render.finalize_output(
-        pq, data, out_w, out_h, out_bbox, out_epsg, cog_has_typed_retype, set_geo_meta, geo_meta,
-    )
+    r.render.finalize_output(pq, data, spec, geo_meta)
 }
 
 pub(super) async fn handle<B>(
@@ -173,7 +185,13 @@ where
         (Method::GET, ["tiles", tms]) => handle_cog_tileset(&engine, &pq, host, forwarded_prefix, tms, raw_query).await,
         (Method::GET, ["tiles", _, zs, xs, ys]) | (Method::GET, ["tiles", zs, xs, ys]) => {
             let tms = if sub.len() == 5 { sub[1] } else { "WebMercatorQuad" };
-            return handle_cog_tile(&engine, pq, tms, zs, xs, ys, path, raw_query, if_none_match, cog_array, cog_has_typed_retype).await;
+            return handle_cog_tile(
+                &engine,
+                pq,
+                &CogTileReq { tms, zs, xs, ys, path, raw_query, if_none_match },
+                cog_array,
+                cog_has_typed_retype,
+            ).await;
         }
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
@@ -282,12 +300,22 @@ async fn handle_cog_tileset(
     Ok((Bytes::from(build_ogc_tileset_json(host, forwarded_prefix, "cog", tms_def, raw_query, bounds, minz, maxz).to_string()), "application/json"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+struct CogTileReq<'a> {
+    tms: &'a str,
+    zs: &'a str,
+    xs: &'a str,
+    ys: &'a str,
+    path: &'a str,
+    raw_query: &'a str,
+    if_none_match: Option<&'a str>,
+}
+
 async fn handle_cog_tile(
-    engine: &Arc<TileEngine>, pq: ParsedQuery, tms: &str, zs: &str, xs: &str, ys: &str,
-    path: &str, raw_query: &str, if_none_match: Option<&str>, cog_array: Option<ArrayAsked>,
-    cog_has_typed_retype: bool,
+    engine: &Arc<TileEngine>, pq: ParsedQuery, req: &CogTileReq<'_>,
+    cog_array: Option<ArrayAsked>, cog_has_typed_retype: bool,
 ) -> Resp {
+    let CogTileReq { tms, zs, xs, ys, path, raw_query, if_none_match } = *req;
     let cache_key = format!("{path}?{raw_query}");
     // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
     // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
@@ -336,7 +364,9 @@ async fn render_cog_raster_tile(
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let st = widest_sample_type(&cogs);
     let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
-        engine, TileCoord { z, x, y }, sc, ext, &mut pq, &cogs, None, db, st, tms, true,
+        engine, &mut pq, &cogs, None,
+        &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
+        tms, true,
     ).await?;
     if pq.unscale {
         apply_unscale_cogs(&mut treq.style, &cogs, None);
@@ -475,10 +505,10 @@ async fn handle_cog_map(
             else { (((nat_w as f64 / nat_h as f64) * cap as f64).ceil().clamp(1.0, cap as f64) as u32, cap) }
         }
     } else {
-        resolve_bbox_query_dims_with_ortho(engine, &r.cogs[0], &dst_crs, wgs_bbox, out_bbox, pq.max_size, pq.width, pq.height, &r.ortho)
+        resolve_bbox_query_dims_with_ortho(engine, &r.cogs[0], &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox, dst_bbox: out_bbox, max_dim: pq.max_size, q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     };
     let resample = resolve_resample(Some(engine), pq, Some(&r.cogs[0]), dst_epsg.unwrap_or(0));
-    let data = r.render_bbox(engine, pq, out_bbox, dst_crs, out_w, out_h, resample).await?;
+    let data = r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?;
     let data = wrap_geotiff_fmt(
         data, r.render.ct, r.render.fmt, out_w, out_h, out_bbox, dst_epsg.unwrap_or(4326),
         pq.return_mask, geotiff_stage_options(pq, r.render.fmt, r.render.ct, cog_has_typed_retype),
@@ -497,10 +527,21 @@ async fn handle_cog_wmts(
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
     let bounds = cog_bounds(engine, &cogs[0], &ortho)?;
     let (fmt, scale, tile_q) = (pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
+    let wmts_params = WmtsParams {
+        host,
+        family: "cog",
+        title: "Cloud Optimized GeoTIFF",
+        bounds,
+        tile_format: fmt,
+        tile_scale: scale,
+        tile_query: &tile_q,
+        capabilities_query: raw_query,
+        use_epsg: pq.use_epsg,
+    };
     let xml = if let Some(tms) = explicit_tms {
         let (dmin, dmax) = cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], tms, &ortho)?;
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
-        build_wmts_capabilities(host, "cog", tms, "Cloud Optimized GeoTIFF", bounds, minz, maxz, fmt, scale, &tile_q, raw_query, pq.use_epsg)
+        build_wmts_capabilities(tms, minz, maxz, &wmts_params)
     } else {
         let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::deps::tms::ALL_TMS.iter().filter_map(|t| {
             cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], t.id, &ortho).ok().map(|(dmin, dmax)| {
@@ -508,7 +549,7 @@ async fn handle_cog_wmts(
                 (t.id, z0, z1)
             })
         }).collect();
-        build_wmts_capabilities_multi(host, "cog", &entries, None, "Cloud Optimized GeoTIFF", bounds, fmt, scale, &tile_q, raw_query, pq.use_epsg)
+        build_wmts_capabilities_multi(&entries, None, &wmts_params)
     };
     Ok((Bytes::from(xml), "application/xml"))
 }
@@ -556,10 +597,10 @@ async fn handle_cog_preview(
     let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs {
         let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-            resolve_bbox_query_dims_with_ortho(engine, grid_cog, dst_crs, bbox, dst_bbox, pq.max_size, pq.width, pq.height, &r.ortho)
+            resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs, wgs_bbox: bbox, dst_bbox, max_dim: pq.max_size, q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
         });
         let rs = resolve_resample(Some(engine), pq, Some(grid_cog), dst_epsg);
-        let d = r.render_bbox(engine, pq, dst_bbox, dst_crs.clone(), out_w, out_h, rs).await?;
+        let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox: dst_bbox, crs: dst_crs.clone(), w: out_w, h: out_h }, rs).await?;
         (d, dst_bbox, out_w, out_h, dst_epsg)
     } else {
         let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
@@ -576,7 +617,7 @@ async fn handle_cog_preview(
             (d, bbox, out_w, out_h, 4326)
         } else if (r.render.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
             let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
-            let d = r.render_bbox(engine, pq, bbox, cogzilla_tiler::deps::proj::CrsModel::Geographic, out_w, out_h, rs).await?;
+            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox, crs: cogzilla_tiler::deps::proj::CrsModel::Geographic, w: out_w, h: out_h }, rs).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {
@@ -584,17 +625,16 @@ async fn handle_cog_preview(
                     "expected CRS for georeferenced GeoTIFF render",
                 )))
             })?;
-            let d = r.render_bbox(engine, pq, nat_bbox, crs, out_w, out_h, pq.resample).await?;
+            let d = r.render_bbox(engine, pq, BboxRenderTarget { bbox: nat_bbox, crs, w: out_w, h: out_h }, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
             let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.render.style, pq.resample, r.render.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
-    Ok(finish_cog_render(pq, &r, data, out_w, out_h, out_bbox, out_epsg, cog_has_typed_retype, is_georef, geo_meta))
+    Ok(finish_cog_render(pq, &r, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: is_georef }, geo_meta))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_cog_bbox(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, raw_bbox: [f64; 4], ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>, cog_has_typed_retype: bool,
@@ -617,14 +657,13 @@ async fn handle_cog_bbox(
         (cogzilla_tiler::deps::proj::CrsModel::Geographic, wgs_bbox, 4326u16)
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, wgs_bbox, out_bbox, bbox_max, pq.width, pq.height, &r.ortho)
+        resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox, dst_bbox: out_bbox, max_dim: bbox_max, q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     });
     let rs = resolve_resample(Some(engine), pq, Some(grid_cog), epsg);
-    let data = r.render_bbox(engine, pq, out_bbox, dst_crs, out_w, out_h, rs).await?;
-    Ok(finish_cog_render(pq, &r, data, out_w, out_h, out_bbox, epsg, cog_has_typed_retype, true, geo_meta))
+    let data = r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, rs).await?;
+    Ok(finish_cog_render(pq, &r, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg: epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_cog_feature<B>(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, req: Request<B>, ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>, cog_has_typed_retype: bool,
@@ -652,7 +691,7 @@ where
     };
     let resample = resolve_resample(Some(engine), pq, Some(grid_cog), out_epsg);
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
-        resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, bbox, out_bbox, effective_bbox_max_size(pq), pq.width, pq.height, &r.ortho)
+        resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox: bbox, dst_bbox: out_bbox, max_dim: effective_bbox_max_size(pq), q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     });
     let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
     let data = if pq.shape_mask && matches!(dst_crs, cogzilla_tiler::deps::proj::CrsModel::Geographic) {
@@ -660,9 +699,9 @@ where
     } else if pq.shape_mask {
         cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.render.style, resample, r.render.fmt, eff_nodata, r.render.custom_lut.as_ref(), r.render.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
-        r.render_bbox(engine, pq, out_bbox, dst_crs, out_w, out_h, resample).await?
+        r.render_bbox(engine, pq, BboxRenderTarget { bbox: out_bbox, crs: dst_crs, w: out_w, h: out_h }, resample).await?
     };
-    Ok(finish_cog_render(pq, &r, data, out_w, out_h, out_bbox, out_epsg, cog_has_typed_retype, true, geo_meta))
+    Ok(finish_cog_render(pq, &r, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
 }
 
 fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<BandRequest, EngineError> {
@@ -797,8 +836,18 @@ where
         let ds_bounds = cog_bounds(engine, &cogs[0], &ortho).ok();
         let (eng_c, cogs_c, pq_c, ortho_c) = (Arc::clone(engine), cogs.clone(), Arc::new(pq.clone()), ortho.clone());
         return super::statistics::execute_zones_statistics(
-            engine, zones_url, pq.id_field.as_deref(), pq.columns.as_deref(), pq.return_geometry,
-            pq.coord_crs.as_ref(), ds_bounds, pq.bbox_param, pq.bbox_crs.as_ref().map(|(c, _)| c), ndjson,
+            engine,
+            &super::statistics::ZonesStatsRequest {
+                zones_url,
+                id_field: pq.id_field.as_deref(),
+                columns: pq.columns.as_deref(),
+                return_geometry: pq.return_geometry,
+                explicit_coord_crs: pq.coord_crs.as_ref(),
+                dataset_wgs84_bounds: ds_bounds,
+                bbox_param: pq.bbox_param,
+                bbox_crs: pq.bbox_crs.as_ref().map(|(c, _)| c),
+                ndjson,
+            },
             move |mask, bbox| {
                 let (eng, cogs_i, opts_i, pq_i, ortho_i) = (Arc::clone(&eng_c), cogs_c.clone(), stats_opts.clone(), Arc::clone(&pq_c), ortho_c.clone());
                 async move {

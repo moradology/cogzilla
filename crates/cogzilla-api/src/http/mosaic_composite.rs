@@ -4,7 +4,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
-use crate::http::band_request::{apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
 use crate::http::format::{render_output_format, wrap_geotiff_fmt};
 use crate::http::mosaic_render::{paint_selected, prepare_mosaic_pq};
 use crate::http::ogc::build_style_for_output;
@@ -13,13 +13,24 @@ use crate::http::request_helpers::resolve_custom_lut;
 use crate::stats::PolygonMask;
 use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, MosaicStatsOpts};
 
+pub(super) struct MosaicCompositeTarget<'a> {
+    pub(super) bbox: [f64; 4],
+    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+    pub(super) poly_mask: Option<&'a PolygonMask>,
+    pub(super) fmt: OutputFormat,
+    pub(super) ct: &'static str,
+    pub(super) epsg: u16,
+}
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_mosaic_scenes_bbox_composite(
-    engine: &TileEngine, scenes: &[Vec<String>], bbox: [f64; 4], dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
-    out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, pq: &ParsedQuery,
-    fmt: OutputFormat, ct: &'static str, epsg: u16,
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
+    target: &MosaicCompositeTarget<'_>,
+    pq: &ParsedQuery,
 ) -> Result<(Bytes, Vec<String>), EngineError> {
+    let MosaicCompositeTarget { bbox, dst_crs, out_w, out_h, poly_mask, fmt, ct, epsg } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
     let opts = MosaicBboxCompositeOpts {
@@ -59,6 +70,6 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
         |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
-        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &cogzilla_tiler::deps::proj::CrsModel::Geographic, eff_bbox, eff_bbox, cap, pq.width, pq.height, &cogzilla_tiler::ortho::OrthoOptions::default()),
+        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &BboxDimsQuery { dst_crs: &cogzilla_tiler::deps::proj::CrsModel::Geographic, wgs_bbox: eff_bbox, dst_bbox: eff_bbox, max_dim: cap, q_w: pq.width, q_h: pq.height, ortho: &cogzilla_tiler::ortho::OrthoOptions::default() }),
     ).await
 }

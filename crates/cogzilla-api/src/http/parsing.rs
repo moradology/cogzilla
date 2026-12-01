@@ -40,13 +40,15 @@ pub(super) fn apply_tilejson_overrides(
 ) {
     core_parsing::apply_tilejson_overrides(
         tj,
-        pq.tile_scale,
-        pq.tile_format.as_deref(),
-        pq.minzoom,
-        pq.maxzoom,
-        host,
-        route_prefix,
-        tms,
-        raw_query,
+        &core_parsing::TileJsonOverrideParams {
+            tile_scale: pq.tile_scale,
+            tile_format: pq.tile_format.as_deref(),
+            minzoom: pq.minzoom,
+            maxzoom: pq.maxzoom,
+            host,
+            route_prefix,
+            tms,
+            raw_query,
+        },
     );
 }

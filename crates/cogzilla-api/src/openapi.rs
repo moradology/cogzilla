@@ -195,17 +195,26 @@ fn bbox_path() -> Vec<Value> {
     ])
 }
 
-#[allow(clippy::too_many_arguments)]
-fn add_tile_variants(
-    paths: &mut Map<String, Value>,
-    base_path: &str,
-    tag: &str,
-    verb_label: &str,
-    path_base: &[Value],
-    query: &[Value],
-    fmt_override_desc: &str,
-    fmt_path_desc: &str,
-) {
+struct TileVariantSpec<'a> {
+    base_path: &'a str,
+    tag: &'a str,
+    verb_label: &'a str,
+    path_base: &'a [Value],
+    query: &'a [Value],
+    fmt_override_desc: &'a str,
+    fmt_path_desc: &'a str,
+}
+
+fn add_tile_variants(paths: &mut Map<String, Value>, spec: &TileVariantSpec<'_>) {
+    let TileVariantSpec {
+        base_path,
+        tag,
+        verb_label,
+        path_base,
+        query,
+        fmt_override_desc,
+        fmt_path_desc,
+    } = *spec;
     let scale_p = [P::Path("scale", "integer", "Tile scale factor (1..4)").to_json()];
     let fmt_q = [P::Str("format", fmt_override_desc).to_json()];
     let fmt_p = [P::Path("format", "string", fmt_path_desc).to_json()];
@@ -310,10 +319,16 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Source read padding in pixels"),
     ])]);
     add_tile_variants(
-        paths, &format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"), tag, &format!("Render {tag}"),
-        &tile_xyz_path(Some(TMS_DESC)), &tile_q,
-        "Output image format override (png, jpg, webp, tif, npy)",
-        "Output image format (png, jpg, webp, tif, npy)",
+        paths,
+        &TileVariantSpec {
+            base_path: &format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"),
+            tag,
+            verb_label: &format!("Render {tag}"),
+            path_base: &tile_xyz_path(Some(TMS_DESC)),
+            query: &tile_q,
+            fmt_override_desc: "Output image format override (png, jpg, webp, tif, npy)",
+            fmt_path_desc: "Output image format (png, jpg, webp, tif, npy)",
+        },
     );
 
     // TileJSON, map.html, WMTSCapabilities.xml
@@ -476,10 +491,16 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     let tile_q = concat(&[&base_render, &[P::Int("tilesize", "Output tile pixel dimension").to_json()]]);
     for (tms_desc, tms_prefix) in [(None, ""), (Some(PMTILES_TMS_DESC), "/{tileMatrixSetId}")] {
         add_tile_variants(
-            paths, &format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"), tag, "Serve or dynamically render PMTiles",
-            &tile_xyz_path(tms_desc), &tile_q,
-            "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)",
-            "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)",
+            paths,
+            &TileVariantSpec {
+                base_path: &format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
+                tag,
+                verb_label: "Serve or dynamically render PMTiles",
+                path_base: &tile_xyz_path(tms_desc),
+                query: &tile_q,
+                fmt_override_desc: "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)",
+                fmt_path_desc: "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)",
+            },
         );
     }
 

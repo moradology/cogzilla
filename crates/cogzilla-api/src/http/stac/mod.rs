@@ -65,8 +65,22 @@ where
             _ => unreachable!(),
         };
         return tiles::handle_tile(
-            &engine, stac_source, stac_prefix, pq, sub, tms, (zs, xs, ys), path, raw_query,
-            if_none_match, stac_array, stac_has_typed_retype,
+            &engine,
+            stac_source,
+            pq,
+            &tiles::StacTileReq {
+                stac_prefix,
+                sub,
+                tms,
+                zs,
+                xs,
+                ys,
+                path,
+                raw_query,
+                if_none_match,
+                stac_has_typed_retype,
+            },
+            stac_array,
         ).await;
     }
 
@@ -137,17 +151,31 @@ where
         }.await,
         (Method::GET, ["point", coord]) => point::handle_point(&engine, &stac_source, stac_prefix, &pq, coord).await,
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
-            render::handle_preview(&engine, &stac_source, stac_prefix, pq, None, p.strip_prefix("preview."), stac_has_typed_retype, &mut geo_meta).await
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            render::handle_preview(&rctx, pq, None, p.strip_prefix("preview."), &mut geo_meta).await
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
-            Ok((w, h, ext_opt)) => render::handle_preview(&engine, &stac_source, stac_prefix, pq, Some((w, h)), ext_opt, stac_has_typed_retype, &mut geo_meta).await,
+            Ok((w, h, ext_opt)) => {
+                let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+                render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
+            }
             Err(e) => Err(EngineError::BadRequest(e)),
         },
-        (Method::GET, ["bbox", bbox_seg]) => render::handle_bbox(&engine, &stac_source, stac_prefix, pq, bbox_seg, None, stac_has_typed_retype, &mut geo_meta).await,
-        (Method::GET, ["bbox", bbox_seg, dims_ext]) => render::handle_bbox(&engine, &stac_source, stac_prefix, pq, bbox_seg, Some(dims_ext), stac_has_typed_retype, &mut geo_meta).await,
-        (Method::POST, ["feature", dims_ext]) => render::handle_feature(&engine, &stac_source, stac_prefix, pq, Some(dims_ext), None, req, stac_has_typed_retype, &mut geo_meta).await,
+        (Method::GET, ["bbox", bbox_seg]) => {
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            render::handle_bbox(&rctx, pq, bbox_seg, None, &mut geo_meta).await
+        }
+        (Method::GET, ["bbox", bbox_seg, dims_ext]) => {
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            render::handle_bbox(&rctx, pq, bbox_seg, Some(dims_ext), &mut geo_meta).await
+        }
+        (Method::POST, ["feature", dims_ext]) => {
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            render::handle_feature(&rctx, pq, Some(dims_ext), None, req, &mut geo_meta).await
+        }
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
-            render::handle_feature(&engine, &stac_source, stac_prefix, pq, None, f.strip_prefix("feature."), req, stac_has_typed_retype, &mut geo_meta).await
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            render::handle_feature(&rctx, pq, None, f.strip_prefix("feature."), req, &mut geo_meta).await
         }
         _ => Err(stac_allowed_methods(sub).map_or_else(|| EngineError::NotFound(path.to_string()), EngineError::MethodNotAllowed)),
     };

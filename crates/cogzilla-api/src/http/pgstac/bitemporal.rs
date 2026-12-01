@@ -27,8 +27,8 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
 use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
-use crate::http::mosaic_bitemporal::encode_temporal_selected_output;
-use crate::http::ogc::build_tile_request;
+use crate::http::mosaic_bitemporal::{TemporalOutputSpec, encode_temporal_selected_output};
+use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
@@ -120,7 +120,17 @@ async fn query_window_items(
         rw.plans.iter().map(|p| (p.search_hash.clone(), p.selection == Selection::First)).collect();
     let is_inter = rw.mode == crate::stac::EpochFootprintMode::Intersection;
     query_temporal_window_items(
-        pg, &win_specs, geometry, base_limits, &rw.asset_names, grid, lookup, is_inter, &rw.referenced_epochs,
+        pg,
+        &crate::pgstac_http::mosaic_meta::TemporalWindowQuery {
+            windows: &win_specs,
+            geometry,
+            base_limits,
+            asset_names: &rw.asset_names,
+            grid,
+            lookup,
+            is_intersection: is_inter,
+            referenced_epochs: &rw.referenced_epochs,
+        },
     )
     .await
     .map_err(|e| db_error(&e))?
@@ -144,19 +154,23 @@ fn build_window_scenes(
     Ok(plans.iter().zip(raw).map(|(p, scenes)| TemporalWindowScenes { selection: p.selection, scenes }).collect())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PgWindowRasterGrid<'a> {
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&'a PolygonMask>,
+}
+
 async fn composite_pg_windows_raster(
     engine: &TileEngine,
     pq: &ParsedQuery,
     rw: &ResolvedWindows,
     per_win_items: &[Arc<Vec<MosaicItem>>],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
+    grid: &PgWindowRasterGrid<'_>,
 ) -> Result<(Selected, Vec<String>, Vec<String>), EngineError> {
+    let PgWindowRasterGrid { bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask } = *grid;
     let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let windows = build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, per_win_cap, true)?;
     let params = TemporalRasterParams {
@@ -179,21 +193,25 @@ async fn composite_pg_windows_raster(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct PgTemporalMosaicReq<'a> {
+    pub(super) base: &'a str,
+    pub(super) rec: &'a SearchRecord,
+    pub(super) rest: &'a [&'a str],
+    pub(super) body: Option<&'a Bytes>,
+    pub(super) as_posted: Option<&'a Bytes>,
+}
+
 pub(super) async fn handle_pgstac_temporal_mosaic(
     ctx: &Ctx<'_>,
     pg: &PgStac,
-    base: &str,
-    rec: &SearchRecord,
-    rest: &[&str],
-    body: Option<&Bytes>,
-    as_posted: Option<&Bytes>,
+    req: &PgTemporalMosaicReq<'_>,
     pq: ParsedQuery,
     pairs: &[(String, String)],
 ) -> Resp {
+    let PgTemporalMosaicReq { base, rec, rest, body, as_posted } = *req;
     let res = match rest {
         ["point", coord] => handle_temporal_point(ctx, pg, rec, coord, &pq, pairs).await,
-        ["tiles", tms, zs, xs, ys] => handle_temporal_tile(ctx, pg, base, rec, rest, tms, zs, xs, ys, pq, pairs).await,
+        ["tiles", tms, zs, xs, ys] => handle_temporal_tile(ctx, pg, rec, &PgTemporalTileReq { base, rest, tms, zs, xs, ys }, pq, pairs).await,
         [first, ..] if *first == "bbox" || *first == "feature" || first.starts_with("feature.") => {
             handle_temporal_part(ctx, pg, rec, rest, body, pq, pairs).await
         }
@@ -225,11 +243,20 @@ async fn handle_temporal_point(
     Ok(resp)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PgTemporalTileReq<'a> {
+    base: &'a str,
+    rest: &'a [&'a str],
+    tms: &'a str,
+    zs: &'a str,
+    xs: &'a str,
+    ys: &'a str,
+}
+
 async fn handle_temporal_tile(
-    ctx: &Ctx<'_>, pg: &PgStac, base: &str, rec: &SearchRecord, rest: &[&str],
-    tms: &str, zs: &str, xs: &str, ys: &str, pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>, pg: &PgStac, rec: &SearchRecord, req: &PgTemporalTileReq<'_>,
+    pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Result<Resp, Resp> {
+    let PgTemporalTileReq { base, rest, tms, zs, xs, ys } = *req;
     if let Some(r) = tile_bounds_error(pairs).or_else(|| render_query_error(pairs)) { return Err(r); }
     let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))?;
@@ -257,12 +284,12 @@ async fn handle_temporal_tile(
     let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
         let mut pq_fmt = pq_c.clone();
         (pq_fmt.expr_raw, pq_fmt.algorithm) = (None, None);
-        let (treq, ct) = build_tile_request(Some(&engine), TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale, (!ext.is_empty()).then_some(ext), &pq_fmt, 1, SampleType::Float32, false, None)?;
-        let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, tg.buf_bbox, &tg.dst_crs, tms_def.epsg, dim, dim, None).await?;
+        let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
+        let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
         let mut extra_headers = Vec::new();
         push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        let (bytes, out_ct) = encode_temporal_selected_output(selected, dim, dim, tg.buf_bbox, tms_def.epsg, fmt, ct, auto_fmt, &pq_c)?;
+        let (bytes, out_ct) = encode_temporal_selected_output(selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: tms_def.epsg, fmt, ct, auto_fmt }, &pq_c)?;
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
@@ -332,9 +359,9 @@ async fn handle_temporal_part(
         let (dw, dh) = aspect_preserving_dims(out_bbox, pq.max_size);
         resolve_query_dims(dw, dh, pq.width, pq.height)
     }).await;
-    let (selected, used, _) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, out_bbox, &dst_crs, dst_epsg, out_w, out_h, mask_opt.as_ref()).await.map_err(|e| engine_error(&e))?;
+    let (selected, used, _) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, &PgWindowRasterGrid { bbox: out_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: mask_opt.as_ref() }).await.map_err(|e| engine_error(&e))?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
-    let (bytes, ct) = encode_temporal_selected_output(selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, &pq).map_err(|e| engine_error(&e))?;
+    let (bytes, ct) = encode_temporal_selected_output(selected, &TemporalOutputSpec { out_w, out_h, bbox: out_bbox, epsg: dst_epsg, fmt: eff_fmt, ct, auto_fmt: false }, &pq).map_err(|e| engine_error(&e))?;
     let mut resp = placed_as(
         crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, ct),
         out_bbox,
@@ -373,7 +400,10 @@ async fn handle_temporal_stats(
         let per_win = query_window_items(pg, &rw, &feature["geometry"], rw.query.limits, part_grid(size, wgs_b), rw.query.lookup).await?;
         let (dw, dh) = aspect_preserving_dims(wgs_b, pq.max_size);
         let (out_w, out_h) = resolve_query_dims(dw, dh, pq.width, pq.height);
-        let (selected, used, expr_descs) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, wgs_b, &CrsModel::Geographic, 4326, out_w, out_h, None).await.map_err(|e| engine_error(&e))?;
+        let (selected, used, expr_descs) = composite_pg_windows_raster(
+            ctx.engine, &pq, &rw, &per_win,
+            &PgWindowRasterGrid { bbox: wgs_b, dst_crs: &CrsModel::Geographic, dst_epsg: 4326, out_w, out_h, poly_mask: None },
+        ).await.map_err(|e| engine_error(&e))?;
         let stats = compute_temporal_feature_stats(&selected, &expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts);
         out.push(build_statistics_feature(feature, posted.get(nth), stats, Some(used), false));
     }

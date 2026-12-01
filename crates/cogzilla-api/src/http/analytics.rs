@@ -112,8 +112,17 @@ async fn sample_multi_epoch_stac_matrix(
     let max_blocks = crate::config::Config::global().max_batch_blocks;
     let plan = crate::stac::plan_multi_epoch_stac(items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine, items, &plan, pq.zarr_variable.as_deref(), pq.zarr_group.as_deref(),
-        &pq.zarr_sel, pq.zarr_decode_times, pq.nodata, false,
+        engine,
+        items,
+        &plan,
+        &crate::stac::StacZarrOpenOpts {
+            top_variable: pq.zarr_variable.as_deref(),
+            top_group: pq.zarr_group.as_deref(),
+            top_sel: &pq.zarr_sel,
+            decode_times: pq.zarr_decode_times,
+            nodata: pq.nodata,
+            require_pinned: false,
+        },
     ).await?;
     let cogs = match resolved {
         crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
@@ -223,8 +232,17 @@ pub(super) async fn handle_stac_profile(
             ProfileSampling::NativeGrid => {
                 let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
                 let resolved = crate::stac::open_multi_epoch_assets(
-                    engine, &items, &plan, pq.zarr_variable.as_deref(), pq.zarr_group.as_deref(),
-                    &pq.zarr_sel, pq.zarr_decode_times, pq.nodata, false,
+                    engine,
+                    &items,
+                    &plan,
+                    &crate::stac::StacZarrOpenOpts {
+                        top_variable: pq.zarr_variable.as_deref(),
+                        top_group: pq.zarr_group.as_deref(),
+                        top_sel: &pq.zarr_sel,
+                        decode_times: pq.zarr_decode_times,
+                        nodata: pq.nodata,
+                        require_pinned: false,
+                    },
                 ).await?;
                 let ref_cog = match &resolved {
                     crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),
@@ -320,32 +338,48 @@ pub(super) async fn handle_mosaic_catalog_profile(
     json_ok(build_profile_response_json(&prof, &matrix)?)
 }
 
+pub(super) struct ZarrSampleSource<'a> {
+    pub(super) store: &'a dyn ZarrStore,
+    pub(super) array_prefix: &'a str,
+    pub(super) meta: &'a ArrayMeta,
+    pub(super) x_axis: usize,
+    pub(super) y_axis: usize,
+    pub(super) geo: &'a ZarrGeo,
+    pub(super) band_idx: Option<u64>,
+}
+
 /// Shared Zarr batch point sampler invoked from `zarr::stats` (`POST /zarr/points`).
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_zarr_points_from_parts(
-    store: &dyn ZarrStore, array_prefix: &str, meta: &ArrayMeta, x_axis: usize, y_axis: usize,
-    geo: &ZarrGeo, band_idx: Option<u64>, coord_crs: Option<&CrsModel>, resample: ResampleMode,
-    unscale: bool, nodata: Option<f64>, expression: Option<&str>, body_bytes: &[u8],
+    src: &ZarrSampleSource<'_>,
+    coord_crs: Option<&CrsModel>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f64>,
+    expression: Option<&str>,
+    body_bytes: &[u8],
 ) -> Result<serde_json::Value, EngineError> {
     let cfg = crate::config::Config::global();
     sample_zarr_points_json(
-        store, array_prefix, meta, x_axis, y_axis, geo, band_idx, coord_crs, resample,
-        unscale, nodata.map(|v| v as f32), expression, body_bytes, cfg.max_batch_points, cfg.max_batch_blocks,
-        EngineError::from,
+        src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.band_idx,
+        coord_crs, resample, unscale, nodata.map(|v| v as f32), expression, body_bytes,
+        cfg.max_batch_points, cfg.max_batch_blocks, EngineError::from,
     ).await
 }
 
 pub(super) use tiler_analytics::prepare_zarr_profile;
 
 /// Complete Zarr profile sampling after `zarr::stats` resolves any multiscale array level.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_zarr_profile(
-    store: &dyn ZarrStore, array_prefix: &str, meta: &ArrayMeta, x_axis: usize, y_axis: usize,
-    geo: &ZarrGeo, band_idx: Option<u64>, prof: &DiscretizedProfile, resample: ResampleMode,
-    unscale: bool, nodata: Option<f64>, expression: Option<&str>,
+    src: &ZarrSampleSource<'_>,
+    prof: &DiscretizedProfile,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata: Option<f64>,
+    expression: Option<&str>,
 ) -> Result<serde_json::Value, EngineError> {
     finish_zarr_profile_json(
-        store, array_prefix, meta, x_axis, y_axis, geo, band_idx, prof, resample, unscale,
-        nodata.map(|v| v as f32), expression, crate::config::Config::global().max_batch_blocks, EngineError::from,
+        src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.band_idx,
+        prof, resample, unscale, nodata.map(|v| v as f32), expression,
+        crate::config::Config::global().max_batch_blocks, EngineError::from,
     ).await
 }

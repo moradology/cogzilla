@@ -174,11 +174,13 @@ pub(super) async fn handle_wmts(
             tms,
             &reader.asset.geo,
             &reader.asset.variable,
-            host,
-            raw_query,
-            tile_format,
-            tile_scale,
-            q.common.use_epsg,
+            &crate::api::metadata::ZarrWmtsOptions {
+                host,
+                raw_query,
+                tile_format,
+                tile_scale,
+                use_epsg: q.common.use_epsg,
+            },
         ),
         "application/xml",
     ))

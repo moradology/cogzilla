@@ -10,7 +10,7 @@ use crate::http::band_request::{algorithm_over_expression, aspect_preserving_dim
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox, parse_coord_crs_with_epsg, reproject_wgs84_bounds, wgs84_bboxes_intersect};
 use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
-use crate::http::ogc::{build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
+use crate::http::ogc::{TileRequestParams, build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_pixel_selection, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range, validate_query};
 use crate::http::query::{RescaleSpec, parse_query};
 use crate::http::request_helpers::{MAX_POST_BODY_BYTES, check_feature_collection_len, read_limited_body_with_timeout};
@@ -19,7 +19,7 @@ use crate::http::router::{PreferredEncoding, X_REQUEST_ID, handle_request, negot
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::{build_wms_capabilities, parse_wms_format};
 use crate::stac::get_colormap_image;
-use crate::stats::{PolygonMask, build_wmts_capabilities, encode_rgba_output, get_algorithm_json, list_algorithms_json};
+use crate::stats::{PolygonMask, WmtsParams, build_wmts_capabilities, encode_rgba_output, get_algorithm_json, list_algorithms_json};
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
@@ -249,7 +249,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     let decoded: Vec<(u16, u16)> = scanline[1..].chunks_exact(4).map(|c| (u16::from_be_bytes([c[0], c[1]]), u16::from_be_bytes([c[2], c[3]]))).collect();
     assert_eq!(decoded, vec![(0, 65535), (124, 65535), (65535, 65535), (0, 0)]);
 
-    let res = build_tile_request_for_tms(None, TileCoord { z: 0, x: 0, y: 0 }, None, Some("png"), &parse_query(Some("bidx=1&bidx=2")), 2, T::Uint16, "WebMercatorQuad", None, false);
+    let res = build_tile_request_for_tms(None, &parse_query(Some("bidx=1&bidx=2")), &TileRequestParams { tile: TileCoord { z: 0, x: 0, y: 0 }, scale_opt: None, ext_opt: Some("png"), default_bands: 2, sample_type: T::Uint16 }, "WebMercatorQuad", None, false);
     assert!(matches!(res, Err(EngineError::BadRequest(_))), "got: {res:?}");
 }
 
@@ -331,7 +331,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!((pq.resample, pq.reproject, pq.colormap), (ResampleMode::Nearest, ResampleMode::Nearest, ColormapName::Grayscale));
 
     for (x, y, crs84, ok) in [(3, 3, false, true), (4, 0, false, false), (0, 4, false, false), (7, 3, true, true), (8, 0, true, false), (0, 4, true, false)] {
-        let r = build_tile_request(None, TileCoord { z: 2, x, y }, None, Some("png"), &pq, 3, T::Uint8, crs84, None);
+        let r = build_tile_request(None, &pq, &TileRequestParams { tile: TileCoord { z: 2, x, y }, scale_opt: None, ext_opt: Some("png"), default_bands: 3, sample_type: T::Uint8 }, crs84, None);
         if ok { assert!(r.is_ok()); } else { assert!(matches!(r, Err(EngineError::NotFound(_)))); }
     }
 
@@ -349,7 +349,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
 
     let (y_p, sc_p, ext_o) = parse_y_scale_ext("1@2x").unwrap();
     assert_eq!((y_p, sc_p, ext_o), (1, Some(2), None));
-    let (treq, ct) = build_tile_request(None, TileCoord { z: 2, x: 1, y: y_p }, sc_p, ext_o, &parse_query(Some("format=webp")), 3, T::Uint8, false, None).unwrap();
+    let (treq, ct) = build_tile_request(None, &parse_query(Some("format=webp")), &TileRequestParams { tile: TileCoord { z: 2, x: 1, y: y_p }, scale_opt: sc_p, ext_opt: ext_o, default_bands: 3, sample_type: T::Uint8 }, false, None).unwrap();
     assert_eq!(ct, "image/webp");
     assert!(matches!(treq.format, OutputFormat::Webp { .. }));
 
@@ -427,7 +427,17 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert!(matches!(get_algorithm_json("nonexistent"), Err(cogzilla_tiler::TilerError::NotFound(_))));
 
     // WMTSCapabilities.xml & colormap PNG & WMS
-    let xml = build_wmts_capabilities("http://localhost:8080", "cog", "WebMercatorQuad", "Test & <Layer>", [-122.7, 37.7, -122.5, 37.8], 8, 10, "webp", 2, "url=https://ex.com/a.tif&rescale=0,100", "url=https://ex.com/a.tif&rescale=0,100&tile_format=webp&tile_scale=2", false);
+    let xml = build_wmts_capabilities("WebMercatorQuad", 8, 10, &WmtsParams {
+        host: "http://localhost:8080",
+        family: "cog",
+        title: "Test & <Layer>",
+        bounds: [-122.7, 37.7, -122.5, 37.8],
+        tile_format: "webp",
+        tile_scale: 2,
+        tile_query: "url=https://ex.com/a.tif&rescale=0,100",
+        capabilities_query: "url=https://ex.com/a.tif&rescale=0,100&tile_format=webp&tile_scale=2",
+        use_epsg: false,
+    });
     for needle in ["xmlns=\"http://www.opengis.net/wmts/1.0\"", "Test &amp; &lt;Layer&gt;", "http://localhost:8080/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}@2x.webp?url=https://ex.com/a.tif&amp;rescale=0,100", "<TileWidth>512</TileWidth>", "<ows:Identifier>8</ows:Identifier>", "<ows:Identifier>10</ows:Identifier>"] {
         assert!(xml.contains(needle), "missing {needle}");
     }
@@ -492,7 +502,17 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     assert_eq!(parse_query(Some("expression=b1+%3E+100")).expr_raw.as_deref(), Some("b1 > 100"));
     assert_eq!(parse_query(Some("expression=b1%3B+b2%3B+b3")).expr_raw.as_deref(), Some("b1; b2; b3"));
     assert_eq!(resolve_zoom_range(10, 15, None, Some(5)), (5, 5));
-    let tif_xml = build_wmts_capabilities("http://localhost:8080", "cog", "WebMercatorQuad", "Test", [-122.7, 37.7, -122.5, 37.8], 5, 5, "tif", 1, "url=a.tif", "url=a.tif&tile_format=tif", false);
+    let tif_xml = build_wmts_capabilities("WebMercatorQuad", 5, 5, &WmtsParams {
+        host: "http://localhost:8080",
+        family: "cog",
+        title: "Test",
+        bounds: [-122.7, 37.7, -122.5, 37.8],
+        tile_format: "tif",
+        tile_scale: 1,
+        tile_query: "url=a.tif",
+        capabilities_query: "url=a.tif&tile_format=tif",
+        use_epsg: false,
+    });
     assert!(tif_xml.contains("<Format>image/tiff; application=geotiff</Format>"));
     let pq_mh = parse_query(Some("url=a.tif&width=256"));
     assert!(validate_query(&["cog", "map.html"], &pq_mh).is_err() && validate_query(&["cog", "map"], &pq_mh).is_ok());
@@ -515,7 +535,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
     let utm31_global = reproject_wgs84_bounds([-180.0, -90.0, 180.0, 90.0], &utm31).unwrap();
     assert!(utm31.from_lonlat_deg(3.0, 78.0).1 <= utm31_global[3]);
 
-    assert!(build_tile_request_for_tms(None, TileCoord { z: 0, x: 0, y: 0 }, Some(4), Some("png"), &parse_query(Some("url=a.tif&buffer=64")), 1, cogzilla_tiler::deps::raster::SampleType::Uint8, "CDB1GlobalGrid", None, true).is_err());
+    assert!(build_tile_request_for_tms(None, &parse_query(Some("url=a.tif&buffer=64")), &TileRequestParams { tile: TileCoord { z: 0, x: 0, y: 0 }, scale_opt: Some(4), ext_opt: Some("png"), default_bands: 1, sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8 }, "CDB1GlobalGrid", None, true).is_err());
 
     let m = 20_037_508.342_789_244;
     let glob_3857 = bbox_to_wgs84([-m, -m, m, m], Some(&CrsModel::Epsg3857)).unwrap();

@@ -92,15 +92,25 @@ impl<'a> Ctx<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PixelItemsQuery<'a> {
+    pub(super) geometry: &'a Value,
+    pub(super) hash: &'a str,
+    pub(super) limits: SearchLimits,
+    pub(super) names: &'a [String],
+    pub(super) grid: Option<SampleGrid>,
+    pub(super) lookup: Lookup,
+}
+
 async fn pixel_items(
-    ctx: &Ctx<'_>, pg: &PgStac, geometry: &Value, hash: &str, limits: SearchLimits,
-    names: &[String], grid: Option<SampleGrid>, lookup: Lookup,
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    q: &PixelItemsQuery<'_>,
 ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
     if let Some(only) = ctx.only {
         return Ok(Arc::clone(only));
     }
-    pg.items_for_pixels(geometry, hash, limits, names, grid, lookup).await
+    pg.items_for_pixels(q.geometry, q.hash, q.limits, q.names, q.grid, q.lookup).await
 }
 
 fn json_resp(status: StatusCode, body: &Value) -> Resp {

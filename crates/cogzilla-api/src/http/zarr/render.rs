@@ -148,16 +148,18 @@ pub(super) async fn resolve_zarr_auto_rescale(
                 &reader.asset.store,
                 &reader.hierarchy,
                 &sel_var,
-                q.zp.group.as_deref(),
-                q.zp.variable.as_deref(),
-                reader.selection.single_band_idx(),
                 &mut q_res.rescale,
-                q.common.expr_raw.as_deref(),
-                q.common.algorithm.as_deref(),
-                q.common.threshold,
-                q.common.unscale,
-                q.common.nodata,
-                &reader.asset.validator,
+                &crate::stats::auto_rescale::ZarrRescaleRequest {
+                    group_path: q.zp.group.as_deref(),
+                    variable: q.zp.variable.as_deref(),
+                    band_idx: reader.selection.single_band_idx(),
+                    expression: q.common.expr_raw.as_deref(),
+                    algorithm: q.common.algorithm.as_deref(),
+                    threshold: q.common.threshold,
+                    unscale: q.common.unscale,
+                    nodata: q.common.nodata,
+                    validator: &reader.asset.validator,
+                },
             )
             .await?
         }
@@ -306,18 +308,23 @@ fn is_raw_f32_output(fmt: OutputFormat, content_type: &str) -> bool {
     fmt == OutputFormat::RawF32 && content_type == "application/octet-stream"
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ZarrRenderGrid<'a> {
+    pub(super) dst_crs: &'a CrsModel,
+    pub(super) dst_bounds: [f64; 4],
+    pub(super) dst_epsg: u16,
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+}
+
 async fn render_zarr_raw_f32(
     reader: &ServerZarrReader,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
+    grid: &ZarrRenderGrid<'_>,
     poly_mask: Option<&crate::stats::PolygonMask>,
     q: &ZarrQuery,
     spec: &ZarrRenderSpec,
 ) -> Result<Bytes, ZarrError> {
+    let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
             detail: format!(
@@ -436,25 +443,18 @@ pub(super) fn resolve_zarr_tile_size(
     Ok(tile_size)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn render_zarr_via_reader(
     reader: &ServerZarrReader,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
+    grid: &ZarrRenderGrid<'_>,
     poly_mask: Option<&crate::stats::PolygonMask>,
     q: &ZarrQuery,
     fmt: OutputFormat,
     content_type: &'static str,
 ) -> Result<Bytes, ZarrError> {
+    let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
     let spec = zarr_render_spec_from_query(q)?;
     if is_raw_f32_output(fmt, content_type) {
-        return render_zarr_raw_f32(
-            reader, dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, q, &spec,
-        )
-        .await;
+        return render_zarr_raw_f32(reader, grid, poly_mask, q, &spec).await;
     }
     let out = if poly_mask.is_none()
         && let Some(plan) = try_build_zarr_render_plan(reader, q, &spec, fmt, dst_epsg)
@@ -485,12 +485,10 @@ pub(super) async fn render_zarr_via_reader(
     Ok(out.bytes)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(super) fn encode_zarr_plane(
     plane: &[f32],
-    out_w: u32,
-    out_h: u32,
+    dims: (u32, u32),
     dst_bounds: [f64; 4],
     dst_epsg: u16,
     q: &ZarrQuery,
@@ -498,23 +496,28 @@ pub(super) fn encode_zarr_plane(
     fmt: OutputFormat,
 ) -> Bytes {
     cogzilla_tiler::zarr::encode_zarr_plane_typed(
-        plane, out_w, out_h, dst_bounds, dst_epsg, &q.to_render_opts(), spec, fmt,
+        plane, dims.0, dims.1, dst_bounds, dst_epsg, &q.to_render_opts(), spec, fmt,
         cogzilla_tiler::deps::raster::SampleType::Float32, false,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ZarrTileReq<'a> {
+    pub(super) path: &'a str,
+    pub(super) tms_id: &'a str,
+    pub(super) zs: &'a str,
+    pub(super) xs: &'a str,
+    pub(super) ys: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) if_none_match: Option<&'a str>,
+}
+
 pub(super) async fn handle_tile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-    path: &str,
-    tms_id: &str,
-    zs: &str,
-    xs: &str,
-    ys: &str,
-    raw_query: &str,
-    if_none_match: Option<&str>,
+    req: &ZarrTileReq<'_>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let ZarrTileReq { path, tms_id, zs, xs, ys, raw_query, if_none_match } = *req;
     let tms = require_tms(tms_id)?;
     let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
         (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
@@ -626,11 +629,7 @@ pub(super) async fn handle_tile(
             if is_raw_f32_output(fmt, content_type) {
                 let bytes = render_zarr_raw_f32(
                     &reader,
-                    &dst_crs,
-                    tile_bounds,
-                    tms.epsg,
-                    out_dim,
-                    out_dim,
+                    &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds: tile_bounds, dst_epsg: tms.epsg, out_w: out_dim, out_h: out_dim },
                     None,
                     &q_res,
                     &spec,
@@ -827,17 +826,22 @@ pub(super) async fn handle_point(
     Ok(json_ok(&serde_json::json!(pt), "application/json"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+struct RectReqMeta<'a> {
+    ext: Option<&'a str>,
+    raw_query: &'a str,
+    if_none_match: Option<&'a str>,
+    etag_prefix: &'a str,
+}
+
 async fn handle_rect_common(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-    ext: Option<&str>,
-    raw_query: &str,
-    if_none_match: Option<&str>,
-    etag_prefix: &str,
+    meta: &RectReqMeta<'_>,
     target: Option<(CrsModel, u16, [f64; 4])>,
     dims: Option<(u32, u32)>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
@@ -867,7 +871,9 @@ async fn handle_rect_common(
         None => format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{}", reader.asset.validator),
     };
     let body = render_zarr_via_reader(
-        &reader, &dst_crs, dst_bounds, dst_epsg, out_w, out_h, None, &q_res, fmt, content_type,
+        &reader,
+        &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
+        None, &q_res, fmt, content_type,
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
@@ -883,10 +889,9 @@ pub(super) async fn handle_preview(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    handle_rect_common(engine, q, ext, raw_query, if_none_match, "zarr:preview", None, dims).await
+    handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: "zarr:preview" }, None, dims).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_bbox(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
@@ -898,5 +903,5 @@ pub(super) async fn handle_bbox(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let target = resolve_zarr_bbox_request(bbox_str, q.coord_crs, q.dst_crs)?;
     let prefix = format!("zarr:bbox:{bbox_str}");
-    handle_rect_common(engine, q, ext, raw_query, if_none_match, &prefix, Some(target), dims).await
+    handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: &prefix }, Some(target), dims).await
 }
