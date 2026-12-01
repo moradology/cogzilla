@@ -89,10 +89,6 @@ pub(crate) fn zarr_caches_for_store(io: &cogzilla_tiler::deps::io::CogStore) -> 
     Arc::new(ZarrCaches::new())
 }
 
-pub(crate) fn append_zarr_metrics(caches: &ZarrCaches, out: &mut String) {
-    cogzilla_tiler::zarr::format_zarr_metrics_prometheus(&caches.stats(), out);
-}
-
 pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }

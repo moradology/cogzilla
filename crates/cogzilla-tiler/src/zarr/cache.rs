@@ -62,6 +62,32 @@ pub struct ZarrMetrics {
     pub geo_cache_misses: AtomicU64,
 }
 
+/// Point-in-time snapshot of [`ZarrMetrics`] counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZarrMetricsSnapshot {
+    pub stores_opened: u64,
+    pub chunks_fetched: u64,
+    pub chunk_holes: u64,
+    pub bytes_decoded: u64,
+    pub cap_refusals: u64,
+    pub geo_cache_hits: u64,
+    pub geo_cache_misses: u64,
+}
+
+impl ZarrMetrics {
+    pub fn snapshot(&self) -> ZarrMetricsSnapshot {
+        ZarrMetricsSnapshot {
+            stores_opened: self.stores_opened.load(Ordering::Relaxed),
+            chunks_fetched: self.chunks_fetched.load(Ordering::Relaxed),
+            chunk_holes: self.chunk_holes.load(Ordering::Relaxed),
+            bytes_decoded: self.bytes_decoded.load(Ordering::Relaxed),
+            cap_refusals: self.cap_refusals.load(Ordering::Relaxed),
+            geo_cache_hits: self.geo_cache_hits.load(Ordering::Relaxed),
+            geo_cache_misses: self.geo_cache_misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Point-in-time snapshot of [`ZarrCaches`] telemetry and cache occupancy (for `/stats` & `/metrics`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ZarrCacheStats {
@@ -644,14 +670,15 @@ impl ZarrCaches {
 
     /// Snapshot current Zarr metrics and cache occupancy.
     pub fn stats(&self) -> ZarrCacheStats {
+        let m = self.metrics.snapshot();
         ZarrCacheStats {
-            stores_opened: self.metrics.stores_opened.load(Ordering::Relaxed),
-            chunks_fetched: self.metrics.chunks_fetched.load(Ordering::Relaxed),
-            chunk_holes: self.metrics.chunk_holes.load(Ordering::Relaxed),
-            bytes_decoded: self.metrics.bytes_decoded.load(Ordering::Relaxed),
-            cap_refusals: self.metrics.cap_refusals.load(Ordering::Relaxed),
-            geo_cache_hits: self.metrics.geo_cache_hits.load(Ordering::Relaxed),
-            geo_cache_misses: self.metrics.geo_cache_misses.load(Ordering::Relaxed),
+            stores_opened: m.stores_opened,
+            chunks_fetched: m.chunks_fetched,
+            chunk_holes: m.chunk_holes,
+            bytes_decoded: m.bytes_decoded,
+            cap_refusals: m.cap_refusals,
+            geo_cache_hits: m.geo_cache_hits,
+            geo_cache_misses: m.geo_cache_misses,
             hierarchy_cache_entries: self.hierarchies.len(),
             remote_chunk_cache_bytes: self.remote_chunks.current_bytes(),
             shard_index_cache_bytes: self.shard_indexes.current_bytes(),

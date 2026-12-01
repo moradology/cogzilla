@@ -2,7 +2,6 @@
 //! render-spec validation, CRS/bbox resolution, tile/contours/point/profile orchestration,
 //! and telemetry formatting.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use cogzilla_kernel::{ColorFormula, CustomColormap};
@@ -625,31 +624,6 @@ pub fn wrap_feature_statistics(mut geojson: Value, stats: Value) -> Value {
             "properties": { "statistics": stats },
         })
     }
-}
-
-/// Format [`ZarrCacheStats`] as Prometheus exposition lines.
-pub fn format_zarr_metrics_prometheus(st: &ZarrCacheStats, out: &mut String) {
-    let _ = writeln!(out, "# HELP cogzilla_zarr_stores_opened_total Total Zarr hierarchies opened.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_stores_opened_total counter");
-    let _ = writeln!(out, "cogzilla_zarr_stores_opened_total {}", st.stores_opened);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_chunks_fetched_total Total Zarr chunks decoded.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_chunks_fetched_total counter");
-    let _ = writeln!(out, "cogzilla_zarr_chunks_fetched_total {}", st.chunks_fetched);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_chunk_holes_total Unwritten Zarr chunk holes short-circuited.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_chunk_holes_total counter");
-    let _ = writeln!(out, "cogzilla_zarr_chunk_holes_total {}", st.chunk_holes);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_bytes_decoded_total Resident bytes decoded from Zarr chunks.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_bytes_decoded_total counter");
-    let _ = writeln!(out, "cogzilla_zarr_bytes_decoded_total {}", st.bytes_decoded);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_cap_refusals_total Zarr requests refused by fan-out or decode caps.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_cap_refusals_total counter");
-    let _ = writeln!(out, "cogzilla_zarr_cap_refusals_total {}", st.cap_refusals);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_hierarchy_cache_entries Cached Zarr store hierarchies.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_hierarchy_cache_entries gauge");
-    let _ = writeln!(out, "cogzilla_zarr_hierarchy_cache_entries {}", st.hierarchy_cache_entries);
-    let _ = writeln!(out, "# HELP cogzilla_zarr_remote_chunk_cache_bytes Resident bytes in the Zarr remote chunk cache.");
-    let _ = writeln!(out, "# TYPE cogzilla_zarr_remote_chunk_cache_bytes gauge");
-    let _ = writeln!(out, "cogzilla_zarr_remote_chunk_cache_bytes {}", st.remote_chunk_cache_bytes);
 }
 
 /// Format [`ZarrCacheStats`] as JSON for `GET /stats`.

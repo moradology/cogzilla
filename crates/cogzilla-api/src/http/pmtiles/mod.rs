@@ -14,9 +14,7 @@ use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
 use crate::http::format::GEOTIFF_CONTENT_TYPE;
 use crate::http::query::ParsedQuery;
 
-pub(crate) use cogzilla_tiler::pmtiles::{
-    append_pmtiles_metrics, clear_pmtiles_cache, pmtiles_stats_json,
-};
+pub(crate) use cogzilla_tiler::pmtiles::{clear_pmtiles_cache, pmtiles_stats_json};
 
 // ============================================================================
 // Semantic Error Mapping

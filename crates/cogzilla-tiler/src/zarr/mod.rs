@@ -36,8 +36,8 @@ pub use self::asset::{
 pub use self::reader::ZarrReader;
 pub use self::cache::{
     MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES, MAX_ZARR_SHARD_INDEX_CACHE_BYTES, ZarrCacheStats,
-    ZarrCaches, ZarrGeoCache, ZarrGeoResolveParams, ZarrHierarchyCache, ZarrMetrics, ZarrRefCache,
-    ZarrRemoteChunkCache, ZarrShardIndexCache,
+    ZarrCaches, ZarrGeoCache, ZarrGeoResolveParams, ZarrHierarchyCache, ZarrMetrics,
+    ZarrMetricsSnapshot, ZarrRefCache, ZarrRemoteChunkCache, ZarrShardIndexCache,
 };
 pub use self::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 pub use self::grid_coords::{
@@ -75,11 +75,10 @@ pub use self::metadata::{
 };
 pub use self::ops::{
     OwnedSelectedVariable, ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
-    eval_scalar_plane_expr_f64, format_zarr_metrics_prometheus, format_zarr_stats_json,
-    parse_lon_lat_pair, reproject_bbox_between_crs, reproject_zarr_wgs84_bounds,
-    resolve_zarr_bbox_request, resolve_zarr_contours_bounds, resolve_zarr_feature_bounds,
-    resolve_zarr_profile_target, validate_point_query_spec, wrap_feature_statistics,
-    zarr_bbox_to_wgs84,
+    eval_scalar_plane_expr_f64, format_zarr_stats_json, parse_lon_lat_pair,
+    reproject_bbox_between_crs, reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request,
+    resolve_zarr_contours_bounds, resolve_zarr_feature_bounds, resolve_zarr_profile_target,
+    validate_point_query_spec, wrap_feature_statistics, zarr_bbox_to_wgs84,
 };
 pub use self::tile::{
     ZarrContourExtractParams, ZarrContoursFullParams, ZarrPointQueryParams, ZarrTileFast256Params,

@@ -280,6 +280,116 @@ fn write_prom_entries(out: &mut String, entries: &[MetricEntry]) {
     }
 }
 
+fn append_zarr_metrics(caches: &cogzilla_tiler::zarr::ZarrCaches, out: &mut String) {
+    let st = caches.stats();
+    let entries = [
+        MetricEntry::counter(
+            "stores_opened",
+            "cogzilla_zarr_stores_opened_total",
+            "Total Zarr hierarchies opened.",
+            st.stores_opened,
+        ),
+        MetricEntry::counter(
+            "chunks_fetched",
+            "cogzilla_zarr_chunks_fetched_total",
+            "Total Zarr chunks decoded.",
+            st.chunks_fetched,
+        ),
+        MetricEntry::counter(
+            "chunk_holes",
+            "cogzilla_zarr_chunk_holes_total",
+            "Unwritten Zarr chunk holes short-circuited.",
+            st.chunk_holes,
+        ),
+        MetricEntry::counter(
+            "bytes_decoded",
+            "cogzilla_zarr_bytes_decoded_total",
+            "Resident bytes decoded from Zarr chunks.",
+            st.bytes_decoded,
+        ),
+        MetricEntry::counter(
+            "cap_refusals",
+            "cogzilla_zarr_cap_refusals_total",
+            "Zarr requests refused by fan-out or decode caps.",
+            st.cap_refusals,
+        ),
+        MetricEntry::gauge(
+            "hierarchy_cache_entries",
+            "cogzilla_zarr_hierarchy_cache_entries",
+            "Cached Zarr store hierarchies.",
+            st.hierarchy_cache_entries as u64,
+        ),
+        MetricEntry::gauge(
+            "remote_chunk_cache_bytes",
+            "cogzilla_zarr_remote_chunk_cache_bytes",
+            "Resident bytes in the Zarr remote chunk cache.",
+            st.remote_chunk_cache_bytes,
+        ),
+    ];
+    write_prom_entries(out, &entries);
+}
+
+fn append_pmtiles_metrics(state: &cogzilla_tiler::pmtiles::PmTilesState, out: &mut String) {
+    let st = state.stats();
+    let entries = [
+        MetricEntry::counter(
+            "archives_opened",
+            "cogzilla_pmtiles_archives_opened_total",
+            "Total PMTiles archives opened.",
+            st.archives_opened,
+        ),
+        MetricEntry::counter(
+            "leaf_dir_fetches",
+            "cogzilla_pmtiles_leaf_dir_fetches_total",
+            "Total PMTiles leaf directory fetches.",
+            st.leaf_dir_fetches,
+        ),
+        MetricEntry::counter(
+            "tiles_fetched",
+            "cogzilla_pmtiles_tiles_fetched_total",
+            "Total PMTiles tiles fetched.",
+            st.tiles_fetched,
+        ),
+        MetricEntry::counter(
+            "passthrough_hits",
+            "cogzilla_pmtiles_passthrough_hits_total",
+            "Zero-decode PMTiles pass-through tiles.",
+            st.passthrough_hits,
+        ),
+        MetricEntry::counter(
+            "tile_holes",
+            "cogzilla_pmtiles_tile_holes_total",
+            "Missing sparse interior PMTiles tiles (204).",
+            st.tile_holes,
+        ),
+        MetricEntry::counter(
+            "bytes_decoded",
+            "cogzilla_pmtiles_bytes_decoded_total",
+            "Resident bytes decoded from PMTiles tiles.",
+            st.bytes_decoded,
+        ),
+        MetricEntry::gauge(
+            "archive_cache_entries",
+            "cogzilla_pmtiles_archive_cache_entries",
+            "Cached opened PMTiles archives.",
+            st.archive_cache_entries as u64,
+        ),
+        MetricEntry::gauge(
+            "leaf_dir_cache_bytes",
+            "cogzilla_pmtiles_leaf_dir_cache_bytes",
+            "Resident bytes in the PMTiles leaf directory cache.",
+            st.leaf_dir_cache_bytes,
+        ),
+        MetricEntry::gauge(
+            "decoded_tile_cache_bytes",
+            "cogzilla_pmtiles_decoded_tile_cache_bytes",
+            "Resident bytes in the PMTiles decoded tile cache.",
+            st.decoded_tile_cache_bytes,
+        ),
+    ];
+    write_prom_entries(out, &entries);
+}
+
 /// Serialize runtime counters and cache/pool telemetry as JSON for `GET /stats`.
 pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     let snap = MetricsSnapshot::capture(engine);
@@ -357,8 +467,8 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         ];
         write_prom_entries(&mut out, &pg_entries);
     }
-    super::zarr::append_zarr_metrics(&engine.tiler.zarr_caches, &mut out);
-    super::pmtiles::append_pmtiles_metrics(&engine.tiler.pmtiles, &mut out);
+    append_zarr_metrics(&engine.tiler.zarr_caches, &mut out);
+    append_pmtiles_metrics(&engine.tiler.pmtiles, &mut out);
     out
 }
 
@@ -433,5 +543,87 @@ mod tests {
         assert!(samples.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
         assert!(samples.contains("cogzilla_pmtiles_archives_opened_total"));
         assert!(samples.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
+    }
+
+    #[test]
+    fn zarr_and_pmtiles_prometheus_text_matches_exact_exposition_format() {
+        let zarr = cogzilla_tiler::zarr::ZarrCaches::new();
+        zarr.metrics.stores_opened.store(2, Ordering::Relaxed);
+        zarr.metrics.chunks_fetched.store(5, Ordering::Relaxed);
+        zarr.metrics.chunk_holes.store(1, Ordering::Relaxed);
+        zarr.metrics.bytes_decoded.store(4096, Ordering::Relaxed);
+        zarr.metrics.cap_refusals.store(3, Ordering::Relaxed);
+
+        let mut zarr_out = String::new();
+        append_zarr_metrics(&zarr, &mut zarr_out);
+        assert_eq!(
+            zarr_out,
+            concat!(
+                "# HELP cogzilla_zarr_stores_opened_total Total Zarr hierarchies opened.\n",
+                "# TYPE cogzilla_zarr_stores_opened_total counter\n",
+                "cogzilla_zarr_stores_opened_total 2\n",
+                "# HELP cogzilla_zarr_chunks_fetched_total Total Zarr chunks decoded.\n",
+                "# TYPE cogzilla_zarr_chunks_fetched_total counter\n",
+                "cogzilla_zarr_chunks_fetched_total 5\n",
+                "# HELP cogzilla_zarr_chunk_holes_total Unwritten Zarr chunk holes short-circuited.\n",
+                "# TYPE cogzilla_zarr_chunk_holes_total counter\n",
+                "cogzilla_zarr_chunk_holes_total 1\n",
+                "# HELP cogzilla_zarr_bytes_decoded_total Resident bytes decoded from Zarr chunks.\n",
+                "# TYPE cogzilla_zarr_bytes_decoded_total counter\n",
+                "cogzilla_zarr_bytes_decoded_total 4096\n",
+                "# HELP cogzilla_zarr_cap_refusals_total Zarr requests refused by fan-out or decode caps.\n",
+                "# TYPE cogzilla_zarr_cap_refusals_total counter\n",
+                "cogzilla_zarr_cap_refusals_total 3\n",
+                "# HELP cogzilla_zarr_hierarchy_cache_entries Cached Zarr store hierarchies.\n",
+                "# TYPE cogzilla_zarr_hierarchy_cache_entries gauge\n",
+                "cogzilla_zarr_hierarchy_cache_entries 0\n",
+                "# HELP cogzilla_zarr_remote_chunk_cache_bytes Resident bytes in the Zarr remote chunk cache.\n",
+                "# TYPE cogzilla_zarr_remote_chunk_cache_bytes gauge\n",
+                "cogzilla_zarr_remote_chunk_cache_bytes 0\n",
+            )
+        );
+
+        let pmtiles = cogzilla_tiler::pmtiles::PmTilesState::new();
+        pmtiles.metrics.archives_opened.store(1, Ordering::Relaxed);
+        pmtiles.metrics.leaf_dir_fetches.store(4, Ordering::Relaxed);
+        pmtiles.metrics.tiles_fetched.store(12, Ordering::Relaxed);
+        pmtiles.metrics.passthrough_hits.store(7, Ordering::Relaxed);
+        pmtiles.metrics.tile_holes.store(2, Ordering::Relaxed);
+        pmtiles.metrics.bytes_decoded.store(8192, Ordering::Relaxed);
+
+        let mut pmtiles_out = String::new();
+        append_pmtiles_metrics(&pmtiles, &mut pmtiles_out);
+        assert_eq!(
+            pmtiles_out,
+            concat!(
+                "# HELP cogzilla_pmtiles_archives_opened_total Total PMTiles archives opened.\n",
+                "# TYPE cogzilla_pmtiles_archives_opened_total counter\n",
+                "cogzilla_pmtiles_archives_opened_total 1\n",
+                "# HELP cogzilla_pmtiles_leaf_dir_fetches_total Total PMTiles leaf directory fetches.\n",
+                "# TYPE cogzilla_pmtiles_leaf_dir_fetches_total counter\n",
+                "cogzilla_pmtiles_leaf_dir_fetches_total 4\n",
+                "# HELP cogzilla_pmtiles_tiles_fetched_total Total PMTiles tiles fetched.\n",
+                "# TYPE cogzilla_pmtiles_tiles_fetched_total counter\n",
+                "cogzilla_pmtiles_tiles_fetched_total 12\n",
+                "# HELP cogzilla_pmtiles_passthrough_hits_total Zero-decode PMTiles pass-through tiles.\n",
+                "# TYPE cogzilla_pmtiles_passthrough_hits_total counter\n",
+                "cogzilla_pmtiles_passthrough_hits_total 7\n",
+                "# HELP cogzilla_pmtiles_tile_holes_total Missing sparse interior PMTiles tiles (204).\n",
+                "# TYPE cogzilla_pmtiles_tile_holes_total counter\n",
+                "cogzilla_pmtiles_tile_holes_total 2\n",
+                "# HELP cogzilla_pmtiles_bytes_decoded_total Resident bytes decoded from PMTiles tiles.\n",
+                "# TYPE cogzilla_pmtiles_bytes_decoded_total counter\n",
+                "cogzilla_pmtiles_bytes_decoded_total 8192\n",
+                "# HELP cogzilla_pmtiles_archive_cache_entries Cached opened PMTiles archives.\n",
+                "# TYPE cogzilla_pmtiles_archive_cache_entries gauge\n",
+                "cogzilla_pmtiles_archive_cache_entries 0\n",
+                "# HELP cogzilla_pmtiles_leaf_dir_cache_bytes Resident bytes in the PMTiles leaf directory cache.\n",
+                "# TYPE cogzilla_pmtiles_leaf_dir_cache_bytes gauge\n",
+                "cogzilla_pmtiles_leaf_dir_cache_bytes 0\n",
+                "# HELP cogzilla_pmtiles_decoded_tile_cache_bytes Resident bytes in the PMTiles decoded tile cache.\n",
+                "# TYPE cogzilla_pmtiles_decoded_tile_cache_bytes gauge\n",
+                "cogzilla_pmtiles_decoded_tile_cache_bytes 0\n",
+            )
+        );
     }
 }
