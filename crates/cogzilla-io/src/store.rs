@@ -1399,6 +1399,19 @@ impl crate::budget::EvictTarget for CogStore {
     }
 }
 
+/// Result of a conditional full-object fetch via [`CogStore::fetch_uri_bytes_conditional`].
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone)]
+pub enum ConditionalBytes {
+    /// Origin confirmed the cached validator is still current (`304 Not Modified`).
+    NotModified,
+    /// Object bytes fetched (initial fetch, modified content, or unconditional fetch).
+    Modified {
+        bytes: bytes::Bytes,
+        validator: Option<crate::backend::RemoteValidator>,
+    },
+}
+
 /// Manages opened COGs (local mmap + remote HTTP/S3) and the shared singleflight block cache.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Clone)]
@@ -4311,6 +4324,89 @@ impl CogStore {
             ))));
         }
         Ok(bytes::Bytes::from(bytes))
+    }
+
+    /// Fetch a full metadata object like [`Self::fetch_uri_bytes`], optionally revalidating
+    /// against `validator` (`If-None-Match` / `If-Modified-Since` for HTTP(S), or conditional
+    /// revalidation for cloud object stores).
+    ///
+    /// Returns [`ConditionalBytes::NotModified`] when the origin confirms the cached copy is
+    /// still current (`304 Not Modified`), or [`ConditionalBytes::Modified`] with the fetched
+    /// bytes and any `ETag` / `Last-Modified` validator returned by the origin.
+    pub async fn fetch_uri_bytes_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&crate::backend::RemoteValidator>,
+    ) -> Result<ConditionalBytes, IoError> {
+        self.allowlist.check_url(uri)?;
+
+        let http_uri = if let Some(rest) = uri.strip_prefix("/vsicurl/") {
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                Some(rest)
+            } else {
+                return Err(IoError::InvalidUri(uri.to_string()));
+            }
+        } else if uri.starts_with("http://") || uri.starts_with("https://") {
+            Some(uri)
+        } else {
+            None
+        };
+        if let Some(http_uri) = http_uri {
+            let max_retries = crate::retry::RetryPolicy::global().max_retries;
+            let redacted = crate::backend::redact_http_url(http_uri);
+            let res = crate::retry::execute_conditional_get_with_retry(
+                || {
+                    let mut req = self.client.get(http_uri);
+                    if let Some(v) = validator {
+                        if let Some(ref etag) = v.etag {
+                            req = req.header("If-None-Match", etag);
+                        } else if let Some(ref lm) = v.last_modified {
+                            req = req.header("If-Modified-Since", lm);
+                        }
+                    }
+                    Ok((req, redacted.clone()))
+                },
+                max_bytes,
+                max_retries,
+                &self.upstream_limiter,
+                &self.metrics,
+            )
+            .await?;
+            return Ok(match res {
+                None => ConditionalBytes::NotModified,
+                Some(resp) => {
+                    let next_validator =
+                        if resp.etag.is_some() || resp.last_modified.is_some() {
+                            Some(crate::backend::RemoteValidator {
+                                etag: resp.etag,
+                                last_modified: resp.last_modified,
+                            })
+                        } else {
+                            None
+                        };
+                    ConditionalBytes::Modified {
+                        bytes: resp.bytes,
+                        validator: next_validator,
+                    }
+                }
+            });
+        }
+
+        if is_cloud_scheme(uri)
+            && let Some(v) = validator
+            && (v.etag.is_some() || v.last_modified.is_some())
+            && let Ok(source) = self.open_source_unchecked(uri)
+            && matches!(source.revalidate_remote(v).await, Ok(true))
+        {
+            return Ok(ConditionalBytes::NotModified);
+        }
+
+        let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
+        Ok(ConditionalBytes::Modified {
+            bytes,
+            validator: None,
+        })
     }
 
     /// Fetch an exclusive half-open byte range `[start, end)` from any URI supported by

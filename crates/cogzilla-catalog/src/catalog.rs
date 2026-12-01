@@ -598,6 +598,13 @@ impl FlatGrid {
 /// `0..len` directly encodes priority order. Small/medium scenes go into a `256×256` fine
 /// CSR grid, larger scenes into a `32×32` coarse CSR grid, and global scenes into an
 /// overflow list. Typical tile queries touch 1 fine cell + 1 coarse cell in `< 1 µs`.
+static NEXT_CATALOG_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_catalog_instance_id() -> u64 {
+    NEXT_CATALOG_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct InMemoryCatalog {
     uris: Vec<String>,
     bboxes: Vec<[f64; 4]>,
@@ -605,6 +612,7 @@ pub struct InMemoryCatalog {
     fine: FlatGrid,
     coarse: FlatGrid,
     overflow: Vec<u32>,
+    instance_id: u64,
 }
 
 impl std::fmt::Debug for InMemoryCatalog {
@@ -680,6 +688,7 @@ impl InMemoryCatalog {
             fine,
             coarse,
             overflow,
+            instance_id: next_catalog_instance_id(),
         }
     }
 
@@ -907,6 +916,10 @@ impl SceneCatalog for InMemoryCatalog {
     fn len(&self) -> usize {
         self.uris.len()
     }
+
+    fn cache_generation(&self) -> u64 {
+        self.instance_id
+    }
 }
 
 pub(crate) fn parse_bbox4(v: &serde_json::Value) -> Option<[f64; 4]> {
@@ -1110,6 +1123,7 @@ pub struct MosaicJsonCatalog {
     pub bounds: [f64; 4],
     pub raw_json: serde_json::Value,
     tiles: HashMap<String, Vec<String>, FastHasher>,
+    instance_id: u64,
 }
 
 impl std::fmt::Debug for MosaicJsonCatalog {
@@ -1284,6 +1298,7 @@ impl MosaicJsonCatalog {
             bounds,
             raw_json: val,
             tiles,
+            instance_id: next_catalog_instance_id(),
         })
     }
 
@@ -1466,6 +1481,10 @@ impl SceneCatalog for MosaicJsonCatalog {
 
     fn len(&self) -> usize {
         self.tiles.len()
+    }
+
+    fn cache_generation(&self) -> u64 {
+        self.instance_id
     }
 }
 

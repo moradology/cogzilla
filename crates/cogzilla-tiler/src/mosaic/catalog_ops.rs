@@ -276,13 +276,8 @@ pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
     crate::context::BoundedValidatedCache<GeoparquetCatalog<S>, MAX_GEOPARQUET_CACHE_ENTRIES>;
 
-pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
-    cache: &BoundedGeoparquetCache<S>,
-    store: &Arc<S>,
-    url: &str,
-    opts: GeoparquetOptions,
-) -> Result<Arc<GeoparquetCatalog<S>>, TilerError> {
-    let key = if opts.assets.is_empty()
+fn geoparquet_cache_key(url: &str, opts: &GeoparquetOptions) -> String {
+    if opts.assets.is_empty()
         && opts.collections.is_empty()
         && opts.scan_limit == GeoparquetOptions::default().scan_limit
         && !opts.sort_by_datetime
@@ -296,20 +291,41 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
             opts.scan_limit,
             opts.sort_by_datetime
         )
-    };
+    }
+}
+
+/// Open a GeoParquet catalog and seed `cache` with its freshness validator, returning the
+/// underlying [`cogzilla_catalog::CatalogError`] directly on failure (for startup boot errors).
+pub async fn open_and_cache_geoparquet_catalog<S: ByteStore>(
+    cache: &BoundedGeoparquetCache<S>,
+    store: &Arc<S>,
+    url: &str,
+    opts: GeoparquetOptions,
+) -> Result<Arc<GeoparquetCatalog<S>>, cogzilla_catalog::CatalogError> {
+    let key = geoparquet_cache_key(url, &opts);
+    let pre_stamp = crate::context::local_file_stamp(url);
+    let cat = GeoparquetCatalog::open(Arc::clone(store), url, opts).await?;
+    let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
+    cache.insert_with_validator(key, Arc::clone(&cat), validator);
+    Ok(cat)
+}
+
+pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
+    cache: &BoundedGeoparquetCache<S>,
+    store: &Arc<S>,
+    url: &str,
+    opts: GeoparquetOptions,
+) -> Result<Arc<GeoparquetCatalog<S>>, TilerError> {
+    let key = geoparquet_cache_key(url, &opts);
     if let Some((cached, validator)) = cache.get_with_validator(&key) {
         if validator.is_some_and(|v| v.is_fresh(url)) {
             return Ok(cached);
         }
         cache.remove(&key);
     }
-    let pre_stamp = crate::context::local_file_stamp(url);
-    let cat = GeoparquetCatalog::open(Arc::clone(store), url, opts)
+    open_and_cache_geoparquet_catalog(cache, store, url, opts)
         .await
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-    let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
-    cache.insert_with_validator(key, Arc::clone(&cat), validator);
-    Ok(cat)
+        .map_err(crate::mosaic::engine::catalog_err_to_tiler)
 }
 
 /// Extract `(geoparquet_url, GeoparquetOptions)` from a `/mosaic/register` JSON spec when it

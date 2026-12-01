@@ -83,23 +83,7 @@ pub(super) fn plain_resp(
 const REMOTE_MOSAICJSON_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn local_file_stamp(uri: &str) -> Option<crate::engine::LocalFileStamp> {
-    if cogzilla_tiler::deps::io::is_remote_uri(uri) {
-        return None;
-    }
-    let path = match cogzilla_tiler::deps::io::strip_file_uri_prefix(uri) {
-        Ok(Some(p)) => p,
-        Ok(None) => uri,
-        Err(()) => return None,
-    };
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(crate::engine::LocalFileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    })
+    crate::engine::local_file_stamp(uri)
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
