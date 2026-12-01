@@ -1467,3 +1467,186 @@ async fn complex_sar_zarr_c8_and_v8_rejected() {
     assert_eq!(rv8.status, StatusCode::BAD_REQUEST);
     assert!(std::str::from_utf8(&rv8.body).unwrap().contains("V8"));
 }
+
+#[tokio::test]
+async fn kerchunk_missing_target_returns_error_not_cached_fill_1277() {
+    fn b64(data: &[u8]) -> String {
+        const TAB: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for ch in data.chunks(3) {
+            let n = ((ch[0] as usize) << 16)
+                | ((*ch.get(1).unwrap_or(&0) as usize) << 8)
+                | (*ch.get(2).unwrap_or(&0) as usize);
+            out.push(TAB[(n >> 18) & 63] as char);
+            out.push(TAB[(n >> 12) & 63] as char);
+            out.push(if ch.len() > 1 { TAB[(n >> 6) & 63] as char } else { '=' });
+            out.push(if ch.len() > 2 { TAB[n & 63] as char } else { '=' });
+        }
+        out
+    }
+
+    fn assert_not_publicly_cached(headers: &hyper::HeaderMap, ctx: &str) {
+        if let Some(cc) = headers.get(hyper::header::CACHE_CONTROL) {
+            let s = cc.to_str().unwrap_or("");
+            assert!(
+                !s.to_ascii_lowercase().contains("public"),
+                "{ctx}: error response must NOT have public cache-control, got {s:?}"
+            );
+        }
+    }
+
+    // 32x32 grid over lon [-31..31], lat [31..-31] with 2x2 chunks of 16x16:
+    //   temp/0.0 (lat 31..1,   lon -31..-1): inline valid chunk (value = 42.0)
+    //   temp/0.1 (lat 31..1,   lon   1..31): ByteRange pointing to missing HTTP target (404)
+    //   temp/1.0 (lat -1..-31, lon -31..-1): WholeObject pointing to missing HTTP target (404)
+    //   temp/1.1 (lat -1..-31, lon   1..31): genuinely absent from manifest -> fill value (NaN)
+    let lat: Vec<f64> = (0..32).map(|r| 31.0 - (r as f64) * 2.0).collect();
+    let lon: Vec<f64> = (0..32).map(|c| -31.0 + (c as f64) * 2.0).collect();
+    let inline_c00 = f32_le(&vec![42.0f32; 16 * 16]);
+
+    let srv = MockHttpRangeServer::start().await;
+    let manifest = json!({
+        "version": 1,
+        "refs": {
+            ".zgroup": r#"{"zarr_format":2}"#,
+            "lat/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+            "lat/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat"],"units":"degrees_north"}"#,
+            "lat/0": format!("base64:{}", b64(&f64_le(&lat))),
+            "lon/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+            "lon/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lon"],"units":"degrees_east"}"#,
+            "lon/0": format!("base64:{}", b64(&f64_le(&lon))),
+            "temp/.zarray": r#"{"zarr_format":2,"shape":[32,32],"chunks":[16,16],"dtype":"<f4","fill_value":"NaN","order":"C","dimension_separator":".","compressor":null}"#,
+            "temp/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat","lon"],"units":"K"}"#,
+            "temp/0.0": format!("base64:{}", b64(&inline_c00)),
+            "temp/0.1": [format!("{}/netcdf/missing_granule.nc", srv.base_url), 0, 1024],
+            "temp/1.0": [format!("{}/netcdf/missing_whole.bin", srv.base_url)]
+        }
+    });
+    let manifest_url = srv
+        .put("/refs.json", serde_json::to_vec(&manifest).unwrap(), "kc-1277")
+        .await;
+    let engine = test_engine();
+
+    // 1) /zarr/point over temp/0.1 (missing ByteRange target) -> 502, names key + target + 404, not public-cached.
+    let r_pt_range = get(
+        &engine,
+        &format!("/zarr/point/10.0,10.0?url={manifest_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(
+        r_pt_range.status,
+        StatusCode::BAD_GATEWAY,
+        "body={}, req_log={:?}",
+        String::from_utf8_lossy(&r_pt_range.body),
+        srv.stats.request_log.lock().unwrap()
+    );
+    assert_not_publicly_cached(&r_pt_range.headers, "point ByteRange 404");
+    let body = String::from_utf8_lossy(&r_pt_range.body);
+    assert!(body.contains("temp/0.1"), "expected chunk key in body: {body}");
+    assert!(body.contains("missing_granule.nc"), "expected target URL in body: {body}");
+    assert!(body.contains("404"), "expected upstream 404 in body: {body}");
+
+    // 2) /zarr/point over temp/1.0 (missing WholeObject target) -> 502, names key + target + 404, not public-cached.
+    let r_pt_whole = get(
+        &engine,
+        &format!("/zarr/point/-10.0,-10.0?url={manifest_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(r_pt_whole.status, StatusCode::BAD_GATEWAY);
+    assert_not_publicly_cached(&r_pt_whole.headers, "point WholeObject 404");
+    let body = String::from_utf8_lossy(&r_pt_whole.body);
+    assert!(body.contains("temp/1.0"), "expected chunk key in body: {body}");
+    assert!(body.contains("missing_whole.bin"), "expected target URL in body: {body}");
+    assert!(body.contains("404"), "expected upstream 404 in body: {body}");
+
+    // 3) /zarr/statistics -> 502, names chunk key + target + 404, not public-cached.
+    let r_stats = get(
+        &engine,
+        &format!("/zarr/statistics?url={manifest_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(r_stats.status, StatusCode::BAD_GATEWAY);
+    assert_not_publicly_cached(&r_stats.headers, "statistics 404");
+    let body = String::from_utf8_lossy(&r_stats.body);
+    assert!(
+        body.contains("temp/0.1") || body.contains("temp/1.0"),
+        "expected chunk key in statistics error: {body}"
+    );
+    assert!(
+        body.contains("missing_granule.nc") || body.contains("missing_whole.bin"),
+        "expected target URL in statistics error: {body}"
+    );
+    assert!(body.contains("404"), "expected upstream 404 in statistics error: {body}");
+
+    // 4) /zarr/tiles/WebMercatorQuad/0/0/0.png -> 502, names chunk key + target + 404, not public-cached.
+    let r_tile = get(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={manifest_url}&variable=temp&rescale=0,100"),
+    )
+    .await;
+    assert_eq!(r_tile.status, StatusCode::BAD_GATEWAY);
+    assert_not_publicly_cached(&r_tile.headers, "tile 404");
+    let body = String::from_utf8_lossy(&r_tile.body);
+    assert!(
+        body.contains("temp/0.1") || body.contains("temp/1.0"),
+        "expected chunk key in tile error: {body}"
+    );
+    assert!(
+        body.contains("missing_granule.nc") || body.contains("missing_whole.bin"),
+        "expected target URL in tile error: {body}"
+    );
+    assert!(body.contains("404"), "expected upstream 404 in tile error: {body}");
+
+    // 5) /zarr/point over temp/1.1 (genuinely absent from manifest) -> 200 OK with fill value (null for NaN).
+    let r_absent = get(
+        &engine,
+        &format!("/zarr/point/10.0,-10.0?url={manifest_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(
+        r_absent.status,
+        StatusCode::OK,
+        "absent chunk key must return 200 fill, got: {}",
+        String::from_utf8_lossy(&r_absent.body)
+    );
+    let absent_json: Value = serde_json::from_slice(&r_absent.body).unwrap();
+    assert_eq!(absent_json["values"][0], Value::Null);
+
+    // 6) /zarr/point over temp/0.0 (present inline chunk) -> 200 OK with 42.0.
+    assert!((get_ok_point(&engine, &format!("/zarr/point/-10.0,10.0?url={manifest_url}&variable=temp")).await - 42.0).abs() < 1e-3);
+
+    // 7) Local filesystem Kerchunk manifest with missing local target file (ENOENT) -> 502, not public-cached.
+    let tmp = TempDir::new("kerchunk_missing_local_1277");
+    let local_manifest = json!({
+        "version": 1,
+        "refs": {
+            ".zgroup": r#"{"zarr_format":2}"#,
+            "lat/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+            "lat/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat"],"units":"degrees_north"}"#,
+            "lat/0": format!("base64:{}", b64(&f64_le(&lat))),
+            "lon/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+            "lon/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lon"],"units":"degrees_east"}"#,
+            "lon/0": format!("base64:{}", b64(&f64_le(&lon))),
+            "temp/.zarray": r#"{"zarr_format":2,"shape":[32,32],"chunks":[16,16],"dtype":"<f4","fill_value":"NaN","order":"C","dimension_separator":".","compressor":null}"#,
+            "temp/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat","lon"],"units":"K"}"#,
+            "temp/0.1": ["./nonexistent_local.nc", 0, 1024]
+        }
+    });
+    let local_path = tmp.join("local_refs.json");
+    std::fs::write(&local_path, serde_json::to_vec(&local_manifest).unwrap()).unwrap();
+    let local_url = local_path.to_string_lossy().to_string();
+    let r_local = get(
+        &engine,
+        &format!("/zarr/point/10.0,10.0?url={local_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(r_local.status, StatusCode::BAD_GATEWAY);
+    assert_not_publicly_cached(&r_local.headers, "local ENOENT");
+    let local_body = String::from_utf8_lossy(&r_local.body);
+    assert!(local_body.contains("temp/0.1"), "expected chunk key in local error: {local_body}");
+    assert!(
+        local_body.contains("nonexistent_local.nc"),
+        "expected target path in local error: {local_body}"
+    );
+    srv.abort();
+}

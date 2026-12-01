@@ -24,7 +24,9 @@ use crate::ZarrError;
 use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
 use crate::{ArrayMeta, GroupMeta};
-use crate::virtual_store::{ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri};
+use crate::virtual_store::{
+    ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri, virtual_target_error,
+};
 
 const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
 const IMPL_NAME_LEN: usize = 24;
@@ -1221,7 +1223,12 @@ impl ZarrStore for IcechunkStore {
                         chunk_key: key.to_string(),
                         detail: "native chunk range overflow".into(),
                     })?;
-                    return self.backing.get_range(&format!("chunks/{cid}"), off, end).await;
+                    let target = format!("chunks/{cid}");
+                    return match self.backing.get_range(&target, off, end).await {
+                        Ok(Some(raw)) => Ok(Some(raw)),
+                        Ok(None) => Err(virtual_target_error(norm, &target, None)),
+                        Err(err) => Err(virtual_target_error(norm, &target, Some(err))),
+                    };
                 }
             }
             if norm.ends_with("/zarr.json") || norm == "zarr.json" {
@@ -1257,7 +1264,12 @@ impl ZarrStore for IcechunkStore {
                         chunk_key: key.to_string(),
                         detail: "native chunk range overflow".into(),
                     })?;
-                    self.backing.get_range(&format!("chunks/{chunk_id}"), offset, end).await
+                    let target = format!("chunks/{chunk_id}");
+                    match self.backing.get_range(&target, offset, end).await {
+                        Ok(Some(raw)) => Ok(Some(raw)),
+                        Ok(None) => Err(virtual_target_error(key, &target, None)),
+                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
+                    }
                 }
                 DecodedChunkRef::Virtual {
                     location,
@@ -1279,11 +1291,18 @@ impl ZarrStore for IcechunkStore {
                             detail: "virtual chunk range overflow".into(),
                         });
                     }
-                    let mut res = self
+                    let mut res = match self
                         .backing
                         .get_external_ranges(&location, &[(offset, length)])
-                        .await?;
-                    Ok(res.pop().flatten())
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
+                    };
+                    match res.pop().flatten() {
+                        Some(raw) => Ok(Some(raw)),
+                        None => Err(virtual_target_error(key, &location, None)),
+                    }
                 }
             }
         })
@@ -1329,9 +1348,12 @@ impl ZarrStore for IcechunkStore {
                         chunk_key: key.to_string(),
                         detail: "native chunk range overflow".into(),
                     })?;
-                    self.backing
-                        .get_range(&format!("chunks/{chunk_id}"), abs_start, abs_end)
-                        .await
+                    let target = format!("chunks/{chunk_id}");
+                    match self.backing.get_range(&target, abs_start, abs_end).await {
+                        Ok(Some(raw)) => Ok(Some(raw)),
+                        Ok(None) => Err(virtual_target_error(key, &target, None)),
+                        Err(err) => Err(virtual_target_error(key, &target, Some(err))),
+                    }
                 }
                 DecodedChunkRef::Virtual {
                     location,
@@ -1361,11 +1383,18 @@ impl ZarrStore for IcechunkStore {
                             detail: "virtual chunk range overflow".into(),
                         });
                     }
-                    let mut res = self
+                    let mut res = match self
                         .backing
                         .get_external_ranges(&location, &[(abs_start, req_len)])
-                        .await?;
-                    Ok(res.pop().flatten())
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => return Err(virtual_target_error(key, &location, Some(err))),
+                    };
+                    match res.pop().flatten() {
+                        Some(raw) => Ok(Some(raw)),
+                        None => Err(virtual_target_error(key, &location, None)),
+                    }
                 }
             }
         })

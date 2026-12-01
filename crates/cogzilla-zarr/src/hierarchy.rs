@@ -1086,9 +1086,6 @@ impl ZarrStore for FsStore {
             run_fs_blocking(uri_owned.clone(), move || {
                 let mut f = match std::fs::File::open(&path) {
                     Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(vec![None; ranges_owned.len()]);
-                    }
                     Err(e) => {
                         return Err(ZarrError::Io {
                             key: uri_owned,
@@ -1152,7 +1149,6 @@ impl ZarrStore for FsStore {
             run_fs_blocking(uri_owned.clone(), move || {
                 let f = match std::fs::File::open(&path) {
                     Ok(f) => f,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => {
                         return Err(ZarrError::Io {
                             key: uri_owned,
