@@ -23,7 +23,7 @@ use crate::pgstac_http::item_meta::CHECKED_PARAMS as CHECKED;
 use crate::pgstac_http::item_meta::{
     check_item_asset_options, filter_item_search_query, fixup_item_json_doc, item_mosaic_item,
     item_renders_list_doc, item_self_href, parse_preview_zero_dims, parse_respelled_headers,
-    validate_item_readable_assets,
+    validate_item_asset_bidx, validate_item_readable_assets,
 };
 
 pub(in crate::http) type AssetBidx = Vec<(String, Vec<u16>)>;
@@ -235,7 +235,10 @@ pub(in crate::http) async fn item_route(
 
     if let (["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"], Some(resp)) = (rest, tile_bounds_error(&pairs)) { return Done(resp); }
     if let (["point", _], Some(resp)) = (rest, point_query_error(&pairs)) { return Done(resp); }
-    if item_route_needs_assets(rest) && let Err(e) = validate_item_readable_assets(&pq.assets, &readable) { return Done(param_error(e)); }
+    if item_route_needs_assets(rest) {
+        if let Err(e) = validate_item_asset_bidx(&pairs, &readable) { return Done(param_error(e)); }
+        if let Err(e) = validate_item_readable_assets(&pq.assets, &readable) { return Done(param_error(e)); }
+    }
     let extent = if matches!(rest, ["info.geojson"] | ["tiles", _, _, _, _] | [_, "tilejson.json"]) {
         match item_extent(ctx, &doc, &item, &readable, pq).await { Ok(e) => Some(e), Err(r) => return Done(r) }
     } else { None };

@@ -687,7 +687,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     };
     let planes = |q: &str| { let pq = crate::http::query::parse_query(Some(q)); wants_planes(&pq, &check_mosaic_query(&pq, &query_pairs(q)).unwrap()) };
     assert_eq!(run("assets=visual").unwrap(), (strs(&["visual"]), vec![], None, false));
-    assert_eq!(run("assets=visual&bidx=2").unwrap().1, Vec::<u16>::new());
+    assert_eq!(run("assets=visual&bidx=2").unwrap().1, vec![2]);
+    assert_eq!(run("assets=visual&asset_bidx=visual%7C2").unwrap().1, vec![2]);
     assert_eq!(run("assets=visual%7Cbidx%3D3,2,1").unwrap(), (strs(&["visual"]), vec![3, 2, 1], None, false));
     assert_eq!(run("assets=red%7Cexpression%3Db1*2").unwrap().2.as_deref(), Some("b1*2"));
     assert_eq!(run("assets=red%7Cbidx%3D1&assets=nir&asset_as_band=true&expression=b2-b1").unwrap(), (strs(&["red", "nir"]), vec![], Some("b2-b1".into()), true));
@@ -1276,4 +1277,200 @@ fn temporal_output_encoder_colour_and_band_parity() {
     assert_eq!(ct_npy, "application/x-binary");
     let (hdr_str, _) = parse_npy_hdr(&npy);
     assert!(hdr_str.contains("'shape': (2, 2, 2)") || hdr_str.contains("'shape': (1, 2, 2)"), "hdr={hdr_str}");
+}
+
+#[test]
+fn issue_1286_pgstac_asset_bidx_and_bidx_parsing_and_validation() {
+    use crate::pgstac_http::item_meta::validate_item_asset_bidx;
+    use crate::pgstac_http::query_params::ParamError;
+
+    let parse = |q: &str| parse_assets(&query_pairs(q));
+    let spec = |name: &str, indexes: Option<Vec<u16>>, expression: Option<&str>| AssetSpec {
+        name: name.into(),
+        indexes,
+        expression: expression.map(str::to_string),
+    };
+
+    // asset_bidx and bidx both populate AssetSpec.indexes cleanly.
+    assert_eq!(parse("assets=data&asset_bidx=data%7C2").unwrap(), [spec("data", Some(vec![2]), None)]);
+    assert_eq!(parse("assets=data&asset_bidx=data%7C3,2,1").unwrap(), [spec("data", Some(vec![3, 2, 1]), None)]);
+    assert_eq!(
+        parse("assets=data&asset_bidx=data%7C1&asset_bidx=data%7C2").unwrap(),
+        [spec("data", Some(vec![1, 2]), None)]
+    );
+    assert_eq!(parse("assets=data&bidx=2").unwrap(), [spec("data", Some(vec![2]), None)]);
+    assert_eq!(parse("assets=data&bidx=1&bidx=3").unwrap(), [spec("data", Some(vec![1, 3]), None)]);
+    assert_eq!(parse("assets=data&indexes=2").unwrap(), [spec("data", Some(vec![2]), None)]);
+
+    // Precedence: inline |bidx= > asset_bidx > bidx.
+    assert_eq!(
+        parse("assets=data%7Cbidx%3D3&asset_bidx=data%7C2&bidx=1").unwrap(),
+        [spec("data", Some(vec![3]), None)]
+    );
+    assert_eq!(
+        parse("assets=data&asset_bidx=data%7C2&bidx=1").unwrap(),
+        [spec("data", Some(vec![2]), None)]
+    );
+    assert_eq!(
+        parse("assets=red&assets=nir&asset_bidx=red%7C2&bidx=1").unwrap(),
+        [spec("red", Some(vec![2]), None), spec("nir", Some(vec![1]), None)]
+    );
+
+    // Unknown asset name in asset_bidx and invalid syntax are rejected with HTTP 400.
+    for bad in [
+        "assets=data&asset_bidx=nosuch%7C1",
+        "assets=data&asset_bidx=data%7Cx",
+        "assets=data&asset_bidx=data%7C0",
+        "assets=data&asset_bidx=data",
+        "assets=data&asset_bidx=%7C1",
+        "assets=data&bidx=0",
+        "assets=data&bidx=x",
+    ] {
+        assert_eq!(parse(bad).unwrap_err().status(), StatusCode::BAD_REQUEST, "{bad}");
+        let pq = crate::http::query::parse_query(Some(bad));
+        assert_eq!(check_mosaic_query(&pq, &query_pairs(bad)).err().unwrap().status(), StatusCode::BAD_REQUEST, "mosaic {bad}");
+    }
+
+    // Propagation through check_mosaic_query -> renderer_assets / wants_planes.
+    for q in ["assets=data&asset_bidx=data%7C2", "assets=data&bidx=2"] {
+        let mut pq = crate::http::query::parse_query(Some(q));
+        let query = check_mosaic_query(&pq, &query_pairs(q)).unwrap();
+        assert_eq!(query.assets[0].indexes, Some(vec![2]), "{q}");
+        assert!(!wants_planes(&pq, &query), "{q}");
+        let names = renderer_assets(&mut pq, &query).unwrap();
+        assert_eq!(names, strs(&["data"]));
+        assert_eq!(pq.bidx, vec![2], "{q}");
+    }
+    for q in ["assets=data&asset_bidx=data%7C1,2", "assets=data&bidx=1,2"] {
+        let pq = crate::http::query::parse_query(Some(q));
+        let query = check_mosaic_query(&pq, &query_pairs(q)).unwrap();
+        assert!(wants_planes(&pq, &query), "{q}");
+    }
+
+    // Item route asset_bidx validation: unknown asset_bidx -> 400, unknown assets= -> allowed through to 404.
+    let readable = strs(&["data"]);
+    assert!(validate_item_asset_bidx(&query_pairs("assets=data&asset_bidx=data%7C2"), &readable).is_ok());
+    assert!(validate_item_asset_bidx(&query_pairs("assets=nosuch"), &readable).is_ok());
+    for bad in [
+        "assets=data&asset_bidx=nosuch%7C1",
+        "asset_bidx=nosuch%7C1",
+        "assets=data&asset_bidx=data%7Cx",
+    ] {
+        assert!(
+            matches!(validate_item_asset_bidx(&query_pairs(bad), &readable), Err(ParamError::BadRequest(_))),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
+    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+
+    // Build a 3-band uint16 GeoTIFF covering [8, 45, 9, 46] in EPSG:4326:
+    // band 1 = 100, band 2 = 200, band 3 = 300 (band-planar input; npy_array appends mask, as_geotiff strips it).
+    let mut vals = Vec::with_capacity(4 * 3);
+    vals.extend([100.0f32; 4]);
+    vals.extend([200.0f32; 4]);
+    vals.extend([300.0f32; 4]);
+    let npy = npy_array(&vals, 3, 2, 2, SampleType::Uint16, true, None);
+    let opts = cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default();
+    let (tiff_bytes, _) = as_geotiff((npy, "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, false, opts);
+    let tmp = std::env::temp_dir().join(format!("cogzilla_issue_1286_{}.tif", std::process::id()));
+    std::fs::write(&tmp, &tiff_bytes).unwrap();
+    let href = tmp.to_string_lossy().into_owned();
+
+    let engine = Arc::new(TileEngine::new(1 << 20));
+    let look = Look {
+        rescale: &[],
+        colormap: ColormapName::Viridis,
+        mapped: false,
+        custom: None,
+        formula: None,
+        asked: Some((cogzilla_tiler::deps::kernel::OutputFormat::Npy, "application/x-binary")),
+        jpeg_quality: 85,
+        return_mask: true,
+    };
+
+    // 1. Collection/search point sampling: asset_bidx=data|2 and bidx=2 return [200.0]; band 9 -> BadRequest (400).
+    for q in ["assets=data&asset_bidx=data%7C2", "assets=data&bidx=2", "assets=data%7Cbidx%3D2"] {
+        let specs = parse_assets(&query_pairs(q)).unwrap();
+        let jobs = vec![("item-1".to_string(), vec![(specs[0].clone(), href.clone())])];
+        let out = sample_mosaic_points(
+            Arc::clone(&engine.tiler), jobs, 8.5, 45.5, false, None, false, None, 4,
+        ).await.unwrap();
+        assert_eq!(out[0]["values"], json!([200.0]), "point {q}");
+    }
+    for bad_q in ["assets=data&asset_bidx=data%7C9", "assets=data&bidx=9"] {
+        let specs = parse_assets(&query_pairs(bad_q)).unwrap();
+        let jobs = vec![("item-1".to_string(), vec![(specs[0].clone(), href.clone())])];
+        let err = sample_mosaic_points(
+            Arc::clone(&engine.tiler), jobs, 8.5, 45.5, false, None, false, None, 4,
+        ).await.unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)), "point {bad_q}: {err:?}");
+    }
+
+    // 2. Collection/search bbox/part (PlanesTile): asset_bidx=data|2 and bidx=2 produce 1-band + mask NPY (shape (2, 2, 2)); band 9 -> BadRequest (400).
+    let scenes = vec![vec![href.clone()]];
+    for q in ["assets=data&asset_bidx=data%7C2", "assets=data&bidx=2"] {
+        let pq = crate::http::query::parse_query(Some(q));
+        let query = check_mosaic_query(&pq, &query_pairs(q)).unwrap();
+        let job = PlanesTile {
+            assets: query.assets,
+            as_band: false,
+            expression: None,
+            selection: Selection::First,
+            quality_expr: None,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            nodata: None,
+            array: true,
+            window: Window::Part {
+                bbox: [8.0, 45.0, 9.0, 46.0],
+                mercator: false,
+                width: 2,
+                height: 2,
+                size: PartSize::Exact(2, 2),
+                mask: None,
+                burn_mask: burn_polygon_mask,
+                unscale: false,
+            },
+            pool: false,
+            index: false,
+        };
+        let (npy_out, _) = job.picture(&engine.tiler, &scenes, 2, 2, &look, resolve_planes_kind(&job)).await.unwrap();
+        let (hdr, _) = parse_npy_hdr(&npy_out);
+        assert!(hdr.contains("'shape': (2, 2, 2)"), "bbox {q}: {hdr}");
+    }
+    for bad_q in ["assets=data&asset_bidx=data%7C9", "assets=data&bidx=9"] {
+        let pq = crate::http::query::parse_query(Some(bad_q));
+        let query = check_mosaic_query(&pq, &query_pairs(bad_q)).unwrap();
+        let job = PlanesTile {
+            assets: query.assets,
+            as_band: false,
+            expression: None,
+            selection: Selection::First,
+            quality_expr: None,
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            nodata: None,
+            array: true,
+            window: Window::Part {
+                bbox: [8.0, 45.0, 9.0, 46.0],
+                mercator: false,
+                width: 2,
+                height: 2,
+                size: PartSize::Exact(2, 2),
+                mask: None,
+                burn_mask: burn_polygon_mask,
+                unscale: false,
+            },
+            pool: false,
+            index: false,
+        };
+        let err = job.picture(&engine.tiler, &scenes, 2, 2, &look, resolve_planes_kind(&job)).await.unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)), "bbox {bad_q}: {err:?}");
+    }
+
+    let _ = std::fs::remove_file(&tmp);
 }
