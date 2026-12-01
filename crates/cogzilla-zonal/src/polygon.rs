@@ -438,10 +438,10 @@ impl PolygonMask {
 
     /// Build a [`PolygonMask`] directly from a cloud-native `ZoneGeometry` without a JSON round-trip.
     pub fn from_zone_geometry_in_crs(
-        geom: &cogzilla_io::zones::ZoneGeometry,
+        geom: &crate::zones::ZoneGeometry,
         effective_crs: Option<&cogzilla_proj::CrsModel>,
     ) -> Result<(Self, [f64; 4]), ZonalError> {
-        use cogzilla_io::zones::ZoneGeometry;
+        use crate::zones::ZoneGeometry;
         if matches!(geom, ZoneGeometry::Null) {
             return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
         }
@@ -709,8 +709,8 @@ impl PolygonMask {
 }
 
 /// Convert a typed FlatGeobuf/zone attribute value into a `serde_json::Value`.
-pub fn zone_value_to_json(val: &cogzilla_io::zones::ZoneValue) -> serde_json::Value {
-    use cogzilla_io::zones::ZoneValue;
+pub fn zone_value_to_json(val: &crate::zones::ZoneValue) -> serde_json::Value {
+    use crate::zones::ZoneValue;
     match val {
         ZoneValue::Null => serde_json::Value::Null,
         ZoneValue::Bool(b) => serde_json::Value::Bool(*b),
@@ -725,13 +725,13 @@ pub fn zone_value_to_json(val: &cogzilla_io::zones::ZoneValue) -> serde_json::Va
     }
 }
 
-/// Serialize a [`cogzilla_io::zones::ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84
+/// Serialize a [`crate::zones::ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84
 /// when `effective_crs` is `Some`).
 pub fn zone_geometry_to_geojson(
-    geom: &cogzilla_io::zones::ZoneGeometry,
+    geom: &crate::zones::ZoneGeometry,
     effective_crs: Option<&cogzilla_proj::CrsModel>,
 ) -> serde_json::Value {
-    use cogzilla_io::zones::ZoneGeometry;
+    use crate::zones::ZoneGeometry;
     let map_xy = |[x, y]: &[f64; 2]| -> serde_json::Value {
         let (lon, lat) = match effective_crs {
             Some(crs) => crs.to_lonlat_deg(*x, *y),

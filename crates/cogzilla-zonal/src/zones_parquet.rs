@@ -19,9 +19,8 @@ use cogzilla_parquet::{
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::backend::CogSource;
-use crate::backend::{IoError, RemoteValidator, TileByteReq};
-use crate::byte_store::ByteStore;
+use cogzilla_io::CogSource;
+use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
 use crate::zone_types::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;

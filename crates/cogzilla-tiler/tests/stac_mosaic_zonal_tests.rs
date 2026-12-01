@@ -16,7 +16,7 @@ use cogzilla_catalog::{
     wgs84_bbox_to_3857,
 };
 use cogzilla_io::MemoryByteStore;
-use cogzilla_io::zones::{ZoneFeature, ZoneGeometry};
+use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;

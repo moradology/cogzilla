@@ -26,6 +26,9 @@ pub mod error;
 pub mod histogram;
 pub mod polygon;
 pub mod reducers;
+pub mod zone_types;
+pub mod zones;
+pub mod zones_parquet;
 
 pub use self::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
@@ -60,4 +63,12 @@ pub use self::reducers::{
     compute_weighted_band_stats_with_geom, compute_weighted_band_stats_with_params,
     compute_weighted_f64_band_stats_with_geom, compute_weighted_f64_band_stats_with_params,
     sort_f32_radix, weighted_valid_percent_and_masked,
+};
+pub use self::zones::{
+    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
+    ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
+    ZoneReadMetrics, ZoneSource, ZoneValue,
+};
+pub use self::zones_parquet::{
+    GeoparquetFeatureStream, GeoparquetZoneSource, wkb_to_zone_geometry,
 };

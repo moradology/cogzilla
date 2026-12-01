@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
-use cogzilla_io::zones::{ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource};
 use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
+use cogzilla_zonal::zones::{ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource};
 use cogzilla_zonal::{
     PolygonMask, StatsOptions, compute_exact_grid_polygon_stats, zone_geometry_to_geojson,
     zone_value_to_json,

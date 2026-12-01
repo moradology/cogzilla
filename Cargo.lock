@@ -585,7 +585,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cogzilla-codec",
- "cogzilla-parquet",
  "cogzilla-raster",
  "cogzilla-tiff",
  "crc32fast",
@@ -747,6 +746,7 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-tiler",
+ "cogzilla-zonal",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -852,13 +852,16 @@ dependencies = [
 name = "cogzilla-zonal"
 version = "0.14.0"
 dependencies = [
+ "bytes",
  "cogzilla-io",
  "cogzilla-kernel",
+ "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

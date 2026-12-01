@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use cogzilla_io::zones::{ZoneFeature, ZoneGeometry, ZoneValue};
+use crate::zones::{ZoneFeature, ZoneGeometry, ZoneValue};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 
