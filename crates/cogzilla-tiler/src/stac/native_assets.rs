@@ -12,8 +12,8 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
 use crate::stac::assets::selection_slot_count;
 use crate::stac::item::{
-    AssetFormat, BoundedStacCache, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
-    stac_item_from_json,
+    AssetFormat, BoundedStacCache, StacAssetMeta, StacItem, StacZarrSlotOpts,
+    load_stac_item_with_cache,
 };
 #[cfg(feature = "zarr")]
 use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
@@ -191,24 +191,14 @@ impl<S: ByteStore> NativeResolvedAssets<S> {
     }
 }
 
-/// Load (or fetch from bounded LRU cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure.
+/// Load (or fetch from bounded LRU cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure,
+/// revalidating local files on `stat` change and remote items after the 60 s catalog TTL.
 pub async fn load_stac_item_cached<S: ByteStore>(
     cache: &BoundedStacCache,
     store: &S,
     uri: &str,
 ) -> Result<Arc<StacItem>, TilerError> {
-    cogzilla_io::check_uri_allowed(uri)?;
-    if let Some(hit) = cache.get(uri) {
-        return Ok(hit);
-    }
-    let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
-    let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
-    let item = stac_item_from_json(&val, uri);
-    crate::stac::item::validate_stac_item_hrefs(&item, uri)?;
-    let item = Arc::new(item);
-    cache.insert(uri.to_string(), item.clone());
-    Ok(item)
+    load_stac_item_with_cache(cache, store, uri).await
 }
 
 /// Open a single STAC COG asset with optional RPC metadata / `.rpb` sidecar and nodata override.
@@ -545,5 +535,50 @@ mod tests {
         assert!(cache.contains_key("https://example.com/native/2.json"));
         assert!(cache.contains_key("https://example.com/native/3.json"));
         assert!(cache.contains_key("https://example.com/native/4.json"));
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn load_stac_item_cached_revalidates_local_file_on_inplace_modification() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla-stac-native-reval-{}-{nanos}.json",
+            std::process::id()
+        ));
+        let uri = path.to_str().unwrap();
+
+        let v1 = serde_json::json!({
+            "type": "Feature",
+            "id": "native-v1",
+            "assets": {
+                "visual": { "href": "old.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        std::fs::write(&path, v1.to_string()).unwrap();
+
+        let cache = BoundedStacCache::new(16);
+        let store = cogzilla_io::CogStore::new(1024 * 1024);
+
+        let item1 = load_stac_item_cached(&cache, &store, uri).await.unwrap();
+        assert_eq!(item1.id, "native-v1");
+        assert!(item1.asset_href("visual").unwrap().ends_with("old.tif"));
+        assert!(cache.has_validator(uri), "cached STAC item must retain a freshness validator");
+
+        let v2 = serde_json::json!({
+            "type": "Feature",
+            "id": "native-v2-edited",
+            "assets": {
+                "visual": { "href": "new_updated.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        std::fs::write(&path, v2.to_string()).unwrap();
+
+        let item2 = load_stac_item_cached(&cache, &store, uri).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(item2.id, "native-v2-edited");
+        assert!(item2.asset_href("visual").unwrap().ends_with("new_updated.tif"));
     }
 }
