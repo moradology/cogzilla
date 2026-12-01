@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![warn(missing_debug_implementations)]
+#![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 //! Pure-Rust Zarr v2 and v3 hierarchy, metadata, codec, georeferencing, and chunk-window reader
 //! for serving Zarr stores through cogzilla's format-agnostic render core.

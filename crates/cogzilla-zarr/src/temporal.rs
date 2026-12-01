@@ -410,11 +410,11 @@ pub(crate) type TileWelford = TileTemporalAccumulator;
 
 impl TileTemporalAccumulator {
     #[cfg(test)]
-    pub fn new(op: TemporalOp, tw: usize, th: usize, vw: usize, vh: usize) -> Self {
+    fn new(op: TemporalOp, tw: usize, th: usize, vw: usize, vh: usize) -> Self {
         Self::new_with_params(op, &TemporalParams::default(), tw, th, vw, vh)
     }
 
-    pub fn new_with_params(
+    pub(crate) fn new_with_params(
         op: TemporalOp,
         params: &TemporalParams,
         tw: usize,
@@ -479,7 +479,7 @@ impl TileTemporalAccumulator {
 
     #[cfg(test)]
     #[inline(always)]
-    pub fn update_pixel(&mut self, idx: usize, y: f64, t_val: f64, is_last: bool) {
+    fn update_pixel(&mut self, idx: usize, y: f64, t_val: f64, is_last: bool) {
         let (sin_wt, cos_wt) = if self.op.is_harmonic() {
             (self.omega * t_val).sin_cos()
         } else {
@@ -489,7 +489,7 @@ impl TileTemporalAccumulator {
     }
 
     #[inline(always)]
-    pub fn update_pixel_with_trig(
+    pub(crate) fn update_pixel_with_trig(
         &mut self,
         idx: usize,
         y: f64,
@@ -586,7 +586,7 @@ impl TileTemporalAccumulator {
         }
     }
 
-    pub fn finalize(self) -> Option<DecodedBand> {
+    pub(crate) fn finalize(self) -> Option<DecodedBand> {
         let mut out = vec![f64::NAN; self.tw * self.th].into_boxed_slice();
         let mut slope_scratch = Vec::new();
         for r in 0..self.vh {

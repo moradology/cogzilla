@@ -1,4 +1,4 @@
-#![warn(missing_debug_implementations)]
+#![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Raster resampling, band-math expression VM, colormaps, DEM shading, and tile encoders.
