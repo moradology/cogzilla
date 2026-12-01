@@ -274,6 +274,11 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
+    geoparquet_catalog_sources: DashMap<
+        String,
+        (String, cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions),
+        ahash::RandomState,
+    >,
     startup_mosaics: DashSet<String, ahash::RandomState>,
     dynamic_catalog_bytes: DashMap<String, u64, ahash::RandomState>,
     dynamic_catalog_total_bytes: AtomicU64,
@@ -350,6 +355,7 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
+            geoparquet_catalog_sources: DashMap::with_hasher(ahash::RandomState::new()),
             startup_mosaics: DashSet::with_hasher(ahash::RandomState::new()),
             dynamic_catalog_bytes: DashMap::with_hasher(ahash::RandomState::new()),
             dynamic_catalog_total_bytes: AtomicU64::new(0),
@@ -604,6 +610,7 @@ impl TileEngine {
                 .fetch_sub(old_bytes, Ordering::AcqRel);
         }
         self.startup_mosaics.insert(name.clone());
+        self.geoparquet_catalog_sources.remove(&name);
         self.catalogs.insert(name, catalog);
     }
 
@@ -617,6 +624,33 @@ impl TileEngine {
         name: String,
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
+    ) -> Result<bool, RegisterCatalogError> {
+        self.register_dynamic_catalog_inner(name, catalog, approx_bytes, None)
+    }
+
+    /// Dynamically register or replace a GeoParquet spatial catalog via HTTP `POST /mosaic/register`,
+    /// retaining its source URL and options so subsequent requests revalidate through
+    /// [`Self::geoparquet_cache`].
+    pub fn register_dynamic_geoparquet_catalog(
+        &self,
+        name: String,
+        url: String,
+        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+        catalog: Arc<dyn SceneCatalog>,
+        approx_bytes: u64,
+    ) -> Result<bool, RegisterCatalogError> {
+        self.register_dynamic_catalog_inner(name, catalog, approx_bytes, Some((url, opts)))
+    }
+
+    fn register_dynamic_catalog_inner(
+        &self,
+        name: String,
+        catalog: Arc<dyn SceneCatalog>,
+        approx_bytes: u64,
+        geoparquet_source: Option<(
+            String,
+            cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+        )>,
     ) -> Result<bool, RegisterCatalogError> {
         let _guard = self
             .catalog_registry_lock
@@ -649,6 +683,14 @@ impl TileEngine {
             });
         }
         let replaced = self.catalogs.insert(name.clone(), catalog).is_some();
+        match geoparquet_source {
+            Some(src) => {
+                self.geoparquet_catalog_sources.insert(name.clone(), src);
+            }
+            None => {
+                self.geoparquet_catalog_sources.remove(&name);
+            }
+        }
         self.dynamic_catalog_bytes.insert(name, requested_bytes);
         self.dynamic_catalog_total_bytes
             .store(next_bytes, Ordering::Release);
@@ -671,6 +713,7 @@ impl TileEngine {
         let removed = self.catalogs.remove(name).is_some();
         if removed {
             self.startup_mosaics.remove(name);
+            self.geoparquet_catalog_sources.remove(name);
             if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(name) {
                 self.dynamic_catalog_total_bytes
                     .fetch_sub(old_bytes, Ordering::AcqRel);
@@ -681,6 +724,30 @@ impl TileEngine {
 
     pub fn get_catalog(&self, name: &str) -> Option<Arc<dyn SceneCatalog>> {
         self.catalogs.get(name).map(|v| v.clone())
+    }
+
+    /// Resolve a registered catalog by name, revalidating dynamically registered GeoParquet
+    /// catalogs through [`Self::geoparquet_cache`] so partition updates and `POST /admin/clear-cache`
+    /// take effect immediately.
+    pub async fn resolve_catalog(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<dyn SceneCatalog>>, EngineError> {
+        let gp_source = self
+            .geoparquet_catalog_sources
+            .get(name)
+            .map(|v| v.clone());
+        if let Some((url, opts)) = gp_source {
+            let cat = cogzilla_tiler::mosaic::catalog_ops::resolve_geoparquet_catalog_cached(
+                &self.geoparquet_cache,
+                &self.store,
+                &url,
+                opts,
+            )
+            .await?;
+            return Ok(Some(cat as Arc<dyn SceneCatalog>));
+        }
+        Ok(self.get_catalog(name))
     }
 
     pub fn catalog_count(&self) -> usize {

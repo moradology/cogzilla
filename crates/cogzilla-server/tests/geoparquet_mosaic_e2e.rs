@@ -255,3 +255,149 @@ async fn partitioned_mosaic_full_route_parity_multi_asset_and_cql2_e2e_impl() {
     assert_eq!(srv.stats.count_range_overlaps("/part_jun.parquet", rg0_span, Some(jun_footer_start)), 0, "Cloudy June RG0 must be pruned by CQL2 ColumnStats");
     srv.abort();
 }
+
+fn center_f32_pixel(body: &[u8]) -> f32 {
+    assert!(body.len() >= 256 * 256 * 4, "expected at least 256x256 f32 pixels, got {} bytes", body.len());
+    let idx = (128 * 256 + 128) * 4;
+    f32::from_le_bytes([body[idx], body[idx + 1], body[idx + 2], body[idx + 3]])
+}
+
+#[test]
+fn local_hive_geoparquet_revalidation_and_clear_cache_e2e() {
+    run_on_large_stack(local_hive_geoparquet_revalidation_and_clear_cache_e2e_impl());
+}
+
+async fn local_hive_geoparquet_revalidation_and_clear_cache_e2e_impl() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "cogzilla-hive-e2e-1299-{}-{nanos}",
+        std::process::id()
+    ));
+    let hive_dir = root.join("hive");
+    let part1_dir = hive_dir.join("part=1");
+    std::fs::create_dir_all(&part1_dir).unwrap();
+
+    // Write 3 constant-valued single-band f32 COGs:
+    //   v1 (10.0) & v2 (200.0) cover WebMercatorQuad 3/4/3 ([0..45, 0..41])
+    //   v3 (77.0) covers WebMercatorQuad 3/3/3 ([-45..0, 0..41])
+    let cog_v1 = root.join("v1.tif");
+    let cog_v2 = root.join("v2.tif");
+    let cog_v3 = root.join("v3.tif");
+    std::fs::write(&cog_v1, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 10.0)).unwrap();
+    std::fs::write(&cog_v2, mk_single_band_tif([0.0, 0.0, 45.0, 45.0], 64, 64, 200.0)).unwrap();
+    std::fs::write(&cog_v3, mk_single_band_tif([-45.0, 0.0, -1.0, 45.0], 64, 64, 77.0)).unwrap();
+
+    let p1_path = part1_dir.join("p1.parquet");
+    let (p1_v1_bytes, _) = build_custom_stac_geoparquet(&[(
+        [0.0, 0.0, 45.0, 45.0],
+        cog_v1.to_str().unwrap(),
+    )]);
+    std::fs::write(&p1_path, p1_v1_bytes).unwrap();
+
+    let hive_url = format!("{}/", hive_dir.to_str().unwrap());
+    let store = Arc::new(cogzilla_io::CogStore::new(8 * 1024 * 1024));
+    let engine = Arc::new(cogzilla_server::TileEngine::with_store_and_tile_cache(
+        store,
+        4 * 1024 * 1024,
+    ));
+
+    // Register the local Hive directory via POST /mosaic/register as well.
+    let (reg_st, _) = Box::pin(post_json(
+        &engine,
+        "/mosaic/register",
+        &json!({ "name": "hive_reg", "geoparquet_url": hive_url, "assets": ["visual"] }),
+    ))
+    .await;
+    assert_eq!(reg_st, StatusCode::OK);
+
+    // 1. Before mutation: both stateless and registered routes return 10.0 for 3/4/3, and empty for 3/3/3.
+    let stateless_p1_uri = format!(
+        "/mosaic/tiles/WebMercatorQuad/3/4/3.f32?url={hive_url}&assets=visual&return_mask=false"
+    );
+    let stateless_p2_uri = format!(
+        "/mosaic/tiles/WebMercatorQuad/3/3/3.f32?url={hive_url}&assets=visual&return_mask=false"
+    );
+    let reg_p1_uri = "/mosaic/hive_reg/tiles/WebMercatorQuad/3/4/3.f32?return_mask=false";
+    let reg_p2_uri = "/mosaic/hive_reg/tiles/WebMercatorQuad/3/3/3.f32?return_mask=false";
+
+    let r1 = Box::pin(get(&engine, &stateless_p1_uri)).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    assert!((center_f32_pixel(&r1.body) - 10.0).abs() < 1e-3);
+    let etag_v1 = r1.header("etag").map(str::to_string);
+
+    let r1_empty = Box::pin(get(&engine, &stateless_p2_uri)).await;
+    assert_eq!(r1_empty.status, StatusCode::OK);
+    assert!(r1_empty.header("x-assets").is_none());
+
+    let r1_reg = Box::pin(get(&engine, reg_p1_uri)).await;
+    assert_eq!(r1_reg.status, StatusCode::OK);
+    assert!((center_f32_pixel(&r1_reg.body) - 10.0).abs() < 1e-3);
+
+    // 2. Replace part=1/p1.parquet (pointing to v2 = 200.0) and add part=2/p2.parquet (pointing to v3 = 77.0).
+    let (p1_v2_bytes, _) = build_custom_stac_geoparquet(&[(
+        [0.0, 0.0, 45.0, 45.0],
+        cog_v2.to_str().unwrap(),
+    )]);
+    let p1_tmp = part1_dir.join("p1.parquet.tmp");
+    std::fs::write(&p1_tmp, p1_v2_bytes).unwrap();
+    std::fs::rename(&p1_tmp, &p1_path).unwrap();
+
+    let part2_dir = hive_dir.join("part=2");
+    std::fs::create_dir_all(&part2_dir).unwrap();
+    let (p2_v3_bytes, _) = build_custom_stac_geoparquet(&[(
+        [-45.0, 0.0, -1.0, 45.0],
+        cog_v3.to_str().unwrap(),
+    )]);
+    std::fs::write(part2_dir.join("p2.parquet"), p2_v3_bytes).unwrap();
+
+    // 3. Next request immediately sees v2 (200.0) on previously seen 3/4/3 AND v3 (77.0) on new part=2 3/3/3
+    //    for both stateless ?url= and registered /mosaic/hive_reg routes.
+    let r2 = Box::pin(get(&engine, &stateless_p1_uri)).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert!(
+        (center_f32_pixel(&r2.body) - 200.0).abs() < 1e-3,
+        "expected updated partition value 200.0, got {}",
+        center_f32_pixel(&r2.body)
+    );
+    assert_ne!(etag_v1.as_deref(), r2.header("etag"), "ETag must change after partition update");
+
+    let r2_p2 = Box::pin(get(&engine, &stateless_p2_uri)).await;
+    assert_eq!(r2_p2.status, StatusCode::OK);
+    assert!(
+        (center_f32_pixel(&r2_p2.body) - 77.0).abs() < 1e-3,
+        "expected newly added part=2 value 77.0, got {}",
+        center_f32_pixel(&r2_p2.body)
+    );
+
+    let r2_reg_p1 = Box::pin(get(&engine, reg_p1_uri)).await;
+    assert_eq!(r2_reg_p1.status, StatusCode::OK);
+    assert!(
+        (center_f32_pixel(&r2_reg_p1.body) - 200.0).abs() < 1e-3,
+        "registered GeoParquet catalog must see updated partition value 200.0, got {}",
+        center_f32_pixel(&r2_reg_p1.body)
+    );
+
+    let r2_reg_p2 = Box::pin(get(&engine, reg_p2_uri)).await;
+    assert_eq!(r2_reg_p2.status, StatusCode::OK);
+    assert!(
+        (center_f32_pixel(&r2_reg_p2.body) - 77.0).abs() < 1e-3,
+        "registered GeoParquet catalog must see newly added part=2 value 77.0, got {}",
+        center_f32_pixel(&r2_reg_p2.body)
+    );
+
+    // 4. POST /admin/clear-cache must clear engine.geoparquet_cache (and tiler catalog caches + tile cache).
+    assert!(!engine.geoparquet_cache.is_empty(), "geoparquet_cache should be warm before clear-cache");
+    let clear_resp = Box::pin(common::send(&engine, "POST", "/admin/clear-cache", &[], None)).await;
+    assert_eq!(clear_resp.status, StatusCode::OK);
+    assert!(engine.geoparquet_cache.is_empty(), "POST /admin/clear-cache must clear engine.geoparquet_cache");
+    assert!(
+        engine.tiler.catalog_caches.geoparquet_cache.is_empty(),
+        "POST /admin/clear-cache must clear tiler.catalog_caches.geoparquet_cache"
+    );
+    assert_eq!(engine.tile_cache.current_bytes(), 0, "POST /admin/clear-cache must clear tile_cache");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

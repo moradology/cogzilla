@@ -29,9 +29,10 @@ use std::sync::Arc;
 use crate::api::build_register_response_json;
 use cogzilla_tiler::mosaic::catalog_ops::{
     build_mosaic_bounds_json, build_mosaic_info_geojson, build_mosaic_tilejson,
-    query_mosaic_point_assets, query_mosaic_tile_assets,
-    resolve_catalog_from_register_spec, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
-    validate_catalog_name, validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
+    extract_geoparquet_register_spec, query_mosaic_point_assets, query_mosaic_tile_assets,
+    resolve_catalog_from_register_spec, resolve_geoparquet_catalog_cached,
+    resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid, validate_catalog_name,
+    validate_dynamic_mosaic_tile_urls, validate_mosaicjson_bytes,
 };
 use cogzilla_tiler::{DatasetReader, PointOpts};
 
@@ -77,15 +78,46 @@ where
             &format!("mosaic catalog '{name}' is protected (registered at startup)"),
         );
     }
-    let catalog = match resolve_catalog_from_register_spec(&engine.store, &spec).await {
-        Ok(c) => c,
-        Err(e) => return error_to_http_response(&e),
+    let gp_source = extract_geoparquet_register_spec(&spec);
+    let catalog = if let Some((ref gp_url, ref opts)) = gp_source {
+        let cat = match resolve_geoparquet_catalog_cached(
+            &engine.geoparquet_cache,
+            &engine.store,
+            gp_url,
+            opts.clone(),
+        )
+        .await
+        {
+            Ok(c) => c as Arc<dyn cogzilla_tiler::deps::catalog::catalog::SceneCatalog>,
+            Err(e) => return error_to_http_response(&e),
+        };
+        if cat.is_empty() {
+            return error_to_http_response(&EngineError::BadRequest(
+                "catalog contains no scenes".into(),
+            ));
+        }
+        cat
+    } else {
+        match resolve_catalog_from_register_spec(&engine.store, &spec).await {
+            Ok(c) => c,
+            Err(e) => return error_to_http_response(&e),
+        }
     };
     let (count, bounds) = (catalog.len(), catalog.bounds_wgs84());
     let approx_bytes = (body_bytes.len() as u64)
         .max((count as u64).saturating_mul(256))
         .max(1);
-    let replaced = match engine.register_dynamic_catalog(name.clone(), catalog, approx_bytes) {
+    let register_res = match gp_source {
+        Some((gp_url, opts)) => engine.register_dynamic_geoparquet_catalog(
+            name.clone(),
+            gp_url,
+            opts,
+            catalog,
+            approx_bytes,
+        ),
+        None => engine.register_dynamic_catalog(name.clone(), catalog, approx_bytes),
+    };
+    let replaced = match register_res {
         Ok(replaced) => replaced,
         Err(RegisterCatalogError::StartupProtected) => {
             return json_error_resp(

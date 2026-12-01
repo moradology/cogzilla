@@ -312,6 +312,25 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
     Ok(cat)
 }
 
+/// Extract `(geoparquet_url, GeoparquetOptions)` from a `/mosaic/register` JSON spec when it
+/// registers a GeoParquet catalog (and not an inline `catalog` or `stac_api_url`).
+pub fn extract_geoparquet_register_spec(spec: &Value) -> Option<(String, GeoparquetOptions)> {
+    if spec.get("catalog").is_some()
+        || spec.get("stac_api_url").and_then(|v| v.as_str()).is_some()
+    {
+        return None;
+    }
+    let gp_url = spec
+        .get("geoparquet_url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            spec.get("url")
+                .and_then(|v| v.as_str())
+                .filter(|u| is_geoparquet_catalog_uri(u))
+        })?;
+    Some((gp_url.to_string(), geoparquet_opts_from_json(spec)))
+}
+
 /// Resolve a `SceneCatalog` from a JSON registration body (`catalog`, `stac_api_url`, or `geoparquet_url`).
 pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     store: &Arc<S>,
@@ -378,7 +397,7 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
     geoparquet_opts: GeoparquetOptions,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    if cogzilla_catalog::geoparquet::is_geoparquet_path(uri) {
+    if is_geoparquet_catalog_uri(uri) {
         let cat = resolve_geoparquet_catalog_cached(cache, store, uri, geoparquet_opts).await?;
         return Ok(cat as Arc<dyn SceneCatalog>);
     }
@@ -998,5 +1017,88 @@ mod tests {
         .unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(cat_b_updated.bounds_wgs84(), Some([10.0, 20.0, 30.0, 40.0]));
+    }
+
+    #[tokio::test]
+    async fn local_hive_directory_validator_revalidates_on_partition_replace_and_add() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cogzilla-hive-reval-{}-{nanos}",
+            std::process::id()
+        ));
+        let part1_dir = root.join("part=1");
+        std::fs::create_dir_all(&part1_dir).unwrap();
+        let p1_path = part1_dir.join("p1.parquet");
+        std::fs::write(&p1_path, build_minimal_stac_geoparquet([1.0, 2.0, 3.0, 4.0])).unwrap();
+
+        let dir_uri = format!("{}/", root.to_str().unwrap());
+        let store = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
+        let cache: BoundedGeoparquetCache = BoundedGeoparquetCache::default();
+
+        // First open: 1 partition.
+        let cat1 = resolve_geoparquet_catalog_cached(
+            &cache,
+            &store,
+            &dir_uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cat1.partition_count(), 1);
+
+        // Unchanged directory must hit the cache.
+        let cat1_again = resolve_geoparquet_catalog_cached(
+            &cache,
+            &store,
+            &dir_uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&cat1, &cat1_again));
+
+        // Replace part=1/p1.parquet in place (via rename to guarantee inode/mtime change) ->
+        // directory validator must detect the change and reopen a fresh GeoparquetCatalog.
+        let p1_tmp = part1_dir.join("p1.parquet.tmp");
+        std::fs::write(&p1_tmp, build_minimal_stac_geoparquet([10.0, 10.0, 15.0, 15.0])).unwrap();
+        std::fs::rename(&p1_tmp, &p1_path).unwrap();
+
+        let cat2 = resolve_geoparquet_catalog_cached(
+            &cache,
+            &store,
+            &dir_uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(&cat1, &cat2));
+        assert_ne!(cat1.cache_generation(), cat2.cache_generation());
+        assert_eq!(cat2.partition_count(), 1);
+
+        // Add part=2/p2.parquet: must invalidate and discover the new partition immediately.
+        let part2_dir = root.join("part=2");
+        std::fs::create_dir_all(&part2_dir).unwrap();
+        std::fs::write(
+            part2_dir.join("p2.parquet"),
+            build_minimal_stac_geoparquet([20.0, 20.0, 25.0, 25.0]),
+        )
+        .unwrap();
+
+        let cat3 = resolve_geoparquet_catalog_cached(
+            &cache,
+            &store,
+            &dir_uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!Arc::ptr_eq(&cat2, &cat3));
+        assert_ne!(cat2.cache_generation(), cat3.cache_generation());
+        assert_eq!(cat3.partition_count(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

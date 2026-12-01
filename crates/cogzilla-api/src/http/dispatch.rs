@@ -193,20 +193,7 @@ fn admin_clear_cache_response(engine: &TileEngine, headers: &hyper::HeaderMap, e
     if let Some(resp) = check_admin_auth(headers, expected_token) {
         return resp;
     }
-    engine.store.clear_open_uris();
-    engine.store.cache.clear();
-    engine.store.raw_cache.clear();
-    engine.tile_cache.clear();
-    engine.auto_rescale_cache.clear();
-    engine.clear_gpu_caches();
-    engine.stac_cache.clear();
-    engine.mosaicjson_cache.clear();
-    crate::http::request_helpers::clear_mosaicjson_cache_meta();
-    zarr::clear_zarr_cache();
-    cogzilla_tiler::clear_zarr_caches(&engine.tiler);
-    pmtiles::clear_pmtiles_cache(&engine.tiler.pmtiles);
-    #[cfg(feature = "pgstac")]
-    if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
+    engine.clear_caches();
     plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain")
 }
 

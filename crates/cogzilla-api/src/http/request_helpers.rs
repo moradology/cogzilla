@@ -115,10 +115,6 @@ pub(super) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
     crate::engine::mosaicjson_source_hash(uri)
 }
 
-/// No-op compatibility shim retained for `POST /admin/clear-cache`: MosaicJSON freshness
-/// metadata now lives directly inside `engine.mosaicjson_cache` and is cleared alongside it.
-pub(super) fn clear_mosaicjson_cache_meta() {}
-
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,

@@ -93,10 +93,6 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }
 
-/// No-op compatibility shim retained for `POST /admin/clear-cache`, which clears the unified
-/// `engine.tiler.zarr_caches` via `cogzilla_tiler::clear_zarr_caches(&engine.tiler)`.
-pub(crate) fn clear_zarr_cache() {}
-
 pub(crate) async fn zarr_validators_hash(
     io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     urls: &[String],

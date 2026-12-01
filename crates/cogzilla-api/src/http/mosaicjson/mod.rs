@@ -78,7 +78,11 @@ impl MosaicEndpoint {
             },
             Self::NamedCatalog { .. } | Self::StatelessGeoParquet { .. } => match resolved {
                 Some(ResolvedMosaic::Catalog { catalog }) => {
-                    format!("#cat={:x}", Arc::as_ptr(catalog) as *const () as usize)
+                    format!(
+                        "#cat={:x}:g{:x}",
+                        Arc::as_ptr(catalog) as *const () as usize,
+                        catalog.cache_generation()
+                    )
                 }
                 _ => String::new(),
             },
@@ -88,7 +92,7 @@ impl MosaicEndpoint {
     async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, EngineError> {
         match self {
             Self::MosaicJson { url } => Ok(ResolvedMosaic::MosaicJson(load_mosaicjson(engine, url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?).await?)),
-            Self::NamedCatalog { name } => Ok(ResolvedMosaic::Catalog { catalog: engine.get_catalog(name).ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))? }),
+            Self::NamedCatalog { name } => Ok(ResolvedMosaic::Catalog { catalog: engine.resolve_catalog(name).await?.ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))? }),
             Self::StatelessGeoParquet { url } => Ok(ResolvedMosaic::Catalog { catalog: resolve_geoparquet_catalog(engine, url, cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default()).await? as Arc<dyn SceneCatalog> }),
         }
     }
@@ -138,7 +142,13 @@ where
         ["mosaic", "tiles", ..] => (if pq.urls.len() == 1 {
             super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, &pq.urls[0], raw_query).await
         } else { Err(EngineError::BadRequest("temporal mosaic differencing requires a single ?url= catalog".into())) }, &segs[1..]),
-        ["mosaic", cat_name, rest @ ..] => (engine.get_catalog(cat_name).ok_or_else(|| EngineError::NotFound(format!("unknown mosaic catalog '{cat_name}'"))), rest),
+        ["mosaic", cat_name, rest @ ..] => (
+            engine
+                .resolve_catalog(cat_name)
+                .await
+                .and_then(|opt| opt.ok_or_else(|| EngineError::NotFound(format!("unknown mosaic catalog '{cat_name}'")))),
+            rest,
+        ),
         _ => unreachable!(),
     };
     let catalog = match cat_res { Ok(c) => c, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
