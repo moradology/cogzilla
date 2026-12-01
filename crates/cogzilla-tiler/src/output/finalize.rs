@@ -20,7 +20,7 @@ pub fn geotiff_stage_options(
         && ct == GEOTIFF_CONTENT_TYPE
         && matches!(
             fmt,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
         )
     {
         GeoTiffWriteOptions::default()

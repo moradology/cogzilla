@@ -741,12 +741,19 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let w = target_geobox.width as usize;
         let h = target_geobox.height as usize;
         let n_px = w.saturating_mul(h);
-        let is_f32_out = matches!(
+        let is_f64_out = matches!(
             plan.format,
-            TilerOutputFormat::GeoTiff(_)
-                | TilerOutputFormat::Raster(OutputFormat::RawF32 | OutputFormat::Npy)
+            TilerOutputFormat::Raster(OutputFormat::RawF64 | OutputFormat::NpyF64)
         );
-        let scene_fmt = if is_f32_out {
+        let is_f32_out = is_f64_out
+            || matches!(
+                plan.format,
+                TilerOutputFormat::GeoTiff(_)
+                    | TilerOutputFormat::Raster(OutputFormat::RawF32 | OutputFormat::Npy)
+            );
+        let scene_fmt = if is_f64_out {
+            OutputFormat::RawF64
+        } else if is_f32_out {
             OutputFormat::RawF32
         } else {
             OutputFormat::RawRgba
@@ -759,6 +766,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             vec![0u8; n_px.saturating_mul(4)]
         };
         let mut acc_f32: Option<(usize, Vec<f32>)> = None;
+        let mut acc_f64: Option<(usize, Vec<f64>)> = None;
+        let mut out_kind_f64: Option<SampleType> = None;
         let mut filled_mask = if is_f32_out {
             vec![false; n_px]
         } else {
@@ -782,6 +791,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             };
             if first_nodata.is_none() {
                 first_nodata = cogs[0].index.nodata.map(f64::from);
+            }
+            if is_f64_out {
+                let st = cogs
+                    .iter()
+                    .map(|c| c.index.full_res().sample_type)
+                    .reduce(crate::array_type::wider_type)
+                    .unwrap_or(SampleType::Float64);
+                out_kind_f64 = Some(match out_kind_f64 {
+                    Some(prev) => crate::array_type::wider_type(prev, st),
+                    None => st,
+                });
             }
             let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
                 render_crs_bbox_style_with_ortho(
@@ -852,7 +872,53 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 Err(e) => return Err(e),
             };
 
-            if is_f32_out {
+            if is_f64_out {
+                if n_px == 0 {
+                    continue;
+                }
+                let expected_nb = scene_style.output_bands();
+                let (nb, is_f64_buf) = if expected_nb > 0 && scene_bytes.len() == expected_nb * n_px * 8 {
+                    (expected_nb, true)
+                } else if expected_nb > 0 && scene_bytes.len() == expected_nb * n_px * 4 {
+                    (expected_nb, false)
+                } else if scene_bytes.len() >= n_px * 8 && scene_bytes.len().is_multiple_of(n_px * 8) {
+                    (scene_bytes.len() / (n_px * 8), true)
+                } else if scene_bytes.len() >= n_px * 4 && scene_bytes.len().is_multiple_of(n_px * 4) {
+                    (scene_bytes.len() / (n_px * 4), false)
+                } else {
+                    continue;
+                };
+                if nb == 0 {
+                    continue;
+                }
+                let (acc_nb, acc_buf) =
+                    acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * n_px]));
+                if *acc_nb != nb {
+                    continue;
+                }
+                if is_f64_buf {
+                    crate::mosaic::engine::composite_float_first::<f64, f64>(
+                        acc_buf,
+                        &mut filled_mask,
+                        &scene_bytes,
+                        nb,
+                        n_px,
+                        &mut filled,
+                    );
+                } else {
+                    crate::mosaic::engine::composite_float_first::<f32, f64>(
+                        acc_buf,
+                        &mut filled_mask,
+                        &scene_bytes,
+                        nb,
+                        n_px,
+                        &mut filled,
+                    );
+                }
+                if filled >= n_px {
+                    break;
+                }
+            } else if is_f32_out {
                 let total_floats = scene_bytes.len() / 4;
                 if n_px == 0 || total_floats == 0 || total_floats % n_px != 0 {
                     continue;
@@ -904,6 +970,39 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     break;
                 }
             }
+        }
+
+        if is_f64_out {
+            let (nb, vals) = acc_f64.unwrap_or_else(|| {
+                let nb = plan.style.output_bands().max(1);
+                (nb, vec![f64::NAN; nb * n_px])
+            });
+            return match &plan.format {
+                TilerOutputFormat::Raster(OutputFormat::NpyF64) => Ok(EncodedOutput {
+                    bytes: cogzilla_kernel::encode_npy_typed_f64(
+                        &vals,
+                        nb,
+                        h,
+                        w,
+                        out_kind_f64.unwrap_or(SampleType::Float64),
+                        None,
+                        plan.return_mask,
+                    ),
+                    content_type: raster_content_type(OutputFormat::NpyF64),
+                    path: RenderPath::FusedCpu,
+                }),
+                _ => {
+                    let mut raw = Vec::with_capacity(vals.len() * 8);
+                    for &v in &vals {
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    Ok(EncodedOutput {
+                        bytes: bytes::Bytes::from(raw),
+                        content_type: raster_content_type(OutputFormat::RawF64),
+                        path: RenderPath::FusedCpu,
+                    })
+                }
+            };
         }
 
         if is_f32_out {
@@ -1736,6 +1835,25 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
+        TilerOutputFormat::Raster(OutputFormat::NpyF64) => {
+            let mut vals = Vec::with_capacity(raw_planes.len() * n);
+            for p in &raw_planes {
+                vals.extend(p.iter().map(|&v| f64::from(v)));
+            }
+            return Ok(EncodedOutput {
+                bytes: cogzilla_kernel::encode_npy_typed_f64(
+                    &vals,
+                    raw_planes.len(),
+                    h,
+                    w,
+                    SampleType::Float64,
+                    None,
+                    plan.return_mask,
+                ),
+                content_type: raster_content_type(OutputFormat::NpyF64),
+                path: RenderPath::Generic,
+            });
+        }
         TilerOutputFormat::Raster(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
             for p in &raw_planes {
@@ -1746,6 +1864,19 @@ fn encode_mosaic_composited_buffer(
             return Ok(EncodedOutput {
                 bytes: bytes::Bytes::from(out),
                 content_type: raster_content_type(OutputFormat::RawF32),
+                path: RenderPath::Generic,
+            });
+        }
+        TilerOutputFormat::Raster(OutputFormat::RawF64) => {
+            let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
+            for p in &raw_planes {
+                for &v in p {
+                    out.extend_from_slice(&f64::from(v).to_le_bytes());
+                }
+            }
+            return Ok(EncodedOutput {
+                bytes: bytes::Bytes::from(out),
+                content_type: raster_content_type(OutputFormat::RawF64),
                 path: RenderPath::Generic,
             });
         }

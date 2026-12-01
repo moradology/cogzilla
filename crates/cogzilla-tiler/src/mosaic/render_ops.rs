@@ -552,7 +552,29 @@ where
                 }
             });
 
-        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+        if matches!(
+            treq.format,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        ) {
+            if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
+                if matches!(treq.format, OutputFormat::NpyF64) {
+                    return Ok(cogzilla_kernel::encode_npy_typed_f64(
+                        &vals_f64,
+                        selected.bands,
+                        out_dim as usize,
+                        out_dim as usize,
+                        SampleType::Float64,
+                        None,
+                        opts.return_mask,
+                    ));
+                }
+                let mut out = BytesMut::with_capacity(vals_f64.len() * 8);
+                for v in vals_f64 {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok(out.freeze());
+            }
             let mut out = BytesMut::with_capacity(selected.values.len() * 4);
             for v in &selected.values {
                 out.extend_from_slice(&v.to_le_bytes());
@@ -657,6 +679,144 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             treq.tile_size,
         );
         let n_px = (out_dim as usize) * (out_dim as usize);
+        if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+            let mut acc_f64: Option<(usize, Vec<f64>)> = None;
+            let mut out_kind: Option<SampleType> = None;
+            let mut filled_mask = vec![false; n_px];
+            let mut filled = 0usize;
+            let mut any_ok = false;
+            let mut last_err: Option<TilerError> = None;
+            for (scene_i, scene) in scenes.iter().enumerate() {
+                if scene_i > 0 {
+                    tokio::task::consume_budget().await;
+                }
+                let Some(cogs) = try_open_scene_cogs(
+                    &tiler.store,
+                    scene,
+                    opts.nodata,
+                    Some(failed_out),
+                    &mut last_err,
+                )
+                .await?
+                else {
+                    continue;
+                };
+                let (_, st) = scene_data_bands_and_dtype(&cogs);
+                out_kind = Some(match out_kind {
+                    Some(prev) => wider_type(prev, st),
+                    None => st,
+                });
+                let mut scene_bands = treq.style.clone();
+                scene_bands.drop_terrain_nodata_height();
+                if opts.unscale {
+                    apply_unscale(&mut scene_bands, &cogs);
+                }
+                let resample = resolve_resample(&cogs[0]);
+                let raw = match classify_scene_render_result(
+                    render_scene_crs_bbox(
+                        tiler,
+                        &SceneCrsBboxParams {
+                            cogs: &cogs,
+                            bbox: bbox_3857,
+                            dst_crs: &CrsModel::Epsg3857,
+                            out_w: out_dim,
+                            out_h: out_dim,
+                            poly_mask: None,
+                            bands: &scene_bands,
+                            resample,
+                            fmt: OutputFormat::RawF64,
+                            nodata: None,
+                            custom_lut: None,
+                            cf: None,
+                            return_mask: opts.return_mask,
+                            unscale: opts.unscale,
+                        },
+                    )
+                    .await,
+                    scene,
+                    Some(failed_out),
+                    &mut last_err,
+                )? {
+                    SceneRenderStep::Rendered(b) => b,
+                    SceneRenderStep::OutOfBounds => {
+                        any_ok = true;
+                        continue;
+                    }
+                    SceneRenderStep::Skipped => continue,
+                };
+                any_ok = true;
+                if n_px == 0 {
+                    continue;
+                }
+                let expected_nb = default_raw_band_count(&scene_bands, opts.pixel_selection);
+                let (nb, is_f64) = if expected_nb > 0 && raw.len() == expected_nb * n_px * 8 {
+                    (expected_nb, true)
+                } else if expected_nb > 0 && raw.len() == expected_nb * n_px * 4 {
+                    (expected_nb, false)
+                } else if raw.len() >= n_px * 8 && raw.len().is_multiple_of(n_px * 8) {
+                    (raw.len() / (n_px * 8), true)
+                } else if raw.len() >= n_px * 4 && raw.len().is_multiple_of(n_px * 4) {
+                    (raw.len() / (n_px * 4), false)
+                } else {
+                    continue;
+                };
+                if nb == 0 {
+                    continue;
+                }
+                let (acc_nb, acc) =
+                    acc_f64.get_or_insert_with(|| (nb, vec![f64::NAN; nb * n_px]));
+                if *acc_nb != nb {
+                    continue;
+                }
+                if is_f64 {
+                    composite_float_first::<f64, f64>(
+                        acc,
+                        &mut filled_mask,
+                        &raw,
+                        nb,
+                        n_px,
+                        &mut filled,
+                    );
+                } else {
+                    composite_float_first::<f32, f64>(
+                        acc,
+                        &mut filled_mask,
+                        &raw,
+                        nb,
+                        n_px,
+                        &mut filled,
+                    );
+                }
+                if filled >= n_px {
+                    break;
+                }
+            }
+            if !any_ok
+                && let Some(err) = last_err
+            {
+                return Err(err);
+            }
+            let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
+            let (nb, acc) =
+                acc_f64.unwrap_or_else(|| (default_nb, vec![f64::NAN; default_nb * n_px]));
+            if matches!(treq.format, OutputFormat::NpyF64) {
+                let kind = out_kind.unwrap_or(SampleType::Float64);
+                return Ok(cogzilla_kernel::encode_npy_typed_f64(
+                    &acc,
+                    nb,
+                    out_dim as usize,
+                    out_dim as usize,
+                    kind,
+                    None,
+                    opts.return_mask,
+                ));
+            }
+            let mut out = BytesMut::with_capacity(acc.len() * 8);
+            for v in acc {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            return Ok(out.freeze());
+        }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let mut acc_f32: Option<(usize, Vec<f32>)> = None;
             let mut filled_mask = vec![false; n_px];
@@ -1307,5 +1467,173 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(one_band_path.parent().unwrap());
         let _ = std::fs::remove_dir_all(three_band_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
+        use cogzilla_proj::{TileCoord, tile_bounds_3857};
+        use cogzilla_tiff::geotiff::{
+            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+        };
+        use std::path::PathBuf;
+
+        let tile = TileCoord { z: 9, x: 270, y: 173 };
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let dim = 16u32;
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_render_ops_npy_f64_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let write_scene = |name: &str, sample: GeoTiffSample, top_val: f64, bot_val: f64| -> PathBuf {
+            let p = dir.join(name);
+            let spec = GeoTiffSpec {
+                width: dim,
+                height: dim,
+                bands: 2,
+                sample,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Planar,
+                photometric: GeoTiffPhotometric::MinIsBlack,
+                extra_samples: &[],
+                nodata: None,
+                bbox: [min_x, min_y, max_x, max_y],
+                epsg: 3857,
+            };
+            let bytes = write_geotiff(&spec, |buf| {
+                for b in 0..2 {
+                    for y in 0..dim {
+                        for _x in 0..dim {
+                            let base = if y < dim / 2 { top_val } else { bot_val };
+                            let v = if base == -9999.0 { base } else { base + (b as f64) * 10.0 };
+                            match sample {
+                                GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
+                                GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
+                }
+            });
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // Scene 1 has nodata (-9999) in top half and 16_777_217 in bottom half.
+        // Scene 2 fills top half with 33_554_433.
+        let s1_i32 = write_scene("s1_i32.tif", GeoTiffSample::I32, -9999.0, 16_777_217.0);
+        let s2_i32 = write_scene("s2_i32.tif", GeoTiffSample::I32, 33_554_433.0, -9999.0);
+        let s1_f64 = write_scene("s1_f64.tif", GeoTiffSample::F64, -9999.0, 16_777_217.25);
+
+        let store = cogzilla_io::CogStore::new(16 * 1024 * 1024);
+        let tiler = TilerContext::new(store, 16 * 1024 * 1024);
+
+        let opts = MosaicTileRenderOpts {
+            pixel_selection: Selection::First,
+            nodata: Some(-9999.0),
+            buffer: 0.0,
+            unscale: false,
+            return_mask: true,
+            bidx_empty: false,
+            has_expr: false,
+            has_algorithm: false,
+            has_custom_colormap: false,
+            colormap_explicit: false,
+            color_formula: None,
+            quality_expr: None,
+        };
+        let style_2b = RenderStyle::MultiBand {
+            bands_1based: vec![1, 2],
+        };
+
+        // 1. Multi-scene Int32 NpyF64 with nodata=-9999 -> scene 2 fills scene 1's masked top half.
+        let scenes_i32 = vec![
+            vec![s1_i32.to_string_lossy().into_owned()],
+            vec![s2_i32.to_string_lossy().into_owned()],
+        ];
+        let mut failed = Vec::new();
+        let npy_i32 = render_mosaic_scenes_styled(
+            &tiler,
+            &scenes_i32,
+            MosaicTileSpec {
+                tile,
+                tile_size: dim,
+                style: style_2b.clone(),
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::NpyF64,
+                unscale: false,
+            },
+            &opts,
+            false,
+            true,
+            &mut failed,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![0u8; n_px * 4]),
+        )
+        .await
+        .unwrap();
+        assert!(npy_i32.starts_with(b"\x93NUMPY"), "must have NPY header");
+        let hdr_len = usize::from(u16::from_le_bytes([npy_i32[8], npy_i32[9]]));
+        let hdr = std::str::from_utf8(&npy_i32[10..10 + hdr_len]).unwrap();
+        assert!(hdr.contains("'<i4'"), "expected <i4 dtype, got {hdr}");
+        assert!(hdr.contains("(3, 16, 16)"), "expected (3, 16, 16) shape, got {hdr}");
+        let body = &npy_i32[10 + hdr_len..];
+        let n_px = (dim * dim) as usize;
+        assert_eq!(body.len(), 3 * n_px * 4);
+        // Top-left came from scene 2 (33_554_433, 33_554_443); bottom-left came from scene 1 (16_777_217, 16_777_227).
+        let top_b1 = i32::from_le_bytes(body[0..4].try_into().unwrap());
+        let top_b2 = i32::from_le_bytes(body[n_px * 4..n_px * 4 + 4].try_into().unwrap());
+        let bot_idx = (dim / 2 * dim) as usize;
+        let bot_b1 = i32::from_le_bytes(body[bot_idx * 4..bot_idx * 4 + 4].try_into().unwrap());
+        let bot_b2 = i32::from_le_bytes(
+            body[(n_px + bot_idx) * 4..(n_px + bot_idx) * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(top_b1, 33_554_433);
+        assert_eq!(top_b2, 33_554_443);
+        assert_eq!(bot_b1, 16_777_217);
+        assert_eq!(bot_b2, 16_777_227);
+
+        // 2. Single-scene Float64 RawF64 with nodata=-9999 -> top half NaN, bottom half exact f64.
+        let scenes_f64 = vec![vec![s1_f64.to_string_lossy().into_owned()]];
+        let raw_f64 = render_mosaic_scenes_styled(
+            &tiler,
+            &scenes_f64,
+            MosaicTileSpec {
+                tile,
+                tile_size: dim,
+                style: style_2b,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF64,
+                unscale: false,
+            },
+            &opts,
+            false,
+            true,
+            &mut failed,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            |_, n_px, _, _| Ok(vec![0u8; n_px * 4]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_f64.len(), 2 * n_px * 8);
+        let f_top = f64::from_le_bytes(raw_f64[0..8].try_into().unwrap());
+        let f_bot_b1 = f64::from_le_bytes(raw_f64[bot_idx * 8..bot_idx * 8 + 8].try_into().unwrap());
+        let f_bot_b2 = f64::from_le_bytes(
+            raw_f64[(n_px + bot_idx) * 8..(n_px + bot_idx) * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(f_top.is_nan(), "top half should be masked NaN");
+        assert_eq!(f_bot_b1, 16_777_217.25);
+        assert_eq!(f_bot_b2, 16_777_227.25);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -120,10 +120,35 @@ pub(super) fn wrap_raw_or_npy(
     format: OutputFormat,
     return_mask: bool,
 ) -> Bytes {
-    if format == OutputFormat::Npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, h as u32, w as u32, return_mask)
-    } else {
-        raw
+    match format {
+        OutputFormat::Npy => {
+            cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, h as u32, w as u32, return_mask)
+        }
+        OutputFormat::NpyF64 => {
+            let vals: Vec<f64> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f64::from(f32::from_le_bytes(c)))
+                .collect();
+            cogzilla_kernel::encode_npy_typed_f64(
+                &vals,
+                nb,
+                h,
+                w,
+                cogzilla_raster::SampleType::Float64,
+                None,
+                return_mask,
+            )
+        }
+        OutputFormat::RawF64 => {
+            let mut out = bytes::BytesMut::with_capacity(raw.len() * 2);
+            for &c in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&f64::from(f32::from_le_bytes(c)).to_le_bytes());
+            }
+            out.freeze()
+        }
+        _ => raw,
     }
 }
 
@@ -494,7 +519,10 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
         expr_multi_masks,
     };
 
-    if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
+    if matches!(
+        format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    ) {
         return encode_raw_or_npy(ctx, bands, &ev, w, h, format, return_mask);
     }
 
