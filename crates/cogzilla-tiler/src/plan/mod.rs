@@ -1,7 +1,10 @@
 //! Read options, render plans, vector extraction specs, and dataset metadata primitives.
 
 pub mod dims;
+pub mod temporal;
 pub mod tile;
+
+pub use self::temporal::TemporalWindow;
 
 use bytes::Bytes;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;

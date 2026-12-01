@@ -17,7 +17,7 @@ use cogzilla_zonal::{
 };
 use serde_json::{Value, json};
 
-use crate::cog::EngineStats;
+use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{ZarrBandSelection, configure_band_source, read_zarr_window};

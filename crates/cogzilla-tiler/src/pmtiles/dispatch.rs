@@ -12,7 +12,8 @@ use cogzilla_kernel::{
 };
 
 use super::build_pmtiles_coord_plan;
-use crate::cog::{BandRequest, EngineStats, run_cpu_render_with_semaphore};
+use crate::cog::{BandRequest, run_cpu_render_with_semaphore};
+use crate::engine_stats::EngineStats;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;

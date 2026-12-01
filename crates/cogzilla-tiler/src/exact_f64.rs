@@ -10,10 +10,10 @@ use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 
-pub(super) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
+pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cog: &cogzilla_io::OpenedCog,
     ifd_idx: usize,
@@ -82,9 +82,9 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     } else {
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
-        let (s0x, s0y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy);
-        let (s1x, s1y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx + dlx, cy);
-        let (s2x, s2y) = super::geom::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy + dly);
+        let (s0x, s0y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy);
+        let (s1x, s1y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx + dlx, cy);
+        let (s2x, s2y) = crate::geo::dst_to_src_crs(dst_crs, &crs, LonDomain::NONE, cx, cy + dly);
         let rx = (s1x - s0x).hypot(s1y - s0y);
         let ry = (s2x - s0x).hypot(s2y - s0y);
         if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
@@ -177,7 +177,7 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
                     continue;
                 }
                 let x = bbox[0] + (px as f64 + 0.5) * dlx;
-                let (u, v) = super::geom::project_dst_to_ifd_uv(
+                let (u, v) = crate::geo::project_dst_to_ifd_uv(
                     dst_crs,
                     &crs,
                     lon_domain,

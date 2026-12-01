@@ -17,7 +17,7 @@ use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::PolygonMask;
 
-use crate::cog::EngineStats;
+use crate::engine_stats::EngineStats;
 use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandSlabKey, SlabKey,
     ZarrGpuSourceKey,

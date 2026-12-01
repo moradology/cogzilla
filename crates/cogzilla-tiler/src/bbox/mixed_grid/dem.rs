@@ -12,20 +12,19 @@ use cogzilla_zonal::PolygonMask;
 use crate::bbox::core::render_same_grid_bbox_with_ortho;
 use crate::bbox::grid::cogs_share_base_grid;
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::plan::RenderStyle;
 use crate::ortho::OrthoOptions;
-use crate::stac::assets::StacRasterAsset;
+use crate::plan::RenderStyle;
 
 use super::{apply_bool_mask_nan, slot_band_at};
 
 /// When all assets are COGs and `bands` is `RenderStyle::Dem`, delegate directly to
-/// [`render_bbox_style_impl_with_ortho`] after validating and remapping band indices.
+/// [`render_same_grid_bbox_with_ortho`] after validating and remapping band indices.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
+pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
     ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset<Z>],
+    cogs: &[Arc<OpenedCog>],
     bbox: [f64; 4],
     dst_crs: &CrsModel,
     native_preview: bool,
@@ -43,10 +42,6 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
     asset_bands: Option<&[u16]>,
     ortho: &OrthoOptions,
 ) -> Result<Option<Bytes>, TilerError> {
-    let all_cogs = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
-    if !all_cogs {
-        return Ok(None);
-    }
     let RenderStyle::Dem {
         band_1based,
         algorithm,
@@ -58,8 +53,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore, Z: cogzilla_io::Byt
         return Ok(None);
     };
 
-    let max_b = assets.len() as u16;
-    let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+    let max_b = cogs.len() as u16;
     let slot_band = |slot: u16| slot_band_at(asset_bands, slot);
     let wanted: Vec<u16> = math
         .as_ref()

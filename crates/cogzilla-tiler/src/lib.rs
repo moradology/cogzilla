@@ -84,7 +84,10 @@ macro_rules! server_compat_mod {
 pub(crate) mod block_store;
 pub(crate) mod buffer;
 pub(crate) mod cog_reader;
+pub(crate) mod context;
+pub(crate) mod engine_stats;
 pub(crate) mod error;
+pub(crate) mod exact_f64;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code))]
 #[path = "gpu_backend/types.rs"]
 pub(crate) mod gpu_types;
@@ -219,7 +222,9 @@ pub use crate::block_store::CogBlockStore;
 pub use crate::buffer::{
     BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
-pub use crate::cog::{BandRequest, CatalogCaches, EngineStats, TileRequest, TilerContext};
+pub use crate::cog::{BandRequest, TileRequest};
+pub use crate::context::{CatalogCaches, TilerContext};
+pub use crate::engine_stats::EngineStats;
 pub use crate::cog_reader::CogReader;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};

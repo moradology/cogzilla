@@ -1,13 +1,10 @@
-//! `TilerContext` lifecycle, block I/O, tile planning, and batch dispatch.
+//! COG tile planning, terrain block reading, and batch tile dispatch on [`TilerContext`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_codec::DecodedTile;
-use cogzilla_io::{
-    CoarseBlockSample, IoError, OpenedCog, RawBlockCache, SingleflightBlockCache,
-};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
     BandSource, ColormapName, ExprProgram, OutputFormat, ResampleMode, SingleBandStyle,
     render_single_band,
@@ -17,13 +14,12 @@ use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
-use cogzilla_io::SyncMap;
 
 use crate::plan::RenderStyle;
 
 use super::{
-    BandRequest, CatalogCaches, EngineStats, TileDispatch, TileRequest, TilerContext,
-    block_in_place_if_multithread, tile_fetch_range_for_plan,
+    BandRequest, TileDispatch, TileRequest, TilerContext, block_in_place_if_multithread,
+    tile_fetch_range_for_plan,
 };
 
 /// Outcome of inspecting an RGBA / Gray+Alpha COG's alpha band for a tile.
@@ -131,242 +127,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl TilerContext<cogzilla_io::CogStore> {
-    /// Construct a `TilerContext<CogStore>` sharing `store`'s decoded-block and raw-block caches.
-    pub fn from_cog_store(store: cogzilla_io::CogStore) -> Self {
-        let block_cache = Arc::clone(&store.cache);
-        let raw_block_cache = Arc::clone(&store.raw_cache);
-        Self::with_caches(store, block_cache, raw_block_cache)
-    }
-}
-
 impl<S: CogBlockStore> TilerContext<S> {
-    /// Create a new `TilerContext<S>` with a fresh decoded-block cache of `cache_max_bytes`
-    /// and a 32 MiB raw-block cache.
-    pub fn new(store: S, cache_max_bytes: usize) -> Self {
-        let block_cache = Arc::new(SingleflightBlockCache::new(cache_max_bytes));
-        let raw_block_cache = Arc::new(RawBlockCache::new(32 * 1024 * 1024));
-        Self::with_caches(store, block_cache, raw_block_cache)
-    }
-
-    /// Create a `TilerContext<S>` reusing caller-supplied block caches.
-    pub fn with_caches(
-        store: S,
-        block_cache: Arc<SingleflightBlockCache>,
-        raw_block_cache: Arc<RawBlockCache>,
-    ) -> Self {
-        let gpu = crate::gpu::GpuBackend::try_init(256 * 1024 * 1024);
-        Self {
-            store,
-            block_cache,
-            raw_block_cache,
-            cog_cache: SyncMap::new(),
-            crs_cache: SyncMap::new(),
-            next_cog_id: AtomicU64::new(1),
-            auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
-            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
-            pmtiles: Arc::new(crate::pmtiles::PmTilesState::new()),
-            stats: Arc::new(EngineStats::default()),
-            gpu,
-            catalog_caches: Arc::new(CatalogCaches::new()),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(
-                super::default_cpu_render_permits(),
-            )),
-        }
-    }
-
-    /// Open a COG from `uri` via [`CogBlockStore`], hitting `CogStore::open_uri` directly
-    /// when the store manages its own freshness-aware open cache, and caching parsed
-    /// [`OpenedCog`] metadata in `cog_cache` for generic stores (`MemoryByteStore`,
-    /// `FetchByteStore`).
-    pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, TilerError> {
-        if self.store.caches_opened_cogs() {
-            let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
-            return Ok(self.store.open_cog(uri, id).await?);
-        }
-        if let Some(hit) = self.cog_cache.get_cloned(uri) {
-            return Ok(hit);
-        }
-        let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
-        let opened = self.store.open_cog(uri, id).await?;
-        if self.cog_cache.len() >= 4096 {
-            self.cog_cache.clear();
-        }
-        self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
-        Ok(opened)
-    }
-
-    /// Clear the cached [`OpenedCog`] handle map (e.g. after underlying files are replaced
-    /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
-    pub fn clear_cog_cache(&self) {
-        self.cog_cache.clear();
-    }
-
-    /// Open a [`crate::cog_reader::CogReader`] handle for `uri`.
-    pub async fn open_cog_reader(
-        self: &Arc<Self>,
-        uri: &str,
-    ) -> Result<crate::cog_reader::CogReader<S>, TilerError> {
-        let cog = self.open_cog(uri).await?;
-        Ok(crate::cog_reader::CogReader {
-            ctx: Arc::clone(self),
-            cog,
-        })
-    }
-
-    /// Synchronously satisfy cached/mmap COG blocks when supported by `S` (zero async overhead
-    /// on `CogStore` local mmap / warm cache hits).
-    pub fn try_get_blocks_sync(
-        &self,
-        cog: &OpenedCog,
-        ifd_idx: usize,
-        tile_indices: &[Option<u32>],
-    ) -> Result<Option<Vec<Option<Arc<DecodedTile>>>>, IoError> {
-        self.store
-            .try_get_blocks_sync(&self.block_cache, cog, ifd_idx, tile_indices)
-    }
-
-    /// Fetch and decode internal COG blocks (with internal mask / alpha applied).
-    pub async fn get_blocks(
-        &self,
-        cog: &OpenedCog,
-        ifd_idx: usize,
-        tile_indices: &[Option<u32>],
-    ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        self.store
-            .get_blocks(&self.block_cache, &self.raw_block_cache, cog, ifd_idx, tile_indices)
-            .await
-    }
-
-    /// Fetch and decode internal COG blocks without applying internal mask IFDs.
-    pub async fn get_blocks_unmasked(
-        &self,
-        cog: &OpenedCog,
-        ifd_idx: usize,
-        tile_indices: &[Option<u32>],
-    ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
-        self.store
-            .get_blocks_unmasked(
-                &self.block_cache,
-                &self.raw_block_cache,
-                cog,
-                ifd_idx,
-                tile_indices,
-            )
-            .await
-    }
-
-    /// Fetch raw compressed bytes of a single internal COG block (used by zero-decode passthrough).
-    pub async fn get_raw_block(
-        &self,
-        cog: &OpenedCog,
-        ifd_idx: usize,
-        tile_idx: u32,
-        offset: u64,
-        byte_len: u32,
-    ) -> Result<Bytes, IoError> {
-        self.store
-            .get_raw_block(&self.raw_block_cache, cog, ifd_idx, tile_idx, offset, byte_len)
-            .await
-    }
-
-    /// Sample coarse overview blocks for fast quantile/auto-rescale estimation (#730).
-    pub async fn sample_coarse_blocks(
-        &self,
-        cog: &OpenedCog,
-        bands_1based: &[u16],
-        max_tiles: usize,
-        apply_mask: bool,
-    ) -> Result<CoarseBlockSample, IoError> {
-        self.store
-            .sample_coarse_blocks(
-                &self.block_cache,
-                &self.raw_block_cache,
-                cog,
-                bands_1based,
-                max_tiles,
-                apply_mask,
-            )
-            .await
-    }
-
-    /// Run a heavy synchronous CPU computation, offloading via `block_in_place` on native
-    /// multi-threaded Tokio runtimes and running inline on `wasm32`.
-    pub async fn run_heavy_cpu<R>(&self, f: impl FnOnce() -> R) -> R {
-        block_in_place_if_multithread(true, f)
-    }
-
-    /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
-    /// or `None` on CPU-only builds / hosts without a usable GPU.
-    #[inline]
-    pub fn accelerated(&self) -> Option<&crate::gpu::GpuBackend> {
-        self.gpu.as_deref()
-    }
-
-    /// Force `PolicyOverride::Always` on this context's GPU backend when exclusively owned.
-    pub fn force_gpu_always(&mut self) {
-        if let Some(gpu_arc) = self.gpu.as_mut()
-            && let Some(gpu) = Arc::get_mut(gpu_arc)
-        {
-            gpu.set_policy_always();
-        }
-    }
-
-    /// Synchronously clear all GPU VRAM slab caches.
-    pub fn clear_gpu_caches(&self) {
-        if let Some(gpu) = &self.gpu {
-            gpu.slab_cache.clear();
-            gpu.multi_slab_cache.clear();
-        }
-    }
-
-    /// Build or fetch a shared `Arc<CrsModel>` for `cog` without deep-cloning `CrsModel` on hit (#955).
-    pub fn get_or_build_crs_arc(&self, cog: &OpenedCog) -> Result<Arc<CrsModel>, TilerError> {
-        if !cog.index.is_georeferenced {
-            let msg = if cog.index.has_rpc {
-                "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
-            } else {
-                "dataset has no georeferencing (missing GeoTransform/GCPs; no valid RPCs); geographic operations require a georeferenced raster"
-            };
-            return Err(TilerError::BadRequest(msg.into()));
-        }
-        if let Some(c) = self.crs_cache.get_cloned(&cog.id) {
-            return Ok(c);
-        }
-        let crs = Arc::new(if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
-            CrsModel::Geographic
-        } else {
-            CrsModel::from_geo_keys(&cog.index.geo_keys)?
-        });
-        if self.crs_cache.len() >= 8192 {
-            self.crs_cache.clear();
-        }
-        self.crs_cache.insert(cog.id, Arc::clone(&crs));
-        Ok(crs)
-    }
-
-    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
-        Ok((*self.get_or_build_crs_arc(cog)?).clone())
-    }
-
-    /// Compute and cache non-RPC WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds on `cog` (#955).
-    #[inline]
-    pub fn cached_wgs84_bounds(&self, cog: &OpenedCog) -> Result<[f64; 4], TilerError> {
-        let crs = self.get_or_build_crs_arc(cog)?;
-        let full = cog.index.full_res();
-        Ok(cog.cached_wgs84_bounds(|| {
-            crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            )
-        }))
-    }
-
     /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
     pub async fn render_tile_with_ortho(
         &self,
@@ -409,7 +170,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                let bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
+                let bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],

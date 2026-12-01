@@ -486,17 +486,7 @@ pub fn parse_pixel_selection_with_quality(
     Ok(selection)
 }
 
-/// Pad a degenerate (point or axis-aligned line) WGS84 bbox slightly so zonal grids have non-zero area.
-pub fn pad_degenerate_wgs84_bbox(wgs_b: &mut [f64; 4]) {
-    if wgs_b[2] <= wgs_b[0] {
-        wgs_b[0] -= 1e-4;
-        wgs_b[2] += 1e-4;
-    }
-    if wgs_b[3] <= wgs_b[1] {
-        wgs_b[1] -= 1e-4;
-        wgs_b[3] += 1e-4;
-    }
-}
+pub use crate::geo::pad_degenerate_wgs84_bbox;
 
 /// Reproject a part bbox from `(given_crs, given_epsg)` through WGS84 to `(drawn_crs, drawn_epsg)`.
 /// Returns `Ok(None)` when a posted mask covers a zero-area point/line (HTTP 204).

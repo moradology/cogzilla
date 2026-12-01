@@ -24,7 +24,7 @@ pub mod zonal;
 use std::sync::Arc;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::context::TilerContext;
 use crate::error::TilerError;
 
 pub use self::asset::{

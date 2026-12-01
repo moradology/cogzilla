@@ -12,7 +12,7 @@ use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
-use super::exact_f64::render_exact_f64_array_with_ortho;
+use crate::exact_f64::render_exact_f64_array_with_ortho;
 use super::geom::build_bbox_grid_geom;
 use super::grid::validate_multi_cog_grid;
 use super::render::{BboxRenderOutput, render_bbox_with_geom};

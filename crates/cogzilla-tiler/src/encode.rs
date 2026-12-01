@@ -14,6 +14,27 @@ use cogzilla_raster::SampleType;
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
+/// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
+pub fn encode_raw_f32_or_npy(
+    values: &[f32],
+    bands: usize,
+    w: u32,
+    h: u32,
+    is_npy: bool,
+    return_mask: bool,
+) -> Bytes {
+    let mut out = BytesMut::with_capacity(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let raw = out.freeze();
+    if is_npy {
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, w, h, return_mask)
+    } else {
+        raw
+    }
+}
+
 /// Canonical HTTP `Content-Type` for a GeoTIFF output.
 pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 

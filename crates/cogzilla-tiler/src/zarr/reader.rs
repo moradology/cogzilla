@@ -15,7 +15,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
-use crate::cog::EngineStats;
+use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;

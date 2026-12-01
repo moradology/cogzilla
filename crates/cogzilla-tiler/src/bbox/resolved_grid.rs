@@ -12,7 +12,7 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
-use super::exact_f64::fetch_blocks_for_mask_mode;
+use crate::exact_f64::fetch_blocks_for_mask_mode;
 use super::geom::{build_bbox_grid_geom, select_ifd_for_bbox};
 use super::grid::validate_multi_cog_grid;
 

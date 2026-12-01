@@ -383,26 +383,8 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     Ok((out_vals, names, descs, used_assets))
 }
 
-/// Encode raw `f32` band values into little-endian bytes, optionally wrapped as `.npy`.
-pub fn encode_raw_f32_or_npy(
-    values: &[f32],
-    bands: usize,
-    w: u32,
-    h: u32,
-    is_npy: bool,
-    return_mask: bool,
-) -> bytes::Bytes {
-    let mut out = bytes::BytesMut::with_capacity(values.len() * 4);
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    let raw = out.freeze();
-    if is_npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, bands, w, h, return_mask)
-    } else {
-        raw
-    }
-}
+pub use crate::encode::encode_raw_f32_or_npy;
+pub use crate::mosaic::bitemporal::compute_temporal_feature_stats;
 
 /// Build the per-window cache signature for temporal mosaic tiles.
 pub fn temporal_window_cache_sig(entries: &[(String, String, Vec<String>)]) -> String {
@@ -414,38 +396,6 @@ pub fn temporal_window_cache_sig(entries: &[(String, String, Vec<String>)]) -> S
         })
         .collect::<Vec<_>>()
         .join(";")
-}
-
-/// Compute exact zonal polygon statistics over a temporal composite [`Selected`] buffer.
-pub fn compute_temporal_feature_stats(
-    selected: &Selected,
-    expr_descs: &[String],
-    out_w: u32,
-    out_h: u32,
-    wgs_b: [f64; 4],
-    mask: &PolygonMask,
-    stats_opts: &cogzilla_zonal::StatsOptions,
-) -> Value {
-    let n_px = (out_w as usize).saturating_mul(out_h as usize);
-    let keys: Vec<String> = (0..selected.bands).map(|b| format!("b{}", b + 1)).collect();
-    let plane_refs: Vec<(&str, &str, &[f32])> = (0..selected.bands)
-        .map(|b| {
-            let desc = expr_descs
-                .get(b)
-                .map(String::as_str)
-                .unwrap_or(keys[b].as_str());
-            (keys[b].as_str(), desc, &selected.values[b * n_px..(b + 1) * n_px])
-        })
-        .collect();
-    cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
-        &plane_refs,
-        wgs_b,
-        &CrsModel::Geographic,
-        out_w as usize,
-        out_h as usize,
-        mask,
-        stats_opts,
-    )
 }
 
 /// Resolve output dimensions for a temporal bbox/feature composite from the first COG's resolution
