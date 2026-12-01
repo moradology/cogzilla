@@ -64,6 +64,18 @@ FAMILIES: dict[str, dict[str, object]] = {
 }
 
 
+def _json_default(obj: object) -> object:
+    """Convert NumPy scalar values to native Python scalars for JSON serialization."""
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def serialize_summary(summary: list[dict[str, object]]) -> str:
+    """Serialize oracle case summary records to JSON, normalizing any NumPy scalars."""
+    return json.dumps(summary, indent=2, default=_json_default)
+
+
 def tile_to_quadkey(z: int, x: int, y: int) -> str:
     """Convert XYZ WebMercator tile coordinates to a Bing quadkey string."""
     digits = []
@@ -963,6 +975,7 @@ def main(argv: list[str] | None = None):
                     else:
                         ok, parity = False, f"FAIL unknown kind {kind!r}"
 
+                ok = bool(ok)
                 tag = "PASS" if ok else "FAIL"
                 if not ok:
                     failures.append((label, parity))
@@ -970,14 +983,14 @@ def main(argv: list[str] | None = None):
                 summary.append({
                     "endpoint": label,
                     "ok": ok,
-                    "cogzilla_ms": ms_cw,
-                    "titiler_ms": ms_tt,
-                    "speedup": speedup,
-                    "parity": parity,
+                    "cogzilla_ms": float(ms_cw),
+                    "titiler_ms": float(ms_tt),
+                    "speedup": float(speedup),
+                    "parity": str(parity),
                 })
 
         Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json_out).write_text(json.dumps(summary, indent=2))
+        Path(args.json_out).write_text(serialize_summary(summary))
         passed = len(cases) - len(failures)
         print(f"\nOracle summary: {passed}/{len(cases)} passed, {len(failures)} failed")
         if failures:

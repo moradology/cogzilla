@@ -225,6 +225,42 @@ class OracleLibTests(unittest.TestCase):
         ok_f_diff, _ = olib.compare_npy(bf1.getvalue(), bf2.getvalue(), check_values=True, masked=False)
         self.assertFalse(ok_f_diff)
 
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_float64_returns_native_bool_and_json_serializable(self):
+        # Issue #1142: float comparisons must return native Python `bool` (not `np.bool_`)
+        # so JSON report serialization does not fail under NumPy 2.x.
+        a = np.full((1, 8, 8), 1.00, dtype=np.float64)
+        b_pass = np.full((1, 8, 8), 1.01, dtype=np.float64)
+        b_fail = np.full((1, 8, 8), 5.00, dtype=np.float64)
+
+        def to_npy(arr):
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        raw_a, raw_pass, raw_fail = to_npy(a), to_npy(b_pass), to_npy(b_fail)
+
+        ok_pass, detail_pass = olib.compare_arrays(raw_a, raw_pass, masked=False)
+        self.assertTrue(ok_pass)
+        self.assertIs(type(ok_pass), bool)
+        self.assertEqual(json.loads(json.dumps({"ok": ok_pass, "detail": detail_pass}))["ok"], True)
+
+        ok_fail, detail_fail = olib.compare_arrays(raw_a, raw_fail, masked=False)
+        self.assertFalse(ok_fail)
+        self.assertIs(type(ok_fail), bool)
+        self.assertEqual(json.loads(json.dumps({"ok": ok_fail, "detail": detail_fail}))["ok"], False)
+
+        # Also verify through compare_npy wrapper.
+        ok_npy_pass, detail_npy_pass = olib.compare_npy(raw_a, raw_pass, check_values=True, masked=False)
+        self.assertTrue(ok_npy_pass)
+        self.assertIs(type(ok_npy_pass), bool)
+        self.assertEqual(json.loads(json.dumps({"ok": ok_npy_pass, "detail": detail_npy_pass}))["ok"], True)
+
+        ok_npy_fail, detail_npy_fail = olib.compare_npy(raw_a, raw_fail, check_values=True, masked=False)
+        self.assertFalse(ok_npy_fail)
+        self.assertIs(type(ok_npy_fail), bool)
+        self.assertEqual(json.loads(json.dumps({"ok": ok_npy_fail, "detail": detail_npy_fail}))["ok"], False)
+
     @unittest.skipIf(np is None or Image is None, "numpy or PIL not installed")
     def test_compare_images_and_response_dispatch(self):
         img = Image.fromarray(np.full((16, 16, 4), [10, 20, 30, 255], dtype=np.uint8), mode="RGBA")
@@ -334,6 +370,32 @@ class OracleLibTests(unittest.TestCase):
         # Open 4xx still rejects 5xx/2xx.
         self.assertTrue(toracle.check_error_status("status_4xx", 400, 422)[0])
         self.assertFalse(toracle.check_error_status("status_4xx", 500, 422)[0])
+
+    @unittest.skipIf(toracle is None or np is None, "titiler_diff_oracle or numpy not installed")
+    def test_titiler_serialize_summary_handles_numpy_scalars(self):
+        summary = [
+            {
+                "endpoint": "GET /cog/tiles/1/0/0.npy (float64)",
+                "ok": np.bool_(True),
+                "cogzilla_ms": np.float64(1.25),
+                "titiler_ms": np.float64(12.5),
+                "speedup": np.float64(10.0),
+                "parity": "float64 (2, 8, 8)",
+            },
+            {
+                "endpoint": "GET /cog/tiles/1/0/1.npy (mismatch)",
+                "ok": np.bool_(False),
+                "cogzilla_ms": np.float64(2.0),
+                "titiler_ms": np.float64(10.0),
+                "speedup": np.float64(5.0),
+                "parity": "mean 1 vs 5",
+            },
+        ]
+        parsed = json.loads(toracle.serialize_summary(summary))
+        self.assertEqual(len(parsed), 2)
+        self.assertIs(parsed[0]["ok"], True)
+        self.assertIs(parsed[1]["ok"], False)
+        self.assertAlmostEqual(parsed[0]["speedup"], 10.0)
 
     def test_zarr_parity_oracle_has_no_bare_asserts(self):
         # Under `python -O`, bare `assert` statements are stripped; zarr_parity_oracle.py
