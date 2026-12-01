@@ -26,12 +26,12 @@ mod epsg_def;
 pub mod epsg_table;
 pub mod gcp;
 pub mod geodesic;
-pub mod mercator;
 pub mod parse;
 pub mod plan;
 pub mod rpc;
 mod zoom;
 
+pub use cogzilla_raster::mercator;
 pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Size, ValueRange};
 pub use crs::{CrsModel, LonDomain, ProjError};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};

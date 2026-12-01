@@ -1,3 +1,9 @@
+//! Pure Web Mercator (`EPSG:3857`) tile coordinate and projection helpers.
+//!
+//! Zero external dependencies so format crates (like `cogzilla-pmtiles`), `cogzilla-proj`,
+//! `cogzilla-tms`, and higher layers share one canonical [`TileCoord`] and Web Mercator
+//! math definition.
+
 use std::f64::consts::FRAC_PI_2;
 
 /// Spherical Web Mercator (EPSG:3857) semi-major radius in meters.
@@ -7,6 +13,7 @@ pub const ORIGIN_SHIFT: f64 = std::f64::consts::PI * WEB_MERCATOR_R;
 /// Maximum Web Mercator latitude in degrees (`atan(sinh(pi)) * 180 / pi`).
 pub const WEB_MERCATOR_MAX_LAT: f64 = 85.051_128_779_806_59;
 
+/// XYZ slippy-map tile address `(z, x, y)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileCoord {
     pub z: u8,
