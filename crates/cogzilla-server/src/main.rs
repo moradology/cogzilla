@@ -89,6 +89,14 @@ fn format_print_config(
     (out, stderr_warnings)
 }
 
+/// Stack size for Tokio runtime worker and blocking threads (16 MiB).
+///
+/// Tokio defaults to 2 MiB (and macOS secondary threads default to 512 KiB) when
+/// `RUST_MIN_STACK` is unset, which overflows on standard COG tile requests in
+/// unoptimized debug builds. Reserving 16 MiB of virtual address space on 64-bit
+/// platforms incurs zero physical RSS until pages are actually faulted in.
+const WORKER_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() {
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -96,6 +104,7 @@ fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cores)
         .max_blocking_threads(cores + 4)
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
         .thread_keep_alive(std::time::Duration::from_secs(60))
         .enable_all()
         .build()
