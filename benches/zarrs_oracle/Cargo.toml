@@ -3,6 +3,7 @@ name = "zarrs-oracle"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "zarrs-oracle"
 
 # Standalone on purpose: zarrs brings C libraries (blosc, zstd, lz4, snappy) and a newer
 # minimum Rust version than the workspace, so it must not join the workspace graph.
