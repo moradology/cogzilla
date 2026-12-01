@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(\"/tileMatrixSets\").await"
+expression: "json_document(None, \"/tileMatrixSets\").await"
 ---
 {
   "tileMatrixSets": [
@@ -8,8 +8,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "CDB1GlobalGrid",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/CDB1GlobalGrid",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/CDB1GlobalGrid",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -19,8 +19,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "CanadianNAD83_LCC",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/CanadianNAD83_LCC",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/CanadianNAD83_LCC",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -30,8 +30,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "EuropeanETRS89_LAEAQuad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/EuropeanETRS89_LAEAQuad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/EuropeanETRS89_LAEAQuad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -41,8 +41,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "GNOSISGlobalGrid",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/GNOSISGlobalGrid",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/GNOSISGlobalGrid",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -52,8 +52,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "LINZAntarticaMapTilegrid",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/LINZAntarticaMapTilegrid",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/LINZAntarticaMapTilegrid",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -63,8 +63,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "NZTM2000Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/NZTM2000Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/NZTM2000Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -74,8 +74,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "UPSAntarcticWGS84Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/UPSAntarcticWGS84Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/UPSAntarcticWGS84Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -85,8 +85,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "UPSArcticWGS84Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/UPSArcticWGS84Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/UPSArcticWGS84Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -96,8 +96,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "UTM31WGS84Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/UTM31WGS84Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/UTM31WGS84Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -107,8 +107,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "WGS1984Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/WGS1984Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/WGS1984Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -118,8 +118,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "WebMercatorQuad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/WebMercatorQuad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/WebMercatorQuad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -129,8 +129,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "WorldCRS84Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/WorldCRS84Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/WorldCRS84Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],
@@ -140,8 +140,8 @@ expression: "json_document(\"/tileMatrixSets\").await"
       "id": "WorldMercatorWGS84Quad",
       "links": [
         {
-          "href": "http://HOST/tileMatrixSets/WorldMercatorWGS84Quad",
-          "rel": "http://HOST/def/rel/ogc/1.0/tiling-scheme",
+          "href": "http://SERVER/tileMatrixSets/WorldMercatorWGS84Quad",
+          "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
           "type": "application/json"
         }
       ],

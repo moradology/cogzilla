@@ -1,9 +1,9 @@
 //! Pins the metadata documents each route family returns for local fixtures.
-//! Redacts URL schemes and authorities to mask request origins, absolute fixture
-//! roots to mask checkout and temporary paths, and the package version to avoid
-//! release-only diffs. Rounds fractional numbers, in JSON values and in XML text,
-//! to 10 significant decimal digits to absorb platform-dependent differences in
-//! the last digits.
+//!
+//! Only what differs between runs or machines is replaced; see [`redact_text`]. Namespace
+//! URIs, CRS URIs, `rel` URIs and version strings are constants and stay literal, so a wrong
+//! one shows up in the snapshot.
+//! Fractional numbers are rounded; see [`round_json_floats`] and [`round_text_floats`].
 //! After an intended change, run `INSTA_UPDATE=always cargo test -p cogzilla-server --test doc_snapshots`,
 //! then review the `.snap` diff in git.
 
@@ -16,65 +16,83 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_server::TileEngine;
 use common::{
-    GeoTiffBuilder, TempDir, fixture_str, get, test_engine, write_zarr_v3_array_raw,
+    GeoTiffBuilder, TempDir, fixture_str, get_hdrs, test_engine, write_zarr_v3_array_raw,
     write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
-use hyper::{StatusCode, http::uri::Authority};
+use hyper::StatusCode;
 use serde_json::{Value, json};
 
-fn redact_text(text: &str) -> String {
-    let delimiter =
-        |c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '=' | '&');
-    let mut redacted = String::with_capacity(text.len());
-    for part in text.split_inclusive(delimiter) {
-        let token = part.trim_end_matches(delimiter);
-        let url_suffix = token.split_once("://").and_then(|(scheme, rest)| {
-            if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                || !scheme
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
-            {
-                return None;
-            }
-            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-            rest[..end].parse::<Authority>().ok()?;
-            Some(&rest[end..])
-        });
-        if let Some(suffix) = url_suffix {
-            redacted.push_str("http://HOST");
-            redacted.push_str(suffix);
-        } else if let Some(suffix) = [
-            ("/", "/fixtures/"),
-            ("%2F", "%2Ffixtures%2F"),
-            ("%2f", "%2ffixtures%2f"),
-        ]
-        .into_iter()
-        .find_map(|(root, directory)| {
-            if token.starts_with(root) {
-                token.split_once(directory).map(|(_, suffix)| suffix)
-            } else {
-                None
-            }
-        }) {
-            redacted.push_str("FIXTURES/");
-            redacted.push_str(suffix);
-        } else if token == env!("CARGO_PKG_VERSION") {
-            redacted.push_str("VERSION");
-        } else if token.strip_prefix('v') == Some(env!("CARGO_PKG_VERSION")) {
-            redacted.push_str("vVERSION");
-        } else {
-            redacted.push_str(token);
+/// The `Host` header every request in this file sends. The requests carry no scheme and no
+/// forwarding headers, so the server's own links must start with exactly `http://` + this.
+const SERVER_HOST: &str = "doc-snapshots.test:8080";
+
+/// The directory name every fixture lives under, inside a per-run temporary directory.
+const FIXTURES_DIR: &str = "fixtures";
+
+/// Replaces the two things that differ between runs, and nothing else:
+///
+/// - the server's own origin, matched as the exact string `http://` + [`SERVER_HOST`], becomes
+///   `http://SERVER`. Any other scheme, host or port is left as the server wrote it.
+/// - the absolute path of this run's fixture directory (`fixtures`, when the document was
+///   built from one) becomes `FIXTURES`. The path is matched in three spellings, and the
+///   separator after it is kept, so they stay distinguishable: raw (`FIXTURES/a.tif`),
+///   percent-encoded upper case (`FIXTURES%2Fa.tif`) and lower case (`FIXTURES%2fa.tif`).
+///
+/// Panics if the temporary directory's name or the checkout path still appears afterwards,
+/// which would mean the server spelled a path in a way the list above does not cover.
+fn redact_text(text: &str, fixtures: Option<&str>) -> String {
+    let mut redacted = text.replace(&format!("http://{SERVER_HOST}"), "http://SERVER");
+    if let Some(fixtures) = fixtures {
+        assert!(fixtures.starts_with('/') && fixtures.ends_with(FIXTURES_DIR));
+        for separator in ["/", "%2F", "%2f"] {
+            redacted = redacted.replace(&fixtures.replace('/', separator), "FIXTURES");
         }
-        redacted.push_str(&part[token.len()..]);
+    }
+    for run_specific in ["cogzilla_itest_", env!("CARGO_MANIFEST_DIR")] {
+        assert!(
+            !redacted.contains(run_specific),
+            "{run_specific:?} left in a document after redaction:\n{redacted}"
+        );
     }
     redacted
 }
 
-fn redact_json(value: &mut Value) {
+#[test]
+fn redact_text_replaces_only_the_server_origin_and_the_fixture_directory() {
+    let fixtures = "/tmp/run_1/fixtures";
+    let text = concat!(
+        "http://doc-snapshots.test:8080/cog/tiles?url=/tmp/run_1/fixtures/a.tif ",
+        "http://doc-snapshots.test:8080/cog/tiles?url=%2Ftmp%2Frun_1%2Ffixtures%2Fa.tif ",
+        "https://doc-snapshots.test:8080/x http://doc-snapshots.test/x ",
+        "http://www.opengis.net/wmts/1.0 version=\"1.0.0\"",
+    );
+    assert_eq!(
+        redact_text(text, Some(fixtures)),
+        concat!(
+            "http://SERVER/cog/tiles?url=FIXTURES/a.tif ",
+            "http://SERVER/cog/tiles?url=FIXTURES%2Fa.tif ",
+            "https://doc-snapshots.test:8080/x http://doc-snapshots.test/x ",
+            "http://www.opengis.net/wmts/1.0 version=\"1.0.0\"",
+        )
+    );
+}
+
+fn redact_json(value: &mut Value, fixtures: Option<&str>) {
     match value {
-        Value::String(text) => *text = redact_text(text),
-        Value::Array(values) => values.iter_mut().for_each(redact_json),
-        Value::Object(fields) => fields.values_mut().for_each(redact_json),
+        Value::String(text) => *text = redact_text(text, fixtures),
+        Value::Array(values) => values.iter_mut().for_each(|v| redact_json(v, fixtures)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| redact_json(v, fixtures)),
+        _ => {}
+    }
+}
+
+/// Rounds every finite JSON number with a fractional part to 10 significant decimal digits.
+/// Computed values (statistics, reprojected bounds) differ in their last digits between
+/// macOS and Linux. Integers and whole-valued floats are left alone.
+fn round_json_floats(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(round_json_floats),
+        Value::Object(fields) => fields.values_mut().for_each(round_json_floats),
         Value::Number(n) if n.is_f64() => {
             let x = n.as_f64().expect("JSON floating-point number");
             if x.is_finite() && x.fract() != 0.0 {
@@ -87,7 +105,7 @@ fn redact_json(value: &mut Value) {
 }
 
 async fn document(engine: &Arc<TileEngine>, uri: &str) -> Bytes {
-    let response = get(engine, uri).await;
+    let response = get_hdrs(engine, uri, &[("host", SERVER_HOST)]).await;
     assert_eq!(
         response.status,
         StatusCode::OK,
@@ -97,19 +115,32 @@ async fn document(engine: &Arc<TileEngine>, uri: &str) -> Bytes {
     response.body
 }
 
-async fn json_document(uri: &str) -> Value {
-    json_document_with_engine(&test_engine(), uri).await
+/// The fixture directory of a fixture's temporary directory, as [`redact_text`] takes it.
+fn fixtures_of(temp: &TempDir) -> String {
+    temp.join(FIXTURES_DIR).to_string_lossy().into_owned()
 }
 
-async fn json_document_with_engine(engine: &Arc<TileEngine>, uri: &str) -> Value {
+async fn json_document(temp: Option<&TempDir>, uri: &str) -> Value {
+    json_document_with_engine(&test_engine(), temp, uri).await
+}
+
+async fn json_document_with_engine(
+    engine: &Arc<TileEngine>,
+    temp: Option<&TempDir>,
+    uri: &str,
+) -> Value {
     let mut value =
         serde_json::from_slice(&document(engine, uri).await).expect("valid JSON response");
-    redact_json(&mut value);
+    redact_json(&mut value, temp.map(fixtures_of).as_deref());
+    round_json_floats(&mut value);
     value
 }
 
-/// Rounds every fractional decimal number that stands alone between XML
-/// delimiters, the same way `redact_json` rounds JSON numbers.
+/// Rounds, to 10 significant decimal digits, every token of XML text that stands alone
+/// between whitespace, quotes, `<`, `>` or `=`, consists only of digits, `.`, `-`, `+`, `e`
+/// and `E`, contains a `.`, and parses to a finite number with a fractional part. That
+/// covers bounding-box corners, whose last digits differ between macOS and Linux. Tokens
+/// such as `1.0.0`, `2.0`, `559082264` or `EPSG:3857` are left alone.
 fn round_text_floats(text: &str) -> String {
     let delimiter = |c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '=');
     let mut rounded = String::with_capacity(text.len());
@@ -131,10 +162,10 @@ fn round_text_floats(text: &str) -> String {
     rounded
 }
 
-async fn xml_document(uri: &str) -> String {
+async fn xml_document(temp: &TempDir, uri: &str) -> String {
     let body = document(&test_engine(), uri).await;
     let text = std::str::from_utf8(&body).expect("UTF-8 XML response");
-    round_text_floats(&redact_text(text))
+    round_text_floats(&redact_text(text, Some(&fixtures_of(temp))))
 }
 
 #[test]
@@ -153,7 +184,7 @@ fn round_text_floats_rounds_only_standalone_fractions() {
 
 fn temp_fixtures() -> (TempDir, PathBuf) {
     let temp = TempDir::new("doc_snapshots");
-    let fixtures = temp.join("fixtures");
+    let fixtures = temp.join(FIXTURES_DIR);
     fs::create_dir(&fixtures).unwrap();
     (temp, fixtures)
 }
@@ -480,199 +511,374 @@ fn zarr_twin_fixture() -> (TempDir, String) {
 
 #[tokio::test]
 async fn snap_cog_info() {
-    let (_temp, url) = cog_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/cog/info?url={url}")).await);
+    let (temp, url) = cog_fixture();
+    insta::assert_json_snapshot!(json_document(Some(&temp), &format!("/cog/info?url={url}")).await);
 }
 
 #[tokio::test]
 async fn snap_cog_info_geojson() {
-    let (_temp, url) = cog_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/cog/info.geojson?url={url}")).await);
+    let (temp, url) = cog_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/cog/info.geojson?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_cog_bounds() {
-    let (_temp, url) = cog_fixture();
+    let (temp, url) = cog_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/cog/bounds?url={url}&crs=epsg:3857")).await
+        json_document(Some(&temp), &format!("/cog/bounds?url={url}&crs=epsg:3857")).await
     );
 }
 
 #[tokio::test]
 async fn snap_cog_statistics() {
-    let (_temp, url) = cog_fixture();
+    let (temp, url) = cog_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/cog/statistics?url={url}&max_size=512")).await
+        json_document(
+            Some(&temp),
+            &format!("/cog/statistics?url={url}&max_size=512")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_cog_tilejson() {
-    let (_temp, url) = cog_fixture();
+    let (temp, url) = cog_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/cog/WebMercatorQuad/tilejson.json?url={url}")).await
+        json_document(
+            Some(&temp),
+            &format!("/cog/WebMercatorQuad/tilejson.json?url={url}")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_cog_wmts_capabilities() {
-    let (_temp, url) = cog_fixture();
+    let (temp, url) = cog_fixture();
     insta::assert_snapshot!(
-        xml_document(&format!(
-            "/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}&tile_scale=1"
-        ))
+        xml_document(
+            &temp,
+            &format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}&tile_scale=1")
+        )
         .await
     );
 }
 
 #[tokio::test]
 async fn snap_stac_info() {
-    let (_temp, url) = stac_fixture();
+    let (temp, url) = stac_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/stac/info?url={url}&assets=temp_zarr")).await
+        json_document(
+            Some(&temp),
+            &format!("/stac/info?url={url}&assets=temp_zarr")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_stac_info_geojson() {
-    let (_temp, url) = stac_fixture();
+    let (temp, url) = stac_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/stac/info.geojson?url={url}&assets=temp_zarr")).await
+        json_document(
+            Some(&temp),
+            &format!("/stac/info.geojson?url={url}&assets=temp_zarr")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_stac_bounds() {
-    let (_temp, url) = stac_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/stac/bounds?url={url}")).await);
+    let (temp, url) = stac_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/stac/bounds?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_stac_statistics() {
-    let (_temp, url) = stac_fixture();
+    let (temp, url) = stac_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/stac/statistics?url={url}&assets=temp_zarr")).await
+        json_document(
+            Some(&temp),
+            &format!("/stac/statistics?url={url}&assets=temp_zarr")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_stac_tilejson() {
-    let (_temp, url) = stac_fixture();
+    let (temp, url) = stac_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/stac/tilejson.json?url={url}&assets=temp_zarr")).await
+        json_document(
+            Some(&temp),
+            &format!("/stac/tilejson.json?url={url}&assets=temp_zarr")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_stac_wmts_capabilities() {
-    let (_temp, url) = stac_fixture();
+    let (temp, url) = stac_fixture();
     insta::assert_snapshot!(
-        xml_document(&format!(
-            "/stac/WMTSCapabilities.xml?url={url}&assets=temp_zarr"
-        ))
+        xml_document(
+            &temp,
+            &format!("/stac/WMTSCapabilities.xml?url={url}&assets=temp_zarr")
+        )
         .await
     );
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_info() {
-    let (_temp, url) = mosaicjson_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/mosaicjson/info?url={url}")).await);
+    let (temp, url) = mosaicjson_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/mosaicjson/info?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_info_geojson() {
-    let (_temp, url) = mosaicjson_fixture();
+    let (temp, url) = mosaicjson_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/mosaicjson/info.geojson?url={url}")).await
+        json_document(Some(&temp), &format!("/mosaicjson/info.geojson?url={url}")).await
     );
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_bounds() {
-    let (_temp, url) = mosaicjson_bounds_fixture();
+    let (temp, url) = mosaicjson_bounds_fixture();
     insta::assert_json_snapshot!(
-        json_document(&quoted_fixture_uri("/mosaicjson/bounds", &url)).await
+        json_document(Some(&temp), &quoted_fixture_uri("/mosaicjson/bounds", &url)).await
     );
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_statistics() {
-    let (_temp, url) = mosaicjson_fixture();
+    let (temp, url) = mosaicjson_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/mosaicjson/statistics?url={url}&max_size=128")).await
+        json_document(
+            Some(&temp),
+            &format!("/mosaicjson/statistics?url={url}&max_size=128")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_tilejson() {
-    let (_temp, url) = satellite_mosaic_fixture();
+    let (temp, url) = satellite_mosaic_fixture();
     let uri = quoted_fixture_uri("/mosaicjson/WebMercatorQuad/tilejson.json", &url);
-    insta::assert_json_snapshot!(json_document(&uri).await);
+    insta::assert_json_snapshot!(json_document(Some(&temp), &uri).await);
 }
 
 #[tokio::test]
 async fn snap_mosaicjson_wmts_capabilities() {
-    let (_temp, url) = satellite_mosaic_fixture();
+    let (temp, url) = satellite_mosaic_fixture();
     let uri = quoted_fixture_uri("/mosaicjson/WebMercatorQuad/WMTSCapabilities.xml", &url);
-    insta::assert_snapshot!(xml_document(&uri).await);
+    insta::assert_snapshot!(xml_document(&temp, &uri).await);
 }
 
 #[tokio::test]
 async fn snap_mosaic_bounds() {
-    let (_temp, path) = named_mosaic_fixture();
+    let (temp, path) = named_mosaic_fixture();
     let engine = test_engine();
     engine.register_catalog(
         "demo",
         cogzilla_server::load_catalog_json_file(&path).unwrap(),
     );
-    insta::assert_json_snapshot!(json_document_with_engine(&engine, "/mosaic/demo/bounds").await);
+    insta::assert_json_snapshot!(
+        json_document_with_engine(&engine, Some(&temp), "/mosaic/demo/bounds").await
+    );
 }
 
 #[tokio::test]
 async fn snap_zarr_info() {
-    let (_temp, url) = zarr_metadata_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/zarr/info?url={url}")).await);
+    let (temp, url) = zarr_metadata_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/zarr/info?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_zarr_info_geojson() {
-    let (_temp, url) = zarr_metadata_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/zarr/info.geojson?url={url}")).await);
+    let (temp, url) = zarr_metadata_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/zarr/info.geojson?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_zarr_bounds() {
-    let (_temp, url) = zarr_metadata_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/zarr/bounds?url={url}")).await);
+    let (temp, url) = zarr_metadata_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/zarr/bounds?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_zarr_statistics() {
-    let (_temp, url) = zarr_twin_fixture();
-    insta::assert_json_snapshot!(json_document(&format!("/zarr/statistics?url={url}")).await);
+    let (temp, url) = zarr_twin_fixture();
+    insta::assert_json_snapshot!(
+        json_document(Some(&temp), &format!("/zarr/statistics?url={url}")).await
+    );
 }
 
 #[tokio::test]
 async fn snap_zarr_tilejson() {
-    let (_temp, url) = zarr_twin_fixture();
+    let (temp, url) = zarr_twin_fixture();
     insta::assert_json_snapshot!(
-        json_document(&format!("/zarr/WebMercatorQuad/tilejson.json?url={url}")).await
+        json_document(
+            Some(&temp),
+            &format!("/zarr/WebMercatorQuad/tilejson.json?url={url}")
+        )
+        .await
     );
 }
 
 #[tokio::test]
 async fn snap_zarr_wmts_capabilities() {
-    let (_temp, url) = zarr_twin_fixture();
+    let (temp, url) = zarr_twin_fixture();
     insta::assert_snapshot!(
-        xml_document(&format!(
-            "/zarr/WebMercatorQuad/WMTSCapabilities.xml?url={url}"
-        ))
+        xml_document(
+            &temp,
+            &format!("/zarr/WebMercatorQuad/WMTSCapabilities.xml?url={url}")
+        )
         .await
     );
 }
 
 #[tokio::test]
 async fn snap_root_tile_matrix_sets() {
-    insta::assert_json_snapshot!(json_document("/tileMatrixSets").await);
+    insta::assert_json_snapshot!(json_document(None, "/tileMatrixSets").await);
+}
+
+#[tokio::test]
+async fn snap_cog_wms_capabilities_1_3_0() {
+    let (temp, url) = cog_fixture();
+    insta::assert_snapshot!(
+        xml_document(
+            &temp,
+            &format!("/cog/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities&url={url}")
+        )
+        .await
+    );
+}
+
+/// Whether an OpenAPI path belongs to the pgSTAC route families, which the server documents
+/// only when built with the `pgstac` feature.
+fn is_pgstac_path(path: &str) -> bool {
+    path.starts_with("/searches") || path.starts_with("/collections")
+}
+
+/// `/openapi.json` with `info.version` replaced by `VERSION` after checking that it is this
+/// workspace's version: that field is the one place a document carries the crate version.
+async fn openapi_document() -> Value {
+    let mut spec = json_document(None, "/openapi.json").await;
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    spec["info"]["version"] = json!("VERSION");
+    spec
+}
+
+/// A reduced form of the OpenAPI document. Pretty-printed in full it is about 54,000 lines,
+/// nearly all of them the same few hundred parameters repeated under 199 operations. Kept:
+///
+/// - `openapi`, `info` and `components` in full;
+/// - per operation: tags, summary, the request body in full, the parameter names in order
+///   (`{name}` for a path parameter, a trailing `*` when required) and the response codes
+///   with their content types;
+/// - every distinct parameter object and every distinct (code, response object) pair, once.
+///
+/// Not pinned: which of two same-named parameters with different descriptions or schemas
+/// an operation uses, and which operation a response description or schema belongs to.
+fn openapi_digest(spec: &Value, keep_path: impl Fn(&str) -> bool) -> Value {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut operations = BTreeMap::new();
+    let mut parameters = BTreeSet::new();
+    let mut responses = BTreeSet::new();
+    for (path, item) in spec["paths"].as_object().expect("paths object") {
+        if !keep_path(path) {
+            continue;
+        }
+        for (method, operation) in item.as_object().expect("path item object") {
+            let mut operation = operation.as_object().expect("operation object").clone();
+            let names: Vec<String> = match operation.remove("parameters") {
+                Some(Value::Array(list)) => list
+                    .iter()
+                    .map(|parameter| {
+                        parameters.insert(parameter.to_string());
+                        let name = parameter["name"].as_str().expect("parameter name");
+                        let name = match parameter["in"].as_str() {
+                            Some("query") => name.to_string(),
+                            Some("path") => format!("{{{name}}}"),
+                            other => panic!("{method} {path}: parameter {name} in {other:?}"),
+                        };
+                        let required = parameter["required"] == json!(true);
+                        format!("{name}{}", if required { "*" } else { "" })
+                    })
+                    .collect(),
+                other => panic!("{method} {path}: parameters {other:?}"),
+            };
+            let codes: Vec<String> = match operation.remove("responses") {
+                Some(Value::Object(by_code)) => by_code
+                    .iter()
+                    .map(|(code, response)| {
+                        responses.insert(format!("{code} {response}"));
+                        match response["content"].as_object() {
+                            Some(content) => {
+                                let types: Vec<&str> = content.keys().map(String::as_str).collect();
+                                format!("{code} {}", types.join(","))
+                            }
+                            None => code.clone(),
+                        }
+                    })
+                    .collect(),
+                other => panic!("{method} {path}: responses {other:?}"),
+            };
+            operation.insert("parameters".into(), json!(names.join(" ")));
+            operation.insert("responses".into(), json!(codes.join(" | ")));
+            operations.insert(
+                format!("{} {path}", method.to_uppercase()),
+                Value::Object(operation),
+            );
+        }
+    }
+    let mut digest = spec.as_object().expect("OpenAPI object").clone();
+    digest.remove("paths");
+    digest.insert("operations".into(), json!(operations));
+    digest.insert("distinct_parameters".into(), json!(parameters));
+    digest.insert("distinct_responses".into(), json!(responses));
+    Value::Object(digest)
+}
+
+// The document without the pgSTAC paths, which is the same in every feature set CI tests.
+#[tokio::test]
+async fn snap_openapi() {
+    let spec = openapi_document().await;
+    #[cfg(not(feature = "pgstac"))]
+    assert!(
+        !spec["paths"]
+            .as_object()
+            .expect("paths object")
+            .keys()
+            .any(|path| is_pgstac_path(path))
+    );
+    insta::assert_json_snapshot!(openapi_digest(&spec, |path| !is_pgstac_path(path)));
+}
+
+// The pgSTAC paths are few and short, so they are kept in full.
+#[cfg(feature = "pgstac")]
+#[tokio::test]
+async fn snap_openapi_pgstac_paths() {
+    let mut spec = openapi_document().await;
+    let paths = spec["paths"].as_object_mut().expect("paths object");
+    paths.retain(|path, _| is_pgstac_path(path));
+    assert!(!paths.is_empty());
+    insta::assert_json_snapshot!(spec["paths"]);
 }

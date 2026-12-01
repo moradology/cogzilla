@@ -1,14 +1,14 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: xml_document(&uri).await
+expression: "xml_document(&temp, &uri).await"
 ---
 <?xml version="1.0" encoding="UTF-8"?>
-<Capabilities xmlns="http://HOST/wmts/1.0"
-    xmlns:ows="http://HOST/ows/1.1"
-    xmlns:xlink="http://HOST/1999/xlink"
-    xmlns:xsi="http://HOST/2001/XMLSchema-instance"
-    xmlns:gml="http://HOST/gml"
-    xsi:schemaLocation="http://HOST/wmts/1.0 http://HOST/wmts/1.0/wmtsGetCapabilities_response.xsd"
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0"
+    xmlns:ows="http://www.opengis.net/ows/1.1"
+    xmlns:xlink="http://www.w3.org/1999/xlink"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:gml="http://www.opengis.net/gml"
+    xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd"
     version="1.0.0">
     <ows:ServiceIdentification>
         <ows:Title>MosaicJSON</ows:Title>
@@ -19,7 +19,7 @@ expression: xml_document(&uri).await
         <ows:Operation name="GetCapabilities">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/mosaicjson/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/satellite_mosaic.json">
+                    <ows:Get xlink:href="http://SERVER/mosaicjson/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES%2Fsatellite_mosaic.json">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -32,7 +32,7 @@ expression: xml_document(&uri).await
         <ows:Operation name="GetTile">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/mosaicjson/tiles/WebMercatorQuad">
+                    <ows:Get xlink:href="http://SERVER/mosaicjson/tiles/WebMercatorQuad">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -95,12 +95,12 @@ expression: xml_document(&uri).await
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/mosaicjson/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/satellite_mosaic.json"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/mosaicjson/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES%2Fsatellite_mosaic.json"/>
         </Layer>
         <TileMatrixSet>
             <ows:Title>WebMercatorQuad</ows:Title>
             <ows:Identifier>WebMercatorQuad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3857</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>10</ows:Identifier>
                 <ScaleDenominator>545978.7735</ScaleDenominator>
@@ -148,5 +148,5 @@ expression: xml_document(&uri).await
             </TileMatrix>
         </TileMatrixSet>
     </Contents>
-    <ServiceMetadataURL xlink:href="http://HOST/mosaicjson/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/satellite_mosaic.json"/>
+    <ServiceMetadataURL xlink:href="http://SERVER/mosaicjson/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES%2Fsatellite_mosaic.json"/>
 </Capabilities>

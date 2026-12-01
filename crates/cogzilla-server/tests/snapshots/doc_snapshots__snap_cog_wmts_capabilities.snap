@@ -1,14 +1,14 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}&tile_scale=1\")).await"
+expression: "xml_document(&temp,\n&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}&tile_scale=1\")).await"
 ---
 <?xml version="1.0" encoding="UTF-8"?>
-<Capabilities xmlns="http://HOST/wmts/1.0"
-    xmlns:ows="http://HOST/ows/1.1"
-    xmlns:xlink="http://HOST/1999/xlink"
-    xmlns:xsi="http://HOST/2001/XMLSchema-instance"
-    xmlns:gml="http://HOST/gml"
-    xsi:schemaLocation="http://HOST/wmts/1.0 http://HOST/wmts/1.0/wmtsGetCapabilities_response.xsd"
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0"
+    xmlns:ows="http://www.opengis.net/ows/1.1"
+    xmlns:xlink="http://www.w3.org/1999/xlink"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:gml="http://www.opengis.net/gml"
+    xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd"
     version="1.0.0">
     <ows:ServiceIdentification>
         <ows:Title>Cloud Optimized GeoTIFF</ows:Title>
@@ -19,7 +19,7 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
         <ows:Operation name="GetCapabilities">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1">
+                    <ows:Get xlink:href="http://SERVER/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -32,7 +32,7 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
         <ows:Operation name="GetTile">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/cog/tiles/WebMercatorQuad">
+                    <ows:Get xlink:href="http://SERVER/cog/tiles/WebMercatorQuad">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -88,12 +88,12 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/synth_sat_utm10n_rgb.tif"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/synth_sat_utm10n_rgb.tif"/>
         </Layer>
         <TileMatrixSet>
             <ows:Title>WebMercatorQuad</ows:Title>
             <ows:Identifier>WebMercatorQuad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3857</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>9</ows:Identifier>
                 <ScaleDenominator>1091957.547</ScaleDenominator>
@@ -132,5 +132,5 @@ expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?u
             </TileMatrix>
         </TileMatrixSet>
     </Contents>
-    <ServiceMetadataURL xlink:href="http://HOST/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1"/>
+    <ServiceMetadataURL xlink:href="http://SERVER/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1"/>
 </Capabilities>

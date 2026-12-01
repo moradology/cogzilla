@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/cog/info?url={url}\")).await"
+expression: "json_document(Some(&temp), &format!(\"/cog/info?url={url}\")).await"
 ---
 {
   "band_descriptions": [
@@ -43,7 +43,7 @@ expression: "json_document(&format!(\"/cog/info?url={url}\")).await"
     "blue"
   ],
   "count": 3,
-  "crs": "http://HOST/def/crs/EPSG/0/32610",
+  "crs": "http://www.opengis.net/def/crs/EPSG/0/32610",
   "driver": "GTiff",
   "dtype": "float32",
   "height": 2048,

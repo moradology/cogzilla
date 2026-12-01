@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/stac/tilejson.json?url={url}&assets=temp_zarr\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/stac/tilejson.json?url={url}&assets=temp_zarr\")).await"
 ---
 {
   "bounds": [
@@ -20,7 +20,7 @@ expression: "json_document(&format!(\"/stac/tilejson.json?url={url}&assets=temp_
   "scheme": "xyz",
   "tilejson": "3.0.0",
   "tiles": [
-    "http://HOST/stac/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/item.json&assets=temp_zarr"
+    "http://SERVER/stac/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/item.json&assets=temp_zarr"
   ],
   "version": "1.0.0"
 }
