@@ -338,6 +338,117 @@ where
         .bytes)
 }
 
+/// Execute a conditional whole-object HTTP GET (`If-None-Match` / `If-Modified-Since`) through
+/// the shared retry, AIMD concurrency limiter, `IoMetrics`, and streaming byte-cap pipeline.
+///
+/// Returns `Ok(None)` on `304 Not Modified`, or `Ok(Some(RangeResponse))` on `200 OK` carrying
+/// the object bytes and any `ETag` / `Last-Modified` validators returned by the origin.
+pub(crate) async fn execute_conditional_get_with_retry<F>(
+    mut build_req: F,
+    max_bytes: usize,
+    max_retries: u32,
+    limiter: &AimdLimiter,
+    metrics: &IoMetrics,
+) -> Result<Option<RangeResponse>, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    for attempt in 0..=max_retries {
+        let permit = limiter.acquire().await;
+        let (req, redacted_url) = build_req()?;
+        metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if is_retryable_transport_error(&e) {
+                    permit.on_throttle();
+                    if attempt < max_retries {
+                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                        continue;
+                    }
+                }
+                return Err(io_error_from_reqwest(e));
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 304 {
+            permit.on_success();
+            return Ok(None);
+        }
+
+        if is_retryable_status(status) {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            permit.on_throttle();
+            if attempt < max_retries {
+                tokio::time::sleep(retry_backoff_duration(attempt, retry_after)).await;
+                continue;
+            }
+            return Err(IoError::HttpStatus {
+                status,
+                url: redacted_url,
+            });
+        }
+
+        if status != 200 {
+            return Err(IoError::HttpStatus {
+                status,
+                url: redacted_url,
+            });
+        }
+
+        let resp_etag = resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let resp_lm = resp
+            .headers()
+            .get("last-modified")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        match read_response_capped(resp, max_bytes).await {
+            Ok(data) => {
+                permit.on_success();
+                metrics
+                    .remote_bytes_fetched
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                let total_size = Some(data.len() as u64);
+                return Ok(Some(RangeResponse {
+                    bytes: data,
+                    etag: resp_etag,
+                    last_modified: resp_lm,
+                    total_size,
+                }));
+            }
+            Err(IoError::Http(e)) => {
+                if is_retryable_transport_error(&e) {
+                    permit.on_throttle();
+                    if attempt < max_retries {
+                        tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                        continue;
+                    }
+                }
+                return Err(io_error_from_reqwest(e));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(IoError::HttpStatus {
+        status: 503,
+        url: String::new(),
+    })
+}
+
 /// Execute a 1-byte conditional revalidation GET (`Range: bytes=0-0` + `If-None-Match` or
 /// `If-Modified-Since`) through the shared retry, AIMD limiter, and `IoMetrics` pipeline.
 ///

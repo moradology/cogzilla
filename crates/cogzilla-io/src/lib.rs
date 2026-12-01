@@ -158,7 +158,7 @@ pub use limiter::{AimdLimiter, AimdPermit};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub use store::{CogStore, CogStoreBuilder};
+pub use store::{CogStore, CogStoreBuilder, ConditionalBytes};
 pub use store::{
     CoarseBlockSample, OpenedCog, fetch_cog_blocks_with_store, ifd_has_alpha_or_mask,
     open_cog_with_store, pick_strided_coords,

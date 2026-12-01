@@ -64,6 +64,21 @@ pub enum BootError {
     },
 }
 
+fn is_startup_geoparquet_source(path: &str) -> bool {
+    if cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_catalog_uri(path) {
+        return true;
+    }
+    if cogzilla_tiler::deps::io::is_remote_uri(path) {
+        return false;
+    }
+    let local = match cogzilla_tiler::deps::io::strip_file_uri_prefix(path) {
+        Ok(Some(p)) => p,
+        Ok(None) => path,
+        Err(()) => return false,
+    };
+    std::path::Path::new(local).is_dir()
+}
+
 /// Boot a [`TileEngine`] from `boot_cfg` (or [`Config::global()`] when `None`), attach pgSTAC
 /// from environment variables, and register any `name=path` mosaic catalogs (JSON or
 /// STAC-GeoParquet) from `mosaic_overrides` when non-empty, or `COGZILLA_MOSAIC` otherwise.
@@ -108,17 +123,17 @@ pub async fn boot_engine(
             tracing::warn!(spec = %spec, "ignoring invalid mosaic spec");
             continue;
         };
-        if cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_path(path) {
-            match cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog::open(
-                std::sync::Arc::clone(&engine.store),
-                path,
-                cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
-            )
-            .await
+        if is_startup_geoparquet_source(path) {
+            match engine
+                .open_and_register_startup_geoparquet_catalog(
+                    name,
+                    path.to_string(),
+                    cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
+                )
+                .await
             {
                 Ok(cat) => {
                     let scenes = cat.len();
-                    engine.register_catalog(name, cat);
                     tracing::info!(mosaic = name, scenes, "registered STAC-GeoParquet mosaic catalog");
                 }
                 Err(e) if strict => {
@@ -133,10 +148,12 @@ pub async fn boot_engine(
                 }
             }
         } else {
-            match load_catalog_json_file(path) {
+            match engine
+                .register_startup_json_catalog(name, path.to_string())
+                .await
+            {
                 Ok(cat) => {
                     let scenes = cat.len();
-                    engine.register_catalog(name, cat);
                     tracing::info!(mosaic = name, scenes, "registered spatial mosaic catalog");
                 }
                 Err(e) if strict => {

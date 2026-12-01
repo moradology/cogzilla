@@ -213,13 +213,91 @@ impl<V> EvictTarget for BoundedDocCache<V> {
     }
 }
 
-/// Local file stamp for in-place MosaicJSON revalidation.
+/// Local file stamp for in-place MosaicJSON and startup catalog revalidation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalFileStamp {
     pub modified: Option<SystemTime>,
     pub len: u64,
     #[cfg(unix)]
     pub ino: u64,
+}
+
+/// Stat a local filesystem path or `file://` URI, returning `None` for remote URIs or missing files.
+pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
+    if cogzilla_tiler::deps::io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_tiler::deps::io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+const MAX_NAMED_JSON_CATALOG_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+enum JsonCatalogValidator {
+    Local(LocalFileStamp),
+    Remote {
+        fetched_at: Instant,
+        validator: Option<cogzilla_tiler::deps::io::RemoteValidator>,
+    },
+}
+
+struct JsonCatalogCacheEntry {
+    catalog: Arc<dyn SceneCatalog>,
+    validator: JsonCatalogValidator,
+    cache_epoch: u64,
+}
+
+#[derive(Clone)]
+enum NamedCatalogSource {
+    Geoparquet {
+        url: String,
+        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+    },
+    Json {
+        uri: String,
+        cached: Arc<tokio::sync::RwLock<JsonCatalogCacheEntry>>,
+    },
+}
+
+fn parse_json_catalog_bytes(
+    bytes: &[u8],
+    uri: &str,
+) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+    let decoded_buf: Vec<u8>;
+    let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        decoded_buf =
+            cogzilla_tiler::deps::codec::decompress_gzip_limited(bytes, MAX_NAMED_JSON_CATALOG_BYTES)?;
+        &decoded_buf
+    } else {
+        bytes
+    };
+    let raw = std::str::from_utf8(json_bytes).map_err(|e| {
+        cogzilla_tiler::deps::catalog::CatalogError::InvalidJson(format!(
+            "catalog {uri} is not valid UTF-8: {e}"
+        ))
+    })?;
+    cogzilla_tiler::deps::catalog::load_catalog_json_str_for_uri(raw, uri)
+}
+
+fn catalog_err_to_engine(err: cogzilla_tiler::deps::catalog::CatalogError) -> EngineError {
+    match err {
+        cogzilla_tiler::deps::catalog::CatalogError::Io(io) => EngineError::Io(io),
+        cogzilla_tiler::deps::catalog::CatalogError::NotFound(m) => EngineError::NotFound(m),
+        other => EngineError::BadRequest(other.to_string()),
+    }
 }
 
 /// Freshness validator stored alongside a cached [`MosaicJsonCatalog`].
@@ -274,11 +352,8 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
-    geoparquet_catalog_sources: DashMap<
-        String,
-        (String, cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions),
-        ahash::RandomState,
-    >,
+    catalog_sources: DashMap<String, NamedCatalogSource, ahash::RandomState>,
+    json_catalog_cache_epoch: AtomicU64,
     startup_mosaics: DashSet<String, ahash::RandomState>,
     dynamic_catalog_bytes: DashMap<String, u64, ahash::RandomState>,
     dynamic_catalog_total_bytes: AtomicU64,
@@ -355,7 +430,8 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
-            geoparquet_catalog_sources: DashMap::with_hasher(ahash::RandomState::new()),
+            catalog_sources: DashMap::with_hasher(ahash::RandomState::new()),
+            json_catalog_cache_epoch: AtomicU64::new(0),
             startup_mosaics: DashSet::with_hasher(ahash::RandomState::new()),
             dynamic_catalog_bytes: DashMap::with_hasher(ahash::RandomState::new()),
             dynamic_catalog_total_bytes: AtomicU64::new(0),
@@ -586,6 +662,7 @@ impl TileEngine {
         self.stac_cache.clear();
         self.mosaicjson_cache.clear();
         self.geoparquet_cache.clear();
+        self.json_catalog_cache_epoch.fetch_add(1, Ordering::AcqRel);
         self.tiler.catalog_caches.clear();
         cogzilla_tiler::clear_zarr_caches(&self.tiler);
         cogzilla_tiler::pmtiles::clear_pmtiles_cache(&self.tiler.pmtiles);
@@ -600,17 +677,103 @@ impl TileEngine {
     /// Catalogs registered through this method (including `--mosaic` / `COGZILLA_MOSAIC` at boot)
     /// are protected from HTTP overwrite/deletion unless `allow_overwrite_startup_mosaics` is enabled.
     pub fn register_catalog(&self, name: impl Into<String>, catalog: Arc<dyn SceneCatalog>) {
+        self.register_startup_catalog_inner(name.into(), catalog, None);
+    }
+
+    /// Open a GeoParquet spatial catalog (single file, partitioned directory, or Iceberg manifest),
+    /// seed [`Self::geoparquet_cache`] with its freshness validator, and register it as a protected
+    /// startup catalog whose backing source is revalidated on subsequent `/mosaic/{name}/*` requests.
+    pub async fn open_and_register_startup_geoparquet_catalog(
+        &self,
+        name: impl Into<String>,
+        url: String,
+        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+        let cat = cogzilla_tiler::mosaic::catalog_ops::open_and_cache_geoparquet_catalog(
+            &self.geoparquet_cache,
+            &self.store,
+            &url,
+            opts.clone(),
+        )
+        .await? as Arc<dyn SceneCatalog>;
+        self.register_startup_catalog_inner(
+            name.into(),
+            Arc::clone(&cat),
+            Some(NamedCatalogSource::Geoparquet { url, opts }),
+        );
+        Ok(cat)
+    }
+
+    /// Load a JSON / STAC / MosaicJSON catalog from a local path or remote URI and register it as
+    /// a protected startup catalog whose backing source is revalidated on subsequent
+    /// `/mosaic/{name}/*` requests (local `stat` check immediately; remote TTL + conditional
+    /// `If-None-Match` / `If-Modified-Since`).
+    pub async fn register_startup_json_catalog(
+        &self,
+        name: impl Into<String>,
+        uri: String,
+    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+        let pre_stamp = local_file_stamp(&uri);
+        let cache_epoch = self.json_catalog_cache_epoch.load(Ordering::Acquire);
+        let fetched = self
+            .store
+            .fetch_uri_bytes_conditional(&uri, MAX_NAMED_JSON_CATALOG_BYTES, None)
+            .await?;
+        let (bytes, remote_validator) = match fetched {
+            cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
+                (bytes, validator)
+            }
+            cogzilla_tiler::deps::io::ConditionalBytes::NotModified => {
+                unreachable!("unconditional fetch cannot return 304 Not Modified")
+            }
+        };
+        let cat = parse_json_catalog_bytes(&bytes, &uri)?;
+        let validator = match pre_stamp {
+            Some(stamp) => JsonCatalogValidator::Local(stamp),
+            None => JsonCatalogValidator::Remote {
+                fetched_at: Instant::now(),
+                validator: remote_validator,
+            },
+        };
+        let entry = JsonCatalogCacheEntry {
+            catalog: Arc::clone(&cat),
+            validator,
+            cache_epoch,
+        };
+        self.register_startup_catalog_inner(
+            name.into(),
+            Arc::clone(&cat),
+            Some(NamedCatalogSource::Json {
+                uri,
+                cached: Arc::new(tokio::sync::RwLock::new(entry)),
+            }),
+        );
+        Ok(cat)
+    }
+
+    fn register_startup_catalog_inner(
+        &self,
+        name: String,
+        catalog: Arc<dyn SceneCatalog>,
+        source: Option<NamedCatalogSource>,
+    ) {
         let _guard = self
             .catalog_registry_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = name.into();
         if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(&name) {
             self.dynamic_catalog_total_bytes
                 .fetch_sub(old_bytes, Ordering::AcqRel);
         }
         self.startup_mosaics.insert(name.clone());
-        self.geoparquet_catalog_sources.remove(&name);
+        match source {
+            Some(src) => {
+                self.catalog_sources.insert(name.clone(), src);
+            }
+            None => {
+                self.catalog_sources.remove(&name);
+            }
+        }
         self.catalogs.insert(name, catalog);
     }
 
@@ -684,11 +847,12 @@ impl TileEngine {
         }
         let replaced = self.catalogs.insert(name.clone(), catalog).is_some();
         match geoparquet_source {
-            Some(src) => {
-                self.geoparquet_catalog_sources.insert(name.clone(), src);
+            Some((url, opts)) => {
+                self.catalog_sources
+                    .insert(name.clone(), NamedCatalogSource::Geoparquet { url, opts });
             }
             None => {
-                self.geoparquet_catalog_sources.remove(&name);
+                self.catalog_sources.remove(&name);
             }
         }
         self.dynamic_catalog_bytes.insert(name, requested_bytes);
@@ -713,7 +877,7 @@ impl TileEngine {
         let removed = self.catalogs.remove(name).is_some();
         if removed {
             self.startup_mosaics.remove(name);
-            self.geoparquet_catalog_sources.remove(name);
+            self.catalog_sources.remove(name);
             if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(name) {
                 self.dynamic_catalog_total_bytes
                     .fetch_sub(old_bytes, Ordering::AcqRel);
@@ -726,28 +890,111 @@ impl TileEngine {
         self.catalogs.get(name).map(|v| v.clone())
     }
 
-    /// Resolve a registered catalog by name, revalidating dynamically registered GeoParquet
-    /// catalogs through [`Self::geoparquet_cache`] so partition updates and `POST /admin/clear-cache`
-    /// take effect immediately.
+    /// Resolve a registered catalog by name, revalidating source-backed GeoParquet and JSON
+    /// catalogs (including `--mosaic` / `COGZILLA_MOSAIC` startup catalogs and dynamically
+    /// registered `geoparquet_url` catalogs) so file replacements, partition updates, remote TTL
+    /// expiry, and `POST /admin/clear-cache` take effect cleanly.
     pub async fn resolve_catalog(
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn SceneCatalog>>, EngineError> {
-        let gp_source = self
-            .geoparquet_catalog_sources
-            .get(name)
-            .map(|v| v.clone());
-        if let Some((url, opts)) = gp_source {
-            let cat = cogzilla_tiler::mosaic::catalog_ops::resolve_geoparquet_catalog_cached(
-                &self.geoparquet_cache,
-                &self.store,
-                &url,
-                opts,
-            )
-            .await?;
-            return Ok(Some(cat as Arc<dyn SceneCatalog>));
+        let source = self.catalog_sources.get(name).map(|v| v.clone());
+        match source {
+            Some(NamedCatalogSource::Geoparquet { url, opts }) => {
+                let cat = cogzilla_tiler::mosaic::catalog_ops::resolve_geoparquet_catalog_cached(
+                    &self.geoparquet_cache,
+                    &self.store,
+                    &url,
+                    opts,
+                )
+                .await?;
+                Ok(Some(cat as Arc<dyn SceneCatalog>))
+            }
+            Some(NamedCatalogSource::Json { uri, cached }) => {
+                let cat = self.resolve_json_catalog_cached(name, &uri, &cached).await?;
+                Ok(Some(cat))
+            }
+            None => Ok(self.get_catalog(name)),
         }
-        Ok(self.get_catalog(name))
+    }
+
+    async fn resolve_json_catalog_cached(
+        &self,
+        name: &str,
+        uri: &str,
+        cached: &tokio::sync::RwLock<JsonCatalogCacheEntry>,
+    ) -> Result<Arc<dyn SceneCatalog>, EngineError> {
+        let is_entry_fresh = |entry: &JsonCatalogCacheEntry, cur_epoch: u64| -> bool {
+            if entry.cache_epoch != cur_epoch {
+                return false;
+            }
+            match &entry.validator {
+                JsonCatalogValidator::Local(prev) => {
+                    local_file_stamp(uri).is_some_and(|cur| cur == *prev)
+                }
+                JsonCatalogValidator::Remote { fetched_at, .. } => {
+                    let ttl = self.store.remote_cache_ttl();
+                    !ttl.is_zero() && fetched_at.elapsed() < ttl
+                }
+            }
+        };
+
+        let cur_epoch = self.json_catalog_cache_epoch.load(Ordering::Acquire);
+        {
+            let guard = cached.read().await;
+            if is_entry_fresh(&guard, cur_epoch) {
+                return Ok(Arc::clone(&guard.catalog));
+            }
+        }
+
+        let mut guard = cached.write().await;
+        let cur_epoch = self.json_catalog_cache_epoch.load(Ordering::Acquire);
+        if is_entry_fresh(&guard, cur_epoch) {
+            return Ok(Arc::clone(&guard.catalog));
+        }
+
+        let pre_stamp = local_file_stamp(uri);
+        let prev_remote_validator = if pre_stamp.is_none() && guard.cache_epoch == cur_epoch {
+            match &guard.validator {
+                JsonCatalogValidator::Remote { validator, .. } => validator.as_ref(),
+                JsonCatalogValidator::Local(_) => None,
+            }
+        } else {
+            None
+        };
+
+        match self
+            .store
+            .fetch_uri_bytes_conditional(uri, MAX_NAMED_JSON_CATALOG_BYTES, prev_remote_validator)
+            .await?
+        {
+            cogzilla_tiler::deps::io::ConditionalBytes::NotModified => {
+                let existing_validator = match &guard.validator {
+                    JsonCatalogValidator::Remote { validator, .. } => validator.clone(),
+                    JsonCatalogValidator::Local(_) => None,
+                };
+                guard.validator = JsonCatalogValidator::Remote {
+                    fetched_at: Instant::now(),
+                    validator: existing_validator,
+                };
+                guard.cache_epoch = cur_epoch;
+                Ok(Arc::clone(&guard.catalog))
+            }
+            cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
+                let new_cat = parse_json_catalog_bytes(&bytes, uri).map_err(catalog_err_to_engine)?;
+                guard.validator = match pre_stamp {
+                    Some(stamp) => JsonCatalogValidator::Local(stamp),
+                    None => JsonCatalogValidator::Remote {
+                        fetched_at: Instant::now(),
+                        validator,
+                    },
+                };
+                guard.cache_epoch = cur_epoch;
+                guard.catalog = Arc::clone(&new_cat);
+                self.catalogs.insert(name.to_string(), Arc::clone(&new_cat));
+                Ok(new_cat)
+            }
+        }
     }
 
     pub fn catalog_count(&self) -> usize {
