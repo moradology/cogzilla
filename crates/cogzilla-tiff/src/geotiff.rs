@@ -14,10 +14,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 use crate::tags::{
     TAG_BITS_PER_SAMPLE, TAG_COMPRESSION, TAG_EXTRA_SAMPLES, TAG_GDAL_NODATA,
     TAG_GEO_KEY_DIRECTORY, TAG_IMAGE_LENGTH, TAG_IMAGE_WIDTH, TAG_MODEL_PIXEL_SCALE,
-    TAG_MODEL_TIEPOINT, TAG_NEW_SUBFILE_TYPE, TAG_PHOTOMETRIC, TAG_PLANAR_CONFIG, TAG_PREDICTOR,
-    TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT, TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS,
-    TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS, TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_WIDTH,
-    TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG, TYPE_LONG8, TYPE_SHORT,
+    TAG_MODEL_TIEPOINT, TAG_MODEL_TRANSFORMATION, TAG_NEW_SUBFILE_TYPE, TAG_PHOTOMETRIC,
+    TAG_PLANAR_CONFIG, TAG_PREDICTOR, TAG_ROWS_PER_STRIP, TAG_SAMPLE_FORMAT,
+    TAG_SAMPLES_PER_PIXEL, TAG_STRIP_BYTE_COUNTS, TAG_STRIP_OFFSETS, TAG_TILE_BYTE_COUNTS,
+    TAG_TILE_LENGTH, TAG_TILE_OFFSETS, TAG_TILE_WIDTH, TYPE_ASCII, TYPE_DOUBLE, TYPE_LONG,
+    TYPE_LONG8, TYPE_SHORT,
 };
 use crate::{Compression, Predictor};
 
@@ -547,6 +548,17 @@ fn build_geokey_directory(epsg: u16) -> [u16; 16] {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum GeoTiffPlacement {
+    /// Axis-aligned north-up georeferencing written via `ModelPixelScaleTag` + `ModelTiepointTag`.
+    ScaleTiepoint {
+        pixel_size: [f64; 2],
+        corner: [f64; 2],
+    },
+    /// General 6-parameter affine `[a, b, c, d, e, f]` written via `ModelTransformationTag` (34264).
+    Affine([f64; 6]),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct RasterIfdParams<'a> {
     is_bigtiff: bool,
     is_overview: bool,
@@ -554,8 +566,7 @@ struct RasterIfdParams<'a> {
     height: u32,
     spec: &'a GeoTiffSpec<'a>,
     options: GeoTiffWriteOptions,
-    pixel_size: [f64; 2],
-    corner: [f64; 2],
+    placement: GeoTiffPlacement,
     tile_dims: Option<(u32, u32)>,
 }
 
@@ -568,8 +579,7 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         height,
         spec,
         options,
-        pixel_size,
-        corner,
+        placement,
         tile_dims,
     } = p;
     let bands = spec.bands as usize;
@@ -620,8 +630,20 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
         b.push_shorts(TAG_SAMPLE_FORMAT, &vec![format; bands]);
     }
     if !is_overview {
-        b.push_doubles(TAG_MODEL_PIXEL_SCALE, &[pixel_size[0], pixel_size[1], 0.0]);
-        b.push_doubles(TAG_MODEL_TIEPOINT, &[0.0, 0.0, 0.0, corner[0], corner[1], 0.0]);
+        match placement {
+            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner } => {
+                b.push_doubles(TAG_MODEL_PIXEL_SCALE, &[pixel_size[0], pixel_size[1], 0.0]);
+                b.push_doubles(TAG_MODEL_TIEPOINT, &[0.0, 0.0, 0.0, corner[0], corner[1], 0.0]);
+            }
+            GeoTiffPlacement::Affine([a, b_coef, c, d, e, f]) => {
+                b.push_doubles(
+                    TAG_MODEL_TRANSFORMATION,
+                    &[
+                        a, b_coef, 0.0, c, d, e, 0.0, f, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                    ],
+                );
+            }
+        }
         b.push_shorts(TAG_GEO_KEY_DIRECTORY, &build_geokey_directory(spec.epsg));
         if let Some(nodata) = spec.nodata {
             b.push_ascii(TAG_GDAL_NODATA, nodata);
@@ -851,7 +873,36 @@ pub fn try_write_geotiff_with_options(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
     let (pixel_size, corner) = spec.pixel_size_and_corner();
-    try_write_geotiff_placed_with_options(spec, pixel_size, corner, options, write_pixels)
+    try_write_geotiff_placed_with_options(
+        spec,
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        options,
+        write_pixels,
+    )
+}
+
+/// Fallible GeoTIFF writer with an explicit 6-parameter affine transform `[a, b, c, d, e, f]`
+/// (`x = a*col + b*row + c`, `y = d*col + e*row + f`).
+///
+/// North-up axis-aligned affines (`b == 0 && d == 0 && a > 0 && e < 0`) emit standard
+/// `ModelPixelScaleTag` + `ModelTiepointTag`; rotated, sheared, or flipped affines emit
+/// `ModelTransformationTag` (tag 34264). `spec.bbox` is ignored in favor of `affine`.
+pub fn try_write_geotiff_affine_with_options(
+    spec: &GeoTiffSpec<'_>,
+    affine: [f64; 6],
+    options: GeoTiffWriteOptions,
+    write_pixels: impl FnOnce(&mut BytesMut),
+) -> Result<Bytes, cogzilla_codec::CodecError> {
+    let [a, b, c, d, e, f] = affine;
+    let placement = if b == 0.0 && d == 0.0 && a > 0.0 && e < 0.0 {
+        GeoTiffPlacement::ScaleTiepoint {
+            pixel_size: [a, -e],
+            corner: [c, f],
+        }
+    } else {
+        GeoTiffPlacement::Affine(affine)
+    };
+    try_write_geotiff_placed_with_options(spec, placement, options, write_pixels)
 }
 
 /// Write a GeoTIFF described by `spec` and `options`, taking pixel bytes from `write_pixels`
@@ -866,7 +917,12 @@ pub fn write_geotiff_with_options(
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     let (pixel_size, corner) = spec.pixel_size_and_corner();
-    write_geotiff_placed_with_options(spec, pixel_size, corner, options, write_pixels)
+    write_geotiff_placed_with_options(
+        spec,
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        options,
+        write_pixels,
+    )
 }
 
 fn should_use_bigtiff(
@@ -890,26 +946,24 @@ fn should_use_bigtiff(
     worst_case >= (u32::MAX as u64) - 65_536
 }
 
-/// Write a GeoTIFF using explicit `(pixel_size, corner)` georeferencing and [`GeoTiffWriteOptions`],
+/// Write a GeoTIFF using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`],
 /// downgrading `Zstd` to `Deflate` when `c-codecs` is unavailable.
 fn write_geotiff_placed_with_options(
     spec: &GeoTiffSpec<'_>,
-    pixel_size: [f64; 2],
-    corner: [f64; 2],
+    placement: GeoTiffPlacement,
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     let effective = downgrade_unsupported_compression(options);
     #[allow(clippy::expect_used)] // documented panicking convenience wrapper; see try_write_geotiff_with_options
-    try_write_geotiff_placed_with_options(spec, pixel_size, corner, effective, write_pixels)
+    try_write_geotiff_placed_with_options(spec, placement, effective, write_pixels)
         .expect("geotiff compression")
 }
 
-/// Fallible GeoTIFF writer using explicit `(pixel_size, corner)` georeferencing and [`GeoTiffWriteOptions`].
+/// Fallible GeoTIFF writer using explicit [`GeoTiffPlacement`] georeferencing and [`GeoTiffWriteOptions`].
 fn try_write_geotiff_placed_with_options(
     spec: &GeoTiffSpec<'_>,
-    pixel_size: [f64; 2],
-    corner: [f64; 2],
+    placement: GeoTiffPlacement,
     options: GeoTiffWriteOptions,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Result<Bytes, cogzilla_codec::CodecError> {
@@ -928,7 +982,7 @@ fn try_write_geotiff_placed_with_options(
 
     // Zero-scratch fast path for default uncompressed Classic single-strip TIFFs.
     if fast_uncompressed_strip {
-        return Ok(write_geotiff_placed(spec, pixel_size, corner, write_pixels));
+        return Ok(write_geotiff_placed(spec, placement, write_pixels));
     }
 
     let mut raw_pixels = BytesMut::with_capacity(pixel_bytes);
@@ -1016,8 +1070,7 @@ fn try_write_geotiff_placed_with_options(
 
         return try_write_geotiff_tiled_levels(
             spec,
-            pixel_size,
-            corner,
+            placement,
             options,
             &level_dims,
             ts,
@@ -1036,8 +1089,7 @@ fn try_write_geotiff_placed_with_options(
         height: spec.height,
         spec,
         options,
-        pixel_size,
-        corner,
+        placement,
         tile_dims: None,
     });
     let header_len = if is_bigtiff { 16 } else { 8 };
@@ -1105,8 +1157,7 @@ where
     let mut fill = fill_tile;
     try_write_geotiff_tiled_levels(
         spec,
-        pixel_size,
-        corner,
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         options,
         &[(spec.width, spec.height)],
         ts,
@@ -1144,8 +1195,7 @@ where
 
 fn try_write_geotiff_tiled_levels<F>(
     spec: &GeoTiffSpec<'_>,
-    pixel_size: [f64; 2],
-    corner: [f64; 2],
+    placement: GeoTiffPlacement,
     options: GeoTiffWriteOptions,
     level_dims: &[(u32, u32)],
     tile_size: u32,
@@ -1192,8 +1242,7 @@ where
                 height: h,
                 spec,
                 options,
-                pixel_size,
-                corner,
+                placement,
                 tile_dims: Some((tile_size, tile_size)),
             })
         })
@@ -1417,13 +1466,10 @@ pub fn is_geotiff_compressed(bytes: &[u8]) -> bool {
     false
 }
 
-/// [`write_geotiff`] with its pixel size and the corner of its first pixel given as they are
-/// written (`ModelPixelScale`, `ModelTiepoint`), for a file rewritten from one of its own.
-/// `spec.bbox` is not read.
+/// [`write_geotiff`] with explicit [`GeoTiffPlacement`] georeferencing (`spec.bbox` is not read).
 fn write_geotiff_placed(
     spec: &GeoTiffSpec<'_>,
-    pixel_size: [f64; 2],
-    corner: [f64; 2],
+    placement: GeoTiffPlacement,
     write_pixels: impl FnOnce(&mut BytesMut),
 ) -> Bytes {
     let bands = spec.bands as usize;
@@ -1443,8 +1489,7 @@ fn write_geotiff_placed(
         height: spec.height,
         spec,
         options: GeoTiffWriteOptions::default(),
-        pixel_size,
-        corner,
+        placement,
         tile_dims: None,
     });
     let pixel_off = 8 + ifd.serialized_bytes();
@@ -1719,8 +1764,7 @@ pub fn retype_f32_geotiff_with_options(
         let effective = downgrade_unsupported_compression(options);
         return try_write_geotiff_placed_with_options(
             &spec,
-            pixel_size,
-            corner,
+            GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
             effective,
             |buf| {
                 write_typed_sample_stream(
@@ -1787,8 +1831,7 @@ pub fn retype_f32_geotiff_with_options(
     let effective = downgrade_unsupported_compression(options);
     try_write_geotiff_placed_with_options(
         &spec,
-        pixel_size,
-        corner,
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         effective,
         |buf| {
             write_typed_sample_stream(

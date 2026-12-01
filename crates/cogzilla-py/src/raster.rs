@@ -348,6 +348,10 @@ impl PyRasterArray {
 
     /// Convert to an `xarray.DataArray` with `dims=("band", "y", "x")`, pixel-center coordinates,
     /// and CRS/transform metadata (requires optional `xarray`).
+    ///
+    /// Axis-aligned grids (`b == 0 && d == 0`) emit 1-D `x` and `y` dimension coordinates;
+    /// rotated or sheared grids (`b != 0 || d != 0`) emit 2-D `xc(y, x)` and `yc(y, x)` pixel-center
+    /// coordinate arrays preserving the full 6-parameter affine transform.
     fn to_xarray(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let xr = py.import("xarray")?;
         let np = py.import("numpy")?;
@@ -356,13 +360,29 @@ impl PyRasterArray {
         let w = self.buf.width();
         let h = self.buf.height();
 
-        let xs: Vec<f64> = (0..w).map(|c| t.c + (c as f64 + 0.5) * t.a).collect();
-        let ys: Vec<f64> = (0..h).map(|r| t.f + (r as f64 + 0.5) * t.e).collect();
-
         let coords = PyDict::new(py);
         coords.set_item("band", self.band_names())?;
-        coords.set_item("y", np.call_method1("asarray", (ys,))?)?;
-        coords.set_item("x", np.call_method1("asarray", (xs,))?)?;
+        if t.b == 0.0 && t.d == 0.0 {
+            let xs: Vec<f64> = (0..w).map(|c| t.c + (c as f64 + 0.5) * t.a).collect();
+            let ys: Vec<f64> = (0..h).map(|r| t.f + (r as f64 + 0.5) * t.e).collect();
+            coords.set_item("y", np.call_method1("asarray", (ys,))?)?;
+            coords.set_item("x", np.call_method1("asarray", (xs,))?)?;
+        } else {
+            let mut xc = Vec::with_capacity(h * w);
+            let mut yc = Vec::with_capacity(h * w);
+            for r in 0..h {
+                let rf = r as f64 + 0.5;
+                for c in 0..w {
+                    let cf = c as f64 + 0.5;
+                    xc.push(t.a * cf + t.b * rf + t.c);
+                    yc.push(t.d * cf + t.e * rf + t.f);
+                }
+            }
+            let xc_arr = numpy::PyArray1::from_vec(py, xc).reshape([h, w])?;
+            let yc_arr = numpy::PyArray1::from_vec(py, yc).reshape([h, w])?;
+            coords.set_item("yc", (("y", "x"), yc_arr))?;
+            coords.set_item("xc", (("y", "x"), xc_arr))?;
+        }
 
         let attrs = PyDict::new(py);
         attrs.set_item("crs", self.crs())?;
