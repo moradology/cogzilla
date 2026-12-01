@@ -1,0 +1,15 @@
+[package]
+name = "zarrs-oracle"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone on purpose: zarrs brings C libraries (blosc, zstd, lz4, snappy) and a newer
+# minimum Rust version than the workspace, so it must not join the workspace graph.
+[workspace]
+
+[dependencies]
+cogzilla-zarr = { path = "../../crates/cogzilla-zarr" }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+zarrs = { version = "=0.23.14", default-features = false, features = ["blosc", "crc32c", "filesystem", "gzip", "sharding", "transpose", "zlib", "zstd"] }
