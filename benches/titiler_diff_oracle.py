@@ -220,6 +220,27 @@ def ensure_dtype_fixtures() -> dict[str, tuple[str, str]]:
     return paths
 
 
+def check_error_status(kind: str, cw_status: int, tt_status: int) -> tuple[bool, str]:
+    """Evaluate an error-status parity case (`status_exact`, `status_exact:CODE`, `status_in:C1,C2`, `status_4xx`)."""
+    if kind == "status_exact":
+        ok = cw_status == tt_status
+        expected_note = ""
+    elif kind.startswith("status_exact:"):
+        expected = int(kind.split(":", 1)[1])
+        ok = cw_status == expected and tt_status == expected
+        expected_note = f" (expected {expected})"
+    elif kind.startswith("status_in:"):
+        allowed = {int(c) for c in kind.split(":", 1)[1].split(",") if c.strip()}
+        ok = cw_status in allowed and tt_status in allowed
+        expected_note = f" (allowed {sorted(allowed)})"
+    elif kind == "status_4xx":
+        ok = 400 <= cw_status < 500 and 400 <= tt_status < 500
+        expected_note = " (expected 4xx)"
+    else:
+        raise ValueError(f"Unknown error status kind: {kind!r}")
+    return ok, f"status cw={cw_status} vs tt={tt_status}{expected_note}"
+
+
 def resolve_families(families_arg: str | None) -> set[str]:
     """Validate requested route families and verify required TiTiler reference packages."""
     default_fams = ",".join(k for k, v in FAMILIES.items() if v["default"])
@@ -570,14 +591,20 @@ def main(argv: list[str] | None = None):
             ("GET /cog/map (OGC API Maps)", "GET", f"/cog/map?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35&width=128&height=128", None, "png"),
 
             # --- Error status parity ---
-            ("ERR /cog/tiles OOB -> 404", "GET", f"/cog/tiles/WebMercatorQuad/12/0/0.png?url={sat}", None, "status_exact"),
-            ("ERR /cog/point OOB -> 404", "GET", f"/cog/point/0,0?url={sat}", None, "status_exact"),
-            ("ERR /cog/info missing url -> 422", "GET", "/cog/info", None, "status_4xx"),
-            ("ERR /cog/point bare coord_crs=3857 -> 422", "GET", f"/cog/point/0,0?url={sat}&coord_crs=3857", None, "status_4xx"),
-            ("ERR /cog/point ESRI:3857 -> 422", "GET", f"/cog/point/0,0?url={sat}&coord_crs=ESRI:3857", None, "status_4xx"),
-            ("ERR /stac/info missing assets -> 400/422", "GET", f"/stac/info?url={stac_item}", None, "status_4xx"),
-            ("ERR /colorMaps/nonexistent -> 404/422", "GET", "/colorMaps/nonexistent_cmap_xyz", None, "status_4xx"),
-            ("ERR /algorithms/nonexistent -> 404/422", "GET", "/algorithms/nonexistent_alg_xyz", None, "status_4xx"),
+            # Exact-code cases enforce both servers return the exact expected status.
+            # `status_in:...` cases tolerate documented cogzilla-vs-FastAPI 4xx splits
+            # (e.g. cogzilla BadRequest 400 vs FastAPI validation 422, or 404 vs 422 enum)
+            # while still rejecting unrelated 4xx codes like 405/413.
+            ("ERR /cog/tiles OOB -> 404", "GET", f"/cog/tiles/WebMercatorQuad/12/0/0.png?url={sat}", None, "status_exact:404"),
+            ("ERR /cog/point OOB -> 404", "GET", f"/cog/point/0,0?url={sat}", None, "status_exact:404"),
+            # cogzilla returns 400 (BadRequest) for missing ?url=, FastAPI/TiTiler returns 422.
+            ("ERR /cog/info missing url -> 400/422", "GET", "/cog/info", None, "status_in:400,422"),
+            ("ERR /cog/point bare coord_crs=3857 -> 422", "GET", f"/cog/point/0,0?url={sat}&coord_crs=3857", None, "status_exact:422"),
+            ("ERR /cog/point ESRI:3857 -> 422", "GET", f"/cog/point/0,0?url={sat}&coord_crs=ESRI:3857", None, "status_exact:422"),
+            ("ERR /stac/info missing assets -> 400/422", "GET", f"/stac/info?url={stac_item}", None, "status_in:400,422"),
+            ("ERR /colorMaps/nonexistent -> 404/422", "GET", "/colorMaps/nonexistent_cmap_xyz", None, "status_in:404,422"),
+            ("ERR /algorithms/nonexistent -> 404/422", "GET", "/algorithms/nonexistent_alg_xyz", None, "status_in:404,422"),
+            # Intentionally open 4xx: colormap on multi-band RGB is rejected by both servers with a 4xx.
             ("ERR /cog/tiles 3-band RGB + colormap_name -> 4xx", "GET", f"/cog/tiles/WebMercatorQuad/12/652/1583.png?url={sat}&bidx=1&bidx=2&bidx=3&colormap_name=viridis", None, "status_4xx"),
         ]
 
@@ -718,15 +745,11 @@ def main(argv: list[str] | None = None):
         failures = []
         with httpx.Client(timeout=30.0) as client:
             for label, method, path, body, kind in cases:
-                if kind in ("status_exact", "status_4xx"):
+                if kind == "status_4xx" or kind == "status_exact" or kind.startswith(("status_exact:", "status_in:")):
                     r_cw = client.request(method, cw_base + path, json=body)
                     r_tt = client.request(method, tt_base + path, json=body)
                     ms_cw, ms_tt, speedup = 0.0, 0.0, 0.0
-                    if kind == "status_exact":
-                        ok = r_cw.status_code == r_tt.status_code
-                    else:
-                        ok = 400 <= r_cw.status_code < 500 and 400 <= r_tt.status_code < 500
-                    parity = f"status cw={r_cw.status_code} vs tt={r_tt.status_code}"
+                    ok, parity = check_error_status(kind, r_cw.status_code, r_tt.status_code)
                 elif kind == "wmts_xml_cw_only":
                     r_cw, ms_cw = time_request(client, method, cw_base + path, body, iters=5)
                     ms_tt, speedup = 0.0, 0.0
@@ -756,9 +779,19 @@ def main(argv: list[str] | None = None):
                     elif kind == "png_loose":
                         ok, parity = compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
                     elif kind == "geotiff":
-                        ok, parity = compare_geotiffs(r_cw.content, r_tt.content)
+                        ok, parity = compare_geotiffs(
+                            r_cw.content,
+                            r_tt.content,
+                            compare_pixels=True,
+                            masked="return_mask=false" not in path.lower(),
+                        )
                     elif kind == "npy":
-                        ok, parity = compare_npy(r_cw.content, r_tt.content)
+                        ok, parity = compare_npy(
+                            r_cw.content,
+                            r_tt.content,
+                            check_values=True,
+                            masked="return_mask=false" not in path.lower(),
+                        )
                     elif kind == "wmts_xml":
                         ok, parity = compare_wmts_xml(r_cw.content, r_tt.content)
                     elif kind == "json_bounds":
