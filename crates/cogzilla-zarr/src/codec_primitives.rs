@@ -45,7 +45,7 @@ pub fn decompress_lz4_block(
     out.try_reserve_exact(room)
         .map_err(|error| codec_error(error.to_string()))?;
     out.resize(start + room, 0);
-    match lz4_flex::block::decompress_into(src, &mut out[start..]) {
+    match cogzilla_lz4::decompress_into(src, &mut out[start..]) {
         Ok(written) => {
             out.truncate(start + written);
             Ok(())

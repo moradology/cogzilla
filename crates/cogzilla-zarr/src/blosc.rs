@@ -309,7 +309,7 @@ fn decompress_blosc_stream(
     };
     let written = match compcode {
         COMP_BLOSCLZ => return decompress_blosclz(src, dst, block_index, chunk_key),
-        COMP_LZ4 => lz4_flex::block::decompress_into(src, dst)
+        COMP_LZ4 => cogzilla_lz4::decompress_into(src, dst)
             .map_err(|e| codec_error("lz4", e.to_string()))?,
         COMP_ZLIB => {
             cogzilla_codec::validate_deflate_header(src, cogzilla_codec::DeflateWrapper::Zlib)
