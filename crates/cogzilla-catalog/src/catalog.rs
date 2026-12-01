@@ -154,10 +154,11 @@ pub struct CatalogQuery {
 
 pub use crate::datetime::{DatetimeRange, epoch_int_to_ns, parse_iso_datetime_bounds_ns};
 
-/// Pluggable spatial index in front of `/mosaic/{name}/tiles`.
+/// Pluggable spatial index for mosaic scene lookups.
 ///
-/// Implementations can back this with an in-memory spatial grid (`InMemoryCatalog`),
-/// an R-tree, a memory-mapped file, or an external STAC / GeoParquet index.
+/// Implementations can back this with an in-memory spatial grid ([`InMemoryCatalog`]),
+/// a MosaicJSON quadkey index ([`MosaicJsonCatalog`]), an R-tree, or an external STAC /
+/// GeoParquet index.
 pub trait SceneCatalog: Send + Sync {
     /// Return scene URIs whose bounding box intersects `[min_x, min_y, max_x, max_y]`
     /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
@@ -230,7 +231,7 @@ pub trait SceneCatalog: Send + Sync {
 
     /// Query scenes whose bounding box intersects `[min_x, min_y, max_x, max_y]` AND whose
     /// acquisition timestamp intersects `range`. Catalogs without per-scene timestamps (e.g.
-    /// MosaicJSON) return `Err(EngineError::BadRequest)` so dual-window differencing fails loud.
+    /// MosaicJSON) return `Err(CatalogError::BadRequest)` so dual-window differencing fails loud.
     fn query_bbox_3857_in_datetime_async<'a>(
         &'a self,
         _min_x: f64,

@@ -11,9 +11,9 @@ pub const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
 /// Maximum flattened leaf geometries permitted in a single parsed polygon/zone geometry.
 pub const MAX_LEAF_GEOMETRIES: usize = 64;
 
-/// Simple ray-casting / ALL_TOUCHED rasterizer for GeoJSON Feature masking
-/// (`POST /*/feature`, `POST /*/statistics`), supporting Polygon, MultiPolygon,
-/// LineString, MultiLineString, Point, MultiPoint, and GeometryCollection.
+/// Simple ray-casting / `ALL_TOUCHED` rasterizer for GeoJSON feature masking and zonal
+/// statistics, supporting `Polygon`, `MultiPolygon`, `LineString`, `MultiLineString`,
+/// `Point`, `MultiPoint`, and `GeometryCollection`.
 #[derive(Debug, Clone)]
 pub struct PolygonMask {
     /// List of polygons; each polygon is `[outer_ring, hole1, ...]`, each ring is `Vec<(lon, lat)>`.

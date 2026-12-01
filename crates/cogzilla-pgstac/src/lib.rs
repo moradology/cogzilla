@@ -2,19 +2,56 @@
 #![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! A pure async PostgreSQL client for a pgSTAC database.
+//! Pure async PostgreSQL/pgSTAC database client.
+//!
+//! `cogzilla-pgstac` owns only PostgreSQL connection pooling, TLS verification, TTL caching,
+//! and pgSTAC SQL queries; HTTP request/response shaping lives in `cogzilla-api`.
 //!
 //! # Architecture
 //!
-//! Exports the database client and core domain types ([`PgStac`], [`PgStacConfig`],
+//! Exports the pooled database client and core domain types ([`PgStac`], [`PgStacConfig`],
 //! [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`MosaicItem`], [`Lookup`],
 //! [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
-//! - The compatibility path runs the same SQL titiler-pgstac runs (`search_query` to
-//!   register a search, `geojsonsearch` to list the items that cover a geometry), so the
-//!   items are pgSTAC's own answer.
-//! - The lean path ([`PgStac::items_for_pixels`]) lists the items a picture needs with
-//!   plain queries and falls back to the compatibility path for anything it cannot answer.
-//! - Both need read access to the `pgstac` schema and install nothing in the database.
+//! - **Compatibility path** ([`PgStac::register_search`], [`PgStac::items_for_geometry`]):
+//!   runs pgSTAC's `search_query` and `geojsonsearch` SQL functions directly.
+//! - **Lean pixel-coverage path** ([`PgStac::items_for_pixels`]): lists only the items needed
+//!   to cover a [`SampleGrid`] with plain indexed queries, falling back automatically to
+//!   [`PgStac::items_for_geometry`] for any search shape it cannot plan directly.
+//! - Both paths require read access to the `pgstac` schema and install nothing in the database.
+//!
+//! # Example
+//!
+//! Configure a [`PgStac`] pool, register a search, and resolve the items covering a tile grid:
+//!
+//! ```no_run
+//! use cogzilla_pgstac::{Lookup, PgStac, PgStacConfig, SampleGrid, SearchLimits};
+//!
+//! # async fn run() -> Result<(), cogzilla_pgstac::PgStacError> {
+//! let cfg = PgStacConfig::from_connection_string("postgresql://postgres@localhost:5432/postgis")?;
+//! let pgstac = PgStac::new(cfg)?;
+//!
+//! let search = serde_json::json!({ "collections": ["sentinel-2-l2a"] });
+//! let record = pgstac.register_search(&search, &serde_json::json!({})).await?;
+//!
+//! let geom = serde_json::json!({
+//!     "type": "Polygon",
+//!     "coordinates": [[[-122.5, 37.5], [-122.0, 37.5], [-122.0, 38.0], [-122.5, 38.0], [-122.5, 37.5]]]
+//! });
+//! let grid = SampleGrid::for_image(256, 256, true);
+//! let items = pgstac
+//!     .items_for_pixels(
+//!         &geom,
+//!         &record.hash,
+//!         SearchLimits::default(),
+//!         &["visual".to_string()],
+//!         grid,
+//!         Lookup::Configured,
+//!     )
+//!     .await?;
+//! println!("matched {} items", items.len());
+//! # Ok(())
+//! # }
+//! ```
 
 mod config;
 mod coverage;
@@ -195,7 +232,7 @@ impl MosaicItem {
 
     /// The `href` of one asset, if the item has it. A relative href is resolved against the
     /// item's `self` link; with no such link there is nowhere it is relative to, and the
-    /// item is taken not to have the asset rather than read from wherever the server runs.
+    /// item is taken not to have the asset rather than resolving against the process working directory.
     pub fn asset_href(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
         let href = self.assets.get(key)?.get("href")?.as_str()?;
         if href_is_absolute(href) {
@@ -340,7 +377,7 @@ impl<V: Clone> TtlCache<V> {
     }
 }
 
-/// Snapshot of pgSTAC connection pool and TTL cache occupancy for `/stats` and `/metrics`.
+/// Snapshot of pgSTAC connection pool and TTL cache occupancy for diagnostics and telemetry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgStacStats {
     pub pool_size: usize,
@@ -389,7 +426,7 @@ impl std::fmt::Debug for PgStac {
 
 impl PgStac {
     /// Build the pool. No connection is opened until the first query, so a database
-    /// that is down at start-up does not stop the server from serving other routes.
+    /// that is down at start-up does not block application startup.
     pub fn new(config: PgStacConfig) -> Result<Self, PgStacError> {
         let connector = tls::make_connector(config.verify, config.root_cert.as_deref())?;
         let manager = Manager::from_config(

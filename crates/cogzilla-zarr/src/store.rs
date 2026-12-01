@@ -132,8 +132,8 @@ pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
 
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///
-/// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; the server passes an implementation
-/// backed by `cogzilla-io`, while unit and integration tests use
+/// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; callers can pass an implementation
+/// backed by `cogzilla-io`, while local workloads and tests can use
 /// [`crate::hierarchy::MemoryStore`] or [`crate::hierarchy::FsStore`].
 pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Fetch raw bytes at `key` (relative to the store root, forward-slash separated, no leading
