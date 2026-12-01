@@ -151,12 +151,24 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
         GpuBackend::multiband_key(ms_grid.primary_id, ms_grid.gpu_ifd_idx, &ms_src_bands, &ms_srcs)
     }).flatten();
 
-    let Some(bytes) = gpu.try_render_pansharpen_dual(
-        ms_cache_key, ms_grid.coord_map.as_gpu_source(w, h), &ms_srcs,
-        pan_grid.primary_id, pan_grid.gpu_ifd_idx, pan_src_band[0].saturating_sub(1),
-        pan_grid.coord_map.as_gpu_source(w, h), &pan_src, params, ms_resample, pan_resample,
-        rescale_min, rescale_max, format, color_formula, return_mask,
-    ) else {
+    let Some(bytes) = gpu.try_render_pansharpen_dual(&crate::gpu_types::PansharpenDualRequest {
+        ms_cache_key,
+        ms_coords: ms_grid.coord_map.as_gpu_source(w, h),
+        ms_srcs: &ms_srcs,
+        pan_cog_id: pan_grid.primary_id,
+        pan_ifd_idx: pan_grid.gpu_ifd_idx,
+        pan_band0: pan_src_band[0].saturating_sub(1),
+        pan_coords: pan_grid.coord_map.as_gpu_source(w, h),
+        pan_src: &pan_src,
+        params,
+        ms_resample,
+        pan_resample,
+        rescale_min,
+        rescale_max,
+        format,
+        color_formula,
+        return_mask,
+    }) else {
         return Ok(None);
     };
 

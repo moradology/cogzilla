@@ -68,9 +68,11 @@ fn multiblock_u16_stitch_and_crop_matches_cpu() {
             v: &v_coords,
         },
         &src,
-        &style,
-        &style.colormap.lut().rgb,
-        true,
+        StyledOutput {
+            style: &style,
+            rgb_lut: &style.colormap.lut().rgb,
+            return_mask: true,
+        },
     ) {
         assert_eq!(rgba.len(), n * n * 4);
         let lut = ColormapName::Viridis.lut();
@@ -408,9 +410,11 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
             v_map: &v_map,
         },
         &src,
-        &style,
-        &style.colormap.lut().rgb,
-        true,
+        StyledOutput {
+            style: &style,
+            rgb_lut: &style.colormap.lut().rgb,
+            return_mask: true,
+        },
     ) {
         assert_eq!(rgba.len(), dst_w * dst_h * 4);
         let lut = ColormapName::Viridis.lut();
@@ -512,6 +516,11 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
     assert!(key.is_some());
 
     // First call populates multi_slab_cache; second call hits VRAM cache with 0 upload
+    let rgb_opts = RgbRenderOpts {
+        style: &style,
+        lupton: None,
+        color_formula: Some(&cf),
+    };
     let first = gpu.try_render_bbox_rgb(
         key,
         BboxCoordSource::Separable {
@@ -519,8 +528,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
             v: &v_coords,
         },
         &srcs,
-        &style,
-        Some(&cf),
+        rgb_opts,
         true,
     );
     if let Some(rgba1) = first {
@@ -534,8 +542,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
                     v: &v_coords,
                 },
                 &srcs,
-                &style,
-                Some(&cf),
+                rgb_opts,
                 true,
             )
             .expect("warm cached RGB render should use GPU");
@@ -864,9 +871,11 @@ fn gpu_indexed_png_with_nodata_matches_cpu() {
                     v: &v_arr,
                 },
                 &src,
-                &style,
-                &lut.rgb,
-                true,
+                StyledOutput {
+                    style: &style,
+                    rgb_lut: &lut.rgb,
+                    return_mask: true,
+                },
             )
             .expect("GPU must render indexed PNG when policy is Always");
 

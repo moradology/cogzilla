@@ -295,9 +295,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                             plan,
                             &srcs,
                             prog,
-                            *algorithm,
-                            req.resample,
-                            req.format,
+                            crate::gpu_types::TerrainOutputParams {
+                                algorithm: *algorithm,
+                                resample: req.resample,
+                                format: req.format,
+                            },
                         )
                         .await
                     }
@@ -311,8 +313,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             plan,
                             &srcs,
                             prog,
-                            *algorithm,
-                            *pixel_size_m,
+                            crate::gpu_types::DemTileParams::isotropic(*algorithm, *pixel_size_m),
                             style,
                         )
                         .await
@@ -367,17 +368,22 @@ impl<S: CogBlockStore> TilerContext<S> {
         if elev.math.is_none()
             && let Some(gpu) = self.gpu.as_ref()
         {
+            let source_id = Some(crate::gpu_types::CogBandSourceId {
+                cog_id: cog.id,
+                ifd_idx,
+                band0,
+            });
             let gpu_bytes = match &elev.mode {
                 ElevationMode::Terrain { algorithm } => {
                     gpu.try_render_terrain::<N>(
-                        Some((cog.id, ifd_idx, band0)),
-                        tx0,
-                        ty0,
+                        source_id,
                         plan,
                         &src,
-                        *algorithm,
-                        req.resample,
-                        req.format,
+                        crate::gpu_types::TerrainOutputParams {
+                            algorithm: *algorithm,
+                            resample: req.resample,
+                            format: req.format,
+                        },
                     )
                     .await
                 }
@@ -387,13 +393,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     style,
                 } => {
                     gpu.try_render_dem::<N>(
-                        Some((cog.id, ifd_idx, band0)),
-                        tx0,
-                        ty0,
+                        source_id,
                         plan,
                         &src,
-                        *algorithm,
-                        *pixel_size_m,
+                        crate::gpu_types::DemTileParams::isotropic(*algorithm, *pixel_size_m),
                         style,
                     )
                     .await
@@ -526,7 +529,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_single_band::<N>(
-                            cog.id, ifd_idx, band0, tx0, ty0, &plan, &src, &style,
+                            crate::gpu_types::CogBandSourceId {
+                                cog_id: cog.id,
+                                ifd_idx,
+                                band0,
+                            },
+                            &plan,
+                            &src,
+                            &style,
                         )
                         .await
                 {
@@ -632,9 +642,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_spectral::<N>(
-                            cog.id,
-                            ifd_idx,
-                            active_1based,
+                            crate::gpu_types::CogMultiBandSourceId {
+                                cog_id: cog.id,
+                                ifd_idx,
+                                bands_1based: active_1based,
+                            },
                             &plan,
                             &srcs,
                             *expr,
@@ -669,9 +681,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_lupton_rgb::<N>(
-                            cog.id,
-                            ifd_idx,
-                            *bands_1based,
+                            crate::gpu_types::CogMultiBandSourceId {
+                                cog_id: cog.id,
+                                ifd_idx,
+                                bands_1based,
+                            },
                             &plan,
                             &srcs,
                             params,
@@ -866,15 +880,19 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if let Some(ref gpu) = self.gpu
                     && let Some(bytes) = gpu
                         .try_render_speckle::<N>(
-                            cog.id,
-                            ifd_idx,
-                            bands_1based,
+                            crate::gpu_types::CogMultiBandSourceId {
+                                cog_id: cog.id,
+                                ifd_idx,
+                                bands_1based,
+                            },
                             &plan,
                             &srcs,
-                            *algorithm,
-                            *post,
-                            &single_style,
-                            Some(&rgb_style),
+                            &crate::gpu_types::SpeckleTileSpec {
+                                algorithm: *algorithm,
+                                post: *post,
+                                single_style: &single_style,
+                                rgb_style: Some(&rgb_style),
+                            },
                         )
                         .await
                 {

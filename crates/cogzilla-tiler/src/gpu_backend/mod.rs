@@ -37,8 +37,86 @@ use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, OutputFormat, ResampleMode, SingleBandStyle, encode_rgba_tile,
+    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
+    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
+    SpectralExpr, encode_rgba_tile,
 };
+
+/// Cost-policy dispatch gate inputs shared by single-band and multi-band slab resolution.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PolicyGate {
+    pub op: GpuOp,
+    pub dst_pixels: usize,
+    pub coord_upload_bytes: usize,
+    pub readback_bytes: usize,
+    pub active: usize,
+}
+
+/// Styled single-band output configuration (style, resolved 256-entry RGB LUT, and alpha-mask flag).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StyledOutput<'a> {
+    pub style: &'a SingleBandStyle,
+    pub rgb_lut: &'a [[u8; 3]; 256],
+    pub return_mask: bool,
+}
+
+/// Styled DEM output configuration adding an optional post-OKLab `ColorFormula`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StyledDemOutput<'a> {
+    pub styled: StyledOutput<'a>,
+    pub color_formula: Option<&'a ColorFormula>,
+}
+
+/// Multi-band expression source bundle `(cache_key, srcs, prog)`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExprBands<'a> {
+    pub cache_key: Option<MultiBandSlabKey>,
+    pub srcs: &'a [BandSource<'a>],
+    pub prog: &'a ExprProgram,
+}
+
+/// Multi-band 3-expression RGB source bundle `(cache_key, unique_bands, srcs, progs)`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExprRgbBands<'a> {
+    pub cache_key: Option<MultiBandSlabKey>,
+    pub unique_bands: &'a [u16],
+    pub srcs: &'a [BandSource<'a>],
+    pub progs: &'a [ExprProgram; 3],
+}
+
+/// Resampling, histogram, and percentile parameters for fused GPU bbox statistics.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BboxStatsSpec<'a> {
+    pub resample: ResampleMode,
+    pub num_bins: usize,
+    pub hist_range: Option<(f64, f64)>,
+    pub percentiles: &'a [f64],
+}
+
+/// Speckle filter algorithm and optional post-filter spectral expression.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SpeckleFilterSpec {
+    pub algorithm: SpeckleAlgorithm,
+    pub post: Option<SpectralExpr>,
+}
+
+/// RGB style and optional fused `ColorFormula` / Lupton stretch parameters.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RgbRenderOpts<'a> {
+    pub style: &'a RgbStyle,
+    pub lupton: Option<&'a LuptonParams>,
+    pub color_formula: Option<&'a ColorFormula>,
+}
+
+/// Lupton `asinh` RGB bbox output parameters.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LuptonRenderOpts<'a> {
+    pub params: &'a LuptonParams,
+    pub resample: ResampleMode,
+    pub format: OutputFormat,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+}
 
 
 /// Optional GPU acceleration backend owned by `TileEngine` when built with `--features gpu`.
@@ -590,26 +668,21 @@ impl GpuBackend {
         (active, InFlightGuard(&self.in_flight))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn gate_and_resolve_single_band(
         &self,
         cache_key: Option<SlabKey>,
         src: &BandSource<'_>,
-        op: GpuOp,
-        dst_pixels: usize,
-        coord_upload_bytes: usize,
-        readback_bytes: usize,
-        active: usize,
+        gate: PolicyGate,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
-        let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + coord_upload_bytes;
+        let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
         let decision = self.policy.decide(&DispatchRequest {
-            op,
-            dst_pixels,
+            op: gate.op,
+            dst_pixels: gate.dst_pixels,
             upload_bytes,
-            readback_bytes,
-            batch_size: active.min(32),
-            in_flight: (active - 1) / 32,
+            readback_bytes: gate.readback_bytes,
+            batch_size: gate.active.min(32),
+            in_flight: (gate.active - 1) / 32,
         });
         if !decision.use_gpu {
             return None;
@@ -617,16 +690,11 @@ impl GpuBackend {
         self.resolve_source_slab(cache_key, warm_slab, src)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn gate_and_resolve_multiband(
         &self,
         cache_key: Option<MultiBandSlabKey>,
         srcs: &[BandSource<'_>],
-        op: GpuOp,
-        dst_pixels: usize,
-        coord_upload_bytes: usize,
-        readback_bytes: usize,
-        active: usize,
+        gate: PolicyGate,
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
         let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
         let band_upload_bytes: usize = if warm_slab.is_some() {
@@ -637,12 +705,12 @@ impl GpuBackend {
                 .sum()
         };
         let decision = self.policy.decide(&DispatchRequest {
-            op,
-            dst_pixels,
-            upload_bytes: band_upload_bytes + coord_upload_bytes,
-            readback_bytes,
-            batch_size: active.min(32),
-            in_flight: (active - 1) / 32,
+            op: gate.op,
+            dst_pixels: gate.dst_pixels,
+            upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
+            readback_bytes: gate.readback_bytes,
+            batch_size: gate.active.min(32),
+            in_flight: (gate.active - 1) / 32,
         });
         if !decision.use_gpu {
             return None;
@@ -814,79 +882,52 @@ impl GpuBackend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn submit_styled(
         &self,
         job: CoalescedJob,
         out_kind: GpuPixelOutput,
-        dst_w: usize,
-        dst_h: usize,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        dst_dims: (usize, usize),
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         if out_kind == GpuPixelOutput::Rgba8 {
-            return self.submit_rgba(job, dst_w, dst_h, style.format, return_mask);
+            return self.submit_rgba(job, dst_dims.0, dst_dims.1, out.style.format, out.return_mask);
         }
         let raw = self.coalescer.submit(job).ok()?;
-        Some(self.finish_styled_output(
-            raw,
-            out_kind,
-            dst_w,
-            dst_h,
-            style,
-            rgb_lut,
-            return_mask,
-        ))
+        Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn submit_styled_async(
         &self,
         job: CoalescedJob,
         out_kind: GpuPixelOutput,
-        dst_w: usize,
-        dst_h: usize,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        dst_dims: (usize, usize),
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         if out_kind == GpuPixelOutput::Rgba8 {
             return self
-                .submit_rgba_async(job, dst_w, dst_h, style.format, return_mask)
+                .submit_rgba_async(job, dst_dims.0, dst_dims.1, out.style.format, out.return_mask)
                 .await;
         }
         let raw = self.submit_coalesced_async(job).await?;
-        Some(self.finish_styled_output(
-            raw,
-            out_kind,
-            dst_w,
-            dst_h,
-            style,
-            rgb_lut,
-            return_mask,
-        ))
+        Some(self.finish_styled_output(raw, out_kind, dst_dims, out))
     }
 
     fn finish_styled_output(
         &self,
         raw: Vec<u8>,
         out_kind: GpuPixelOutput,
-        dst_w: usize,
-        dst_h: usize,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        (dst_w, dst_h): (usize, usize),
+        out: StyledOutput<'_>,
     ) -> Bytes {
         match out_kind {
             GpuPixelOutput::IndexedU8 => {
-                encode_indexed_u8_png(&raw, dst_w as u32, dst_h as u32, rgb_lut)
+                encode_indexed_u8_png(&raw, dst_w as u32, dst_h as u32, out.rgb_lut)
             }
             GpuPixelOutput::Rgba8 => {
-                if style.format == OutputFormat::RawRgba {
+                if out.style.format == OutputFormat::RawRgba {
                     Bytes::from(raw)
                 } else {
-                    self.encode_rgba_output(dst_w, dst_h, &raw, style.format, return_mask)
+                    self.encode_rgba_output(dst_w, dst_h, &raw, out.style.format, out.return_mask)
                 }
             }
         }

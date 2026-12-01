@@ -10,9 +10,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
-    SpeckleAlgorithm, SpectralExpr,
+    BandSource, ColorFormula, ColormapName, CustomColormap, ExprProgram, LuptonParams,
+    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -165,9 +164,7 @@ impl GpuBackend {
     #[inline(always)]
     pub fn try_render_single_band_batch(
         &self,
-        _cog_id: u64,
-        _ifd_idx: usize,
-        _band0: u16,
+        _source_id: CogBandSourceId,
         _tile_size: usize,
         _tile_uvs: &[(&[f32], &[f32])],
         _src: &BandSource<'_>,
@@ -189,38 +186,20 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub fn try_reduce_weighted_zonal_stats(
         &self,
         _bands: &[&[f32]],
-        _covs: &[f32],
-        _win_w: usize,
-        _row_areas: &[f32],
-        _area_weighted: bool,
-        _cov_eps: f32,
-        _pixel_set_eps: f32,
-        _num_bins: usize,
-        _hist_range: Option<(f64, f64)>,
-        _percentiles: &[f64],
+        _cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<GpuWeightedBandStats>> {
         None
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         _raw_bands: &[&[f32]],
         _exprs: &[(&[GpuInstr], u32)],
-        _covs: &[f32],
-        _win_w: usize,
-        _row_areas: &[f32],
-        _area_weighted: bool,
-        _cov_eps: f32,
-        _pixel_set_eps: f32,
-        _num_bins: usize,
-        _hist_range: Option<(f64, f64)>,
-        _percentiles: &[f64],
+        _cfg: &WeightedZonalConfig<'_>,
     ) -> Option<Vec<GpuWeightedBandStats>> {
         None
     }
@@ -250,11 +229,7 @@ impl GpuBackend {
     #[inline(always)]
     pub async fn try_render_single_band<const N: usize>(
         &self,
-        _cog_id: u64,
-        _ifd_idx: usize,
-        _band0: u16,
-        _tx0: u32,
-        _ty0: u32,
+        _source_id: CogBandSourceId,
         _plan: &CoordPlan<N>,
         _src: &BandSource<'_>,
         _style: &SingleBandStyle,
@@ -265,28 +240,23 @@ impl GpuBackend {
     #[inline(always)]
     pub async fn try_render_dem<const N: usize>(
         &self,
-        _source_id: Option<(u64, usize, u16)>,
-        _tx0: u32,
-        _ty0: u32,
+        _source_id: Option<CogBandSourceId>,
         _plan: &CoordPlan<N>,
         _src: &BandSource<'_>,
-        _alg: DemAlgorithm,
-        _pixel_size_m: f32,
+        _dem: DemTileParams,
         _style: &SingleBandStyle,
     ) -> Option<Bytes> {
         None
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_render_dem_from_expr<const N: usize>(
         &self,
         _cache_key: Option<MultiBandSlabKey>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
         _prog: &ExprProgram,
-        _alg: DemAlgorithm,
-        _pixel_size_m: f32,
+        _dem: DemTileParams,
         _style: &SingleBandStyle,
     ) -> Option<Bytes> {
         None
@@ -295,54 +265,35 @@ impl GpuBackend {
     #[inline(always)]
     pub async fn try_render_terrain<const N: usize>(
         &self,
-        _source_id: Option<(u64, usize, u16)>,
-        _tx0: u32,
-        _ty0: u32,
+        _source_id: Option<CogBandSourceId>,
         _plan: &CoordPlan<N>,
         _src: &BandSource<'_>,
-        _algorithm: DemAlgorithm,
-        _resample: ResampleMode,
-        _format: OutputFormat,
+        _terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
         None
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn try_render_terrain_from_expr<const N: usize>(
         &self,
         _cache_key: Option<MultiBandSlabKey>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
         _prog: &ExprProgram,
-        _algorithm: DemAlgorithm,
-        _resample: ResampleMode,
-        _format: OutputFormat,
+        _terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
         None
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn try_eval_lupton_rgb_planes(
-        &self,
-        _planes: [&[f32]; 3],
-        _w: usize,
-        _h: usize,
-        _params: &LuptonParams,
-        _format: OutputFormat,
-        _color_formula: Option<&ColorFormula>,
-        _return_mask: bool,
-    ) -> Option<Bytes> {
+    pub fn try_eval_lupton_rgb_planes(&self, _req: &LuptonPlanesRequest<'_>) -> Option<Bytes> {
         None
     }
 
     #[inline(always)]
     pub async fn try_render_spectral<const N: usize>(
         &self,
-        _cog_id: u64,
-        _ifd_idx: usize,
-        _bands_1based: &[u16],
+        _source_id: CogMultiBandSourceId<'_>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
         _expr: SpectralExpr,
@@ -380,9 +331,7 @@ impl GpuBackend {
     #[inline(always)]
     pub async fn try_render_lupton_rgb<const N: usize>(
         &self,
-        _cog_id: u64,
-        _ifd_idx: usize,
-        _bands_1based: [u16; 3],
+        _source_id: CogMultiBandSourceId<'_>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>; 3],
         _params: &LuptonParams,
@@ -406,42 +355,20 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_render_pansharpen_dual(
         &self,
-        _ms_cache_key: Option<MultiBandSlabKey>,
-        _ms_coords: BboxCoordSource<'_>,
-        _ms_srcs: &[BandSource<'_>],
-        _pan_cog_id: u64,
-        _pan_ifd_idx: usize,
-        _pan_band0: u16,
-        _pan_coords: BboxCoordSource<'_>,
-        _pan_src: &BandSource<'_>,
-        _params: &PansharpenParams,
-        _ms_resample: ResampleMode,
-        _pan_resample: ResampleMode,
-        _rescale_min: [f32; 3],
-        _rescale_max: [f32; 3],
-        _format: OutputFormat,
-        _color_formula: Option<&ColorFormula>,
-        _return_mask: bool,
+        _req: &PansharpenDualRequest<'_>,
     ) -> Option<Bytes> {
         None
     }
 
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub async fn try_render_speckle<const N: usize>(
         &self,
-        _cog_id: u64,
-        _ifd_idx: usize,
-        _bands_1based: &[u16],
+        _source_id: CogMultiBandSourceId<'_>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
-        _algorithm: SpeckleAlgorithm,
-        _post: Option<SpectralExpr>,
-        _single_style: &SingleBandStyle,
-        _rgb_style: Option<&RgbStyle>,
+        _spec: &SpeckleTileSpec<'_>,
     ) -> Option<Bytes> {
         None
     }

@@ -164,9 +164,15 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                 ev.get_plane(bands_1based[2]),
             );
             if let Some(gpu) = ctx.gpu.as_deref()
-                && let Some(raw) = gpu.try_eval_lupton_rgb_planes(
-                    [p0, p1, p2], w, h, params, OutputFormat::RawF32, None, return_mask,
-                )
+                && let Some(raw) = gpu.try_eval_lupton_rgb_planes(&crate::gpu_types::LuptonPlanesRequest {
+                    planes: [p0, p1, p2],
+                    w,
+                    h,
+                    params,
+                    format: OutputFormat::RawF32,
+                    color_formula: None,
+                    return_mask,
+                })
             {
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(wrap_raw_or_npy(raw, 3, w, h, format, return_mask));
@@ -427,9 +433,15 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             );
             if custom_lut.is_none()
                 && let Some(gpu) = ctx.gpu.as_deref()
-                && let Some(bytes) = gpu.try_eval_lupton_rgb_planes(
-                    [p0, p1, p2], w, h, params, format, color_formula, return_mask,
-                )
+                && let Some(bytes) = gpu.try_eval_lupton_rgb_planes(&crate::gpu_types::LuptonPlanesRequest {
+                    planes: [p0, p1, p2],
+                    w,
+                    h,
+                    params,
+                    format,
+                    color_formula,
+                    return_mask,
+                })
             {
                 ctx.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);

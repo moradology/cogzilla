@@ -95,9 +95,7 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
                 None,
                 coords,
                 &src_dem,
-                alg,
-                30.0,
-                30.0,
+                DemTileParams::isotropic(alg, 30.0),
                 ResampleMode::Bilinear,
             )
             .expect("TPI r=2..32 must execute on GPU");
@@ -117,13 +115,14 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
 
         let gpu_rgba = gpu
             .try_render_dem::<N>(
-                Some((902, 0, 0)),
-                0,
-                0,
+                Some(CogBandSourceId {
+                    cog_id: 902,
+                    ifd_idx: 0,
+                    band0: 0,
+                }),
                 &plan,
                 &src_dem,
-                alg,
-                30.0,
+                DemTileParams::isotropic(alg, 30.0),
                 &SingleBandStyle {
                     format: OutputFormat::RawRgba,
                     ..style_f32
@@ -183,15 +182,19 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
         };
         let gpu_sp = gpu
             .try_render_speckle::<N>(
-                910,
-                0,
-                &[1],
+                CogMultiBandSourceId {
+                    cog_id: 910,
+                    ifd_idx: 0,
+                    bands_1based: &[1],
+                },
                 &plan,
                 &srcs1,
-                alg,
-                None,
-                &style1,
-                None,
+                &SpeckleTileSpec {
+                    algorithm: alg,
+                    post: None,
+                    single_style: &style1,
+                    rgb_style: None,
+                },
             )
             .await
             .expect("GPU must run 1-band Speckle RawF32");
@@ -242,10 +245,15 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             None,
             coords,
             &sar_srcs,
-            lee,
-            Some(SpectralExpr::SarRgb),
-            &sar_style,
-            None,
+            SpeckleFilterSpec {
+                algorithm: lee,
+                post: Some(SpectralExpr::SarRgb),
+            },
+            RgbRenderOpts {
+                style: &sar_style,
+                lupton: None,
+                color_formula: None,
+            },
             true,
         )
         .expect("GPU must run Speckle + SarRgb RGBA8");
@@ -276,8 +284,10 @@ async fn commit2_tpi_windowed_and_speckle_parity() {
             None,
             coords,
             &sar_srcs,
-            lee,
-            Some(SpectralExpr::NormalizedDiff),
+            SpeckleFilterSpec {
+                algorithm: lee,
+                post: Some(SpectralExpr::NormalizedDiff),
+            },
             ResampleMode::Nearest,
         )
         .expect("GPU must run Speckle + NormalizedDiff RawF32");
@@ -449,24 +459,24 @@ fn commit3_pansharpen_dual_coord_parity() {
     for (params, ms_resamp, pan_resamp) in cases {
         let ms_slice = if params.has_nir { &ms_srcs4[..4] } else { &ms_srcs4[..3] };
         let gpu_f32 = gpu
-            .try_render_pansharpen_dual(
-                None,
+            .try_render_pansharpen_dual(&PansharpenDualRequest {
+                ms_cache_key: None,
                 ms_coords,
-                ms_slice,
-                701,
-                0,
-                0,
+                ms_srcs: ms_slice,
+                pan_cog_id: 701,
+                pan_ifd_idx: 0,
+                pan_band0: 0,
                 pan_coords,
-                &pan_src,
-                &params,
-                ms_resamp,
-                pan_resamp,
-                [0.0; 3],
-                [20000.0; 3],
-                OutputFormat::RawF32,
-                None,
-                true,
-            )
+                pan_src: &pan_src,
+                params: &params,
+                ms_resample: ms_resamp,
+                pan_resample: pan_resamp,
+                rescale_min: [0.0; 3],
+                rescale_max: [20000.0; 3],
+                format: OutputFormat::RawF32,
+                color_formula: None,
+                return_mask: true,
+            })
             .expect("GPU must run dual-CoordPlan Pansharpen RawF32");
         let npix = dst_w * dst_h;
         assert_eq!(gpu_f32.len(), npix * 12);
@@ -513,24 +523,24 @@ fn commit3_pansharpen_dual_coord_parity() {
         let rmin = [1000.0f32; 3];
         let rmax = [20000.0f32; 3];
         let gpu_rgba = gpu
-            .try_render_pansharpen_dual(
-                None,
+            .try_render_pansharpen_dual(&PansharpenDualRequest {
+                ms_cache_key: None,
                 ms_coords,
-                ms_slice,
-                701,
-                0,
-                0,
+                ms_srcs: ms_slice,
+                pan_cog_id: 701,
+                pan_ifd_idx: 0,
+                pan_band0: 0,
                 pan_coords,
-                &pan_src,
-                &params,
-                ms_resamp,
-                pan_resamp,
-                rmin,
-                rmax,
-                OutputFormat::RawRgba,
-                Some(&cf),
-                true,
-            )
+                pan_src: &pan_src,
+                params: &params,
+                ms_resample: ms_resamp,
+                pan_resample: pan_resamp,
+                rescale_min: rmin,
+                rescale_max: rmax,
+                format: OutputFormat::RawRgba,
+                color_formula: Some(&cf),
+                return_mask: true,
+            })
             .expect("GPU must run dual-CoordPlan Pansharpen RawRgba");
         let inv = [
             255.0 / (rmax[0] - rmin[0]),
@@ -836,7 +846,17 @@ async fn horizon_dem_cpu_gpu_parity() {
     }
     for &alg in &horizon_algs {
         let raw = gpu
-            .try_render_bbox_dem_f32(None, coords, &src, alg, dx_m, dy_m, ResampleMode::Bilinear)
+            .try_render_bbox_dem_f32(
+                None,
+                coords,
+                &src,
+                DemTileParams {
+                    algorithm: alg,
+                    pixel_size_x_m: dx_m,
+                    pixel_size_y_m: dy_m,
+                },
+                ResampleMode::Bilinear,
+            )
             .expect("GPU must execute horizon RawF32");
         assert_eq!(raw.len(), N * N * 4);
         let cpu_out = cogzilla_kernel::eval_horizon_plane(
@@ -937,7 +957,17 @@ async fn horizon_dem_cpu_gpu_parity() {
 
     for (alg, style) in rgba_cases {
         let gpu_rgba = gpu
-            .try_render_dem::<N>(Some((89, 0, 0)), 0, 0, &plan, &src, alg, 30.0, style)
+            .try_render_dem::<N>(
+                Some(CogBandSourceId {
+                    cog_id: 89,
+                    ifd_idx: 0,
+                    band0: 0,
+                }),
+                &plan,
+                &src,
+                DemTileParams::isotropic(alg, 30.0),
+                style,
+            )
             .await
             .expect("GPU must execute horizon RGBA");
         let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, style);

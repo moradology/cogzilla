@@ -5,43 +5,41 @@ use bytes::Bytes;
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput,
     GpuColormapMode, GpuOp, GpuPixelOutput,
-    MultiBandSlabKey, SlabKey, pack_rgb_lut,
+    SlabKey, pack_rgb_lut,
 };
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode, SingleBandStyle,
+    BandSource, ColormapName, DemAlgorithm, ResampleMode, SingleBandStyle,
 };
 
 use super::*;
 
 impl GpuBackend {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_bbox_dem(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        color_formula: Option<&ColorFormula>,
-        return_mask: bool,
+        dem: DemTileParams,
+        out: StyledDemOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
+        let style = out.styled.style;
         let gpu_mode = map_resample_on(style.resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        let gpu_alg = dem
+            .algorithm
+            .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let out_kind = styled_pixel_output(style.format, return_mask, gpu_alg.is_colorized_rgba())?;
-        let gpu_formula = if gpu_alg.is_colorized_rgba() && color_formula.is_some() {
-            Some(Self::translate_color_formula(color_formula)?)
+        let out_kind =
+            styled_pixel_output(style.format, out.styled.return_mask, gpu_alg.is_colorized_rgba())?;
+        let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
+            Some(Self::translate_color_formula(out.color_formula)?)
         } else {
             None
         };
@@ -53,13 +51,15 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            readback_bytes,
-            active,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes,
+                active,
+            },
         )?;
-        let lut_u32 = pack_rgb_lut(rgb_lut);
+        let lut_u32 = pack_rgb_lut(out.styled.rgb_lut);
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         Some((
             CoalescedJob::Terrain {
@@ -67,8 +67,8 @@ impl GpuBackend {
                 plan,
                 mode: gpu_mode,
                 alg: gpu_alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: style.rescale_min,
                 rescale_max: style.rescale_max,
                 lut_u32,
@@ -81,36 +81,32 @@ impl GpuBackend {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_bbox_dem_from_expr(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        color_formula: Option<&ColorFormula>,
-        return_mask: bool,
+        expr: ExprBands<'_>,
+        dem: DemTileParams,
+        out: StyledDemOutput<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
+        let style = out.styled.style;
         let gpu_mode = map_resample_on(style.resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
-        if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
+        if dst_w == 0 || dst_h == 0 || expr.srcs.is_empty() || expr.srcs.len() > 8 {
             return None;
         }
-        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        let gpu_alg = dem
+            .algorithm
+            .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(prog)?;
-        let out_kind = styled_pixel_output(style.format, return_mask, gpu_alg.is_colorized_rgba())?;
-        let gpu_formula = if gpu_alg.is_colorized_rgba() && color_formula.is_some() {
-            Some(Self::translate_color_formula(color_formula)?)
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
+        let out_kind =
+            styled_pixel_output(style.format, out.styled.return_mask, gpu_alg.is_colorized_rgba())?;
+        let gpu_formula = if gpu_alg.is_colorized_rgba() && out.color_formula.is_some() {
+            Some(Self::translate_color_formula(out.color_formula)?)
         } else {
             None
         };
@@ -120,15 +116,17 @@ impl GpuBackend {
         };
         let op = dem_policy_op(gpu_alg, gpu_mode);
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            readback_bytes,
-            active,
+            expr.cache_key,
+            expr.srcs,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes,
+                active,
+            },
         )?;
-        let lut_u32 = pack_rgb_lut(rgb_lut);
+        let lut_u32 = pack_rgb_lut(out.styled.rgb_lut);
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         Some((
             CoalescedJob::TerrainFromExpr {
@@ -137,8 +135,8 @@ impl GpuBackend {
                 mode: gpu_mode,
                 instrs,
                 alg: gpu_alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: style.rescale_min,
                 rescale_max: style.rescale_max,
                 lut_u32,
@@ -153,113 +151,66 @@ impl GpuBackend {
 
     /// DEM numpy-gradient GPU render with an explicit 256-entry RGB LUT (supporting `CustomColormap`
     /// and zero-cost `ColorFormula` folding).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_with_lut(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        return_mask: bool,
+        dem: DemTileParams,
+        out: StyledOutput<'_>,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
             cache_key,
             coords,
             src,
-            alg,
-            pixel_size_x_m,
-            pixel_size_y_m,
-            style,
-            rgb_lut,
-            None,
-            return_mask,
+            dem,
+            StyledDemOutput {
+                styled: out,
+                color_formula: None,
+            },
             active,
         )?;
-        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+        self.submit_styled(job, out_kind, (dst_w, dst_h), out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_shaded_relief(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        color_formula: Option<&ColorFormula>,
-        return_mask: bool,
+        dem: DemTileParams,
+        out: StyledDemOutput<'_>,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
-            cache_key,
-            coords,
-            src,
-            alg,
-            pixel_size_x_m,
-            pixel_size_y_m,
-            style,
-            rgb_lut,
-            color_formula,
-            return_mask,
-            active,
-        )?;
-        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+        let (job, out_kind, dst_w, dst_h) =
+            self.prepare_bbox_dem(cache_key, coords, src, dem, out, active)?;
+        self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_from_expr_with_lut(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-        color_formula: Option<&ColorFormula>,
-        return_mask: bool,
+        expr: ExprBands<'_>,
+        dem: DemTileParams,
+        out: StyledDemOutput<'_>,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_from_expr(
-            cache_key,
-            coords,
-            srcs,
-            prog,
-            alg,
-            pixel_size_x_m,
-            pixel_size_y_m,
-            style,
-            rgb_lut,
-            color_formula,
-            return_mask,
-            active,
-        )?;
-        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+        let (job, out_kind, dst_w, dst_h) =
+            self.prepare_bbox_dem_from_expr(coords, expr, dem, out, active)?;
+        self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_shaded_relief_f32(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
+        dem: DemTileParams,
         style: &SingleBandStyle,
         rgb_lut: &[[u8; 3]; 256],
     ) -> Option<Bytes> {
-        if !matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
+        if !matches!(dem.algorithm, DemAlgorithm::ShadedRelief { .. }) {
             return None;
         }
         let gpu_mode = map_resample_on(style.resample, &coords)?;
@@ -275,11 +226,13 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 12,
-            active,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 12,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let raw = self
@@ -288,9 +241,9 @@ impl GpuBackend {
                 slab,
                 plan,
                 mode: gpu_mode,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                alg: dem.algorithm,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: style.rescale_min,
                 rescale_max: style.rescale_max,
                 lut_u32: pack_rgb_lut(rgb_lut),
@@ -301,23 +254,21 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_from_expr_shaded_relief_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
+        expr: ExprBands<'_>,
+        dem: DemTileParams,
         style: &SingleBandStyle,
         rgb_lut: &[[u8; 3]; 256],
     ) -> Option<Bytes> {
-        if !matches!(alg, DemAlgorithm::ShadedRelief { .. }) || srcs.is_empty() || srcs.len() > 8 {
+        if !matches!(dem.algorithm, DemAlgorithm::ShadedRelief { .. })
+            || expr.srcs.is_empty()
+            || expr.srcs.len() > 8
+        {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
         let gpu_mode = map_resample_on(style.resample, &coords)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
@@ -329,13 +280,15 @@ impl GpuBackend {
         };
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 12,
-            active,
+            expr.cache_key,
+            expr.srcs,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 12,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let raw = self
@@ -345,9 +298,9 @@ impl GpuBackend {
                 plan,
                 mode: gpu_mode,
                 instrs,
-                alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                alg: dem.algorithm,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: style.rescale_min,
                 rescale_max: style.rescale_max,
                 lut_u32: pack_rgb_lut(rgb_lut),
@@ -358,20 +311,16 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_bbox_terrain(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-        format: OutputFormat,
+        terrain: TerrainOutputParams,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
-        if !algorithm.is_pointwise_terrain() || !is_rgba_format(format) {
+        let gpu_mode = map_resample_on(terrain.resample, &coords)?;
+        if !terrain.algorithm.is_pointwise_terrain() || !is_rgba_format(terrain.format) {
             return None;
         }
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
@@ -385,14 +334,16 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 4,
-            active,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 4,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
-        let lut_u32 = if algorithm.is_contours() {
+        let lut_u32 = if terrain.algorithm.is_contours() {
             pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
         } else {
             [0u32; 256]
@@ -402,7 +353,7 @@ impl GpuBackend {
                 slab,
                 plan,
                 mode: gpu_mode,
-                alg: algorithm,
+                alg: terrain.algorithm,
                 pixel_size_x_m: 30.0,
                 pixel_size_y_m: 30.0,
                 rescale_min: 0.0,
@@ -416,23 +367,22 @@ impl GpuBackend {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_bbox_terrain_from_expr(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-        format: OutputFormat,
+        expr: ExprBands<'_>,
+        terrain: TerrainOutputParams,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = map_resample_on(resample, &coords)?;
-        if !algorithm.is_pointwise_terrain() || !is_rgba_format(format) || srcs.is_empty() || srcs.len() > 8 {
+        let gpu_mode = map_resample_on(terrain.resample, &coords)?;
+        if !terrain.algorithm.is_pointwise_terrain()
+            || !is_rgba_format(terrain.format)
+            || expr.srcs.is_empty()
+            || expr.srcs.len() > 8
+        {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -442,16 +392,18 @@ impl GpuBackend {
             _ => GpuOp::DemTerrainRgbCubic,
         };
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 4,
-            active,
+            expr.cache_key,
+            expr.srcs,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 4,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
-        let lut_u32 = if algorithm.is_contours() {
+        let lut_u32 = if terrain.algorithm.is_contours() {
             pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
         } else {
             [0u32; 256]
@@ -462,7 +414,7 @@ impl GpuBackend {
                 plan,
                 mode: gpu_mode,
                 instrs,
-                alg: algorithm,
+                alg: terrain.algorithm,
                 pixel_size_x_m: 30.0,
                 pixel_size_y_m: 30.0,
                 rescale_min: 0.0,
@@ -478,50 +430,33 @@ impl GpuBackend {
 
     /// Attempt GPU-accelerated Terrarium / TerrainRGB / Contours rendering for `/cog/preview` & `/cog/bbox`
     /// (sync, for `spawn_blocking` callers).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_terrain(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-        format: OutputFormat,
+        terrain: TerrainOutputParams,
         return_mask: bool,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
-        let (job, dst_w, dst_h) = self.prepare_bbox_terrain(
-            cache_key,
-            coords,
-            src,
-            algorithm,
-            resample,
-            format,
-            active,
-        )?;
-        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        let (job, dst_w, dst_h) =
+            self.prepare_bbox_terrain(cache_key, coords, src, terrain, active)?;
+        self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_terrain_from_expr(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-        format: OutputFormat,
+        expr: ExprBands<'_>,
+        terrain: TerrainOutputParams,
         return_mask: bool,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
-        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_from_expr(
-            cache_key, coords, srcs, prog, algorithm, resample, format, active,
-        )?;
-        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        let (job, dst_w, dst_h) =
+            self.prepare_bbox_terrain_from_expr(coords, expr, terrain, active)?;
+        self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_terrain_f32(
         &self,
         cache_key: Option<SlabKey>,
@@ -546,11 +481,13 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 12,
-            active,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 12,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let lut_u32 = if algorithm.is_contours() {
@@ -577,22 +514,18 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_terrain_from_expr_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
+        expr: ExprBands<'_>,
         algorithm: DemAlgorithm,
         resample: ResampleMode,
     ) -> Option<Bytes> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        if !algorithm.is_pointwise_terrain() || srcs.is_empty() || srcs.len() > 8 {
+        if !algorithm.is_pointwise_terrain() || expr.srcs.is_empty() || expr.srcs.len() > 8 {
             return None;
         }
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -603,13 +536,15 @@ impl GpuBackend {
         };
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 12,
-            active,
+            expr.cache_key,
+            expr.srcs,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 12,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let lut_u32 = if algorithm.is_contours() {
@@ -637,22 +572,20 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-
     /// Attempt GPU-accelerated raw `f32` DEM Horn 3×3 (`Hillshade` / `Slope` / `Aspect`)
     /// evaluation for `.npy`, `.tif`, `.f32`, and mosaic routes.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_f32(
         &self,
         cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
+        dem: DemTileParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        let gpu_alg = dem
+            .algorithm
+            .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
             return None;
         }
@@ -666,11 +599,13 @@ impl GpuBackend {
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 4,
-            active,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 4,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let raw = self
@@ -680,8 +615,8 @@ impl GpuBackend {
                 plan,
                 mode: gpu_mode,
                 alg: gpu_alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32: [0u32; 256],
@@ -692,30 +627,26 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn try_render_bbox_dem_from_expr_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
         coords: BboxCoordSource<'_>,
-        srcs: &[BandSource<'_>],
-        prog: &ExprProgram,
-        alg: DemAlgorithm,
-        pixel_size_x_m: f32,
-        pixel_size_y_m: f32,
+        expr: ExprBands<'_>,
+        dem: DemTileParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        let gpu_alg = dem
+            .algorithm
+            .resolve_for_pixel_size(0.5 * (dem.pixel_size_x_m as f64 + dem.pixel_size_y_m as f64));
         if gpu_alg.is_pointwise_terrain()
             || gpu_alg.output_channels() != 1
-            || srcs.is_empty()
-            || srcs.len() > 8
+            || expr.srcs.is_empty()
+            || expr.srcs.len() > 8
         {
             return None;
         }
         gpu_alg.gpu_mode()?;
-        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let instrs = Self::compile_expr_to_gpu(expr.prog)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
@@ -723,13 +654,15 @@ impl GpuBackend {
         let op = dem_policy_op(gpu_alg, gpu_mode);
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
-            cache_key,
-            srcs,
-            op,
-            dst_w * dst_h,
-            coord_upload_bytes,
-            dst_w * dst_h * 4,
-            active,
+            expr.cache_key,
+            expr.srcs,
+            PolicyGate {
+                op,
+                dst_pixels: dst_w * dst_h,
+                coord_upload_bytes,
+                readback_bytes: dst_w * dst_h * 4,
+                active,
+            },
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         let raw = self
@@ -740,8 +673,8 @@ impl GpuBackend {
                 mode: gpu_mode,
                 instrs,
                 alg: gpu_alg,
-                pixel_size_x_m,
-                pixel_size_y_m,
+                pixel_size_x_m: dem.pixel_size_x_m,
+                pixel_size_y_m: dem.pixel_size_y_m,
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32: [0u32; 256],
@@ -751,6 +684,4 @@ impl GpuBackend {
             .ok()?;
         Some(Bytes::from(raw))
     }
-
-
 }

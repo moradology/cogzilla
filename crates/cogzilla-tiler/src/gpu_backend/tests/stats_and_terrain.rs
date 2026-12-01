@@ -87,14 +87,16 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
         ExprProgram::compile("sqrt(b3)").unwrap(),
     ];
     if let Some(raw) = gpu.try_render_bbox_expr_rgb_f32(
-        None,
         BboxCoordSource::Separable {
             u: &u_coords,
             v: &v_coords,
         },
-        &[1, 2, 3],
-        &srcs[..3],
-        &progs,
+        ExprRgbBands {
+            cache_key: None,
+            unique_bands: &[1, 2, 3],
+            srcs: &srcs[..3],
+            progs: &progs,
+        },
         ResampleMode::Lanczos,
     ) {
         assert_eq!(raw.len(), 3 * n * n * 4);
@@ -205,10 +207,12 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
             v: &v_coords,
         },
         &s0,
-        ResampleMode::Nearest,
-        10,
-        None,
-        &[2.0, 50.0, 98.0],
+        BboxStatsSpec {
+            resample: ResampleMode::Nearest,
+            num_bins: 10,
+            hist_range: None,
+            percentiles: &[2.0, 50.0, 98.0],
+        },
     ) {
         assert_eq!(st.valid_pixels, n * n);
         assert!((st.min.unwrap() - 500.0).abs() < 1.0);
@@ -219,17 +223,21 @@ fn nearest_resample_and_fused_bbox_stats_match_cpu() {
     let prog = ExprProgram::compile("(b1-b2)/(b1+b2)").expect("compile ndvi");
     let st = gpu
         .try_render_bbox_expr_stats(
-            None,
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
             },
-            &[s1, s0],
-            &prog,
-            ResampleMode::Nearest,
-            10,
-            None,
-            &[2.0, 50.0, 98.0],
+            ExprBands {
+                cache_key: None,
+                srcs: &[s1, s0],
+                prog: &prog,
+            },
+            BboxStatsSpec {
+                resample: ResampleMode::Nearest,
+                num_bins: 10,
+                hist_range: None,
+                percentiles: &[2.0, 50.0, 98.0],
+            },
         )
         .expect("fused expr stats");
     assert_eq!(st.valid_pixels, n * n);
@@ -372,13 +380,13 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
     let gpu_terr = gpu
         .try_render_terrain::<N>(
             None,
-            0,
-            0,
             &plan,
             &src,
-            DemAlgorithm::Terrarium { nodata_height: None },
-            ResampleMode::Lanczos,
-            OutputFormat::RawRgba,
+            TerrainOutputParams {
+                algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+                resample: ResampleMode::Lanczos,
+                format: OutputFormat::RawRgba,
+            },
         )
         .await
         .expect("GPU must execute derived terrain tile");
@@ -423,7 +431,16 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
             all_in_bounds: false,
         };
         let gpu_east = gpu
-            .try_render_terrain::<N>(None, 0, 0, &plan_east, &src, algorithm, ResampleMode::Bilinear, OutputFormat::RawRgba)
+            .try_render_terrain::<N>(
+                None,
+                &plan_east,
+                &src,
+                TerrainOutputParams {
+                    algorithm,
+                    resample: ResampleMode::Bilinear,
+                    format: OutputFormat::RawRgba,
+                },
+            )
             .await
             .expect("GPU must execute a terrain tile that runs off the DEM");
         let cpu_east = cogzilla_kernel::render_terrain_tile::<N>(
@@ -452,16 +469,16 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
     let gpu_dem = gpu
         .try_render_dem::<N>(
             None,
-            0,
-            0,
             &plan,
             &src,
-            DemAlgorithm::Hillshade {
-                azimuth_deg: 315.0,
-                altitude_deg: 45.0,
-                z_factor: 1.0,
-            },
-            30.0,
+            DemTileParams::isotropic(
+                DemAlgorithm::Hillshade {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                },
+                30.0,
+            ),
             &style,
         )
         .await
@@ -555,7 +572,17 @@ async fn shaded_relief_cpu_gpu_parity() {
             penumbra_deg: 0.53,
         };
         let gpu_rgba = gpu
-            .try_render_dem::<N>(Some((77, 0, 0)), 0, 0, &plan, &src, alg, 30.0, &style)
+            .try_render_dem::<N>(
+                Some(CogBandSourceId {
+                    cog_id: 77,
+                    ifd_idx: 0,
+                    band0: 0,
+                }),
+                &plan,
+                &src,
+                DemTileParams::isotropic(alg, 30.0),
+                &style,
+            )
             .await
             .expect("GPU must execute ShadedRelief with Lanczos3");
         let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, &style);
@@ -650,14 +677,18 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
     assert_eq!(contours.gpu_mode(), Some(14));
     let gpu_contours = gpu
         .try_render_terrain::<N>(
-            Some((81, 0, 0)),
-            0,
-            0,
+            Some(CogBandSourceId {
+                cog_id: 81,
+                ifd_idx: 0,
+                band0: 0,
+            }),
             &plan,
             &src0,
-            contours,
-            ResampleMode::Nearest,
-            OutputFormat::RawRgba,
+            TerrainOutputParams {
+                algorithm: contours,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawRgba,
+            },
         )
         .await
         .expect("GPU must execute Contours");
@@ -707,9 +738,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             None,
             coords,
             &src0,
-            sr,
-            30.0,
-            30.0,
+            DemTileParams::isotropic(sr, 30.0),
             &sr_style,
             &terrain_lut,
         )
@@ -721,13 +750,15 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             None,
             coords,
             &src0,
-            sr,
-            30.0,
-            30.0,
-            &sr_style,
-            &terrain_lut,
-            Some(&cf),
-            true,
+            DemTileParams::isotropic(sr, 30.0),
+            StyledDemOutput {
+                styled: StyledOutput {
+                    style: &sr_style,
+                    rgb_lut: &terrain_lut,
+                    return_mask: true,
+                },
+                color_formula: Some(&cf),
+            },
         )
         .expect("GPU must execute ShadedRelief + ColorFormula");
     assert_eq!(sr_cf_rgba.len(), N * N * 4);
@@ -819,8 +850,7 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             &plan,
             &expr_srcs,
             &prog,
-            DemAlgorithm::Slope { z_factor: 1.0 },
-            30.0,
+            DemTileParams::isotropic(DemAlgorithm::Slope { z_factor: 1.0 }, 30.0),
             &SingleBandStyle {
                 rescale_min: 0.0,
                 rescale_max: 90.0,
@@ -861,9 +891,11 @@ async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_
             &plan,
             &expr_srcs,
             &prog,
-            DemAlgorithm::Terrarium { nodata_height: None },
-            ResampleMode::Bilinear,
-            OutputFormat::RawRgba,
+            TerrainOutputParams {
+                algorithm: DemAlgorithm::Terrarium { nodata_height: None },
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawRgba,
+            },
         )
         .await
         .expect("GPU must execute TerrainFromExpr");
