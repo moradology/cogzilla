@@ -446,6 +446,9 @@ impl<'a> FbTable<'a> {
 // ============================================================================
 
 /// Compute `(start_node_idx, end_node_idx)` per level from root (`[0]`) down to leaves (`[last]`).
+///
+/// Follows the FlatGeobuf `PackedRTree::generateLevelBounds` specification (`do { ... } while (n > 1)`),
+/// which always emits at least two levels (a root level and a leaf level) even when `num_items == 1`.
 pub fn packed_rtree_level_bounds(num_items: u64, node_size: u16) -> Vec<(u64, u64)> {
     if num_items == 0 || node_size == 0 {
         return Vec::new();
@@ -454,9 +457,12 @@ pub fn packed_rtree_level_bounds(num_items: u64, node_size: u16) -> Vec<(u64, u6
     let mut counts = Vec::new();
     let mut n = num_items;
     counts.push(n);
-    while n > 1 {
+    loop {
         n = n.div_ceil(b);
         counts.push(n);
+        if n <= 1 {
+            break;
+        }
     }
     counts.reverse(); // Top-down: root (1) .. leaves (num_items)
     let mut bounds = Vec::with_capacity(counts.len());
@@ -2350,6 +2356,190 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn packed_rtree_level_bounds_matches_fgb_spec() {
+        assert_eq!(packed_rtree_level_bounds(0, 16), vec![]);
+        assert_eq!(packed_rtree_level_bounds(1, 0), vec![]);
+        // Single-feature tree still has a root level and a leaf level (2 nodes = 80 bytes).
+        assert_eq!(packed_rtree_level_bounds(1, 16), vec![(0, 1), (1, 2)]);
+        assert_eq!(packed_rtree_level_bounds(2, 16), vec![(0, 1), (1, 3)]);
+        assert_eq!(packed_rtree_level_bounds(16, 16), vec![(0, 1), (1, 17)]);
+        assert_eq!(
+            packed_rtree_level_bounds(17, 16),
+            vec![(0, 1), (1, 3), (3, 20)]
+        );
+        assert_eq!(
+            packed_rtree_level_bounds(256, 16),
+            vec![(0, 1), (1, 17), (17, 273)]
+        );
+        assert_eq!(
+            packed_rtree_level_bounds(257, 16),
+            vec![(0, 1), (1, 3), (3, 20), (20, 277)]
+        );
+    }
+
+    #[tokio::test]
+    async fn single_feature_indexed_unindexed_and_two_feature_indexed_fgb() {
+        let ring0 = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]];
+        let ring1 = vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 3.0], [2.0, 2.0]];
+        let mut props0 = BTreeMap::new();
+        props0.insert("zone_id".into(), ZoneValue::Int(42));
+        let mut props1 = BTreeMap::new();
+        props1.insert("zone_id".into(), ZoneValue::Int(99));
+
+        // 1. 1-feature indexed FGB (default index_node_size = 16)
+        let fgb_1_idx = build_polygon_fgb(
+            &[([0.0, 0.0, 1.0, 1.0], vec![ring0.clone()], props0.clone())],
+            &[("zone_id", ColumnType::Int)],
+            Some(4326),
+            None,
+            16,
+        );
+        let tmp_1_idx =
+            std::env::temp_dir().join(format!("fgb_1_indexed_{}.fgb", std::process::id()));
+        std::fs::write(&tmp_1_idx, &fgb_1_idx).unwrap();
+        let src = CogSource::open_local(&tmp_1_idx).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp_1_idx.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().features_count, 1);
+        assert_eq!(reader.header().index_node_size, 16);
+        assert_eq!(
+            reader.header().features_offset,
+            reader.header().index_offset + 2 * (NODE_BYTES as u64)
+        );
+        let mut stream = reader
+            .prepare_query(None, Some("zone_id"), 10)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(1));
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+        assert!(stream.next_batch().await.unwrap().is_none());
+
+        // Non-intersecting bbox on 1-feature indexed FGB returns empty stream.
+        let src_miss = CogSource::open_local(&tmp_1_idx).unwrap();
+        let reader_miss = FgbZoneSource::open(src_miss, &tmp_1_idx.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut miss_stream = reader_miss
+            .prepare_query(Some([10.0, 10.0, 11.0, 11.0]), Some("zone_id"), 10)
+            .await
+            .unwrap();
+        assert_eq!(miss_stream.matched_count_hint(), Some(0));
+        assert!(miss_stream.next_batch().await.unwrap().is_none());
+        let _ = std::fs::remove_file(&tmp_1_idx);
+
+        // 2. 1-feature unindexed FGB (SPATIAL_INDEX=NO)
+        let fgb_1_noidx = build_polygon_fgb(
+            &[([0.0, 0.0, 1.0, 1.0], vec![ring0.clone()], props0.clone())],
+            &[("zone_id", ColumnType::Int)],
+            Some(4326),
+            None,
+            0,
+        );
+        let tmp_1_noidx =
+            std::env::temp_dir().join(format!("fgb_1_unindexed_{}.fgb", std::process::id()));
+        std::fs::write(&tmp_1_noidx, &fgb_1_noidx).unwrap();
+        let src = CogSource::open_local(&tmp_1_noidx).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp_1_noidx.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().features_offset, reader.header().index_offset);
+        let mut stream = reader
+            .prepare_query(None, Some("zone_id"), 10)
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+        let _ = std::fs::remove_file(&tmp_1_noidx);
+
+        // 3. 2-feature indexed FGB
+        let fgb_2_idx = build_polygon_fgb(
+            &[
+                ([0.0, 0.0, 1.0, 1.0], vec![ring0], props0),
+                ([2.0, 2.0, 3.0, 3.0], vec![ring1], props1),
+            ],
+            &[("zone_id", ColumnType::Int)],
+            Some(4326),
+            None,
+            16,
+        );
+        let tmp_2_idx =
+            std::env::temp_dir().join(format!("fgb_2_indexed_{}.fgb", std::process::id()));
+        std::fs::write(&tmp_2_idx, &fgb_2_idx).unwrap();
+        let src = CogSource::open_local(&tmp_2_idx).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp_2_idx.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().features_count, 2);
+        assert_eq!(
+            reader.header().features_offset,
+            reader.header().index_offset + 3 * (NODE_BYTES as u64)
+        );
+        let mut stream = reader
+            .prepare_query(Some([2.1, 2.1, 2.9, 2.9]), Some("zone_id"), 10)
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(99)));
+        let _ = std::fs::remove_file(&tmp_2_idx);
+
+        // 4. Real GDAL/pyogrio-generated 1-feature indexed FGB (SPATIAL_INDEX=YES, box(0,0,1,1), zone_id=42)
+        const GDAL_ONE_FEATURE_INDEXED_FGB: &[u8] = &[
+            0x66, 0x67, 0x62, 0x03, 0x66, 0x67, 0x62, 0x01, 0xa4, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, 0x00, 0x20, 0x00, 0x08, 0x00, 0x0c, 0x00, 0x07, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x14, 0x00, 0x16, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0x48, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x44, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+            0x6f, 0x6e, 0x65, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x10, 0x00, 0x08, 0x00, 0x07, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x0c, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x7a, 0x6f, 0x6e, 0x65, 0x5f, 0x69, 0x64, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x8c, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x0c, 0x00,
+            0x04, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+            0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let tmp_gdal =
+            std::env::temp_dir().join(format!("fgb_1_gdal_indexed_{}.fgb", std::process::id()));
+        std::fs::write(&tmp_gdal, GDAL_ONE_FEATURE_INDEXED_FGB).unwrap();
+        let src = CogSource::open_local(&tmp_gdal).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp_gdal.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().features_count, 1);
+        assert_eq!(reader.header().index_node_size, 16);
+        assert_eq!(reader.header().index_offset, 176);
+        assert_eq!(reader.header().features_offset, 256);
+        let mut stream = reader
+            .prepare_query(Some([0.25, 0.25, 0.75, 0.75]), Some("zone_id"), 10)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(1));
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+        assert_eq!(batch[0].geometry.bbox(), Some([0.0, 0.0, 1.0, 1.0]));
+        assert!(stream.next_batch().await.unwrap().is_none());
+        let _ = std::fs::remove_file(&tmp_gdal);
     }
 
     #[tokio::test]
