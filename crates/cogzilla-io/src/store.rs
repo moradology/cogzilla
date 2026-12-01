@@ -1418,6 +1418,7 @@ pub struct CogStore {
     pub cloud_client: reqwest::Client,
     /// Store-scoped URL/path allowlist (defaults to [`crate::allowlist::UrlAllowlist::from_env`]).
     pub allowlist: Arc<crate::allowlist::UrlAllowlist>,
+    custom_ca_certs: Vec<reqwest::Certificate>,
     http_connect_timeout: Duration,
     http_read_timeout: Duration,
     pub s3_cfg: Option<S3Config>,
@@ -1441,6 +1442,93 @@ impl std::fmt::Debug for CogStore {
             .field("invalidation_epoch", &self.invalidation_epoch.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
+}
+
+/// Standard environment variables specifying additional PEM root CA bundle files
+/// for outbound HTTPS requests, checked in priority order and deduplicated by path.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const CUSTOM_CA_BUNDLE_ENV_VARS: &[&str] = &[
+    "SSL_CERT_FILE",
+    "AWS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+];
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn custom_ca_bundle_paths_from<F>(lookup: F) -> Vec<(&'static str, String)>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut paths: Vec<(&'static str, String)> = Vec::new();
+    for &var in CUSTOM_CA_BUNDLE_ENV_VARS {
+        let Some(raw) = lookup(var) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !paths.iter().any(|(_, existing)| existing == trimmed) {
+            paths.push((var, trimmed.to_string()));
+        }
+    }
+    paths
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn parse_pem_ca_certs(pem_bytes: &[u8]) -> Result<Vec<reqwest::Certificate>, String> {
+    match reqwest::Certificate::from_pem_bundle(pem_bytes) {
+        Ok(certs) if !certs.is_empty() => Ok(certs),
+        Ok(_) => Err("no PEM CERTIFICATE blocks found".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn load_custom_ca_certs_from_paths(
+    paths: &[(&str, String)],
+) -> (Vec<reqwest::Certificate>, Vec<String>) {
+    let mut certs = Vec::new();
+    let mut warnings = Vec::new();
+    for (var, path) in paths {
+        let pem_bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warnings.push(format!("{var}={path:?}: failed to read CA bundle: {e}"));
+                continue;
+            }
+        };
+        match parse_pem_ca_certs(&pem_bytes) {
+            Ok(parsed) => certs.extend(parsed),
+            Err(e) => {
+                warnings.push(format!(
+                    "{var}={path:?}: failed to parse PEM CA certificates: {e}"
+                ));
+            }
+        }
+    }
+    (certs, warnings)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
+    let paths = custom_ca_bundle_paths_from(|var| std::env::var(var).ok());
+    let (certs, warnings) = load_custom_ca_certs_from_paths(&paths);
+    for warning in warnings {
+        eprintln!("cogzilla-io: warning: {warning}");
+    }
+    certs
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn apply_custom_ca_certs(
+    mut builder: reqwest::ClientBuilder,
+    certs: &[reqwest::Certificate],
+) -> reqwest::ClientBuilder {
+    for cert in certs {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder
 }
 
 /// Build default outbound HTTP headers from standard GDAL environment variables:
@@ -1616,6 +1704,7 @@ pub struct CogStoreBuilder {
     disk_cache: Option<Arc<DiskBlockCache>>,
     allowlist: Option<crate::allowlist::UrlAllowlist>,
     range_coalescing: bool,
+    custom_ca_pems: Vec<Vec<u8>>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1635,6 +1724,7 @@ impl CogStoreBuilder {
             disk_cache: None,
             allowlist: None,
             range_coalescing: true,
+            custom_ca_pems: Vec::new(),
         }
     }
 
@@ -1670,6 +1760,14 @@ impl CogStoreBuilder {
         self
     }
 
+    /// Add one or more PEM-encoded root CA certificates to trust in addition to
+    /// the compiled-in web roots and any CA bundle configured via environment
+    /// variables (`SSL_CERT_FILE`, `AWS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`).
+    pub fn custom_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.custom_ca_pems.push(pem.into());
+        self
+    }
+
     /// Construct the [`CogStore`] with the configured options.
     pub fn build(self) -> CogStore {
         let mut store = CogStore::new(self.cache_bytes);
@@ -1689,6 +1787,14 @@ impl CogStoreBuilder {
         }
         if !self.range_coalescing {
             store = store.without_range_coalescing();
+        }
+        for pem in self.custom_ca_pems {
+            match store.clone().with_extra_ca_pem(&pem) {
+                Ok(updated) => store = updated,
+                Err(e) => {
+                    eprintln!("cogzilla-io: warning: custom_ca_pem ignored: {e}");
+                }
+            }
         }
         store
     }
@@ -1784,16 +1890,15 @@ impl CogStore {
         let connect_timeout = Duration::from_secs(env_secs("GDAL_HTTP_CONNECTTIMEOUT", 10));
         let read_timeout = Duration::from_secs(env_secs("GDAL_HTTP_TIMEOUT", 30));
         let allowlist = Arc::new(crate::allowlist::UrlAllowlist::from_env());
-        let client = Self::build_http_client(&allowlist, connect_timeout, read_timeout);
-        #[allow(clippy::expect_used)]
-        let cloud_client = reqwest::Client::builder()
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("invariant: reqwest cloud HTTP client builder with static TLS config");
+        let custom_ca_certs = load_custom_ca_certs_from_env();
+        let client = Self::build_http_client(
+            &allowlist,
+            connect_timeout,
+            read_timeout,
+            &custom_ca_certs,
+        );
+        let cloud_client =
+            Self::build_cloud_http_client(connect_timeout, read_timeout, &custom_ca_certs);
         // Two-lane fairness: cap slow-lane heavy offloads (>512^2 crops, large stats, >2 MiB
         // block decodes) to half of available cores so fast interactive map tiles always retain
         // at least 50% CPU capacity under mixed-load bursts.
@@ -1842,6 +1947,7 @@ impl CogStore {
             client,
             cloud_client,
             allowlist,
+            custom_ca_certs,
             http_connect_timeout: connect_timeout,
             http_read_timeout: read_timeout,
             s3_cfg: Some(S3Config::from_env_full()),
@@ -1855,23 +1961,27 @@ impl CogStore {
         allowlist: &Arc<crate::allowlist::UrlAllowlist>,
         connect_timeout: Duration,
         read_timeout: Duration,
+        custom_ca_certs: &[reqwest::Certificate],
     ) -> reqwest::Client {
         let gdal_headers = build_gdal_http_headers(allowlist);
         let redirect_allowlist = Arc::clone(allowlist);
-        let mut client_builder = reqwest::Client::builder()
-            .pool_max_idle_per_host(64)
-            .tcp_nodelay(true)
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many HTTP redirects");
-                }
-                if let Err(e) = redirect_allowlist.check_url(attempt.url().as_str()) {
-                    return attempt.error(e);
-                }
-                attempt.follow()
-            }));
+        let mut client_builder = apply_custom_ca_certs(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(64)
+                .tcp_nodelay(true)
+                .connect_timeout(connect_timeout)
+                .read_timeout(read_timeout)
+                .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() >= 10 {
+                        return attempt.error("too many HTTP redirects");
+                    }
+                    if let Err(e) = redirect_allowlist.check_url(attempt.url().as_str()) {
+                        return attempt.error(e);
+                    }
+                    attempt.follow()
+                })),
+            custom_ca_certs,
+        );
         if !gdal_headers.is_empty() {
             client_builder = client_builder.default_headers(gdal_headers);
         }
@@ -1881,12 +1991,58 @@ impl CogStore {
             .expect("invariant: reqwest HTTP client builder with static TLS config")
     }
 
+    fn build_cloud_http_client(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+        custom_ca_certs: &[reqwest::Certificate],
+    ) -> reqwest::Client {
+        let client_builder = apply_custom_ca_certs(
+            reqwest::Client::builder()
+                .pool_max_idle_per_host(64)
+                .tcp_nodelay(true)
+                .connect_timeout(connect_timeout)
+                .read_timeout(read_timeout)
+                .redirect(reqwest::redirect::Policy::none()),
+            custom_ca_certs,
+        );
+        #[allow(clippy::expect_used)]
+        client_builder
+            .build()
+            .expect("invariant: reqwest cloud HTTP client builder with static TLS config")
+    }
+
+    /// Add one or more PEM-encoded root CA certificates to both the public HTTP
+    /// client and the S3/cloud HTTP client, rebuilding both clients so outbound
+    /// HTTPS requests trust the supplied CA(s) alongside the compiled-in web roots.
+    pub fn with_extra_ca_pem(mut self, pem: &[u8]) -> Result<Self, IoError> {
+        let parsed = parse_pem_ca_certs(pem).map_err(|e| {
+            IoError::Transport(format!("failed to parse PEM CA certificates: {e}"))
+        })?;
+        self.custom_ca_certs.extend(parsed);
+        self.client = Self::build_http_client(
+            &self.allowlist,
+            self.http_connect_timeout,
+            self.http_read_timeout,
+            &self.custom_ca_certs,
+        );
+        self.cloud_client = Self::build_cloud_http_client(
+            self.http_connect_timeout,
+            self.http_read_timeout,
+            &self.custom_ca_certs,
+        );
+        Ok(self)
+    }
+
     /// Replace this store's URL/path allowlist and rebuild the outbound HTTP client's
     /// redirect-policy hook so redirects enforce the new policy as well.
     pub fn with_allowlist(mut self, allowlist: crate::allowlist::UrlAllowlist) -> Self {
         let allowlist = Arc::new(allowlist);
-        self.client =
-            Self::build_http_client(&allowlist, self.http_connect_timeout, self.http_read_timeout);
+        self.client = Self::build_http_client(
+            &allowlist,
+            self.http_connect_timeout,
+            self.http_read_timeout,
+            &self.custom_ca_certs,
+        );
         self.allowlist = allowlist;
         self
     }
@@ -5587,5 +5743,217 @@ mod tests {
         assert!(store.inner.rpc_views.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const TEST_CA_PEM_1: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICHjCCAcQCCQDL3eB7rhbr0DAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJDb2d6
+aWxsYSBUZXN0IENBIDEwHhcNMjYxMjAxMjE1NjAyWhcNMzYxMTI4MjE1NjAyWjAd
+MRswGQYDVQQDDBJDb2d6aWxsYSBUZXN0IENBIDEwggFLMIIBAwYHKoZIzj0CATCB
+9wIBATAsBgcqhkjOPQEBAiEA/////wAAAAEAAAAAAAAAAAAAAAD/////////////
+//8wWwQg/////wAAAAEAAAAAAAAAAAAAAAD///////////////wEIFrGNdiqOpPn
+s+u9VXaYhrxlHQawzFOw9jvOPD4n0mBLAxUAxJ02CIbnBJNqZnjhE50mt4GffpAE
+QQRrF9Hy4SxCR/i85uVjpEDydwN9gS3rM6D0oTlF2JjClk/jQuL+Gn+bjufrSnwP
+nhYrzjNXazFezsu2QGg3v1H1AiEA/////wAAAAD//////////7zm+q2nF56E87nK
+wvxjJVECAQEDQgAEj42JHMwkvPXKkMLathHd4oIOEBhsZ7kISfGDUKmA/xZT6UhV
+AbWuxM0sI01u+VyQu95JNFkbkSwHXeVjbOQPJDAKBggqhkjOPQQDAgNIADBFAiBz
+nMhQU90tkyUsYI7cz3AZUB446XqERrxqPBJBJ/U09QIhALhUu3eVf9ycC6sRXRbx
+fcI25uHCmd8RUy+eiWLTN0ju
+-----END CERTIFICATE-----
+";
+
+    const TEST_CA_PEM_2: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICHzCCAcQCCQCXAD1YteuC6zAKBggqhkjOPQQDAjAdMRswGQYDVQQDDBJDb2d6
+aWxsYSBUZXN0IENBIDIwHhcNMjYxMjAxMjE1NjAyWhcNMzYxMTI4MjE1NjAyWjAd
+MRswGQYDVQQDDBJDb2d6aWxsYSBUZXN0IENBIDIwggFLMIIBAwYHKoZIzj0CATCB
+9wIBATAsBgcqhkjOPQEBAiEA/////wAAAAEAAAAAAAAAAAAAAAD/////////////
+//8wWwQg/////wAAAAEAAAAAAAAAAAAAAAD///////////////wEIFrGNdiqOpPn
+s+u9VXaYhrxlHQawzFOw9jvOPD4n0mBLAxUAxJ02CIbnBJNqZnjhE50mt4GffpAE
+QQRrF9Hy4SxCR/i85uVjpEDydwN9gS3rM6D0oTlF2JjClk/jQuL+Gn+bjufrSnwP
+nhYrzjNXazFezsu2QGg3v1H1AiEA/////wAAAAD//////////7zm+q2nF56E87nK
+wvxjJVECAQEDQgAEFxRSH0KCK++sVIBPyBMclm3POYfgVQnpH7VKNrC+14KMdc8h
+k8NUMGwGLN4mHSwNsJLtuBEXaYHwt8wCr5131zAKBggqhkjOPQQDAgNJADBGAiEA
+4CALWi0AoBHKks6Ds16sNStjKpKX5B7uSBAp9iGJvFoCIQDA1/eouoWnkagqXb//
+XMoRBOr1UxTegx7x9Finp1A31Q==
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn custom_ca_bundle_parses_single_and_multi_cert_pem_and_attaches_to_reqwest_builder() {
+        let single = parse_pem_ca_certs(TEST_CA_PEM_1.as_bytes()).expect("valid single PEM cert");
+        assert_eq!(single.len(), 1);
+
+        let bundle_pem = format!("{TEST_CA_PEM_1}\n{TEST_CA_PEM_2}");
+        let bundle = parse_pem_ca_certs(bundle_pem.as_bytes()).expect("valid multi-cert PEM bundle");
+        assert_eq!(bundle.len(), 2);
+
+        // Attaching parsed CA certs to reqwest::Client::builder() succeeds cleanly.
+        let _client = apply_custom_ca_certs(reqwest::Client::builder(), &bundle)
+            .build()
+            .expect("reqwest client with custom CA bundle");
+
+        // Programmatic CogStoreBuilder::custom_ca_pem and CogStore::with_extra_ca_pem
+        // attach certs cleanly and survive with_allowlist client rebuilds.
+        let store = CogStore::builder()
+            .cache_mb(4)
+            .custom_ca_pem(bundle_pem.as_bytes().to_vec())
+            .build();
+        assert!(store.custom_ca_certs.len() >= 2);
+        let before = store.custom_ca_certs.len();
+        let store = store.with_allowlist(crate::allowlist::UrlAllowlist::new(
+            vec!["https://private-s3.internal/".into()],
+            false,
+        ));
+        assert_eq!(
+            store.custom_ca_certs.len(),
+            before,
+            "with_allowlist must preserve custom CA certs"
+        );
+    }
+
+    #[test]
+    fn custom_ca_bundle_env_var_priority_and_deduplication() {
+        let paths = custom_ca_bundle_paths_from(|var| match var {
+            "SSL_CERT_FILE" => Some("  /etc/ssl/corp-ca.pem  ".to_string()),
+            "AWS_CA_BUNDLE" => Some("/etc/ssl/corp-ca.pem".to_string()),
+            "CURL_CA_BUNDLE" => Some("   ".to_string()),
+            "REQUESTS_CA_BUNDLE" => Some("/etc/ssl/extra-ca.pem".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            paths,
+            vec![
+                ("SSL_CERT_FILE", "/etc/ssl/corp-ca.pem".to_string()),
+                ("REQUESTS_CA_BUNDLE", "/etc/ssl/extra-ca.pem".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_ca_bundle_missing_and_invalid_files_emit_warnings_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_ca_bundle_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid_path = dir.join("valid-ca.pem");
+        let invalid_path = dir.join("invalid-ca.pem");
+        let missing_path = dir.join("does-not-exist.pem");
+        std::fs::write(&valid_path, TEST_CA_PEM_1).unwrap();
+        std::fs::write(&invalid_path, b"not a valid PEM certificate").unwrap();
+
+        let paths = vec![
+            ("SSL_CERT_FILE", missing_path.to_string_lossy().to_string()),
+            ("AWS_CA_BUNDLE", invalid_path.to_string_lossy().to_string()),
+            ("CURL_CA_BUNDLE", valid_path.to_string_lossy().to_string()),
+        ];
+        let (certs, warnings) = load_custom_ca_certs_from_paths(&paths);
+        assert_eq!(certs.len(), 1, "valid bundle must still be loaded");
+        assert_eq!(warnings.len(), 2, "missing and invalid bundles must warn");
+        assert!(
+            warnings[0].contains("SSL_CERT_FILE") && warnings[0].contains("failed to read"),
+            "unexpected missing-file warning: {}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].contains("AWS_CA_BUNDLE") && warnings[1].contains("failed to parse"),
+            "unexpected invalid-PEM warning: {}",
+            warnings[1]
+        );
+
+        let err = CogStore::new(4 * 1024 * 1024)
+            .with_extra_ca_pem(b"not a pem")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("failed to parse PEM CA certificates"),
+            "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_error_chain_surfaces_nested_tls_cause_and_deduplicates() {
+        #[derive(Debug)]
+        struct ChainErr {
+            msg: &'static str,
+            src: Option<Box<ChainErr>>,
+        }
+        impl std::fmt::Display for ChainErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for ChainErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.src.as_deref().map(|s| s as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let err = ChainErr {
+            msg: "error sending request",
+            src: Some(Box::new(ChainErr {
+                msg: "client error (Connect)",
+                src: Some(Box::new(ChainErr {
+                    msg: "invalid peer certificate: UnknownIssuer",
+                    src: Some(Box::new(ChainErr {
+                        msg: "invalid peer certificate: UnknownIssuer",
+                        src: None,
+                    })),
+                })),
+            })),
+        };
+        let formatted = crate::error::format_error_chain(&err);
+        assert_eq!(
+            formatted,
+            "error sending request: client error (Connect): invalid peer certificate: UnknownIssuer"
+        );
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_surfaces_real_tls_handshake_source() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let req_err = client
+            .get(format!("https://{addr}/test.tif"))
+            .send()
+            .await
+            .expect_err("TLS handshake against plaintext HTTP listener must fail");
+
+        let io_err = crate::error::io_error_from_reqwest(req_err);
+        if let IoError::Http(inner) = &io_err {
+            assert_eq!(inner.to_string(), "error sending request");
+            let formatted = crate::error::format_reqwest_error(inner);
+            assert!(
+                formatted.starts_with("error sending request: ")
+                    && formatted.len() > "error sending request: ".len(),
+                "format_reqwest_error must include underlying TLS/connect cause, got: {formatted:?}"
+            );
+        } else {
+            panic!("expected IoError::Http, got: {io_err:?}");
+        }
+        let displayed = io_err.to_string();
+        assert!(
+            displayed.starts_with("HTTP error: error sending request: ")
+                && displayed.len() > "HTTP error: error sending request: ".len(),
+            "IoError::Http Display must include underlying TLS/connect cause, got: {displayed:?}"
+        );
+
+        let _ = server.await;
     }
 }

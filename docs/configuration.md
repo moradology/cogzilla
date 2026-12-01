@@ -44,6 +44,7 @@ S3, GCS, Azure, and HTTP behavior is set through the same environment variables 
 | `AWS_REQUEST_PAYER=requester` | Access requester-pays buckets. |
 | `AWS_REGION`, `AWS_DEFAULT_REGION` | Default region. A bucket in another region is discovered from S3's redirect and remembered. |
 | `AWS_ENDPOINT_URL`, `AWS_S3_ENDPOINT`, `AWS_HTTPS`, `AWS_VIRTUAL_HOSTING=FALSE` | S3-compatible stores (MinIO, Ceph, and so on) and path-style addressing. |
+| `SSL_CERT_FILE`, `AWS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE` | Additional PEM root CA bundle file(s) trusted by outbound HTTPS clients (both S3/cloud and public HTTP origins) alongside the compiled-in web roots — required for S3-compatible stores or HTTP origins signed by a private or corporate CA. Duplicate paths are loaded once; unreadable or invalid PEM files log a warning on stderr without aborting startup. |
 | `GDAL_HTTP_MAX_RETRY` (or `AWS_MAX_ATTEMPTS`) | Retries for transient failures. Default 3. |
 | `GDAL_HTTP_CONNECTTIMEOUT`, `GDAL_HTTP_TIMEOUT` | Connect timeout (default 10 s) and per-read timeout (default 30 s). Since 0.1.2. |
 | `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, `GDAL_HTTP_HEADER_FILE` | Custom HTTP auth/headers for `http(s)://` origins. Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials cannot be leaked to arbitrary hosts. |

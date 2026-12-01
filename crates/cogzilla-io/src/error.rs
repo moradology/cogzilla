@@ -12,7 +12,7 @@ pub enum IoError {
     #[error("filesystem error: {0}")]
     Fs(#[from] std::io::Error),
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    #[error("HTTP error: {0}")]
+    #[error("HTTP error: {}", format_reqwest_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("transport error: {0}")]
     Transport(String),
@@ -80,6 +80,34 @@ pub struct RangeResponse {
     /// Total object size in bytes parsed from `Content-Range: bytes start-end/<total>` (on `206`)
     /// or body length (on `200`), when known.
     pub total_size: Option<u64>,
+}
+
+/// Format an error together with its `source()` chain, skipping duplicate
+/// consecutive messages (for example when `std::io::Error` wraps an inner
+/// TLS error with identical `Display` output).
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub(crate) fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = err.to_string();
+    let mut prev = out.clone();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && msg != prev && !prev.contains(&msg) {
+            out.push_str(": ");
+            out.push_str(&msg);
+            prev = msg;
+        }
+        cur = src.source();
+    }
+    out
+}
+
+/// Format a `reqwest::Error` including its underlying `source()` chain so
+/// connection and TLS certificate failures (such as `UnknownIssuer`) are
+/// surfaced instead of being hidden behind `"error sending request"`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    format_error_chain(err)
 }
 
 /// Convert a `reqwest::Error` into `IoError`, surfacing any nested `IoError::Forbidden` thrown
