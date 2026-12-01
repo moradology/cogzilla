@@ -13,7 +13,7 @@ default = ["c-codecs"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli"] }
 cogzilla-proj = { path = "../cogzilla-proj" }
 serde_json.workspace = true
 thiserror.workspace = true

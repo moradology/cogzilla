@@ -12,13 +12,13 @@ description = "Minimal pure-Rust ranged Apache Parquet reader for Kerchunk refer
 test-util = []
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli"] }
 serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli", "c-codecs"] }
 
 [lints]
 workspace = true
