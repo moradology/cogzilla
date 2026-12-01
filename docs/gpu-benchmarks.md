@@ -175,12 +175,16 @@ Live HTTP overload benchmarks via [e2e_aimd_overload_bench.rs](../crates/cogzill
 - **Encoded-tile cache was disabled**: Production deployments with `--tile-cache-mb` serve repeat tiles directly from memory without touching CPU or GPU; these numbers measure cache-miss rendering capacity.
 - **Tail latency isolation under mixed load**: With `GpuCoalescer` depth-2 pipelining, running heavy `2048²` bbox/stats/zonal jobs concurrently keeps live tile p99 at **19.6 ms** on RTX 3090 Ti (vs `254.2 ms` CPU) and **73.8 ms** on M5 (vs `321.5 ms` CPU).
 - **When CPU stays faster**: Very small cold Bilinear single-band tiles on high-dispatch-floor GPUs (like Metal's ~1.5 ms floor) and stacks exceeding the adapter's `max_storage_buffer_binding_size` / `max_buffer_size` are automatically routed to CPU by `DispatchPolicy` and buffer-size guards.
+- **CPU-vs-GPU parity verification**: Nightly CI (`.github/workflows/diff-oracle.yml`) runs on GPU-less Ubuntu runners with `--cpu-only`. Full CPU-vs-GPU parity (`--check-cpu-vs-gpu`) is run locally on hardware Metal/Vulkan GPUs (see Reproducing below).
 
 ## Reproducing
 
 ```bash
 # Run the sustained 4-scenario soak benchmark (CPU vs GPU)
 cargo run --release -p cogzilla-server --example e2e_realistic_workload_bench
+
+# Verify CPU-vs-GPU parity across the adversarial differential oracle (requires a hardware GPU)
+benches/.venv/bin/python benches/adversarial_diff_oracle.py --check-cpu-vs-gpu --cogzilla-bin target/release/cogzilla-server
 
 # Pin a specific GPU on multi-GPU Linux hosts
 COGZILLA_GPU_INDEX=0 cargo run --release -p cogzilla-server --example e2e_realistic_workload_bench

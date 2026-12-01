@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
 """
-Adversarial Differential Oracle: proves cogzilla is EQUAL or INTENTIONALLY BETTER
-than stock TiTiler 2.4.1 across ~240 hard edge cases and synthetic torture COGs.
+Adversarial Differential Oracle: verifies cogzilla is EQUAL or INTENTIONALLY BETTER
+than pinned TiTiler 2.4.1 (rio-tiler 9.4.14, rasterio 1.5.2), titiler.xarray, and
+titiler.mosaic across 1,566 checks (1,269 reference-compared + 297 structural/self-checked).
 
-Every check is classified into one of two strict contracts:
-  - PARITY: cogzilla MUST match TiTiler 2.4.1 within tight tolerances (status, shape,
-    dtype, pixel PSNR/MAE, stats, point values, GeoTIFF georeferencing).
-  - INTENTIONALLY_BETTER: cogzilla MUST satisfy its documented improved contract
-    (docs/titiler-divergences.md) while confirming TiTiler's known limitation.
+Check breakdown:
+  - Reference-compared (1,269 checks against live TiTiler / titiler.xarray / titiler.mosaic):
+      - PARITY: cogzilla MUST match TiTiler 2.4.1 within tight tolerances (status, shape,
+        dtype, pixel PSNR/MAE, stats, point values, GeoTIFF georeferencing).
+      - INTENTIONALLY_BETTER / STRICT: cogzilla MUST satisfy its documented improved contract
+        (docs/titiler-divergences.md) while confirming TiTiler 2.4.1's known limitation.
+  - Structural / self-checked (297 checks, no live reference server):
+      - Protocol/HTTP headers, fault injection & retry resilience, Zarr v2/v3 codecs & CF
+        metadata, WMS, catalog/MosaicJSON extensions, security checks, and analytical DEM invariants.
 
 Supports:
-  --cpu-only           Run cogzilla with COGZILLA_GPU_POLICY=never (primary CPU path)
+  --cpu-only           Run cogzilla with COGZILLA_GPU_POLICY=never (primary CPU path; used in CI)
   --check-cpu-vs-gpu   Also compare CPU-only cogzilla vs default GPU-enabled cogzilla
+                       (local verification on hardware GPUs; nightly CI runs --cpu-only)
   --only SUBSTR        Filter checks by substring
   --json-out PATH      Write machine-readable JSON report
 
-Exits 0 iff 100% of checks pass (zero unexplained discrepancies).
+Exits 0 iff 100% of matched checks pass (and >= 1 check matched).
 """
 
 from __future__ import annotations

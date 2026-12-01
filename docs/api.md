@@ -1,6 +1,6 @@
 # API
 
-`cogzilla-server` implements the routers of TiTiler 2.4 that do not need Postgres, so MapLibre, Leaflet, OpenLayers and QGIS clients can switch by changing the base URL. The `/cog`, `/stac`, `/colorMaps`, `/algorithms`, and `/tileMatrixSets` routes below are covered by 174 differential HTTP checks against a live TiTiler (`benches/titiler_diff_oracle.py`), all passing on `main`. The titiler-pgstac routes, which do need Postgres, are described under [pgSTAC](#pgstac).
+`cogzilla-server` implements the routers of TiTiler 2.4 that do not need Postgres, so MapLibre, Leaflet, OpenLayers and QGIS clients can switch by changing the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/colorMaps`, `/algorithms`, and `/tileMatrixSets` routes below are covered by **1,759** checks in the nightly differential oracle suite: **193** reference-compared checks in `benches/titiler_diff_oracle.py` (default `cog,stac,mosaicjson` families; +5 optional `zarr` checks) plus **1,566** checks in `benches/adversarial_diff_oracle.py` (**1,269** reference-compared against pinned TiTiler 2.4.1 / `titiler.xarray` / `titiler.mosaic` and **297** structural/self-checked cases), all passing on `main` (CPU-only in CI). The titiler-pgstac routes, which do need Postgres, are described under [pgSTAC](#pgstac).
 
 **`/cog/*`** (TiTiler's `TilerFactory`)
 
