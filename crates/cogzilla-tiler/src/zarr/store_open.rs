@@ -49,9 +49,9 @@ async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
 ) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
     if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
         && let Some(zmeta_bytes) = store.get(".zmetadata").await?
-        && cogzilla_zarr::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
+        && super::kerchunk_parquet::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
     {
-        let pstore = cogzilla_zarr::ParquetRefStore::from_zmetadata_bytes(
+        let pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
             store.clone(),
             manifest_uri,
             &zmeta_bytes,

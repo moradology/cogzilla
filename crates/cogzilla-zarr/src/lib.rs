@@ -20,9 +20,9 @@
 //!   ([`MultiscalePyramid`]).
 //! - **Stores & virtual manifests** ([`ZarrStore`], [`MemoryStore`], [`FsStore`]): pluggable async
 //!   store trait with built-in local filesystem and in-memory implementations, plus virtual
-//!   reference stores for Kerchunk JSON ([`KerchunkStore`]), Kerchunk Parquet
-//!   ([`ParquetRefStore`]), and Icechunk repositories ([`IcechunkStore`]). Remote object-store
-//!   transport (S3, GCS, Azure, HTTP) is provided by `cogzilla-io`.
+//!   reference stores for Kerchunk JSON ([`KerchunkStore`]) and Icechunk repositories
+//!   ([`IcechunkStore`]). Remote object-store transport (S3, GCS, Azure, HTTP) is provided by
+//!   `cogzilla-io`.
 //! - **Sharding & codec pipeline** ([`ShardingConfig`], [`ShardIndexCache`],
 //!   [`decode_chunk_bytes`]): decodes Zarr v3 `sharding_indexed` inner chunks and codec chains
 //!   ([`SUPPORTED_CODECS`]). Zarr v2 metadata is accepted when it converts to the v3 chain.
@@ -92,7 +92,6 @@ pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
-pub mod kerchunk_parquet;
 pub mod multiscales;
 pub mod reader;
 mod scientific;
@@ -129,7 +128,6 @@ pub use geo::{
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
-pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
     ChunkWindow, ChunkWindowRequest, DEFAULT_MAX_CHUNKS_PER_REQUEST,

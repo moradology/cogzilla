@@ -7,6 +7,7 @@ pub mod cache;
 pub mod grid;
 mod grid_coords;
 mod grid_plan;
+pub mod kerchunk_parquet;
 pub mod metadata;
 pub mod ops;
 mod reader;
@@ -47,6 +48,9 @@ pub use self::grid_coords::{
 pub use self::grid_plan::{
     build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
     wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
+};
+pub use self::kerchunk_parquet::{
+    DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore, is_kerchunk_parquet_store,
 };
 pub use self::render_encode::window_blocks_as_band_source;
 pub use self::render::{
