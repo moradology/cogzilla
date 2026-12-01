@@ -228,7 +228,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
     let mut info = json!({
         "bounds": geo.bounds,
         "wgs84_bounds": wgs84,
-        "crs": geo.crs.description,
+        "crs": geo.crs.info_label(),
         "width": width,
         "height": height,
         "count": count,

@@ -454,7 +454,9 @@ async fn pmtiles_metadata_wmts_tilejson_map_html_and_validator_swap() {
     ).await;
 
     assert_eq!(get_ok_json(&engine, &format!("/pmtiles/info.geojson?url={url}")).await["type"], "Feature");
-    assert_eq!(get_ok_json(&engine, &format!("/pmtiles/bounds?url={url}")).await["bounds"].as_array().unwrap().len(), 4);
+    let bounds = get_ok_json(&engine, &format!("/pmtiles/bounds?url={url}")).await;
+    assert_eq!((bounds["bounds"].as_array().unwrap().len(), &bounds["crs"]), (4, &json!("http://www.opengis.net/def/crs/EPSG/0/4326")));
+    assert_eq!(get_ok_json(&engine, &format!("/pmtiles/bounds?url={url}&crs=epsg:3857")).await["crs"], "http://www.opengis.net/def/crs/EPSG/0/3857");
     let tj = get_ok_json(&engine, &format!("/pmtiles/tilejson.json?url={url}&algorithm=hillshade&azimuth=300")).await;
     let tmpl = tj["tiles"][0].as_str().unwrap();
     assert!(tmpl.contains("/pmtiles/tiles/WebMercatorQuad/{z}/{x}/{y}") && tmpl.contains("algorithm=hillshade") && tmpl.contains("azimuth=300"));

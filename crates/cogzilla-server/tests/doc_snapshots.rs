@@ -1116,6 +1116,79 @@ async fn openapi_operations_declare_their_path_parameters_and_responses() {
     }
 }
 
+// TiTiler's `/bounds` (0.19 to 0.24; 0.25 dropped the route) answered with the bounds and
+// the CRS they are in: `http://www.opengis.net/def/crs/EPSG/0/4326`, or the `crs=` asked
+// for. The reprojected numbers below are what titiler.core / titiler.xarray 0.24.2 return
+// for the same grids.
+#[tokio::test]
+async fn bounds_documents_name_the_crs_of_their_bounds() {
+    let wgs84 = "http://www.opengis.net/def/crs/EPSG/0/4326";
+    let web_mercator = "http://www.opengis.net/def/crs/EPSG/0/3857";
+    let engine = test_engine();
+    let (_cog, cog) = cog_fixture();
+    let (_stac, stac) = stac_fixture();
+    let (_mosaicjson, mosaicjson) = mosaicjson_bounds_fixture();
+    let (_zarr, zarr) = zarr_metadata_fixture();
+    let (_named, named) = named_mosaic_fixture();
+    engine.register_catalog("demo", cogzilla_server::load_catalog_json_file(&named).unwrap());
+    let mosaicjson = quoted_fixture_uri("/mosaicjson/bounds", &mosaicjson);
+    let cases: [(String, [f64; 4], Option<[f64; 4]>); 5] = [
+        (
+            format!("/cog/bounds?url={cog}"),
+            [-123.00000000000001, 37.49487858304972, -122.29974823267558, 38.05069716439784],
+            Some([-13692297.36757265, 4508312.805344957, -13614345.697407005, 4586590.099473835]),
+        ),
+        (format!("/stac/bounds?url={stac}"), [10.0, 20.0, 12.0, 22.0], None),
+        (mosaicjson, [-122.5, 37.5, -122.0, 38.0], None),
+        ("/mosaic/demo/bounds?".to_string(), [-122.5, 37.5, -122.0, 38.0], None),
+        (
+            format!("/zarr/bounds?url={zarr}"),
+            [-122.5, 37.5, -122.0, 38.0],
+            Some([-13636637.622176014, 4509031.393076654, -13580977.876779376, 4579425.812870099]),
+        ),
+    ];
+    let close = |got: &Value, want: [f64; 4], uri: &str| {
+        let got: Vec<f64> = got.as_array().expect("bounds").iter().map(|v| v.as_f64().unwrap()).collect();
+        assert_eq!(got.len(), 4, "{uri}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-9 * w.abs().max(1.0), "{uri}: {got:?} is not {want:?}");
+        }
+    };
+    for (uri, degrees, metres) in cases {
+        let plain = json_document_with_engine(&engine, None, &uri).await;
+        assert_eq!(plain["crs"], wgs84, "{uri}");
+        close(&plain["bounds"], degrees, &uri);
+        for spelling in ["epsg:4326", "EPSG:4326"] {
+            let asked = json_document_with_engine(&engine, None, &format!("{uri}&crs={spelling}")).await;
+            assert_eq!((&asked["crs"], &asked["bounds"]), (&json!(wgs84), &plain["bounds"]), "{uri} {spelling}");
+        }
+        let uri = format!("{uri}&crs=epsg:3857");
+        let projected = json_document_with_engine(&engine, None, &uri).await;
+        assert_eq!(projected["crs"], web_mercator, "{uri}");
+        let bounds = projected["bounds"].as_array().expect("bounds");
+        assert!(bounds[0].as_f64().unwrap().abs() > 1e6, "{uri}: {bounds:?} are not metres");
+        if let Some(metres) = metres {
+            close(&projected["bounds"], metres, &uri);
+        }
+    }
+}
+
+// titiler.xarray 2.4.1 `/info` names the CRS by its OGC URI, as TiTiler does for a COG.
+#[tokio::test]
+async fn zarr_info_names_its_crs_by_ogc_uri() {
+    for (fixture, epsg) in [(zarr_metadata_fixture as fn() -> (TempDir, String), 4326), (zarr_twin_fixture, 3857)] {
+        let (temp, url) = fixture();
+        let uri = format!("http://www.opengis.net/def/crs/EPSG/0/{epsg}");
+        let info = json_document(Some(&temp), &format!("/zarr/info?url={url}")).await;
+        assert_eq!(info["crs"], uri);
+        let feature = json_document(Some(&temp), &format!("/zarr/info.geojson?url={url}")).await;
+        assert_eq!(feature["properties"]["crs"], uri);
+    }
+    let (temp, url) = stac_fixture();
+    let info = json_document(Some(&temp), &format!("/stac/info?url={url}&assets=temp_zarr")).await;
+    assert_eq!(info["temp_zarr"]["crs"], "http://www.opengis.net/def/crs/EPSG/0/4326");
+}
+
 /// A file or directory name with every character that has a meaning in a URL query or in
 /// XML: `&` and `=` separate pairs, `#` starts a fragment, `+` and `%20` are both a space,
 /// `%` starts an escape, `<`, `"`, `'` end XML text or an attribute, and `{z}` is a

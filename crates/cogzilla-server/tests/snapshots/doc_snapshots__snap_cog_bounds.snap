@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/cog/bounds?url={url}&crs=epsg:3857\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/cog/bounds?url={url}&crs=epsg:3857\")).await"
 ---
 {
   "bounds": [
@@ -8,5 +8,6 @@ expression: "json_document(&format!(\"/cog/bounds?url={url}&crs=epsg:3857\")).aw
     4508312.805,
     -13614345.7,
     4586590.099
-  ]
+  ],
+  "crs": "http://www.opengis.net/def/crs/EPSG/0/3857"
 }

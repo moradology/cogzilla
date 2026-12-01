@@ -171,7 +171,7 @@ async fn handle_bounds(
     } else {
         wgs84
     };
-    Ok(json_ok(&json!({ "bounds": bounds }), "application/json"))
+    Ok(json_ok(&crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()), "application/json"))
 }
 
 async fn handle_tilejson(

@@ -55,11 +55,13 @@ pub(super) async fn handle_bounds(
     q: &ZarrQuery,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let reader = open_zarr_reader(engine, q, false, false).await?;
-    let bounds = reader.info().bounds_wgs84;
-    Ok(json_ok(
-        &json!({ "bounds": bounds, "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84" }),
-        "application/json",
-    ))
+    let asked = q.common.bounds_crs.as_ref();
+    let mut bounds = reader.info().bounds_wgs84;
+    if let Some((dst, epsg)) = asked {
+        bounds = crate::http::geo::reproject_wgs84_bounds(bounds, dst)
+            .map_err(|e| ZarrError::UnsupportedCrs { crs: format!("EPSG:{epsg}"), detail: e.to_string() })?;
+    }
+    Ok(json_ok(&crate::http::geo::bounds_document(bounds, asked), "application/json"))
 }
 
 pub(super) async fn handle_validate(

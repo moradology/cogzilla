@@ -343,7 +343,7 @@ pub fn build_zarr_asset_info_value<S: ByteStore>(z: &OpenedZarrAsset<S>) -> Valu
     let mut info = json!({
         "bounds": z.geo.bounds,
         "wgs84_bounds": z.wgs84_bounds,
-        "crs": z.geo.crs.description,
+        "crs": z.geo.crs.info_label(),
         "width": width,
         "height": height,
         "count": 1,

@@ -185,7 +185,7 @@ where
                 }
                 None => bounds,
             };
-            Ok((Bytes::from(serde_json::json!({ "bounds": bounds }).to_string()), "application/json"))
+            Ok((Bytes::from(crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()).to_string()), "application/json"))
         }.await,
         (Method::GET, ["validate"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;

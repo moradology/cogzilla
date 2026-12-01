@@ -31,7 +31,7 @@ pub(super) async fn handle_bounds(engine: &TileEngine, stac_source: &StacSource,
     let items = stac_source.load_epochs(engine).await?;
     let mut bounds = compute_epochs_wgs84_bounds(engine, &items, None, pq).await?;
     if let Some((ref dst, _)) = pq.bounds_crs { bounds = reproject_wgs84_bounds(bounds, dst)?; }
-    Ok((Bytes::from(serde_json::json!({"bounds": bounds}).to_string()), "application/json"))
+    Ok((Bytes::from(crate::http::geo::bounds_document(bounds, pq.bounds_crs.as_ref()).to_string()), "application/json"))
 }
 
 pub(super) async fn handle_info(engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery, as_geojson: bool) -> Result<(Bytes, &'static str), EngineError> {
