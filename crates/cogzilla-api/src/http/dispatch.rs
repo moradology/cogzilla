@@ -769,6 +769,15 @@ where
         return Ok(resp);
     }
 
+    // The query is repeated in tile URL templates (TileJSON `tiles`, WMTS `ResourceURL`),
+    // where a client reads `{z}` as a placeholder. A brace sent unencoded is percent-encoded
+    // here, which every parser decodes to the same value.
+    let raw_query_braced: std::borrow::Cow<'_, str> = if raw_query_orig.contains(['{', '}']) {
+        std::borrow::Cow::Owned(raw_query_orig.replace('{', "%7B").replace('}', "%7D"))
+    } else {
+        std::borrow::Cow::Borrowed(raw_query_orig)
+    };
+    let raw_query_orig: &str = raw_query_braced.as_ref();
     #[cfg(feature = "pgstac")]
     let raw_query_cow: std::borrow::Cow<'_, str> = if path.starts_with("/searches/") || path.starts_with("/collections/") {
         std::borrow::Cow::Owned(pgstac::plain_numbers(raw_query_orig))

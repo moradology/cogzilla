@@ -1115,3 +1115,155 @@ async fn openapi_operations_declare_their_path_parameters_and_responses() {
         assert!(named("format").is_some_and(|p| p["in"] == "path"));
     }
 }
+
+/// A file or directory name with every character that has a meaning in a URL query or in
+/// XML: `&` and `=` separate pairs, `#` starts a fragment, `+` and `%20` are both a space,
+/// `%` starts an escape, `<`, `"`, `'` end XML text or an attribute, and `{z}` is a
+/// placeholder in a tile URL template.
+const AWKWARD_NAME: &str = "a&b=c #d+e %41f<g>\"h'{z}{x}";
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    if from.is_dir() {
+        fs::create_dir(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            copy_tree(&entry.path(), &to.join(entry.file_name()));
+        }
+    } else {
+        fs::copy(from, to).unwrap();
+    }
+}
+
+/// RFC 3986 percent-encoding of everything but unreserved characters (a space is `%20`).
+fn percent_encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `application/x-www-form-urlencoded` encoding, as Python's `urlencode` writes it (a space
+/// is `+`).
+fn form_encoded(text: &str) -> String {
+    reqwest::Url::parse_with_params("http://localhost/", [("k", text)]).unwrap().query().unwrap()[2..].to_string()
+}
+
+fn xml_unescaped(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The XYZ tile of `tms` zoom `z` holding a WGS84 point (Web Mercator tiling).
+fn web_mercator_tile(lon: f64, lat: f64, z: u32) -> (u32, u32) {
+    let n = f64::from(1u32 << z);
+    let x = (lon + 180.0) / 360.0 * n;
+    let y = (1.0 - lat.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * n;
+    (x as u32, y as u32)
+}
+
+// A tile URL template is only useful if the URL it makes names the dataset the document was
+// asked for. TiTiler 2.4.1 rebuilds the query with `urlencode`; cogzilla repeats the query
+// it was sent. Either way the `url` in the template has to decode to the same name, the
+// tile behind it has to be that dataset's, and inside WMTS XML the `&` between parameters
+// has to be `&amp;`.
+#[tokio::test]
+async fn tile_templates_keep_an_awkwardly_named_dataset_url() {
+    let engine = test_engine();
+    type Fixture = fn() -> (TempDir, String);
+    let cases: [(&str, Fixture, &str, Option<(u32, u32, u32)>); 4] = [
+        ("cog", cog_fixture, "&bidx=1&rescale=0,1", None),
+        ("stac", stac_fixture, "&assets=temp_zarr&rescale=0,100", None),
+        ("mosaicjson", mosaicjson_fixture, "&rescale=0,2000", Some((12, 655, 1583))),
+        ("zarr", zarr_twin_fixture, "&rescale=0,1000", None),
+    ];
+    for (family, fixture, extra, tile) in cases {
+        let (_temp, plain) = fixture();
+        let plain_path = std::path::Path::new(&plain);
+        let extension = plain_path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        let awkward_path = plain_path.with_file_name(format!("{AWKWARD_NAME}{extension}"));
+        copy_tree(plain_path, &awkward_path);
+        let awkward = awkward_path.to_string_lossy().into_owned();
+
+        // Sent raw, the name is cut at its first `&`, in cogzilla as in TiTiler.
+        let raw = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/tilejson.json?url={}{extra}", awkward.replace(' ', "%20")), &[]).await;
+        assert_ne!(raw.status, StatusCode::OK, "{family}: a raw url");
+
+        // `{` and `}` reach a server unencoded from a browser (the WHATWG URL query
+        // percent-encode set leaves them alone). In a template they would read as a placeholder.
+        let braces = [("braces", percent_encoded(&awkward).replace("%7B", "{").replace("%7D", "}"))];
+        assert!(braces[0].1.contains("{z}"));
+        for (encoding, encoded) in [("percent", percent_encoded(&awkward)), ("form", form_encoded(&awkward))].into_iter().chain(braces) {
+            let context = format!("{family}, {encoding}-encoded");
+            let query = format!("url={encoded}{extra}");
+            let headers = [("host", SERVER_HOST)];
+            let origin = format!("http://{SERVER_HOST}");
+
+            let tilejson = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/tilejson.json?{query}"), &headers).await;
+            assert_eq!(tilejson.status, StatusCode::OK, "{context}: {}", String::from_utf8_lossy(&tilejson.body));
+            let tilejson = tilejson.json();
+            let (z, x, y) = tile.unwrap_or_else(|| {
+                let z = tilejson["minzoom"].as_u64().unwrap() as u32;
+                let center = &tilejson["center"];
+                let (x, y) = web_mercator_tile(center[0].as_f64().unwrap(), center[1].as_f64().unwrap(), z);
+                (z, x, y)
+            });
+            let xyz_template = tilejson["tiles"][0].as_str().unwrap().to_string();
+
+            let capabilities = get_hdrs(&engine, &format!("/{family}/WebMercatorQuad/WMTSCapabilities.xml?{query}"), &headers).await;
+            assert_eq!(capabilities.status, StatusCode::OK, "{context}");
+            let capabilities = String::from_utf8(capabilities.body.to_vec()).unwrap();
+            // Well-formed where the query is repeated: every `&` starts one of XML's five
+            // entities, and no `<` or `"` of the name is left inside an attribute.
+            for (at, _) in capabilities.match_indices('&') {
+                let rest = &capabilities[at..];
+                assert!(
+                    ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"].iter().any(|entity| rest.starts_with(entity)),
+                    "{context}: bare & in WMTS XML at {}",
+                    &rest[..rest.len().min(60)]
+                );
+            }
+            let resource = capabilities.split("<ResourceURL ").nth(1).expect("ResourceURL");
+            let resource = &resource[..resource.find("/>").unwrap()];
+            assert!(!resource.contains('<'), "{context}: {resource}");
+            let wmts_template = xml_unescaped(xml_attribute(resource, "template"))
+                .replace("{TileMatrix}", "{z}")
+                .replace("{TileCol}", "{x}")
+                .replace("{TileRow}", "{y}");
+
+            for (document, template) in [("TileJSON", xyz_template), ("WMTS", wmts_template)] {
+                let context = format!("{context}, {document} template {template}");
+                let filled = template
+                    .replace("{z}", &z.to_string())
+                    .replace("{x}", &x.to_string())
+                    .replace("{y}", &y.to_string());
+                assert!(!filled.contains(' '), "{context}");
+                // An independent parser (the `url` crate) reads the same name out of it.
+                let parsed = reqwest::Url::parse(&filled).unwrap_or_else(|e| panic!("{context}: {e}"));
+                let urls: Vec<String> = parsed
+                    .query_pairs()
+                    .filter(|(key, _)| key == "url")
+                    .map(|(_, value)| value.into_owned())
+                    .collect();
+                assert_eq!(urls, std::slice::from_ref(&awkward), "{context}");
+
+                let uri = filled.strip_prefix(&origin).unwrap_or_else(|| panic!("{context}: origin"));
+                let through_template = get_hdrs(&engine, uri, &[]).await;
+                assert_eq!(through_template.status, StatusCode::OK, "{context}: {}", String::from_utf8_lossy(&through_template.body));
+                // The same request for the copy under its plain name returns the same tile.
+                let mut plain_uri = parsed.clone();
+                plain_uri.query_pairs_mut().clear().extend_pairs(
+                    parsed.query_pairs().map(|(key, value)| if key == "url" { (key, plain.as_str().into()) } else { (key, value) }),
+                );
+                let plain_tile = get_hdrs(&engine, &format!("{}?{}", plain_uri.path(), plain_uri.query().unwrap()), &[]).await;
+                assert_eq!(plain_tile.status, StatusCode::OK, "{context}");
+                assert!(plain_tile.body.len() > 100, "{context}");
+                assert_eq!(through_template.body, plain_tile.body, "{context}");
+            }
+        }
+    }
+}
