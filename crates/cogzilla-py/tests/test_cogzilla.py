@@ -692,3 +692,62 @@ def test_stub_covers_cogzilla_public_api_and_py_typed():
                 if attr.startswith("_"):
                     continue
                 assert attr in allowed, f"Missing class attribute in _cogzilla.pyi: {name}.{attr}"
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [np.uint8, np.uint16, np.int32, np.float32, np.float64, np.bool_],
+)
+def test_from_numpy_fortran_and_strided_layouts(dtype):
+    """Regression test for #1147: Fortran-contiguous and strided arrays must preserve (C, H, W)."""
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 3.0, 2.0], crs="EPSG:4326", width=3, height=2)
+
+    if dtype is np.bool_:
+        # Asymmetric 2x2x3 pattern whose Fortran memory order differs from C order.
+        base = np.array(
+            [
+                [[True, False, False], [False, True, False]],
+                [[False, False, True], [True, True, False]],
+            ],
+            dtype=np.bool_,
+        )
+    else:
+        base = np.arange(1, 13, dtype=dtype).reshape(2, 2, 3)
+
+    # 1. C-contiguous fast path
+    c_arr = np.ascontiguousarray(base)
+    assert c_arr.flags["C_CONTIGUOUS"]
+    res_c = cogzilla.RasterArray.from_numpy(c_arr, gbox)
+    assert res_c.shape == (2, 2, 3)
+    assert np.array_equal(res_c.data, base)
+    assert res_c.data.flags["C_CONTIGUOUS"]
+
+    # 2. Fortran-contiguous input (used to silently scramble pixels/bands via as_slice())
+    f_arr = np.asfortranarray(base)
+    assert f_arr.flags["F_CONTIGUOUS"] and not f_arr.flags["C_CONTIGUOUS"]
+    res_f = cogzilla.RasterArray.from_numpy(f_arr, gbox)
+    assert res_f.shape == (2, 2, 3)
+    assert np.array_equal(res_f.data, f_arr)
+    assert np.array_equal(res_f.data, base)
+    assert res_f.data.flags["C_CONTIGUOUS"]
+
+    # 3. Non-contiguous strided slice (neither C- nor F-contiguous)
+    padded = np.zeros((2, 4, 6), dtype=dtype)
+    padded[:, ::2, ::2] = base
+    sliced = padded[:, ::2, ::2]
+    assert not sliced.flags["C_CONTIGUOUS"] and not sliced.flags["F_CONTIGUOUS"]
+    res_s = cogzilla.RasterArray.from_numpy(sliced, gbox)
+    assert res_s.shape == (2, 2, 3)
+    assert np.array_equal(res_s.data, sliced)
+    assert np.array_equal(res_s.data, base)
+
+    # 4. Transposed HWC -> CHW view and negative-stride flipped view
+    hwc = np.ascontiguousarray(np.transpose(base, (1, 2, 0)))
+    transposed = np.transpose(hwc, (2, 0, 1))
+    assert not transposed.flags["C_CONTIGUOUS"]
+    res_t = cogzilla.RasterArray.from_numpy(transposed, gbox)
+    assert np.array_equal(res_t.data, base)
+
+    flipped = base[:, ::-1, ::-1]
+    res_flip = cogzilla.RasterArray.from_numpy(flipped, gbox)
+    assert np.array_equal(res_flip.data, flipped)
