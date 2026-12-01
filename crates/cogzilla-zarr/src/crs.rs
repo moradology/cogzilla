@@ -17,9 +17,10 @@
 use std::collections::BTreeMap;
 
 use cogzilla_proj::{
-    AlbersEqualArea, CrsModel, CylindricalEqualArea, Ellipsoid, EqualEarth, Geostationary,
-    HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea, LambertConformalConic,
-    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator,
+    AlbersEqualArea, CrsModel, CylindricalEqualArea, DeclaredCrsParams, Ellipsoid, EqualEarth,
+    Geostationary, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
+    LambertConformalConic, PolarStereographic, RotatedPole, Sinusoidal, SweepAxis,
+    TransverseMercator, validate_crs_params_against_epsg,
 };
 use serde_json::Value;
 
@@ -592,8 +593,22 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
     match val {
         Value::String(s) => {
             let trimmed = s.trim();
-            if let Some(code) = parse_epsg_str(trimmed).or_else(|| extract_epsg_from_wkt(trimmed)) {
+            if let Some(code) = parse_epsg_str(trimmed) {
                 return Ok(code);
+            }
+            if !trimmed.is_empty() {
+                match CrsModel::from_wkt(trimmed) {
+                    Ok((_, code)) => return Ok(code),
+                    Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
+                        if reason.contains("contradict") =>
+                    {
+                        return Err(ZarrError::UnsupportedCrs {
+                            crs: crs_snippet(trimmed),
+                            detail: format!("{attr}: {reason}"),
+                        });
+                    }
+                    Err(_) => {}
+                }
             }
             Err(ZarrError::UnsupportedCrs {
                 crs: crs_snippet(trimmed),
@@ -602,14 +617,16 @@ fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
                 ),
             })
         }
-        Value::Object(_) => extract_epsg_from_projjson(val).ok_or_else(|| {
-            ZarrError::UnsupportedCrs {
+        Value::Object(_) => {
+            let code = extract_epsg_from_projjson(val).ok_or_else(|| ZarrError::UnsupportedCrs {
                 crs: attr.to_string(),
                 detail: format!(
                     "unsupported {attr} attribute: PROJJSON object has no recognized EPSG identifier"
                 ),
-            }
-        }),
+            })?;
+            validate_projjson_against_epsg(attr, val, code)?;
+            Ok(code)
+        }
         _ => Err(ZarrError::UnsupportedCrs {
             crs: attr.to_string(),
             detail: format!(
@@ -629,13 +646,27 @@ fn parse_wkt_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
                     detail: format!("{attr} attribute is empty"),
                 });
             }
-            if let Some(code) = extract_epsg_from_wkt(trimmed) {
-                return Ok(code);
+            match CrsModel::from_wkt(trimmed) {
+                Ok((_, code)) => Ok(code),
+                Err(cogzilla_proj::ProjError::InvalidCrsString { reason, .. })
+                    if reason.contains("contradict") =>
+                {
+                    Err(ZarrError::UnsupportedCrs {
+                        crs: crs_snippet(trimmed),
+                        detail: format!("{attr}: {reason}"),
+                    })
+                }
+                Err(cogzilla_proj::ProjError::UnsupportedCrs { reason, .. }) => {
+                    Err(ZarrError::UnsupportedCrs {
+                        crs: crs_snippet(trimmed),
+                        detail: format!("{attr}: {reason}"),
+                    })
+                }
+                Err(_) => Err(ZarrError::UnsupportedCrs {
+                    crs: crs_snippet(trimmed),
+                    detail: format!("{attr} WKT CRS has no recognized trailing EPSG authority code"),
+                }),
             }
-            Err(ZarrError::UnsupportedCrs {
-                crs: crs_snippet(trimmed),
-                detail: format!("{attr} WKT CRS has no recognized trailing EPSG authority code"),
-            })
         }
         _ => Err(ZarrError::UnsupportedCrs {
             crs: attr.to_string(),
@@ -646,16 +677,19 @@ fn parse_wkt_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
 
 fn parse_projjson_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
     match val {
-        Value::Object(_) => extract_epsg_from_projjson(val).ok_or_else(|| {
-            ZarrError::UnsupportedCrs {
+        Value::Object(_) => {
+            let code = extract_epsg_from_projjson(val).ok_or_else(|| ZarrError::UnsupportedCrs {
                 crs: attr.to_string(),
                 detail: format!("{attr} PROJJSON has no recognized EPSG identifier"),
-            }
-        }),
+            })?;
+            validate_projjson_against_epsg(attr, val, code)?;
+            Ok(code)
+        }
         Value::String(s) => {
             if let Ok(parsed) = serde_json::from_str::<Value>(s.trim())
                 && let Some(code) = extract_epsg_from_projjson(&parsed)
             {
+                validate_projjson_against_epsg(attr, &parsed, code)?;
                 return Ok(code);
             }
             Err(ZarrError::UnsupportedCrs {
@@ -668,6 +702,197 @@ fn parse_projjson_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> 
             detail: format!("invalid {attr} attribute: expected PROJJSON object"),
         }),
     }
+}
+
+fn validate_projjson_against_epsg(attr: &str, val: &Value, code: u16) -> Result<(), ZarrError> {
+    let Ok(model) = CrsModel::from_epsg(code) else {
+        return Ok(());
+    };
+    let params = extract_params_from_projjson(val);
+    validate_crs_params_against_epsg(code, &model, &params).map_err(|detail| {
+        ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{code}"),
+            detail: format!("{attr}: PROJJSON parameters contradict EPSG:{code}: {detail}"),
+        }
+    })
+}
+
+fn projjson_unit_to_metres(unit: Option<&Value>) -> Option<f64> {
+    match unit? {
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "m" | "metre" | "meter" | "metres" | "meters" => Some(1.0),
+            "km" | "kilometre" | "kilometer" => Some(1000.0),
+            "foot" | "ft" | "international foot" => Some(0.3048),
+            "us survey foot" | "ftus" => Some(1200.0 / 3937.0),
+            _ => None,
+        },
+        Value::Object(obj) => obj
+            .get("conversion_factor")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0),
+        _ => None,
+    }
+}
+
+fn projjson_unit_to_degrees(unit: Option<&Value>) -> f64 {
+    match unit {
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "radian" | "rad" | "radians" => 180.0 / std::f64::consts::PI,
+            "grad" | "gon" => 0.9,
+            _ => 1.0,
+        },
+        Some(Value::Object(obj)) => obj
+            .get("conversion_factor")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|r| r.to_degrees())
+            .unwrap_or(1.0),
+        _ => 1.0,
+    }
+}
+
+fn extract_params_from_projjson(val: &Value) -> DeclaredCrsParams {
+    let mut out = DeclaredCrsParams::default();
+    let Some(obj) = val.as_object() else {
+        return out;
+    };
+    let crs_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+    let is_proj = crs_type.eq_ignore_ascii_case("ProjectedCRS");
+    let is_geog = crs_type.eq_ignore_ascii_case("GeographicCRS")
+        || crs_type.eq_ignore_ascii_case("GeodeticCRS");
+    if is_proj {
+        out.is_geographic = Some(false);
+    } else if is_geog {
+        out.is_geographic = Some(true);
+    }
+
+    let geog_obj = if is_proj {
+        obj.get("base_crs").and_then(Value::as_object)
+    } else {
+        Some(obj)
+    };
+    if let Some(geog) = geog_obj {
+        if is_proj {
+            out.base_geog_epsg = geog
+                .get("id")
+                .and_then(extract_epsg_from_projjson_id);
+        }
+        let datum_obj = geog
+            .get("datum")
+            .or_else(|| geog.get("datum_ensemble"))
+            .and_then(Value::as_object);
+        if let Some(datum) = datum_obj {
+            out.datum_name = datum.get("name").and_then(Value::as_str).map(String::from);
+            out.datum_epsg = datum.get("id").and_then(extract_epsg_from_projjson_id);
+            if let Some(ellip) = datum.get("ellipsoid").and_then(Value::as_object) {
+                out.ellipsoid_name = ellip.get("name").and_then(Value::as_str).map(String::from);
+                if let Some(a) = ellip
+                    .get("semi_major_axis")
+                    .or_else(|| ellip.get("radius"))
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    let rf = if let Some(rf) = ellip
+                        .get("inverse_flattening")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                    {
+                        rf
+                    } else if let Some(b) = ellip
+                        .get("semi_minor_axis")
+                        .and_then(Value::as_f64)
+                        .filter(|v| v.is_finite())
+                    {
+                        if (a - b).abs() < 1e-9 {
+                            0.0
+                        } else {
+                            a / (a - b)
+                        }
+                    } else {
+                        0.0
+                    };
+                    out.ellipsoid = Some((a, rf));
+                }
+            }
+            if let Some(pm) = datum.get("prime_meridian").and_then(Value::as_object)
+                && let Some(lon) = pm.get("longitude").and_then(Value::as_f64)
+            {
+                out.prime_meridian_deg = Some(lon);
+            }
+        }
+    }
+
+    if !is_proj {
+        return out;
+    }
+
+    if let Some(cs) = obj.get("coordinate_system").and_then(Value::as_object)
+        && let Some(axes) = cs.get("axis").and_then(Value::as_array)
+    {
+        for axis in axes {
+            if let Some(u) = projjson_unit_to_metres(axis.get("unit")) {
+                out.linear_unit_m = Some(u);
+                break;
+            }
+        }
+    }
+    let crs_unit_m = out.linear_unit_m.unwrap_or(1.0);
+
+    if let Some(conv) = obj.get("conversion").and_then(Value::as_object) {
+        if let Some(method) = conv.get("method").and_then(Value::as_object) {
+            out.projection_method = method.get("name").and_then(Value::as_str).map(String::from);
+        }
+        if let Some(params) = conv.get("parameters").and_then(Value::as_array) {
+            for p in params {
+                let Some(pobj) = p.as_object() else { continue };
+                let Some(name) = pobj.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(raw) = pobj.get("value").and_then(Value::as_f64).filter(|v| v.is_finite())
+                else {
+                    continue;
+                };
+                let norm = name.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+                let angle_deg = || raw * projjson_unit_to_degrees(pobj.get("unit"));
+                let len_m = || raw * projjson_unit_to_metres(pobj.get("unit")).unwrap_or(crs_unit_m);
+                match norm.as_str() {
+                    "central meridian"
+                    | "longitude of natural origin"
+                    | "longitude of false origin"
+                    | "longitude of origin"
+                    | "longitude of projection centre"
+                    | "longitude of projection center"
+                    | "longitude of center" => out.lon0_deg = Some(angle_deg()),
+                    "latitude of origin"
+                    | "latitude of natural origin"
+                    | "latitude of false origin"
+                    | "latitude of projection centre"
+                    | "latitude of projection center"
+                    | "latitude of center" => out.lat0_deg = Some(angle_deg()),
+                    "scale factor"
+                    | "scale factor at natural origin"
+                    | "scale factor on initial line" => out.k0 = Some(raw),
+                    "standard parallel 1" | "latitude of 1st standard parallel" => {
+                        out.std_parallel_1_deg = Some(angle_deg());
+                    }
+                    "standard parallel 2" | "latitude of 2nd standard parallel" => {
+                        out.std_parallel_2_deg = Some(angle_deg());
+                    }
+                    "false easting"
+                    | "easting at false origin"
+                    | "easting at projection centre"
+                    | "easting at projection center" => out.false_easting_m = Some(len_m()),
+                    "false northing"
+                    | "northing at false origin"
+                    | "northing at projection centre"
+                    | "northing at projection center" => out.false_northing_m = Some(len_m()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn extract_epsg_from_projjson_id(id: &Value) -> Option<u16> {
@@ -1290,5 +1515,147 @@ mod tests {
             .unwrap();
         assert_eq!(geo_utm.crs.epsg, Some(32611));
         assert!(matches!(geo_utm.crs.model, CrsModel::TransverseMercator(_)));
+    }
+
+    #[tokio::test]
+    async fn refuses_wkt_and_projjson_epsg_parameter_contradictions_issue_1267() {
+        async fn resolve_with_group_attrs(attrs: Value) -> Result<ZarrCrs, ZarrError> {
+            let mut store = MemoryStore::new();
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": attrs,
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "metadata": {
+                        "band": {
+                            "zarr_format": 3,
+                            "node_type": "array",
+                            "shape": [4, 4],
+                            "data_type": "float32",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                            "chunk_key_encoding": {"name": "default"},
+                            "fill_value": 0.0,
+                            "codecs": [{"name": "bytes"}],
+                            "attributes": {}
+                        }
+                    }
+                }
+            });
+            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            let h = ZarrHierarchy::open(&store).await.unwrap();
+            let g = h.group(None).unwrap();
+            resolve_crs(&g, g.array("band").unwrap())
+        }
+
+        // NAD27 / Clarke 1866 UTM 11N WKT1 with contradicting AUTHORITY["EPSG","32611"]
+        let nad27_as_32611_wkt1 = concat!(
+            r#"PROJCS["NAD27 / UTM 11N",GEOGCS["NAD27",DATUM["North_American_Datum_1927","#,
+            r#"SPHEROID["Clarke 1866",6378206.4,294.978698213898]],PRIMEM["Greenwich",0],"#,
+            r#"UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",-117],"#,
+            r#"PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],"#,
+            r#"PARAMETER["false_northing",0],UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+        );
+        // Same contradiction in WKT2
+        let nad27_as_32611_wkt2 = concat!(
+            r#"PROJCRS["NAD27 / UTM 11N",BASEGEOGCRS["NAD27","#,
+            r#"DATUM["North American Datum 1927","#,
+            r#"ELLIPSOID["Clarke 1866",6378206.4,294.978698213898,LENGTHUNIT["metre",1]]]],"#,
+            r#"CONVERSION["UTM 11N",METHOD["Transverse Mercator"],"#,
+            r#"PARAMETER["Longitude of natural origin",-117]],"#,
+            r#"CS[Cartesian,2],AXIS["E",east,LENGTHUNIT["metre",1]],ID["EPSG",32611]]"#,
+        );
+        // Reverse: WGS84 UTM 11N WKT1 with contradicting AUTHORITY["EPSG","26711"] (NAD27)
+        let wgs84_as_26711_wkt1 = concat!(
+            r#"PROJCS["WGS 84 / UTM 11N",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-117],PARAMETER["scale_factor",0.9996],"#,
+            r#"PARAMETER["false_easting",500000],PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","26711"]]"#,
+        );
+        // Projection method mismatch (LCC with EPSG:32611)
+        let lcc_as_32611 = concat!(
+            r#"PROJCS["Custom LCC",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],"#,
+            r#"PROJECTION["Lambert_Conformal_Conic_2SP"],AUTHORITY["EPSG","32611"]]"#,
+        );
+        // Central meridian mismatch (UTM 10N -123 with EPSG:32611 = -117)
+        let zone10_as_32611 = concat!(
+            r#"PROJCS["UTM 10N",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-123],AUTHORITY["EPSG","32611"]]"#,
+        );
+        // Contradicting PROJJSON (NAD27 datum / Clarke 1866 ellipsoid + id EPSG:32611)
+        let nad27_as_32611_projjson = serde_json::json!({
+            "type": "ProjectedCRS",
+            "name": "NAD27 / UTM 11N",
+            "base_crs": {
+                "name": "NAD27",
+                "datum": {
+                    "name": "North American Datum 1927",
+                    "ellipsoid": {
+                        "name": "Clarke 1866",
+                        "semi_major_axis": 6378206.4,
+                        "inverse_flattening": 294.978698213898
+                    }
+                }
+            },
+            "conversion": {
+                "method": {"name": "Transverse Mercator"},
+                "parameters": [
+                    {"name": "Longitude of natural origin", "value": -117.0, "unit": "degree"}
+                ]
+            },
+            "id": {"authority": "EPSG", "code": 32611}
+        });
+
+        let bad_cases = [
+            serde_json::json!({"crs_wkt": nad27_as_32611_wkt1}),
+            serde_json::json!({"spatial_ref": nad27_as_32611_wkt1}),
+            serde_json::json!({"proj:wkt2": nad27_as_32611_wkt2}),
+            serde_json::json!({"crs": nad27_as_32611_wkt1}),
+            serde_json::json!({"crs_wkt": wgs84_as_26711_wkt1}),
+            serde_json::json!({"crs_wkt": lcc_as_32611}),
+            serde_json::json!({"crs_wkt": zone10_as_32611}),
+            serde_json::json!({"proj:projjson": nad27_as_32611_projjson}),
+            serde_json::json!({"crs": nad27_as_32611_projjson}),
+        ];
+        for attrs in bad_cases {
+            let err = resolve_with_group_attrs(attrs.clone()).await.unwrap_err();
+            match &err {
+                ZarrError::UnsupportedCrs { detail, .. } => {
+                    assert!(
+                        detail.contains("contradict"),
+                        "expected mismatch detail for {attrs}, got: {detail}"
+                    );
+                }
+                other => panic!("expected UnsupportedCrs for {attrs}, got {other:?}"),
+            }
+        }
+
+        // Valid consistent WKTs still resolve cleanly
+        let valid_wgs84_32611 = concat!(
+            r#"PROJCS["WGS 84 / UTM 11N",GEOGCS["WGS 84",DATUM["WGS_1984","#,
+            r#"SPHEROID["WGS 84",6378137,298.257223563]]],PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-117],PARAMETER["scale_factor",0.9996],"#,
+            r#"PARAMETER["false_easting",500000],PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","32611"]]"#,
+        );
+        let valid_nad27_26711 = concat!(
+            r#"PROJCS["NAD27 / UTM 11N",GEOGCS["NAD27",DATUM["North_American_Datum_1927","#,
+            r#"SPHEROID["Clarke 1866",6378206.4,294.978698213898]]],PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["central_meridian",-117],PARAMETER["scale_factor",0.9996],"#,
+            r#"PARAMETER["false_easting",500000],PARAMETER["false_northing",0],"#,
+            r#"UNIT["metre",1],AUTHORITY["EPSG","26711"]]"#,
+        );
+        let c1 = resolve_with_group_attrs(serde_json::json!({"crs_wkt": valid_wgs84_32611}))
+            .await
+            .unwrap();
+        assert_eq!(c1.epsg, Some(32611));
+        let c2 = resolve_with_group_attrs(serde_json::json!({"crs_wkt": valid_nad27_26711}))
+            .await
+            .unwrap();
+        assert_eq!(c2.epsg, Some(26711));
     }
 }
