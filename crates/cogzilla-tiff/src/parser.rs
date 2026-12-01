@@ -4,7 +4,7 @@ use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::tags::*;
 use crate::types::{
     BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, MaskBlockLayout, MaskIfdMeta,
-    PlanarConfig, Predictor, TiffError,
+    PlanarConfig, Predictor, TiffError, photometric_name,
 };
 
 // Defensive parser caps against hostile BigTIFF/TIFF overflows and OOMs
@@ -549,6 +549,7 @@ struct CogParseState {
     geo_keys: GeoKeys,
     nodata: Option<f32>,
     nodata_f64: Option<f64>,
+    nodata_raw: Option<String>,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
     base_affine: Option<Affine2D>,
@@ -573,6 +574,7 @@ impl CogParseState {
             geo_keys: GeoKeys::default(),
             nodata: None,
             nodata_f64: None,
+            nodata_raw: None,
             gdal_metadata_xml: None,
             color_map: None,
             base_affine: None,
@@ -651,6 +653,7 @@ struct RawIfdTags {
     gdal_metadata_xml: Option<String>,
     nodata: Option<f32>,
     nodata_f64: Option<f64>,
+    nodata_raw: Option<String>,
 }
 
 impl Default for RawIfdTags {
@@ -681,8 +684,93 @@ impl Default for RawIfdTags {
             gdal_metadata_xml: None,
             nodata: None,
             nodata_f64: None,
+            nodata_raw: None,
         }
     }
+}
+
+/// Parse a `GDAL_NODATA` ASCII tag string using GDAL / C `strtod` leading-numeric-prefix
+/// semantics.
+///
+/// - Truncates at the first embedded NUL byte and skips leading whitespace.
+/// - Accepts optional leading `+` or `-`.
+/// - Recognizes case-insensitive `nan`, `inf`, and `infinity` prefixes (provided the
+///   immediately following byte is not ASCII alphabetic, so words like `"info"` are not
+///   misread as infinity).
+/// - Otherwise scans the longest leading decimal floating-point prefix
+///   `[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?` (rolling back an incomplete exponent with
+///   no digits, matching C `strtod`).
+/// - Returns `None` when the string is empty or has no numeric prefix (e.g. `"none"`).
+pub fn parse_gdal_nodata(raw: &str) -> Option<f64> {
+    let trimmed = raw.split('\0').next().unwrap_or(raw).trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let (neg, sign_len) = match bytes[0] {
+        b'-' => (true, 1usize),
+        b'+' => (false, 1usize),
+        _ => (false, 0usize),
+    };
+    let rbytes = &bytes[sign_len..];
+    if rbytes.is_empty() {
+        return None;
+    }
+
+    let starts_keyword = |kw: &[u8]| -> bool {
+        rbytes
+            .get(..kw.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(kw))
+            && rbytes
+                .get(kw.len())
+                .is_none_or(|b| !b.is_ascii_alphabetic())
+    };
+
+    if starts_keyword(b"nan") {
+        return Some(f64::NAN);
+    }
+    if starts_keyword(b"infinity") || starts_keyword(b"inf") {
+        return Some(if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+
+    let mut i = 0usize;
+    let mut has_digits = false;
+
+    while i < rbytes.len() && rbytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < rbytes.len() && rbytes[i] == b'.' {
+        i += 1;
+        while i < rbytes.len() && rbytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return None;
+    }
+
+    if i < rbytes.len() && matches!(rbytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < rbytes.len() && matches!(rbytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        let exp_digits_start = j;
+        while j < rbytes.len() && rbytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_digits_start {
+            i = j;
+        }
+    }
+
+    trimmed[..sign_len + i].parse::<f64>().ok()
 }
 
 #[inline]
@@ -862,12 +950,11 @@ fn decode_ifd_tags(
             TAG_GDAL_NODATA if is_first_image_ifd => {
                 state.charge_tag(entry.count, 1)?;
                 let s = entry.read_ascii(r)?;
-                if s.eq_ignore_ascii_case("nan") {
-                    raw.nodata = Some(f32::NAN);
-                    raw.nodata_f64 = Some(f64::NAN);
-                } else if let Ok(v) = s.parse::<f64>() {
+                if let Some(v) = parse_gdal_nodata(&s) {
                     raw.nodata = Some(v as f32);
                     raw.nodata_f64 = Some(v);
+                } else if !s.is_empty() {
+                    raw.nodata_raw = Some(s);
                 }
             }
             _ => {}
@@ -1175,6 +1262,17 @@ fn parse_single_ifd(
         return Ok(());
     }
 
+    // Refuse photometric interpretations that the renderer does not convert (e.g. CIELab,
+    // ICCLab, ITULab, CFA, LogL, LogLuv, CMYK) rather than serving raw color-space channels
+    // mislabelled as RGB/gray. Mask IFDs (`NewSubfileType & 4 != 0`) return above so
+    // `Photometric = 4` (TransparencyMask) on mask IFDs remains supported.
+    if !matches!(raw.photometric, 0 | 1 | 2 | 3 | 6) {
+        return Err(TiffError::UnsupportedPhotometric {
+            code: raw.photometric,
+            name: photometric_name(raw.photometric),
+        });
+    }
+
     // Only commit first-image-IFD metadata after mask IFDs have been skipped.
     if state.ifds.is_empty() {
         if state.color_map.is_none() {
@@ -1188,6 +1286,9 @@ fn parse_single_ifd(
         }
         if state.nodata_f64.is_none() {
             state.nodata_f64 = raw.nodata_f64;
+        }
+        if state.nodata_raw.is_none() {
+            state.nodata_raw = raw.nodata_raw;
         }
         if state.rpc.is_none() {
             let (xml_items, pixel_is_area) = state
@@ -1443,6 +1544,7 @@ fn finalize_cog_index(
         gcp_residual_px: state.gcp_residual_px,
         nodata: state.nodata,
         nodata_f64: state.nodata_f64,
+        nodata_raw: state.nodata_raw,
         scales,
         offsets,
         scales_f64,
@@ -1920,6 +2022,196 @@ mod tests {
                 value_offset: off_f64,
             };
             assert_eq!(e_f64.read_typed_vec::<f64>(&r).unwrap(), vec![1.5, -2.25]);
+        }
+    }
+
+    #[test]
+    fn parse_gdal_nodata_matches_gdal_atof_semantics() {
+        // Leading numeric prefixes (including decimal comma and hex-like 0x07)
+        assert_eq!(parse_gdal_nodata("7,0"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("0x07"), Some(0.0));
+        assert_eq!(parse_gdal_nodata("7 "), Some(7.0));
+        assert_eq!(parse_gdal_nodata("  7"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("7e0"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("+7"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("-9999"), Some(-9999.0));
+        assert_eq!(parse_gdal_nodata(".5"), Some(0.5));
+        assert_eq!(parse_gdal_nodata("7."), Some(7.0));
+        assert_eq!(parse_gdal_nodata("7e"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("7e+"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("7e+2px"), Some(700.0));
+        assert_eq!(parse_gdal_nodata("7\0garbage"), Some(7.0));
+        assert_eq!(parse_gdal_nodata("  -3.5,extra"), Some(-3.5));
+
+        // NaN and Inf forms (case-insensitive)
+        assert!(parse_gdal_nodata("nan").unwrap().is_nan());
+        assert!(parse_gdal_nodata("NaN").unwrap().is_nan());
+        assert!(parse_gdal_nodata("-nan").unwrap().is_nan());
+        assert!(parse_gdal_nodata("+NaN").unwrap().is_nan());
+        assert!(parse_gdal_nodata("nan(0)").unwrap().is_nan());
+        assert_eq!(parse_gdal_nodata("inf"), Some(f64::INFINITY));
+        assert_eq!(parse_gdal_nodata("+inf"), Some(f64::INFINITY));
+        assert_eq!(parse_gdal_nodata("-inf"), Some(f64::NEG_INFINITY));
+        assert_eq!(parse_gdal_nodata("Infinity"), Some(f64::INFINITY));
+        assert_eq!(parse_gdal_nodata("-INFINITY"), Some(f64::NEG_INFINITY));
+
+        // No numeric prefix -> None (including non-ASCII UTF-8 safety)
+        assert_eq!(parse_gdal_nodata("none"), None);
+        assert_eq!(parse_gdal_nodata("invalid"), None);
+        assert_eq!(parse_gdal_nodata("info"), None);
+        assert_eq!(parse_gdal_nodata("nanny"), None);
+        assert_eq!(parse_gdal_nodata(""), None);
+        assert_eq!(parse_gdal_nodata("   "), None);
+        assert_eq!(parse_gdal_nodata("+"), None);
+        assert_eq!(parse_gdal_nodata("-"), None);
+        assert_eq!(parse_gdal_nodata("."), None);
+        assert_eq!(parse_gdal_nodata("aaé"), None);
+        assert_eq!(parse_gdal_nodata("ééé"), None);
+    }
+
+    fn build_minimal_tiff_with_tags(photometric: u16, gdal_nodata: Option<&str>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        let has_nodata = gdal_nodata.is_some();
+        let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) {
+            3
+        } else {
+            1
+        };
+        let n_entries: u16 = 12 + u16::from(has_nodata);
+        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+
+        let mut extra = Vec::new();
+        let bps_val = if spp == 1 {
+            8u32
+        } else {
+            let off = (ifd_end + extra.len()) as u32;
+            for _ in 0..spp {
+                extra.extend_from_slice(&8u16.to_le_bytes());
+            }
+            off
+        };
+        let tile_data_off = (ifd_end + extra.len()) as u32;
+        let tile_bytes = 4 * 4 * (spp as usize);
+        extra.extend(std::iter::repeat_n(0u8, tile_bytes));
+
+        let nodata_entry = gdal_nodata.map(|s| {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            let count = bytes.len() as u32;
+            let val = if count <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(&bytes);
+                u32::from_le_bytes(inline)
+            } else {
+                let off = (ifd_end + extra.len()) as u32;
+                extra.extend_from_slice(&bytes);
+                off
+            };
+            (TAG_GDAL_NODATA, TYPE_ASCII, count, val)
+        });
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, spp as u32, bps_val),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, photometric as u32),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, spp as u32),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, 4),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, 4),
+            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_data_off),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, tile_bytes as u32),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
+        ];
+        if let Some(ne) = nodata_entry {
+            entries.push(ne);
+        }
+        entries.sort_by_key(|e| e.0);
+
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&extra);
+        buf
+    }
+
+    #[test]
+    fn parse_cog_gdal_nodata_variants_and_unparseable_raw() {
+        let idx_comma = parse_cog(&build_minimal_tiff_with_tags(1, Some("7,0"))).unwrap();
+        assert_eq!(idx_comma.nodata_f64, Some(7.0));
+        assert_eq!(idx_comma.nodata_raw, None);
+
+        let idx_hex = parse_cog(&build_minimal_tiff_with_tags(1, Some("0x07"))).unwrap();
+        assert_eq!(idx_hex.nodata_f64, Some(0.0));
+        assert_eq!(idx_hex.nodata_raw, None);
+
+        let idx_sci = parse_cog(&build_minimal_tiff_with_tags(1, Some("7e0"))).unwrap();
+        assert_eq!(idx_sci.nodata_f64, Some(7.0));
+        assert_eq!(idx_sci.nodata_raw, None);
+
+        let idx_nan = parse_cog(&build_minimal_tiff_with_tags(1, Some("-NaN"))).unwrap();
+        assert!(idx_nan.nodata_f64.unwrap().is_nan());
+        assert_eq!(idx_nan.nodata_raw, None);
+
+        let idx_inf = parse_cog(&build_minimal_tiff_with_tags(1, Some("-inf"))).unwrap();
+        assert_eq!(idx_inf.nodata_f64, Some(f64::NEG_INFINITY));
+        assert_eq!(idx_inf.nodata_raw, None);
+
+        let idx_none = parse_cog(&build_minimal_tiff_with_tags(1, Some("none"))).unwrap();
+        assert_eq!(idx_none.nodata_f64, None);
+        assert_eq!(idx_none.nodata, None);
+        assert_eq!(idx_none.nodata_raw.as_deref(), Some("none"));
+
+        let idx_empty = parse_cog(&build_minimal_tiff_with_tags(1, Some(""))).unwrap();
+        assert_eq!(idx_empty.nodata_f64, None);
+        assert_eq!(idx_empty.nodata_raw, None);
+    }
+
+    #[test]
+    fn parse_cog_rejects_unsupported_photometric_interpretations() {
+        for (code, expected_name) in [
+            (4, "TransparencyMask"),
+            (5, "CMYK"),
+            (8, "CIELab"),
+            (9, "ICCLab"),
+            (10, "ITULab"),
+            (32803, "CFA"),
+            (32844, "LogL"),
+            (32845, "LogLuv"),
+            (999, "Unknown"),
+        ] {
+            let tiff = build_minimal_tiff_with_tags(code, None);
+            let err = parse_cog(&tiff).unwrap_err();
+            match err {
+                TiffError::UnsupportedPhotometric {
+                    code: got_code,
+                    name,
+                } => {
+                    assert_eq!(got_code, code);
+                    assert_eq!(name, expected_name);
+                    assert!(err.to_string().contains(expected_name));
+                }
+                other => panic!("expected UnsupportedPhotometric for {code}, got {other:?}"),
+            }
+        }
+
+        // Supported photometric interpretations continue to parse cleanly.
+        for code in [0u16, 1, 2, 3, 6] {
+            let tiff = build_minimal_tiff_with_tags(code, None);
+            let idx = parse_cog(&tiff).unwrap_or_else(|e| {
+                panic!("expected supported photometric {code} to parse, got {e:?}")
+            });
+            assert_eq!(idx.full_res().photometric, code);
         }
     }
 }

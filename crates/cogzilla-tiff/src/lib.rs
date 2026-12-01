@@ -39,5 +39,5 @@ pub use cogzilla_codec::{
     BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
 };
 pub use cogzilla_raster::{Affine2D, GcpFit, GcpPoly, GeoKeys, RpcCoeffs, SampleType, fit_gcps};
-pub use parser::{parse_cog, parse_cog_sparse};
-pub use types::{CogIndex, IfdMeta, MaskIfdMeta, TiffError, TileLocation};
+pub use parser::{parse_cog, parse_cog_sparse, parse_gdal_nodata};
+pub use types::{CogIndex, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name};

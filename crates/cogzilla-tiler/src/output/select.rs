@@ -349,7 +349,7 @@ pub fn render_output_format(
     allow_f64: bool,
 ) -> OutputFormat {
     if wants_u16_png(fmt, ct, q, bands, sample_type)
-        && !source_cog.is_some_and(|c| miniswhite_visual_max(c).is_some())
+        && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
     {
         OutputFormat::RawF32
     } else {

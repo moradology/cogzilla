@@ -15,6 +15,8 @@ pub enum TiffError {
     UnsupportedCompression(u16),
     #[error("unsupported predictor code: {0}")]
     UnsupportedPredictor(u16),
+    #[error("unsupported photometric interpretation: {name} (code {code})")]
+    UnsupportedPhotometric { code: u16, name: &'static str },
     #[error("TIFF is not tiled (missing TileWidth/TileLength/TileOffsets)")]
     NotTiled,
     #[error("missing georeferencing tags (ModelPixelScale/Tiepoint or ModelTransformation)")]
@@ -34,6 +36,27 @@ pub enum TiffError {
         tiles_down: u32,
         bands: u16,
     },
+}
+
+/// Human-readable TIFF specification name for a `PhotometricInterpretation` (tag 262) code.
+pub const fn photometric_name(code: u16) -> &'static str {
+    match code {
+        0 => "MinIsWhite",
+        1 => "MinIsBlack",
+        2 => "RGB",
+        3 => "Palette",
+        4 => "TransparencyMask",
+        5 => "CMYK",
+        6 => "YCbCr",
+        8 => "CIELab",
+        9 => "ICCLab",
+        10 => "ITULab",
+        32803 => "CFA",
+        32844 => "LogL",
+        32845 => "LogLuv",
+        34892 => "LinearRaw",
+        _ => "Unknown",
+    }
 }
 
 /// Location of a tile within a TIFF/COG byte stream, returned by [`IfdMeta::tile`].
@@ -262,6 +285,10 @@ pub struct CogIndex {
     pub nodata: Option<f32>,
     /// Full-precision `f64` GDAL_NODATA value for wide sample types (`Uint32`/`Int32`/`Uint64`/`Int64`/`Float64`).
     pub nodata_f64: Option<f64>,
+    /// Raw `GDAL_NODATA` tag string when present and non-empty but lacking any parseable numeric
+    /// prefix (e.g. `"none"`), preserved so `/cog/info` and `/cog/validate` can report it instead
+    /// of silently dropping it.
+    pub nodata_raw: Option<String>,
     /// Per-band scale factors parsed from `GDAL_METADATA` (defaults to `1.0` per band).
     pub scales: Vec<f32>,
     /// Per-band additive offsets parsed from `GDAL_METADATA` (defaults to `0.0` per band).
@@ -437,6 +464,7 @@ mod tests {
             gcp_residual_px: None,
             nodata: None,
             nodata_f64: None,
+            nodata_raw: None,
             scales: vec![1.0],
             offsets: vec![0.0],
             scales_f64: vec![1.0],

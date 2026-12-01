@@ -251,6 +251,7 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -
         | TiffError::UnsupportedPredictor(_)
         | TiffError::UnsupportedSampleFormat { .. }
         | TiffError::UnsupportedGcpGeoreferencing(_) => HttpErrorClass::NotImplemented,
+        TiffError::UnsupportedPhotometric { .. } => HttpErrorClass::ClientFault,
         _ => HttpErrorClass::ClientFault,
     }
 }
