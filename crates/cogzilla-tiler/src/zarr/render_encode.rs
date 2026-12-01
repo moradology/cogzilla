@@ -2,12 +2,14 @@
 
 use bytes::Bytes;
 use cogzilla_tiff::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-    write_geotiff_typed_f32_chw_with_options, write_geotiff_typed_f64_with_options,
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_from_npy_with_options,
+    encode_geotiff_rgba_with_options, write_geotiff_typed_f32_chw_with_options,
+    write_geotiff_typed_f64_with_options,
 };
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, DemStencil3x3, OutputFormat, encode_npy_typed,
-    encode_npy_typed_f64, encode_terrain_pixel, eval_dem_stencil, eval_tpi_windowed,
+    BandSource, ColormapName, DemAlgorithm, DemStencil3x3, OutputFormat, ResampleMode,
+    encode_npy_header, encode_npy_typed, encode_npy_typed_f64, encode_terrain_pixel,
+    eval_dem_stencil, eval_tpi_windowed,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
@@ -15,9 +17,110 @@ use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
 use crate::encode::encode_rgba_output;
 
+use super::grid_coords::ZarrExactInt64Plane;
 use super::selection::{
     ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, effective_zarr_nodata,
 };
+
+/// Returns `Some(SampleType::Int64 | SampleType::Uint64)` when a Zarr render should take the
+/// lossless 64-bit integer nearest-neighbor path (no float rounding above `±2^53`).
+pub fn zarr_exact_int64_dtype(
+    meta: &ArrayMeta,
+    opts: &ZarrRenderOpts,
+    selection: &ZarrBandSelection,
+) -> Option<SampleType> {
+    if !matches!(meta.dtype, SampleType::Int64 | SampleType::Uint64)
+        || opts.resample != ResampleMode::Nearest
+        || selection.is_temporal()
+        || opts.has_expression
+        || opts.has_algorithm
+        || opts.rescale.is_some()
+        || opts.colormap_explicit
+        || opts.has_colormap_override
+        || opts.has_color_formula
+        || (opts.unscale && meta.scale_offset().is_some())
+    {
+        return None;
+    }
+    Some(meta.dtype)
+}
+
+/// Parameters for [`encode_zarr_exact_int64_plane`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZarrExactInt64EncodeParams<'a> {
+    pub plane: &'a ZarrExactInt64Plane,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub dst_bounds: [f64; 4],
+    pub dst_epsg: u16,
+    pub return_mask: bool,
+    pub tiff_options: GeoTiffWriteOptions,
+    pub fmt: OutputFormat,
+}
+
+/// Encode an exact 64-bit integer plane (`<i8` or `<u8`) as `.npy` or planar 64-bit integer
+/// GeoTIFF without any `f64` round-trip.
+pub fn encode_zarr_exact_int64_plane(params: &ZarrExactInt64EncodeParams<'_>) -> Bytes {
+    let ZarrExactInt64EncodeParams {
+        plane,
+        out_w,
+        out_h,
+        dst_bounds,
+        dst_epsg,
+        return_mask,
+        tiff_options,
+        fmt,
+    } = *params;
+    if !matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+        return Bytes::new();
+    }
+    let pixels = (out_w as usize) * (out_h as usize);
+    let planes = 1 + usize::from(return_mask);
+    let descr = match plane {
+        ZarrExactInt64Plane::I64 { .. } => "<i8",
+        ZarrExactInt64Plane::U64 { .. } => "<u8",
+    };
+    let hdr = encode_npy_header(descr, &[planes, out_h as usize, out_w as usize]);
+    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
+    out.extend_from_slice(&hdr);
+    match plane {
+        ZarrExactInt64Plane::I64 { vals, valid } => {
+            for (&v, &ok) in vals.iter().zip(valid.iter()).take(pixels) {
+                out.extend_from_slice(&(if ok { v } else { 0i64 }).to_le_bytes());
+            }
+            if return_mask {
+                for &ok in valid.iter().take(pixels) {
+                    let m = if ok { i64::MAX } else { i64::MIN };
+                    out.extend_from_slice(&m.to_le_bytes());
+                }
+            }
+        }
+        ZarrExactInt64Plane::U64 { vals, valid } => {
+            for (&v, &ok) in vals.iter().zip(valid.iter()).take(pixels) {
+                out.extend_from_slice(&(if ok { v } else { 0u64 }).to_le_bytes());
+            }
+            if return_mask {
+                for &ok in valid.iter().take(pixels) {
+                    let m = if ok { u64::MAX } else { u64::MIN };
+                    out.extend_from_slice(&m.to_le_bytes());
+                }
+            }
+        }
+    }
+    let npy = Bytes::from(out);
+    match fmt {
+        OutputFormat::Npy => npy,
+        OutputFormat::RawF32 => encode_geotiff_from_npy_with_options(
+            &npy,
+            dst_bounds,
+            dst_epsg,
+            return_mask,
+            tiff_options,
+        )
+        .unwrap_or_default(),
+        _ => Bytes::new(),
+    }
+}
 
 pub fn zarr_wide_f64_dtype(
     meta: &ArrayMeta,

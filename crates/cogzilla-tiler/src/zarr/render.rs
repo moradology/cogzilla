@@ -28,9 +28,10 @@ use crate::zarr::grid_coords::{
 };
 
 pub use super::render_encode::{
-    ZarrF64EncodeParams, configure_band_source, encode_zarr_f64_plane, encode_zarr_npy,
-    encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
-    f32_plane_to_le_bytes, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
+    ZarrExactInt64EncodeParams, ZarrF64EncodeParams, configure_band_source,
+    encode_zarr_exact_int64_plane, encode_zarr_f64_plane, encode_zarr_npy, encode_zarr_plane_typed,
+    encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif, f32_plane_to_le_bytes,
+    resolve_zarr_tif_dtype, zarr_exact_int64_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
@@ -573,6 +574,46 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
     };
 
     let caps = ZarrCaps::from_env();
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
+        && spec.expr.is_none()
+        && spec.alg.is_none()
+        && spec.custom_cmap.is_none()
+        && spec.color_formula.is_none()
+        && zarr_exact_int64_dtype(sel_var.meta, opts, selection).is_some()
+        && let ZarrBandSelection::Single(pinned) = selection
+    {
+        let exact_win = cogzilla_zarr::ChunkWindowRequest::new(
+            &sel_var.store_prefix,
+            sel_var.meta,
+            built.wx0,
+            built.wy0,
+            built.wx1,
+            built.wy1,
+        )
+        .with_slices(&sel_var.dims, pinned)
+        .with_concurrency(16)
+        .with_caps(caps)
+        .read_chunk_window_exact_int64(store, opts.nodata)
+        .await?;
+        caches.record_exact_int64_window_metrics(&exact_win);
+        let plane = built
+            .coords
+            .sample_plane_cpu_exact_int64(&exact_win, built.grid_w, built.grid_h);
+        return Ok((
+            encode_zarr_exact_int64_plane(&ZarrExactInt64EncodeParams {
+                plane: &plane,
+                out_w,
+                out_h,
+                dst_bounds,
+                dst_epsg,
+                return_mask: opts.return_mask,
+                tiff_options: opts.tiff_options,
+                fmt,
+            }),
+            RenderPath::FusedCpu,
+        ));
+    }
+
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
     let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
@@ -752,4 +793,362 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         ),
         RenderPath::FusedCpu,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_raster::SampleType;
+    use cogzilla_zarr::{ArrayMeta, MemoryStore, ZarrHierarchy, resolve_geo, select_variable};
+
+    fn parse_npy_header_and_body(npy: &[u8]) -> (&str, &[u8]) {
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let hlen = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hlen]).unwrap();
+        (hdr, &npy[10 + hlen..])
+    }
+
+    fn build_2x2_v3_store(dtype_str: &str, fill_json: &str, raw_chunk: Vec<u8>) -> MemoryStore {
+        let mut store = MemoryStore::new();
+        store.insert(
+            "zarr.json",
+            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
+        );
+        let var_json = format!(
+            r#"{{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 2],
+                "data_type": "{dtype_str}",
+                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 2]}}}},
+                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}},
+                "fill_value": {fill_json},
+                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
+                "dimension_names": ["y", "x"],
+                "attributes": {{}}
+            }}"#
+        );
+        store.insert("data/zarr.json", var_json.into_bytes());
+        store.insert("data/c/0/0", raw_chunk);
+
+        let y_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"],
+            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
+        }"#;
+        store.insert("y/zarr.json", y_json.to_vec());
+        store.insert(
+            "y/c/0",
+            [1.5f64, 0.5f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        let x_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"],
+            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
+        }"#;
+        store.insert("x/zarr.json", x_json.to_vec());
+        store.insert(
+            "x/c/0",
+            [0.5f64, 1.5f64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        );
+
+        store
+    }
+
+    #[tokio::test]
+    async fn zarr_uint64_nearest_preview_npy_and_tif_are_bit_exact() {
+        let samples: [u64; 4] = [
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_995,
+            u64::MAX,
+        ];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let store = build_2x2_v3_store("uint64", "9007199254740992", raw);
+
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+        let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+        let dst_crs = CrsModel::from_epsg(4326).unwrap();
+        let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+        let caches = ZarrCaches::new();
+        let selection = ZarrBandSelection::Single(vec![]);
+        let spec = ZarrRenderSpec::default();
+
+        for return_mask in [true, false] {
+            let opts = ZarrRenderOpts {
+                resample: ResampleMode::Nearest,
+                return_mask,
+                ..ZarrRenderOpts::default()
+            };
+
+            // 1. NPY output
+            let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
+                gpu: None,
+                stats: None,
+                caches: &caches,
+                store_url: "mem://u64",
+                validator: "v1",
+                store: &store,
+                sel_var: &sel_var,
+                geo: &geo,
+                selection: &selection,
+                dst_crs: &dst_crs,
+                dst_bounds,
+                dst_epsg: 4326,
+                out_w: 2,
+                out_h: 2,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt: OutputFormat::Npy,
+            })
+            .await
+            .unwrap();
+
+            let (hdr, body) = parse_npy_header_and_body(&npy);
+            assert!(hdr.contains("'descr': '<u8'"), "unexpected header: {hdr}");
+            let expected_shape = if return_mask { "(2, 2, 2)" } else { "(1, 2, 2)" };
+            assert!(
+                hdr.contains(expected_shape),
+                "expected shape {expected_shape}, got {hdr}"
+            );
+            let words: Vec<u64> = body
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(
+                &words[..4],
+                &[0, 9_007_199_254_740_993, 9_007_199_254_740_995, u64::MAX]
+            );
+            if return_mask {
+                assert_eq!(&words[4..8], &[0, u64::MAX, u64::MAX, u64::MAX]);
+            }
+
+            // 2. GeoTIFF output
+            let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
+                gpu: None,
+                stats: None,
+                caches: &caches,
+                store_url: "mem://u64",
+                validator: "v1",
+                store: &store,
+                sel_var: &sel_var,
+                geo: &geo,
+                selection: &selection,
+                dst_crs: &dst_crs,
+                dst_bounds,
+                dst_epsg: 4326,
+                out_w: 2,
+                out_h: 2,
+                poly_mask: None,
+                opts: &opts,
+                spec: &spec,
+                fmt: OutputFormat::RawF32,
+            })
+            .await
+            .unwrap();
+
+            let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+            let ifd = &cog.ifds[0];
+            assert_eq!(ifd.sample_type, SampleType::Uint64);
+            assert_eq!(ifd.samples_per_pixel, if return_mask { 2 } else { 1 });
+            let (off0, len0) = ifd.tile_byte_range(0, 0, 0).unwrap();
+            let s0 = off0 as usize;
+            let band0: Vec<u64> = tif[s0..s0 + len0 as usize]
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(
+                band0,
+                vec![0, 9_007_199_254_740_993, 9_007_199_254_740_995, u64::MAX]
+            );
+            if return_mask {
+                let (off1, len1) = ifd.tile_byte_range(0, 0, 1).unwrap();
+                let s1 = off1 as usize;
+                let band1: Vec<u64> = tif[s1..s1 + len1 as usize]
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                assert_eq!(band1, vec![0, u64::MAX, u64::MAX, u64::MAX]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zarr_int64_nearest_preview_npy_and_tif_are_bit_exact() {
+        let samples: [i64; 4] = [
+            -9_007_199_254_740_992,
+            -9_007_199_254_740_993,
+            -9_007_199_254_740_995,
+            i64::MAX,
+        ];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let store = build_2x2_v3_store("int64", "-9007199254740992", raw);
+
+        let hier = ZarrHierarchy::open(&store).await.unwrap();
+        let group = hier.group(None).unwrap();
+        let sel_var = select_variable(&hier, None, Some("data")).unwrap();
+        let geo = resolve_geo(&store, &group, sel_var.meta).await.unwrap();
+        let dst_crs = CrsModel::from_epsg(4326).unwrap();
+        let dst_bounds = [0.0, 0.0, 2.0, 2.0];
+        let caches = ZarrCaches::new();
+        let selection = ZarrBandSelection::Single(vec![]);
+        let spec = ZarrRenderSpec::default();
+        let opts = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            return_mask: true,
+            ..ZarrRenderOpts::default()
+        };
+
+        // 1. NPY output
+        let (npy, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
+            gpu: None,
+            stats: None,
+            caches: &caches,
+            store_url: "mem://i64",
+            validator: "v1",
+            store: &store,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &opts,
+            spec: &spec,
+            fmt: OutputFormat::Npy,
+        })
+        .await
+        .unwrap();
+
+        let (hdr, body) = parse_npy_header_and_body(&npy);
+        assert!(hdr.contains("'descr': '<i8'"), "unexpected header: {hdr}");
+        assert!(hdr.contains("(2, 2, 2)"), "unexpected shape: {hdr}");
+        let words: Vec<i64> = body
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            &words[..4],
+            &[0, -9_007_199_254_740_993, -9_007_199_254_740_995, i64::MAX]
+        );
+        assert_eq!(&words[4..8], &[i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
+
+        // 2. GeoTIFF output
+        let (tif, _) = render_zarr_coords_to_bytes_with_path(&ZarrCoordsRenderParams {
+            gpu: None,
+            stats: None,
+            caches: &caches,
+            store_url: "mem://i64",
+            validator: "v1",
+            store: &store,
+            sel_var: &sel_var,
+            geo: &geo,
+            selection: &selection,
+            dst_crs: &dst_crs,
+            dst_bounds,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            opts: &opts,
+            spec: &spec,
+            fmt: OutputFormat::RawF32,
+        })
+        .await
+        .unwrap();
+
+        let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
+        let ifd = &cog.ifds[0];
+        assert_eq!(ifd.sample_type, SampleType::Int64);
+        assert_eq!(ifd.samples_per_pixel, 2);
+        let (off0, len0) = ifd.tile_byte_range(0, 0, 0).unwrap();
+        let s0 = off0 as usize;
+        let band0: Vec<i64> = tif[s0..s0 + len0 as usize]
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            band0,
+            vec![0, -9_007_199_254_740_993, -9_007_199_254_740_995, i64::MAX]
+        );
+        let (off1, len1) = ifd.tile_byte_range(0, 0, 1).unwrap();
+        let s1 = off1 as usize;
+        let band1: Vec<i64> = tif[s1..s1 + len1 as usize]
+            .chunks_exact(8)
+            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(band1, vec![i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
+    }
+
+    #[test]
+    fn zarr_exact_int64_dtype_guards_non_nearest_and_styled_requests() {
+        let meta = ArrayMeta::from_v3(
+            br#"{
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [2, 2],
+                "data_type": "int64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {"scale_factor": 2.0, "add_offset": 1.0}
+            }"#,
+        )
+        .unwrap();
+        let sel = ZarrBandSelection::Single(vec![]);
+
+        let nearest = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            ..ZarrRenderOpts::default()
+        };
+        assert_eq!(zarr_exact_int64_dtype(&meta, &nearest, &sel), Some(SampleType::Int64));
+
+        let bilinear = ZarrRenderOpts {
+            resample: ResampleMode::Bilinear,
+            ..ZarrRenderOpts::default()
+        };
+        assert_eq!(zarr_exact_int64_dtype(&meta, &bilinear, &sel), None);
+
+        let unscaled = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            unscale: true,
+            ..ZarrRenderOpts::default()
+        };
+        assert_eq!(zarr_exact_int64_dtype(&meta, &unscaled, &sel), None);
+
+        let styled = ZarrRenderOpts {
+            resample: ResampleMode::Nearest,
+            rescale: Some((0.0, 100.0)),
+            ..ZarrRenderOpts::default()
+        };
+        assert_eq!(zarr_exact_int64_dtype(&meta, &styled, &sel), None);
+    }
 }
