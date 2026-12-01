@@ -283,16 +283,6 @@ pub const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
     ("/collections/{collection_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
 ];
 
-/// The pgSTAC routes, as entries for the OpenAPI document's `paths`.
-pub fn openapi_paths_json() -> Value {
-    let mut paths = serde_json::Map::new();
-    for (path, method, summary) in OPENAPI_ROUTES {
-        let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
-        entry[method] = json!({ "summary": summary });
-    }
-    Value::Object(paths)
-}
-
 /// The parameters the shared parser checks that FastAPI validates on titiler-pgstac's routes.
 pub const CHECKED_PARAMS: [&str; 11] = [
     "coord_crs", "dst_crs", "crs", "max_size", "width", "height", "nodata", "unscale",

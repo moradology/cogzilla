@@ -519,6 +519,197 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     ]), "application/json");
 }
 
+/// The pgSTAC routes (`/searches`, `/collections/{collection_id}` and its items) as OpenAPI
+/// path items: a path parameter for every `{template}` segment, the query parameters
+/// titiler-pgstac documents for the route, which the handlers read, and the same responses
+/// as every other family.
+#[cfg(feature = "pgstac")]
+pub(crate) fn pgstac_paths() -> Value {
+    let pool = concat(&[
+        &common_band_render_params(), &stac_asset_params(), &stats_params(), &tms_tilejson_params(), &wmts_params(),
+        &ps(&[
+            P::Int("scan_limit", "Maximum number of items pgSTAC scans for one geometry (default 10000)"),
+            P::Int("items_limit", "Maximum number of items returned for one geometry (default 100)"),
+            P::Int("time_limit", "Maximum seconds pgSTAC spends on one geometry (default 5)"),
+            P::Bool("exitwhenfull", "Stop scanning once the geometry is fully covered (default true)"),
+            P::Bool("skipcovered", "Skip items fully covered by earlier ones (default true)"),
+            P::Str("pixel_selection", "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count)"),
+            P::Str("ids", "Comma-separated item IDs"),
+            P::Str("bbox", "Bounding box filter minx,miny,maxx,maxy"),
+            P::Str("datetime", "RFC 3339 timestamp or start/end interval filter"),
+            P::Str("query", "JSON-encoded STAC API query extension filter"),
+            P::Str("sortby", "Sort fields, each with an optional + or - prefix"),
+            P::Str("filter", "CQL2 predicate filter (cql2-text or cql2-json)"),
+            P::Str("filter-lang", "CQL2 filter language ('cql2-text' or 'cql2-json')"),
+            P::Int("limit", "Maximum number of searches returned"),
+            P::Int("offset", "Number of searches skipped"),
+            P::Str("coord_crs", "CRS of the input coordinates (default EPSG:4326)"),
+            P::Int("cover_scale", "Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)"),
+            P::Str("format", "Output image format override"),
+            P::Str("crs", "Filter or target CRS"),
+            F_JSON_HTML,
+        ]),
+    ]);
+    let pick = |names: &[&str]| -> Vec<Value> {
+        names.iter().map(|name| {
+            pool.iter().find(|p| p["name"] == *name).unwrap_or_else(|| panic!("no pgSTAC parameter {name}")).clone()
+        }).collect()
+    };
+    // Where the handlers answer 422 `missing` without `assets`, as titiler-pgstac does.
+    let required_assets = {
+        let mut param = pick(&["assets"]).remove(0);
+        param["required"] = json!(true);
+        param
+    };
+    const LIMITS: &[&str] = &["scan_limit", "items_limit", "time_limit", "exitwhenfull", "skipcovered"];
+    const FILTERS: &[&str] = &["ids", "bbox", "datetime", "query", "sortby", "filter", "filter-lang"];
+    const LAYER: &[&str] = &["expression", "asset_as_band", "nodata", "unscale", "resampling", "reproject"];
+    const RENDER: &[&str] = &["algorithm", "algorithm_params", "colormap_name", "colormap", "rescale", "color_formula", "return_mask"];
+    const STATS: &[&str] = &["categorical", "c", "p", "histogram_bins", "histogram_range"];
+    const TILEJSON: &[&str] = &["tilesize", "tile_format", "minzoom", "maxzoom"];
+
+    let mut paths = Map::new();
+    for (path, method, summary) in crate::pgstac_http::item_meta::OPENAPI_ROUTES {
+        let (tag, tail) = if let Some(tail) = path.strip_prefix("/collections/{collection_id}/items/{item_id}/") {
+            ("pgSTAC Items", tail)
+        } else if let Some(tail) = path.strip_prefix("/collections/{collection_id}/") {
+            ("pgSTAC Collections", tail)
+        } else {
+            ("pgSTAC Searches", path.strip_prefix("/searches/{search_id}/").unwrap_or(path))
+        };
+        let (item, collection) = (tag == "pgSTAC Items", tag == "pgSTAC Collections");
+        let in_path = |name: &str| path.contains(&format!("{{{name}}}"));
+        let mut params: Vec<Value> = path
+            .split('{')
+            .skip(1)
+            .filter_map(|rest| rest.split_once('}'))
+            .map(|(name, _)| {
+                let (ty, desc) = match name {
+                    "search_id" => ("string", "Registered pgSTAC search hash"),
+                    "collection_id" => ("string", "STAC collection ID"),
+                    "item_id" => ("string", "STAC item ID"),
+                    "render_id" => ("string", "Render identifier"),
+                    "tileMatrixSetId" => ("string", TMS_DESC),
+                    "z" => ("integer", "Tile zoom level"),
+                    "x" => ("integer", "Tile column"),
+                    "y" => ("integer", "Tile row"),
+                    "minx" => ("number", "Minimum X"),
+                    "miny" => ("number", "Minimum Y"),
+                    "maxx" => ("number", "Maximum X"),
+                    "maxy" => ("number", "Maximum Y"),
+                    "lon" => ("number", "Longitude or X coordinate"),
+                    "lat" => ("number", "Latitude or Y coordinate"),
+                    "width" => ("integer", "Output width"),
+                    "height" => ("integer", "Output height"),
+                    "format" => ("string", "Output image format"),
+                    other => panic!("pgSTAC path parameter {other} in {path} is not described"),
+                };
+                P::Path(name, ty, desc).to_json()
+            })
+            .collect();
+
+        // Which items a mosaic route draws from: a collection's routes take the item
+        // filters, and the routes that read items take pgSTAC's scan limits.
+        let source = |limits: bool| -> Vec<&'static str> {
+            let mut names = Vec::new();
+            if collection { names.extend(FILTERS); }
+            if limits && !item { names.extend(LIMITS); }
+            names
+        };
+        let size = |names: &mut Vec<&'static str>| {
+            names.push("max_size");
+            if !in_path("width") { names.extend(["height", "width"]); }
+        };
+        let selection: &[&'static str] = if item { &[] } else { &["pixel_selection"] };
+        let (mut names, mut assets, mut content_type): (Vec<&'static str>, Option<bool>, &str) = (Vec::new(), None, "application/json");
+        let image = |names: &mut Vec<&'static str>| if !in_path("format") { names.push("format") };
+        match tail {
+            "/searches/" | "/searches/list" => names.extend(["limit", "offset", "sortby"]),
+            "/searches/register" | "assets" | "renders" | "renders/{render_id}" => {}
+            "info" | "info.geojson" => {
+                names.extend(source(false));
+                if item { assets = Some(true); }
+                if tail == "info.geojson" {
+                    names.push("crs");
+                    content_type = "application/geo+json";
+                }
+            }
+            "tiles" => { names.push("f"); names.extend(source(false)); names.push("crs"); }
+            "tiles/{tileMatrixSetId}" => { names.extend(["minzoom", "maxzoom", "f"]); names.extend(source(false)); }
+            "WMTSCapabilities.xml" => {
+                names.extend(["tile_format", "use_epsg"]);
+                names.extend(source(false));
+                names.extend(["zooms", "buffer", "padding"]);
+                names.extend(LAYER); names.extend(RENDER);
+                (assets, content_type) = (Some(false), "application/xml");
+            }
+            "{tileMatrixSetId}/tilejson.json" | "{tileMatrixSetId}/map.html" => {
+                names.extend(TILEJSON); names.extend(source(true)); names.extend(LAYER); names.extend(selection);
+                names.extend(["buffer", "padding"]); names.extend(RENDER);
+                assets = Some(true);
+                if tail.ends_with("map.html") { content_type = "text/html"; }
+            }
+            "asset_statistics" => {
+                names.extend(["nodata", "unscale", "resampling", "reproject"]); size(&mut names); names.extend(STATS);
+                assets = Some(true);
+            }
+            "statistics" => {
+                names.extend(source(true));
+                if method == "post" { names.extend(["coord_crs", "dst_crs"]); }
+                names.extend(LAYER); names.extend(selection); size(&mut names);
+                if method == "post" {
+                    names.push("cover_scale");
+                    content_type = "application/geo+json";
+                }
+                names.extend(["algorithm", "algorithm_params"]); names.extend(STATS);
+                assets = Some(true);
+            }
+            _ if tail.ends_with("/assets") => {
+                if tail.starts_with("point/") || tail.starts_with("bbox/") { names.push("coord_crs"); }
+                names.extend(source(true));
+            }
+            _ if tail.starts_with("point/") => {
+                names.extend(source(true)); names.push("coord_crs"); names.extend(LAYER);
+                assets = Some(true);
+            }
+            _ if tail.starts_with("tiles/") => {
+                image(&mut names); names.push("tilesize"); names.extend(source(true)); names.extend(LAYER); names.extend(selection);
+                names.extend(["buffer", "padding"]); names.extend(RENDER);
+                (assets, content_type) = (Some(true), "image/png");
+            }
+            _ if tail.starts_with("bbox/") || tail.starts_with("feature") || tail.starts_with("preview") => {
+                image(&mut names); names.extend(source(true));
+                if !tail.starts_with("preview") { names.push("coord_crs"); }
+                names.push("dst_crs"); names.extend(LAYER); names.extend(selection); size(&mut names); names.extend(RENDER);
+                (assets, content_type) = (Some(true), "image/png");
+            }
+            other => panic!("pgSTAC route {path} ({other}) has no documented parameters"),
+        }
+        match assets {
+            Some(true) => params.push(required_assets.clone()),
+            Some(false) => params.extend(pick(&["assets"])),
+            None => {}
+        }
+        params.extend(pick(&names));
+        let operation = match method {
+            "get" => op(tag, summary, params, content_type),
+            "post" if path == "/searches/register" => {
+                let mut operation = post_op(tag, summary, params, GEOJSON_REF, content_type);
+                operation["requestBody"]["content"]["application/json"]["schema"] = json!({
+                    "type": "object",
+                    "description": "STAC API search (collections, ids, bbox, intersects, datetime, query, filter, filter-lang, sortby) with an optional metadata object"
+                });
+                operation
+            }
+            "post" => post_op(tag, summary, params, GEOJSON_REF, content_type),
+            other => panic!("pgSTAC route {path} has method {other}"),
+        };
+        let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
+        entry[method] = operation;
+    }
+    Value::Object(paths)
+}
+
 pub fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
 

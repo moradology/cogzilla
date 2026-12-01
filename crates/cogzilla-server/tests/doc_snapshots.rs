@@ -1046,13 +1046,72 @@ async fn snap_openapi() {
     insta::assert_json_snapshot!(openapi_digest(&spec, |path| !is_pgstac_path(path)));
 }
 
-// The pgSTAC paths are few and short, so they are kept in full.
+// The pgSTAC operations, in the same reduced form (without the parts `snap_openapi` pins).
 #[cfg(feature = "pgstac")]
 #[tokio::test]
 async fn snap_openapi_pgstac_paths() {
-    let mut spec = openapi_document().await;
-    let paths = spec["paths"].as_object_mut().expect("paths object");
-    paths.retain(|path, _| is_pgstac_path(path));
-    assert!(!paths.is_empty());
-    insta::assert_json_snapshot!(spec["paths"]);
+    let spec = openapi_document().await;
+    let mut digest = openapi_digest(&spec, is_pgstac_path);
+    let digest = digest.as_object_mut().expect("digest object");
+    digest.retain(|key, _| key != "openapi" && key != "info" && key != "components");
+    assert!(!digest["operations"].as_object().expect("operations").is_empty());
+    insta::assert_json_snapshot!(digest);
+}
+
+// OpenAPI 3.1.0, Path Item / Parameter Object: a path parameter's name "MUST correspond to a
+// template expression occurring within the path field", and each templated segment needs
+// one. Every operation of every family also states its responses.
+#[tokio::test]
+async fn openapi_operations_declare_their_path_parameters_and_responses() {
+    let spec = openapi_document().await;
+    let mut operations = 0;
+    for (path, item) in spec["paths"].as_object().expect("paths object") {
+        let mut templated: Vec<&str> = path
+            .split('{')
+            .skip(1)
+            .map(|rest| rest.split_once('}').expect("closed template").0)
+            .collect();
+        templated.sort_unstable();
+        for (method, operation) in item.as_object().expect("path item object") {
+            operations += 1;
+            let parameters = operation["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{method} {path}: no parameters array"));
+            let mut in_path: Vec<&str> = parameters
+                .iter()
+                .filter(|parameter| parameter["in"] == "path")
+                .map(|parameter| {
+                    assert_eq!(parameter["required"], json!(true), "{method} {path}: {parameter}");
+                    parameter["name"].as_str().expect("parameter name")
+                })
+                .collect();
+            in_path.sort_unstable();
+            assert_eq!(in_path, templated, "{method} {path}");
+            let mut seen = std::collections::BTreeSet::new();
+            for parameter in parameters {
+                let key = (parameter["name"].as_str(), parameter["in"].as_str());
+                assert!(parameter["schema"].is_object(), "{method} {path}: {parameter}");
+                assert!(seen.insert(key), "{method} {path}: {key:?} twice");
+            }
+            let responses = operation["responses"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{method} {path}: no responses"));
+            assert!(responses.contains_key("200"), "{method} {path}");
+            assert!(operation["summary"].is_string() && operation["tags"].is_array(), "{method} {path}");
+            assert_eq!(operation.get("requestBody").is_some(), method == "post", "{method} {path}");
+        }
+    }
+    assert!(operations > 190, "{operations} operations");
+    #[cfg(feature = "pgstac")]
+    {
+        let tile = &spec["paths"]["/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}"]["get"];
+        let named = |name: &str| {
+            tile["parameters"].as_array().unwrap().iter().find(|p| p["name"] == name)
+        };
+        assert_eq!(named("assets").expect("assets")["required"], json!(true));
+        for name in ["scan_limit", "items_limit", "pixel_selection", "rescale", "tilesize"] {
+            assert_eq!(named(name).unwrap_or_else(|| panic!("{name}"))["in"], "query");
+        }
+        assert!(named("format").is_some_and(|p| p["in"] == "path"));
+    }
 }
