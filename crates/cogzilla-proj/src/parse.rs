@@ -33,38 +33,9 @@ impl CrsModel {
             let tokens: Vec<&str> = lower
                 .split_whitespace()
                 .map(|t| t.trim_start_matches('+'))
+                .filter(|t| !t.is_empty())
                 .collect();
-            if let Some(digits) = tokens.iter().find_map(|tok| tok.strip_prefix("init=epsg:")) {
-                if digits == "900913" {
-                    return Ok((Self::Epsg3857, 3857));
-                }
-                if let Ok(code) = digits.parse::<u16>() {
-                    let model = Self::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
-                    return Ok((model, code));
-                }
-            }
-            let proj_name = tokens
-                .iter()
-                .find_map(|tok| tok.strip_prefix("proj="))
-                .unwrap_or("");
-            match proj_name {
-                "longlat" | "latlong" => return Ok((Self::Geographic, 4326)),
-                "merc" => return Ok((Self::Epsg3857, 3857)),
-                "utm" => {
-                    if let Some(zone) = tokens
-                        .iter()
-                        .find_map(|tok| tok.strip_prefix("zone="))
-                        .and_then(|z| z.parse::<u16>().ok())
-                        .filter(|&z| (1..=60).contains(&z))
-                    {
-                        let is_south = tokens.contains(&"south");
-                        let code = if is_south { 32700 + zone } else { 32600 + zone };
-                        let model = Self::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
-                        return Ok((model, code));
-                    }
-                }
-                _ => {}
-            }
+            return parse_proj4(&tokens, &invalid);
         }
         let digits = if let Some(rest) = lower.strip_prefix("epsg:") {
             rest.trim()
@@ -97,6 +68,374 @@ impl CrsModel {
 /// `(CrsModel, epsg_code)`, returning a human-readable error message on failure.
 pub fn parse_coord_crs_with_epsg(raw: &str) -> Result<(CrsModel, u16), String> {
     CrsModel::from_user_str(raw).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjDatum {
+    Wgs84,
+    Nad83,
+    Nad27,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjEllps {
+    Wgs84Like,
+    Clarke1866,
+}
+
+fn parse_proj4(
+    tokens: &[&str],
+    invalid: &impl Fn(String) -> ProjError,
+) -> Result<(CrsModel, u16), ProjError> {
+    let mut init_epsg: Option<&str> = None;
+    let mut proj_name: Option<&str> = None;
+    let mut zone: Option<&str> = None;
+    let mut is_south = false;
+    let mut datum: Option<ProjDatum> = None;
+    let mut ellps: Option<ProjEllps> = None;
+    let mut has_zero_towgs84 = false;
+    let mut nadgrids: Option<&str> = None;
+    let mut a: Option<f64> = None;
+    let mut b: Option<f64> = None;
+    let mut r: Option<f64> = None;
+    let mut has_custom_ellps_param = false;
+    let mut units: Option<&str> = None;
+    let mut lon_0: Option<f64> = None;
+    let mut lat_ts: Option<f64> = None;
+    let mut x_0: Option<f64> = None;
+    let mut y_0: Option<f64> = None;
+    let mut k: Option<f64> = None;
+
+    for &tok in tokens {
+        let Some((key, val)) = tok.split_once('=') else {
+            if tok == "south" {
+                is_south = true;
+            }
+            continue;
+        };
+        match key {
+            "init" => {
+                let digits = val
+                    .strip_prefix("epsg:")
+                    .ok_or_else(|| invalid(format!("unsupported '+init={val}' in PROJ string")))?;
+                init_epsg = Some(digits);
+            }
+            "proj" => proj_name = Some(val),
+            "zone" => zone = Some(val),
+            "datum" => {
+                let parsed = match val {
+                    "wgs84" => ProjDatum::Wgs84,
+                    "nad83" => ProjDatum::Nad83,
+                    "nad27" => ProjDatum::Nad27,
+                    other => {
+                        return Err(invalid(format!(
+                            "unsupported PROJ datum '+datum={other}'"
+                        )));
+                    }
+                };
+                if let Some(prev) = datum
+                    && prev != parsed
+                {
+                    return Err(invalid(
+                        "conflicting +datum parameters in PROJ string".into(),
+                    ));
+                }
+                datum = Some(parsed);
+            }
+            "ellps" => {
+                let parsed = match val {
+                    "wgs84" | "grs80" => ProjEllps::Wgs84Like,
+                    "clrk66" => ProjEllps::Clarke1866,
+                    other => {
+                        return Err(invalid(format!(
+                            "unsupported PROJ ellipsoid '+ellps={other}'"
+                        )));
+                    }
+                };
+                if let Some(prev) = ellps
+                    && prev != parsed
+                {
+                    return Err(invalid(
+                        "conflicting +ellps parameters in PROJ string".into(),
+                    ));
+                }
+                ellps = Some(parsed);
+            }
+            "towgs84" => {
+                let parts: Vec<&str> = val.split(',').collect();
+                if parts.is_empty()
+                    || parts.iter().any(|p| {
+                        p.trim()
+                            .parse::<f64>()
+                            .map(|v| !v.is_finite() || v != 0.0)
+                            .unwrap_or(true)
+                    })
+                {
+                    return Err(invalid(format!(
+                        "unsupported non-zero '+towgs84={val}' in PROJ string"
+                    )));
+                }
+                has_zero_towgs84 = true;
+            }
+            "nadgrids" => {
+                if let Some(prev) = nadgrids
+                    && prev != val
+                {
+                    return Err(invalid(
+                        "conflicting +nadgrids parameters in PROJ string".into(),
+                    ));
+                }
+                nadgrids = Some(val);
+            }
+            "pm" => {
+                let is_greenwich = val == "greenwich"
+                    || val
+                        .strip_suffix('d')
+                        .unwrap_or(val)
+                        .parse::<f64>()
+                        .is_ok_and(|v| v.is_finite() && v == 0.0);
+                if !is_greenwich {
+                    return Err(invalid(format!(
+                        "unsupported prime meridian '+pm={val}' in PROJ string"
+                    )));
+                }
+            }
+            "a" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+a={val}' in PROJ string")))?;
+                a = Some(v);
+            }
+            "b" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+b={val}' in PROJ string")))?;
+                b = Some(v);
+            }
+            "r" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+R={val}' in PROJ string")))?;
+                r = Some(v);
+            }
+            "rf" | "f" | "es" | "e" => {
+                has_custom_ellps_param = true;
+            }
+            "units" => units = Some(val),
+            "lon_0" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+lon_0={val}' in PROJ string")))?;
+                lon_0 = Some(v);
+            }
+            "lat_ts" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+lat_ts={val}' in PROJ string")))?;
+                lat_ts = Some(v);
+            }
+            "x_0" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+x_0={val}' in PROJ string")))?;
+                x_0 = Some(v);
+            }
+            "y_0" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+y_0={val}' in PROJ string")))?;
+                y_0 = Some(v);
+            }
+            "k" | "k_0" => {
+                let v = val
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid(format!("invalid '+{key}={val}' in PROJ string")))?;
+                k = Some(v);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(digits) = init_epsg {
+        if datum.is_some()
+            || ellps.is_some()
+            || has_zero_towgs84
+            || nadgrids.is_some()
+            || a.is_some()
+            || b.is_some()
+            || r.is_some()
+            || has_custom_ellps_param
+        {
+            return Err(invalid(
+                "+init=epsg: with datum/ellipsoid overrides is not supported".into(),
+            ));
+        }
+        if digits == "900913" {
+            return Ok((CrsModel::Epsg3857, 3857));
+        }
+        let code = digits
+            .parse::<u16>()
+            .map_err(|_| invalid(format!("invalid EPSG code in '+init=epsg:{digits}'")))?;
+        let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
+        return Ok((model, code));
+    }
+
+    let check_metre_units = || -> Result<(), ProjError> {
+        if let Some(u) = units
+            && !matches!(u, "m" | "metre" | "meter")
+        {
+            return Err(invalid(format!(
+                "unsupported linear units '+units={u}' in PROJ string"
+            )));
+        }
+        Ok(())
+    };
+
+    let resolve_datum = || -> Result<ProjDatum, ProjError> {
+        if nadgrids.is_some() {
+            return Err(invalid("unsupported '+nadgrids' in PROJ string".into()));
+        }
+        if a.is_some() || b.is_some() || r.is_some() || has_custom_ellps_param {
+            return Err(invalid(
+                "custom ellipsoid/sphere parameters (+a/+b/+rf/+f/+R) are not supported in PROJ string"
+                    .into(),
+            ));
+        }
+        match (datum, ellps) {
+            (None, None) | (None, Some(ProjEllps::Wgs84Like)) => Ok(ProjDatum::Wgs84),
+            (Some(ProjDatum::Wgs84), None | Some(ProjEllps::Wgs84Like)) => Ok(ProjDatum::Wgs84),
+            (Some(ProjDatum::Nad83), None | Some(ProjEllps::Wgs84Like)) => Ok(ProjDatum::Nad83),
+            (Some(ProjDatum::Nad27), None | Some(ProjEllps::Clarke1866)) => {
+                if has_zero_towgs84 {
+                    return Err(invalid(
+                        "conflicting '+towgs84=0,...' with '+datum=NAD27' in PROJ string".into(),
+                    ));
+                }
+                Ok(ProjDatum::Nad27)
+            }
+            (None, Some(ProjEllps::Clarke1866)) => Err(invalid(
+                "'+ellps=clrk66' without a supported '+datum=' is not supported in PROJ string"
+                    .into(),
+            )),
+            (Some(_), Some(_)) => Err(invalid(
+                "conflicting '+datum=' and '+ellps=' in PROJ string".into(),
+            )),
+        }
+    };
+
+    match proj_name {
+        Some("longlat" | "latlong") => {
+            let eff_datum = resolve_datum()?;
+            let code = match eff_datum {
+                ProjDatum::Wgs84 => 4326,
+                ProjDatum::Nad83 => 4269,
+                ProjDatum::Nad27 => 4267,
+            };
+            let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
+            Ok((model, code))
+        }
+        Some("utm") => {
+            check_metre_units()?;
+            let eff_datum = resolve_datum()?;
+            let zone_num = zone
+                .and_then(|z| z.parse::<u16>().ok())
+                .filter(|&z| (1..=60).contains(&z))
+                .ok_or_else(|| invalid("missing or invalid '+zone=' for '+proj=utm'".into()))?;
+            let code = match eff_datum {
+                ProjDatum::Wgs84 => {
+                    if is_south {
+                        32700 + zone_num
+                    } else {
+                        32600 + zone_num
+                    }
+                }
+                ProjDatum::Nad27 => {
+                    if is_south || !(1..=23).contains(&zone_num) {
+                        return Err(invalid(format!(
+                            "NAD27 UTM is only supported for northern zones 1..=23 (got zone={zone_num}, south={is_south})"
+                        )));
+                    }
+                    26700 + zone_num
+                }
+                ProjDatum::Nad83 => {
+                    if is_south || !(1..=23).contains(&zone_num) {
+                        return Err(invalid(format!(
+                            "NAD83 UTM is only supported for northern zones 1..=23 (got zone={zone_num}, south={is_south})"
+                        )));
+                    }
+                    26900 + zone_num
+                }
+            };
+            let model = CrsModel::from_epsg(code).map_err(|e| invalid(e.to_string()))?;
+            Ok((model, code))
+        }
+        Some("merc") => {
+            check_metre_units()?;
+            if lon_0.is_some_and(|v| v != 0.0)
+                || lat_ts.is_some_and(|v| v != 0.0)
+                || x_0.is_some_and(|v| v != 0.0)
+                || y_0.is_some_and(|v| v != 0.0)
+                || k.is_some_and(|v| (v - 1.0).abs() > 1e-12)
+            {
+                return Err(invalid(
+                    "non-default Mercator parameters (+lon_0/+lat_ts/+x_0/+y_0/+k) are not supported in PROJ string"
+                        .into(),
+                ));
+            }
+            const WEB_MERC_R: f64 = 6_378_137.0;
+            let is_web_merc_sphere = !has_custom_ellps_param
+                && ((a.is_some_and(|v| (v - WEB_MERC_R).abs() <= 1e-6)
+                    && b.is_some_and(|v| (v - WEB_MERC_R).abs() <= 1e-6)
+                    && r.is_none())
+                    || (r.is_some_and(|v| (v - WEB_MERC_R).abs() <= 1e-6)
+                        && a.is_none()
+                        && b.is_none()));
+            if is_web_merc_sphere {
+                if datum.is_some_and(|d| d != ProjDatum::Wgs84)
+                    || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
+                {
+                    return Err(invalid(
+                        "conflicting datum/ellipsoid on Web Mercator PROJ string".into(),
+                    ));
+                }
+                if let Some(grid) = nadgrids
+                    && grid != "@null"
+                {
+                    return Err(invalid(format!(
+                        "unsupported '+nadgrids={grid}' on Web Mercator PROJ string"
+                    )));
+                }
+                return Ok((CrsModel::Epsg3857, 3857));
+            }
+            let eff_datum = resolve_datum()?;
+            if eff_datum == ProjDatum::Wgs84 {
+                return Ok((CrsModel::WorldMercator, 3395));
+            }
+            Err(invalid(
+                "unsupported datum for '+proj=merc' in PROJ string".into(),
+            ))
+        }
+        _ => Err(invalid(format!(
+            "unsupported PROJ projection '{}'",
+            proj_name.unwrap_or("")
+        ))),
+    }
 }
 
 /// Extract the top-level EPSG code from a WKT1 (`AUTHORITY["EPSG","<code>"]`) or WKT2
@@ -307,5 +646,152 @@ mod tests {
         assert_eq!(extract_epsg_from_wkt(bare_unit), None);
         let bare_datum = r#"DATUM["WGS_1984",AUTHORITY["EPSG","6326"]]"#;
         assert_eq!(extract_epsg_from_wkt(bare_datum), None);
+    }
+
+    #[test]
+    fn proj4_resolves_nad27_and_nad83_datums() {
+        // NAD27 UTM zone 10N -> EPSG:26710 and matches its exact datum-shifted transform
+        let (proj_nad27_utm, code) =
+            CrsModel::from_user_str("+proj=utm +zone=10 +datum=NAD27").unwrap();
+        let epsg_26710 = CrsModel::from_epsg(26710).unwrap();
+        let epsg_32610 = CrsModel::from_epsg(32610).unwrap();
+        assert_eq!(code, 26710);
+        assert_eq!(proj_nad27_utm, epsg_26710);
+
+        let p_from_proj = proj_nad27_utm
+            .transform_point(&epsg_32610, 501_000.0, 4_101_000.0)
+            .unwrap();
+        let p_from_epsg = epsg_26710
+            .transform_point(&epsg_32610, 501_000.0, 4_101_000.0)
+            .unwrap();
+        assert_eq!(p_from_proj, p_from_epsg);
+        let shift_m =
+            ((p_from_proj.0 - 501_000.0).powi(2) + (p_from_proj.1 - 4_101_000.0).powi(2)).sqrt();
+        assert!(
+            shift_m > 150.0 && shift_m < 300.0,
+            "expected ~216 m NAD27->WGS84 shift, got {shift_m:.2} m"
+        );
+
+        // NAD27 UTM with explicit compatible ellipsoid +ellps=clrk66
+        let (proj_nad27_clrk, code) =
+            CrsModel::from_user_str("+proj=utm +zone=10 +datum=NAD27 +ellps=clrk66 +units=m +no_defs")
+                .unwrap();
+        assert_eq!(code, 26710);
+        assert_eq!(proj_nad27_clrk, epsg_26710);
+
+        // NAD27 geographic -> EPSG:4267
+        let (proj_nad27_ll, code) = CrsModel::from_user_str("+proj=longlat +datum=NAD27").unwrap();
+        assert_eq!(code, 4267);
+        assert_eq!(proj_nad27_ll, CrsModel::from_epsg(4267).unwrap());
+        assert!(!proj_nad27_ll.is_wgs84_degrees());
+
+        // NAD83 UTM zone 10N -> EPSG:26910
+        let (proj_nad83_utm, code) =
+            CrsModel::from_user_str("+proj=utm +zone=10 +datum=NAD83").unwrap();
+        assert_eq!(code, 26910);
+        assert_eq!(proj_nad83_utm, CrsModel::from_epsg(26910).unwrap());
+
+        // NAD83 geographic -> EPSG:4269
+        let (proj_nad83_ll, code) = CrsModel::from_user_str("+proj=longlat +datum=NAD83").unwrap();
+        assert_eq!(code, 4269);
+        assert_eq!(proj_nad83_ll, CrsModel::from_epsg(4269).unwrap());
+
+        // WGS84 and compatible ellipsoids still resolve to WGS84 codes
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=10 +datum=WGS84")
+                .unwrap()
+                .1,
+            32610
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=10 +ellps=WGS84")
+                .unwrap()
+                .1,
+            32610
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=utm +zone=10 +ellps=GRS80")
+                .unwrap()
+                .1,
+            32610
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=longlat +datum=WGS84 +pm=greenwich +towgs84=0,0,0")
+                .unwrap(),
+            (CrsModel::Geographic, 4326)
+        );
+    }
+
+    #[test]
+    fn proj4_refuses_unsupported_datums_ellipsoids_shifts_and_pm() {
+        let refused = [
+            "+proj=longlat +ellps=clrk66",
+            "+proj=longlat +ellps=clrk66 +nadgrids=@conus",
+            "+proj=utm +zone=10 +towgs84=1,2,3",
+            "+proj=utm +zone=10 +towgs84=0,0,0,0,0,0,1",
+            "+proj=longlat +pm=paris",
+            "+proj=longlat +pm=2.33722917",
+            "+proj=utm +zone=10 +datum=OSGB36",
+            "+proj=longlat +datum=potsdam",
+            "+proj=utm +zone=10 +datum=NAD27 +south",
+            "+proj=utm +zone=30 +datum=NAD27",
+            "+proj=utm +zone=10 +datum=NAD83 +south",
+            "+proj=utm +zone=30 +datum=NAD83",
+            "+proj=utm +zone=10 +datum=NAD27 +ellps=WGS84",
+            "+proj=utm +zone=10 +datum=NAD27 +towgs84=0,0,0",
+            "+proj=utm +zone=10 +datum=NAD27 +nadgrids=@conus",
+            "+proj=longlat +a=6378137 +b=6378137",
+            "+proj=longlat +R=6371000",
+            "+proj=utm +zone=10 +rf=294.9786982",
+            "+proj=utm +zone=10 +units=us-ft",
+            "+init=epsg:32610 +towgs84=1,2,3",
+            "+init=epsg:4326 +pm=paris",
+        ];
+        for s in refused {
+            assert!(
+                CrsModel::from_user_str(s).is_err(),
+                "expected PROJ string to be refused, but parsed as Ok: {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn proj4_handles_web_mercator_and_world_mercator() {
+        // Standard GDAL/PROJ Web Mercator string -> EPSG:3857
+        let web_merc = "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext +no_defs";
+        assert_eq!(
+            CrsModel::from_user_str(web_merc).unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=merc +R=6378137 +nadgrids=@null").unwrap(),
+            (CrsModel::Epsg3857, 3857)
+        );
+
+        // Bare +proj=merc or WGS84 ellipsoidal Mercator -> EPSG:3395 (World Mercator), NOT 3857
+        assert_eq!(
+            CrsModel::from_user_str("+proj=merc").unwrap(),
+            (CrsModel::WorldMercator, 3395)
+        );
+        assert_eq!(
+            CrsModel::from_user_str("+proj=merc +datum=WGS84 +units=m +no_defs").unwrap(),
+            (CrsModel::WorldMercator, 3395)
+        );
+
+        // Non-standard spheres, non-null nadgrids, or shifted origins are refused
+        for bad_merc in [
+            "+proj=merc +a=6371000 +b=6371000 +nadgrids=@null",
+            "+proj=merc +R=6371000",
+            "+proj=merc +nadgrids=@null",
+            "+proj=merc +a=6378137 +b=6378137 +nadgrids=@conus",
+            "+proj=merc +a=6378137 +b=6378137 +lon_0=150",
+            "+proj=merc +a=6378137 +b=6378137 +lat_ts=30",
+            "+proj=merc +datum=NAD27",
+        ] {
+            assert!(
+                CrsModel::from_user_str(bad_merc).is_err(),
+                "expected Mercator PROJ string to be refused: {bad_merc}"
+            );
+        }
     }
 }
