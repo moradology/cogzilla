@@ -14,10 +14,11 @@
 
 use serde_json::{Value, json};
 
+use crate::CatalogError;
 use crate::datetime::normalize_rfc3339_timestamp;
 
 /// The CQL2 JSON for a CQL2 text filter.
-pub fn to_json(text: &str) -> Result<Value, String> {
+pub fn to_json(text: &str) -> Result<Value, CatalogError> {
     let mut parser = Parser { src: text, pos: 0, depth: 0 };
     let expr = parser.expr()?;
     parser.skip_space();
@@ -25,7 +26,7 @@ pub fn to_json(text: &str) -> Result<Value, String> {
         return Err(parser.unexpected());
     }
     if !expr.is_object() || !is_boolean(&expr) {
-        return Err("the filter is not a valid CQL2 boolean expression".into());
+        return Err(CatalogError::InvalidCql2("the filter is not a valid CQL2 boolean expression".into()));
     }
     Ok(expr)
 }
@@ -33,10 +34,10 @@ pub fn to_json(text: &str) -> Result<Value, String> {
 /// A filter given as CQL2 JSON where text was expected, as the reference's converter
 /// writes it back: operators in lower case, timestamps in UTC, every number a float, and
 /// nothing kept in an expression but what CQL2 puts there.
-pub fn json_to_json(filter: &Value) -> Result<Value, String> {
+pub fn json_to_json(filter: &Value) -> Result<Value, CatalogError> {
     let expr = tidy(filter, 0)?;
     if op_of(&expr).is_none() || !is_boolean(&expr) {
-        return Err("the filter is not a valid CQL2 boolean expression".into());
+        return Err(CatalogError::InvalidCql2("the filter is not a valid CQL2 boolean expression".into()));
     }
     Ok(expr)
 }
@@ -55,11 +56,11 @@ fn numbers_as_floats(value: &mut Value) {
     }
 }
 
-fn tidy(v: &Value, depth: usize) -> Result<Value, String> {
+fn tidy(v: &Value, depth: usize) -> Result<Value, CatalogError> {
     if depth > MAX_DEPTH {
-        return Err("the filter is nested too deeply".into());
+        return Err(CatalogError::InvalidCql2("the filter is nested too deeply".into()));
     }
-    let instant = |text: &str| -> Result<Value, String> {
+    let instant = |text: &str| -> Result<Value, CatalogError> {
         // A timestamp is known by what it is once brought to UTC.
         let utc = normalize_timestamp(text);
         if text == ".." || is_date(text) {
@@ -67,11 +68,11 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, String> {
         } else if is_timestamp(&utc) {
             Ok(json!(utc))
         } else {
-            Err(format!("'{text}' is not a date or a timestamp"))
+            Err(CatalogError::InvalidCql2(format!("'{text}' is not a date or a timestamp")))
         }
     };
     match v {
-        Value::Null => Err("null is not a CQL2 expression".into()),
+        Value::Null => Err(CatalogError::InvalidCql2("null is not a CQL2 expression".into())),
         Value::Bool(_) | Value::String(_) => Ok(v.clone()),
         Value::Number(_) => {
             let mut number = v.clone();
@@ -82,23 +83,35 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, String> {
         Value::Object(fields) => {
             if let Some(name) = fields.get("op") {
                 let (Some(name), Some(args)) = (name.as_str(), fields.get("args").and_then(Value::as_array)) else {
-                    return Err("an operation needs an `op` and a list of `args`".into());
+                    return Err(CatalogError::InvalidCql2("an operation needs an `op` and a list of `args`".into()));
                 };
                 let lower = name.to_lowercase();
                 let name = if lower == "isnull" { "isNull" } else { lower.as_str() };
                 let args = args.iter().map(|a| tidy(a, depth + 1)).collect::<Result<Vec<_>, _>>()?;
                 Ok(op(name, args))
             } else if let Some(name) = fields.get("property") {
-                let name = name.as_str().ok_or("a property is named by a string")?;
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| CatalogError::InvalidCql2("a property is named by a string".into()))?;
                 Ok(json!({ "property": name }))
             } else if let Some(text) = fields.get("timestamp") {
-                let utc = text.as_str().map(normalize_timestamp).filter(|t| is_timestamp(t)).ok_or("not a timestamp")?;
+                let utc = text
+                    .as_str()
+                    .map(normalize_timestamp)
+                    .filter(|t| is_timestamp(t))
+                    .ok_or_else(|| CatalogError::InvalidCql2("not a timestamp".into()))?;
                 Ok(json!({ "timestamp": utc }))
             } else if let Some(text) = fields.get("date") {
-                let text = text.as_str().filter(|t| is_date(t)).ok_or("not a date")?;
+                let text = text
+                    .as_str()
+                    .filter(|t| is_date(t))
+                    .ok_or_else(|| CatalogError::InvalidCql2("not a date".into()))?;
                 Ok(json!({ "date": text }))
             } else if let Some(ends) = fields.get("interval") {
-                let ends = ends.as_array().filter(|e| e.len() == 2).ok_or("an interval has two ends")?;
+                let ends = ends
+                    .as_array()
+                    .filter(|e| e.len() == 2)
+                    .ok_or_else(|| CatalogError::InvalidCql2("an interval has two ends".into()))?;
                 let ends = ends
                     .iter()
                     .map(|end| match end {
@@ -113,7 +126,7 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, String> {
                 numbers_as_floats(&mut shape);
                 Ok(shape)
             } else {
-                Err("not a CQL2 expression".into())
+                Err(CatalogError::InvalidCql2("not a CQL2 expression".into()))
             }
         }
     }
@@ -169,11 +182,11 @@ impl Parser<'_> {
         }
     }
 
-    fn unexpected(&self) -> String {
-        match self.peek() {
+    fn unexpected(&self) -> CatalogError {
+        CatalogError::InvalidCql2(match self.peek() {
             Some(c) => format!("unexpected '{c}' at position {}", self.pos + 1),
             None => "unexpected end of the filter".into(),
-        }
+        })
     }
 
     /// Take `token` (after white space) if it is next.
@@ -187,7 +200,7 @@ impl Parser<'_> {
         }
     }
 
-    fn expect(&mut self, token: &str) -> Result<(), String> {
+    fn expect(&mut self, token: &str) -> Result<(), CatalogError> {
         if self.eat(token) { Ok(()) } else { Err(self.unexpected()) }
     }
 
@@ -225,21 +238,21 @@ impl Parser<'_> {
         Some(&rest[..end])
     }
 
-    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, CatalogError>) -> Result<T, CatalogError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            return Err("the filter is nested too deeply".into());
+            return Err(CatalogError::InvalidCql2("the filter is nested too deeply".into()));
         }
         let out = f(self);
         self.depth -= 1;
         out
     }
 
-    fn expr(&mut self) -> Result<Value, String> {
+    fn expr(&mut self) -> Result<Value, CatalogError> {
         self.nested(|p| p.chain("OR", "or", Self::and))
     }
 
-    fn and(&mut self) -> Result<Value, String> {
+    fn and(&mut self) -> Result<Value, CatalogError> {
         self.chain("AND", "and", Self::not)
     }
 
@@ -248,8 +261,8 @@ impl Parser<'_> {
         &mut self,
         keyword: &str,
         name: &str,
-        operand: fn(&mut Self) -> Result<Value, String>,
-    ) -> Result<Value, String> {
+        operand: fn(&mut Self) -> Result<Value, CatalogError>,
+    ) -> Result<Value, CatalogError> {
         let first = operand(self)?;
         if !self.eat_keyword(keyword) {
             return Ok(first);
@@ -274,7 +287,7 @@ impl Parser<'_> {
         Ok(op(name, args))
     }
 
-    fn not(&mut self) -> Result<Value, String> {
+    fn not(&mut self) -> Result<Value, CatalogError> {
         self.skip_space();
         let start = self.pos;
         if self.identifier().is_some_and(|w| w.eq_ignore_ascii_case("not")) {
@@ -285,7 +298,7 @@ impl Parser<'_> {
         self.predicate()
     }
 
-    fn predicate(&mut self) -> Result<Value, String> {
+    fn predicate(&mut self) -> Result<Value, CatalogError> {
         let left = self.arith()?;
         self.skip_space();
         for (token, name) in [("<>", "<>"), ("!=", "<>"), ("<=", "<="), (">=", ">="), ("=", "="), ("<", "<"), (">", ">")] {
@@ -328,7 +341,7 @@ impl Parser<'_> {
     }
 
     /// One or more expressions up to the closing parenthesis, the opening one being taken.
-    fn list(&mut self) -> Result<Vec<Value>, String> {
+    fn list(&mut self) -> Result<Vec<Value>, CatalogError> {
         let mut items = vec![self.expr()?];
         while self.eat(",") {
             items.push(self.expr()?);
@@ -337,7 +350,7 @@ impl Parser<'_> {
         Ok(items)
     }
 
-    fn arith(&mut self) -> Result<Value, String> {
+    fn arith(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.term()?;
         loop {
             let name = if self.eat("+") {
@@ -351,7 +364,7 @@ impl Parser<'_> {
         }
     }
 
-    fn term(&mut self) -> Result<Value, String> {
+    fn term(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.power()?;
         loop {
             let name = if self.eat("*") {
@@ -369,7 +382,7 @@ impl Parser<'_> {
         }
     }
 
-    fn power(&mut self) -> Result<Value, String> {
+    fn power(&mut self) -> Result<Value, CatalogError> {
         let mut left = self.unary()?;
         while self.eat("^") {
             left = op("^", vec![left, self.unary()?]);
@@ -377,7 +390,7 @@ impl Parser<'_> {
         Ok(left)
     }
 
-    fn unary(&mut self) -> Result<Value, String> {
+    fn unary(&mut self) -> Result<Value, CatalogError> {
         if self.eat("-") {
             let inner = self.nested(Self::unary)?;
             return Ok(match inner.as_f64() {
@@ -396,7 +409,7 @@ impl Parser<'_> {
         self.primary()
     }
 
-    fn number(&mut self) -> Result<Value, String> {
+    fn number(&mut self) -> Result<Value, CatalogError> {
         let bytes = self.rest().as_bytes();
         let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
         let mut end = digits(0);
@@ -414,16 +427,18 @@ impl Parser<'_> {
             }
         }
         let text = &self.rest()[..end];
-        let value: f64 = text.parse().map_err(|_| format!("'{text}' is not a number"))?;
+        let value: f64 = text
+            .parse()
+            .map_err(|_| CatalogError::InvalidCql2(format!("'{text}' is not a number")))?;
         if !value.is_finite() {
-            return Err(format!("'{text}' is not a finite number"));
+            return Err(CatalogError::InvalidCql2(format!("'{text}' is not a finite number")));
         }
         self.pos += end;
         Ok(json!(value))
     }
 
     /// A quoted run with the quote doubled to stand for itself, the opening quote being next.
-    fn quoted(&mut self, quote: char) -> Result<String, String> {
+    fn quoted(&mut self, quote: char) -> Result<String, CatalogError> {
         let mut out = String::new();
         let mut chars = self.rest().char_indices().skip(1).peekable();
         while let Some((i, c)) = chars.next() {
@@ -437,10 +452,10 @@ impl Parser<'_> {
                 return Ok(out);
             }
         }
-        Err("a quoted value is not closed".into())
+        Err(CatalogError::InvalidCql2("a quoted value is not closed".into()))
     }
 
-    fn primary(&mut self) -> Result<Value, String> {
+    fn primary(&mut self) -> Result<Value, CatalogError> {
         self.skip_space();
         let Some(c) = self.peek() else {
             return Err(self.unexpected());
@@ -498,7 +513,10 @@ impl Parser<'_> {
         match lower.as_str() {
             "timestamp" | "date" => {
                 let [Value::String(text)] = args.as_slice() else {
-                    return Err(format!("{} takes one quoted value", word.to_ascii_uppercase()));
+                    return Err(CatalogError::InvalidCql2(format!(
+                        "{} takes one quoted value",
+                        word.to_ascii_uppercase()
+                    )));
                 };
                 let text = if lower == "timestamp" { normalize_timestamp(text) } else { text.clone() };
                 Ok(json!({ lower: text }))
@@ -529,7 +547,7 @@ impl Parser<'_> {
     /// The arguments of a function call, up to its closing parenthesis. In the array
     /// functions a value in parentheses is an array even when it is alone, and so is a
     /// bare literal.
-    fn call_args(&mut self, lower_name: &str) -> Result<Vec<Value>, String> {
+    fn call_args(&mut self, lower_name: &str) -> Result<Vec<Value>, CatalogError> {
         let array_function = ARRAY.iter().any(|name| name.eq_ignore_ascii_case(lower_name));
         let mut args = Vec::new();
         loop {
@@ -555,7 +573,7 @@ impl Parser<'_> {
 
     /// A WKT geometry, its type name being taken already, and its measure too when that
     /// was written onto the name.
-    fn wkt(&mut self, geojson_type: &str, attached: Option<Measure>) -> Result<Value, String> {
+    fn wkt(&mut self, geojson_type: &str, attached: Option<Measure>) -> Result<Value, CatalogError> {
         self.skip_space();
         let tag = self.identifier().map(str::to_ascii_lowercase);
         let measure = match (attached, tag.as_deref()) {
@@ -571,7 +589,7 @@ impl Parser<'_> {
             (None, Some("empty")) if geojson_type != "Point" => {
                 return Ok(json!({ "type": geojson_type, "coordinates": [] }));
             }
-            _ => return Err("this WKT geometry cannot be read".into()),
+            _ => return Err(CatalogError::InvalidCql2("this WKT geometry cannot be read".into())),
         };
         self.expect("(")?;
         let body = if geojson_type == "GeometryCollection" {
@@ -582,7 +600,9 @@ impl Parser<'_> {
                 let inner = WKT_TYPES
                     .iter()
                     .find(|(name, t)| *name == word && *t != "GeometryCollection")
-                    .ok_or_else(|| "a GEOMETRYCOLLECTION takes simple geometries".to_string())?;
+                    .ok_or_else(|| {
+                        CatalogError::InvalidCql2("a GEOMETRYCOLLECTION takes simple geometries".to_string())
+                    })?;
                 geometries.push(self.wkt(inner.1, None)?);
                 if !self.eat(",") {
                     break;
@@ -627,7 +647,9 @@ impl Parser<'_> {
             let mut seen = Vec::new();
             sizes(&coordinates, &mut seen);
             if seen.windows(2).any(|w| w[0] != w[1]) {
-                return Err("the positions of a WKT geometry differ in dimension".into());
+                return Err(CatalogError::InvalidCql2(
+                    "the positions of a WKT geometry differ in dimension".into(),
+                ));
             }
             json!({ "type": geojson_type, "coordinates": coordinates })
         };
@@ -635,7 +657,7 @@ impl Parser<'_> {
         Ok(body)
     }
 
-    fn sequence(&mut self, mut item: impl FnMut(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+    fn sequence(&mut self, mut item: impl FnMut(&mut Self) -> Result<Value, CatalogError>) -> Result<Value, CatalogError> {
         let mut items = vec![item(self)?];
         while self.eat(",") {
             items.push(item(self)?);
@@ -643,19 +665,19 @@ impl Parser<'_> {
         Ok(Value::Array(items))
     }
 
-    fn ring(&mut self, measure: Measure) -> Result<Value, String> {
+    fn ring(&mut self, measure: Measure) -> Result<Value, CatalogError> {
         self.expect("(")?;
         let points = self.positions(measure)?;
         self.expect(")")?;
         Ok(points)
     }
 
-    fn positions(&mut self, measure: Measure) -> Result<Value, String> {
+    fn positions(&mut self, measure: Measure) -> Result<Value, CatalogError> {
         self.sequence(|p| p.position(measure))
     }
 
     /// One position: two to four plain decimal numbers separated by spaces.
-    fn position(&mut self, measure: Measure) -> Result<Value, String> {
+    fn position(&mut self, measure: Measure) -> Result<Value, CatalogError> {
         let mut numbers: Vec<f64> = Vec::with_capacity(4);
         loop {
             self.skip_space();
@@ -671,10 +693,15 @@ impl Parser<'_> {
                 end += 1 + digits(end + 1);
             }
             if matches!(bytes.get(end), Some(b'e' | b'E')) {
-                return Err("WKT coordinates with an exponent are not supported".into());
+                return Err(CatalogError::InvalidCql2(
+                    "WKT coordinates with an exponent are not supported".into(),
+                ));
             }
             let text = self.rest()[..end].trim_start_matches('+').trim_end_matches('.');
-            numbers.push(text.parse().map_err(|_| format!("'{text}' is not a number"))?);
+            numbers.push(
+                text.parse()
+                    .map_err(|_| CatalogError::InvalidCql2(format!("'{text}' is not a number")))?,
+            );
             self.pos += end;
         }
         let keep = match (measure, numbers.len()) {
@@ -682,7 +709,11 @@ impl Parser<'_> {
             (Measure::Z, 3) => 3,
             (Measure::M, 3) => 2,
             (Measure::Zm, 4) => 3,
-            _ => return Err("a WKT position has the wrong number of coordinates".into()),
+            _ => {
+                return Err(CatalogError::InvalidCql2(
+                    "a WKT position has the wrong number of coordinates".into(),
+                ));
+            }
         };
         Ok(json!(&numbers[..keep]))
     }
@@ -871,7 +902,7 @@ fn is_boolean(v: &Value) -> bool {
 
 /// Used by the tests: the JSON whether or not it passes the schema check.
 #[cfg(test)]
-fn parse_only(text: &str) -> Result<(Value, bool), String> {
+fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
     let mut parser = Parser { src: text, pos: 0, depth: 0 };
     let expr = parser.expr()?;
     parser.skip_space();
@@ -921,7 +952,7 @@ mod tests {
                 r#"{"args":[{"property":"platform"},"sen%"],"op":"like"}"#.to_string(),
             ),
         ] {
-            assert_eq!(tidy(&given).as_deref(), Ok(written.as_str()), "{given}");
+            assert_eq!(tidy(&given).unwrap().as_str(), written.as_str(), "{given}");
         }
         // What it answered 422 for.
         for bad in [
@@ -1006,7 +1037,10 @@ mod tests {
         }
         // Deep nesting is refused, not followed.
         let deep = format!("{}a = 1{}", "(".repeat(500), ")".repeat(500));
-        assert_eq!(to_json(&deep).unwrap_err(), "the filter is nested too deeply");
+        assert!(matches!(
+            to_json(&deep),
+            Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
+        ));
         assert!(parse_only("a").is_ok_and(|(_, valid)| !valid));
     }
 }

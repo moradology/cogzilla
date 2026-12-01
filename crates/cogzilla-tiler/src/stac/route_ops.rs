@@ -456,8 +456,7 @@ pub fn parse_temporal_windows_native(
         .into_iter()
         .map(|(dt, sel)| {
             Ok(crate::plan::TemporalWindow {
-                range: cogzilla_catalog::catalog::DatetimeRange::parse(&dt)
-                    .map_err(TilerError::BadRequest)?,
+                range: cogzilla_catalog::catalog::DatetimeRange::parse(&dt)?,
                 selection: sel.unwrap_or(default_selection),
             })
         })

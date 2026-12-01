@@ -205,7 +205,7 @@ pub trait SceneCatalog: Send + Sync {
                 ));
             }
             let uris = if let Some(ref dt) = q.datetime {
-                let range = DatetimeRange::parse(dt).map_err(crate::CatalogError::BadRequest)?;
+                let range = DatetimeRange::parse(dt)?;
                 self.query_bbox_3857_in_datetime_async(
                     q.bbox_3857[0],
                     q.bbox_3857[1],
@@ -542,9 +542,9 @@ impl InMemoryCatalog {
     /// - A JSON array of objects (`[{"url": "...", "bbox": [minlon, minlat, maxlon, maxlat], "priority": 10}]`).
     ///
     /// For STAC items, `bbox` is WGS84 degrees; if an entry specifies `"bbox_3857"`, it is used directly.
-    pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let val: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
+    pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
+        let val: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
         let mut entries = Vec::new();
 
         if let Some(arr) = val.as_array() {
@@ -554,10 +554,17 @@ impl InMemoryCatalog {
                     .or_else(|| item.get("uri"))
                     .or_else(|| item.get("href"))
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("catalog entry {i} missing url/uri/href"))?
+                    .ok_or_else(|| {
+                        crate::CatalogError::InvalidJson(format!(
+                            "catalog entry {i} missing url/uri/href"
+                        ))
+                    })?
                     .to_string();
-                let bbox_3857 = parse_entry_bbox(item)
-                    .ok_or_else(|| format!("catalog entry {i} missing valid bbox or bbox_3857"))?;
+                let bbox_3857 = parse_entry_bbox(item).ok_or_else(|| {
+                    crate::CatalogError::InvalidJson(format!(
+                        "catalog entry {i} missing valid bbox or bbox_3857"
+                    ))
+                })?;
                 let dt = extract_json_datetime_interval(item);
                 let priority = item
                     .get("priority")
@@ -602,12 +609,18 @@ impl InMemoryCatalog {
             return Ok(Self::new_with_datetimes(entries));
         }
 
-        Err("expected JSON array or STAC FeatureCollection with 'features'".into())
+        Err(crate::CatalogError::InvalidJson(
+            "expected JSON array or STAC FeatureCollection with 'features'".into(),
+        ))
     }
 
-    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
+    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, crate::CatalogError> {
+        let raw = std::fs::read_to_string(path.as_ref()).map_err(|e| {
+            crate::CatalogError::Io(cogzilla_io::IoError::Fs(std::io::Error::new(
+                e.kind(),
+                format!("failed to read catalog {}: {e}", path.as_ref().display()),
+            )))
+        })?;
         Self::from_json_str(&raw)
     }
 
@@ -782,13 +795,15 @@ fn apply_asset_prefix(prefix: &str, asset: &str) -> String {
 }
 
 impl MosaicJsonCatalog {
-    pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let val: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| format!("invalid MosaicJSON: {e}"))?;
+    pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
+        let val: serde_json::Value = serde_json::from_str(json)
+            .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid MosaicJSON: {e}")))?;
         let version = val
             .get("mosaicjson")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing 'mosaicjson' version field".to_string())?
+            .ok_or_else(|| {
+                crate::CatalogError::InvalidJson("missing 'mosaicjson' version field".to_string())
+            })?
             .to_string();
         let doc_version = val
             .get("version")
@@ -802,27 +817,43 @@ impl MosaicJsonCatalog {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let minzoom_u64 = match val.get("minzoom") {
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| "MosaicJSON 'minzoom' must be a non-negative integer".to_string())?,
-            None => return Err("missing required 'minzoom' field in MosaicJSON".to_string()),
+            Some(v) => v.as_u64().ok_or_else(|| {
+                crate::CatalogError::InvalidJson(
+                    "MosaicJSON 'minzoom' must be a non-negative integer".to_string(),
+                )
+            })?,
+            None => {
+                return Err(crate::CatalogError::InvalidJson(
+                    "missing required 'minzoom' field in MosaicJSON".to_string(),
+                ));
+            }
         };
         let maxzoom_u64 = match val.get("maxzoom") {
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| "MosaicJSON 'maxzoom' must be a non-negative integer".to_string())?,
-            None => return Err("missing required 'maxzoom' field in MosaicJSON".to_string()),
+            Some(v) => v.as_u64().ok_or_else(|| {
+                crate::CatalogError::InvalidJson(
+                    "MosaicJSON 'maxzoom' must be a non-negative integer".to_string(),
+                )
+            })?,
+            None => {
+                return Err(crate::CatalogError::InvalidJson(
+                    "missing required 'maxzoom' field in MosaicJSON".to_string(),
+                ));
+            }
         };
         if minzoom_u64 > 30 {
-            return Err(format!("MosaicJSON minzoom {minzoom_u64} exceeds maximum supported zoom 30"));
+            return Err(crate::CatalogError::InvalidJson(format!(
+                "MosaicJSON minzoom {minzoom_u64} exceeds maximum supported zoom 30"
+            )));
         }
         if maxzoom_u64 > 30 {
-            return Err(format!("MosaicJSON maxzoom {maxzoom_u64} exceeds maximum supported zoom 30"));
+            return Err(crate::CatalogError::InvalidJson(format!(
+                "MosaicJSON maxzoom {maxzoom_u64} exceeds maximum supported zoom 30"
+            )));
         }
         if minzoom_u64 > maxzoom_u64 {
-            return Err(format!(
+            return Err(crate::CatalogError::InvalidJson(format!(
                 "MosaicJSON minzoom ({minzoom_u64}) must be <= maxzoom ({maxzoom_u64})"
-            ));
+            )));
         }
         let minzoom = minzoom_u64 as u8;
         let maxzoom = maxzoom_u64 as u8;
@@ -832,11 +863,15 @@ impl MosaicJsonCatalog {
             }
             Some(v) => {
                 let b = parse_bbox4(v).ok_or_else(|| {
-                    "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
-                        .to_string()
+                    crate::CatalogError::InvalidJson(
+                        "MosaicJSON 'bounds' must be a 4-element finite numeric array [minx, miny, maxx, maxy]"
+                            .to_string(),
+                    )
                 })?;
                 if b[0] > b[2] || b[1] > b[3] {
-                    return Err("MosaicJSON 'bounds' has min > max".to_string());
+                    return Err(crate::CatalogError::InvalidJson(
+                        "MosaicJSON 'bounds' has min > max".to_string(),
+                    ));
                 }
                 b
             }
@@ -844,27 +879,33 @@ impl MosaicJsonCatalog {
         let tiles_obj = val
             .get("tiles")
             .and_then(|v| v.as_object())
-            .ok_or_else(|| "missing 'tiles' object in MosaicJSON".to_string())?;
+            .ok_or_else(|| {
+                crate::CatalogError::InvalidJson("missing 'tiles' object in MosaicJSON".to_string())
+            })?;
 
         let mut inferred_qk_zoom: Option<usize> = None;
         let mut tiles: HashMap<String, Vec<String>, FastHasher> =
             HashMap::with_capacity_and_hasher(tiles_obj.len(), FastHasher::new());
         for (qk, arr) in tiles_obj {
             if !qk.bytes().all(|b| matches!(b, b'0'..=b'3')) {
-                return Err(format!(
+                return Err(crate::CatalogError::InvalidJson(format!(
                     "MosaicJSON 'tiles' key '{qk}' is not a valid quadkey (expected digits 0-3)"
-                ));
+                )));
             }
             if inferred_qk_zoom.is_none() {
                 inferred_qk_zoom = Some(qk.len());
             }
             let urls = arr.as_array().ok_or_else(|| {
-                format!("MosaicJSON 'tiles[{qk}]' must be an array of asset URI strings")
+                crate::CatalogError::InvalidJson(format!(
+                    "MosaicJSON 'tiles[{qk}]' must be an array of asset URI strings"
+                ))
             })?;
             let mut list: Vec<String> = Vec::with_capacity(urls.len());
             for u in urls {
                 let s = u.as_str().ok_or_else(|| {
-                    format!("MosaicJSON 'tiles[{qk}]' entries must be strings")
+                    crate::CatalogError::InvalidJson(format!(
+                        "MosaicJSON 'tiles[{qk}]' entries must be strings"
+                    ))
                 })?;
                 list.push(apply_asset_prefix(asset_prefix, s));
             }
@@ -877,13 +918,15 @@ impl MosaicJsonCatalog {
                 inferred_qk_zoom.map(|z| z as u64).unwrap_or(minzoom as u64)
             }
             Some(v) => v.as_u64().ok_or_else(|| {
-                "MosaicJSON 'quadkey_zoom' must be a non-negative integer".to_string()
+                crate::CatalogError::InvalidJson(
+                    "MosaicJSON 'quadkey_zoom' must be a non-negative integer".to_string(),
+                )
             })?,
         };
         if raw_qk_zoom > 30 {
-            return Err(format!(
+            return Err(crate::CatalogError::InvalidJson(format!(
                 "MosaicJSON quadkey_zoom {raw_qk_zoom} exceeds maximum supported zoom 30"
-            ));
+            )));
         }
         let quadkey_zoom = raw_qk_zoom as u8;
 
@@ -1110,9 +1153,9 @@ fn quadkey_to_tile(qk: &str) -> Option<(u32, u32)> {
 /// 1. MosaicJSON (`{"mosaicjson": ..., "tiles": {...}}`)
 /// 2. STAC `FeatureCollection` (`{"features": [...]}`)
 /// 3. Simple JSON array (`[{"url": ..., "bbox": [...]}]`)
-pub fn load_catalog_json_str(json: &str) -> Result<Arc<dyn SceneCatalog>, String> {
-    let val: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
+pub fn load_catalog_json_str(json: &str) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
     if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
         return Ok(Arc::new(MosaicJsonCatalog::from_json_str(json)?));
     }
@@ -1128,28 +1171,38 @@ pub fn load_catalog_json_str_for_uri(
     parent_uri: &str,
 ) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
     let val: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| crate::CatalogError::BadRequest(format!("invalid catalog JSON: {e}")))?;
+        .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
     if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
-        let cat =
-            MosaicJsonCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+        let cat = MosaicJsonCatalog::from_json_str(json)?;
         cat.validate_for_parent_uri(parent_uri)?;
         return Ok(Arc::new(cat));
     }
-    let cat = InMemoryCatalog::from_json_str(json).map_err(crate::CatalogError::BadRequest)?;
+    let cat = InMemoryCatalog::from_json_str(json)?;
     cat.validate_for_parent_uri(parent_uri)?;
     Ok(Arc::new(cat))
 }
 
-pub fn load_catalog_json_file(path: impl AsRef<Path>) -> Result<Arc<dyn SceneCatalog>, String> {
-    let raw_bytes = std::fs::read(path.as_ref())
-        .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
+pub fn load_catalog_json_file(
+    path: impl AsRef<Path>,
+) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
+    let raw_bytes = std::fs::read(path.as_ref()).map_err(|e| {
+        crate::CatalogError::Io(cogzilla_io::IoError::Fs(std::io::Error::new(
+            e.kind(),
+            format!("failed to read catalog {}: {e}", path.as_ref().display()),
+        )))
+    })?;
     let json_bytes = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
-        cogzilla_codec::decompress_gzip_limited(&raw_bytes, 64 * 1024 * 1024)?
+        cogzilla_codec::decompress_gzip_limited(&raw_bytes, 64 * 1024 * 1024)
+            .map_err(crate::CatalogError::BadRequest)?
     } else {
         raw_bytes
     };
-    let raw = String::from_utf8(json_bytes)
-        .map_err(|e| format!("catalog {} is not valid UTF-8: {e}", path.as_ref().display()))?;
+    let raw = String::from_utf8(json_bytes).map_err(|e| {
+        crate::CatalogError::InvalidJson(format!(
+            "catalog {} is not valid UTF-8: {e}",
+            path.as_ref().display()
+        ))
+    })?;
     load_catalog_json_str(&raw)
 }
 

@@ -242,7 +242,7 @@ pub(super) fn extract_row_assets(
     cols: &mut HashMap<usize, DecodedColumn>,
     n_rows: usize,
     wanted: &[String],
-) -> Result<Vec<BTreeMap<String, String>>, String> {
+) -> Result<Vec<BTreeMap<String, String>>, CatalogError> {
     let priority: Vec<&str> = if wanted.is_empty() {
         DEFAULT_ASSET_PRIORITY.to_vec()
     } else {
@@ -252,15 +252,11 @@ pub(super) fn extract_row_assets(
     match schema {
         AssetSchema::Map { key_leaf, href_leaf } => {
             let keys_by_row = match cols.remove(key_leaf) {
-                Some(dc) => dc
-                    .into_row_grouped_strings(n_rows)
-                    .map_err(|e| e.to_string())?,
+                Some(dc) => dc.into_row_grouped_strings(n_rows)?,
                 None => vec![Vec::new(); n_rows],
             };
             let hrefs_by_row = match cols.remove(href_leaf) {
-                Some(dc) => dc
-                    .into_row_grouped_strings(n_rows)
-                    .map_err(|e| e.to_string())?,
+                Some(dc) => dc.into_row_grouped_strings(n_rows)?,
                 None => vec![Vec::new(); n_rows],
             };
             let mut out = vec![BTreeMap::new(); n_rows];
@@ -280,7 +276,7 @@ pub(super) fn extract_row_assets(
                 Vec::with_capacity(projected_struct_cols.len());
             for (name, li) in projected_struct_cols {
                 let vals = match cols.remove(li) {
-                    Some(dc) => dc.into_flat_strings().map_err(|e| e.to_string())?,
+                    Some(dc) => dc.into_flat_strings()?,
                     None => vec![None; n_rows],
                 };
                 decoded.push((name.clone(), vals));
@@ -299,7 +295,7 @@ pub(super) fn extract_row_assets(
         }
         AssetSchema::JsonString(li) => {
             let jsons = match cols.remove(li) {
-                Some(dc) => dc.into_flat_strings().map_err(|e| e.to_string())?,
+                Some(dc) => dc.into_flat_strings()?,
                 None => vec![None; n_rows],
             };
             let mut out = vec![BTreeMap::new(); n_rows];
@@ -347,7 +343,7 @@ pub(super) fn extract_row_assets(
         }
         AssetSchema::DirectHref(li) => {
             let vals = match cols.remove(li) {
-                Some(dc) => dc.into_flat_strings().map_err(|e| e.to_string())?,
+                Some(dc) => dc.into_flat_strings()?,
                 None => vec![None; n_rows],
             };
             let key = wanted

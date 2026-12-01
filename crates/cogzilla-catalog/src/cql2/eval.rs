@@ -113,17 +113,14 @@ impl Cql2Filter {
         }
         let ast = if lang == "cql2-json" {
             let given: Value = serde_json::from_str(filter)
-                .map_err(|e| CatalogError::BadRequest(format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_text::json_to_json(&given)
-                .map_err(|e| CatalogError::BadRequest(format!("invalid CQL2 JSON filter: {e}")))?
+                .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
+            cql2_text::json_to_json(&given)?
         } else if filter.trim_start().starts_with('{') {
             let given: Value = serde_json::from_str(filter)
-                .map_err(|e| CatalogError::BadRequest(format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_text::json_to_json(&given)
-                .map_err(|e| CatalogError::BadRequest(format!("invalid CQL2 JSON filter: {e}")))?
+                .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
+            cql2_text::json_to_json(&given)?
         } else {
-            cql2_text::to_json(filter)
-                .map_err(|e| CatalogError::BadRequest(format!("invalid CQL2 text filter: {e}")))?
+            cql2_text::to_json(filter)?
         };
         let canonical = ast.to_string();
         let mut props = BTreeSet::new();
@@ -260,7 +257,7 @@ fn collect_properties(v: &Value, out: &mut BTreeSet<String>) {
 /// Parse an OGC/STAC `datetime=` parameter (instant or `start/end` interval with `..` open bounds)
 /// into inclusive UTC nanosecond bounds `(Option<start_ns>, Option<end_ns>)`.
 pub fn parse_datetime_param(dt: &str) -> Result<(Option<i128>, Option<i128>), CatalogError> {
-    let range = DatetimeRange::parse(dt).map_err(CatalogError::BadRequest)?;
+    let range = DatetimeRange::parse(dt)?;
     Ok(range.as_tuple())
 }
 

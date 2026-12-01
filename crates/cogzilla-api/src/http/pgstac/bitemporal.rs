@@ -99,7 +99,7 @@ async fn resolve_pg_windows(
         .zip(hashes)
         .map(|(w, search_hash)| {
             Ok(WindowPlan {
-                range: DatetimeRange::parse(&w.datetime).map_err(bad_request)?,
+                range: DatetimeRange::parse(&w.datetime).map_err(|e| bad_request(e.to_string()))?,
                 selection: w.pixel_selection.unwrap_or(pq.pixel_selection),
                 search_hash,
             })

@@ -159,10 +159,12 @@ pub fn parse_rfc3339_to_utc_ns(text: &str) -> Option<(i128, bool)> {
 
 /// Parse an ISO-8601 / RFC 3339 year, year-month, date, or timestamp into inclusive
 /// `(start_ns, end_ns)` UTC nanoseconds.
-pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), String> {
+pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), crate::CatalogError> {
     let s = s.trim();
     if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
-        let y: i64 = s.parse().map_err(|_| format!("invalid year '{s}'"))?;
+        let y: i64 = s
+            .parse()
+            .map_err(|_| crate::CatalogError::BadRequest(format!("invalid year '{s}'")))?;
         let d0 = days_from_civil(y, 1, 1) as i128 * NS_PER_DAY;
         let d1 = days_from_civil(y + 1, 1, 1) as i128 * NS_PER_DAY - 1;
         return Ok((d0, d1));
@@ -170,17 +172,20 @@ pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), String> {
     if s.len() == 7 && s.as_bytes().get(4) == Some(&b'-') {
         let y: i64 = s[0..4]
             .parse()
-            .map_err(|_| format!("invalid datetime '{s}'"))?;
+            .map_err(|_| crate::CatalogError::BadRequest(format!("invalid datetime '{s}'")))?;
         let m: u32 = s[5..7]
             .parse()
-            .map_err(|_| format!("invalid datetime '{s}'"))?;
-        let dim = days_in_month(y, m).ok_or_else(|| format!("invalid month in datetime '{s}'"))?;
+            .map_err(|_| crate::CatalogError::BadRequest(format!("invalid datetime '{s}'")))?;
+        let dim = days_in_month(y, m).ok_or_else(|| {
+            crate::CatalogError::BadRequest(format!("invalid month in datetime '{s}'"))
+        })?;
         let d0 = days_from_civil(y, m, 1) as i128 * NS_PER_DAY;
         let d1 = (days_from_civil(y, m, dim) as i128 + 1) * NS_PER_DAY - 1;
         return Ok((d0, d1));
     }
-    let (ns, date_only) =
-        parse_rfc3339_to_utc_ns(s).ok_or_else(|| format!("invalid ISO-8601 datetime '{s}'"))?;
+    let (ns, date_only) = parse_rfc3339_to_utc_ns(s).ok_or_else(|| {
+        crate::CatalogError::BadRequest(format!("invalid ISO-8601 datetime '{s}'"))
+    })?;
     if date_only {
         Ok((ns, ns + NS_PER_DAY - 1))
     } else {
@@ -251,18 +256,22 @@ pub struct DatetimeRange {
 impl DatetimeRange {
     /// Parse an RFC 3339 / ISO-8601 instant or interval (`start/end`, `../end`, `start/..`,
     /// `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, crate::CatalogError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("empty datetime filter".into());
+            return Err(crate::CatalogError::BadRequest("empty datetime filter".into()));
         }
         let range = if let Some((a, b)) = trimmed.split_once('/') {
             if b.contains('/') {
-                return Err(format!("invalid datetime interval '{raw}'"));
+                return Err(crate::CatalogError::BadRequest(format!(
+                    "invalid datetime interval '{raw}'"
+                )));
             }
             let is_open = |s: &str| matches!(s.trim(), "" | "..");
             if is_open(a) && is_open(b) {
-                return Err(format!("datetime interval '{raw}' cannot be open on both ends"));
+                return Err(crate::CatalogError::BadRequest(format!(
+                    "datetime interval '{raw}' cannot be open on both ends"
+                )));
             }
             let start_ns = if is_open(a) {
                 None
@@ -277,7 +286,9 @@ impl DatetimeRange {
             Self { start_ns, end_ns }
         } else {
             if trimmed == ".." {
-                return Err("unbounded '..' datetime is invalid without the other endpoint".into());
+                return Err(crate::CatalogError::BadRequest(
+                    "unbounded '..' datetime is invalid without the other endpoint".into(),
+                ));
             }
             let (s, e) = parse_iso_datetime_bounds_ns(trimmed)?;
             Self {
@@ -288,7 +299,9 @@ impl DatetimeRange {
         if let (Some(s), Some(e)) = (range.start_ns, range.end_ns)
             && s > e
         {
-            return Err(format!("datetime interval '{raw}' has start after end"));
+            return Err(crate::CatalogError::BadRequest(format!(
+                "datetime interval '{raw}' has start after end"
+            )));
         }
         Ok(range)
     }
