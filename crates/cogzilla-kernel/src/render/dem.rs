@@ -219,6 +219,53 @@ fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Byt
     })
 }
 
+/// Encode a `tile_size × tile_size` terrain tile filled uniformly with `missing` (`[r, g, b, 255]`
+/// from [`terrain_missing_rgba`]) in any [`OutputFormat`].
+pub fn empty_terrain_tile_bytes(tile_size: u32, missing: [u8; 4], format: OutputFormat) -> Bytes {
+    if missing[3] == 0 {
+        return empty_tile_bytes(tile_size, format, 3);
+    }
+    let n = tile_size as usize;
+    match format {
+        OutputFormat::Png
+        | OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => missing_terrain_tile(n, missing, format),
+        OutputFormat::RawF32 | OutputFormat::Npy => {
+            let n_px = n * n;
+            let mut buf = Vec::with_capacity(
+                if matches!(format, OutputFormat::Npy) { 128 } else { 0 } + 3 * n_px * 4,
+            );
+            if matches!(format, OutputFormat::Npy) {
+                buf.extend_from_slice(&crate::encode_npy_f32_header(3, tile_size, tile_size));
+            }
+            for ch in [missing[0], missing[1], missing[2]] {
+                let b = f32::from(ch).to_le_bytes();
+                for _ in 0..n_px {
+                    buf.extend_from_slice(&b);
+                }
+            }
+            Bytes::from(buf)
+        }
+        OutputFormat::RawF64 | OutputFormat::NpyF64 => {
+            let n_px = n * n;
+            let mut buf = Vec::with_capacity(
+                if matches!(format, OutputFormat::NpyF64) { 128 } else { 0 } + 3 * n_px * 8,
+            );
+            if matches!(format, OutputFormat::NpyF64) {
+                buf.extend_from_slice(&crate::encode_npy_header("<f8", &[3, n, n]));
+            }
+            for ch in [missing[0], missing[1], missing[2]] {
+                let b = f64::from(ch).to_le_bytes();
+                for _ in 0..n_px {
+                    buf.extend_from_slice(&b);
+                }
+            }
+            Bytes::from(buf)
+        }
+    }
+}
+
 /// Render a single-band DEM directly into a Terrarium or Mapbox Terrain-RGB tile in one fused pass.
 ///
 /// A sample with no elevation is written as [`terrain_missing_rgba`] (image formats) or

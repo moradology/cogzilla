@@ -57,6 +57,16 @@ pub fn encode_rgba_output_colour(w: usize, h: usize, rgba: &[u8], format: Output
     encode_rgba_output_as(w, h, rgba, format, return_mask, false)
 }
 
+/// Empty `tile_size × tile_size` tile for `style`: honours a terrain encoding's `nodata_height`
+/// when set, otherwise returns the shared transparent/NaN empty tile.
+pub fn empty_tile_for_style(tile_size: u32, format: OutputFormat, style: &RenderStyle) -> Bytes {
+    if let Some(fill) = style.terrain_nodata_fill() {
+        cogzilla_kernel::empty_terrain_tile_bytes(tile_size, fill, format)
+    } else {
+        cogzilla_kernel::empty_tile_bytes(tile_size, format, style.output_bands())
+    }
+}
+
 /// Give every clear pixel (alpha 0) of an RGBA picture the colour `fill`.
 ///
 /// A mosaic draws each scene of a terrain encoding masked and then gives what no scene covered
@@ -349,5 +359,18 @@ mod tests {
         let contours = DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 };
         let contours = RenderStyle::Terrain { band_1based: 1, algorithm: contours, math: None };
         assert_eq!(contours.terrain_nodata_fill(), None);
+
+        // Out-of-bounds / empty tiles honour nodata_height across RGBA and raw float formats.
+        let oob_rgba = empty_tile_for_style(4, OutputFormat::RawRgba, &style(Some(250.0)));
+        assert_eq!(oob_rgba.len(), 4 * 4 * 4);
+        assert!(oob_rgba.chunks_exact(4).all(|p| p == [128, 250, 0, 255]));
+        let oob_none = empty_tile_for_style(4, OutputFormat::RawRgba, &style(None));
+        assert!(oob_none.iter().all(|&b| b == 0));
+        let oob_f32 = empty_tile_for_style(2, OutputFormat::RawF32, &style(Some(250.0)));
+        let vals: Vec<f32> = oob_f32
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(vals, vec![128.0, 128.0, 128.0, 128.0, 250.0, 250.0, 250.0, 250.0, 0.0, 0.0, 0.0, 0.0]);
     }
 }

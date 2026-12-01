@@ -45,10 +45,18 @@ fn handle_empty_mosaic_tile(
 ) -> Result<(Bytes, &'static str), EngineError> {
     if !empty_as_200 { return Err(empty_mosaic_tile_error(mosaic, tms, tile.z, tile.x, tile.y, tile_wgs)); }
     if auto_fmt {
-        let raw = cogzilla_tiler::deps::kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3);
+        let raw = if let Some(fill) = bands.terrain_nodata_fill() {
+            cogzilla_tiler::deps::kernel::empty_terrain_tile_bytes(out_dim, fill, OutputFormat::RawRgba)
+        } else {
+            cogzilla_tiler::deps::kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3)
+        };
         return Ok(encode_auto_image(out_dim as usize, out_dim as usize, &raw, pq.jpeg_quality, pq.return_mask));
     }
-    let b = empty_mosaic_tile_bytes(fmt, out_dim, default_raw_band_count(bands, pq.pixel_selection), pq.return_mask);
+    let b = if let Some(fill) = bands.terrain_nodata_fill() {
+        cogzilla_tiler::deps::kernel::empty_terrain_tile_bytes(out_dim, fill, fmt)
+    } else {
+        empty_mosaic_tile_bytes(fmt, out_dim, default_raw_band_count(bands, pq.pixel_selection), pq.return_mask)
+    };
     Ok((wrap_geotiff_fmt(b, ct, fmt, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct))
 }
 
