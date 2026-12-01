@@ -6,6 +6,10 @@ on:
   push:
     tags: ["v*"]
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -144,6 +148,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: digest-*
@@ -155,13 +162,19 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: semver
+        name: Determine floating Docker tags
+        run: python3 scripts/release_docker_tags.py "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE }}
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.semver.outputs.is_highest_minor }}
+            type=raw,value=latest,enable=${{ steps.semver.outputs.is_highest_overall }}
       - name: Create and push manifest list
         working-directory: digests
         run: |
