@@ -334,9 +334,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                 colormap,
             } => {
                 let src = make_src(*band_1based)?;
+                let eff_rescale = crate::output::select::apply_miniswhite_visual_rescale(
+                    &cogs[band_1based.saturating_sub(1) as usize],
+                    *rescale,
+                    *colormap,
+                    req.format,
+                    false,
+                );
                 let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
+                    rescale_min: eff_rescale.0,
+                    rescale_max: eff_rescale.1,
                     colormap: *colormap,
                     resample: req.resample,
                     format: req.format,

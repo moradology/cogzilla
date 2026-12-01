@@ -1225,7 +1225,9 @@ fn parse_single_ifd(
     // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite
     // (tag 262 = 0) and no explicit ColorMap as an inverted grayscale palette
     // (0 = white, max = black). Restricting to <=8-bit keeps the palette <=256 entries
-    // (zero HashMap allocation per tile and no /cog/info JSON blowup).
+    // (zero HashMap allocation per tile and no /cog/info JSON blowup); Uint12/Uint16
+    // MinIsWhite TIFFs keep `color_map = None` (preserving raw numeric reads) and are
+    // inverted during visual grayscale rendering in `cogzilla-tiler`.
     if state.ifds.is_empty()
         && raw.photometric == 0
         && raw.samples_per_pixel == 1
@@ -1626,6 +1628,41 @@ mod tests {
         assert_eq!(pal[0], [255, 255, 255, 255]);
         assert_eq!(pal[1], [254, 254, 254, 255]);
         assert_eq!(pal[255], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn miniswhite_uint16_preserves_photometric_without_synthesizing_palette() {
+        // Minimal classic LE TIFF with Photometric=0 (MinIsWhite), 1-band uint16, 1 strip.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 2),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 0),
+            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2),
+            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 8),
+        ];
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let cog = parse_cog(&buf).expect("parse 16-bit MinIsWhite TIFF");
+        assert_eq!(cog.full_res().photometric, 0);
+        assert_eq!(cog.full_res().sample_type, SampleType::Uint16);
+        assert!(
+            cog.color_map.is_none(),
+            "16-bit MinIsWhite must not synthesize a 65,536-entry ColorMap"
+        );
     }
 
     #[test]

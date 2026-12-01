@@ -437,6 +437,39 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             );
         }
 
+        let visual_bands: std::borrow::Cow<'_, RenderStyle> = match bands {
+            RenderStyle::SingleBand {
+                band_1based,
+                rescale,
+                colormap,
+            } => {
+                let source_cog = if cogs.len() == 1 {
+                    Some(&cogs[0])
+                } else {
+                    cogs.get(band_1based.saturating_sub(1) as usize)
+                };
+                let eff_rescale = source_cog.map_or(*rescale, |c| {
+                    crate::output::select::apply_miniswhite_visual_rescale(
+                        c,
+                        *rescale,
+                        *colormap,
+                        format,
+                        custom_lut.is_some(),
+                    )
+                });
+                if eff_rescale != *rescale {
+                    std::borrow::Cow::Owned(RenderStyle::SingleBand {
+                        band_1based: *band_1based,
+                        rescale: eff_rescale,
+                        colormap: *colormap,
+                    })
+                } else {
+                    std::borrow::Cow::Borrowed(bands)
+                }
+            }
+            _ => std::borrow::Cow::Borrowed(bands),
+        };
+
         if continuous_alpha.is_none()
             && matches!(
                 format,
@@ -460,7 +493,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 custom_lut,
                 color_formula,
             };
-            if let Some(bytes) = dispatcher.try_rgba(bands) {
+            if let Some(bytes) = dispatcher.try_rgba(&visual_bands) {
                 stats
                     .gpu_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -471,7 +504,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         BboxRenderOutput::Bytes(
             render_cpu_rgba(
                 &sampler,
-                bands,
+                &visual_bands,
                 format,
                 return_mask,
                 custom_lut,

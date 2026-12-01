@@ -627,6 +627,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let grid_w = tx1 - tx0 + 1;
                 let grid_h = ty1 - ty0 + 1;
 
+                let eff_rescale = crate::output::select::apply_miniswhite_visual_rescale(
+                    cog,
+                    rescale,
+                    colormap,
+                    req.format,
+                    false,
+                );
                 let key = BatchKey {
                     ifd_idx,
                     band0,
@@ -636,15 +643,15 @@ impl<S: CogBlockStore> TilerContext<S> {
                     grid_h,
                     tile_size: req.tile_size,
                     resample: req.resample as u8,
-                    rmin_bits: rescale.0.to_bits(),
-                    rmax_bits: rescale.1.to_bits(),
+                    rmin_bits: eff_rescale.0.to_bits(),
+                    rmax_bits: eff_rescale.1.to_bits(),
                     colormap: format!("{colormap:?}"),
                     format_tag,
                     format_q,
                 };
                 let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
+                    rescale_min: eff_rescale.0,
+                    rescale_max: eff_rescale.1,
                     colormap,
                     resample: req.resample,
                     format: req.format,
