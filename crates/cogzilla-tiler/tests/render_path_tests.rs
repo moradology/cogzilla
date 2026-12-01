@@ -495,12 +495,14 @@ async fn stac_reader_and_stac_multi_epoch_reader_render_paths() {
             mk_item("e1", "mem://t1.tif", "2024-01-01T00:00:00Z"),
             mk_item("e2", "mem://t2.tif", "2024-06-01T00:00:00Z"),
         ],
-        &[AssetSpec::named("b1")],
-        &[],
-        Some("t2_b1 - t1_b1"),
-        &[],
-        None,
-        true,
+        &cogzilla_tiler::StacMultiEpochOpenOpts {
+            asset_specs: &[AssetSpec::named("b1")],
+            asset_bidx_by_name: &[],
+            expr_raw: Some("t2_b1 - t1_b1"),
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: true,
+        },
     )
     .await
     .unwrap();

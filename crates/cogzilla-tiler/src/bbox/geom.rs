@@ -311,17 +311,20 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
             {
                 let ifd_w_f = ifd.width as f32;
                 let ifd_h_f = ifd.height as f32;
+                let uv_ctx = crate::geo::DstToIfdUvContext {
+                    dst_crs,
+                    src_crs: crs,
+                    lon_domain,
+                    crs_to_pixel: &ifd.crs_to_pixel,
+                    gcp_poly: None,
+                    rpc_ctx: rpc_ctx.as_ref(),
+                    dem: dem.as_deref(),
+                    rpc_scale_x,
+                    rpc_scale_y,
+                };
                 let project_px = |px_f: f64, py_f: f64| -> (f32, f32) {
                     let (u, v) = project_dst_to_ifd_uv(
-                        dst_crs,
-                        crs,
-                        lon_domain,
-                        &ifd.crs_to_pixel,
-                        None,
-                        rpc_ctx.as_ref(),
-                        dem.as_deref(),
-                        rpc_scale_x,
-                        rpc_scale_y,
+                        &uv_ctx,
                         bbox[0] + (px_f + 0.5) * dlx,
                         bbox[3] - (py_f + 0.5) * dly,
                     );
@@ -507,20 +510,19 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     let touched_mask: Option<Vec<bool>> = poly_mask_owned
                         .as_ref()
                         .map(|pm| pm.rasterize_all_touched(w, h, bbox, &dst_crs));
+                    let uv_ctx = crate::geo::DstToIfdUvContext {
+                        dst_crs: &dst_crs,
+                        src_crs: &crs,
+                        lon_domain,
+                        crs_to_pixel: &crs_to_pixel,
+                        gcp_poly: gcp_poly.as_deref(),
+                        rpc_ctx: rpc_ctx.as_ref(),
+                        dem: dem.as_deref(),
+                        rpc_scale_x,
+                        rpc_scale_y,
+                    };
                     let dst_to_ifd_uv = |x_coord: f64, y_coord: f64| {
-                        project_dst_to_ifd_uv(
-                            &dst_crs,
-                            &crs,
-                            lon_domain,
-                            &crs_to_pixel,
-                            gcp_poly.as_deref(),
-                            rpc_ctx.as_ref(),
-                            dem.as_deref(),
-                            rpc_scale_x,
-                            rpc_scale_y,
-                            x_coord,
-                            y_coord,
-                        )
+                        project_dst_to_ifd_uv(&uv_ctx, x_coord, y_coord)
                     };
                     let mut u_map = vec![f32::NAN; w * h];
                     let mut v_map = vec![f32::NAN; w * h];

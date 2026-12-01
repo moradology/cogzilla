@@ -310,12 +310,14 @@ async fn stac_multi_epoch_reader_intersection_and_where_union() {
     let diff = StacMultiEpochReader::open(
         Arc::clone(&ctx),
         &urls,
-        &[AssetSpec::named("nir")],
-        &[],
-        Some("t2_nir - t1_nir"),
-        &[],
-        None,
-        true,
+        &cogzilla_tiler::StacMultiEpochOpenOpts {
+            asset_specs: &[AssetSpec::named("nir")],
+            asset_bidx_by_name: &[],
+            expr_raw: Some("t2_nir - t1_nir"),
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: true,
+        },
     )
     .await
     .unwrap();
@@ -333,12 +335,14 @@ async fn stac_multi_epoch_reader_intersection_and_where_union() {
     let union_reader = StacMultiEpochReader::open(
         Arc::clone(&ctx),
         &urls,
-        &[AssetSpec::named("nir")],
-        &[],
-        Some("where(t2_b1 > t1_b1, t2_b1 - t1_b1, 0)"),
-        &[],
-        None,
-        true,
+        &cogzilla_tiler::StacMultiEpochOpenOpts {
+            asset_specs: &[AssetSpec::named("nir")],
+            asset_bidx_by_name: &[],
+            expr_raw: Some("where(t2_b1 > t1_b1, t2_b1 - t1_b1, 0)"),
+            top_bidx: &[],
+            nodata: None,
+            asset_as_band: true,
+        },
     )
     .await
     .unwrap();
@@ -536,16 +540,19 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
 
     // 1. Native exact multi-COG expression stats: b2 - b1 = 60 - 20 = 40
     let prog = ExprProgram::compile("b2 - b1").unwrap();
+    let exprs = [("b2 - b1".into(), prog)];
     let expr_stats = compute_native_exact_multi_cog_expr_stats(
         &ctx,
         &[Arc::clone(&cog_a), Arc::clone(&cog_b)],
-        None,
-        &pm,
-        1024,
-        false,
-        None,
-        &[("b2 - b1".into(), prog)],
-        &opts,
+        &cogzilla_tiler::MultiCogExprStatsParams {
+            slot_bands: None,
+            pm: &pm,
+            max_size: 1024,
+            unscale: false,
+            nodata_override: None,
+            exprs: &exprs,
+            opts: &opts,
+        },
     )
     .await
     .unwrap()
@@ -561,14 +568,16 @@ async fn zonal_ext_native_multi_cog_mosaic_fold_and_burn_geobox() {
             ("b".into(), Arc::clone(&cog_b)),
             ("c".into(), Arc::clone(&cog_c)),
         ],
-        &pm,
-        1024,
-        false,
-        None,
-        Selection::Median,
-        None,
-        64 * 1024 * 1024,
-        &opts,
+        &cogzilla_tiler::MosaicFoldStatsParams {
+            pm: &pm,
+            max_size: 1024,
+            unscale: false,
+            nodata_override: None,
+            method: Selection::Median,
+            quality_expr: None,
+            max_fold_bytes: 64 * 1024 * 1024,
+            opts: &opts,
+        },
     )
     .await
     .unwrap()

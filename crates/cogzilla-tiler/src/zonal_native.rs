@@ -114,17 +114,31 @@ impl TileWindow {
         Ok((ctx.get_blocks(cog, ifd_idx, &indices).await?, is_planar))
     }
 
-    #[allow(clippy::too_many_arguments)]
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StitchTileSpec {
+    pub(crate) band_in_tile: usize,
+    pub(crate) tile_w: usize,
+    pub(crate) tile_h: usize,
+    pub(crate) eff_nodata: Option<f32>,
+    pub(crate) scale_off: Option<(f32, f32)>,
+}
+
+impl TileWindow {
     pub(crate) fn stitch_tiles_into(
         &self,
         tiles: &[Option<Arc<DecodedTile>>],
-        band_in_tile: usize,
-        tile_w: usize,
-        tile_h: usize,
-        eff_nodata: Option<f32>,
-        scale_off: Option<(f32, f32)>,
+        spec: StitchTileSpec,
         dst: &mut [f32],
     ) {
+        let StitchTileSpec {
+            band_in_tile,
+            tile_w,
+            tile_h,
+            eff_nodata,
+            scale_off,
+        } = spec;
         for (bi, tile_opt) in tiles.iter().enumerate() {
             let Some(band) = tile_opt.as_ref().and_then(|t| t.bands.get(band_in_tile)) else {
                 continue;
@@ -152,7 +166,11 @@ impl TileWindow {
         scale_off: Option<(f32, f32)>,
     ) -> Vec<f32> {
         let mut pixels = vec![f32::NAN; self.n_px];
-        self.stitch_tiles_into(tiles, band_in_tile, tile_w, tile_h, eff_nodata, scale_off, &mut pixels);
+        self.stitch_tiles_into(
+            tiles,
+            StitchTileSpec { band_in_tile, tile_w, tile_h, eff_nodata, scale_off },
+            &mut pixels,
+        );
         pixels
     }
 }
@@ -379,8 +397,18 @@ impl ExactGeomContext {
         if self.geom_kind == ZonalGeomKind::Polygon
             && let Some(gpu) = gpu
             && let Some(vals) = try_gpu_weighted_polygon_exprs(
-                gpu, band_bufs, exprs, &self.cov, self.win_w, self.win_h, &self.area_model,
-                self.total_poly_area_px, opts, band_dtype,
+                gpu,
+                band_bufs,
+                exprs,
+                &crate::gpu::GpuWeightedExprParams {
+                    cov: &self.cov,
+                    win_w: self.win_w,
+                    win_h: self.win_h,
+                    area_model: &self.area_model,
+                    total_poly_area_px: self.total_poly_area_px,
+                    opts,
+                    band_dtype,
+                },
             )
         {
             stats.gpu_dispatches.fetch_add(vals.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -465,7 +493,6 @@ impl ExactGeomContext {
 
 /// Pick the IFD an exact-statistics read should use and enforce the shared pixel/block/sample
 /// admission caps in one place (#534).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_exact_window(
     ifds: &[IfdMeta],
     pm: &PolygonMask,
@@ -642,7 +669,15 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                     pixels.fill(f32::NAN);
                 }
                 win.stitch_tiles_into(
-                    tiles, (b1 - 1) as usize, win.tw, win.th, eff_nodata, band_scale_offs[bi_sel], &mut pixels,
+                    tiles,
+                    StitchTileSpec {
+                        band_in_tile: (b1 - 1) as usize,
+                        tile_w: win.tw,
+                        tile_h: win.th,
+                        eff_nodata,
+                        scale_off: band_scale_offs[bi_sel],
+                    },
+                    &mut pixels,
                 );
                 out.insert(format!("b{b1}"), geom.stats_for_plane(&pixels, desc, &opts_owned));
             }

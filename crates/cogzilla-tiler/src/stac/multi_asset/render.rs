@@ -5,11 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
-};
-use cogzilla_proj::CrsModel;
-use cogzilla_zonal::PolygonMask;
+use cogzilla_kernel::{ColormapName, CustomColormap, ExprProgram};
 
 use crate::bbox::core::BboxRenderRequest;
 use crate::bbox::mixed_grid::dem::try_render_all_cog_dem;
@@ -21,7 +17,6 @@ use crate::bbox::mixed_grid::{
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 use crate::stac::assets::StacRasterAsset;
 
@@ -33,64 +28,46 @@ use super::{
 /// Render a multi-asset request where each slot in `cogs` selects a specific 1-based band
 /// from `asset_bands` (for multi-asset STAC `?asset_bidx=a|2&asset_bidx=b|1`), with explicit
 /// RPC00B height / DEM orthorectification options.
-#[allow(clippy::too_many_arguments)]
 pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     asset_bands: &[u16],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    ortho: &OrthoOptions,
+    req: &crate::bbox::BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    render_mixed_grid_bbox_with_ortho(
-        ctx, cogs, bbox, dst_crs, native_preview, width as usize, height as usize, poly_mask, bands,
-        resample, format, nodata_override, custom_lut, color_formula, return_mask, unscale,
-        Some(asset_bands), ortho,
-    )
-    .await
+    render_mixed_grid_bbox_with_ortho(ctx, cogs, req, Some(asset_bands)).await
 }
 
 /// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
 /// compositing, band math, DEM, Terrain, Speckle, Complex/Coherence, SarRgb, Lupton asinh RGB
 /// (CPU + GPU), and HPM pansharpening (CPU + GPU) (#715, #856).
-#[allow(clippy::too_many_arguments)]
 pub async fn render_mixed_raster_bbox_with_ortho<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
 >(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    req: &crate::bbox::BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
-    ortho: &OrthoOptions,
 ) -> Result<Bytes, TilerError> {
-    let w = w.clamp(1, 4096);
-    let h = h.clamp(1, 4096);
+    let crate::bbox::BboxRenderRequest {
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        style: bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        ortho,
+    } = *req;
+    let w = (width as usize).clamp(1, 4096);
+    let h = (height as usize).clamp(1, 4096);
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
             .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
@@ -230,14 +207,26 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         for &b1 in bands_1based {
             let src_band = slot_band_at(asset_bands, b1);
             let asset = &assets[(b1 - 1) as usize];
+            let slot_params = super::SlotPlaneParams {
+                src_band,
+                eff_bbox: pad_bbox,
+                eff_crs,
+                w: pw,
+                h: ph,
+                poly_mask: None,
+                resample,
+                nodata_override,
+                return_mask,
+                sub_unscale,
+                ortho,
+                native_preview: false,
+            };
             let re = sample_slot_plane_mode(
-                ctx, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
-                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Real),
+                ctx, asset, &slot_params, Some(cogzilla_raster::ComplexMode::Real),
             )
             .await?;
             let im = sample_slot_plane_mode(
-                ctx, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
-                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Imag),
+                ctx, asset, &slot_params, Some(cogzilla_raster::ComplexMode::Imag),
             )
             .await?;
             comp_pairs.push((re, im));
@@ -255,8 +244,22 @@ pub async fn render_mixed_raster_bbox_with_ortho<
             let vals = if any_halo > 0 {
                 let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
                 let padded = sample_slot_plane(
-                    ctx, &assets[(b1 - 1) as usize], src_band, pad_bbox, eff_crs, pw, ph, None,
-                    resample, nodata_override, return_mask, sub_unscale, ortho, false,
+                    ctx,
+                    &assets[(b1 - 1) as usize],
+                    &super::SlotPlaneParams {
+                        src_band,
+                        eff_bbox: pad_bbox,
+                        eff_crs,
+                        w: pw,
+                        h: ph,
+                        poly_mask: None,
+                        resample,
+                        nodata_override,
+                        return_mask,
+                        sub_unscale,
+                        ortho,
+                        native_preview: false,
+                    },
                 )
                 .await?;
                 if let Some((_, filter_alg)) = speckle_cfg {
@@ -271,9 +274,23 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                 }
             } else {
                 sample_slot_plane_mode(
-                    ctx, &assets[(b1 - 1) as usize], src_band, eff_bbox, eff_crs, w, h, poly_mask,
-                    resample, nodata_override, return_mask, sub_unscale, ortho,
-                    native_preview && assets.len() == 1, slot_complex_mode,
+                    ctx,
+                    &assets[(b1 - 1) as usize],
+                    &super::SlotPlaneParams {
+                        src_band,
+                        eff_bbox,
+                        eff_crs,
+                        w,
+                        h,
+                        poly_mask,
+                        resample,
+                        nodata_override,
+                        return_mask,
+                        sub_unscale,
+                        ortho,
+                        native_preview: native_preview && assets.len() == 1,
+                    },
+                    slot_complex_mode,
                 )
                 .await?
             };
@@ -299,12 +316,20 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     };
     if !expr_progs.is_empty() {
         let mut resolved = Vec::with_capacity(expr_progs.len());
+        let fp_params = super::SlotFootprintParams {
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            mask_band: &mask_band,
+            ortho,
+        };
         for prog in expr_progs {
             if prog_needs_mask(prog) {
                 resolved.push(Some(
                     resolve_expr_footprint_mask(
-                        ctx, assets, prog, eff_bbox, eff_crs, w, h, poly_mask, &mask_band, ortho,
-                        &mut single_cog_masks,
+                        ctx, assets, prog, &fp_params, &mut single_cog_masks,
                     )
                     .await?,
                 ));

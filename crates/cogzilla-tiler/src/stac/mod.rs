@@ -26,8 +26,8 @@ pub mod server_render;
 pub mod tile_helpers;
 
 pub use assets::{
-    ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
-    open_multi_epoch_assets, open_stac_assets,
+    OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr,
+    multi_epoch_slot_epochs, open_multi_epoch_assets, open_stac_assets,
 };
 pub use colormaps::{
     AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
@@ -42,9 +42,12 @@ pub use item::{
     stac_item_from_json, validate_stac_item_hrefs,
 };
 pub use multi_asset::{
-    eval_expr_on_planes, read_mixed_raster_geobox, render_mixed_grid_bbox_with_ortho,
+    SlotFootprintGrid, SlotFootprintParams, SlotPlaneParams, eval_expr_on_planes,
+    read_mixed_raster_geobox, render_mixed_grid_bbox_with_ortho,
     render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho,
     resolve_expr_footprint_mask, resolve_expr_footprint_mask_with_mode, sample_slot_footprint,
     sample_slot_plane, sample_slot_plane_mode,
 };
-pub use reader::{StacMultiEpochReader, StacReader, sample_asset_to_buffer};
+pub use reader::{
+    StacMultiEpochOpenOpts, StacMultiEpochReader, StacReader, sample_asset_to_buffer,
+};

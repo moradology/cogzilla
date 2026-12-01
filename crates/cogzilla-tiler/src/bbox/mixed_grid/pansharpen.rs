@@ -123,10 +123,32 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
 
     let (ms_grid_opt, pan_grid_opt) = try_join(
         resolve_cog_grid_for_bbox(
-            ctx, &ms_cogs, &ms_src_bands, eff_bbox, eff_crs, w, h, poly_mask, ms_resample, return_mask,
+            ctx,
+            &ms_cogs,
+            &ms_src_bands,
+            &crate::bbox::resolved_grid::ResolveCogGridRequest {
+                bbox: eff_bbox,
+                dst_crs: eff_crs,
+                w,
+                h,
+                poly_mask,
+                resample: ms_resample,
+                return_mask,
+            },
         ),
         resolve_cog_grid_for_bbox(
-            ctx, &pan_cogs, &pan_src_band, eff_bbox, eff_crs, w, h, poly_mask, pan_resample, return_mask,
+            ctx,
+            &pan_cogs,
+            &pan_src_band,
+            &crate::bbox::resolved_grid::ResolveCogGridRequest {
+                bbox: eff_bbox,
+                dst_crs: eff_crs,
+                w,
+                h,
+                poly_mask,
+                resample: pan_resample,
+                return_mask,
+            },
         ),
     )
     .await?;

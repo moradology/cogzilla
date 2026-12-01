@@ -18,24 +18,56 @@ use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 
-#[allow(clippy::too_many_arguments)]
+/// Tile-grid layout for fixed-size (`N x N`) PMTiles tile rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct PmTilesGridLayout {
+    /// Source tile edge size in pixels.
+    pub tile_px: u32,
+    /// Unbuffered output tile edge size in pixels.
+    pub tile_size: u32,
+    /// Border buffer in output pixels.
+    pub buffer: f32,
+    /// Center-tile X offset in the assembled grid (pixels).
+    pub ox: u32,
+    /// Center-tile Y offset in the assembled grid (pixels).
+    pub oy: u32,
+    /// Assembled grid width in tiles.
+    pub grid_w: u32,
+    /// Assembled grid height in tiles.
+    pub grid_h: u32,
+}
+
+/// Parameters for [`dispatch_terrain_n`].
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainDispatchParams<'a> {
+    /// Assembled elevation band source.
+    pub src: &'a cogzilla_kernel::BandSource<'a>,
+    /// Band/DEM/terrain rendering request.
+    pub bands: &'a BandRequest,
+    /// Tile-grid layout.
+    pub layout: PmTilesGridLayout,
+    /// Ground or Mercator pixel size in meters.
+    pub pixel_size_m: f32,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Encoded output format.
+    pub format: OutputFormat,
+}
+
 pub async fn dispatch_terrain_n<const N: usize>(
     gpu: Option<&GpuBackend>,
     stats: &EngineStats,
     cpu_render_sem: &tokio::sync::Semaphore,
-    src: &cogzilla_kernel::BandSource<'_>,
-    bands: &BandRequest,
-    tile_px: u32,
-    tile_size: u32,
-    buffer: f32,
-    ox: u32,
-    oy: u32,
-    grid_w: u32,
-    grid_h: u32,
-    pixel_size_m: f32,
-    resample: ResampleMode,
-    format: OutputFormat,
+    params: &TerrainDispatchParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    let TerrainDispatchParams {
+        src,
+        bands,
+        layout: PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h },
+        pixel_size_m,
+        resample,
+        format,
+    } = *params;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     match bands {
         BandRequest::Dem {
@@ -136,23 +168,38 @@ pub async fn dispatch_terrain_n<const N: usize>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`dispatch_raster_n`].
+#[derive(Debug, Clone, Copy)]
+pub struct RasterDispatchParams<'a> {
+    /// Decoded source tiles in row-major grid order.
+    pub grid_tiles: &'a [Option<Arc<DecodedTile>>],
+    /// Number of channels per decoded tile.
+    pub n_channels: usize,
+    /// Band/expression rendering request.
+    pub bands: &'a BandRequest,
+    /// Tile-grid layout.
+    pub layout: PmTilesGridLayout,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Optional nodata override.
+    pub nodata_override: Option<f32>,
+    /// Encoded output format.
+    pub format: OutputFormat,
+}
+
 pub async fn dispatch_raster_n<const N: usize>(
     cpu_render_sem: &tokio::sync::Semaphore,
-    grid_tiles: &[Option<Arc<DecodedTile>>],
-    n_channels: usize,
-    bands: &BandRequest,
-    tile_px: u32,
-    tile_size: u32,
-    buffer: f32,
-    ox: u32,
-    oy: u32,
-    grid_w: u32,
-    grid_h: u32,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    format: OutputFormat,
+    params: &RasterDispatchParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    let RasterDispatchParams {
+        grid_tiles,
+        n_channels,
+        bands,
+        layout: PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h },
+        resample,
+        nodata_override,
+        format,
+    } = *params;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     let make_src = |b0: usize| -> Result<Vec<Option<&DecodedBand>>, TilerError> {
         if b0 >= n_channels {
@@ -364,18 +411,12 @@ pub async fn dispatch_raster_n<const N: usize>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_alpha_plane_n<const N: usize>(
     a_src: &cogzilla_kernel::BandSource<'_>,
-    tile_px: u32,
-    tile_size: u32,
-    buffer: f32,
-    ox: u32,
-    oy: u32,
-    grid_w: u32,
-    grid_h: u32,
+    layout: PmTilesGridLayout,
     resample: ResampleMode,
 ) -> Bytes {
+    let PmTilesGridLayout { tile_px, tile_size, buffer, ox, oy, grid_w, grid_h } = layout;
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     let st = SingleBandStyle {
         rescale_min: 0.0,

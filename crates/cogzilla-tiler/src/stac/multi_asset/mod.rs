@@ -60,49 +60,64 @@ pub(crate) fn f32_planes_to_raster_buffer(
     }
 }
 
+/// Parameters for [`sample_slot_plane`] and [`sample_slot_plane_mode`].
+#[derive(Debug, Clone, Copy)]
+pub struct SlotPlaneParams<'a> {
+    /// 1-based source band index.
+    pub src_band: u16,
+    /// Effective bounding box in `eff_crs`.
+    pub eff_bbox: [f64; 4],
+    /// Effective coordinate reference system.
+    pub eff_crs: &'a CrsModel,
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Optional polygon mask in `eff_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Optional nodata override.
+    pub nodata_override: Option<f32>,
+    /// Whether to preserve an alpha mask.
+    pub return_mask: bool,
+    /// Whether to apply band scale/offset unscaling.
+    pub sub_unscale: bool,
+    /// Orthorectification options.
+    pub ortho: &'a OrthoOptions,
+    /// Whether to render directly in native pixel space.
+    pub native_preview: bool,
+}
+
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
-    src_band: u16,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    return_mask: bool,
-    sub_unscale: bool,
-    ortho: &OrthoOptions,
-    native_preview: bool,
+    params: &SlotPlaneParams<'_>,
 ) -> Result<Vec<f32>, TilerError> {
-    sample_slot_plane_mode(
-        ctx, asset, src_band, eff_bbox, eff_crs, w, h, poly_mask, resample, nodata_override,
-        return_mask, sub_unscale, ortho, native_preview, None,
-    )
-    .await
+    sample_slot_plane_mode(ctx, asset, params, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
-    src_band: u16,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    return_mask: bool,
-    sub_unscale: bool,
-    ortho: &OrthoOptions,
-    native_preview: bool,
+    params: &SlotPlaneParams<'_>,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
 ) -> Result<Vec<f32>, TilerError> {
+    let SlotPlaneParams {
+        src_band,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        resample,
+        nodata_override,
+        return_mask,
+        sub_unscale,
+        ortho,
+        native_preview,
+    } = *params;
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
@@ -156,17 +171,28 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
     }
 }
 
+/// Target grid parameters for [`sample_slot_footprint`].
+#[derive(Debug, Clone, Copy)]
+pub struct SlotFootprintGrid<'a> {
+    /// Effective bounding box in `eff_crs`.
+    pub eff_bbox: [f64; 4],
+    /// Effective coordinate reference system.
+    pub eff_crs: &'a CrsModel,
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Optional polygon mask in `eff_crs`.
+    pub poly_mask: Option<&'a PolygonMask>,
+    /// Orthorectification options.
+    pub ortho: &'a OrthoOptions,
+}
+
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    ortho: &OrthoOptions,
+    grid: &SlotFootprintGrid<'_>,
 ) -> Result<Vec<bool>, TilerError> {
     let mask_band = RenderStyle::ExprVm {
         prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
@@ -177,25 +203,34 @@ pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::stac::ZarrByteSto
         ctx,
         asset,
         &SlotFootprintParams {
-            eff_bbox,
-            eff_crs,
-            w,
-            h,
-            poly_mask,
+            eff_bbox: grid.eff_bbox,
+            eff_crs: grid.eff_crs,
+            w: grid.w,
+            h: grid.h,
+            poly_mask: grid.poly_mask,
             mask_band: &mask_band,
-            ortho,
+            ortho: grid.ortho,
         },
     )
     .await
 }
 
-pub(crate) struct SlotFootprintParams<'a> {
+/// Parameters for footprint mask resolution across STAC asset slots.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotFootprintParams<'a> {
+    /// Effective bounding box in `eff_crs`.
     pub eff_bbox: [f64; 4],
+    /// Effective coordinate reference system.
     pub eff_crs: &'a CrsModel,
+    /// Output width in pixels.
     pub w: usize,
+    /// Output height in pixels.
     pub h: usize,
+    /// Optional polygon mask in `eff_crs`.
     pub poly_mask: Option<&'a PolygonMask>,
+    /// Pre-compiled constant-1 mask band style.
     pub mask_band: &'a RenderStyle,
+    /// Orthorectification options.
     pub ortho: &'a OrthoOptions,
 }
 
@@ -249,7 +284,6 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
 
 /// Combined slot footprint mask across all bands referenced by `prog`, using
 /// [`EpochFootprintMode::Union`] (OR) or [`EpochFootprintMode::Intersection`] (AND).
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_expr_footprint_mask_with_mode<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
@@ -257,13 +291,7 @@ pub async fn resolve_expr_footprint_mask_with_mode<
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    mask_band: &RenderStyle,
-    ortho: &OrthoOptions,
+    params: &SlotFootprintParams<'_>,
     mode: EpochFootprintMode,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
@@ -279,25 +307,13 @@ pub async fn resolve_expr_footprint_mask_with_mode<
         }
         s
     };
-    let mut combined = vec![mode == EpochFootprintMode::Intersection; w * h];
+    let mut combined = vec![mode == EpochFootprintMode::Intersection; params.w * params.h];
     for slot in slots {
         let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
             Some(pos) => pos,
             None => {
-                let mask_vec = sample_slot_footprint_with_mask_band(
-                    ctx,
-                    &assets[slot],
-                    &SlotFootprintParams {
-                        eff_bbox,
-                        eff_crs,
-                        w,
-                        h,
-                        poly_mask,
-                        mask_band,
-                        ortho,
-                    },
-                )
-                .await?;
+                let mask_vec =
+                    sample_slot_footprint_with_mask_band(ctx, &assets[slot], params).await?;
                 cache.push((slot, mask_vec));
                 cache.len() - 1
             }
@@ -320,23 +336,15 @@ pub async fn resolve_expr_footprint_mask_with_mode<
 }
 
 /// Combined slot footprint OR-mask across all bands referenced by `prog`.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    mask_band: &RenderStyle,
-    ortho: &OrthoOptions,
+    params: &SlotFootprintParams<'_>,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
     resolve_expr_footprint_mask_with_mode(
-        ctx, assets, prog, eff_bbox, eff_crs, w, h, poly_mask, mask_band, ortho,
-        EpochFootprintMode::Union, cache,
+        ctx, assets, prog, params, EpochFootprintMode::Union, cache,
     )
     .await
 }
@@ -468,8 +476,22 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByte
         let src_b = slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
         async move {
             let plane = sample_slot_plane(
-                ctx, asset, src_b, work_bbox, work_crs, w, h, None, opts.resample, nodata_f32,
-                opts.return_mask, opts.unscale, &opts.ortho, false,
+                ctx,
+                asset,
+                &SlotPlaneParams {
+                    src_band: src_b,
+                    eff_bbox: work_bbox,
+                    eff_crs: work_crs,
+                    w,
+                    h,
+                    poly_mask: None,
+                    resample: opts.resample,
+                    nodata_override: nodata_f32,
+                    return_mask: opts.return_mask,
+                    sub_unscale: opts.unscale,
+                    ortho: &opts.ortho,
+                    native_preview: false,
+                },
             )
             .await?;
             Ok::<_, TilerError>((slot, plane))

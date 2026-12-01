@@ -667,23 +667,48 @@ pub fn expanded_corner_bbox(tile_bounds: [f64; 4], n_cells: u32) -> ([f64; 4], u
     )
 }
 
+/// Parameters for [`sample_cog_scalar_grid_with_ortho`].
+#[derive(Debug, Clone, Copy)]
+pub struct CogScalarGridRequest<'a> {
+    /// Output bounding box in `grid_crs`.
+    pub render_bbox: [f64; 4],
+    /// Coordinate reference system of the output grid.
+    pub grid_crs: &'a CrsModel,
+    /// Output grid width in pixels.
+    pub width: u32,
+    /// Output grid height in pixels.
+    pub height: u32,
+    /// Single-band or scalar expression specification.
+    pub bands: &'a BandRequest,
+    /// Resampling kernel.
+    pub resample: ResampleMode,
+    /// Optional nodata override.
+    pub nodata_override: Option<f32>,
+    /// Whether to apply band scale/offset unscaling.
+    pub unscale: bool,
+    /// Orthorectification options.
+    pub ortho: &'a crate::ortho::OrthoOptions,
+}
+
 /// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_crs_bbox_with_ortho`
 /// (or lossless `render_exact_f64_array_with_ortho` for unstyled wide-dtype single-COG inputs),
 /// with explicit RPC00B height / DEM orthorectification options.
-#[allow(clippy::too_many_arguments)]
 pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    render_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    width: u32,
-    height: u32,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    req: &CogScalarGridRequest<'_>,
 ) -> Result<Vec<f64>, TilerError> {
+    let CogScalarGridRequest {
+        render_bbox,
+        grid_crs,
+        width,
+        height,
+        bands,
+        resample,
+        nodata_override,
+        unscale,
+        ortho,
+    } = *req;
     if cogs.is_empty() {
         return Err(TilerError::NotFound("no COG dataset provided".into()));
     }
@@ -737,20 +762,23 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     let raw = render_crs_bbox_with_ortho(
         engine,
         cogs,
-        render_bbox,
-        grid_crs,
-        width,
-        height,
-        None,
-        bands,
-        resample,
-        OutputFormat::RawF32,
-        nodata_override,
-        None,
-        None,
-        true,
-        unscale,
-        ortho,
+        &crate::bbox::BboxBandRenderRequest {
+            bbox: render_bbox,
+            dst_crs: grid_crs,
+            native_preview: false,
+            width,
+            height,
+            poly_mask: None,
+            bands,
+            resample,
+            format: OutputFormat::RawF32,
+            nodata_override,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: true,
+            unscale,
+            ortho,
+        },
     )
     .await?;
 

@@ -608,6 +608,17 @@ impl PlanesTile {
             }
             return Ok((npy_array(&values, shown, width, height, SampleType::Uint8, look.return_mask, None), content_type));
         }
-        encode_picture(rgba, width, height, formula, Some(asked), look.jpeg_quality, look.return_mask, grey)
+        encode_picture(
+            rgba,
+            width,
+            height,
+            crate::encode::EncodePictureOptions {
+                formula,
+                asked: Some(asked),
+                jpeg_quality: look.jpeg_quality,
+                return_mask: look.return_mask,
+                grey,
+            },
+        )
     }
 }

@@ -514,29 +514,31 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
 }
 
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
-#[allow(clippy::too_many_arguments)]
 pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
-    ortho: &OrthoOptions,
 ) -> Result<Bytes, TilerError> {
-    let w = w.clamp(1, 4096);
-    let h = h.clamp(1, 4096);
+    let BboxRenderRequest {
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        style: bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        ortho,
+    } = *req;
+    let w = (width as usize).clamp(1, 4096);
+    let h = (height as usize).clamp(1, 4096);
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
             .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;

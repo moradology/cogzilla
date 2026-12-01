@@ -260,7 +260,28 @@ pub async fn resampled_planes<S: CogBlockStore>(
         };
         let ortho = OrthoOptions::default();
         let raw = if mercator {
-            render_mercator_bbox_with_ortho(tiler, cogs, bounds, w, h, &one, resample, OutputFormat::RawF32, nodata, None, None, false, unscale, &ortho).await?
+            render_mercator_bbox_with_ortho(
+                tiler,
+                cogs,
+                &crate::bbox::BboxBandRenderRequest {
+                    bbox: bounds,
+                    dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
+                    native_preview: false,
+                    width: w,
+                    height: h,
+                    poly_mask: None,
+                    bands: &one,
+                    resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: nodata,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: false,
+                    unscale,
+                    ortho: &ortho,
+                },
+            )
+            .await?
         } else {
             render_wgs84_bbox_with_ortho(tiler, cogs, bounds, w, h, shape, &one, resample, OutputFormat::RawF32, nodata, None, None, shape.is_some(), unscale, &ortho).await?
         };

@@ -33,22 +33,62 @@ impl Default for PmTilesGeneralOpts {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Tile-grid geometry for general-sized PMTiles rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct PmTilesGeneralLayout {
+    /// Source tile edge size in pixels.
+    pub tile_px: u32,
+    /// Unbuffered output tile edge size in pixels.
+    pub tile_size: u32,
+    /// Final buffered output edge size in pixels.
+    pub out_dim: u32,
+    /// Border buffer in output pixels.
+    pub buffer: f32,
+    /// Center-tile X offset in the assembled grid (pixels).
+    pub ox: u32,
+    /// Center-tile Y offset in the assembled grid (pixels).
+    pub oy: u32,
+}
+
+/// Output styling and encoding options for general-sized PMTiles rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct PmTilesGeneralOutput<'a> {
+    /// General resampling/nodata/mask options.
+    pub opts: PmTilesGeneralOpts,
+    /// Encoded output format.
+    pub format: OutputFormat,
+    /// Optional color formula applied to RGBA output.
+    pub color_formula: Option<&'a ColorFormula>,
+    /// Optional custom discrete/continuous colormap.
+    pub custom_cmap: Option<&'a CustomColormap>,
+}
+
+/// Assembled decoded raster tile grid for [`render_pmtiles_general_raster`].
+#[derive(Debug, Clone, Copy)]
+pub struct PmTilesRasterGrid<'a> {
+    /// Decoded source tiles in row-major grid order.
+    pub grid_tiles: &'a [Option<Arc<DecodedTile>>],
+    /// Assembled grid width in tiles.
+    pub grid_w: u32,
+    /// Assembled grid height in tiles.
+    pub grid_h: u32,
+    /// Number of channels per decoded tile.
+    pub n_channels: usize,
+    /// Optional alpha band source.
+    pub alpha_src: Option<&'a cogzilla_kernel::BandSource<'a>>,
+    /// Whether the alpha channel has intermediate (non-binary) values.
+    pub continuous_alpha: bool,
+}
+
 pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,
     bands: &BandRequest,
-    tile_px: u32,
-    tile_size: u32,
-    out_dim: u32,
-    buffer: f32,
-    ox: u32,
-    oy: u32,
+    layout: PmTilesGeneralLayout,
     pixel_size_m: f32,
-    opts: PmTilesGeneralOpts,
-    format: OutputFormat,
-    color_formula: Option<&ColorFormula>,
-    custom_cmap: Option<&CustomColormap>,
+    out: PmTilesGeneralOutput<'_>,
 ) -> Result<Bytes, TilerError> {
+    let PmTilesGeneralLayout { tile_px, tile_size, out_dim, buffer, ox, oy } = layout;
+    let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
     let w = out_dim as usize;
     let h = out_dim as usize;
     let step = (tile_px as f64) / (tile_size.max(1) as f64);
@@ -318,26 +358,22 @@ pub fn render_pmtiles_general_terrain(
     Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn render_pmtiles_general_raster(
-    grid_tiles: &[Option<Arc<DecodedTile>>],
-    grid_w: u32,
-    grid_h: u32,
-    n_channels: usize,
-    alpha_src: Option<&cogzilla_kernel::BandSource<'_>>,
-    continuous_alpha: bool,
+    grid: &PmTilesRasterGrid<'_>,
     bands: &BandRequest,
-    tile_px: u32,
-    tile_size: u32,
-    out_dim: u32,
-    buffer: f32,
-    ox: u32,
-    oy: u32,
-    opts: PmTilesGeneralOpts,
-    format: OutputFormat,
-    color_formula: Option<&ColorFormula>,
-    custom_cmap: Option<&CustomColormap>,
+    layout: PmTilesGeneralLayout,
+    out: PmTilesGeneralOutput<'_>,
 ) -> Result<Bytes, TilerError> {
+    let PmTilesRasterGrid {
+        grid_tiles,
+        grid_w,
+        grid_h,
+        n_channels,
+        alpha_src,
+        continuous_alpha,
+    } = *grid;
+    let PmTilesGeneralLayout { tile_px, tile_size, out_dim, buffer, ox, oy } = layout;
+    let PmTilesGeneralOutput { opts, format, color_formula, custom_cmap } = out;
     let w = out_dim as usize;
     let h = out_dim as usize;
     let step = (tile_px as f64) / (tile_size.max(1) as f64);

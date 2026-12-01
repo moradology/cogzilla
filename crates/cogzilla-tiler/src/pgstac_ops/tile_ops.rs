@@ -422,7 +422,18 @@ where
             }
             None => formula.as_ref(),
         };
-        encode_picture(rgba, dim, dim, formula, asked, p.jpeg_quality, p.return_mask, grey)
+        encode_picture(
+            rgba,
+            dim,
+            dim,
+            crate::encode::EncodePictureOptions {
+                formula,
+                asked,
+                jpeg_quality: p.jpeg_quality,
+                return_mask: p.return_mask,
+                grey,
+            },
+        )
     }
     .await;
     made.map(|made| as_geotiff(made, p.tiff, lies, 3857, p.return_mask, p.geotiff_opts))

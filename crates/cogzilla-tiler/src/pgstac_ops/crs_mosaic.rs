@@ -189,10 +189,27 @@ where
                     count,
                 ));
             }
+            let default_ortho = OrthoOptions::default();
             let values = render_crs_bbox_with_ortho(
-                tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
-                &bands, resample, OutputFormat::RawF32, None, p.custom_lut, None, true, p.unscale,
-                &OrthoOptions::default(),
+                tiler,
+                &cogs,
+                &crate::bbox::BboxBandRenderRequest {
+                    bbox: p.bbox,
+                    dst_crs: p.dst_crs,
+                    native_preview: false,
+                    width: width as u32,
+                    height: height as u32,
+                    poly_mask: p.mask,
+                    bands: &bands,
+                    resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override: None,
+                    custom_lut: p.custom_lut,
+                    color_formula: None,
+                    return_mask: true,
+                    unscale: p.unscale,
+                    ortho: &default_ortho,
+                },
             )
             .await?;
             if let Some((fold, _, _)) = &mut selecting
@@ -208,10 +225,27 @@ where
         if p.unscale {
             (cb.apply_unscale)(&mut bands, &cogs);
         }
+        let default_ortho = OrthoOptions::default();
         let rgba = render_crs_bbox_with_ortho(
-            tiler, &cogs, p.bbox, p.dst_crs, width as u32, height as u32, p.mask,
-            &bands, resample, OutputFormat::RawRgba, None, p.custom_lut, None, true, p.unscale,
-            &OrthoOptions::default(),
+            tiler,
+            &cogs,
+            &crate::bbox::BboxBandRenderRequest {
+                bbox: p.bbox,
+                dst_crs: p.dst_crs,
+                native_preview: false,
+                width: width as u32,
+                height: height as u32,
+                poly_mask: p.mask,
+                bands: &bands,
+                resample,
+                format: OutputFormat::RawRgba,
+                nodata_override: None,
+                custom_lut: p.custom_lut,
+                color_formula: None,
+                return_mask: true,
+                unscale: p.unscale,
+                ortho: &default_ortho,
+            },
         )
         .await?;
         if rgba.len() != canvas.len() {
@@ -282,7 +316,18 @@ where
     }
     let asked = p.format.map(|(f, ct)| (f, if p.explicit_jpg { "image/jpg" } else { ct }));
     let made = if p.tiff_raw_values || grey {
-        encode_picture(canvas, width, height, None, asked, p.jpeg_quality, p.return_mask, grey)?
+        encode_picture(
+            canvas,
+            width,
+            height,
+            crate::encode::EncodePictureOptions {
+                formula: None,
+                asked,
+                jpeg_quality: p.jpeg_quality,
+                return_mask: p.return_mask,
+                grey,
+            },
+        )?
     } else {
         let (fmt, ct) = match asked {
             Some(pair) => pair,

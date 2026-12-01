@@ -667,20 +667,36 @@ pub(crate) fn vector_sample_geobox(
     }
 }
 
+/// Parameters for [`encode_vector_grid`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EncodeVectorGridParams<'a> {
+    pub(crate) target_geobox: &'a GeoBox,
+    pub(crate) clip_bbox: [f64; 4],
+    pub(crate) grid_w: u32,
+    pub(crate) grid_h: u32,
+    pub(crate) mode: VectorExtractMode,
+    pub(crate) spec: &'a crate::plan::ContourExtractSpec,
+    pub(crate) mvt_buffer: i32,
+    pub(crate) corner_lattice: bool,
+    pub(crate) format: &'a TilerOutputFormat,
+}
+
 /// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_vector_grid(
     grid_vals: Vec<f64>,
-    target_geobox: &GeoBox,
-    clip_bbox: [f64; 4],
-    grid_w: u32,
-    grid_h: u32,
-    mode: VectorExtractMode,
-    spec: &crate::plan::ContourExtractSpec,
-    mvt_buffer: i32,
-    corner_lattice: bool,
-    format: &TilerOutputFormat,
+    params: &EncodeVectorGridParams<'_>,
 ) -> Result<EncodedOutput, TilerError> {
+    let EncodeVectorGridParams {
+        target_geobox,
+        clip_bbox,
+        grid_w,
+        grid_h,
+        mode,
+        spec,
+        mvt_buffer,
+        corner_lattice,
+        format,
+    } = *params;
     let grid_bbox = target_geobox.bounds();
     let grid = if corner_lattice {
         ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
@@ -1091,28 +1107,32 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 let grid_vals = sample_cog_scalar_grid_with_ortho(
                     &ctx,
                     std::slice::from_ref(&cog),
-                    render_bbox,
-                    &geobox.crs,
-                    grid_w,
-                    grid_h,
-                    &band_req,
-                    plan.resample,
-                    effective_nodata,
-                    plan.unscale,
-                    &plan.ortho,
+                    &crate::vector::CogScalarGridRequest {
+                        render_bbox,
+                        grid_crs: &geobox.crs,
+                        width: grid_w,
+                        height: grid_h,
+                        bands: &band_req,
+                        resample: plan.resample,
+                        nodata_override: effective_nodata,
+                        unscale: plan.unscale,
+                        ortho: &plan.ortho,
+                    },
                 )
                 .await?;
                 return encode_vector_grid(
                     grid_vals,
-                    &geobox,
-                    tile_bbox,
-                    grid_w,
-                    grid_h,
-                    *mode,
-                    spec,
-                    *mvt_buffer,
-                    *corner_lattice,
-                    &plan.format,
+                    &EncodeVectorGridParams {
+                        target_geobox: &geobox,
+                        clip_bbox: tile_bbox,
+                        grid_w,
+                        grid_h,
+                        mode: *mode,
+                        spec,
+                        mvt_buffer: *mvt_buffer,
+                        corner_lattice: *corner_lattice,
+                        format: &plan.format,
+                    },
                 );
             }
 
@@ -1122,20 +1142,23 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 let (raw, path) = render_crs_bbox_style_with_ortho_and_path(
                     &ctx,
                     std::slice::from_ref(&cog),
-                    geobox.bounds(),
-                    &geobox.crs,
-                    geobox.width,
-                    geobox.height,
-                    None,
-                    &plan.style,
-                    plan.resample,
-                    OutputFormat::RawF32,
-                    effective_nodata,
-                    None,
-                    None,
-                    plan.return_mask,
-                    plan.unscale,
-                    &plan.ortho,
+                    &crate::bbox::BboxRenderRequest {
+                        bbox: geobox.bounds(),
+                        dst_crs: &geobox.crs,
+                        native_preview: false,
+                        width: geobox.width,
+                        height: geobox.height,
+                        poly_mask: None,
+                        style: &plan.style,
+                        resample: plan.resample,
+                        format: OutputFormat::RawF32,
+                        nodata_override: effective_nodata,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: plan.return_mask,
+                        unscale: plan.unscale,
+                        ortho: &plan.ortho,
+                    },
                 )
                 .await?;
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
@@ -1215,20 +1238,23 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let (bytes, path) = render_crs_bbox_style_with_ortho_and_path(
                 &ctx,
                 std::slice::from_ref(&cog),
-                geobox.bounds(),
-                &geobox.crs,
-                geobox.width,
-                geobox.height,
-                None,
-                &plan.style,
-                plan.resample,
-                raster_fmt,
-                effective_nodata,
-                plan.custom_colormap.as_ref(),
-                plan.color_formula.as_ref(),
-                plan.return_mask,
-                plan.unscale,
-                &plan.ortho,
+                &crate::bbox::BboxRenderRequest {
+                    bbox: geobox.bounds(),
+                    dst_crs: &geobox.crs,
+                    native_preview: false,
+                    width: geobox.width,
+                    height: geobox.height,
+                    poly_mask: None,
+                    style: &plan.style,
+                    resample: plan.resample,
+                    format: raster_fmt,
+                    nodata_override: effective_nodata,
+                    custom_lut: plan.custom_colormap.as_ref(),
+                    color_formula: plan.color_formula.as_ref(),
+                    return_mask: plan.return_mask,
+                    unscale: plan.unscale,
+                    ortho: &plan.ortho,
+                },
             )
             .await?;
             Ok(EncodedOutput {

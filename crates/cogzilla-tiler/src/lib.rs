@@ -167,14 +167,16 @@ server_compat_mod!(
 #[doc(hidden)]
 pub mod gpu {
     pub use crate::gpu_impl::*;
-    pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
+    pub use crate::gpu_zonal::{
+        GpuWeightedExprParams, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
+    };
 }
 
 #[cfg(not(feature = "server-compat"))]
 pub(crate) mod gpu {
     pub(crate) use crate::gpu_impl::*;
     pub(crate) use crate::gpu_zonal::{
-        try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
+        GpuWeightedExprParams, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
     };
 }
 
@@ -280,6 +282,7 @@ pub use crate::options::{
     DEFAULT_WEBP_QUALITY, RenderOptions, parse_colormap, parse_output_format,
     parse_output_format_with_quality, parse_resample_mode, parse_speckle_algorithm,
 };
+pub use crate::bbox::BboxRenderRequest;
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
     BandSelection, ContourExtractSpec, DatasetInfo, DatasetStatistics, DatasetStatsOpts,
@@ -288,13 +291,14 @@ pub use crate::plan::{
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
 #[cfg(feature = "stac")]
-pub use crate::stac::assets::{ResolvedAssets, StacRasterAsset};
+pub use crate::stac::assets::{OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset};
 #[cfg(feature = "stac")]
 pub use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
 #[cfg(feature = "stac")]
 pub use crate::stac::{
     AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MultiEpochPlan, StacAssetMeta,
-    StacItem, StacMultiEpochReader, StacReader, StacZarrSlotOpts, stac_item_from_json,
+    StacItem, StacMultiEpochOpenOpts, StacMultiEpochReader, StacReader, StacZarrSlotOpts,
+    stac_item_from_json,
 };
 #[cfg(feature = "zarr")]
 pub use crate::zarr::{
@@ -305,9 +309,10 @@ pub use crate::zarr::{
     ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
 #[cfg(feature = "mosaic")]
-pub use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
+pub use crate::zonal_ext::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
 pub use crate::zonal_ext::{
-    ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,
-    compute_dataset_zone_stats, compute_native_exact_multi_cog_expr_stats, open_zone_stream,
+    MultiCogExprStatsParams, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
+    compute_dataset_polygon_stats, compute_dataset_zone_stats,
+    compute_native_exact_multi_cog_expr_stats, open_zone_stream,
     parse_crs_identifier,
 };

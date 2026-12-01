@@ -27,7 +27,7 @@ use crate::stac::assets::{
     open_multi_epoch_assets, open_stac_assets,
 };
 use crate::stac::item::{
-    AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, StacZarrSlotOpts, load_stac_epochs,
+    AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, load_stac_epochs,
     load_stac_item, plan_multi_epoch_stac,
 };
 use crate::stac::multi_asset::{
@@ -311,26 +311,32 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
         expr_raw: Option<&str>,
         nodata: Option<f32>,
     ) -> Result<Self, TilerError> {
-        Self::from_item_with_opts(ctx, item, requested_assets, &[], None, None, None, expr_raw, nodata).await
+        Self::from_item_with_opts(
+            ctx,
+            item,
+            requested_assets,
+            None,
+            &crate::stac::assets::OpenStacAssetsOpts {
+                slot_zarr_opts: &[],
+                top_variable: None,
+                top_group: None,
+                expr_raw,
+                nodata,
+            },
+        )
+        .await
     }
 
     /// Open requested raster assets with per-slot Zarr options and optional per-slot band indices.
-    #[allow(clippy::too_many_arguments)]
     pub async fn from_item_with_opts(
         ctx: Arc<TilerContext<S>>,
         item: Arc<StacItem>,
         requested_assets: &[String],
-        slot_zarr_opts: &[StacZarrSlotOpts],
         slot_bands: Option<Vec<u16>>,
-        top_variable: Option<&str>,
-        top_group: Option<&str>,
-        expr_raw: Option<&str>,
-        nodata: Option<f32>,
+        opts: &crate::stac::assets::OpenStacAssetsOpts<'_>,
     ) -> Result<Self, TilerError> {
-        let (asset_names, assets, rewritten_expr) = open_stac_assets(
-            &ctx, &item, requested_assets, slot_zarr_opts, top_variable, top_group, expr_raw, nodata,
-        )
-        .await?;
+        let (asset_names, assets, rewritten_expr) =
+            open_stac_assets(&ctx, &item, requested_assets, opts).await?;
         Ok(Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr })
     }
 }
@@ -442,15 +448,17 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
                 return encode_vector_grid(
                     grid_vals,
-                    &target_geobox,
-                    geobox.bounds(),
-                    sample_geobox.width,
-                    sample_geobox.height,
-                    mode,
-                    &spec,
-                    mvt_buffer,
-                    corner_lattice,
-                    &plan.format,
+                    &crate::cog_reader::EncodeVectorGridParams {
+                        target_geobox: &target_geobox,
+                        clip_bbox: geobox.bounds(),
+                        grid_w: sample_geobox.width,
+                        grid_h: sample_geobox.height,
+                        mode,
+                        spec: &spec,
+                        mvt_buffer,
+                        corner_lattice,
+                        format: &plan.format,
+                    },
                 );
             }
 
@@ -460,22 +468,24 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 let raw = render_mixed_raster_bbox_with_ortho(
                     &ctx,
                     &poly,
-                    target_geobox.bounds(),
-                    &target_geobox.crs,
-                    false,
-                    target_geobox.width as usize,
-                    target_geobox.height as usize,
-                    None,
-                    &plan.style,
-                    plan.resample,
-                    cogzilla_kernel::OutputFormat::RawF32,
-                    plan.nodata_override,
-                    None,
-                    None,
-                    plan.return_mask,
-                    plan.unscale,
+                    &crate::bbox::BboxRenderRequest {
+                        bbox: target_geobox.bounds(),
+                        dst_crs: &target_geobox.crs,
+                        native_preview: false,
+                        width: target_geobox.width,
+                        height: target_geobox.height,
+                        poly_mask: None,
+                        style: &plan.style,
+                        resample: plan.resample,
+                        format: cogzilla_kernel::OutputFormat::RawF32,
+                        nodata_override: plan.nodata_override,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: plan.return_mask,
+                        unscale: plan.unscale,
+                        ortho: &plan.ortho,
+                    },
                     slot_bands.as_deref(),
-                    &plan.ortho,
                 )
                 .await?;
                 let nodata = poly.first().and_then(|a| match a {
@@ -521,22 +531,24 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
             let bytes = render_mixed_raster_bbox_with_ortho(
                 &ctx,
                 &poly,
-                target_geobox.bounds(),
-                &target_geobox.crs,
-                false,
-                target_geobox.width as usize,
-                target_geobox.height as usize,
-                None,
-                &plan.style,
-                plan.resample,
-                out_fmt,
-                plan.nodata_override,
-                plan.custom_colormap.as_ref(),
-                plan.color_formula.as_ref(),
-                plan.return_mask,
-                plan.unscale,
+                &crate::bbox::BboxRenderRequest {
+                    bbox: target_geobox.bounds(),
+                    dst_crs: &target_geobox.crs,
+                    native_preview: false,
+                    width: target_geobox.width,
+                    height: target_geobox.height,
+                    poly_mask: None,
+                    style: &plan.style,
+                    resample: plan.resample,
+                    format: out_fmt,
+                    nodata_override: plan.nodata_override,
+                    custom_lut: plan.custom_colormap.as_ref(),
+                    color_formula: plan.color_formula.as_ref(),
+                    return_mask: plan.return_mask,
+                    unscale: plan.unscale,
+                    ortho: &plan.ortho,
+                },
                 slot_bands.as_deref(),
-                &plan.ortho,
             )
             .await?;
             Ok(EncodedOutput {
@@ -642,36 +654,49 @@ impl<S: CogBlockStore + ZarrByteStore> std::fmt::Debug for StacMultiEpochReader<
     }
 }
 
+/// Options for opening a [`StacMultiEpochReader`].
+#[derive(Debug, Clone, Copy)]
+pub struct StacMultiEpochOpenOpts<'a> {
+    /// Requested asset specifications.
+    pub asset_specs: &'a [AssetSpec],
+    /// Optional per-asset 1-based band indices keyed by asset name.
+    pub asset_bidx_by_name: &'a [(String, Vec<u16>)],
+    /// Optional raw temporal expression (`t1_...`, `t2_...`, etc.).
+    pub expr_raw: Option<&'a str>,
+    /// Top-level 1-based band index selection.
+    pub top_bidx: &'a [u16],
+    /// Optional nodata override.
+    pub nodata: Option<f32>,
+    /// Whether each asset acts as an individual band slot.
+    pub asset_as_band: bool,
+}
+
 impl<S: CogBlockStore + ZarrByteStore> StacMultiEpochReader<S> {
     /// Load `2..=4` STAC Item URLs, plan asset slots, open all COG/Zarr assets concurrently,
     /// and finalize the rewritten `t1_`..`t4_` expression.
-    #[allow(clippy::too_many_arguments)]
     pub async fn open(
         ctx: Arc<TilerContext<S>>,
         item_uris: &[String],
-        asset_specs: &[AssetSpec],
-        asset_bidx_by_name: &[(String, Vec<u16>)],
-        expr_raw: Option<&str>,
-        top_bidx: &[u16],
-        nodata: Option<f32>,
-        asset_as_band: bool,
+        opts: &StacMultiEpochOpenOpts<'_>,
     ) -> Result<Self, TilerError> {
         let items = load_stac_epochs(&ctx, item_uris).await?;
-        Self::from_items(ctx, items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx, nodata, asset_as_band).await
+        Self::from_items(ctx, items, opts).await
     }
 
     /// Construct a [`StacMultiEpochReader`] from already-parsed STAC items (`2..=4` epochs).
-    #[allow(clippy::too_many_arguments)]
     pub async fn from_items(
         ctx: Arc<TilerContext<S>>,
         items: Vec<Arc<StacItem>>,
-        asset_specs: &[AssetSpec],
-        asset_bidx_by_name: &[(String, Vec<u16>)],
-        expr_raw: Option<&str>,
-        top_bidx: &[u16],
-        nodata: Option<f32>,
-        asset_as_band: bool,
+        opts: &StacMultiEpochOpenOpts<'_>,
     ) -> Result<Self, TilerError> {
+        let StacMultiEpochOpenOpts {
+            asset_specs,
+            asset_bidx_by_name,
+            expr_raw,
+            top_bidx,
+            nodata,
+            asset_as_band,
+        } = *opts;
         let plan = plan_multi_epoch_stac(&items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx)?;
         let resolved = open_multi_epoch_assets(&ctx, &items, &plan, None, None, nodata).await?;
         let pre_assets = resolved.into_raster_assets();
@@ -818,9 +843,22 @@ pub async fn sample_asset_to_buffer<S: CogBlockStore, Z: ZarrByteStore>(
     opts: &ReadOpts,
 ) -> Result<RasterBuffer, TilerError> {
     let plane = sample_slot_plane(
-        ctx, asset, band_1based, geobox.bounds(), &geobox.crs,
-        geobox.width as usize, geobox.height as usize, None, opts.resample,
-        opts.nodata_override.map(|v| v as f32), opts.return_mask, opts.unscale, &opts.ortho, false,
+        ctx,
+        asset,
+        &crate::stac::multi_asset::SlotPlaneParams {
+            src_band: band_1based,
+            eff_bbox: geobox.bounds(),
+            eff_crs: &geobox.crs,
+            w: geobox.width as usize,
+            h: geobox.height as usize,
+            poly_mask: None,
+            resample: opts.resample,
+            nodata_override: opts.nodata_override.map(|v| v as f32),
+            return_mask: opts.return_mask,
+            sub_unscale: opts.unscale,
+            ortho: &opts.ortho,
+            native_preview: false,
+        },
     )
     .await?;
     let meta = vec![BandMeta {
