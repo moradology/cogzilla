@@ -12,7 +12,7 @@
 //! - [`LimitError`] (`CogzillaError`)
 
 use cogzilla_tiler::{
-    CatalogError, IoError as EngineIoError, ProjError, TilerError, TmsError, ZonalError,
+    CatalogError, IoError as EngineIoError, ProjError, TilerError, TmsError, ZarrError, ZonalError,
 };
 use pyo3::PyErr;
 use pyo3::create_exception;
@@ -101,6 +101,41 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         TilerError::RequestTimeout(msg) => TimeoutError::new_err(msg.clone()),
         TilerError::BadGateway(msg) => IoError::new_err(msg.clone()),
         TilerError::Io(io) => io_err_ref(io),
+        TilerError::Zarr(z) => zarr_err_ref(z),
+        other => CogzillaError::new_err(other.to_string()),
+    }
+}
+
+fn zarr_err_ref(err: &ZarrError) -> PyErr {
+    match err {
+        ZarrError::NotFound { key } => {
+            if is_out_of_bounds_message(key) {
+                OutOfBoundsError::new_err(err.to_string())
+            } else {
+                NotFoundError::new_err(err.to_string())
+            }
+        }
+        ZarrError::SelOutOfRange { .. } => OutOfBoundsError::new_err(err.to_string()),
+        ZarrError::GroupNotFound { .. }
+        | ZarrError::VariableNotFound { .. }
+        | ZarrError::MissingChunk { .. } => NotFoundError::new_err(err.to_string()),
+        ZarrError::InvalidSel { .. }
+        | ZarrError::InvalidSelection { .. }
+        | ZarrError::AmbiguousVariable { .. } => BadRequestError::new_err(err.to_string()),
+        ZarrError::UnsupportedVersion(_)
+        | ZarrError::UnsupportedSampleType(_)
+        | ZarrError::UnsupportedRank(_)
+        | ZarrError::UnsupportedCodec { .. }
+        | ZarrError::UnsupportedCrs { .. }
+        | ZarrError::UnsupportedCalendar { .. }
+        | ZarrError::UnsupportedOperation { .. } => UnsupportedError::new_err(err.to_string()),
+        ZarrError::ChunkTooLarge { .. } | ZarrError::CapExceeded { .. } => {
+            LimitError::new_err(err.to_string())
+        }
+        ZarrError::UpstreamTimeout { .. } => TimeoutError::new_err(err.to_string()),
+        ZarrError::Io { .. }
+        | ZarrError::UpstreamRefused { .. }
+        | ZarrError::UpstreamError { .. } => IoError::new_err(err.to_string()),
         other => CogzillaError::new_err(other.to_string()),
     }
 }
@@ -249,6 +284,19 @@ mod tests {
             let io_trans = io_err(EngineIoError::Transport("connection reset".to_string()));
             assert!(io_trans.is_instance_of::<IoError>(py));
             assert!(io_trans.is_instance_of::<CogzillaError>(py));
+
+            // ZarrError mapping: OOB NotFound -> OutOfBoundsError, missing key -> NotFoundError
+            let zarr_oob = tiler_err(TilerError::Zarr(ZarrError::NotFound {
+                key: "point (90, 45) outside Zarr dataset bounds".to_string(),
+            }));
+            assert!(zarr_oob.is_instance_of::<OutOfBoundsError>(py));
+            assert!(zarr_oob.is_instance_of::<CogzillaError>(py));
+
+            let zarr_nf = tiler_err(TilerError::Zarr(ZarrError::NotFound {
+                key: "missing/chunk/0.0".to_string(),
+            }));
+            assert!(zarr_nf.is_instance_of::<NotFoundError>(py));
+            assert!(!zarr_nf.is_instance_of::<OutOfBoundsError>(py));
         });
     }
 }
