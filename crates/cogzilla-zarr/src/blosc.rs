@@ -245,7 +245,11 @@ pub fn decompress_blosc(
 
         // Apply inverse filter(s) to the decoded block.
         let filtered = if do_bitshuffle {
-            unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+            if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
+                unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+            } else {
+                block_scratch.clone()
+            }
         } else if do_shuffle {
             unshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
         } else {
@@ -270,6 +274,17 @@ pub fn decompress_blosc(
     }
 
     Ok(out)
+}
+
+/// Whether c-blosc 1.x bit-shuffled a block of `bsize` bytes that carries the bitshuffle flag.
+///
+/// `blosc_internal_bitshuffle` (c-blosc `blosc/shuffle.c`) transposes a block only when its
+/// whole-element count is a multiple of 8, then copies the bytes after the last whole element.
+/// Any other block is stored as-is with the flag still set, and `blosc_c`/`blosc_d` skip the
+/// filter for a block shorter than one element. The count is per block, so the partial last
+/// block of a chunk is judged on its own length.
+fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
+    bsize >= typesize && (bsize / typesize).is_multiple_of(8)
 }
 
 fn decompress_blosc_stream(
