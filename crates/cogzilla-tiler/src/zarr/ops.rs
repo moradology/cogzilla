@@ -8,8 +8,7 @@ use cogzilla_kernel::{ColorFormula, CustomColormap};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore,
-    select_variable,
+    ArrayMeta, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, select_variable,
 };
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
@@ -19,42 +18,6 @@ use crate::zarr::cache::{ZarrCacheStats, ZarrCaches};
 use crate::zarr::render::{
     ZarrAlg, ZarrBandSelection, ZarrRenderSpec, ZarrSelectionParams, resolve_zarr_selection,
 };
-
-/// Owned counterpart to [`SelectedVariable`] for moving across `'static` async closures
-/// (e.g., concurrent FeatureCollection / zones statistics tasks).
-#[derive(Debug, Clone)]
-pub struct OwnedSelectedVariable {
-    pub name: String,
-    pub store_prefix: String,
-    pub meta: ArrayMeta,
-    pub dims: ArrangedDims,
-    pub valid_min: Option<f64>,
-    pub valid_max: Option<f64>,
-}
-
-impl OwnedSelectedVariable {
-    pub fn from_selected(v: &SelectedVariable<'_>) -> Self {
-        Self {
-            name: v.name.clone(),
-            store_prefix: v.store_prefix.clone(),
-            meta: v.meta.clone(),
-            dims: v.dims.clone(),
-            valid_min: v.valid_min,
-            valid_max: v.valid_max,
-        }
-    }
-
-    pub fn as_selected(&self) -> SelectedVariable<'_> {
-        SelectedVariable {
-            name: self.name.clone(),
-            store_prefix: self.store_prefix.clone(),
-            meta: &self.meta,
-            dims: self.dims.clone(),
-            valid_min: self.valid_min,
-            valid_max: self.valid_max,
-        }
-    }
-}
 
 /// Parameters required to validate and compile a [`ZarrRenderSpec`].
 #[derive(Debug)]

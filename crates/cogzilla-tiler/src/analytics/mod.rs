@@ -6,7 +6,6 @@ pub mod sample;
 
 pub use cog_ops::{
     CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats,
-    query_cogs_point_with_ortho, query_single_cog_point_with_ortho,
     resolve_cog_map_crs_and_bboxes,
 };
 

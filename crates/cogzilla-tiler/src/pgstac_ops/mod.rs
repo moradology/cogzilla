@@ -30,7 +30,7 @@ pub use self::bitemporal_ops::{
 #[cfg(feature = "native-io")]
 pub use self::crs_mosaic::{
     CrsMosaicCallbacks, CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs,
-    render_crs_bbox_mosaic, render_item_tile_auto_rgba,
+    render_crs_bbox_mosaic,
 };
 pub use self::encoding::{
     GEOTIFF_CONTENT_TYPE, MAX_COLORMAP_INTERVALS, MapAfterFormula, MosaicColormap, as_geotiff,

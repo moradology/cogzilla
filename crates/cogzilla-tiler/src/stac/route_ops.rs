@@ -432,21 +432,6 @@ pub fn stac_all_tms_zoom_entries<S: CogBlockStore>(
         .collect()
 }
 
-/// Collect cached Zarr URLs and all asset URLs for STAC tile cache invalidation/freshness.
-pub fn collect_cached_stac_urls(
-    stac_cache: &crate::stac::BoundedStacCache,
-    item: Option<&crate::stac::StacItem>,
-    urls: &[String],
-) -> (Vec<String>, Vec<String>) {
-    if let Some(it) = item {
-        return (crate::stac::server_render::collect_zarr_asset_urls(std::iter::once(it)), Vec::new());
-    }
-    let items = collect_cached_items(stac_cache, urls);
-    let zarr = crate::stac::server_render::collect_zarr_asset_urls(items.iter().map(|i| i.as_ref()));
-    let all = items.iter().flat_map(|i| i.assets.values().map(|a| a.href.clone())).collect();
-    (zarr, all)
-}
-
 /// Load 1..=MAX_STAC_EPOCHS STAC items concurrently from `stac_cache` / `store`.
 pub async fn load_stac_urls_cached<S: ByteStore>(
     cache: &crate::stac::BoundedStacCache,

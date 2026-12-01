@@ -171,50 +171,6 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
     }
 }
 
-/// Target grid parameters for [`sample_slot_footprint`].
-#[derive(Debug, Clone, Copy)]
-pub struct SlotFootprintGrid<'a> {
-    /// Effective bounding box in `eff_crs`.
-    pub eff_bbox: [f64; 4],
-    /// Effective coordinate reference system.
-    pub eff_crs: &'a CrsModel,
-    /// Output width in pixels.
-    pub w: usize,
-    /// Output height in pixels.
-    pub h: usize,
-    /// Optional polygon mask in `eff_crs`.
-    pub poly_mask: Option<&'a PolygonMask>,
-    /// Orthorectification options.
-    pub ortho: &'a OrthoOptions,
-}
-
-/// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
-pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
-    ctx: &TilerContext<S>,
-    asset: &StacRasterAsset<Z>,
-    grid: &SlotFootprintGrid<'_>,
-) -> Result<Vec<bool>, TilerError> {
-    let mask_band = RenderStyle::ExprVm {
-        prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
-        rescale: (0.0, 1.0),
-        colormap: ColormapName::Grayscale,
-    };
-    sample_slot_footprint_with_mask_band(
-        ctx,
-        asset,
-        &SlotFootprintParams {
-            eff_bbox: grid.eff_bbox,
-            eff_crs: grid.eff_crs,
-            w: grid.w,
-            h: grid.h,
-            poly_mask: grid.poly_mask,
-            mask_band: &mask_band,
-            ortho: grid.ortho,
-        },
-    )
-    .await
-}
-
 /// Parameters for footprint mask resolution across STAC asset slots.
 #[derive(Debug, Clone, Copy)]
 pub struct SlotFootprintParams<'a> {

@@ -433,35 +433,6 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     }
 }
 
-/// Resolve tile `(bbox, dst_crs, epsg)` for a TMS tile request with buffer.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub fn resolve_tms_tile_target(
-    tms: &str,
-    coord: cogzilla_proj::TileCoord,
-    buffer: f32,
-    tile_size: u32,
-) -> Result<([f64; 4], CrsModel, u16), TilerError> {
-    if tms != "WebMercatorQuad" {
-        let tms_def = cogzilla_tms::lookup_tms(tms)
-            .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
-        let bbox = tms_def
-            .tile_bounds(coord.z, coord.x, coord.y, buffer, tile_size)
-            .ok_or_else(|| {
-                TilerError::NotFound(format!(
-                    "Tile {}/{}/{} is outside {tms} matrix",
-                    coord.z, coord.x, coord.y
-                ))
-            })?;
-        Ok((bbox, tms_def.crs_model()?, tms_def.epsg))
-    } else {
-        Ok((
-            crate::geo::web_mercator_buffered_3857_bbox(coord.z, coord.x, coord.y, buffer, tile_size),
-            CrsModel::Epsg3857,
-            3857u16,
-        ))
-    }
-}
-
 /// Render a single-epoch STAC spatial/DEM algorithm preview for `GET /stac/statistics`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]

@@ -312,14 +312,6 @@ pub fn build_zarr_info_geojson(info: Value, wgs84: [f64; 4]) -> Value {
     })
 }
 
-/// Build `/zarr/bounds` JSON payload from resolved [`ZarrGeo`].
-pub fn build_zarr_bounds_json(geo: &ZarrGeo) -> Value {
-    json!({
-        "bounds": geo.wgs84_bounds(),
-        "crs": "http://www.opengis.net/def/crs/OGC/1.3/CRS84",
-    })
-}
-
 /// Build `/zarr/validate` diagnostic JSON payload for a Zarr variable.
 #[allow(clippy::too_many_arguments)]
 pub async fn build_zarr_validate_json<Z: ZarrStore>(

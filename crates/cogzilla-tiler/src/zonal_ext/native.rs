@@ -19,10 +19,11 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{TilerContext, block_in_place_if_multithread};
 use crate::error::TilerError;
 use crate::bbox::grid::validate_multi_cog_grid;
+#[cfg(feature = "mosaic")]
+use crate::zonal_native::{MAX_EXACT_BLOCKS, band_description, select_default_bands};
 use crate::zonal_native::{
-    ExactGeomContext, ExactWindowAdmission, ExactWindowCaps, MAX_EXACT_BLOCKS, TileWindow,
-    admit_exact_window, band_description, empty_zonal_stats_json, needed_expr_bands, scale_offset,
-    select_default_bands, stitch_parallel,
+    ExactGeomContext, ExactWindowAdmission, ExactWindowCaps, TileWindow, admit_exact_window,
+    empty_zonal_stats_json, needed_expr_bands, scale_offset, stitch_parallel,
 };
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
