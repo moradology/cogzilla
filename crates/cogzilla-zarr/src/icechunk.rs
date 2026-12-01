@@ -477,6 +477,7 @@ enum DecodedChunkRef {
 struct ParsedSnapshot {
     snapshot_id: String,
     nodes: BTreeMap<String, ZarrNode>,
+    array_docs: HashMap<String, Value>,
     array_node_ids: HashMap<String, [u8; 8]>,
     array_manifests: HashMap<String, Vec<ManifestRefEntry>>,
 }
@@ -492,7 +493,7 @@ fn synthesize_array_meta(
     shape: &[u64],
     chunk_counts: &[u32],
     dim_names: Option<Vec<String>>,
-) -> Result<ArrayMeta, ZarrError> {
+) -> Result<(ArrayMeta, Value), ZarrError> {
     let mut val: Value = if user_data.is_empty() {
         serde_json::json!({})
     } else {
@@ -502,8 +503,10 @@ fn synthesize_array_meta(
         field: "node.user_data",
         detail: "Icechunk array user_data must be a JSON object".into(),
     })?;
-    obj.entry("zarr_format").or_insert(serde_json::json!(3));
-    obj.entry("node_type").or_insert(serde_json::json!("array"));
+    if obj.get("zarr_format").and_then(Value::as_u64).is_none() {
+        obj.insert("zarr_format".into(), serde_json::json!(3));
+    }
+    obj.insert("node_type".into(), serde_json::json!("array"));
     if !obj.contains_key("shape") && !shape.is_empty() {
         obj.insert("shape".into(), serde_json::json!(shape));
     }
@@ -526,7 +529,8 @@ fn synthesize_array_meta(
     {
         obj.insert("dimension_names".into(), serde_json::json!(names));
     }
-    ArrayMeta::from_v3_value(&val)
+    let meta = ArrayMeta::from_v3_value(&val)?;
+    Ok((meta, val))
 }
 
 fn parse_group_meta(user_data: &[u8]) -> Result<GroupMeta, ZarrError> {
@@ -559,6 +563,7 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let snapshot_id = encode_crockford(&id_bytes);
 
     let mut nodes = BTreeMap::new();
+    let mut array_docs = HashMap::new();
     let mut array_node_ids = HashMap::new();
     let mut array_manifests = HashMap::new();
 
@@ -620,8 +625,9 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
                     });
                 }
 
-                let meta = synthesize_array_meta(user_data, &shape, &chunk_counts, dim_names)?;
+                let (meta, doc) = synthesize_array_meta(user_data, &shape, &chunk_counts, dim_names)?;
                 nodes.insert(path.clone(), ZarrNode::Array(meta));
+                array_docs.insert(path.clone(), doc);
                 array_node_ids.insert(path.clone(), node_id);
                 array_manifests.insert(path, mrefs);
             }
@@ -639,6 +645,7 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     Ok(ParsedSnapshot {
         snapshot_id,
         nodes,
+        array_docs,
         array_node_ids,
         array_manifests,
     })
@@ -1221,11 +1228,12 @@ impl ZarrStore for IcechunkStore {
                 let node_path = norm
                     .strip_suffix("/zarr.json")
                     .unwrap_or("");
-                if let Some(node) = self.snapshot.nodes.get(node_path) {
-                    let json = node_to_v3_json(node);
+                if let Some(ZarrNode::Group(group)) = self.snapshot.nodes.get(node_path) {
+                    let json = node_to_v3_json(group);
                     return Ok(Some(serde_json::to_vec(&json)?));
                 }
-                return Ok(None);
+                let json = self.snapshot.array_docs.get(node_path);
+                return Ok(json.map(serde_json::to_vec).transpose()?);
             }
             let Some(cref) = self.lookup_chunk_ref(key).await? else {
                 return Ok(None);
@@ -1403,47 +1411,17 @@ impl ZarrStore for IcechunkStore {
     }
 }
 
-fn node_to_v3_json(node: &ZarrNode) -> Value {
-    match node {
-        ZarrNode::Group(g) => {
-            let attrs: Map<String, Value> = g
-                .attributes
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": attrs,
-            })
-        }
-        ZarrNode::Array(a) => {
-            let mut m = Map::new();
-            m.insert("zarr_format".into(), serde_json::json!(3));
-            m.insert("node_type".into(), serde_json::json!("array"));
-            m.insert("shape".into(), serde_json::json!(a.shape));
-            m.insert("data_type".into(), serde_json::json!(a.dtype.numpy_name()));
-            m.insert(
-                "chunk_grid".into(),
-                serde_json::json!({
-                    "name": "regular",
-                    "configuration": { "chunk_shape": a.chunk_shape }
-                }),
-            );
-            if let Some(ref dim_names) = a.dimension_names {
-                m.insert("dimension_names".into(), serde_json::json!(dim_names));
-            }
-            if !a.attributes.is_empty() {
-                let attrs: Map<String, Value> = a
-                    .attributes
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-                m.insert("attributes".into(), Value::Object(attrs));
-            }
-            Value::Object(m)
-        }
-    }
+fn node_to_v3_json(group: &GroupMeta) -> Value {
+    let attrs: Map<String, Value> = group
+        .attributes
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": attrs,
+    })
 }
 
 #[cfg(test)]
@@ -1784,6 +1762,55 @@ pub mod tests {
             IcechunkRef::from_parts(None, Some("dev"), None).unwrap(),
             IcechunkRef::Branch("dev".into())
         );
+    }
+
+    #[cfg(feature = "c-codecs")]
+    #[tokio::test]
+    async fn array_zarr_json_round_trips_through_the_store() {
+        let snap_id = [1; 12];
+        let snapshot = build_test_snapshot(
+            snap_id,
+            br#"{"attributes":{}}"#,
+            &[TestArraySpec {
+                node_id: [1; 8],
+                path: "/temp".into(),
+                zarr_json: serde_json::to_vec(&serde_json::json!({
+                    "data_type": "int16",
+                    "codecs": [
+                        {"name": "bytes", "configuration": {"endian": "little"}},
+                        {"name": "zstd", "configuration": {"level": 3, "checksum": false}}
+                    ],
+                    "fill_value": -9,
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "."}}
+                }))
+                .unwrap(),
+                shape: vec![(4, 2), (6, 2)],
+                dim_names: vec!["lat".into(), "lon".into()],
+                manifests: vec![],
+            }],
+        );
+        let snap_id = encode_crockford(&snap_id);
+        let mut backing = MemoryStore::new();
+        backing.insert(format!("snapshots/{snap_id}"), snapshot);
+        let store = IcechunkStore::open(Arc::new(backing), &IcechunkRef::Snapshot(snap_id))
+            .await
+            .unwrap();
+
+        let bytes = store.get("temp/zarr.json").await.unwrap().unwrap();
+        let actual = ArrayMeta::from_v3(&bytes).unwrap();
+        let hierarchy = store.hierarchy();
+        let expected = hierarchy.array("temp").unwrap();
+        assert_eq!(actual.codecs, expected.codecs);
+        assert_eq!(actual.fill_value, expected.fill_value);
+        assert_eq!(actual.chunk_key, expected.chunk_key);
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.chunk_shape, expected.chunk_shape);
+        assert_eq!(actual.dtype, expected.dtype);
+        assert_eq!(actual.dimension_names, expected.dimension_names);
+
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(document["zarr_format"], 3);
+        assert_eq!(document["node_type"], "array");
     }
 
     #[tokio::test]
