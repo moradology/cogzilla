@@ -54,9 +54,26 @@ impl PyRasterArray {
     }
 }
 
+/// Copy a 3D `(C, H, W)` NumPy array into a contiguous C-order `Vec<T>`.
+///
+/// Takes the fast slice copy when the input is already standard-layout
+/// (C-contiguous), and iterates in logical `(band, row, col)` order for
+/// Fortran-contiguous or strided views.
+fn copy_chw_vec<T: Copy + numpy::Element>(arr: &PyReadonlyArray3<'_, T>) -> Vec<T> {
+    let view = arr.as_array();
+    if let Some(slice) = view.as_slice() {
+        slice.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(view.len());
+        out.extend(view.iter().copied());
+        out
+    }
+}
+
 #[pymethods]
 impl PyRasterArray {
-    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` C-contiguous NumPy array and [`PyGeoBox`].
+    /// Construct a [`PyRasterArray`] by copying a 3D `(C, H, W)` NumPy array
+    /// (C-contiguous, Fortran-contiguous, or strided) and [`PyGeoBox`].
     #[classmethod]
     fn from_numpy(
         _cls: &Bound<'_, pyo3::types::PyType>,
@@ -77,15 +94,12 @@ impl PyRasterArray {
                             dims[1], dims[2]
                         )));
                     }
-                    let slice = arr.as_slice().map_err(|_| {
-                        PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
-                    })?;
                     let bands = dims[0];
                     return Ok(Self::from_buffer(RasterBuffer {
                         geobox: gbox,
                         storage: RasterStorage::ContiguousChw {
                             bands,
-                            data: RasterPlanes::$variant(slice.to_vec()),
+                            data: RasterPlanes::$variant(copy_chw_vec(&arr)),
                         },
                         mask: RasterMask::AllValid,
                         band_meta: vec![BandMeta::default(); bands],
@@ -112,12 +126,16 @@ impl PyRasterArray {
                     dims[1], dims[2]
                 )));
             }
-            let slice = arr.as_slice().map_err(|_| {
-                PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
-            })?;
+            let view = arr.as_array();
             let bands = dims[0];
-            let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(slice.len());
-            slab.as_mut_slice().copy_from_slice(slice);
+            let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(view.len());
+            if let Some(slice) = view.as_slice() {
+                slab.as_mut_slice().copy_from_slice(slice);
+            } else {
+                for (dst, &src) in slab.as_mut_slice().iter_mut().zip(view.iter()) {
+                    *dst = src;
+                }
+            }
             return Ok(Self::from_buffer(RasterBuffer {
                 geobox: gbox,
                 storage: RasterStorage::ContiguousChw {
@@ -137,11 +155,15 @@ impl PyRasterArray {
                     dims[1], dims[2]
                 )));
             }
-            let slice = arr.as_slice().map_err(|_| {
-                PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
-            })?;
+            let view = arr.as_array();
             let bands = dims[0];
-            let raw: Vec<u8> = slice.iter().map(|&b| u8::from(b)).collect();
+            let raw: Vec<u8> = if let Some(slice) = view.as_slice() {
+                slice.iter().map(|&b| u8::from(b)).collect()
+            } else {
+                let mut out = Vec::with_capacity(view.len());
+                out.extend(view.iter().map(|&b| u8::from(b)));
+                out
+            };
             return Ok(Self::from_buffer(RasterBuffer {
                 geobox: gbox,
                 storage: RasterStorage::ContiguousChw {
