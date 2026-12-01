@@ -16,6 +16,7 @@ use crate::algorithms::{
     DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR,
     lookup_algorithm,
 };
+use crate::error::TilerError;
 
 /// One of rio-tiler's algorithms (`titiler.core.algorithm`) applied to a mosaic's bands
 /// for statistics, a pixel without a value being NaN in every band.
@@ -127,8 +128,8 @@ impl BandAlgorithm {
     pub fn parse_with_validator(
         name: &str,
         params: Option<&str>,
-        check_params: impl FnOnce(&str, &serde_json::Map<String, Value>) -> Result<(), String>,
-    ) -> Result<Option<Self>, String> {
+        check_params: impl FnOnce(&str, &serde_json::Map<String, Value>) -> Result<(), TilerError>,
+    ) -> Result<Option<Self>, TilerError> {
         let Some(def) = lookup_algorithm(name) else {
             return Ok(None);
         };
@@ -143,7 +144,7 @@ impl BandAlgorithm {
     pub fn from_checked_params(
         def: &'static AlgorithmDef,
         params: &serde_json::Map<String, Value>,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, TilerError> {
         let num = |key: &str, default: f64| lax_number(params, key).unwrap_or(default);
         let buf = || num("buffer", f64::from(DEFAULT_DEM_BUFFER)) as usize;
         let z = || num("z_exaggeration", DEFAULT_Z_FACTOR);
@@ -204,7 +205,7 @@ impl BandAlgorithm {
             AlgorithmId::Curvature => {
                 let kind_str = lax_string(params, "kind").unwrap_or("mean");
                 let kind = CurvatureKind::from_str_opt(kind_str)
-                    .ok_or_else(|| format!("unknown curvature kind '{kind_str}'"))?;
+                    .ok_or_else(|| TilerError::BadRequest(format!("unknown curvature kind '{kind_str}'")))?;
                 Self::Curvature { kind, buffer: buf(), z: z() }
             }
             AlgorithmId::Tri => {
@@ -242,7 +243,7 @@ impl BandAlgorithm {
             AlgorithmId::Openness => {
                 let kind_str = lax_string(params, "kind").unwrap_or("positive");
                 let kind = OpennessKind::from_str_opt(kind_str)
-                    .ok_or_else(|| format!("unknown openness kind '{kind_str}'"))?;
+                    .ok_or_else(|| TilerError::BadRequest(format!("unknown openness kind '{kind_str}'")))?;
                 Self::Openness {
                     kind,
                     radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize)
@@ -268,15 +269,19 @@ impl BandAlgorithm {
                 let minz = num("minz", DEFAULT_CONTOUR_MINZ);
                 let maxz = num("maxz", DEFAULT_CONTOUR_MAXZ);
                 if !increment.is_finite() || increment < 0.0 {
-                    return Err(format!("invalid contour increment '{increment}': must be finite and >= 0"));
+                    return Err(TilerError::BadRequest(format!(
+                        "invalid contour increment '{increment}': must be finite and >= 0"
+                    )));
                 }
                 if !thickness.is_finite() || thickness < 0.0 {
-                    return Err(format!("invalid contour thickness '{thickness}': must be finite and >= 0"));
+                    return Err(TilerError::BadRequest(format!(
+                        "invalid contour thickness '{thickness}': must be finite and >= 0"
+                    )));
                 }
                 if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
-                    return Err(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
-                    ));
+                    )));
                 }
                 Self::Contours { increment, thickness, minz, maxz }
             }
@@ -287,8 +292,9 @@ impl BandAlgorithm {
             },
             AlgorithmId::Pansharpen => {
                 let method_str = lax_string(params, "method").unwrap_or("brovey");
-                let method = PansharpenMethod::from_str_opt(method_str)
-                    .ok_or_else(|| format!("unknown pansharpen method '{method_str}'"))?;
+                let method = PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
+                    TilerError::BadRequest(format!("unknown pansharpen method '{method_str}'"))
+                })?;
                 let weights = lax_float_list(params, "weights");
                 let hpm_ratio = lax_number(params, "ratio").map(|r| r as f32).or_else(|| {
                     lax_number(params, "sigma").map(|s| {
@@ -303,17 +309,16 @@ impl BandAlgorithm {
                 let window = num("window", f64::from(DEFAULT_SPECKLE_WINDOW)).clamp(3.0, 15.0) as u8;
                 let looks = num("looks", DEFAULT_SPECKLE_LOOKS).max(0.25) as f32;
                 let to_db = lax_bool(params, "to_db").unwrap_or(DEFAULT_SPECKLE_TO_DB);
-                let alg = def
-                    .id
-                    .to_speckle_algorithm(window, looks, to_db)
-                    .ok_or_else(|| format!("invalid speckle algorithm '{}'", def.name))?;
+                let alg = def.id.to_speckle_algorithm(window, looks, to_db).ok_or_else(|| {
+                    TilerError::BadRequest(format!("invalid speckle algorithm '{}'", def.name))
+                })?;
                 Self::Speckle(alg)
             }
             AlgorithmId::Isobands | AlgorithmId::Polygonize => {
-                return Err(format!(
+                return Err(TilerError::BadRequest(format!(
                     "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
                     def.name
-                ));
+                )));
             }
         }))
     }

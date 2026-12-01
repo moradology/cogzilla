@@ -2,6 +2,8 @@
 
 use cogzilla_kernel::{ColormapName, DemAlgorithm, PansharpenMethod, PansharpenParams};
 
+use crate::error::TilerError;
+
 use super::algorithms::BandAlgorithm;
 
 impl BandAlgorithm {
@@ -13,7 +15,7 @@ impl BandAlgorithm {
         whole: bool,
         width: usize,
         pixel: (f64, f64),
-    ) -> Result<(Vec<Vec<f64>>, Vec<String>), String> {
+    ) -> Result<(Vec<Vec<f64>>, Vec<String>), TilerError> {
         let n = bands.len();
         let len = bands.first().map_or(0, Vec::len);
         let height = len.checked_div(width).unwrap_or(0);
@@ -60,7 +62,9 @@ impl BandAlgorithm {
             }
             Self::Grayscale => {
                 if n < 3 {
-                    return Err(format!("Cannot apply `grayscale` algorithm on image with {n} bands."));
+                    return Err(TilerError::BadRequest(format!(
+                        "Cannot apply `grayscale` algorithm on image with {n} bands."
+                    )));
                 }
                 one((0..len).map(|i| if whole { luma(i).trunc() } else { luma(i) }).collect(), "grayscale")
             }
@@ -72,7 +76,11 @@ impl BandAlgorithm {
                 let source: Vec<f64> = match n {
                     1 => bands[0].clone(),
                     3.. => (0..len).map(luma).collect(),
-                    _ => return Err(format!("Cannot apply `bitonal` algorithm on image with {n} bands.")),
+                    _ => {
+                        return Err(TilerError::BadRequest(format!(
+                            "Cannot apply `bitonal` algorithm on image with {n} bands."
+                        )));
+                    }
                 };
                 one(
                     source
@@ -106,7 +114,7 @@ impl BandAlgorithm {
                     .filter(|v| !v.is_nan())
                     .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
                 if hi - lo > 256f64.powi(3) {
-                    return Err(format!("Data of {} larger than 256 ** 3", hi - lo));
+                    return Err(TilerError::BadRequest(format!("Data of {} larger than 256 ** 3", hi - lo)));
                 }
                 let part = |shift: u32| data.iter().map(|d| if d.is_nan() { *d } else { f64::from(((*d as i32) >> shift) & 0xFF) }).collect();
                 Ok((vec![part(16), part(8), part(0)], rgb_names("terrain_r", "terrain_g", "terrain_b")))
@@ -158,9 +166,14 @@ impl BandAlgorithm {
                 minz, maxz, cast_shadows, ambient_svf, shadow_radius, penumbra_deg,
             } => {
                 if width < 2 || height < 2 {
-                    return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
+                    return Err(TilerError::BadRequest(
+                        "Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into(),
+                    ));
                 }
-                let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
+                let lut = &ColormapName::from_str_opt("terrain")
+                    .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
+                    .lut()
+                    .rgb;
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*minz as f32, *maxz as f32);
                 let alg = DemAlgorithm::ShadedRelief {
                     azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
@@ -313,14 +326,17 @@ impl BandAlgorithm {
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
-                    return Err("Source data must be 1 band".into());
+                    return Err(TilerError::BadRequest("Source data must be 1 band".into()));
                 }
                 if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
-                    return Err(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
-                    ));
+                    )));
                 }
-                let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
+                let lut = &ColormapName::from_str_opt("terrain")
+                    .ok_or_else(|| TilerError::BadRequest("no terrain colour map".into()))?
+                    .lut()
+                    .rgb;
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
                 for v in &bands[0] {
                     let rgb = if v.is_nan() {
@@ -347,7 +363,9 @@ impl BandAlgorithm {
             }
             Self::LuptonRgb { q, stretch, minimum } => {
                 if n < 3 {
-                    return Err(format!("Cannot apply `lupton_rgb` algorithm on image with {n} bands (requires 3)."));
+                    return Err(TilerError::BadRequest(format!(
+                        "Cannot apply `lupton_rgb` algorithm on image with {n} bands (requires 3)."
+                    )));
                 }
                 let p = cogzilla_kernel::LuptonParams { q: *q, stretch: *stretch, minimum: *minimum };
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
@@ -371,10 +389,11 @@ impl BandAlgorithm {
             }
             Self::Pansharpen { method, weights, hpm_ratio } => {
                 if n != 4 && n != 5 {
-                    return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                    return Err(TilerError::BadRequest(format!("pansharpen requires 4 or 5 bands (got {n})")));
                 }
                 let has_nir = n == 5;
-                let mut params = PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
+                let mut params = PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)
+                    .map_err(TilerError::BadRequest)?;
                 if let Some(r) = *hpm_ratio {
                     params = params.with_hpm_ratio(r);
                 }
@@ -385,19 +404,19 @@ impl BandAlgorithm {
                     let crop_f32 = |band: Vec<f64>| crop(band, width, height, halo).into_iter().map(|v| v as f32).collect::<Vec<_>>();
                     let mut it = bands.into_iter();
                     let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) else {
-                        return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                        return Err(TilerError::BadRequest(format!("pansharpen requires 4 or 5 bands (got {n})")));
                     };
                     let (r_ms, g_ms, b_ms) = (crop_f32(r), crop_f32(g), crop_f32(b));
                     let nir_ms = if has_nir {
                         let Some(nir) = it.next() else {
-                            return Err(format!("pansharpen requires 5 bands (got {n})"));
+                            return Err(TilerError::BadRequest(format!("pansharpen requires 5 bands (got {n})")));
                         };
                         Some(crop_f32(nir))
                     } else {
                         None
                     };
                     let Some(pan) = it.next() else {
-                        return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                        return Err(TilerError::BadRequest(format!("pansharpen requires 4 or 5 bands (got {n})")));
                     };
                     let pan_pad: Vec<f32> = pan.into_iter().map(|v| v as f32).collect();
                     let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h]);
@@ -419,9 +438,11 @@ impl BandAlgorithm {
 }
 
 /// numpy's `gradient` of a `width` x `height` plane, down the rows and then across the columns.
-pub fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Vec<f64>, Vec<f64>), String> {
+pub fn gradient(plane: &[f64], width: usize, height: usize) -> Result<(Vec<f64>, Vec<f64>), TilerError> {
     if width < 2 || height < 2 {
-        return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
+        return Err(TilerError::BadRequest(
+            "Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into(),
+        ));
     }
     let at = |r: usize, c: usize| plane[r * width + c];
     let (mut down, mut across) = (vec![0.0; width * height], vec![0.0; width * height]);
@@ -513,7 +534,7 @@ mod tests {
                 maxz,
             };
             let err = alg.apply(vec![vec![100.0, 200.0]], false, 2, (1.0, 1.0)).unwrap_err();
-            assert!(err.contains("invalid contour bounds"), "unexpected err: {err}");
+            assert!(err.to_string().contains("invalid contour bounds"), "unexpected err: {err}");
         }
 
         let def = crate::algorithms::lookup_algorithm("contours").unwrap();

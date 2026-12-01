@@ -167,11 +167,13 @@ pub(super) fn source_identity<T: std::hash::Hash>(sources: &T) -> u64 {
 }
 
 trait BandAlgorithmParseExt: Sized {
-    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, String>;
+    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, EngineError>;
 }
 impl BandAlgorithmParseExt for BandAlgorithm {
-    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, String> {
-        Self::parse_with_validator(name, params, crate::http::algorithm_params::check)
+    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, EngineError> {
+        Self::parse_with_validator(name, params, |alg, map| {
+            crate::http::algorithm_params::check(alg, map).map_err(EngineError::BadRequest)
+        })
     }
 }
 

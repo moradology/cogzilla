@@ -13,6 +13,7 @@ use cogzilla_tms::{TileMatrixDef, TmsDef};
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
+use crate::error::TilerError;
 use crate::zonal_grid::{Bins, GridShape, StatsOptions, band_statistics, shape_cover_counts};
 
 use super::warp_math::AssetSpec;
@@ -242,9 +243,9 @@ pub fn burn_polygon_counts(
     bounds: [f64; 4],
     out: (usize, usize),
     mercator: bool,
-) -> Result<Vec<u32>, String> {
+) -> Result<Vec<u32>, TilerError> {
     let shape = rings_on_grid(mask, bounds, out, mercator);
-    shape_cover_counts(&shape, out.0, out.1, 1)
+    shape_cover_counts(&shape, out.0, out.1, 1).map_err(TilerError::BadRequest)
 }
 
 /// Burn a WGS84 [`PolygonMask`] onto a grid using GDAL's all-touched rule.
@@ -253,7 +254,7 @@ pub fn burn_polygon_mask(
     bounds: [f64; 4],
     out: (usize, usize),
     mercator: bool,
-) -> Result<Vec<bool>, String> {
+) -> Result<Vec<bool>, TilerError> {
     Ok(burn_polygon_counts(mask, bounds, out, mercator)?
         .into_iter()
         .map(|n| n > 0)
@@ -302,14 +303,15 @@ pub fn compute_band_statistics_from_planes(
     opts: &StatsOptions,
     cover_scale: usize,
     single: bool,
-) -> Result<Value, String> {
-    let inside = shape_cover_counts(rings, width, height, 1)?;
+) -> Result<Value, TilerError> {
+    let inside = shape_cover_counts(rings, width, height, 1).map_err(TilerError::BadRequest)?;
     let scale = cover_scale.max(1);
     let coverage: Vec<f32> = if scale == 1 {
         inside.iter().map(|&c| if c > 0 { 1.0 } else { 0.0 }).collect()
     } else {
         let cells = (scale * scale) as f32;
-        shape_cover_counts(rings, width, height, scale)?
+        shape_cover_counts(rings, width, height, scale)
+            .map_err(TilerError::BadRequest)?
             .into_iter()
             .map(|c| c as f32 / cells)
             .collect()
@@ -366,8 +368,8 @@ pub fn validate_renderer_assets(
     selection: Option<Selection>,
     assets: &[AssetSpec],
     max_assets_per_scene: usize,
-) -> Result<(Option<String>, Option<Vec<u16>>), String> {
-    let unsupported = |what: &str| format!("{what} is not supported by the renderer");
+) -> Result<(Option<String>, Option<Vec<u16>>), TilerError> {
+    let unsupported = |what: &str| TilerError::BadRequest(format!("{what} is not supported by the renderer"));
     if assets.len() > max_assets_per_scene {
         return Err(unsupported(&format!("more than {max_assets_per_scene} assets per item")));
     }
@@ -448,20 +450,35 @@ pub fn parse_tms_tile_addr(
     Ok(Some((m, x, y)))
 }
 
+/// Validation error for `pixel_selection` + `quality_expr` query parameters.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PixelSelectionParamError {
+    /// Unknown `pixel_selection` value (maps to HTTP 422 validation error).
+    #[error("{0}")]
+    InvalidSelection(String),
+    /// Incompatible `pixel_selection` / `quality_expr` pairing (maps to HTTP 400).
+    #[error("{0}")]
+    IncompatibleQualityExpr(String),
+}
+
+impl From<PixelSelectionParamError> for TilerError {
+    fn from(err: PixelSelectionParamError) -> Self {
+        Self::BadRequest(err.to_string())
+    }
+}
+
 /// Validate `pixel_selection` + `quality_expr` pairing.
-/// Returns `Err((is_422_validation, message))`.
 pub fn parse_pixel_selection_with_quality(
     raw_sel: Option<&str>,
     quality_expr: Option<&str>,
-) -> Result<Option<Selection>, (bool, String)> {
+) -> Result<Option<Selection>, PixelSelectionParamError> {
     let selection = match raw_sel {
         None => None,
         Some(name) => match Selection::parse(name) {
             Some(Selection::First) => None,
             Some(method) => Some(method),
             None => {
-                return Err((
-                    true,
+                return Err(PixelSelectionParamError::InvalidSelection(
                     "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'medoid', 'quality_high', 'quality_low', 'p1'..'p99', or 'percentile_1'..'percentile_99'".into(),
                 ));
             }
@@ -470,18 +487,17 @@ pub fn parse_pixel_selection_with_quality(
     if quality_expr.is_some() {
         if selection.is_none_or(|s| !s.accepts_quality_expr()) {
             let name = selection.map_or_else(|| "first".into(), Selection::name);
-            return Err((
-                false,
-                format!("quality_expr requires pixel_selection=quality_high or quality_low (got {name})"),
-            ));
+            return Err(PixelSelectionParamError::IncompatibleQualityExpr(format!(
+                "quality_expr requires pixel_selection=quality_high or quality_low (got {name})"
+            )));
         }
     } else if let Some(method) = selection
         && method.requires_quality_expr()
     {
-        return Err((
-            false,
-            format!("pixel_selection={} requires ?quality_expr=...", method.name()),
-        ));
+        return Err(PixelSelectionParamError::IncompatibleQualityExpr(format!(
+            "pixel_selection={} requires ?quality_expr=...",
+            method.name()
+        )));
     }
     Ok(selection)
 }
@@ -498,9 +514,9 @@ pub fn resolve_part_bboxes(
     drawn_epsg: u16,
     drawn_crs: &CrsModel,
     has_mask: bool,
-    to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], String>,
-    reproj_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], String>,
-) -> Result<Option<([f64; 4], [f64; 4])>, String> {
+    to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], TilerError>,
+    reproj_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Result<[f64; 4], TilerError>,
+) -> Result<Option<([f64; 4], [f64; 4])>, TilerError> {
     let corners = |b: [f64; 4], to: fn(f64, f64) -> (f64, f64)| {
         let ((w, s), (e, n)) = (to(b[0], b[1]), to(b[2], b[3]));
         [w, s, e, n]
@@ -515,7 +531,9 @@ pub fn resolve_part_bboxes(
         && given_epsg != 3857
         && (in_degrees[1] < -MERCATOR_EDGE || in_degrees[3] > MERCATOR_EDGE)
     {
-        return Err("the box reaches past the edge of Web Mercator, 85.05 degrees north or south".into());
+        return Err(TilerError::BadRequest(
+            "the box reaches past the edge of Web Mercator, 85.05 degrees north or south".into(),
+        ));
     }
     let out_bbox = if drawn_epsg == given_epsg {
         bbox
@@ -530,7 +548,9 @@ pub fn resolve_part_bboxes(
         if has_mask && out_bbox.iter().all(|c| c.is_finite()) && (out_bbox[0] == out_bbox[2] || out_bbox[1] == out_bbox[3]) {
             return Ok(None);
         }
-        return Err("the box has no area in the coordinate system asked for".into());
+        return Err(TilerError::BadRequest(
+            "the box has no area in the coordinate system asked for".into(),
+        ));
     }
     Ok(Some((in_degrees, out_bbox)))
 }
@@ -570,21 +590,26 @@ pub fn coords_in_degrees(
     x: f64,
     y: f64,
     parse_crs: impl FnOnce(&str) -> Option<(CrsModel, u16)>,
-) -> Result<(f64, f64), String> {
+) -> Result<(f64, f64), TilerError> {
     let (lon, lat) = if coord_crs_3857 {
         mercator_to_lonlat_deg(x, y)
     } else if let Some(crs) = coord_crs {
         crs.to_lonlat_deg(x, y)
     } else if let Some(raw) = raw_coord_crs {
         let (crs, epsg) = parse_crs(raw).ok_or_else(|| {
-            format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase())
+            TilerError::BadRequest(format!(
+                "coord_crs '{}' is not supported on pgSTAC mosaic routes",
+                raw.to_ascii_lowercase()
+            ))
         })?;
         if epsg == 4326 { (x, y) } else { crs.to_lonlat_deg(x, y) }
     } else {
         (x, y)
     };
     if !lon.is_finite() || !lat.is_finite() {
-        return Err("coordinates are outside the domain of coord_crs".into());
+        return Err(TilerError::BadRequest(
+            "coordinates are outside the domain of coord_crs".into(),
+        ));
     }
     Ok((lon, lat))
 }

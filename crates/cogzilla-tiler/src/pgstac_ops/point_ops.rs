@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::error::TilerError;
+
 use super::warp_math::{AssetSpec, asset_bands};
 
 /// Turn the stacked band values of a point into the results of `expression`, with the
@@ -14,9 +16,11 @@ pub fn point_expression(
     expression: &str,
     values: &[Value],
     descriptions: &[String],
-) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String> {
+) -> Result<(Vec<Value>, Vec<String>, Vec<String>), TilerError> {
     let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
-    let (results, described) = cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)?;
+    let (results, described) =
+        cogzilla_kernel::point_expr::apply(expression, &numbers, descriptions)
+            .map_err(TilerError::BadRequest)?;
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
     let values = results.into_iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect();
     Ok((values, names, described))
@@ -28,7 +32,7 @@ pub fn apply_point_asset_math(
     specs: &[AssetSpec],
     chosen: Vec<Option<Vec<u16>>>,
     as_band: bool,
-) -> Result<(), String> {
+) -> Result<(), TilerError> {
     if specs.iter().all(|s| s.expression.is_none()) {
         return Ok(());
     }
@@ -47,11 +51,16 @@ pub fn apply_point_asset_math(
     let mut at = 0;
     for (spec, chosen) in specs.iter().zip(chosen) {
         if spec.name == ":all:" {
-            return Err("':all:' cannot be used with per-asset expressions".into());
+            return Err(TilerError::BadRequest(
+                "':all:' cannot be used with per-asset expressions".into(),
+            ));
         }
         let n = descriptions[at..].iter().enumerate().take_while(|(i, d)| band_of(&spec.name, d) == Some(i + 1)).count();
         if n == 0 {
-            return Err(format!("could not match bands for asset '{}' in point response", spec.name));
+            return Err(TilerError::BadRequest(format!(
+                "could not match bands for asset '{}' in point response",
+                spec.name
+            )));
         }
         let bands = &values[at..at + n];
         at += n;
@@ -63,7 +72,9 @@ pub fn apply_point_asset_math(
         described.extend(names);
     }
     if at != values.len() {
-        return Err("point response bands did not match requested assets".into());
+        return Err(TilerError::BadRequest(
+            "point response bands did not match requested assets".into(),
+        ));
     }
     doc["values"] = json!(out.iter().map(|v| if v.is_finite() { json!(v) } else { Value::Null }).collect::<Vec<_>>());
     doc["band_names"] = json!((1..=out.len()).map(|i| format!("b{i}")).collect::<Vec<_>>());
@@ -125,7 +136,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
                     .into_iter()
                     .map(|v| v.as_f64().unwrap_or(f64::NAN))
                     .collect();
-                let (plan, described) = asset_bands(spec, bands.len(), as_band).map_err(TilerError::BadRequest)?;
+                let (plan, described) = asset_bands(spec, bands.len(), as_band)?;
                 let mut out = Vec::new();
                 plan.pixel(&bands, &mut out);
                 values.extend(out.into_iter().map(|v| if v.is_nan() { Value::Null } else { json!(v) }));
@@ -134,7 +145,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
             let mut band_names: Vec<String> = (1..=values.len()).map(|i| format!("b{i}")).collect();
             if let Some(expression) = &expression {
                 (values, band_names, descriptions) =
-                    point_expression(expression, &values, &descriptions).map_err(TilerError::BadRequest)?;
+                    point_expression(expression, &values, &descriptions)?;
             }
             let entry = json!({
                 "name": name,

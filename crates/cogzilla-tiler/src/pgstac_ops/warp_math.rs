@@ -74,9 +74,9 @@ pub enum AssetBands {
 }
 
 /// The bands an asset with `bands` bands contributes, and how TiTiler describes them.
-pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(AssetBands, Vec<String>), String> {
+pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(AssetBands, Vec<String>), TilerError> {
     let (out, mut descriptions) = if let Some(expression) = &spec.expression {
-        let program = Program::parse(expression, bands)?;
+        let program = Program::parse(expression, bands).map_err(TilerError::BadRequest)?;
         let descriptions: Vec<String> =
             program.sources().map(|part| format!("{}_{part}", spec.name)).collect();
         (AssetBands::Math(program), descriptions)
@@ -89,7 +89,10 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
                     usize::from(i).checked_sub(1).filter(|i| *i < bands).ok_or_else(|| {
                         let known: Vec<String> = (1..=bands).map(|b| b.to_string()).collect();
                         let tail = if bands == 1 { "," } else { "" };
-                        format!("band index {i} out of range (not in ({}{tail}))", known.join(", "))
+                        TilerError::BadRequest(format!(
+                            "band index {i} out of range (not in ({}{tail}))",
+                            known.join(", ")
+                        ))
                     })
                 })
                 .collect::<Result<_, _>>()?,
@@ -99,7 +102,9 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
     };
     if as_band {
         if descriptions.len() != 1 {
-            return Err("Can't use `asset_as_band` for multibands asset".into());
+            return Err(TilerError::BadRequest(
+                "Can't use `asset_as_band` for multibands asset".into(),
+            ));
         }
         descriptions = vec![spec.name.clone()];
     }

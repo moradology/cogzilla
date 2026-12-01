@@ -3,10 +3,11 @@ use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
-use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
+use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
+use crate::engine::EngineError;
 use crate::http::Resp;
 use crate::http::parsing::percent_decode;
-use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, invalid_param, param_error};
+use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, engine_error, invalid_param, param_error};
 use crate::http::query::{ParsedQuery, RescaleSpec};
 use hyper::StatusCode;
 use crate::pgstac_http::mosaic_meta::validate_mosaic_query_raw;
@@ -79,7 +80,7 @@ pub(super) fn check_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> R
 pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y: f64) -> Result<(f64, f64), Resp> {
     coords_in_degrees(pq.coord_crs_3857, pq.coord_crs.as_ref(), query_value(pairs, "coord_crs"), x, y, |raw| {
         crate::http::parse_coord_crs_with_epsg(raw).ok()
-    }).map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))
+    }).map_err(|e| engine_error(&e))
 }
 
 pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
@@ -126,7 +127,10 @@ pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -
         pairs, MAX_ASSETS_PER_ITEM, |n| ColormapName::from_str_opt(n).is_some(),
     ).map_err(param_error)?;
     let selection = parse_pixel_selection_with_quality(query_value(pairs, "pixel_selection"), pq.quality_expr.as_deref())
-        .map_err(|(is_422, msg)| if is_422 { invalid_param("query", "pixel_selection", msg) } else { detail(StatusCode::BAD_REQUEST, msg) })?;
+        .map_err(|err| match err {
+            PixelSelectionParamError::InvalidSelection(msg) => invalid_param("query", "pixel_selection", msg),
+            PixelSelectionParamError::IncompatibleQualityExpr(msg) => detail(StatusCode::BAD_REQUEST, msg),
+        })?;
     Ok(MosaicQuery {
         assets: raw.assets.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect(),
         asset_as_band: raw.asset_as_band, limits: raw.limits, lookup: raw.lookup, selection,
@@ -157,7 +161,7 @@ pub(super) fn renderer_assets(pq: &mut ParsedQuery, query: &MosaicQuery) -> Resu
     pq.assets = names.clone();
     let (expr_override, bidx_override) = validate_renderer_assets(
         pq.expr_raw.as_deref(), query.selection, &query.assets, MAX_ASSETS_PER_SCENE,
-    ).map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))?;
+    ).map_err(|e| engine_error(&e))?;
     if let Some(expr) = expr_override { pq.expr_raw = Some(expr); }
     if let Some(bidx) = bidx_override { pq.bidx = bidx; }
     Ok(names)
@@ -266,10 +270,10 @@ pub(super) fn resolve_pg_part_bboxes(
         drawn_epsg,
         drawn_crs,
         has_mask,
-        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| e.to_string()),
-        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| e.to_string()),
+        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| EngineError::BadRequest(e.to_string())),
+        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| EngineError::BadRequest(e.to_string())),
     )
-    .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))
+    .map_err(|e| engine_error(&e))
 }
 
 /// Parse and validate a POST `/feature` path (`feature`, `feature.{ext}`, or `feature/{WxH}[.{ext}]`).

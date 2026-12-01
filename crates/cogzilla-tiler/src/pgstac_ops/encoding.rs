@@ -7,6 +7,7 @@ use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
 use crate::cog::BandRequest;
+use crate::error::TilerError;
 use crate::style::paint::Paint;
 
 pub use crate::encode::{encode_picture, grey_png, npy_array, png_of_16_bits, rgba_to_npy_u8};
@@ -25,18 +26,24 @@ pub struct MosaicColormap {
 
 impl MosaicColormap {
     /// `None` for a map with nothing in it, which TiTiler takes as no map at all.
-    pub fn parse(json: &str) -> Result<Option<Self>, String> {
-        let given: Value = serde_json::from_str(json).map_err(|e| format!("invalid colormap JSON: {e}"))?;
+    pub fn parse(json: &str) -> Result<Option<Self>, TilerError> {
+        let given: Value = serde_json::from_str(json)
+            .map_err(|e| TilerError::BadRequest(format!("invalid colormap JSON: {e}")))?;
         let every_byte = match &given {
             Value::Object(classes) if classes.is_empty() => return Ok(None),
             Value::Array(spans) if spans.is_empty() => return Ok(None),
             Value::Array(spans) if spans.len() > MAX_COLORMAP_INTERVALS => {
-                return Err(format!("a colormap takes at most {MAX_COLORMAP_INTERVALS} intervals"));
+                return Err(TilerError::BadRequest(format!(
+                    "a colormap takes at most {MAX_COLORMAP_INTERVALS} intervals"
+                )));
             }
             Value::Object(classes) => classes.len() == 256 && (0..256).all(|k| classes.contains_key(&k.to_string())),
             _ => false,
         };
-        Ok(Some(Self { map: CustomColormap::from_json_str(json, false)?, every_byte }))
+        Ok(Some(Self {
+            map: CustomColormap::from_json_str(json, false).map_err(TilerError::BadRequest)?,
+            every_byte,
+        }))
     }
 
     /// The colour of a value, with the range `rescale` gave when it gave one.
