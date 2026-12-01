@@ -67,7 +67,7 @@ pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
 #[allow(clippy::too_many_arguments)]
 pub async fn render_mixed_raster_bbox_with_ortho<
     S: CogBlockStore,
-    Z: crate::zarr::ZarrByteStore,
+    Z: crate::stac::ZarrByteStore,
 >(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
@@ -116,10 +116,13 @@ pub async fn render_mixed_raster_bbox_with_ortho<
                 native_crs_owned = crs;
                 (native_bbox, &native_crs_owned)
             }
+            #[cfg(feature = "zarr")]
             StacRasterAsset::Zarr(z0) => {
                 native_crs_owned = z0.geo.crs.model.clone();
                 (z0.geo.bounds, &native_crs_owned)
             }
+            #[cfg(not(feature = "zarr"))]
+            StacRasterAsset::_Phantom(_, never) => match *never {},
         }
     } else {
         (bbox, dst_crs)

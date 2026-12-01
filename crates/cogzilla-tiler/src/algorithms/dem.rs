@@ -252,7 +252,7 @@ pub fn resolve_dem_spec(id: AlgorithmId, p: &DemParams) -> Option<(DemAlgorithm,
     Some((alg, defs))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mosaic"))]
 mod tests {
     use super::*;
     use crate::algorithms::{ParamDefault, lookup_algorithm};

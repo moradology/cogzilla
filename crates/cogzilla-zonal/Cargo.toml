@@ -9,9 +9,10 @@ homepage.workspace = true
 description = "Exact analytical scanline zonal statistics, band statistics, histograms, and GeoBox vector rasterization"
 
 [features]
-default = ["native-io"]
+default = ["native-io", "parquet"]
 native-io = ["cogzilla-io/native-io"]
-test-util = ["cogzilla-parquet/test-util"]
+parquet = ["dep:cogzilla-parquet"]
+test-util = ["cogzilla-parquet?/test-util"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -19,7 +20,7 @@ cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
-cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-parquet = { path = "../cogzilla-parquet", optional = true }
 bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

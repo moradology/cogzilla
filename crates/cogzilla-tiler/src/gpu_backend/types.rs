@@ -357,6 +357,7 @@ impl MosaicCompositeResult {
 
 /// Identity descriptor for a Zarr array slice + freshness validator + longitude-wrap state,
 /// used to derive collision-free GPU [`SlabKey`] / [`MultiBandSlabKey`] values.
+#[cfg(feature = "zarr")]
 #[derive(Clone, Debug)]
 pub struct ZarrGpuSourceKey<'a> {
     pub store_url: &'a str,

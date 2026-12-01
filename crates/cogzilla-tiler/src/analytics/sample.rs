@@ -1,31 +1,43 @@
 //! Multi-COG, STAC, Mosaic, and Zarr batch point/profile sampling orchestration.
 
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(feature = "mosaic")]
 use cogzilla_catalog::catalog::{CatalogQuery, SceneCatalog};
+#[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
+#[cfg(any(feature = "stac", feature = "mosaic", feature = "zarr"))]
 use cogzilla_proj::CrsModel;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
-use crate::error::{TilerError, asset_fetch_error};
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+use crate::error::asset_fetch_error;
+use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
-use crate::point_batch::{
-    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
-    sample_zarr_points,
-};
-use crate::profile::{DiscretizedProfile, select_cog_profile_ifd};
+#[cfg(feature = "zarr")]
+use crate::point_batch::{normalize_batch_coords, sample_zarr_points};
+use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd_with_ortho};
+#[cfg(feature = "zarr")]
+use crate::profile::DiscretizedProfile;
+use crate::profile::select_cog_profile_ifd;
 
-use super::parse::{
-    apply_batch_expression, build_points_response_json, build_profile_response_json,
-    expression_parts, names_in_expression, parse_points_body, select_matrix_bands,
-};
+#[cfg(feature = "stac")]
+use super::parse::names_in_expression;
+#[cfg(feature = "zarr")]
+use super::parse::{build_points_response_json, build_profile_response_json, parse_points_body};
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+use super::parse::expression_parts;
+use super::parse::{apply_batch_expression, select_matrix_bands};
 
 /// Sample one or more COGs at `lonlat_pts`, applying `expr_raw` or `bidx` selection.
 #[allow(clippy::too_many_arguments)]
@@ -124,6 +136,7 @@ pub async fn sample_cog_matrix<S: CogBlockStore>(
 
 /// Options for [`sample_stac_matrix`].
 #[derive(Debug, Clone)]
+#[cfg(feature = "stac")]
 pub struct StacSampleOpts<'a> {
     pub stac_prefix: &'a str,
     pub entry_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
@@ -137,6 +150,7 @@ pub struct StacSampleOpts<'a> {
 }
 
 /// Sample a single-epoch STAC item's resolved COG assets at `lonlat_pts`.
+#[cfg(feature = "stac")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_stac_matrix<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
@@ -315,6 +329,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
 
 /// Options for [`sample_mosaic_matrix`].
 #[derive(Debug, Clone)]
+#[cfg(feature = "mosaic")]
 pub struct MosaicSampleOpts<'a> {
     pub assets: &'a [String],
     pub bidx: &'a [u16],
@@ -329,6 +344,7 @@ pub struct MosaicSampleOpts<'a> {
 
 /// Group coordinates per intersecting mosaic scene, sample each asset once in Morton block order,
 /// and fold overlapping scenes with `opts.pixel_selection`.
+#[cfg(feature = "mosaic")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_mosaic_matrix<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
@@ -597,6 +613,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
 }
 
 /// Sample Zarr batch points and build the JSON response object.
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points_json(
     store: &dyn ZarrStore,
@@ -640,6 +657,7 @@ pub async fn sample_zarr_points_json(
 }
 
 /// Complete Zarr profile sampling and build the JSON response object.
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_zarr_profile_json(
     store: &dyn ZarrStore,

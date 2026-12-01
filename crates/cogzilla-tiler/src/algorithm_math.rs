@@ -7,11 +7,57 @@
 //! (an integer type, not unscaled), and `None` when they may have fractions (a float
 //! raster, unscaled values, or a type not known): only then do they need rounding.
 
+use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_raster::SampleType;
 
-use crate::error::TilerError;
 use crate::array_type::cast_type;
-use crate::stac::server_helpers::substitute_band_tokens;
+use crate::error::TilerError;
+
+pub fn compile_expr_or_preset(
+    text: &str,
+    max_ops: usize,
+    bidx: &[u16],
+) -> Result<ExprProgram, TilerError> {
+    if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(text.trim())
+        && let Some(ops) = preset.to_ops()
+    {
+        let n = preset.required_bands();
+        let used_bands =
+            if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
+        return Ok(ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands, 8));
+    }
+    ExprProgram::compile_with_limit(text, max_ops).map_err(TilerError::BadRequest)
+}
+
+pub fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
+    expr.split(';').map(str::trim).filter(|p| !p.is_empty())
+}
+
+pub fn substitute_band_tokens(expr: &str, mut to: impl FnMut(usize) -> Option<String>) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &expr[start..i];
+            let replaced = ident
+                .strip_prefix(['b', 'B'])
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse().ok())
+                .and_then(&mut to);
+            out.push_str(replaced.as_deref().unwrap_or(ident));
+        } else {
+            let ch = expr[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
 
 /// The type `whole` asks for: `source` when its bands are read as its own whole numbers.
 pub fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {

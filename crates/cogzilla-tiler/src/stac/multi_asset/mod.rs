@@ -62,7 +62,7 @@ pub(crate) fn f32_planes_to_raster_buffer(
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
+pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     src_band: u16,
@@ -86,7 +86,7 @@ pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
+pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     src_band: u16,
@@ -127,6 +127,7 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteSt
             .await?;
             Ok(le_bytes_to_f32_vec(&raw, w * h))
         }
+        #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(zarr) => {
             crate::zarr::sample_zarr_plane(
                 zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask, resample,
@@ -134,12 +135,14 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::zarr::ZarrByteSt
             )
             .await
         }
+        #[cfg(not(feature = "zarr"))]
+        StacRasterAsset::_Phantom(_, never) => match *never {},
     }
 }
 
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
+pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     eff_bbox: [f64; 4],
@@ -163,7 +166,7 @@ pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::zarr::ZarrByteSto
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_slot_footprint_with_mask_band<
     S: CogBlockStore,
-    Z: crate::zarr::ZarrByteStore,
+    Z: crate::stac::ZarrByteStore,
 >(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
@@ -190,9 +193,12 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
                 .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
                 .collect())
         }
+        #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(zarr) => Ok(crate::zarr::sample_zarr_footprint(
             zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask,
         )),
+        #[cfg(not(feature = "zarr"))]
+        StacRasterAsset::_Phantom(_, never) => match *never {},
     }
 }
 
@@ -201,7 +207,7 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_expr_footprint_mask_with_mode<
     S: CogBlockStore,
-    Z: crate::zarr::ZarrByteStore,
+    Z: crate::stac::ZarrByteStore,
 >(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
@@ -260,7 +266,7 @@ pub async fn resolve_expr_footprint_mask_with_mode<
 
 /// Combined slot footprint OR-mask across all bands referenced by `prog`.
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
+pub async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,
@@ -344,7 +350,7 @@ fn push_checked_slots(
 
 /// Read co-registered `(C, H, W)` [`RasterBuffer`] from arbitrary mixed-resolution / mixed-format
 /// [`StacRasterAsset`]s aligned to `geobox`.
-pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::zarr::ZarrByteStore>(
+pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     slot_bands: Option<&[u16]>,

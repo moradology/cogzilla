@@ -1,9 +1,11 @@
 //! Read options, render plans, vector extraction specs, and dataset metadata primitives.
 
 pub mod dims;
+#[cfg(feature = "mosaic")]
 pub mod temporal;
 pub mod tile;
 
+#[cfg(feature = "mosaic")]
 pub use self::temporal::TemporalWindow;
 
 use bytes::Bytes;
@@ -981,12 +983,17 @@ mod tests {
     use super::*;
     use crate::algorithms::{ALGORITHMS, AlgorithmId};
     use crate::auto_rescale::AutoRescaleCache;
-    use crate::cog::{CatalogCaches, EngineStats, TilerContext};
+    #[cfg(any(feature = "stac", feature = "mosaic"))]
+    use crate::cog::CatalogCaches;
+    use crate::cog::{EngineStats, TilerContext};
+    #[cfg(feature = "mosaic")]
     use crate::mosaic::MosaicQuery;
     use crate::point_batch::PointResample;
     use crate::profile::{DEFAULT_PROFILE_SAMPLES, ProfileParams, ProfileSampling};
+    #[cfg(feature = "stac")]
     use crate::stac::{AssetFormat, EpochFootprintMode};
     use crate::vector::{VectorExtractMode as VecExtractMode, VectorTileFormat};
+    #[cfg(feature = "zarr")]
     use crate::zarr::{ZarrCaches, ZarrOpenOpts};
     use crate::zonal_grid::Bins;
 
@@ -1066,15 +1073,24 @@ mod tests {
         }
         assert!("bogus".parse::<PointResample>().unwrap_err().to_string().contains("nearest"));
 
-        for af in [AssetFormat::Cog, AssetFormat::Zarr] {
-            assert_eq!(af.to_string().parse::<AssetFormat>().unwrap(), af);
-        }
-        assert!("bogus".parse::<AssetFormat>().unwrap_err().to_string().contains("cog"));
+        #[cfg(feature = "stac")]
+        {
+            for af in [AssetFormat::Cog, AssetFormat::Zarr] {
+                assert_eq!(af.to_string().parse::<AssetFormat>().unwrap(), af);
+            }
+            assert!("bogus".parse::<AssetFormat>().unwrap_err().to_string().contains("cog"));
 
-        for fm in [EpochFootprintMode::Intersection, EpochFootprintMode::Union] {
-            assert_eq!(fm.to_string().parse::<EpochFootprintMode>().unwrap(), fm);
+            for fm in [EpochFootprintMode::Intersection, EpochFootprintMode::Union] {
+                assert_eq!(fm.to_string().parse::<EpochFootprintMode>().unwrap(), fm);
+            }
+            assert!(
+                "bogus"
+                    .parse::<EpochFootprintMode>()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("intersection")
+            );
         }
-        assert!("bogus".parse::<EpochFootprintMode>().unwrap_err().to_string().contains("intersection"));
     }
 
     #[test]
@@ -1091,10 +1107,16 @@ mod tests {
         assert!(!point_opts.unscale);
         let stats_opts = DatasetStatsOpts::default();
         assert_eq!(stats_opts.max_size, 1024);
-        let zarr_opts = ZarrOpenOpts::default();
-        assert!(!zarr_opts.decode_times);
-        let mq = MosaicQuery::default();
-        assert_eq!(mq.max_scenes, 64);
+        #[cfg(feature = "zarr")]
+        {
+            let zarr_opts = ZarrOpenOpts::default();
+            assert!(!zarr_opts.decode_times);
+        }
+        #[cfg(feature = "mosaic")]
+        {
+            let mq = MosaicQuery::default();
+            assert_eq!(mq.max_scenes, 64);
+        }
         let pp = ProfileParams::default();
         assert_eq!(pp.sampling, ProfileSampling::FixedSamples(DEFAULT_PROFILE_SAMPLES));
         assert_eq!(Bins::default(), Bins::Count(10));
@@ -1104,10 +1126,16 @@ mod tests {
         assert!(ctx_dbg.contains("TilerContext"));
         assert!(ctx_dbg.contains("opened_cogs: 0"));
 
-        let caches_dbg = format!("{:?}", CatalogCaches::new());
-        assert!(caches_dbg.contains("CatalogCaches"));
-        let zarr_dbg = format!("{:?}", ZarrCaches::new());
-        assert!(zarr_dbg.contains("ZarrCaches"));
+        #[cfg(any(feature = "stac", feature = "mosaic"))]
+        {
+            let caches_dbg = format!("{:?}", CatalogCaches::new());
+            assert!(caches_dbg.contains("CatalogCaches"));
+        }
+        #[cfg(feature = "zarr")]
+        {
+            let zarr_dbg = format!("{:?}", ZarrCaches::new());
+            assert!(zarr_dbg.contains("ZarrCaches"));
+        }
         let ar_dbg = format!("{:?}", AutoRescaleCache::new());
         assert!(ar_dbg.contains("AutoRescaleCache"));
         let es_dbg = format!("{:?}", EngineStats::default());

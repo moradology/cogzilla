@@ -28,6 +28,7 @@ pub mod polygon;
 pub mod reducers;
 pub mod zone_types;
 pub mod zones;
+#[cfg(feature = "parquet")]
 pub mod zones_parquet;
 
 pub use self::band_stats::{
@@ -69,6 +70,7 @@ pub use self::zones::{
     ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
     ZoneReadMetrics, ZoneSource, ZoneValue,
 };
+#[cfg(feature = "parquet")]
 pub use self::zones_parquet::{
     GeoparquetFeatureStream, GeoparquetZoneSource, wkb_to_zone_geometry,
 };

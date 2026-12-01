@@ -371,17 +371,20 @@ impl GpuBackend {
 
     /// Return this backend as a [`cogzilla_zarr::TemporalCubeGpu`] hook for streaming Zarr
     /// 3D temporal reductions.
+    #[cfg(feature = "zarr")]
     #[inline(always)]
     pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
         Some(self)
     }
 }
 
+#[cfg(feature = "zarr")]
 struct ServerTemporalGpuSession {
     reducer: Arc<Mutex<GpuTemporalReducer>>,
     grid: GpuTemporalGrid,
 }
 
+#[cfg(feature = "zarr")]
 impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
     fn push_slot_batch(
         &mut self,
@@ -428,6 +431,7 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
     }
 }
 
+#[cfg(feature = "zarr")]
 impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
     fn should_use_gpu(
         &self,

@@ -12,6 +12,7 @@ use cogzilla_proj::{
     CrsModel, geodesic_direct, geodesic_inverse, normalize_geographic_lon, unwrap_lon_near,
 };
 use cogzilla_raster::Affine2D;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{MultiscaleLevel, MultiscalePyramid, ZarrGeo, ZarrHierarchy};
 use serde_json::Value;
 
@@ -670,6 +671,7 @@ pub fn discretize_native_profile(
 
 /// Discretize polyline parts along intersected native pixel cells (`mode=native`) for any
 /// [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
+#[cfg(feature = "zarr")]
 pub fn discretize_native_profile_zarr(
     parts_lonlat: &[Vec<(f64, f64)>],
     is_multi: bool,
@@ -835,6 +837,7 @@ pub fn select_cog_profile_ifd(cog: &OpenedCog, crs: &CrsModel, ds_m: f64) -> usi
 }
 
 /// Choose the coarsest Zarr multiscale level whose ground resolution stays `<= ds_m`.
+#[cfg(feature = "zarr")]
 pub fn select_zarr_profile_level(
     hierarchy: &ZarrHierarchy,
     group_path: Option<&str>,
@@ -991,6 +994,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "zarr")]
     #[test]
     fn native_zarr_rectilinear_profile_caps_off_raster_steps() {
         // Non-uniformly spaced 1D axes -> Rectilinear1D ZarrGeo covering [0..1, 0..1] deg.

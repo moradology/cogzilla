@@ -13,7 +13,9 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, TileCoord};
 
-pub use crate::context::{CatalogCaches, TilerContext};
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+pub use crate::context::CatalogCaches;
+pub use crate::context::TilerContext;
 pub use crate::engine_stats::EngineStats;
 
 #[derive(Debug, Clone)]

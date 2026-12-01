@@ -317,7 +317,7 @@ pub fn describe_stac_stats_expr_parts(
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
-pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::stac::ZarrByteStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
@@ -430,7 +430,7 @@ pub fn resolve_tms_tile_target(
 /// Render a single-epoch STAC spatial/DEM algorithm preview for `GET /stac/statistics`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     all_cog: bool,

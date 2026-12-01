@@ -581,6 +581,7 @@ fn commit3_pansharpen_dual_coord_parity() {
     }
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
     let Some(gpu) = GpuBackend::try_init_always(16 * 1024 * 1024) else {

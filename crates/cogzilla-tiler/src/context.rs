@@ -19,36 +19,46 @@ use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 
 /// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 pub struct CatalogCaches {
+    #[cfg(feature = "stac")]
     pub stac_cache: SyncMap<String, Arc<crate::stac::StacItem>>,
+    #[cfg(feature = "mosaic")]
     pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
     pub geoparquet_cache: SyncMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
 }
 
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 impl std::fmt::Debug for CatalogCaches {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("CatalogCaches");
-        s.field("stac_len", &self.stac_cache.len())
-            .field("mosaicjson_len", &self.mosaicjson_cache.len());
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        #[cfg(feature = "stac")]
+        s.field("stac_len", &self.stac_cache.len());
+        #[cfg(feature = "mosaic")]
+        s.field("mosaicjson_len", &self.mosaicjson_cache.len());
+        #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
         s.field("geoparquet_len", &self.geoparquet_cache.len());
         s.finish_non_exhaustive()
     }
 }
 
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 impl Default for CatalogCaches {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(feature = "stac", feature = "mosaic"))]
 impl CatalogCaches {
     pub fn new() -> Self {
         Self {
+            #[cfg(feature = "stac")]
             stac_cache: SyncMap::new(),
+            #[cfg(feature = "mosaic")]
             mosaicjson_cache: SyncMap::new(),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
             geoparquet_cache: SyncMap::new(),
         }
     }
@@ -64,10 +74,13 @@ pub struct TilerContext<S: CogBlockStore> {
     crs_cache: SyncMap<u64, Arc<CrsModel>>,
     next_cog_id: AtomicU64,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
+    #[cfg(feature = "zarr")]
     pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
+    #[cfg(feature = "pmtiles")]
     pub pmtiles: Arc<crate::pmtiles::PmTilesState>,
     pub stats: Arc<EngineStats>,
     pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
+    #[cfg(any(feature = "stac", feature = "mosaic"))]
     pub catalog_caches: Arc<CatalogCaches>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     cpu_render_sem: Arc<tokio::sync::Semaphore>,
@@ -118,11 +131,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             crs_cache: SyncMap::new(),
             next_cog_id: AtomicU64::new(1),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
+            #[cfg(feature = "zarr")]
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),
+            #[cfg(feature = "pmtiles")]
             pmtiles: Arc::new(crate::pmtiles::PmTilesState::new()),
             stats: Arc::new(EngineStats::default()),
             gpu,
+            #[cfg(any(feature = "stac", feature = "mosaic"))]
             catalog_caches: Arc::new(CatalogCaches::new()),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             cpu_render_sem: Arc::new(tokio::sync::Semaphore::new(default_cpu_render_permits())),
@@ -356,6 +372,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod runtime_tests {
+    #[cfg(feature = "pmtiles")]
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -415,19 +432,22 @@ mod runtime_tests {
         assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
 
         // PMTiles state is also independent per TilerContext.
-        assert!(!Arc::ptr_eq(&ctx_a.pmtiles, &ctx_b.pmtiles));
-        ctx_a
-            .pmtiles
-            .metrics
-            .tiles_fetched
-            .fetch_add(5, Ordering::Relaxed);
-        assert_eq!(
-            ctx_a.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
-            5
-        );
-        assert_eq!(
-            ctx_b.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
-            0
-        );
+        #[cfg(feature = "pmtiles")]
+        {
+            assert!(!Arc::ptr_eq(&ctx_a.pmtiles, &ctx_b.pmtiles));
+            ctx_a
+                .pmtiles
+                .metrics
+                .tiles_fetched
+                .fetch_add(5, Ordering::Relaxed);
+            assert_eq!(
+                ctx_a.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
+                5
+            );
+            assert_eq!(
+                ctx_b.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
+                0
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@ use cogzilla_raster::SampleType;
 use crate::algorithm_math;
 use crate::band_stats::StatsOptions;
 use crate::error::TilerError;
-use crate::stac::server_helpers::{compile_expr_or_preset, expression_parts};
+use crate::algorithm_math::{compile_expr_or_preset, expression_parts};
 use crate::style::resolve::band_math_output_type;
 
 /// Borrowed inputs needed for [`compile_stats_parts`] and [`build_stats_options_with_bands`].

@@ -147,6 +147,7 @@ pub fn resolve_zone_crs_and_bbox(
     } else if let Some(info) = zone_crs {
         match info {
             ZoneCrsInfo::Fgb(meta) => resolve_fgb_meta_crs(meta)?,
+            #[cfg(feature = "parquet")]
             ZoneCrsInfo::GeoParquet(geo_crs) => resolve_geoparquet_crs(geo_crs)?,
         }
     } else {
@@ -209,6 +210,7 @@ pub fn resolve_zone_crs_and_bbox(
     Ok((effective_crs, query_bbox))
 }
 
+#[cfg(feature = "parquet")]
 fn resolve_geoparquet_crs(
     geo_crs: &cogzilla_parquet::GeoCrs,
 ) -> Result<Option<CrsModel>, TilerError> {

@@ -21,20 +21,7 @@ use crate::stac::multi_asset::le_bytes_to_f32_vec;
 pub(crate) use cogzilla_tms::normalize_http_origin;
 
 pub use crate::geo::wgs84_bboxes_intersect as wgs84_boxes_intersect;
-
-pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
-    let dx = (bbox[2] - bbox[0]).abs();
-    let dy = (bbox[3] - bbox[1]).abs();
-    let max_s = max_size.clamp(1, 4096) as f64;
-    if dx <= 0.0 || dy <= 0.0 {
-        return (max_size.clamp(1, 4096), max_size.clamp(1, 4096));
-    }
-    if dx >= dy {
-        (max_s as u32, ((max_s * dy / dx).round() as u32).max(1))
-    } else {
-        (((max_s * dx / dy).round() as u32).max(1), max_s as u32)
-    }
-}
+pub use crate::plan::dims::aspect_preserving_dims;
 
 pub fn resolve_query_dims(
     def_w: u32,
@@ -323,50 +310,9 @@ pub fn filter_asset_stats_bands(st: Value, sel: &[u16]) -> Value {
     }
 }
 
-pub fn compile_expr_or_preset(
-    text: &str,
-    max_ops: usize,
-    bidx: &[u16],
-) -> Result<ExprProgram, TilerError> {
-    if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(text.trim())
-        && let Some(ops) = preset.to_ops()
-    {
-        let n = preset.required_bands();
-        let used_bands = if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
-        return Ok(ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands, 8));
-    }
-    ExprProgram::compile_with_limit(text, max_ops).map_err(TilerError::BadRequest)
-}
-
-pub fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
-    expr.split(';').map(str::trim).filter(|p| !p.is_empty())
-}
-
-pub fn substitute_band_tokens(expr: &str, mut to: impl FnMut(usize) -> Option<String>) -> String {
-    let bytes = expr.as_bytes();
-    let mut out = String::with_capacity(expr.len() + 8);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &expr[start..i];
-            let replaced = ident
-                .strip_prefix(['b', 'B'])
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|n| n.parse().ok())
-                .and_then(&mut to);
-            out.push_str(replaced.as_deref().unwrap_or(ident));
-        } else {
-            let ch = expr[i..].chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
+pub use crate::algorithm_math::{
+    compile_expr_or_preset, expression_parts, substitute_band_tokens,
+};
 
 pub fn names_in_expression(expr: &str, names: &[String]) -> bool {
     let found = std::cell::Cell::new(false);

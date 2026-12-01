@@ -9,11 +9,11 @@ homepage.workspace = true
 description = "Core dataset reading, tile rendering, orthorectification, vector extraction, and zonal statistics engine for cogzilla"
 
 [features]
-default = ["native"]
+default = ["native", "zarr", "pmtiles", "stac", "mosaic"]
 native = ["native-io", "c-codecs", "mozjpeg"]
 native-io = [
     "cogzilla-io/native-io",
-    "cogzilla-catalog/native-io",
+    "cogzilla-catalog?/native-io",
     "cogzilla-zonal/native-io",
     "dep:tokio",
     "dep:dashmap",
@@ -23,13 +23,18 @@ c-codecs = [
     "cogzilla-kernel/c-codecs",
     "cogzilla-codec/c-codecs",
     "cogzilla-tiff/c-codecs",
-    "cogzilla-zarr/c-codecs",
-    "cogzilla-pmtiles/c-codecs",
-    "cogzilla-catalog/c-codecs",
+    "cogzilla-zarr?/c-codecs",
+    "cogzilla-pmtiles?/c-codecs",
+    "cogzilla-catalog?/c-codecs",
 ]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio"]
-server-compat = ["native-io"]
+parquet = ["dep:cogzilla-parquet", "cogzilla-zonal/parquet"]
+zarr = ["dep:cogzilla-zarr", "parquet"]
+pmtiles = ["dep:cogzilla-pmtiles"]
+stac = []
+mosaic = ["stac", "dep:cogzilla-catalog", "parquet"]
+server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -39,11 +44,11 @@ cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
-cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false }
-cogzilla-parquet = { path = "../cogzilla-parquet" }
-cogzilla-pmtiles = { path = "../cogzilla-pmtiles", default-features = false }
+cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false, optional = true }
+cogzilla-parquet = { path = "../cogzilla-parquet", optional = true }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles", default-features = false, optional = true }
 cogzilla-zonal = { path = "../cogzilla-zonal", default-features = false }
-cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 half.workspace = true
@@ -63,3 +68,27 @@ tokio.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "cog_reader"
+required-features = ["native-io"]
+
+[[example]]
+name = "zarr_reader"
+required-features = ["native-io", "zarr"]
+
+[[example]]
+name = "stac_reader"
+required-features = ["native-io", "stac"]
+
+[[example]]
+name = "mosaic_reader"
+required-features = ["native-io", "mosaic"]
+
+[[test]]
+name = "render_path_tests"
+required-features = ["mosaic", "zarr"]
+
+[[test]]
+name = "stac_mosaic_zonal_tests"
+required-features = ["mosaic", "zarr"]

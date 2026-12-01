@@ -3,6 +3,7 @@ use std::sync::Arc;
 use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::ZarrError;
 use thiserror::Error;
 
@@ -16,6 +17,7 @@ pub enum TilerError {
     Proj(#[from] ProjError),
     #[error("TMS / GeoBox error: {0}")]
     Tms(#[from] TmsError),
+    #[cfg(feature = "zarr")]
     #[error("Zarr error: {0}")]
     Zarr(#[from] ZarrError),
     #[error("invalid request: {0}")]
@@ -38,6 +40,7 @@ pub enum TilerError {
     Shared(Arc<TilerError>),
 }
 
+#[cfg(feature = "mosaic")]
 impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
         match err {
@@ -77,6 +80,7 @@ impl TilerError {
     pub fn is_fatal(&self) -> bool {
         match self {
             Self::Io(io) => io.is_fatal(),
+            #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::UpstreamRefused { .. }) => true,
             Self::Shared(inner) => inner.is_fatal(),
             _ => false,

@@ -5,6 +5,7 @@ use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ResampleMode, SpectralExpr};
 use cogzilla_proj::CrsModel;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::ZarrGeo;
 use cogzilla_zonal::extract_geojson_crs;
 
@@ -12,16 +13,18 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::point_batch::SampledPointMatrix;
+#[cfg(feature = "zarr")]
+use crate::profile::discretize_native_profile_zarr;
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
-    discretize_native_profile, discretize_native_profile_zarr, normalize_profile_parts,
-    parse_profile_body, parse_profile_params,
+    discretize_native_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
 };
 
 pub(crate) fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
     expr.split(';').map(str::trim).filter(|p| !p.is_empty())
 }
 
+#[cfg(feature = "stac")]
 pub(crate) fn names_in_expression(expr: &str, names: &[String]) -> bool {
     let found = std::cell::Cell::new(false);
     let _ = crate::stac::item::rewrite_stac_expr_to(expr, names, |asset, _, _| {
@@ -329,6 +332,7 @@ pub fn discretize_cog_profile<S: CogBlockStore>(
 
 /// Discretize Zarr profile query + body and optionally pick multiscale resolution via `avg_step_m`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zarr")]
 pub fn prepare_zarr_profile(
     raw_query: &str,
     parsed_resample: ResampleMode,

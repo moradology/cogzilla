@@ -10,11 +10,16 @@ pub use cog_ops::{
     resolve_cog_map_crs_and_bboxes,
 };
 
+#[cfg(feature = "zarr")]
+pub use parse::prepare_zarr_profile;
 pub use parse::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
-    discretize_cog_profile, parse_points_body, prepare_zarr_profile, select_matrix_bands,
+    discretize_cog_profile, parse_points_body, select_matrix_bands,
 };
-pub use sample::{
-    MosaicSampleOpts, StacSampleOpts, finish_zarr_profile_json, sample_cog_matrix,
-    sample_mosaic_matrix, sample_stac_matrix, sample_zarr_points_json,
-};
+#[cfg(feature = "mosaic")]
+pub use sample::{MosaicSampleOpts, sample_mosaic_matrix};
+#[cfg(feature = "stac")]
+pub use sample::{StacSampleOpts, sample_stac_matrix};
+#[cfg(feature = "zarr")]
+pub use sample::{finish_zarr_profile_json, sample_zarr_points_json};
+pub use sample::sample_cog_matrix;

@@ -16,24 +16,33 @@ use crate::stac::item::{
     StacAssetMeta, StacItem, StacZarrSlotOpts, rewrite_stac_expr,
     scan_and_rewrite_multi_epoch_expr, select_stac_asset_names,
 };
-use crate::zarr::{OpenedZarrAsset, ZarrByteStore, open_zarr_asset};
+use crate::stac::ZarrByteStore;
+#[cfg(feature = "zarr")]
+use crate::zarr::{OpenedZarrAsset, open_zarr_asset};
 
 /// Format-polymorphic raster handle resolved for STAC items (#715, #856).
 #[derive(Clone)]
 pub enum StacRasterAsset<S: ByteStore> {
     Cog(Arc<OpenedCog>),
+    #[cfg(feature = "zarr")]
     Zarr(Arc<OpenedZarrAsset<S>>),
+    #[cfg(not(feature = "zarr"))]
+    #[doc(hidden)]
+    _Phantom(std::marker::PhantomData<S>, std::convert::Infallible),
 }
 
 impl<S: ByteStore> std::fmt::Debug for StacRasterAsset<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cog(cog) => f.debug_tuple("Cog").field(&cog.uri).finish(),
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => f
                 .debug_struct("Zarr")
                 .field("store_url", &z.store_url)
                 .field("variable", &z.variable)
                 .finish_non_exhaustive(),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 }
@@ -54,24 +63,34 @@ impl<S: ByteStore> StacRasterAsset<S> {
                     ifd.samples_per_pixel
                 }
             }
+            #[cfg(feature = "zarr")]
             Self::Zarr(_) => 1,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
     pub fn sample_type(&self) -> SampleType {
         match self {
             Self::Cog(cog) => cog.index.full_res().sample_type,
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.dtype,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
     pub fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
         match self {
             Self::Cog(c) => Some(c),
+            #[cfg(feature = "zarr")]
             Self::Zarr(_) => None,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
+    #[cfg(feature = "zarr")]
     pub fn as_zarr(&self) -> Option<&Arc<OpenedZarrAsset<S>>> {
         match self {
             Self::Zarr(z) => Some(z),
@@ -86,7 +105,10 @@ impl<S: ByteStore> StacRasterAsset<S> {
     ) -> Result<[f64; 4], TilerError> {
         match self {
             Self::Cog(cog) => cog_wgs84_bounds_with_ortho(ctx, cog, ortho),
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => Ok(z.wgs84_bounds),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 }
@@ -115,7 +137,10 @@ impl<S: ByteStore> ResolvedAssets<S> {
                 vec.into_iter()
                     .filter_map(|a| match a {
                         StacRasterAsset::Cog(c) => Some(c),
+                        #[cfg(feature = "zarr")]
                         StacRasterAsset::Zarr(_) => None,
+                        #[cfg(not(feature = "zarr"))]
+                        StacRasterAsset::_Phantom(_, never) => match never {},
                     })
                     .collect(),
             )
@@ -197,33 +222,45 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
             Ok(StacRasterAsset::Cog(cog))
         }
         AssetFormat::Zarr => {
-            let kw_str = |key: &str| {
-                meta.open_kwargs
-                    .as_ref()
-                    .and_then(|kw| kw.get(key))
-                    .and_then(|v| v.as_str())
-            };
-            let var_hint = slot_opt.variable.as_deref().or_else(|| kw_str("variable")).or(top_variable);
-            let grp_hint = slot_opt.group.as_deref().or_else(|| kw_str("group")).or(top_group);
-            let effective_cube_hint = if !meta.cube_data_variables.is_empty() {
-                Some(meta.cube_data_variables.as_slice())
-            } else {
-                cube_hint
-            };
-            let opened = open_zarr_asset(
-                &ctx.store,
-                &ctx.zarr_caches,
-                &meta.href,
-                var_hint,
-                grp_hint,
-                &slot_opt.sel,
-                slot_opt.bidx_0based,
-                true,
-                effective_cube_hint,
-                true,
-            )
-            .await?;
-            Ok(StacRasterAsset::Zarr(opened))
+            #[cfg(feature = "zarr")]
+            {
+                let kw_str = |key: &str| {
+                    meta.open_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get(key))
+                        .and_then(|v| v.as_str())
+                };
+                let var_hint =
+                    slot_opt.variable.as_deref().or_else(|| kw_str("variable")).or(top_variable);
+                let grp_hint =
+                    slot_opt.group.as_deref().or_else(|| kw_str("group")).or(top_group);
+                let effective_cube_hint = if !meta.cube_data_variables.is_empty() {
+                    Some(meta.cube_data_variables.as_slice())
+                } else {
+                    cube_hint
+                };
+                let opened = open_zarr_asset(
+                    &ctx.store,
+                    &ctx.zarr_caches,
+                    &meta.href,
+                    var_hint,
+                    grp_hint,
+                    &slot_opt.sel,
+                    slot_opt.bidx_0based,
+                    true,
+                    effective_cube_hint,
+                    true,
+                )
+                .await?;
+                Ok(StacRasterAsset::Zarr(opened))
+            }
+            #[cfg(not(feature = "zarr"))]
+            {
+                let _ = (slot_opt, top_variable, top_group, cube_hint);
+                Err(TilerError::NotImplemented(
+                    "Zarr STAC assets require the `zarr` feature".into(),
+                ))
+            }
         }
     }
 }
