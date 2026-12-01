@@ -975,9 +975,44 @@ pub async fn list_gcs_prefix(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
-    let capped = max_keys.clamp(1, 1000);
+    crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
+        list_gcs_page(
+            client,
+            bucket,
+            prefix,
+            cfg,
+            token_cache,
+            marker.as_deref(),
+            page_keys,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_gcs_page(
+    client: &reqwest::Client,
+    bucket: &str,
+    prefix: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    marker: Option<&str>,
+    page_keys: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::xml::ListingPage, IoError> {
     let canonical_uri = format!("/{bucket}");
-    let query = format!("max-keys={capped}&prefix={}", encode_query_value(prefix));
+    // Parameters stay in SigV4 canonical (byte) order for HMAC signing.
+    let marker = marker
+        .map(|marker| format!("marker={}&", encode_query_value(marker)))
+        .unwrap_or_default();
+    let query = format!(
+        "{marker}max-keys={page_keys}&prefix={}",
+        encode_query_value(prefix)
+    );
     let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
     let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
     let fell_back_anonymous = !cfg.no_sign && bearer.is_none() && hmac_pair.is_none();
@@ -1025,7 +1060,7 @@ pub async fn list_gcs_prefix(
         let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
         attach_credential_diagnostic(err, cred_err)
     })?;
-    crate::xml::bucket_listing_keys(&body, capped)
+    crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V1, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1052,14 +1087,47 @@ pub async fn list_azure_prefix_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Vec<String>, IoError> {
-    let capped = max_keys.clamp(1, 1000);
+    crate::xml::collect_listing(max_keys, |marker, page_keys| async move {
+        list_azure_page(
+            client,
+            target,
+            cfg,
+            token_cache,
+            marker.as_deref(),
+            page_keys,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_azure_page(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    token_cache: &AzureTokenCache,
+    marker: Option<&str>,
+    capped: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::xml::ListingPage, IoError> {
     let base = cfg
         .endpoint_override
         .clone()
         .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
     let clean_url = format!("{base}/{}", target.container);
+    let marker_query = marker
+        .map(|marker| format!("&marker={}", encode_query_value(marker)))
+        .unwrap_or_default();
+    // Shared Key canonical resource: decoded values, parameter names in byte order.
+    let marker_resource = marker
+        .map(|marker| format!("\nmarker:{marker}"))
+        .unwrap_or_default();
     let mut url = format!(
-        "{clean_url}?comp=list&maxresults={capped}&prefix={}&restype=container",
+        "{clean_url}?comp=list{marker_query}&maxresults={capped}&prefix={}&restype=container",
         encode_query_value(&target.blob)
     );
     if !cfg.no_sign
@@ -1092,7 +1160,7 @@ pub async fn list_azure_prefix_with_cache(
                     })?;
                     let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
                     let canon_res = format!(
-                        "/{}/{}\ncomp:list\nmaxresults:{capped}\nprefix:{}\nrestype:container",
+                        "/{}/{}\ncomp:list{marker_resource}\nmaxresults:{capped}\nprefix:{}\nrestype:container",
                         target.account, target.container, target.blob
                     );
                     let sts = format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
@@ -1120,7 +1188,7 @@ pub async fn list_azure_prefix_with_cache(
         let cred_err = fell_back_anonymous.then(|| token_cache.last_error()).flatten();
         attach_credential_diagnostic(err, cred_err)
     })?;
-    crate::xml::azure_listing_keys(&body, capped)
+    crate::xml::azure_listing_page(&body)
 }
 
 pub async fn fetch_gcs_range(

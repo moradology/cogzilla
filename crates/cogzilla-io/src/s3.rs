@@ -1135,7 +1135,9 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     .await
 }
 
-/// List object keys matching `prefix` on S3 (`ListObjectsV2`, bounded by `max_keys`).
+/// List object keys matching `prefix` on S3 (`ListObjectsV2`): the first `max_keys` keys, at
+/// most 100,000. Continuation tokens are followed until that many keys are read or the listing
+/// is complete.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_s3_prefix(
     client: &reqwest::Client,
@@ -1147,14 +1149,46 @@ pub async fn list_s3_prefix(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::error::IoMetrics>,
 ) -> Result<Vec<String>, IoError> {
+    crate::xml::collect_listing(max_keys, |token, page_keys| async move {
+        list_s3_page(
+            client,
+            bucket,
+            prefix,
+            cfg,
+            dynamic_creds,
+            token.as_deref(),
+            page_keys,
+            limiter,
+            metrics,
+        )
+        .await
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn list_s3_page(
+    client: &reqwest::Client,
+    bucket: &str,
+    prefix: &str,
+    cfg: &S3Config,
+    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
+    continuation_token: Option<&str>,
+    page_keys: usize,
+    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
+    metrics: Option<&crate::error::IoMetrics>,
+) -> Result<crate::xml::ListingPage, IoError> {
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
         .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
-    let capped = max_keys.clamp(1, 1000);
+    // Parameters stay in SigV4 canonical (byte) order.
+    let continuation = continuation_token
+        .map(|token| format!("continuation-token={}&", percent_encode_component(token)))
+        .unwrap_or_default();
     let canonical_query = format!(
-        "encoding-type=url&list-type=2&max-keys={capped}&prefix={}",
+        "{continuation}encoding-type=url&list-type=2&max-keys={page_keys}&prefix={}",
         percent_encode_component(prefix)
     );
 
@@ -1269,7 +1303,7 @@ pub async fn list_s3_prefix(
         if let Some(p) = permit {
             p.on_success();
         }
-        return crate::xml::bucket_listing_keys(&body, capped);
+        return crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix));
     }
     unreachable!()
 }

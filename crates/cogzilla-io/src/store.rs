@@ -4184,6 +4184,10 @@ impl CogStore {
     /// List object keys (relative to `uri_prefix`, sorted lexicographically, capped at
     /// `max_keys`) across local directories, `s3://`, `gs://`, and `az://`/`abfs://`.
     ///
+    /// The result is the first `max_keys` keys (at most 100,000): cloud listings are read page
+    /// by page until that many are collected. A caller that needs every key asks for one more
+    /// than it accepts and treats a full result as too many.
+    ///
     /// Plain `http://`/`https://` origins return [`IoError::Unsupported`] (`501`) because
     /// static HTTP has no standard object-listing API.
     pub async fn list_uri_prefix(
@@ -4192,7 +4196,7 @@ impl CogStore {
         max_keys: usize,
     ) -> Result<Vec<String>, IoError> {
         self.allowlist.check_url(uri_prefix)?;
-        let capped = max_keys.clamp(1, 1000);
+        let capped = max_keys.clamp(1, crate::xml::MAX_LIST_KEYS);
         let http_uri = uri_prefix.strip_prefix("/vsicurl/").unwrap_or(uri_prefix);
         if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
             return Err(IoError::Unsupported(
@@ -4201,6 +4205,9 @@ impl CogStore {
         }
 
         let ends_slash = uri_prefix.ends_with('/');
+        // A directory-marker object named exactly like the prefix is dropped below; ask for
+        // one more key so it does not take the place of a real one.
+        let backend_keys = capped + usize::from(ends_slash);
         let probe = if ends_slash {
             format!("{uri_prefix}__probe__")
         } else {
@@ -4239,7 +4246,7 @@ impl CogStore {
                 &prefix,
                 &cfg,
                 Some(&self.inner.dynamic_creds),
-                capped,
+                backend_keys,
                 Some(&self.upstream_limiter),
                 Some(&self.metrics),
             )
@@ -4258,7 +4265,7 @@ impl CogStore {
                 &prefix,
                 &crate::cloud::GcsConfig::from_env(),
                 &self.inner.gcs_token_cache,
-                capped,
+                backend_keys,
                 &self.metrics,
                 &self.upstream_limiter,
             )
@@ -4277,7 +4284,7 @@ impl CogStore {
                 &target,
                 &crate::cloud::AzureConfig::from_env(),
                 &self.inner.azure_token_cache,
-                capped,
+                backend_keys,
                 &self.metrics,
                 &self.upstream_limiter,
             )
