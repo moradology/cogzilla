@@ -7,8 +7,7 @@
 //!   Python buffer -> `Bytes` (zero-copy for `bytes` and full-span `memoryview(bytes)`; copies
 //!   `bytearray` and sliced/other buffers).
 //! - [`dlpack`]: Pure-C-ABI `DLManagedTensor` (`__dlpack__` / `__dlpack_device__`).
-//! - [`arrow_ffi`]: Pure-C-ABI `ArrowSchema` / `ArrowArray` / `ArrowArrayStream`
-//!   (`__arrow_c_stream__`, zero `arrow-rs` crate dependencies).
+//! - [`arrow_ffi`]: `arrow-array` C Stream import and export via `__arrow_c_stream__`.
 //!
 //! All other modules (`context`, `error`, `geobox`, `raster`, `readers`, `store`, `zonal`)
 //! contain zero `unsafe`.
