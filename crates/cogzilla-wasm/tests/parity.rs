@@ -8,6 +8,8 @@
 //! 4. End-to-end `CogReader`, `MultiCogReader`, `MosaicReader`, and `ZarrReader` tile rendering
 //!    parity over `WasmByteStore` (`MemoryByteStore` host backend).
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use cogzilla_tiler::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tiler::{
@@ -739,4 +741,479 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
     engine.clear_caches();
     assert_eq!(engine.cache_stats().opened_cogs, 0);
     assert!(engine.open_cog("local://test.tif").await.is_err());
+}
+
+fn encode_vlen_utf8(items: &[&str]) -> Bytes {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    for s in items {
+        let b = s.as_bytes();
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    Bytes::from(out)
+}
+
+fn seed_zarr_v3_numeric_time(
+    store: &WasmByteStore,
+    base: &str,
+    times: &[i64],
+    slice_values: &[f32],
+) {
+    assert_eq!(times.len(), slice_values.len());
+    let n = times.len();
+    let root_json = format!(
+        r#"{{
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {{}},
+            "consolidated_metadata": {{
+                "kind": "inline",
+                "must_understand": false,
+                "metadata": {{
+                    "temperature_2m": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [{n}, 4, 4],
+                        "data_type": "float32",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [1, 4, 4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["init_time", "latitude", "longitude"],
+                        "attributes": {{}}
+                    }},
+                    "latitude": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["latitude"],
+                        "attributes": {{ "standard_name": "latitude" }}
+                    }},
+                    "longitude": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["longitude"],
+                        "attributes": {{ "standard_name": "longitude" }}
+                    }},
+                    "init_time": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [{n}],
+                        "data_type": "int64",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [{n}] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": 0,
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["init_time"],
+                        "attributes": {{ "units": "seconds since 1970-01-01T00:00:00Z" }}
+                    }}
+                }}
+            }}
+        }}"#
+    );
+    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
+
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let time_bytes: Vec<u8> = times.iter().copied().flat_map(i64::to_le_bytes).collect();
+    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/init_time/c/0"), Bytes::from(time_bytes));
+
+    for (idx, &val) in slice_values.iter().enumerate() {
+        let chunk: Vec<u8> = (0..16)
+            .map(|_| val)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        store.insert_remote(
+            format!("{base}/temperature_2m/c/{idx}/0/0"),
+            Bytes::from(chunk),
+        );
+    }
+}
+
+fn seed_zarr_v3_string_time(
+    store: &WasmByteStore,
+    base: &str,
+    times: &[&str],
+    slice_values: &[f32],
+) {
+    assert_eq!(times.len(), slice_values.len());
+    let n = times.len();
+    let root_json = format!(
+        r#"{{
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {{}},
+            "consolidated_metadata": {{
+                "kind": "inline",
+                "must_understand": false,
+                "metadata": {{
+                    "temperature_2m": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [{n}, 4, 4],
+                        "data_type": "float32",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [1, 4, 4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["init_time", "latitude", "longitude"],
+                        "attributes": {{}}
+                    }},
+                    "latitude": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["latitude"],
+                        "attributes": {{ "standard_name": "latitude" }}
+                    }},
+                    "longitude": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "NaN",
+                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
+                        "dimension_names": ["longitude"],
+                        "attributes": {{ "standard_name": "longitude" }}
+                    }},
+                    "init_time": {{
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [{n}],
+                        "data_type": "string",
+                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [{n}] }} }},
+                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
+                        "fill_value": "",
+                        "codecs": [{{ "name": "vlen-utf8" }}],
+                        "dimension_names": ["init_time"],
+                        "attributes": {{}}
+                    }}
+                }}
+            }}
+        }}"#
+    );
+    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
+
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
+        .into_iter()
+        .flat_map(f64::to_le_bytes)
+        .collect();
+    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/init_time/c/0"), encode_vlen_utf8(times));
+
+    for (idx, &val) in slice_values.iter().enumerate() {
+        let chunk: Vec<u8> = (0..16)
+            .map(|_| val)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        store.insert_remote(
+            format!("{base}/temperature_2m/c/{idx}/0/0"),
+            Bytes::from(chunk),
+        );
+    }
+}
+
+#[tokio::test]
+async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric_and_string_axes() {
+    let store = WasmByteStore::new();
+
+    // 1. Ascending numeric CF time: [1000, 2000, 3000] -> newest is index 2 (3000s = 1970-01-01T00:50:00).
+    let num_asc = "https://example.test/num-asc.zarr";
+    seed_zarr_v3_numeric_time(&store, num_asc, &[1000, 2000, 3000], &[5.0, 20.0, 35.0]);
+
+    // 2. Descending numeric CF time: [3000, 2000, 1000] -> newest is index 0 (3000s = 1970-01-01T00:50:00).
+    let num_desc = "https://example.test/num-desc.zarr";
+    seed_zarr_v3_numeric_time(&store, num_desc, &[3000, 2000, 1000], &[35.0, 20.0, 5.0]);
+
+    // 3. Ascending ISO-8601/RFC-3339 string time -> newest is index 2.
+    let str_asc = "https://example.test/str-asc.zarr";
+    seed_zarr_v3_string_time(
+        &store,
+        str_asc,
+        &[
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+        ],
+        &[5.0, 20.0, 35.0],
+    );
+
+    // 4. Descending ISO-8601/RFC-3339 string time -> newest is index 0.
+    let str_desc = "https://example.test/str-desc.zarr";
+    seed_zarr_v3_string_time(
+        &store,
+        str_desc,
+        &[
+            "2026-01-03T00:00:00Z",
+            "2026-01-02T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        ],
+        &[35.0, 20.0, 5.0],
+    );
+
+    // 5. Non-monotonic numeric and unsupported string axes must be rejected explicitly.
+    let num_nonmono = "https://example.test/num-nonmono.zarr";
+    seed_zarr_v3_numeric_time(&store, num_nonmono, &[1000, 3000, 2000], &[5.0, 35.0, 20.0]);
+    let str_unsupported = "https://example.test/str-unsupported.zarr";
+    seed_zarr_v3_string_time(
+        &store,
+        str_unsupported,
+        &["alpha", "beta", "gamma"],
+        &[5.0, 20.0, 35.0],
+    );
+
+    let engine = WasmEngine::new(store);
+    let render_opts = |sel: &str| ZarrRenderOptions {
+        variable: "temperature_2m".into(),
+        sel: vec![sel.into()],
+        colormap_name: Some("viridis".into()),
+        rescale: Some([0.0, 40.0]),
+        reproject: Some("nearest".into()),
+        tms: None,
+    };
+
+    // Numeric ascending: latest == index 2, pixel-identical to explicit newest timestamp.
+    let m_num_asc = engine
+        .open_zarr(num_asc, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((m_num_asc.time_steps, m_num_asc.selected_time_idx), (3, 2));
+    let png_num_asc_latest = engine
+        .render_zarr_tile(num_asc, 0, 0, 0, &render_opts("init_time=latest"))
+        .await
+        .unwrap();
+    let png_num_asc_newest = engine
+        .render_zarr_tile(
+            num_asc,
+            0,
+            0,
+            0,
+            &render_opts("init_time=1970-01-01T00:50:00"),
+        )
+        .await
+        .unwrap();
+    let png_num_asc_oldest = engine
+        .render_zarr_tile(
+            num_asc,
+            0,
+            0,
+            0,
+            &render_opts("init_time=1970-01-01T00:16:40"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_num_asc_latest, png_num_asc_newest);
+    assert_ne!(png_num_asc_latest, png_num_asc_oldest);
+
+    // Numeric descending: latest == index 0 (newest!), NOT index 2 (oldest!).
+    let m_num_desc = engine
+        .open_zarr(num_desc, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((m_num_desc.time_steps, m_num_desc.selected_time_idx), (3, 0));
+    let png_num_desc_latest = engine
+        .render_zarr_tile(num_desc, 0, 0, 0, &render_opts("init_time=latest"))
+        .await
+        .unwrap();
+    assert_eq!(png_num_desc_latest, png_num_asc_newest);
+    assert_ne!(png_num_desc_latest, png_num_asc_oldest);
+
+    // String ascending: latest == index 2.
+    let m_str_asc = engine
+        .open_zarr(str_asc, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((m_str_asc.time_steps, m_str_asc.selected_time_idx), (3, 2));
+    let png_str_asc_latest = engine
+        .render_zarr_tile(str_asc, 0, 0, 0, &render_opts("init_time=latest"))
+        .await
+        .unwrap();
+    let png_str_asc_newest = engine
+        .render_zarr_tile(
+            str_asc,
+            0,
+            0,
+            0,
+            &render_opts("init_time=2026-01-03T00:00:00Z"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_str_asc_latest, png_str_asc_newest);
+
+    // String descending: latest == index 0.
+    let m_str_desc = engine
+        .open_zarr(str_desc, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((m_str_desc.time_steps, m_str_desc.selected_time_idx), (3, 0));
+    let png_str_desc_latest = engine
+        .render_zarr_tile(str_desc, 0, 0, 0, &render_opts("init_time=latest"))
+        .await
+        .unwrap();
+    assert_eq!(png_str_desc_latest, png_str_asc_newest);
+
+    // Reject non-monotonic and unsupported string time axes with BAD_REQUEST.
+    let err_nonmono = engine
+        .open_zarr(num_nonmono, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(err_nonmono.code, WasmError::BAD_REQUEST);
+
+    let err_unsup = engine
+        .open_zarr(
+            str_unsupported,
+            "temperature_2m",
+            &["init_time=latest".into()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_unsup.code, WasmError::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immutable_and_within_ttl()
+{
+    let store = WasmByteStore::new();
+    let base = "https://example.test/live-gfs.zarr";
+    let t0 = 1_700_000_000_i64; // 2023-11-14T22:13:20Z
+    let t1 = 1_700_021_600_i64; // 2023-11-15T04:13:20Z
+    let t2 = 1_700_043_200_i64; // 2023-11-15T10:13:20Z
+
+    // Initial store: 2 time steps (t0=5.0, t1=15.0).
+    seed_zarr_v3_numeric_time(&store, base, &[t0, t1], &[5.0, 15.0]);
+
+    let engine = WasmEngine::new(store.clone());
+    let render_latest = ZarrRenderOptions {
+        variable: "temperature_2m".into(),
+        sel: vec!["init_time=latest".into()],
+        colormap_name: Some("viridis".into()),
+        rescale: Some([0.0, 40.0]),
+        reproject: Some("nearest".into()),
+        tms: None,
+    };
+
+    let meta_v1 = engine
+        .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((meta_v1.time_steps, meta_v1.selected_time_idx), (2, 1));
+    let png_v1 = engine
+        .render_zarr_tile(base, 0, 0, 0, &render_latest)
+        .await
+        .unwrap();
+    assert!(png_v1.starts_with(PNG_MAGIC));
+
+    // Repeated open within default freshness TTL must hit cache with zero extra remote bytes.
+    let bytes_after_v1 = engine.cache_stats().remote_bytes_fetched;
+    let meta_v1_cached = engine
+        .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_v1_cached, meta_v1);
+    assert_eq!(
+        engine.cache_stats().remote_bytes_fetched,
+        bytes_after_v1,
+        "repeated latest open within TTL must stay cached"
+    );
+
+    // Immutable selector (no `latest`) also opens and caches cleanly.
+    let imm_sel = vec!["init_time=2023-11-15T04:13:20".to_string()];
+    let meta_imm1 = engine
+        .open_zarr(base, "temperature_2m", &imm_sel)
+        .await
+        .unwrap();
+    assert_eq!((meta_imm1.time_steps, meta_imm1.selected_time_idx), (2, 1));
+
+    // Append a 3rd time step (t2=35.0) at the exact same URL, updating consolidated metadata.
+    seed_zarr_v3_numeric_time(&store, base, &[t0, t1, t2], &[5.0, 15.0, 35.0]);
+
+    // Still within default 60s TTL -> cached open stays fast without revalidating yet.
+    let meta_within_ttl = engine
+        .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!(meta_within_ttl.time_steps, 2);
+
+    // Expire freshness window (TTL = 0) to revalidate `latest` immediately without sleeping.
+    engine.set_zarr_latest_ttl(Duration::ZERO);
+    assert_eq!(engine.zarr_latest_ttl(), Duration::ZERO);
+
+    // Immutable selector MUST remain cached even when latest TTL is zero.
+    let bytes_before_imm = engine.cache_stats().remote_bytes_fetched;
+    let meta_imm2 = engine
+        .open_zarr(base, "temperature_2m", &imm_sel)
+        .await
+        .unwrap();
+    assert_eq!(meta_imm2, meta_imm1);
+    assert_eq!(
+        engine.cache_stats().remote_bytes_fetched,
+        bytes_before_imm,
+        "immutable selector must remain cached regardless of latest TTL"
+    );
+
+    // Same WasmEngine session discovers the appended slice for `init_time=latest`:
+    // BOTH metadata (time_steps=3, selected_time_idx=2) AND rendered PNG pixels update!
+    let meta_v2 = engine
+        .open_zarr(base, "temperature_2m", &["init_time=latest".into()])
+        .await
+        .unwrap();
+    assert_eq!((meta_v2.time_steps, meta_v2.selected_time_idx), (3, 2));
+
+    let png_v2 = engine
+        .render_zarr_tile(base, 0, 0, 0, &render_latest)
+        .await
+        .unwrap();
+    assert!(png_v2.starts_with(PNG_MAGIC));
+    assert_ne!(
+        png_v2, png_v1,
+        "rendered pixels must update to the newly appended latest slice"
+    );
+
+    // Ground-truth pixel parity: `latest` PNG matches explicit t2 slice PNG byte-for-byte.
+    let png_t2_explicit = engine
+        .render_zarr_tile(
+            base,
+            0,
+            0,
+            0,
+            &ZarrRenderOptions {
+                sel: vec!["init_time=2023-11-15T10:13:20".into()],
+                ..render_latest
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_v2, png_t2_explicit);
 }

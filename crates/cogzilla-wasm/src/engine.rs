@@ -7,13 +7,14 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
     CfTimeUnits, CogReader, ColormapName, CoordValues, DatasetReader, InMemoryCatalog, IoError,
     MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
-    SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrError, ZarrOpenOpts, ZarrReader,
-    read_coord_1d_values, wgs84_bbox_to_3857,
+    SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError, ZarrOpenOpts,
+    ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -151,6 +152,299 @@ impl From<ZarrError> for WasmError {
 /// Default decoded-block cache budget for browser sessions (64 MiB).
 const WASM_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default freshness TTL for cached dynamic Zarr selectors (e.g. `init_time=latest`).
+///
+/// Opens and tile renders within this window reuse the cached Zarr reader and metadata with zero
+/// metadata re-fetches; after the TTL elapses, the next `latest` open/render revalidates the
+/// store's consolidated metadata and coordinate arrays so newly appended time slices are
+/// discovered within the same session.
+pub const DEFAULT_ZARR_LATEST_TTL: Duration = Duration::from_secs(60);
+
+/// Target-agnostic monotonic/wall-clock timestamp safe on both native and `wasm32`.
+#[derive(Debug, Clone, Copy)]
+struct FreshnessClock {
+    #[cfg(target_arch = "wasm32")]
+    ms: f64,
+    #[cfg(not(target_arch = "wasm32"))]
+    instant: std::time::Instant,
+}
+
+impl FreshnessClock {
+    fn now() -> Self {
+        Self {
+            #[cfg(target_arch = "wasm32")]
+            ms: js_sys::Date::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            instant: std::time::Instant::now(),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let diff_ms = (js_sys::Date::now() - self.ms).max(0.0);
+            if diff_ms.is_finite() {
+                Duration::from_secs_f64(diff_ms / 1000.0)
+            } else {
+                Duration::ZERO
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.instant.elapsed()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedIsoTimestamp {
+    nanos_utc: i128,
+    has_tz: bool,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days conversion (days since `1970-01-01`).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(val)
+}
+
+/// Parse an ISO-8601 / RFC-3339 date or datetime string into UTC epoch nanoseconds.
+fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
+    let s = raw.trim();
+    if !s.is_ascii() || s.len() < 10 {
+        return Err(format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"));
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return Err(format!("invalid ISO-8601/RFC-3339 date {raw:?}"));
+    }
+    let year = i64::from(
+        parse_ascii_digits(&bytes[0..4])
+            .ok_or_else(|| format!("invalid year in timestamp {raw:?}"))?,
+    );
+    let month = parse_ascii_digits(&bytes[5..7])
+        .ok_or_else(|| format!("invalid month in timestamp {raw:?}"))?;
+    let day = parse_ascii_digits(&bytes[8..10])
+        .ok_or_else(|| format!("invalid day in timestamp {raw:?}"))?;
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return Err(format!("out-of-range calendar date in timestamp {raw:?}"));
+    }
+
+    let mut pos = 10usize;
+    let mut hour = 0u32;
+    let mut minute = 0u32;
+    let mut second = 0u32;
+    let mut nanos_frac = 0u32;
+    let mut offset_secs = 0i64;
+    let mut has_tz = false;
+
+    if pos < bytes.len() {
+        if !matches!(bytes[pos], b'T' | b't' | b' ') {
+            return Err(format!(
+                "invalid date/time separator in timestamp {raw:?}"
+            ));
+        }
+        pos += 1;
+        if bytes.len() < pos + 5 || bytes[pos + 2] != b':' {
+            return Err(format!("invalid HH:MM time in timestamp {raw:?}"));
+        }
+        hour = parse_ascii_digits(&bytes[pos..pos + 2])
+            .ok_or_else(|| format!("invalid hour in timestamp {raw:?}"))?;
+        minute = parse_ascii_digits(&bytes[pos + 3..pos + 5])
+            .ok_or_else(|| format!("invalid minute in timestamp {raw:?}"))?;
+        if hour > 23 || minute > 59 {
+            return Err(format!("out-of-range hour/minute in timestamp {raw:?}"));
+        }
+        pos += 5;
+
+        if pos < bytes.len() && bytes[pos] == b':' {
+            pos += 1;
+            if bytes.len() < pos + 2 {
+                return Err(format!("truncated seconds in timestamp {raw:?}"));
+            }
+            second = parse_ascii_digits(&bytes[pos..pos + 2])
+                .ok_or_else(|| format!("invalid second in timestamp {raw:?}"))?;
+            if second > 59 {
+                return Err(format!("out-of-range second in timestamp {raw:?}"));
+            }
+            pos += 2;
+
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                pos += 1;
+                let frac_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos == frac_start {
+                    return Err(format!("empty fractional seconds in timestamp {raw:?}"));
+                }
+                let mut scale = 100_000_000u32;
+                for &b in &bytes[frac_start..pos.min(frac_start + 9)] {
+                    nanos_frac += u32::from(b - b'0') * scale;
+                    scale /= 10;
+                }
+            }
+        }
+
+        if pos < bytes.len() {
+            match bytes[pos] {
+                b'Z' | b'z' => {
+                    has_tz = true;
+                    pos += 1;
+                }
+                b'+' | b'-' => {
+                    let sign = if bytes[pos] == b'+' { 1i64 } else { -1i64 };
+                    pos += 1;
+                    let remaining = bytes.len() - pos;
+                    let (tz_h, tz_m) = if remaining == 5 && bytes[pos + 2] == b':' {
+                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
+                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
+                        let m = parse_ascii_digits(&bytes[pos + 3..pos + 5])
+                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
+                        pos += 5;
+                        (h, m)
+                    } else if remaining == 4 {
+                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
+                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
+                        let m = parse_ascii_digits(&bytes[pos + 2..pos + 4])
+                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
+                        pos += 4;
+                        (h, m)
+                    } else {
+                        return Err(format!("invalid timezone offset in timestamp {raw:?}"));
+                    };
+                    if tz_h > 23 || tz_m > 59 {
+                        return Err(format!(
+                            "out-of-range timezone offset in timestamp {raw:?}"
+                        ));
+                    }
+                    offset_secs = sign * (i64::from(tz_h) * 3_600 + i64::from(tz_m) * 60);
+                    has_tz = true;
+                }
+                _ => {
+                    return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
+                }
+            }
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
+    }
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400
+        + i64::from(hour) * 3_600
+        + i64::from(minute) * 60
+        + i64::from(second)
+        - offset_secs;
+    let nanos_utc = i128::from(secs) * 1_000_000_000 + i128::from(nanos_frac);
+    Ok(ParsedIsoTimestamp { nanos_utc, has_tz })
+}
+
+/// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
+/// numeric coordinate axis.
+fn resolve_latest_numeric_index(dim: &str, nums: &[f64]) -> Result<usize, WasmError> {
+    if nums.is_empty() {
+        return Err(WasmError::bad_request(format!(
+            "coordinate '{dim}' is empty"
+        )));
+    }
+    if nums.iter().any(|v| !v.is_finite()) {
+        return Err(WasmError::bad_request(format!(
+            "coordinate '{dim}' contains non-finite values; cannot resolve 'latest'"
+        )));
+    }
+    if nums.len() == 1 {
+        return Ok(0);
+    }
+    if nums.windows(2).all(|w| w[0] < w[1]) {
+        return Ok(nums.len() - 1);
+    }
+    if nums.windows(2).all(|w| w[0] > w[1]) {
+        return Ok(0);
+    }
+    Err(WasmError::bad_request(format!(
+        "coordinate '{dim}' is not strictly monotonic; cannot resolve 'latest' unambiguously"
+    )))
+}
+
+/// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
+/// ISO-8601 / RFC-3339 string coordinate axis.
+fn resolve_latest_string_index(dim: &str, strs: &[String]) -> Result<usize, WasmError> {
+    if strs.is_empty() {
+        return Err(WasmError::bad_request(format!(
+            "coordinate '{dim}' is empty"
+        )));
+    }
+    let parsed: Vec<ParsedIsoTimestamp> = strs
+        .iter()
+        .map(|s| {
+            parse_iso8601_timestamp(s).map_err(|detail| {
+                WasmError::bad_request(format!(
+                    "coordinate '{dim}' has unsupported string time coordinate ({detail}); cannot resolve 'latest'"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let first_has_tz = parsed[0].has_tz;
+    if parsed.iter().any(|p| p.has_tz != first_has_tz) {
+        return Err(WasmError::bad_request(format!(
+            "coordinate '{dim}' mixes timezone-aware and naive timestamps; cannot resolve 'latest' unambiguously"
+        )));
+    }
+    if parsed.len() == 1 {
+        return Ok(0);
+    }
+    if parsed.windows(2).all(|w| w[0].nanos_utc < w[1].nanos_utc) {
+        return Ok(parsed.len() - 1);
+    }
+    if parsed.windows(2).all(|w| w[0].nanos_utc > w[1].nanos_utc) {
+        return Ok(0);
+    }
+    Err(WasmError::bad_request(format!(
+        "coordinate '{dim}' is not strictly monotonic; cannot resolve 'latest' unambiguously"
+    )))
+}
+
 #[cfg(target_arch = "wasm32")]
 type EngineLock<T> = std::cell::RefCell<T>;
 #[cfg(not(target_arch = "wasm32"))]
@@ -159,9 +453,12 @@ type EngineLock<T> = std::sync::RwLock<T>;
 struct CachedZarr {
     reader: Arc<ZarrReader<WasmByteStore>>,
     meta: ZarrMetadata,
+    /// `(dim, coord_len, resolved_value)` tuples for dynamic (`latest`) selectors, used to
+    /// skip `zarr_caches` invalidation when revalidation confirms the store has not advanced.
+    resolved_fingerprint: Vec<(String, usize, String)>,
+    fetched_at: FreshnessClock,
 }
 
-#[derive(Default)]
 struct EngineTables {
     /// Generation-versioned aliases for `local://` drag-and-drop COGs so re-dropping a file
     /// with the same name cleanly invalidates `TilerContext`'s internal `cog_cache` & block cache.
@@ -169,6 +466,19 @@ struct EngineTables {
     local_generations: HashMap<String, u64>,
     opened_cogs: HashSet<String>,
     opened_zarr: HashMap<(String, String, String), Arc<CachedZarr>>,
+    zarr_latest_ttl: Duration,
+}
+
+impl Default for EngineTables {
+    fn default() -> Self {
+        Self {
+            local_aliases: HashMap::new(),
+            local_generations: HashMap::new(),
+            opened_cogs: HashSet::new(),
+            opened_zarr: HashMap::new(),
+            zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
+        }
+    }
 }
 
 /// Core tile rendering engine shared by the `wasm32` `#[wasm_bindgen]` entrypoints and native
@@ -198,6 +508,30 @@ impl WasmEngine {
             tables,
             tiles_rendered: AtomicU64::new(0),
         }
+    }
+
+    /// Builder-style helper to configure the freshness TTL for dynamic Zarr selectors such as
+    /// `init_time=latest` (defaults to [`DEFAULT_ZARR_LATEST_TTL`]).
+    ///
+    /// Setting `Duration::ZERO` revalidates `latest` selectors on every open/render call while
+    /// keeping immutable (non-`latest`) selectors cached.
+    pub fn with_zarr_latest_ttl(self, ttl: Duration) -> Self {
+        self.set_zarr_latest_ttl(ttl);
+        self
+    }
+
+    /// Update the freshness TTL for cached dynamic Zarr selectors (e.g. `init_time=latest`).
+    ///
+    /// Immutable selectors (without `latest`) remain cached regardless of this setting.
+    pub fn set_zarr_latest_ttl(&self, ttl: Duration) {
+        self.with_tables_mut(|t| {
+            t.zarr_latest_ttl = ttl;
+        });
+    }
+
+    /// Return the configured freshness TTL for cached dynamic Zarr selectors.
+    pub fn zarr_latest_ttl(&self) -> Duration {
+        self.with_tables(|t| t.zarr_latest_ttl)
     }
 
     fn with_tables<R>(&self, f: impl FnOnce(&EngineTables) -> R) -> R {
@@ -418,21 +752,38 @@ impl WasmEngine {
         let var_trimmed = variable.trim().to_string();
         let sel_key = sel.join("&");
         let cache_key = (base_url.clone(), var_trimmed.clone(), sel_key);
+        let parsed_sel = split_zarr_sel_shorthands(sel);
+        let is_dynamic = !parsed_sel.latest_dims.is_empty();
 
-        if let Some(existing) = self.with_tables(|t| t.opened_zarr.get(&cache_key).cloned()) {
-            return Ok(existing);
+        let (existing, latest_ttl) = self.with_tables(|t| {
+            (t.opened_zarr.get(&cache_key).cloned(), t.zarr_latest_ttl)
+        });
+        if let Some(ref entry) = existing
+            && (!is_dynamic || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
+        {
+            return Ok(Arc::clone(entry));
         }
 
         let var_opt = (!var_trimmed.is_empty()).then_some(var_trimmed.as_str());
-        let parsed_sel = split_zarr_sel_shorthands(sel);
         let mut resolved_sel = parsed_sel.explicit_sel;
+        let mut resolved_fingerprint = Vec::new();
 
         if !parsed_sel.latest_dims.is_empty() || !parsed_sel.first_dims.is_empty() {
             // Expand WASM `dim=latest` / `dim=first` shorthands to coordinate values and
             // delegate all selector parsing and dimension pinning to `ZarrOpenOpts`.
+            //
+            // For dynamic (`latest`) selectors, probe through a fresh temporary `ZarrCaches` so
+            // updated consolidated metadata (`zarr.json`/`.zmetadata`) and coordinate chunks at
+            // the same URL are never masked by stale entries in `self.ctx.zarr_caches` (#1150).
+            let probe_caches = if is_dynamic {
+                Some(Arc::new(ZarrCaches::with_budgets(4 * 1024 * 1024, 1024 * 1024)))
+            } else {
+                None
+            };
+            let caches_ref = probe_caches.as_ref().unwrap_or(&self.ctx.zarr_caches);
             let base_reader = ZarrReader::open(
                 &self.ctx.store,
-                &self.ctx.zarr_caches,
+                caches_ref,
                 None,
                 Some(Arc::clone(&self.ctx.stats)),
                 &base_url,
@@ -475,31 +826,66 @@ impl WasmEngine {
                         format!("failed to read coordinate values for dimension '{dim}': {e}"),
                     )
                 })?;
-                let val_str = match &vals {
+                let (val_str, coord_len) = match &vals {
                     CoordValues::Numeric(nums) => {
-                        let v = if is_latest { nums.last() } else { nums.first() }
-                            .copied()
-                            .ok_or_else(|| {
-                                WasmError::bad_request(format!("coordinate '{dim}' is empty"))
-                            })?;
-                        match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
+                        let idx = if is_latest {
+                            resolve_latest_numeric_index(dim, nums)?
+                        } else if nums.is_empty() {
+                            return Err(WasmError::bad_request(format!(
+                                "coordinate '{dim}' is empty"
+                            )));
+                        } else {
+                            0
+                        };
+                        let v = nums[idx];
+                        let formatted = match CfTimeUnits::from_meta(coord_meta).map_err(|e| {
                             WasmError::bad_request(format!(
                                 "invalid CF time units for coordinate '{dim}': {e}"
                             ))
                         })? {
                             Some(cf) => cf.decode_to_iso(v),
                             None => format!("{v}"),
-                        }
+                        };
+                        (formatted, nums.len())
                     }
                     CoordValues::String(strs) => {
-                        if is_latest { strs.last() } else { strs.first() }
-                            .cloned()
-                            .ok_or_else(|| {
-                                WasmError::bad_request(format!("coordinate '{dim}' is empty"))
-                            })?
+                        let idx = if is_latest {
+                            resolve_latest_string_index(dim, strs)?
+                        } else if strs.is_empty() {
+                            return Err(WasmError::bad_request(format!(
+                                "coordinate '{dim}' is empty"
+                            )));
+                        } else {
+                            0
+                        };
+                        (strs[idx].clone(), strs.len())
                     }
                 };
+                if is_latest {
+                    resolved_fingerprint.push((dim.to_string(), coord_len, val_str.clone()));
+                }
                 resolved_sel.push(format!("{dim}={val_str}"));
+            }
+        }
+
+        if is_dynamic {
+            if let Some(ref prev) = existing
+                && prev.resolved_fingerprint == resolved_fingerprint
+            {
+                #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+                let refreshed = Arc::new(CachedZarr {
+                    reader: Arc::clone(&prev.reader),
+                    meta: prev.meta.clone(),
+                    resolved_fingerprint,
+                    fetched_at: FreshnessClock::now(),
+                });
+                self.with_tables_mut(|t| {
+                    t.opened_zarr.insert(cache_key, Arc::clone(&refreshed));
+                });
+                return Ok(refreshed);
+            }
+            if existing.is_some() || !self.ctx.zarr_caches.hierarchies.is_empty() {
+                self.ctx.zarr_caches.clear();
             }
         }
 
@@ -556,7 +942,12 @@ impl WasmEngine {
             selected_time_idx,
         };
         #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-        let cached = Arc::new(CachedZarr { reader, meta });
+        let cached = Arc::new(CachedZarr {
+            reader,
+            meta,
+            resolved_fingerprint,
+            fetched_at: FreshnessClock::now(),
+        });
         self.with_tables_mut(|t| {
             t.opened_zarr.insert(cache_key, Arc::clone(&cached));
         });
@@ -620,6 +1011,7 @@ impl WasmEngine {
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
+        self.ctx.zarr_caches.clear();
         self.with_tables_mut(|t| {
             t.local_aliases.clear();
             t.opened_cogs.clear();
@@ -651,5 +1043,131 @@ impl WasmEngine {
             remote_bytes_fetched: store_tel.remote_bytes_fetched,
             tiles_rendered: self.tiles_rendered.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_iso8601_and_rfc3339_timestamps_accurately() {
+        let utc = parse_iso8601_timestamp("2026-01-01T00:00:00Z").unwrap();
+        let plus5 = parse_iso8601_timestamp("2026-01-01T05:00:00+05:00").unwrap();
+        let minus5 = parse_iso8601_timestamp("2025-12-31T19:00:00-05:00").unwrap();
+        let compact_tz = parse_iso8601_timestamp("2026-01-01T05:00:00+0500").unwrap();
+        assert_eq!(utc.nanos_utc, plus5.nanos_utc);
+        assert_eq!(utc.nanos_utc, minus5.nanos_utc);
+        assert_eq!(utc.nanos_utc, compact_tz.nanos_utc);
+        assert!(utc.has_tz);
+
+        let frac_hi = parse_iso8601_timestamp("2026-01-01T00:00:00.5Z").unwrap();
+        let frac_lo = parse_iso8601_timestamp("2026-01-01T00:00:00.25Z").unwrap();
+        assert!(frac_hi.nanos_utc > frac_lo.nanos_utc);
+
+        let date_only = parse_iso8601_timestamp("2024-02-29").unwrap();
+        let space_sep = parse_iso8601_timestamp("2024-02-29 00:00:00").unwrap();
+        assert_eq!(date_only.nanos_utc, space_sep.nanos_utc);
+        assert!(!date_only.has_tz);
+
+        assert!(parse_iso8601_timestamp("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_iso8601_timestamp("2026-13-01").is_err());
+        assert!(parse_iso8601_timestamp("not-a-timestamp").is_err());
+        assert!(parse_iso8601_timestamp("2026-01-01T00:00:00Zextra").is_err());
+    }
+
+    #[test]
+    fn latest_numeric_handles_ascending_descending_and_rejects_ambiguous() {
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[1000.0, 2000.0, 3000.0]).unwrap(),
+            2
+        );
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[3000.0, 2000.0, 1000.0]).unwrap(),
+            0
+        );
+        assert_eq!(resolve_latest_numeric_index("init_time", &[42.0]).unwrap(), 0);
+
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[]).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[1000.0, 3000.0, 2000.0])
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[1000.0, 2000.0, 2000.0])
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+        assert_eq!(
+            resolve_latest_numeric_index("init_time", &[1000.0, f64::NAN])
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
+        let asc = vec![
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-02T00:00:00Z".to_string(),
+            "2026-01-03T00:00:00Z".to_string(),
+        ];
+        assert_eq!(resolve_latest_string_index("init_time", &asc).unwrap(), 2);
+
+        let desc: Vec<String> = asc.iter().rev().cloned().collect();
+        assert_eq!(resolve_latest_string_index("init_time", &desc).unwrap(), 0);
+
+        // Chronological order disagrees with lexicographic string order due to timezone offset.
+        let tz_asc = vec![
+            "2026-01-01T05:00:00+05:00".to_string(),
+            "2026-01-01T01:00:00Z".to_string(),
+        ];
+        assert_eq!(resolve_latest_string_index("init_time", &tz_asc).unwrap(), 1);
+        let tz_desc: Vec<String> = tz_asc.iter().rev().cloned().collect();
+        assert_eq!(resolve_latest_string_index("init_time", &tz_desc).unwrap(), 0);
+
+        // Reject non-monotonic, duplicate instant, mixed tz/naive, and unsupported strings.
+        let non_mono = vec![
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-03T00:00:00Z".to_string(),
+            "2026-01-02T00:00:00Z".to_string(),
+        ];
+        assert_eq!(
+            resolve_latest_string_index("init_time", &non_mono).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
+
+        let dup_instant = vec![
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-01T02:00:00+02:00".to_string(),
+        ];
+        assert_eq!(
+            resolve_latest_string_index("init_time", &dup_instant)
+                .unwrap_err()
+                .code,
+            WasmError::BAD_REQUEST
+        );
+
+        let mixed_tz = vec![
+            "2026-01-01T00:00:00Z".to_string(),
+            "2026-01-02T00:00:00".to_string(),
+        ];
+        assert_eq!(
+            resolve_latest_string_index("init_time", &mixed_tz).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
+
+        let non_iso = vec!["run_a".to_string(), "run_b".to_string()];
+        assert_eq!(
+            resolve_latest_string_index("init_time", &non_iso).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
     }
 }
