@@ -399,13 +399,13 @@ pub fn mercator_bbox_to_wgs84(buf_bbox: [f64; 4]) -> [f64; 4] {
     [lo0.min(lo1), la0.min(la1), lo0.max(lo1), la0.max(la1)]
 }
 
-/// Parse 2..=4 temporal window specifications into [`crate::mosaic::bitemporal::TemporalWindow`].
+/// Parse 2..=4 temporal window specifications into [`crate::plan::TemporalWindow`].
 pub fn parse_temporal_windows_native(
     has_percentile_rescale: bool,
     has_expr: bool,
     windows: Vec<(String, Option<cogzilla_kernel::pixel_selection::Selection>)>,
     default_selection: cogzilla_kernel::pixel_selection::Selection,
-) -> Result<Vec<crate::mosaic::bitemporal::TemporalWindow>, TilerError> {
+) -> Result<Vec<crate::plan::TemporalWindow>, TilerError> {
     if has_percentile_rescale {
         return Err(TilerError::BadRequest(
             "rescale=auto / percentile rescale is not supported on dual-window mosaic differencing; supply numeric min,max".into(),
@@ -419,7 +419,7 @@ pub fn parse_temporal_windows_native(
     windows
         .into_iter()
         .map(|(dt, sel)| {
-            Ok(crate::mosaic::bitemporal::TemporalWindow {
+            Ok(crate::plan::TemporalWindow {
                 range: cogzilla_catalog::catalog::DatetimeRange::parse(&dt)
                     .map_err(TilerError::BadRequest)?,
                 selection: sel.unwrap_or(default_selection),

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::band_stats::compute_f32_band_stats_with_gpu;
 use crate::buffer::{BandMeta, RasterMask, RasterPlanes};
-use crate::cog::EngineStats;
+use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
 use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};

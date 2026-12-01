@@ -16,7 +16,7 @@ use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
 use serde_json::{Value, json};
 
 use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
-use crate::cog::EngineStats;
+use crate::engine_stats::EngineStats;
 use crate::gpu::{BboxCoordSource, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;

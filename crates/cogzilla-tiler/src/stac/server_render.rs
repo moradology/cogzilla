@@ -4,7 +4,6 @@ use cogzilla_proj::CrsModel;
 use serde_json::{Value, json};
 
 use crate::error::TilerError;
-use crate::plan::RenderStyle;
 use crate::stac::item::{AssetFormat, StacItem};
 use crate::stac::server_helpers::{normalize_http_origin, reproject_wgs84_bounds};
 
@@ -65,19 +64,7 @@ pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
 }
 
 /// Select the primary grid asset index for pansharpen or default asset 0.
-pub fn target_grid_asset_index(asset_count: usize, style: &RenderStyle) -> usize {
-    if let RenderStyle::Pansharpen {
-        bands_1based,
-        band_count,
-        ..
-    } = style
-        && asset_count > 1
-    {
-        let last_idx = usize::from(*band_count).saturating_sub(1).min(4);
-        return usize::from(bands_1based[last_idx].saturating_sub(1)).min(asset_count - 1);
-    }
-    0
-}
+pub use crate::bbox::mixed_grid::target_grid_asset_index;
 
 /// Resolve the evaluation CRS, bbox, and dimensions for multi-epoch GET statistics.
 pub fn select_multi_epoch_stats_grid(

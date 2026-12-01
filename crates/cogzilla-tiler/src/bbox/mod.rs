@@ -3,17 +3,17 @@
 mod coord_map;
 pub(crate) mod core;
 mod cpu_render;
-mod exact_f64;
 mod geom;
 mod gpu_dispatch;
 pub(crate) mod grid;
+pub(crate) mod mixed_grid;
 mod render;
 pub(crate) mod resolved_grid;
 mod sampler;
 
 pub use self::coord_map::BboxCoordMap;
-pub use self::exact_f64::render_exact_f64_array_with_ortho;
 pub use self::geom::select_ifd_for_bbox;
+pub use crate::exact_f64::render_exact_f64_array_with_ortho;
 pub use self::grid::{
     affines_match, cogs_share_base_grid, geo_keys_match, validate_multi_cog_grid,
 };
@@ -628,7 +628,7 @@ async fn render_bbox_style_impl_with_ortho_and_path<S: CogBlockStore>(
 ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
     if cogs.len() > 1 && !self::grid::cogs_share_base_grid(cogs) {
         let bytes = Box::pin(
-            crate::stac::multi_asset::render_mixed_grid_bbox_with_ortho(
+            self::mixed_grid::render_mixed_grid_bbox_with_ortho(
                 engine,
                 cogs,
                 bbox,

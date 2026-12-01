@@ -716,6 +716,92 @@ pub fn native_bbox_dims_in_crs(
     }
 }
 
+/// Pad a degenerate (point or axis-aligned line) WGS84 bbox slightly so zonal grids have non-zero area.
+pub fn pad_degenerate_wgs84_bbox(wgs_b: &mut [f64; 4]) {
+    if wgs_b[2] <= wgs_b[0] {
+        wgs_b[0] -= 1e-4;
+        wgs_b[2] += 1e-4;
+    }
+    if wgs_b[3] <= wgs_b[1] {
+        wgs_b[1] -= 1e-4;
+        wgs_b[3] += 1e-4;
+    }
+}
+
+/// Transform a destination CRS coordinate `(x, y)` into `src_crs`, wrapping longitude into `lon_domain`.
+pub(crate) fn dst_to_src_crs(
+    dst_crs: &CrsModel,
+    src_crs: &CrsModel,
+    lon_domain: cogzilla_proj::LonDomain,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    let (sx, sy) = match dst_crs {
+        CrsModel::Epsg3857 => src_crs.from_3857(x, y),
+        CrsModel::Geographic => {
+            let lon = if x > 180.0 {
+                x - 360.0
+            } else if x < -180.0 {
+                x + 360.0
+            } else {
+                x
+            };
+            src_crs.from_lonlat_deg(lon, y)
+        }
+        other => {
+            let (lon, lat) = other.to_lonlat_deg(x, y);
+            if lon.is_finite() && lat.is_finite() {
+                src_crs.from_lonlat_deg(lon, lat)
+            } else {
+                (f64::NAN, f64::NAN)
+            }
+        }
+    };
+    (lon_domain.wrap_lon_into_domain(sx), sy)
+}
+
+/// Project a destination CRS coordinate `(x_coord, y_coord)` to continuous IFD pixel coordinates `(u, v)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn project_dst_to_ifd_uv(
+    dst_crs: &CrsModel,
+    src_crs: &CrsModel,
+    lon_domain: cogzilla_proj::LonDomain,
+    crs_to_pixel: &cogzilla_raster::Affine2D,
+    gcp_poly: Option<&cogzilla_tiff::GcpPoly>,
+    rpc_ctx: Option<&crate::ortho::ResolvedCogRpc>,
+    dem: Option<&crate::ortho::PrefetchedDem>,
+    rpc_scale_x: f64,
+    rpc_scale_y: f64,
+    x_coord: f64,
+    y_coord: f64,
+) -> (f64, f64) {
+    use cogzilla_proj::ElevationSampler;
+
+    if let Some(resolved) = rpc_ctx {
+        let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(dst_crs, x_coord, y_coord);
+        if !lon.is_finite() || !lat.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let elev = match dem {
+            Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
+            None => resolved.base_height,
+        };
+        return resolved
+            .model
+            .forward_to_ifd_uv(lon, lat, elev, rpc_scale_x, rpc_scale_y);
+    }
+    let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, x_coord, y_coord);
+    if sx.is_finite() && sy.is_finite() {
+        let (col, row) = match gcp_poly {
+            Some(poly) => cogzilla_proj::gcp_crs_to_pixel(poly, sx, sy),
+            None => crs_to_pixel.forward(sx, sy),
+        };
+        (col - 0.5, row - 0.5)
+    } else {
+        (f64::NAN, f64::NAN)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

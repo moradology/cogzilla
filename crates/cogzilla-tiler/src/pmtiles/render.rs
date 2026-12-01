@@ -23,7 +23,8 @@ use super::{
     PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
 };
-use crate::cog::{BandRequest, EngineStats};
+use crate::cog::BandRequest;
+use crate::engine_stats::EngineStats;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;

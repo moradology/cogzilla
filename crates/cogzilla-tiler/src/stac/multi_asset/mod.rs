@@ -1,14 +1,10 @@
 //! Format-polymorphic multi-asset co-registration and rendering (mixed-resolution COG+COG,
 //! Zarr+Zarr, and mixed COG+Zarr).
 
-mod dem;
-mod encode;
-mod pansharpen;
 mod render;
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -17,28 +13,21 @@ use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
 use crate::bbox::core::render_same_grid_bbox_with_ortho;
+pub(crate) use crate::bbox::mixed_grid::{
+    apply_bool_mask_nan, collect_needed_bands, crop_2d_f32, le_bytes_to_f32_vec, pad_bbox_for_halo,
+    slot_band_at,
+};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TilerContext, block_in_place_if_multithread};
-use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
-use crate::plan::{BandSelection, ReadOpts};
+use crate::plan::{BandSelection, ReadOpts, RenderStyle};
 use crate::stac::assets::StacRasterAsset;
 use crate::stac::item::EpochFootprintMode;
 
-pub use self::render::{
-    render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
-    render_multi_asset_bbox_with_ortho,
-};
-
-pub(crate) fn le_bytes_to_f32_vec(raw: &[u8], expected: usize) -> Vec<f32> {
-    let mut vals = vec![f32::NAN; expected];
-    for (dst, chunk) in vals.iter_mut().zip(raw.chunks_exact(4)) {
-        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
-    vals
-}
+pub use crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho;
+pub use self::render::{render_mixed_raster_bbox_with_ortho, render_multi_asset_bbox_with_ortho};
 
 pub(crate) fn f32_planes_to_raster_buffer(
     geobox: GeoBox,
@@ -68,81 +57,6 @@ pub(crate) fn f32_planes_to_raster_buffer(
             RasterMask::AlphaU8(alpha)
         },
         band_meta,
-    }
-}
-
-#[inline]
-pub(super) fn slot_band_at(asset_bands: Option<&[u16]>, b1: u16) -> u16 {
-    asset_bands
-        .and_then(|ab| ab.get((b1 - 1) as usize).copied())
-        .unwrap_or(1)
-}
-
-#[inline]
-pub(super) fn pad_bbox_for_halo(
-    bbox: [f64; 4],
-    w: usize,
-    h: usize,
-    halo: usize,
-) -> ([f64; 4], usize, usize) {
-    let step_x = (bbox[2] - bbox[0]) / (w.max(1) as f64);
-    let step_y = (bbox[3] - bbox[1]) / (h.max(1) as f64);
-    let pad = [
-        bbox[0] - (halo as f64) * step_x,
-        bbox[1] - (halo as f64) * step_y,
-        bbox[2] + (halo as f64) * step_x,
-        bbox[3] + (halo as f64) * step_y,
-    ];
-    (pad, w + 2 * halo, h + 2 * halo)
-}
-
-#[inline]
-pub(super) fn apply_bool_mask_nan(plane: &mut [f32], keep: &[bool]) {
-    for (px, &ok) in plane.iter_mut().zip(keep.iter()) {
-        if !ok {
-            *px = f32::NAN;
-        }
-    }
-}
-
-#[inline]
-pub(super) fn crop_2d_f32(
-    src: &[f32],
-    src_w: usize,
-    margin: usize,
-    dst_w: usize,
-    dst_h: usize,
-) -> Vec<f32> {
-    let mut out = Vec::with_capacity(dst_w * dst_h);
-    for r in 0..dst_h {
-        let off = (r + margin) * src_w + margin;
-        out.extend_from_slice(&src[off..off + dst_w]);
-    }
-    out
-}
-
-#[inline]
-pub(super) fn inv3(rmin: [f32; 3], rmax: [f32; 3]) -> [f32; 3] {
-    [
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[0], rmax[0]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[1], rmax[1]),
-        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[2], rmax[2]),
-    ]
-}
-
-#[inline]
-pub(super) fn wrap_raw_or_npy(
-    raw: Bytes,
-    nb: usize,
-    w: usize,
-    h: usize,
-    format: OutputFormat,
-    return_mask: bool,
-) -> Bytes {
-    if format == OutputFormat::Npy {
-        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, h as u32, w as u32, return_mask)
-    } else {
-        raw
     }
 }
 
@@ -558,62 +472,4 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::zarr::ZarrByte
     };
 
     Ok(f32_planes_to_raster_buffer(geobox.clone(), out_planes, band_meta))
-}
-
-pub(super) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Vec<u16>, TilerError> {
-    let mut needed: Vec<u16> = Vec::new();
-    let mut push_slice = |slice: &[u16]| -> Result<(), TilerError> {
-        for &b in slice {
-            if b == 0 || b > max_b {
-                return Err(TilerError::BadRequest(format!(
-                    "band {b} out of range (dataset has {max_b} assets)"
-                )));
-            }
-            if !needed.contains(&b) {
-                needed.push(b);
-            }
-        }
-        Ok(())
-    };
-    match bands {
-        RenderStyle::Terrain { math: Some(prog), .. }
-        | RenderStyle::Dem { math: Some(prog), .. }
-        | RenderStyle::ExprVm { prog, .. } => push_slice(&prog.used_bands)?,
-        RenderStyle::SingleBand { band_1based, .. }
-        | RenderStyle::Complex { band_1based, .. }
-        | RenderStyle::Terrain { band_1based, .. }
-        | RenderStyle::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
-        RenderStyle::ComplexCoherence { bands_1based, .. }
-        | RenderStyle::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
-        RenderStyle::Spectral { expr, bands_1based, .. } => {
-            push_slice(&bands_1based[..expr.required_bands()])?;
-        }
-        RenderStyle::Rgb { bands_1based, .. } | RenderStyle::LuptonRgb { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::ExprRgb { progs, .. } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::ExprMulti { progs } => {
-            for p in progs {
-                push_slice(&p.used_bands)?;
-            }
-        }
-        RenderStyle::MultiBand { bands_1based } | RenderStyle::Speckle { bands_1based, .. } => {
-            push_slice(bands_1based)?;
-        }
-        RenderStyle::Pansharpen { bands_1based, band_count, .. } => {
-            push_slice(&bands_1based[..usize::from(*band_count)])?;
-        }
-        RenderStyle::Vector { band_1based, math, .. } => {
-            if let Some(prog) = math {
-                push_slice(&prog.used_bands)?;
-            } else {
-                push_slice(&[*band_1based])?;
-            }
-        }
-    }
-    Ok(needed)
 }

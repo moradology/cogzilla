@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_catalog::catalog::{DatetimeRange, SceneCatalog, wgs84_bbox_to_3857};
+use cogzilla_catalog::catalog::{SceneCatalog, wgs84_bbox_to_3857};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
@@ -27,12 +27,7 @@ use crate::stac::item::{
 use crate::stac::multi_asset::eval_expr_on_planes;
 use crate::stac::server_helpers::{aspect_preserving_dims, expression_parts, resolve_query_dims};
 
-/// Per-window parsed temporal range and pixel selection method.
-#[derive(Debug, Clone)]
-pub struct TemporalWindow {
-    pub range: DatetimeRange,
-    pub selection: Selection,
-}
+pub use crate::plan::TemporalWindow;
 
 /// Result of compositing 2..=4 temporal windows and evaluating a cross-window expression.
 #[derive(Debug)]
@@ -390,7 +385,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
             Vec::new(),
         ));
     }
-    crate::pgstac_ops::pad_degenerate_wgs84_bbox(&mut bbox);
+    crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
     let window_urls = query_catalog_windows(catalog, windows, bbox_3857, None).await?;
     let (def_w, def_h) = aspect_preserving_dims(bbox, max_size);
@@ -410,7 +405,7 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         apply_unscale_for_cog,
     )
     .await?;
-    let stats = crate::pgstac_ops::compute_temporal_feature_stats(
+    let stats = compute_temporal_feature_stats(
         &comp.selected,
         &comp.expr_descs,
         out_w,
@@ -477,6 +472,38 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     Ok((Value::Object(map), comp.used_assets))
 }
 
+/// Compute exact zonal polygon statistics over a temporal composite [`Selected`] buffer.
+pub fn compute_temporal_feature_stats(
+    selected: &Selected,
+    expr_descs: &[String],
+    out_w: u32,
+    out_h: u32,
+    wgs_b: [f64; 4],
+    mask: &PolygonMask,
+    stats_opts: &StatsOptions,
+) -> Value {
+    let n_px = (out_w as usize).saturating_mul(out_h as usize);
+    let keys: Vec<String> = (0..selected.bands).map(|b| format!("b{}", b + 1)).collect();
+    let plane_refs: Vec<(&str, &str, &[f32])> = (0..selected.bands)
+        .map(|b| {
+            let desc = expr_descs
+                .get(b)
+                .map(String::as_str)
+                .unwrap_or(keys[b].as_str());
+            (keys[b].as_str(), desc, &selected.values[b * n_px..(b + 1) * n_px])
+        })
+        .collect();
+    cogzilla_zonal::compute_exact_grid_polygon_stats_in_crs(
+        &plane_refs,
+        wgs_b,
+        &CrsModel::Geographic,
+        out_w as usize,
+        out_h as usize,
+        mask,
+        stats_opts,
+    )
+}
+
 /// Encode raw f32 / NPY output bytes from a temporal [`Selected`] composite.
 pub fn encode_temporal_raw_f32_or_npy(
     selected: &Selected,
@@ -485,7 +512,7 @@ pub fn encode_temporal_raw_f32_or_npy(
     is_npy: bool,
     return_mask: bool,
 ) -> bytes::Bytes {
-    crate::pgstac_ops::encode_raw_f32_or_npy(
+    crate::encode::encode_raw_f32_or_npy(
         &selected.values,
         selected.bands,
         out_w,

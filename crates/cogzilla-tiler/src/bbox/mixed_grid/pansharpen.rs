@@ -173,7 +173,7 @@ fn write_pan_rgb_chunk(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn render_pansharpen_strips<S: CogBlockStore>(
+pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     asset_bands: Option<&[u16]>,

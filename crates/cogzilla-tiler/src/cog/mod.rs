@@ -6,19 +6,15 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
-
 use bytes::Bytes;
-use cogzilla_io::{OpenedCog, RawBlockCache, SingleflightBlockCache};
 use cogzilla_kernel::{
     ColormapName, ComplexMode, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
-use cogzilla_proj::{CoordPlan, CrsModel, TileCoord};
+use cogzilla_proj::{CoordPlan, TileCoord};
 
-use crate::block_store::CogBlockStore;
-use cogzilla_io::SyncMap;
+pub use crate::context::{CatalogCaches, TilerContext};
+pub use crate::engine_stats::EngineStats;
 
 #[derive(Debug, Clone)]
 pub enum BandRequest {
@@ -266,81 +262,6 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-#[derive(Debug, Default)]
-pub struct EngineStats {
-    pub tiles_served: AtomicU64,
-    pub empty_short_circuits: AtomicU64,
-    pub passthrough_hits: AtomicU64,
-    pub http_304_not_modified: AtomicU64,
-    pub gpu_dispatches: AtomicU64,
-}
-
-/// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
-pub struct CatalogCaches {
-    pub stac_cache: SyncMap<String, Arc<crate::stac::StacItem>>,
-    pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub geoparquet_cache: SyncMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
-}
-
-impl std::fmt::Debug for CatalogCaches {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("CatalogCaches");
-        s.field("stac_len", &self.stac_cache.len())
-            .field("mosaicjson_len", &self.mosaicjson_cache.len());
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        s.field("geoparquet_len", &self.geoparquet_cache.len());
-        s.finish_non_exhaustive()
-    }
-}
-
-impl Default for CatalogCaches {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CatalogCaches {
-    pub fn new() -> Self {
-        Self {
-            stac_cache: SyncMap::new(),
-            mosaicjson_cache: SyncMap::new(),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            geoparquet_cache: SyncMap::new(),
-        }
-    }
-}
-
-/// Shared execution context for `cogzilla-tiler` readers (`CogReader<S>`, `MultiCogReader<S>`,
-/// `ZarrReader<S>`, `StacReader<S>`, and `MosaicReader<S, C>`).
-pub struct TilerContext<S: CogBlockStore> {
-    pub store: S,
-    pub block_cache: Arc<SingleflightBlockCache>,
-    pub raw_block_cache: Arc<RawBlockCache>,
-    cog_cache: SyncMap<String, Arc<OpenedCog>>,
-    crs_cache: SyncMap<u64, Arc<CrsModel>>,
-    next_cog_id: AtomicU64,
-    pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
-    pub zarr_caches: Arc<crate::zarr::ZarrCaches>,
-    pub pmtiles: Arc<crate::pmtiles::PmTilesState>,
-    pub stats: Arc<EngineStats>,
-    pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
-    pub catalog_caches: Arc<CatalogCaches>,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    cpu_render_sem: Arc<tokio::sync::Semaphore>,
-}
-
-impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TilerContext")
-            .field("opened_cogs", &self.cog_cache.len())
-            .field("cached_crs", &self.crs_cache.len())
-            .field("has_gpu", &self.gpu.is_some())
-            .field("stats", &self.stats)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
 /// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
 /// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
@@ -398,43 +319,6 @@ pub async fn run_cpu_render_with_semaphore<R>(
     }
     let _permit = sem.acquire().await.ok();
     block_in_place_if_multithread(true, f)
-}
-
-impl<S: CogBlockStore> TilerContext<S> {
-    /// Configure the maximum number of concurrent heavy CPU tile renders for this context.
-    /// Clamped to at least 1 permit.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub fn with_cpu_render_permits(mut self, permits: usize) -> Self {
-        self.cpu_render_sem = Arc::new(tokio::sync::Semaphore::new(permits.max(1)));
-        self
-    }
-
-    /// Access this context's CPU tile render concurrency semaphore.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    pub fn cpu_render_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
-        &self.cpu_render_sem
-    }
-
-    /// Run a synchronous CPU tile render, gating concurrent renders to this context's
-    /// `cpu_render_semaphore` on native multi-threaded Tokio runtimes and running inline on
-    /// `wasm32` / `!native-io`.
-    #[inline]
-    pub async fn run_cpu_render<R>(
-        &self,
-        n: usize,
-        resample: ResampleMode,
-        f: impl FnOnce() -> R,
-    ) -> R {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            run_cpu_render_with_semaphore(&self.cpu_render_sem, n, resample, f).await
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            let _ = (n, resample);
-            f()
-        }
-    }
 }
 
 /// Resampling kernel support margin `(lo, hi)` in source pixels relative to
@@ -535,83 +419,5 @@ pub fn tile_fetch_range_for_plan<const N: usize>(
         (d_tx0, d_tx1, d_ty0, d_ty1)
     } else {
         plan.src_tile_range(ifd.tile_width, ifd.tile_height, ifd.tiles_across, ifd.tiles_down)
-    }
-}
-
-#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
-mod runtime_tests {
-    use std::sync::atomic::Ordering;
-
-    use super::*;
-    use cogzilla_io::MemoryByteStore;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn run_heavy_cpu_inside_local_set_does_not_panic() {
-        let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
-        let local = tokio::task::LocalSet::new();
-        let out = local
-            .run_until(async {
-                let direct = ctx.run_heavy_cpu(|| 42u32).await;
-                let spawned = tokio::task::spawn_local(async move {
-                    ctx.run_heavy_cpu(|| 100u32).await
-                })
-                .await
-                .expect("spawn_local task must not panic");
-                direct + spawned
-            })
-            .await;
-        assert_eq!(out, 142);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn block_in_place_propagates_closure_panic() {
-        let res = std::panic::catch_unwind(|| {
-            block_in_place_if_multithread(true, || -> u32 {
-                panic!("inner closure panic");
-            })
-        });
-        assert!(res.is_err(), "panic inside closure must still propagate");
-    }
-
-    #[tokio::test]
-    async fn distinct_tiler_contexts_isolate_cpu_semaphore_and_pmtiles_state() {
-        let ctx_a = TilerContext::new(MemoryByteStore::new(), 1024 * 1024)
-            .with_cpu_render_permits(1);
-        let ctx_b = TilerContext::new(MemoryByteStore::new(), 1024 * 1024)
-            .with_cpu_render_permits(3);
-
-        assert_eq!(ctx_a.cpu_render_semaphore().available_permits(), 1);
-        assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
-        assert!(!Arc::ptr_eq(
-            ctx_a.cpu_render_semaphore(),
-            ctx_b.cpu_render_semaphore()
-        ));
-
-        // Exhausting ctx_a's permit must not block ctx_b's heavy render.
-        let _held = ctx_a
-            .cpu_render_semaphore()
-            .acquire()
-            .await
-            .expect("acquire ctx_a permit");
-        assert_eq!(ctx_a.cpu_render_semaphore().available_permits(), 0);
-        let val = ctx_b.run_cpu_render(512, ResampleMode::Cubic, || 77u32).await;
-        assert_eq!(val, 77);
-        assert_eq!(ctx_b.cpu_render_semaphore().available_permits(), 3);
-
-        // PMTiles state is also independent per TilerContext.
-        assert!(!Arc::ptr_eq(&ctx_a.pmtiles, &ctx_b.pmtiles));
-        ctx_a
-            .pmtiles
-            .metrics
-            .tiles_fetched
-            .fetch_add(5, Ordering::Relaxed);
-        assert_eq!(
-            ctx_a.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
-            5
-        );
-        assert_eq!(
-            ctx_b.pmtiles.metrics.tiles_fetched.load(Ordering::Relaxed),
-            0
-        );
     }
 }
