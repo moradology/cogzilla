@@ -31,16 +31,32 @@ pub(super) fn collection_search(
     .map_err(param_error)
 }
 
+const COLLECTION_SEARCH_NARROWING_KEYS: [&str; 7] =
+    ["ids", "bbox", "datetime", "sortby", "query", "filter", "filter-lang"];
+
+/// Build an unambiguous, length-prefixed cache key for a collection's derived pgSTAC search.
+pub(super) fn collection_search_cache_key(
+    collection_id: &str,
+    pairs: &[(String, String)],
+) -> String {
+    use std::fmt::Write;
+
+    let mut key = String::new();
+    let _ = write!(key, "collection:{}:{collection_id};", collection_id.len());
+    for name in COLLECTION_SEARCH_NARROWING_KEYS {
+        if let Some(value) = query_value(pairs, name) {
+            let _ = write!(key, "{}:{name}={}:{value};", name.len(), value.len());
+        }
+    }
+    key
+}
+
 pub(super) async fn collection_mosaic(
     pg: &PgStac,
     id: &str,
     pairs: &[(String, String)],
 ) -> Result<Arc<SearchRecord>, Resp> {
-    let narrowing: Vec<String> = ["ids", "bbox", "datetime", "sortby", "query", "filter", "filter-lang"]
-        .iter()
-        .filter_map(|k| query_value(pairs, k).map(|v| format!("{k}={v}")))
-        .collect();
-    let key = format!("collection|{id}|{}", narrowing.join("&"));
+    let key = collection_search_cache_key(id, pairs);
     let collection = match pg.get_collection_cached(id).await {
         Ok(Some(c)) => c,
         Ok(None) => return Err(detail(StatusCode::NOT_FOUND, format!("CollectionId `{id}` not found"))),
@@ -160,4 +176,63 @@ pub(super) fn tilejson(
         );
     }
     json_resp(StatusCode::OK, &build_tilejson_doc(ctx.host, base, tms, minzoom, maxzoom, bounds, pairs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collection_search_cache_key;
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn issue_1196_percent_decoded_delimiters_cannot_collide() {
+        let separate = collection_search_cache_key("c", &pairs(&[("ids", "a"), ("bbox", "0,0,1,1")]));
+        let smuggled = collection_search_cache_key("c", &pairs(&[("ids", "a&bbox=0,0,1,1")]));
+        assert_ne!(separate, smuggled);
+
+        let forged_len_prefix =
+            collection_search_cache_key("c", &pairs(&[("ids", "a;4:bbox=7:0,0,1,1;")]));
+        assert_ne!(separate, forged_len_prefix);
+    }
+
+    #[test]
+    fn collection_id_delimiters_and_null_bytes_cannot_collide() {
+        let with_params = collection_search_cache_key("c", &pairs(&[("ids", "a")]));
+        let pipe_in_id = collection_search_cache_key("c|ids=a", &[]);
+        let forged_in_id = collection_search_cache_key("c;3:ids=1:a;", &[]);
+        assert_ne!(with_params, pipe_in_id);
+        assert_ne!(with_params, forged_in_id);
+
+        let null_in_id = collection_search_cache_key("c\0ids=a", &[]);
+        let null_in_param = collection_search_cache_key("c", &pairs(&[("ids", "\0a")]));
+        assert_ne!(with_params, null_in_id);
+        assert_ne!(null_in_id, null_in_param);
+    }
+
+    #[test]
+    fn equal_decoded_params_produce_identical_cache_keys() {
+        let a = collection_search_cache_key(
+            "sentinel-2",
+            &pairs(&[("ids", "item-1"), ("bbox", "0,0,1,1"), ("assets", "visual")]),
+        );
+        let b = collection_search_cache_key(
+            "sentinel-2",
+            &pairs(&[("bbox", "0,0,1,1"), ("ids", "item-1"), ("bidx", "1")]),
+        );
+        assert_eq!(a, b);
+
+        // Duplicate narrowing params use last-value-wins, matching `query_value`.
+        let dup = collection_search_cache_key(
+            "sentinel-2",
+            &pairs(&[("ids", "ignored"), ("ids", "item-1"), ("bbox", "0,0,1,1")]),
+        );
+        assert_eq!(a, dup);
+
+        // Empty value is distinct from an omitted narrowing param.
+        let omitted = collection_search_cache_key("sentinel-2", &[]);
+        let empty = collection_search_cache_key("sentinel-2", &pairs(&[("ids", "")]));
+        assert_ne!(omitted, empty);
+    }
 }
