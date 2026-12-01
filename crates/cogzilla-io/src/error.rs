@@ -164,7 +164,7 @@ pub(crate) fn validate_content_range_start(resp: &reqwest::Response, expected_st
 }
 
 /// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value.
-#[allow(dead_code)]
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
     let rest = range_header.strip_prefix("bytes=")?;
     let (start_str, _) = rest.split_once('-')?;

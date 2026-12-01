@@ -194,7 +194,7 @@ impl ParsedQuery {
             .any(|k| matches!(k.as_str(), "tile_size" | "tilesize" | "size" | "scale"))
     }
 
-    #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
+    #[cfg(feature = "pgstac")]
     pub(in crate::http) fn forget_asset_entries(&mut self) {
         self.asset_entries.clear();
         self.asset_bidx_by_name.clear();
@@ -404,7 +404,7 @@ pub(in crate::http) fn parse_histogram_range_spec(raw: &str, allow_equal: bool) 
     }
 }
 
-#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
+#[cfg(any(feature = "pgstac", test))]
 pub(in crate::http) fn parse_histogram_range_strict(raw: &str, allow_equal: bool) -> Result<(f64, f64), &'static str> {
     let Some((a, b)) = raw.split_once(',') else { return Err("expected histogram_range=min,max"); };
     parse_range_pair(a, b, allow_equal, "expected histogram_range=min,max")
@@ -445,7 +445,7 @@ pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
     }
 }
 
-#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
+#[cfg(feature = "pgstac")]
 pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
     let of_the_warp = parameter == "reproject";
     match method {
