@@ -192,7 +192,7 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 pub struct SingleflightBlockCache {
     map: SyncMap<BlockKey, CacheEntry>,
     budget: ByteBudget,
-    /// Optional peer L2 compressed-block cache sharing the same total `--cache-mb` RAM budget.
+    /// Optional peer L2 compressed-block cache sharing the same total RAM cache budget.
     peer_raw: Option<Arc<RawBlockCache>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -503,7 +503,7 @@ struct RawEntry {
 /// Retains the raw compressed tile bytes already fetched from HTTP/S3/GCS/Azure whenever they
 /// compress at least 2x smaller than the decoded slab. When L1 decoded slabs evict under memory
 /// pressure, L2 serves the compressed block in ~0.2ms of local CPU instead of a 10-150ms remote
-/// Range request, multiplying effective RAM cache capacity 2-10x within the same `--cache-mb`.
+/// Range request, multiplying effective RAM cache capacity 2-10x within the same memory budget.
 pub struct RawBlockCache {
     map: SyncMap<BlockKey, RawEntry>,
     budget: ByteBudget,
