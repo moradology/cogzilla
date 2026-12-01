@@ -163,7 +163,15 @@ pub(super) fn to_http_response_cached(
     if_none_match: Option<&str>,
 ) -> Resp {
     match res {
-        Ok(tile) => binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match),
+        Ok(tile) => {
+            if tile.has_failed_assets() {
+                let mut resp = plain_resp(StatusCode::OK, tile.bytes, tile.content_type);
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return resp;
+            }
+            binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match)
+        }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),
     }
@@ -425,5 +433,70 @@ mod tests {
         let resp_miss = to_http_response(&engine, Ok((payload.clone(), "application/geo+json")), Some("\"other\""));
         assert_eq!(resp_miss.status(), StatusCode::OK);
         assert_eq!(resp_miss.into_body().collect().await.unwrap().to_bytes(), payload);
+    }
+
+    #[tokio::test]
+    async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
+        use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
+
+        let engine = TileEngine::new(1024 * 1024);
+
+        // Partial tile with `x-failed-assets` must emit `Cache-Control: no-store` and no `ETag`.
+        let mut partial_headers = Vec::new();
+        push_redacted_asset_header(&mut partial_headers, "x-assets", &["ok.tif".to_string()]);
+        push_redacted_asset_header(&mut partial_headers, "x-failed-assets", &["bad.tif".to_string()]);
+        let partial_tile = engine
+            .tile_cache
+            .get_or_render_with_headers("mosaic/partial".into(), || async move {
+                Ok((Bytes::from_static(b"PARTIAL_PNG"), "image/png", partial_headers))
+            })
+            .await
+            .unwrap();
+        let extra = std::sync::Arc::clone(&partial_tile.extra_headers);
+        let mut resp = to_http_response_cached(&engine, Ok(partial_tile.clone()), None);
+        attach_cached_headers(&mut resp, &extra);
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert!(resp.headers().get(ETAG).is_none());
+        assert!(resp.headers().contains_key("x-failed-assets"));
+        assert!(resp.headers().contains_key("x-assets"));
+
+        // Even with `If-None-Match: *`, a partial tile must not return 304.
+        let resp_inm = to_http_response_cached(&engine, Ok(partial_tile), Some("*"));
+        assert_eq!(resp_inm.status(), StatusCode::OK);
+        assert_eq!(resp_inm.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert!(resp_inm.headers().get(ETAG).is_none());
+
+        // Normal tile without `x-failed-assets` still gets `ETag`, default `Cache-Control`, and 304.
+        let mut ok_headers = Vec::new();
+        push_redacted_asset_header(&mut ok_headers, "x-assets", &["ok.tif".to_string()]);
+        let normal_tile = engine
+            .tile_cache
+            .get_or_render_with_headers("mosaic/complete".into(), || async move {
+                Ok((Bytes::from_static(b"COMPLETE_PNG"), "image/png", ok_headers))
+            })
+            .await
+            .unwrap();
+        let ok_extra = std::sync::Arc::clone(&normal_tile.extra_headers);
+        let mut normal_resp = to_http_response_cached(&engine, Ok(normal_tile.clone()), None);
+        attach_cached_headers(&mut normal_resp, &ok_extra);
+
+        assert_eq!(normal_resp.status(), StatusCode::OK);
+        assert_eq!(normal_resp.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
+        let etag = normal_resp
+            .headers()
+            .get(ETAG)
+            .expect("normal tile must include an ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(!normal_resp.headers().contains_key("x-failed-assets"));
+        assert!(normal_resp.headers().contains_key("x-assets"));
+
+        let resp_304 = to_http_response_cached(&engine, Ok(normal_tile), Some(&etag));
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(CACHE_CONTROL).unwrap(), cache_control_header());
+        assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
     }
 }
