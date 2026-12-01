@@ -726,6 +726,81 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
     }
 }
 
+/// Icechunk ref objects (`repo` in spec v2, `refs/...` in spec v1) are mutable pointers whose
+/// freshness is governed by [`ZarrRefCache`]'s TTL rather than the URL-keyed remote object cache.
+/// Snapshots, manifests, and chunks are content-addressed and remain cached in `remote_chunks`.
+pub(crate) fn is_mutable_icechunk_ref_key(key: &str) -> bool {
+    let trimmed = key.trim_start_matches('/');
+    trimmed == "repo" || trimmed.starts_with("refs/")
+}
+
+/// Borrowed view of [`ByteStoreZarrAdapter`] whose [`ZarrStore::get`] bypasses the URL-keyed
+/// `remote_chunks` cache so mutable Icechunk ref resolution and probing always read fresh bytes
+/// from origin.
+pub(crate) struct UncachedByteStoreZarrAdapter<'a, S: ByteStore>(&'a ByteStoreZarrAdapter<S>);
+
+impl<S: ByteStore> ByteStoreZarrAdapter<S> {
+    pub(crate) fn uncached(&self) -> UncachedByteStoreZarrAdapter<'_, S> {
+        UncachedByteStoreZarrAdapter(self)
+    }
+}
+
+impl<S: ZarrByteStore> ZarrStore for UncachedByteStoreZarrAdapter<'_, S> {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self.0 {
+            ByteStoreZarrAdapter::ByteStore {
+                base_uri, store, ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let store = store.clone();
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    match store
+                        .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                        .await
+                    {
+                        Ok(bytes) => Ok(Some(bytes.to_vec())),
+                        Err(err) => map_io_err(key_owned, err),
+                    }
+                })
+            }
+            other => other.get(key),
+        }
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.0.get_range(key, start, end)
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        self.0.size(key)
+    }
+
+    fn list_dir<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        self.0.list_dir(prefix)
+    }
+
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        self.0.list_prefix_objects(prefix, max_keys)
+    }
+
+    fn is_remote_store(&self) -> bool {
+        self.0.is_remote_store()
+    }
+}
+
 impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
@@ -741,7 +816,17 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let store = store.clone();
                 let caches = Arc::clone(caches);
                 let key_owned = key.to_string();
+                let bypass_cache = is_mutable_icechunk_ref_key(key);
                 Box::pin(async move {
+                    if bypass_cache {
+                        return match store
+                            .get_bytes_capped(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                            .await
+                        {
+                            Ok(bytes) => Ok(Some(bytes.to_vec())),
+                            Err(err) => map_io_err(key_owned, err),
+                        };
+                    }
                     caches
                         .remote_chunks
                         .get_or_fetch(&uri, || async {
@@ -1427,5 +1512,77 @@ mod tests {
                 "expected UpstreamTimeout, got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn icechunk_ref_keys_bypass_remote_chunk_cache_while_immutable_objects_stay_cached() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://repo/repo", b"repo-v1".to_vec());
+        store.insert("mem://repo/refs/branch.main/ref.json", b"ref-v1".to_vec());
+        store.insert("mem://repo/snapshots/SNAP1", b"snap-v1".to_vec());
+        store.insert("mem://repo/manifests/MAN1", b"man-v1".to_vec());
+        store.insert("mem://repo/chunks/CHK1", b"chk-v1".to_vec());
+
+        let caches = Arc::new(ZarrCaches::default());
+        let adapter =
+            ByteStoreZarrAdapter::from_url("mem://repo", store.clone(), Arc::clone(&caches))
+                .expect("adapter");
+
+        assert_eq!(adapter.get("repo").await.unwrap().as_deref(), Some(b"repo-v1".as_slice()));
+        assert_eq!(
+            adapter.get("refs/branch.main/ref.json").await.unwrap().as_deref(),
+            Some(b"ref-v1".as_slice())
+        );
+        assert_eq!(
+            adapter.get("snapshots/SNAP1").await.unwrap().as_deref(),
+            Some(b"snap-v1".as_slice())
+        );
+        assert_eq!(
+            adapter.get("manifests/MAN1").await.unwrap().as_deref(),
+            Some(b"man-v1".as_slice())
+        );
+        assert_eq!(
+            adapter.get("chunks/CHK1").await.unwrap().as_deref(),
+            Some(b"chk-v1".as_slice())
+        );
+
+        // Mutate origin objects: mutable ref objects must bypass remote_chunks and see v2,
+        // while content-addressed snapshot/manifest/chunk objects remain cached.
+        store.insert("mem://repo/repo", b"repo-v2".to_vec());
+        store.insert("mem://repo/refs/branch.main/ref.json", b"ref-v2".to_vec());
+        store.insert("mem://repo/snapshots/SNAP1", b"snap-mutated".to_vec());
+        store.insert("mem://repo/manifests/MAN1", b"man-mutated".to_vec());
+        store.insert("mem://repo/chunks/CHK1", b"chk-mutated".to_vec());
+
+        let reqs_before = store.requests();
+        assert_eq!(adapter.get("repo").await.unwrap().as_deref(), Some(b"repo-v2".as_slice()));
+        assert_eq!(
+            adapter.get("refs/branch.main/ref.json").await.unwrap().as_deref(),
+            Some(b"ref-v2".as_slice())
+        );
+        assert_eq!(
+            store.requests(),
+            reqs_before + 2,
+            "mutable Icechunk ref reads must hit origin"
+        );
+
+        let reqs_before_imm = store.requests();
+        assert_eq!(
+            adapter.get("snapshots/SNAP1").await.unwrap().as_deref(),
+            Some(b"snap-v1".as_slice())
+        );
+        assert_eq!(
+            adapter.get("manifests/MAN1").await.unwrap().as_deref(),
+            Some(b"man-v1".as_slice())
+        );
+        assert_eq!(
+            adapter.get("chunks/CHK1").await.unwrap().as_deref(),
+            Some(b"chk-v1".as_slice())
+        );
+        assert_eq!(
+            store.requests(),
+            reqs_before_imm,
+            "immutable Icechunk snapshot/manifest/chunk objects must stay cached"
+        );
     }
 }
