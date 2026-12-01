@@ -1,5 +1,7 @@
 //! Shared [`TilerContext`] and [`CatalogCaches`] execution state for all tiler readers.
 
+use std::borrow::Borrow;
+use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +20,279 @@ use crate::cog::{default_cpu_render_permits, run_cpu_render_with_semaphore};
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+pub(crate) const REMOTE_CATALOG_CACHE_TTL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CacheValidator {
+    Local(LocalFileStamp),
+    Remote { fetched_at: std::time::Instant },
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+impl CacheValidator {
+    pub(crate) fn from_pre_stamp(pre_stamp: Option<LocalFileStamp>) -> Self {
+        match pre_stamp {
+            Some(stamp) => Self::Local(stamp),
+            None => Self::Remote {
+                fetched_at: std::time::Instant::now(),
+            },
+        }
+    }
+
+    pub(crate) fn is_fresh(self, uri: &str) -> bool {
+        match self {
+            Self::Local(prev) => local_file_stamp(uri).is_some_and(|cur| cur == prev),
+            Self::Remote { fetched_at } => fetched_at.elapsed() < REMOTE_CATALOG_CACHE_TTL,
+        }
+    }
+}
+
+#[cfg(all(any(feature = "stac", feature = "mosaic"), not(target_arch = "wasm32")))]
+pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
+    if cogzilla_io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+struct CachedValidatedEntry<V> {
+    value: Arc<V>,
+    #[cfg(not(target_arch = "wasm32"))]
+    validator: Option<CacheValidator>,
+    stamp: AtomicU64,
+}
+
+/// Bounded concurrent LRU cache of parsed catalog/STAC documents and their freshness validators.
+///
+/// Held per [`CatalogCaches`] (and standalone callers) so distinct [`TilerContext`] instances
+/// are completely isolated, clearing the cache clears validators atomically, and inserts at
+/// capacity evict only the least-recently-used entry.
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+pub struct BoundedValidatedCache<V, const DEFAULT_CAP: usize> {
+    map: SyncMap<String, CachedValidatedEntry<V>>,
+    clock: AtomicU64,
+    cap: usize,
+}
+
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+impl<V, const DEFAULT_CAP: usize> std::fmt::Debug for BoundedValidatedCache<V, DEFAULT_CAP> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedValidatedCache")
+            .field("len", &self.map.len())
+            .field("cap", &self.cap)
+            .finish()
+    }
+}
+
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+impl<V, const DEFAULT_CAP: usize> Default for BoundedValidatedCache<V, DEFAULT_CAP> {
+    fn default() -> Self {
+        Self::new(DEFAULT_CAP)
+    }
+}
+
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: SyncMap::new(),
+            clock: AtomicU64::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<Arc<V>> {
+        self.map.with_value(key, |entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(ts, Ordering::Relaxed);
+            Arc::clone(&entry.value)
+        })
+    }
+
+    #[inline]
+    pub fn get_cloned(&self, key: &str) -> Option<Arc<V>> {
+        self.get(key)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn get_with_validator(&self, key: &str) -> Option<(Arc<V>, Option<CacheValidator>)> {
+        self.map.with_value(key, |entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(ts, Ordering::Relaxed);
+            (Arc::clone(&entry.value), entry.validator)
+        })
+    }
+
+    fn evict_if_full(&self, incoming_key: &str) {
+        while self.map.len() >= self.cap && !self.map.contains_key(incoming_key) {
+            let Some(oldest) = self
+                .map
+                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    pub fn insert(&self, key: String, value: Arc<V>) {
+        self.evict_if_full(&key);
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(
+            key,
+            CachedValidatedEntry {
+                value,
+                #[cfg(not(target_arch = "wasm32"))]
+                validator: None,
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn insert_with_validator(
+        &self,
+        key: String,
+        value: Arc<V>,
+        validator: CacheValidator,
+    ) {
+        self.evict_if_full(&key);
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(
+            key,
+            CachedValidatedEntry {
+                value,
+                validator: Some(validator),
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    pub fn remove(&self, key: &str) -> Option<Arc<V>> {
+        self.map.remove(key).map(|(_, entry)| entry.value)
+    }
+
+    pub fn clear(&self) {
+        self.map.clear();
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_validator(&self, key: &str) -> bool {
+        self.map
+            .with_value(key, |entry| entry.validator.is_some())
+            .unwrap_or(false)
+    }
+}
+
+struct BoundedLruEntry<V> {
+    value: Arc<V>,
+    stamp: AtomicU64,
+}
+
+struct BoundedLruMap<K: Eq + Hash, V> {
+    map: SyncMap<K, BoundedLruEntry<V>>,
+    clock: AtomicU64,
+    cap: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: SyncMap::new(),
+            clock: AtomicU64::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    fn get<Q>(&self, key: &Q) -> Option<Arc<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.with_value(key, |entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(ts, Ordering::Relaxed);
+            Arc::clone(&entry.value)
+        })
+    }
+
+    fn insert(&self, key: K, value: Arc<V>) {
+        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            let Some(oldest) = self
+                .map
+                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(
+            key,
+            BoundedLruEntry {
+                value,
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    fn clear(&self) {
+        self.map.clear();
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+const MAX_COG_CACHE_ENTRIES: usize = 4096;
+const MAX_CRS_CACHE_ENTRIES: usize = 8192;
+
 /// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub struct CatalogCaches {
@@ -26,7 +301,7 @@ pub struct CatalogCaches {
     #[cfg(feature = "mosaic")]
     pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
     #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
-    pub geoparquet_cache: SyncMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
+    pub geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache,
 }
 
 #[cfg(any(feature = "stac", feature = "mosaic"))]
@@ -59,11 +334,11 @@ impl CatalogCaches {
             #[cfg(feature = "mosaic")]
             mosaicjson_cache: SyncMap::new(),
             #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
-            geoparquet_cache: SyncMap::new(),
+            geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache::default(),
         }
     }
 
-    /// Clear all cached STAC items (along with their freshness validators) and catalog entries.
+    /// Clear all cached STAC items and catalog entries (along with their freshness validators).
     pub fn clear(&self) {
         #[cfg(feature = "stac")]
         self.stac_cache.clear();
@@ -80,8 +355,8 @@ pub struct TilerContext<S: CogBlockStore> {
     pub store: S,
     pub block_cache: Arc<SingleflightBlockCache>,
     pub raw_block_cache: Arc<RawBlockCache>,
-    cog_cache: SyncMap<String, Arc<OpenedCog>>,
-    crs_cache: SyncMap<u64, Arc<CrsModel>>,
+    cog_cache: BoundedLruMap<String, OpenedCog>,
+    crs_cache: BoundedLruMap<u64, CrsModel>,
     next_cog_id: AtomicU64,
     pub auto_rescale_cache: Arc<crate::auto_rescale::AutoRescaleCache>,
     #[cfg(feature = "zarr")]
@@ -137,8 +412,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             store,
             block_cache,
             raw_block_cache,
-            cog_cache: SyncMap::new(),
-            crs_cache: SyncMap::new(),
+            cog_cache: BoundedLruMap::new(MAX_COG_CACHE_ENTRIES),
+            crs_cache: BoundedLruMap::new(MAX_CRS_CACHE_ENTRIES),
             next_cog_id: AtomicU64::new(1),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             #[cfg(feature = "zarr")]
@@ -199,14 +474,11 @@ impl<S: CogBlockStore> TilerContext<S> {
             let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
             return Ok(self.store.open_cog(uri, id).await?);
         }
-        if let Some(hit) = self.cog_cache.get_cloned(uri) {
+        if let Some(hit) = self.cog_cache.get(uri) {
             return Ok(hit);
         }
         let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
         let opened = self.store.open_cog(uri, id).await?;
-        if self.cog_cache.len() >= 4096 {
-            self.cog_cache.clear();
-        }
         self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
         Ok(opened)
     }
@@ -345,7 +617,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             return Err(TilerError::BadRequest(msg.into()));
         }
-        if let Some(c) = self.crs_cache.get_cloned(&cog.id) {
+        if let Some(c) = self.crs_cache.get(&cog.id) {
             return Ok(c);
         }
         let crs = Arc::new(if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
@@ -353,9 +625,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         } else {
             CrsModel::from_geo_keys(&cog.index.geo_keys)?
         });
-        if self.crs_cache.len() >= 8192 {
-            self.crs_cache.clear();
-        }
         self.crs_cache.insert(cog.id, Arc::clone(&crs));
         Ok(crs)
     }
