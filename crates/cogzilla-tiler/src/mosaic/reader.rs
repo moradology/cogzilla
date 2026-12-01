@@ -460,7 +460,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut alpha = vec![255u8; n_px];
         let mut all_valid = true;
         for (i, a) in alpha.iter_mut().enumerate() {
-            if planes.iter().any(|p| !p[i].is_finite()) {
+            if !planes.is_empty() && planes.iter().all(|p| !p[i].is_finite()) {
                 *a = 0;
                 all_valid = false;
             }
@@ -1479,7 +1479,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
             let mut alpha = vec![255u8; n_px];
             let mut all_valid = true;
             for (i, a) in alpha.iter_mut().enumerate() {
-                if out_planes.iter().any(|p| !p[i].is_finite()) {
+                if !out_planes.is_empty() && out_planes.iter().all(|p| !p[i].is_finite()) {
                     *a = 0;
                     all_valid = false;
                 }

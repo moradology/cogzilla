@@ -127,8 +127,10 @@ impl FloatPixel for f64 {
 }
 
 /// Composite one CHW float scene (`f32` or `f64`) onto `canvas` using `Selection::First`
-/// semantics: a pixel is claimed by the first scene where **all** bands at that pixel are
-/// non-NaN, tracked via `filled_mask` so `filled` can never double-count or exit early.
+/// semantics: a pixel is claimed by the first scene where **any** band at that pixel is
+/// non-NaN (masking a pixel only when **all** bands are nodata/NaN, matching `/cog`,
+/// RGBA/GeoTIFF mosaics, and rasterio), tracked via `filled_mask` so `filled` can never
+/// double-count or exit early.
 pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
     canvas: &mut [Dst],
     filled_mask: &mut [bool],
@@ -144,14 +146,14 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
         if filled_mask[i] {
             continue;
         }
-        let mut all_valid = true;
+        let mut any_valid = false;
         for b in 0..bands {
-            if Src::read_le(src, b * total_pixels + i).is_nan() {
-                all_valid = false;
+            if !Src::read_le(src, b * total_pixels + i).is_nan() {
+                any_valid = true;
                 break;
             }
         }
-        if all_valid {
+        if any_valid {
             for b in 0..bands {
                 canvas[b * total_pixels + i] = Dst::from(Src::read_le(src, b * total_pixels + i));
             }
@@ -1065,12 +1067,14 @@ mod tests {
             assert_eq!(m32, m64, "mask mismatch at pixel {i}: f32={m32}, f64={m64}");
         }
 
-        // Verify left half came from scene 2 (100, 200, 300), right-top came from scene 3
-        // (40, 50, 60) proving scene 3 was NOT skipped by early exit, and bottom-right is masked.
+        // Verify left half came from scene 1 (NaN, 10, 20) — a pixel is valid as long as ANY
+        // band is non-NaN, and `filled_mask` prevents scene 2 from overwriting or double-counting
+        // `filled`; right-top came from scene 3 (40, 50, 60) proving scene 3 was NOT skipped by
+        // early exit; and bottom-right (all bands NaN) is masked.
         let left_px = 0usize;
-        assert_eq!(vals_f64[left_px], 100.0);
-        assert_eq!(vals_f64[n_px + left_px], 200.0);
-        assert_eq!(vals_f64[2 * n_px + left_px], 300.0);
+        assert!(vals_f64[left_px].is_nan());
+        assert_eq!(vals_f64[n_px + left_px], 10.0);
+        assert_eq!(vals_f64[2 * n_px + left_px], 20.0);
         assert!(vals_f64[3 * n_px + left_px] > 0.0);
         assert_eq!(vals_f32[3 * n_px + left_px], 255.0);
 
@@ -1130,5 +1134,274 @@ mod tests {
         assert!(!is_skippable_scene_error(&TilerError::PayloadTooLarge("budget".into())));
         assert!(!is_skippable_scene_error(&TilerError::NotImplemented("unsupported".into())));
         assert!(!is_skippable_scene_error(&TilerError::MethodNotAllowed("POST")));
+    }
+
+    #[test]
+    fn composite_float_first_masks_only_when_all_bands_are_nan() {
+        // 3 bands, 4 pixels:
+        // px 0: band 0 = NaN, bands 1..2 valid -> valid (claimed by scene 1)
+        // px 1: bands 0, 2 = NaN, band 1 valid -> valid (claimed by scene 1)
+        // px 2: all bands NaN -> invalid in scene 1, claimed by scene 2
+        // px 3: all bands NaN in both scenes -> remains NaN / unfilled
+        let bands = 3usize;
+        let n_px = 4usize;
+        let encode_f32 = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let scene1 = encode_f32(&[
+            // band 0
+            f32::NAN, f32::NAN, f32::NAN, f32::NAN,
+            // band 1
+            10.0, 20.0, f32::NAN, f32::NAN,
+            // band 2
+            30.0, f32::NAN, f32::NAN, f32::NAN,
+        ]);
+        let scene2 = encode_f32(&[
+            // band 0
+            100.0, 101.0, 102.0, f32::NAN,
+            // band 1
+            200.0, 201.0, 202.0, f32::NAN,
+            // band 2
+            300.0, 301.0, 302.0, f32::NAN,
+        ]);
+
+        let mut canvas = vec![f32::NAN; bands * n_px];
+        let mut filled_mask = vec![false; n_px];
+        let mut filled = 0usize;
+
+        composite_float_first::<f32, f32>(
+            &mut canvas,
+            &mut filled_mask,
+            &scene1,
+            bands,
+            n_px,
+            &mut filled,
+        );
+        assert_eq!(filled, 2);
+        assert_eq!(filled_mask, [true, true, false, false]);
+
+        composite_float_first::<f32, f32>(
+            &mut canvas,
+            &mut filled_mask,
+            &scene2,
+            bands,
+            n_px,
+            &mut filled,
+        );
+        assert_eq!(filled, 3);
+        assert_eq!(filled_mask, [true, true, true, false]);
+
+        // px 0 & 1 retained scene 1's values (not overwritten by scene 2).
+        assert!(canvas[0].is_nan());
+        assert_eq!(canvas[n_px], 10.0);
+        assert_eq!(canvas[2 * n_px], 30.0);
+
+        assert!(canvas[1].is_nan());
+        assert_eq!(canvas[n_px + 1], 20.0);
+        assert!(canvas[2 * n_px + 1].is_nan());
+
+        // px 2 came from scene 2.
+        assert_eq!(canvas[2], 102.0);
+        assert_eq!(canvas[n_px + 2], 202.0);
+        assert_eq!(canvas[2 * n_px + 2], 302.0);
+
+        // px 3 remains all-NaN.
+        assert!(canvas[3].is_nan());
+        assert!(canvas[n_px + 3].is_nan());
+        assert!(canvas[2 * n_px + 3].is_nan());
+    }
+
+    fn make_3band_nodata_u8_cog(
+        tile: TileCoord,
+        dim: u32,
+        nodata: &str,
+        pixel_fn: impl Fn(u32, u32) -> [u8; 3],
+    ) -> Vec<u8> {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let spec = GeoTiffSpec {
+            width: dim,
+            height: dim,
+            bands: 3,
+            sample: GeoTiffSample::U8,
+            sample_format_tag: false,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::Rgb,
+            extra_samples: &[],
+            nodata: Some(nodata),
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+        };
+        write_geotiff(&spec, |buf| {
+            for y in 0..dim {
+                for x in 0..dim {
+                    buf.extend_from_slice(&pixel_fn(x, y));
+                }
+            }
+        })
+        .to_vec()
+    }
+
+    fn make_3band_nodata_i16_cog(
+        tile: TileCoord,
+        dim: u32,
+        nodata: &str,
+        pixel_fn: impl Fn(u32, u32) -> [i16; 3],
+    ) -> Vec<u8> {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let spec = GeoTiffSpec {
+            width: dim,
+            height: dim,
+            bands: 3,
+            sample: GeoTiffSample::I16,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Planar,
+            photometric: GeoTiffPhotometric::Rgb,
+            extra_samples: &[],
+            nodata: Some(nodata),
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+        };
+        write_geotiff(&spec, |buf| {
+            for b in 0..3 {
+                for y in 0..dim {
+                    for x in 0..dim {
+                        buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+                    }
+                }
+            }
+        })
+        .to_vec()
+    }
+
+    #[tokio::test]
+    async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
+        use crate::mosaic::render_ops::{
+            MosaicTileRenderOpts, MosaicTileSpec, render_mosaic_scenes_styled,
+        };
+        use cogzilla_kernel::pixel_selection::Selection;
+
+        let tile = TileCoord { z: 9, x: 270, y: 173 };
+        let dim = 256u32;
+        let n_px = (dim * dim) as usize;
+
+        // 53 pixels with only band 0 == 7, 10 pixels with all 3 bands == 7, rest != 7.
+        let u8_cog = make_3band_nodata_u8_cog(tile, dim, "7", |x, y| {
+            let idx = y * dim + x;
+            if idx < 10 {
+                [7, 7, 7]
+            } else if idx < 63 {
+                [7, 50, 100]
+            } else {
+                [20, 40, 60]
+            }
+        });
+        let i16_cog = make_3band_nodata_i16_cog(tile, dim, "7", |x, y| {
+            let idx = y * dim + x;
+            if idx < 10 {
+                [7, 7, 7]
+            } else if idx < 63 {
+                [7, -50, 100]
+            } else {
+                [20, 40, 60]
+            }
+        });
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://u8_nd7.tif", u8_cog);
+        store.insert("mem://i16_nd7.tif", i16_cog);
+        let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+
+        let expected_valid = n_px - 10;
+        for uri in ["mem://u8_nd7.tif", "mem://i16_nd7.tif"] {
+            let cog = ctx.open_cog(uri).await.unwrap();
+            let req = TileRequest {
+                tile,
+                tile_size: dim,
+                bands: BandRequest::Rgb {
+                    bands_1based: [1, 2, 3],
+                    rescale_min: [0.0; 3],
+                    rescale_max: [255.0; 3],
+                },
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Npy,
+                unscale: false,
+            };
+
+            // 1. Direct /cog tile .npy
+            let cog_npy = ctx
+                .render_tile_with_ortho(&cog, &req, &crate::ortho::OrthoOptions::default())
+                .await
+                .unwrap();
+            let cog_vals = decode_npy_f32_planes(&cog_npy);
+            let cog_valid = cog_vals[3 * n_px..4 * n_px]
+                .iter()
+                .filter(|&&m| m > 0.0)
+                .count();
+            assert_eq!(cog_valid, expected_valid, "{uri}: /cog valid pixel count");
+
+            // 2. Mosaic styled .npy path (used by /mosaicjson/tiles/...npy and /mosaic/{name}/tiles/...npy)
+            let scenes = vec![vec![uri.to_string()]];
+            let mut failed = Vec::new();
+            let style = RenderStyle::from(&req.bands);
+            let opts = MosaicTileRenderOpts {
+                pixel_selection: Selection::First,
+                nodata: None,
+                buffer: 0.0,
+                unscale: false,
+                return_mask: true,
+                bidx_empty: true,
+                has_expr: false,
+                has_algorithm: false,
+                has_custom_colormap: false,
+                colormap_explicit: false,
+                color_formula: None,
+                quality_expr: None,
+            };
+            let treq = MosaicTileSpec {
+                tile,
+                tile_size: dim,
+                style,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::Npy,
+                unscale: false,
+            };
+            let mosaic_npy = render_mosaic_scenes_styled(
+                &ctx,
+                &scenes,
+                treq,
+                &opts,
+                false,
+                true,
+                &mut failed,
+                |_, _| {},
+                |_, _| Ok(None),
+                |_| ResampleMode::Nearest,
+                |_, _, _, _| unreachable!("npy does not paint RGBA"),
+            )
+            .await
+            .unwrap();
+            let mosaic_vals = decode_npy_f32_planes(&mosaic_npy);
+            let mosaic_valid = mosaic_vals[3 * n_px..4 * n_px]
+                .iter()
+                .filter(|&&m| m > 0.0)
+                .count();
+            assert_eq!(
+                mosaic_valid, cog_valid,
+                "{uri}: mosaic styled .npy valid pixel count must match /cog .npy"
+            );
+
+            // 3. Multi-scene engine .npy path (render_mosaic_impl -> composite_float_first)
+            let two_scenes = vec![vec![uri.to_string()], vec![uri.to_string()]];
+            let multi_npy = ctx.render_mosaic_scenes(&two_scenes, &req).await.unwrap();
+            let multi_vals = decode_npy_f32_planes(&multi_npy);
+            let multi_valid = multi_vals[3 * n_px..4 * n_px]
+                .iter()
+                .filter(|&&m| m > 0.0)
+                .count();
+            assert_eq!(
+                multi_valid, cog_valid,
+                "{uri}: multi-scene mosaic .npy valid pixel count must match /cog .npy"
+            );
+        }
     }
 }
