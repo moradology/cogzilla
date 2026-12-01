@@ -3,6 +3,112 @@
 //! Handles band scale/offset/description/metadata items in the default domain as well as
 //! `domain="RPC"` rational polynomial coefficient items and `RPC_PIXEL_IS_AREA`.
 
+use std::borrow::Cow;
+
+/// Decode a single XML entity reference (the substring between `&` and `;`).
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let code = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                dec.parse::<u32>().ok()?
+            } else {
+                return None;
+            };
+            // Reject NUL (`&#0;`), which is invalid in XML 1.0; `char::from_u32` also rejects surrogates.
+            if code == 0 {
+                return None;
+            }
+            char::from_u32(code)
+        }
+    }
+}
+
+/// Unescape XML 1.0 predefined and numeric character entities once.
+///
+/// Unknown, malformed, or incomplete entity references are passed through verbatim.
+fn unescape_xml_once(input: &str) -> Cow<'_, str> {
+    const MAX_ENTITY_BODY_BYTES: usize = 16;
+    if !input.contains('&') {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let search_len = after_amp.len().min(MAX_ENTITY_BODY_BYTES + 1);
+        let decoded = after_amp.as_bytes()[..search_len]
+            .iter()
+            .position(|&b| b == b';')
+            .and_then(|semi| {
+                // `semi` is at an ASCII `;` byte, so `&after_amp[..semi]` is always valid UTF-8.
+                decode_xml_entity(&after_amp[..semi]).map(|ch| (ch, semi))
+            });
+        if let Some((ch, semi)) = decoded {
+            out.push(ch);
+            rest = &after_amp[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after_amp;
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Unescape a `GDAL_METADATA` `<Item>` element value the way GDAL reads it.
+///
+/// GDAL's GeoTIFF writer escapes item text with `CPLEscapeString(..., CPLES_XML)` before
+/// `CPLSerializeXMLTree` serializes the XML document, producing double-escaped entities
+/// (e.g. `&` -> `&amp;amp;`, `<` -> `&amp;lt;`). On read, `CPLParseXMLString` unescapes
+/// once and `GTiffDataset::ReadMetadata` calls `CPLUnescapeString` a second time.
+/// Applying `unescape_xml_once` twice matches GDAL's exact behavior for both GDAL-written
+/// double-escaped values and single-escaped values while passing malformed `&` through safely.
+fn unescape_gdal_item_value(input: &str) -> Cow<'_, str> {
+    let first = unescape_xml_once(input);
+    if !first.contains('&') {
+        return first;
+    }
+    Cow::Owned(unescape_xml_once(&first).into_owned())
+}
+
+/// Extract a quoted attribute value (`key="..."` or `key='...'`) from raw tag attributes.
+fn extract_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = attrs[offset..].find(key) {
+        let start = offset + pos;
+        let boundary_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let after_key = start + key.len();
+        if boundary_ok && after_key + 1 < attrs.len() && bytes[after_key] == b'=' {
+            let quote = bytes[after_key + 1];
+            if quote == b'"' || quote == b'\'' {
+                let val_start = after_key + 2;
+                let rest = &attrs[val_start..];
+                return rest.find(quote as char).map(|end| &rest[..end]);
+            }
+        }
+        offset = after_key;
+    }
+    None
+}
+
 /// Advance `rest` to the next non-self-closing `<Item ...>...</Item>` element,
 /// returning `(raw_attrs, trimmed_value)`.
 fn next_item<'a>(rest: &mut &'a str) -> Option<(&'a str, &'a str)> {
@@ -32,38 +138,24 @@ pub(crate) fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool)
     let mut pixel_is_area = false;
     let mut rest = xml;
     while let Some((attrs, val_str)) = next_item(&mut rest) {
-        let dom = attrs
-            .find("domain=\"")
-            .and_then(|dp| attrs[dp + 8..].split('"').next())
-            .or_else(|| {
-                attrs
-                    .find("domain='")
-                    .and_then(|dp| attrs[dp + 8..].split('\'').next())
-            })
-            .unwrap_or("");
-        let Some(name) = attrs
-            .find("name=\"")
-            .and_then(|np| attrs[np + 6..].split('"').next())
-            .or_else(|| {
-                attrs
-                    .find("name='")
-                    .and_then(|np| attrs[np + 6..].split('\'').next())
-            })
-            .filter(|s| !s.is_empty())
-        else {
+        let dom = extract_attr(attrs, "domain")
+            .map(unescape_xml_once)
+            .unwrap_or(Cow::Borrowed(""));
+        let Some(raw_name) = extract_attr(attrs, "name").filter(|s| !s.is_empty()) else {
             continue;
         };
-
-        if val_str.len() > MAX_RPC_VALUE_BYTES {
+        if raw_name.len() > MAX_RPC_VALUE_BYTES || val_str.len() > MAX_RPC_VALUE_BYTES {
             continue;
         }
+        let name = unescape_xml_once(raw_name);
+        let val = unescape_gdal_item_value(val_str);
         if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA")
             && (dom.is_empty() || dom.eq_ignore_ascii_case("RPC"))
         {
-            pixel_is_area = crate::rpc::parse_bool_flag(val_str);
+            pixel_is_area = crate::rpc::parse_bool_flag(&val);
         }
         if dom.eq_ignore_ascii_case("RPC") && items.len() < MAX_RPC_ITEMS {
-            items.push((name.to_string(), val_str.to_string()));
+            items.push((name.into_owned(), val.into_owned()));
         }
     }
     (items, pixel_is_area)
@@ -84,30 +176,20 @@ pub(crate) fn parse_gdal_metadata(
     let mut rest = xml;
     while let Some((attrs, val_str)) = next_item(&mut rest) {
         // Ignore items belonging to a non-default GDAL metadata domain (e.g. domain="xml:ESRI").
-        if let Some(dp) = attrs.find("domain=\"") {
-            let dval = &attrs[dp + 8..];
-            if let Some(dom) = dval.split('"').next()
-                && !dom.is_empty()
-            {
-                continue;
-            }
+        if let Some(dom) = extract_attr(attrs, "domain")
+            && !dom.is_empty()
+        {
+            continue;
         }
 
-        let Some(name) = attrs
-            .find("name=\"")
-            .and_then(|np| attrs[np + 6..].split('"').next())
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(raw_name) = extract_attr(attrs, "name").filter(|s| !s.is_empty()) else {
             continue;
         };
 
-        let sample_idx = attrs.find("sample=\"").and_then(|sp| {
-            let s = &attrs[sp + 8..];
-            s.split('"').next()?.parse::<usize>().ok()
-        });
+        let sample_idx = extract_attr(attrs, "sample").and_then(|s| s.parse::<usize>().ok());
 
-        let is_scale = name.eq_ignore_ascii_case("SCALE");
-        let is_offset = name.eq_ignore_ascii_case("OFFSET");
+        let is_scale = raw_name.eq_ignore_ascii_case("SCALE");
+        let is_offset = raw_name.eq_ignore_ascii_case("OFFSET");
         if is_scale || is_offset {
             if let Ok(v) = val_str.parse::<f64>()
                 && v.is_finite()
@@ -134,24 +216,30 @@ pub(crate) fn parse_gdal_metadata(
             continue;
         }
 
-        if name.len() > MAX_META_VALUE_BYTES
+        if raw_name.len() > MAX_META_VALUE_BYTES
             || val_str.len() > MAX_META_VALUE_BYTES
             || stored_items >= MAX_META_ITEMS
         {
             continue;
         }
+
+        // GDAL unescapes XML attributes once (`CPLParseXMLString`) and element text twice
+        // (`CPLParseXMLString` + `CPLUnescapeString(..., CPLES_XML)`).
+        let name = unescape_xml_once(raw_name);
+        let val = unescape_gdal_item_value(val_str);
+
         if name.eq_ignore_ascii_case("DESCRIPTION") {
             match sample_idx {
                 Some(idx) if idx < band_descriptions.len() => {
-                    band_descriptions[idx] = val_str.to_string();
+                    band_descriptions[idx] = val.into_owned();
                 }
                 None => {
                     const MAX_BROADCAST_DESC_BYTES: usize = 256 * 1024;
                     let mut budget = MAX_BROADCAST_DESC_BYTES;
                     for d in band_descriptions.iter_mut() {
-                        if d.is_empty() && budget >= val_str.len() {
-                            *d = val_str.to_string();
-                            budget -= val_str.len();
+                        if d.is_empty() && budget >= val.len() {
+                            *d = val.to_string();
+                            budget -= val.len();
                         }
                     }
                 }
@@ -161,7 +249,7 @@ pub(crate) fn parse_gdal_metadata(
         } else if let Some(idx) = sample_idx
             && idx < band_metadata.len()
         {
-            band_metadata[idx].push((name.to_string(), val_str.to_string()));
+            band_metadata[idx].push((name.into_owned(), val.into_owned()));
             stored_items += 1;
         }
     }
@@ -207,5 +295,91 @@ mod tests {
         let mut desc = vec![String::new(); 1];
         parse_gdal_metadata(&xml, &mut scales, &mut offsets, &mut meta, &mut desc);
         assert_eq!(meta[0], vec![("ok".to_string(), "y".to_string())]);
+    }
+
+    #[test]
+    fn gdal_metadata_unescapes_gdal_double_escaped_values() {
+        // Exact tag 42112 payload written by GDAL 3.12 / rasterio 1.5 for:
+        //   dst.set_band_description(1, "Reflectance & Emissivity")
+        //   dst.update_tags(1, note="T < 0", quote='a "b" \'c\' > d', num="A & B", lit_amp="&amp;", amp_lt="&lt;")
+        //   dst.set_band_unit(1, "W/m² & K")
+        let xml = r#"<GDALMetadata>
+  <Item name="amp_lt" sample="0">&amp;amp;lt;</Item>
+  <Item name="lit_amp" sample="0">&amp;amp;amp;</Item>
+  <Item name="note" sample="0">T &amp;lt; 0</Item>
+  <Item name="num" sample="0">A &amp;amp; B</Item>
+  <Item name="quote" sample="0">a &amp;quot;b&amp;quot; 'c' &amp;gt; d</Item>
+  <Item name="UNITTYPE" sample="0" role="unittype">W/m² &amp;amp; K</Item>
+  <Item name="DESCRIPTION" sample="0" role="description">Reflectance &amp;amp; Emissivity</Item>
+</GDALMetadata>"#;
+        let mut scales = [1.0f64];
+        let mut offsets = [0.0f64];
+        let mut meta = vec![Vec::new(); 1];
+        let mut desc = vec![String::new(); 1];
+        parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+
+        assert_eq!(desc[0], "Reflectance & Emissivity");
+        assert_eq!(
+            meta[0],
+            vec![
+                ("amp_lt".to_string(), "&lt;".to_string()),
+                ("lit_amp".to_string(), "&amp;".to_string()),
+                ("note".to_string(), "T < 0".to_string()),
+                ("num".to_string(), "A & B".to_string()),
+                ("quote".to_string(), "a \"b\" 'c' > d".to_string()),
+                ("UNITTYPE".to_string(), "W/m² & K".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn gdal_metadata_unescapes_single_escaped_numeric_and_attribute_entities() {
+        let xml = r#"<GDALMetadata>
+  <Item name="k&amp;1" sample="0">T &lt; 0 &amp; x &gt; 1</Item>
+  <Item name="k&amp;amp;2" sample="0">&apos;a&apos; &quot;b&quot;</Item>
+  <Item name="num_single" sample="0">&#65; &#x3C; &#x00B2; &#X3e;</Item>
+  <Item name="num_double" sample="0">&amp;#65; &amp;#x3C; &amp;#x00B2;</Item>
+  <Item name="apos_double" sample="0">a &amp;apos;b&amp;apos;</Item>
+</GDALMetadata>"#;
+        let mut scales = [1.0f64];
+        let mut offsets = [0.0f64];
+        let mut meta = vec![Vec::new(); 1];
+        let mut desc = vec![String::new(); 1];
+        parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+
+        assert_eq!(
+            meta[0],
+            vec![
+                ("k&1".to_string(), "T < 0 & x > 1".to_string()),
+                ("k&amp;2".to_string(), "'a' \"b\"".to_string()),
+                ("num_single".to_string(), "A < ² >".to_string()),
+                ("num_double".to_string(), "A < ²".to_string()),
+                ("apos_double".to_string(), "a 'b'".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn gdal_metadata_malformed_entities_pass_through_safely() {
+        let xml = r#"<GDALMetadata>
+  <Item name="bad" sample="0">a & b &unknown; &#; &#x; &#999999999999; &#xD800; &#0; &amp</Item>
+  <Item name="mixed" sample="0">a & b &lt; c &amp;amp; d &</Item>
+</GDALMetadata>"#;
+        let mut scales = [1.0f64];
+        let mut offsets = [0.0f64];
+        let mut meta = vec![Vec::new(); 1];
+        let mut desc = vec![String::new(); 1];
+        parse_gdal_metadata(xml, &mut scales, &mut offsets, &mut meta, &mut desc);
+
+        assert_eq!(
+            meta[0],
+            vec![
+                (
+                    "bad".to_string(),
+                    "a & b &unknown; &#; &#x; &#999999999999; &#xD800; &#0; &amp".to_string()
+                ),
+                ("mixed".to_string(), "a & b < c & d &".to_string()),
+            ]
+        );
     }
 }
