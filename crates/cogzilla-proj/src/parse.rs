@@ -39,12 +39,12 @@ impl CrsModel {
         }
         let digits = if let Some(rest) = lower.strip_prefix("epsg:") {
             rest.trim()
-        } else if let Some(pos) = lower.find("epsg:") {
+        } else if let Some((_, rest)) = lower.split_once("epsg:") {
             // e.g. urn:ogc:def:crs:epsg::32610 or urn:ogc:def:crs:epsg:6.3:32610
-            lower[pos + 5..].rsplit(':').next().unwrap_or("").trim()
-        } else if let Some(pos) = lower.find("/epsg/") {
+            rest.rsplit(':').next().unwrap_or("").trim()
+        } else if let Some((_, rest)) = lower.split_once("/epsg/") {
             // e.g. http://www.opengis.net/def/crs/EPSG/0/32610
-            lower[pos + 6..].rsplit('/').next().unwrap_or("").trim()
+            rest.rsplit('/').next().unwrap_or("").trim()
         } else {
             return Err(invalid(
                 "expected EPSG:<code>, CRS84, or PROJ string".into(),
@@ -481,6 +481,7 @@ pub fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
             }
             _ => {
                 if depth == 1
+                    && wkt.is_char_boundary(i)
                     && is_wkt_ident_boundary(bytes, i)
                     && let Some((code, next_i)) = try_parse_epsg_clause(wkt, i)
                 {
@@ -514,8 +515,9 @@ fn is_inner_epsg_component(code: u16) -> bool {
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let n = prefix.len();
-    if s.len() >= n && s.is_char_boundary(n) && s[..n].eq_ignore_ascii_case(prefix) {
-        Some(&s[n..])
+    let head = s.get(..n)?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(n..)
     } else {
         None
     }
@@ -525,7 +527,7 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 /// Returns `(code, next_byte_index_after_keyword)` so the caller's main loop naturally tracks
 /// bracket depth across the clause.
 fn try_parse_epsg_clause(wkt: &str, pos: usize) -> Option<(u16, usize)> {
-    let rest = &wkt[pos..];
+    let rest = wkt.get(pos..)?;
     let after_kw = strip_ascii_prefix_ignore_case(rest, "AUTHORITY")
         .or_else(|| strip_ascii_prefix_ignore_case(rest, "ID"))?;
     let after_ws = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace());
@@ -551,8 +553,8 @@ fn try_parse_epsg_clause(wkt: &str, pos: usize) -> Option<(u16, usize)> {
     if digits_len == 0 {
         return None;
     }
-    let code = digits_str[..digits_len].parse::<u16>().ok()?;
-    let after_digits = &digits_str[digits_len..];
+    let code = digits_str.get(..digits_len)?.parse::<u16>().ok()?;
+    let after_digits = digits_str.get(digits_len..)?;
     let after_code = if quoted {
         after_digits.strip_prefix('"')?
     } else {
@@ -646,6 +648,58 @@ mod tests {
         assert_eq!(extract_epsg_from_wkt(bare_unit), None);
         let bare_datum = r#"DATUM["WGS_1984",AUTHORITY["EPSG","6326"]]"#;
         assert_eq!(extract_epsg_from_wkt(bare_datum), None);
+    }
+
+    #[test]
+    fn wkt_non_ascii_utf8_never_panics_and_resolves_epsg() {
+        // Regression for #1265: multi-byte UTF-8 characters outside quotes at depth 1
+        // previously panicked when slicing `&wkt[pos..]` on a continuation byte.
+        assert_eq!(extract_epsg_from_wkt("PROJCS[é]"), None);
+        assert!(CrsModel::from_user_str("PROJCS[é]").is_err());
+        assert_eq!(try_parse_epsg_clause("PROJCS[é]", 8), None);
+
+        // Real-world European WKT1 with accented names inside quotes
+        let wkt1_french = r#"PROJCS["RGF93 / Île-de-France (Gauß-Krüger)",GEOGCS["RGF93",DATUM["Reseau_Geodesique_Francais_1993",SPHEROID["GRS 1980",6378137,298.257222101,AUTHORITY["EPSG","7019"]],AUTHORITY["EPSG","6171"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4171"]],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AUTHORITY["EPSG","2154"]]"#;
+        assert_eq!(extract_epsg_from_wkt(wkt1_french), Some(2154));
+
+        // Real-world European WKT2 with accented names inside quotes
+        let wkt2_german = r#"PROJCRS["Gauß-Krüger",BASEGEOGCRS["DHDN",ID["EPSG",4314]],CS[Cartesian,2],AXIS["(N)",north,LENGTHUNIT["metre",1,ID["EPSG",9001]]],ID["EPSG",31467]]"#;
+        assert_eq!(extract_epsg_from_wkt(wkt2_german), Some(31467));
+
+        // Non-ASCII outside quotes and immediately before AUTHORITY / ID
+        let non_ascii_before_authority =
+            r#"PROJCS["RGF93 / Lambert-93",é,AUTHORITY["EPSG","2154"]]"#;
+        assert_eq!(
+            extract_epsg_from_wkt(non_ascii_before_authority),
+            Some(2154)
+        );
+
+        let non_ascii_adjacent_authority =
+            r#"PROJCS["RGF93 / Lambert-93",éAUTHORITY["EPSG","2154"]]"#;
+        assert_eq!(
+            extract_epsg_from_wkt(non_ascii_adjacent_authority),
+            Some(2154)
+        );
+
+        let non_ascii_adjacent_id = r#"PROJCRS["Gauß-Krüger",üID["EPSG",31467]]"#;
+        assert_eq!(extract_epsg_from_wkt(non_ascii_adjacent_id), Some(31467));
+
+        // 4-byte emoji inside quotes, outside quotes, and around clauses
+        let emoji_inside_quotes = r#"PROJCS["Earth 🌍 / UTM 🗺️",AUTHORITY["EPSG","32610"]]"#;
+        assert_eq!(extract_epsg_from_wkt(emoji_inside_quotes), Some(32610));
+
+        let emoji_outside_quotes = r#"PROJCS["Earth",🌍,AUTHORITY["EPSG","32610"],🛰️]"#;
+        assert_eq!(extract_epsg_from_wkt(emoji_outside_quotes), Some(32610));
+
+        let emoji_only = "PROJCS[🌍🛰️🗺️]";
+        assert_eq!(extract_epsg_from_wkt(emoji_only), None);
+
+        // Escaped non-ASCII inside quotes
+        let escaped_non_ascii_in_quotes = r#"PROJCS["Gau\ß-Krüger",AUTHORITY["EPSG","31467"]]"#;
+        assert_eq!(
+            extract_epsg_from_wkt(escaped_non_ascii_in_quotes),
+            Some(31467)
+        );
     }
 
     #[test]
