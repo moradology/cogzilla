@@ -1844,6 +1844,8 @@ async fn zarr_cf_unsigned_and_missing_value_beside_fill_value_issue_1282() {
         bad_body.contains("_Unsigned"),
         "expected 400 naming _Unsigned, got: {bad_body}"
     );
+}
+
 // Compact back-to-front FlatBuffer encoder for Icechunk regression tests (#1298).
 struct IcTestFb {
     buf: Vec<u8>,
