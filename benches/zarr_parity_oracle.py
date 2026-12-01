@@ -22,6 +22,12 @@ from oracle_lib import compare_response, zonal_diff
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "zarr"
 
 
+def require(cond: bool, msg: str) -> None:
+    """Enforce a parity invariant regardless of Python `-O` optimization."""
+    if not cond:
+        raise RuntimeError(msg)
+
+
 def req_raw(url: str, method: str = "GET", body: bytes | None = None) -> tuple[int, bytes, dict]:
     headers = {"Content-Type": "application/json"} if body is not None else {}
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
@@ -62,12 +68,12 @@ def main() -> int:
         arr = np.asarray(zarr.open_group(FIXTURES_DIR / "geotiff_twin.zarr", mode="r")["data"][:])
         valid = arr[np.isfinite(arr)]
         st, body, _ = req_raw(f"{base}/zarr/statistics?url={u('geotiff_twin.zarr')}")
-        assert st == 200, f"status={st} body={body}"
+        require(st == 200, f"status={st} body={body}")
         b1 = json.loads(body)["b1"]
-        assert int(b1["count"]) == valid.size, f"count {b1['count']} != {valid.size}"
-        assert abs(b1["min"] - float(valid.min())) < 1e-4
-        assert abs(b1["max"] - float(valid.max())) < 1e-4
-        assert abs(b1["mean"] - float(valid.mean())) < 1e-3
+        require(int(b1["count"]) == valid.size, f"count {b1['count']} != {valid.size}")
+        require(abs(b1["min"] - float(valid.min())) < 1e-4, f"min {b1['min']} != {float(valid.min())}")
+        require(abs(b1["max"] - float(valid.max())) < 1e-4, f"max {b1['max']} != {float(valid.max())}")
+        require(abs(b1["mean"] - float(valid.mean())) < 1e-3, f"mean {b1['mean']} != {float(valid.mean())}")
 
     # 2. Byte-identical + decoded PNG tile parity between /zarr/tiles and /cog/tiles on geotiff_twin
     def case_twin_tile_byte_identical():
@@ -77,69 +83,85 @@ def main() -> int:
         c_st, c_png, _ = req_raw(
             f"{base}/cog/tiles/WebMercatorQuad/10/163/395.png?url={u('geotiff_twin.tif')}&rescale=100,900&colormap_name=viridis&resampling=bilinear"
         )
-        assert z_st == 200 and c_st == 200
+        require(z_st == 200 and c_st == 200, f"expected 200/200, got zarr={z_st} cog={c_st}")
         ok, note = compare_response(z_hdrs.get("content-type", "image/png"), z_png, c_png)
-        assert ok, f"Zarr PNG tile diverged from COG twin: {note}"
-        assert z_png == c_png, f"Zarr PNG tile bytes diverged from COG twin ({note})"
+        require(ok, f"Zarr PNG tile diverged from COG twin: {note}")
+        require(z_png == c_png, f"Zarr PNG tile bytes diverged from COG twin ({note})")
 
     # 3. Sharded vs unsharded tile parity (decoded array + byte-identical)
     def case_sharded_vs_unsharded_tile():
         s_st, s_npy, s_hdrs = req_raw(f"{base}/zarr/tiles/WebMercatorQuad/9/81/197.npy?url={u('v3_sharded.zarr')}")
         u_st, u_npy, _ = req_raw(f"{base}/zarr/tiles/WebMercatorQuad/9/81/197.npy?url={u('v3_unsharded.zarr')}")
-        assert s_st == 200 and u_st == 200
+        require(s_st == 200 and u_st == 200, f"expected 200/200, got sharded={s_st} unsharded={u_st}")
         ok, note = compare_response(s_hdrs.get("content-type", "application/x-binary"), s_npy, u_npy)
-        assert ok, f"v3 sharded NPY tile diverged from unsharded: {note}"
-        assert s_npy == u_npy, f"v3 sharded NPY bytes diverged from unsharded ({note})"
+        require(ok, f"v3 sharded NPY tile diverged from unsharded: {note}")
+        require(s_npy == u_npy, f"v3 sharded NPY bytes diverged from unsharded ({note})")
 
     # 4. 3-D CF noleap time coordinates + sel round-trip + out-of-range 400
     def case_3d_noleap_sel():
         st, body, _ = req_raw(f"{base}/zarr/dataset/coordinates/time?url={u('time_3d_noleap.zarr')}&decode_times=true")
-        assert st == 200
+        require(st == 200, f"expected 200 for coordinates/time, got {st}")
         times = json.loads(body)["data"]
-        assert times[0] == "2000-01-01T00:00:00" and times[2] == "2000-03-01T00:00:00"
+        require(
+            times[0] == "2000-01-01T00:00:00" and times[2] == "2000-03-01T00:00:00",
+            f"unexpected decoded times: {times[:3]!r}",
+        )
 
         # Verify numpy ground truth on slice 2 vs /zarr/statistics?sel=time=2000-03-01
         arr = np.asarray(zarr.open_group(FIXTURES_DIR / "time_3d_noleap.zarr", mode="r")["tas"][2])
         st2, body2, _ = req_raw(f"{base}/zarr/statistics?url={u('time_3d_noleap.zarr')}&sel=time=2000-03-01")
-        assert st2 == 200
+        require(st2 == 200, f"expected 200 for sel statistics, got {st2}")
         b1 = json.loads(body2)["b1"]
-        assert abs(b1["mean"] - float(np.nanmean(arr))) < 1e-3
+        expected_mean = float(np.nanmean(arr))
+        require(abs(b1["mean"] - expected_mean) < 1e-3, f"mean {b1['mean']} != {expected_mean}")
 
         # Out-of-range date must return 400 with available range
         st_oor, body_oor, _ = req_raw(
             f"{base}/zarr/statistics?url={u('time_3d_noleap.zarr')}&sel=time=nearest::2099-01-01"
         )
-        assert st_oor == 400, f"expected 400 for out-of-range sel, got {st_oor}"
-        assert "2000-06-01" in body_oor.decode()
+        require(st_oor == 400, f"expected 400 for out-of-range sel, got {st_oor}")
+        require("2000-06-01" in body_oor.decode(), f"expected available range in body: {body_oor!r}")
 
     # 5. Sparse holes (2/3 chunks missing)
     def case_sparse_holes():
         arr = np.asarray(zarr.open_group(FIXTURES_DIR / "sparse_holes.zarr", mode="r")["sparse"][:])
         valid = arr[np.isfinite(arr)]
         st, body, _ = req_raw(f"{base}/zarr/statistics?url={u('sparse_holes.zarr')}")
-        assert st == 200
+        require(st == 200, f"expected 200 for sparse_holes statistics, got {st}")
         b1 = json.loads(body)["b1"]
-        assert int(b1["count"]) == valid.size
-        assert abs(b1["mean"] - float(valid.mean())) < 1e-3
+        require(int(b1["count"]) == valid.size, f"count {b1['count']} != {valid.size}")
+        require(abs(b1["mean"] - float(valid.mean())) < 1e-3, f"mean {b1['mean']} != {float(valid.mean())}")
 
     # 6. CRS variants + 0..360 longitudes + irregular grid refusal
     def case_crs_and_refusals():
         st_cf, body_cf, _ = req_raw(f"{base}/zarr/info?url={u('crs_cf_grid_mapping.zarr')}")
-        assert st_cf == 200 and "transverse_mercator" in json.loads(body_cf)["crs"]
+        require(
+            st_cf == 200 and "transverse_mercator" in json.loads(body_cf)["crs"],
+            f"unexpected CF grid_mapping response: status={st_cf} body={body_cf!r}",
+        )
 
         st_wkt, body_wkt, _ = req_raw(f"{base}/zarr/info?url={u('crs_spatial_ref_wkt.zarr')}")
-        assert st_wkt == 200 and json.loads(body_wkt)["crs"] == "EPSG:3857"
+        require(
+            st_wkt == 200 and json.loads(body_wkt)["crs"] == "EPSG:3857",
+            f"unexpected spatial_ref WKT response: status={st_wkt} body={body_wkt!r}",
+        )
 
         st_360, body_360, _ = req_raw(f"{base}/zarr/bounds?url={u('lon_0_360_desc_y.zarr')}")
-        assert st_360 == 200 and json.loads(body_360)["bounds"] == [-180.0, -90.0, 180.0, 90.0]
+        require(
+            st_360 == 200 and json.loads(body_360)["bounds"] == [-180.0, -90.0, 180.0, 90.0],
+            f"unexpected 0..360 bounds response: status={st_360} body={body_360!r}",
+        )
 
         st_irr, body_irr, _ = req_raw(f"{base}/zarr/validate?url={u('irregular_coords.zarr')}")
-        assert st_irr == 200 and json.loads(body_irr).get("grid_type") == "rectilinear"
+        require(
+            st_irr == 200 and json.loads(body_irr).get("grid_type") == "rectilinear",
+            f"unexpected irregular_coords validate response: status={st_irr} body={body_irr!r}",
+        )
 
     # 7. Multiscale store serves low-zoom and high-zoom tiles
     def case_multiscale():
         st, body, _ = req_raw(f"{base}/zarr/tiles/WebMercatorQuad/9/81/197.png?url={u('multiscale.zarr')}&rescale=100,900")
-        assert st == 200 and body[:4] == b"\x89PNG"
+        require(st == 200 and body[:4] == b"\x89PNG", f"expected 200 PNG for multiscale tile, got status={st} head={body[:8]!r}")
 
     # 8. POST /zarr/statistics exact polygon parity vs POST /cog/statistics
     def case_post_zonal_parity():
@@ -152,7 +174,7 @@ def main() -> int:
         }).encode()
         z_st, z_b, _ = req_raw(f"{base}/zarr/statistics?url={u('geotiff_twin.zarr')}", method="POST", body=poly)
         c_st, c_b, _ = req_raw(f"{base}/cog/statistics?url={u('geotiff_twin.tif')}&max_size=0", method="POST", body=poly)
-        assert z_st == 200 and c_st == 200
+        require(z_st == 200 and c_st == 200, f"expected 200/200, got zarr={z_st} cog={c_st}")
         zb1 = json.loads(z_b)["properties"]["statistics"]["b1"]
         cb1 = json.loads(c_b)["properties"]["statistics"]["b1"]
         # Validate exact shared summary fields via oracle_lib.zonal_diff (plus area tolerance).
@@ -160,8 +182,8 @@ def main() -> int:
             {k: zb1[k] for k in ("count", "min", "max", "mean")},
             {k: cb1[k] for k in ("count", "min", "max", "mean")},
         )
-        assert diff is None, f"zonal stats diverged: {diff}"
-        assert abs(zb1["area"] - cb1["area"]) < 1e-2
+        require(diff is None, f"zonal stats diverged: {diff}")
+        require(abs(zb1["area"] - cb1["area"]) < 1e-2, f"area diverged: zarr={zb1['area']} vs cog={cb1['area']}")
 
     run_case("zarr_twin_stats_numpy", case_twin_stats_numpy)
     run_case("zarr_twin_tile_byte_identical", case_twin_tile_byte_identical)

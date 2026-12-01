@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import sys
@@ -68,14 +69,97 @@ class OracleLibTests(unittest.TestCase):
         self.assertIn("content-crs", note2)
 
     def test_stats_and_zonal_diff(self):
-        a = {"b1": {"mean": 100.0, "std": 10.0, "count": 500, "histogram": [[1, 2], [0, 1, 2]]}}
-        b = {"b1": {"mean": 102.0, "std": 10.1, "count": 999, "histogram": [[9, 9], [0, 1, 2]]}}
+        a = {
+            "b1": {
+                "mean": 100.0,
+                "std": 10.0,
+                "count": 1000,
+                "valid_pixels": 1000,
+                "masked_pixels": 100,
+                "valid_percent": 90.9,
+                "histogram": [[400, 600], [0.0, 50.0, 100.0]],
+            }
+        }
+        b = {
+            "b1": {
+                "mean": 102.0,
+                "std": 10.1,
+                "count": 1010,
+                "valid_pixels": 1010,
+                "masked_pixels": 102,
+                "valid_percent": 91.5,
+                "histogram": [[405, 605], [0.0, 50.0, 100.0]],
+            }
+        }
         self.assertIsNone(olib.stats_diff(a, b))
         self.assertIsNotNone(olib.zonal_diff(a, b))
 
         za = {"properties": {"statistics": {"b1": {"mean": 42.0, "count": 100.0}}}}
         zb = {"properties": {"statistics": {"b1": {"mean": 42.0 + 1e-7, "count": 100.0}}}}
         self.assertIsNone(olib.zonal_diff(za, zb))
+
+    def test_stats_diff_catches_count_mask_percent_and_histogram_regressions(self):
+        base = {
+            "b1": {
+                "mean": 50.0,
+                "std": 5.0,
+                "count": 1000,
+                "valid_pixels": 1000,
+                "masked_pixels": 200,
+                "valid_percent": 83.33,
+                "histogram": [[300, 500, 200], [0.0, 33.3, 66.6, 100.0]],
+            }
+        }
+        self.assertIsNone(olib.stats_diff(base, base))
+
+        # valid_percent regression (> 1.0 percentage point)
+        bad_vp = json.loads(json.dumps(base))
+        bad_vp["b1"]["valid_percent"] = 80.0
+        d_vp = olib.stats_diff(bad_vp, base)
+        self.assertIsNotNone(d_vp)
+        self.assertIn("valid_percent", d_vp)
+
+        # count regression (> 3% and > 2 units)
+        bad_cnt = json.loads(json.dumps(base))
+        bad_cnt["b1"]["count"] = 900
+        d_cnt = olib.stats_diff(bad_cnt, base)
+        self.assertIsNotNone(d_cnt)
+        self.assertIn("count", d_cnt)
+
+        # valid_pixels regression
+        bad_valid = json.loads(json.dumps(base))
+        bad_valid["b1"]["valid_pixels"] = 850
+        d_valid = olib.stats_diff(bad_valid, base)
+        self.assertIsNotNone(d_valid)
+        self.assertIn("valid_pixels", d_valid)
+
+        # masked_pixels regression
+        bad_masked = json.loads(json.dumps(base))
+        bad_masked["b1"]["masked_pixels"] = 250
+        d_masked = olib.stats_diff(bad_masked, base)
+        self.assertIsNotNone(d_masked)
+        self.assertIn("masked_pixels", d_masked)
+
+        # histogram distribution (L1 > 0.08) regression
+        bad_hist_l1 = json.loads(json.dumps(base))
+        bad_hist_l1["b1"]["histogram"] = [[700, 200, 100], [0.0, 33.3, 66.6, 100.0]]
+        d_hl1 = olib.stats_diff(bad_hist_l1, base)
+        self.assertIsNotNone(d_hl1)
+        self.assertIn("histogram", d_hl1)
+
+        # histogram bin-edge regression
+        bad_hist_edges = json.loads(json.dumps(base))
+        bad_hist_edges["b1"]["histogram"] = [[300, 500, 200], [0.0, 40.0, 70.0, 100.0]]
+        d_hedges = olib.stats_diff(bad_hist_edges, base)
+        self.assertIsNotNone(d_hedges)
+        self.assertIn("histogram", d_hedges)
+
+        # histogram count-sum regression
+        bad_hist_sum = json.loads(json.dumps(base))
+        bad_hist_sum["b1"]["histogram"] = [[30, 50, 20], [0.0, 33.3, 66.6, 100.0]]
+        d_hsum = olib.stats_diff(bad_hist_sum, base)
+        self.assertIsNotNone(d_hsum)
+        self.assertIn("histogram", d_hsum)
 
     def test_compare_wmts_xml_both_modes(self):
         xml = """<?xml version="1.0" encoding="UTF-8"?>
@@ -114,8 +198,31 @@ class OracleLibTests(unittest.TestCase):
         arr2[0] = 99
         buf2 = io.BytesIO()
         np.save(buf2, arr2)
-        ok2, _ = olib.compare_response("application/x-binary", raw, buf2.getvalue())
+        raw2 = buf2.getvalue()
+        ok2, _ = olib.compare_response("application/x-binary", raw, raw2)
         self.assertFalse(ok2)
+
+        # compare_npy checks values by default and when check_values=True (#950).
+        ok_npy_same, _ = olib.compare_npy(raw, raw)
+        self.assertTrue(ok_npy_same)
+        ok_npy_diff_default, _ = olib.compare_npy(raw, raw2)
+        self.assertFalse(ok_npy_diff_default)
+        ok_npy_diff_explicit, _ = olib.compare_npy(raw, raw2, check_values=True)
+        self.assertFalse(ok_npy_diff_explicit)
+        # Explicit shape-only mode still passes same-shape wrong-value arrays.
+        ok_npy_shape_only, _ = olib.compare_npy(raw, raw2, check_values=False)
+        self.assertTrue(ok_npy_shape_only)
+
+        # Unmasked (return_mask=false) 1-band float arrays also catch value regressions.
+        f1 = np.full((1, 8, 8), 10.0, dtype=np.float32)
+        f2 = np.full((1, 8, 8), 25.0, dtype=np.float32)
+        bf1, bf2 = io.BytesIO(), io.BytesIO()
+        np.save(bf1, f1)
+        np.save(bf2, f2)
+        ok_f_same, _ = olib.compare_npy(bf1.getvalue(), bf1.getvalue(), check_values=True, masked=False)
+        self.assertTrue(ok_f_same)
+        ok_f_diff, _ = olib.compare_npy(bf1.getvalue(), bf2.getvalue(), check_values=True, masked=False)
+        self.assertFalse(ok_f_diff)
 
     @unittest.skipIf(np is None or Image is None, "numpy or PIL not installed")
     def test_compare_images_and_response_dispatch(self):
@@ -159,8 +266,33 @@ class OracleLibTests(unittest.TestCase):
         self.assertTrue(ok_meta)
         ok_px, _ = olib.compare_geotiffs(tif, tif, compare_pixels=True)
         self.assertTrue(ok_px)
+        ok_default, _ = olib.compare_geotiffs(tif, tif)
+        self.assertTrue(ok_default)
         ok_disp, _ = olib.compare_response("image/tiff; application=geotiff", tif, tif)
         self.assertTrue(ok_disp)
+
+        # Same dimensions, CRS, and bounds, but different pixel values must fail by default (#950).
+        arr_bad = arr.copy()
+        arr_bad[0] = 199
+        with MemoryFile() as mem_bad:
+            with mem_bad.open(
+                driver="GTiff",
+                height=16,
+                width=16,
+                count=2,
+                dtype="uint8",
+                crs=CRS.from_epsg(3857),
+                transform=from_bounds(0, 0, 16, 16, 16, 16),
+            ) as dst:
+                dst.write(arr_bad)
+            tif_bad = mem_bad.read()
+
+        ok_bad_default, _ = olib.compare_geotiffs(tif, tif_bad)
+        self.assertFalse(ok_bad_default)
+        ok_bad_px, _ = olib.compare_geotiffs(tif, tif_bad, compare_pixels=True)
+        self.assertFalse(ok_bad_px)
+        ok_bad_meta, _ = olib.compare_geotiffs(tif, tif_bad, compare_pixels=False)
+        self.assertTrue(ok_bad_meta)
 
     def test_compare_response_json_dispatch(self):
         a = json.dumps({"x": 1, "lastused": "t1"}).encode()
@@ -184,6 +316,31 @@ class OracleLibTests(unittest.TestCase):
             # Omitting --families (None) still allows skipping optional mosaicjson locally.
             active = toracle.resolve_families(None)
             self.assertEqual(active, {"cog", "stac"})
+
+    @unittest.skipIf(toracle is None, "titiler_diff_oracle dependencies not installed")
+    def test_titiler_check_error_status_enforces_expected_codes(self):
+        # Exact expected status rejects any mismatched or wrong code.
+        self.assertTrue(toracle.check_error_status("status_exact:422", 422, 422)[0])
+        self.assertFalse(toracle.check_error_status("status_exact:422", 400, 422)[0])
+        self.assertFalse(toracle.check_error_status("status_exact:422", 413, 413)[0])
+
+        # Allowed-set status accepts listed codes and rejects unrelated 4xx codes like 413.
+        self.assertTrue(toracle.check_error_status("status_in:400,422", 400, 422)[0])
+        self.assertTrue(toracle.check_error_status("status_in:404,422", 404, 422)[0])
+        self.assertFalse(toracle.check_error_status("status_in:400,422", 413, 422)[0])
+        self.assertFalse(toracle.check_error_status("status_in:400,422", 404, 422)[0])
+
+        # Open 4xx still rejects 5xx/2xx.
+        self.assertTrue(toracle.check_error_status("status_4xx", 400, 422)[0])
+        self.assertFalse(toracle.check_error_status("status_4xx", 500, 422)[0])
+
+    def test_zarr_parity_oracle_has_no_bare_asserts(self):
+        # Under `python -O`, bare `assert` statements are stripped; zarr_parity_oracle.py
+        # must use explicit runtime checks instead (#950).
+        zarr_oracle_path = Path(__file__).resolve().parent / "zarr_parity_oracle.py"
+        tree = ast.parse(zarr_oracle_path.read_text(), filename=str(zarr_oracle_path))
+        assert_lines = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(assert_lines, [], f"Bare assert statements found in zarr_parity_oracle.py at lines {assert_lines}")
 
     @unittest.skipIf(poracle is None, "projection_oracle dependencies not installed")
     def test_projection_oracle_5xx_is_failure_not_refused(self):

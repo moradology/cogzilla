@@ -160,11 +160,11 @@ def compare_npy(
     a_bytes: bytes,
     b_bytes: bytes,
     *,
-    check_values: bool = False,
+    check_values: bool = True,
     smooth: bool = False,
     masked: bool = True,
 ) -> Diff:
-    """Compare two `.npy` payloads (shape-only by default, or full pixel/mask check when `check_values=True`)."""
+    """Compare two `.npy` payloads (full pixel/mask check by default, or shape-only when `check_values=False`)."""
     if check_values:
         return compare_arrays(a_bytes, b_bytes, smooth=smooth, masked=masked)
     import numpy as np
@@ -200,15 +200,15 @@ def compare_geotiffs(
     a_bytes: bytes,
     b_bytes: bytes,
     *,
-    compare_pixels: bool = False,
+    compare_pixels: bool = True,
     smooth: bool = False,
     masked: bool = True,
     bounds_rel_tol: float = 1e-3,
 ) -> Diff:
     """Compare two GeoTIFFs.
 
-    When `compare_pixels=True`, verifies exact metadata summary (dtype, band count, colorinterp,
-    EPSG, rounded bounds) plus pixel agreement via `compare_arrays`.
+    When `compare_pixels=True` (default), verifies exact metadata summary (dtype, band count,
+    colorinterp, EPSG, rounded bounds) plus pixel agreement via `compare_arrays`.
     When `compare_pixels=False`, verifies dimensions, EPSG, and bounds within `bounds_rel_tol`.
     """
     if compare_pixels:
@@ -394,30 +394,83 @@ def same_place(resp_a: Any, resp_b: Any, *, bbox_rel_tol: float = 1e-6) -> Diff:
     return True, f"{crs_a.rsplit('/', 1)[-1]} {box_a}"
 
 
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
+    """Compare `[counts, edges]` histogram pairs (2% edge rel tol, 5%/2-unit sum tol, L1 <= 0.08)."""
+    if ha is None and hb is None:
+        return None
+    if not (isinstance(ha, list) and isinstance(hb, list) and len(ha) == 2 and len(hb) == 2):
+        return f"{path}: malformed histogram ({ha!r} vs {hb!r})"
+    ca_h, ea_h = ha
+    cb_h, eb_h = hb
+    if not (isinstance(ca_h, list) and isinstance(ea_h, list) and isinstance(cb_h, list) and isinstance(eb_h, list)):
+        return f"{path}: malformed histogram bins ({ha!r} vs {hb!r})"
+    if len(ca_h) != len(cb_h) or len(ea_h) != len(eb_h):
+        return f"{path}: length mismatch cw=({len(ca_h)},{len(ea_h)}) vs tt=({len(cb_h)},{len(eb_h)})"
+    if eb_h:
+        if not (all(_is_number(x) for x in ea_h) and all(_is_number(y) for y in eb_h)):
+            return f"{path}: non-numeric edges"
+        edge_err = max(abs(float(x) - float(y)) for x, y in zip(ea_h, eb_h))
+        edge_scale = max(1.0, max(abs(float(y)) for y in eb_h))
+        if edge_err / edge_scale > 2e-2:
+            return f"{path}: edges err={edge_err:.4g} (scale={edge_scale:.4g})"
+    if not (all(_is_number(x) for x in ca_h) and all(_is_number(y) for y in cb_h)):
+        return f"{path}: non-numeric counts"
+    sa_h = sum(float(x) for x in ca_h)
+    sb_h = sum(float(y) for y in cb_h)
+    if sb_h > 0.0:
+        if sa_h <= 0.0:
+            return f"{path}: sum cw={sa_h:.1f} vs tt={sb_h:.1f}"
+        if abs(sa_h - sb_h) > max(2.0, 0.05 * sb_h):
+            return f"{path}: sum cw={sa_h:.1f} vs tt={sb_h:.1f}"
+        l1 = sum(abs(float(x) / sa_h - float(y) / sb_h) for x, y in zip(ca_h, cb_h))
+        if l1 > 0.08:
+            return f"{path}: counts L1={l1:.3f} > 0.08"
+    elif sa_h > 0.0:
+        return f"{path}: sum cw={sa_h:.1f} vs tt=0"
+    return None
+
+
 def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
-    """Compare statistics JSON structurally and summary numbers loosely (5% of reference, or 2 units)."""
+    """Compare statistics JSON structurally and numerically.
+
+    Checks `valid_percent` within 1.0 percentage point, `count`/`valid_pixels`/`masked_pixels`
+    within 3% or 2 units, `histogram` edges/sum/normalized L1 (<= 0.08), and other summary
+    numbers within 5% of reference or 2 units.
+    """
     if isinstance(b, dict):
         if not isinstance(a, dict) or set(a) != set(b):
             return f"{path}: keys differ: {sorted(set(a) ^ set(b)) if isinstance(a, dict) else type(a).__name__}"
         for k in b:
-            if k in (
-                "histogram",
-                "majority",
-                "minority",
-                "unique",
-                "count",
-                "sum",
-                "masked_pixels",
-                "valid_pixels",
-                "valid_percent",
-            ):
+            if k in ("majority", "minority", "unique", "sum"):
                 continue
-            d = stats_diff(a[k], b[k], f"{path}.{k}")
+            va, vb = a[k], b[k]
+            if k == "histogram":
+                d = _histogram_diff(va, vb, f"{path}.{k}")
+                if d:
+                    return d
+                continue
+            if k == "valid_percent":
+                if va is None and vb is None:
+                    continue
+                if not (_is_number(va) and _is_number(vb)) or abs(float(va) - float(vb)) > 1.0:
+                    return f"{path}.{k}: {va} vs {vb}"
+                continue
+            if k in ("count", "valid_pixels", "masked_pixels"):
+                if va is None and vb is None:
+                    continue
+                if not (_is_number(va) and _is_number(vb)) or abs(float(va) - float(vb)) > max(2.0, 0.03 * abs(float(vb))):
+                    return f"{path}.{k}: {va} vs {vb}"
+                continue
+            d = stats_diff(va, vb, f"{path}.{k}")
             if d:
                 return d
         return None
-    if isinstance(b, (int, float)) and not isinstance(b, bool):
-        if not isinstance(a, (int, float)) or abs(a - b) > max(2.0, 0.05 * abs(b)):
+    if _is_number(b):
+        if not _is_number(a) or abs(float(a) - float(b)) > max(2.0, 0.05 * abs(float(b))):
             return f"{path}: {a} vs {b}"
         return None
     return None if a == b else f"{path}: {a!r} vs {b!r}"
