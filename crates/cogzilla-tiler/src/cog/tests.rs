@@ -698,7 +698,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://miniswhite_u16.tif", tif_bytes);
-    let cog = Arc::new(OpenedCog::from_index(1274_16, "mem://miniswhite_u16.tif", index));
+    let cog = Arc::new(OpenedCog::from_index(127_416, "mem://miniswhite_u16.tif", index));
     let mut cpu_ctx = TilerContext::new(store.clone(), 8 * 1024 * 1024);
     cpu_ctx.gpu = None;
 
@@ -902,7 +902,7 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
 
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://miniswhite_u8.tif", tif_bytes);
-    let cog = Arc::new(OpenedCog::from_index(1274_08, "mem://miniswhite_u8.tif", index));
+    let cog = Arc::new(OpenedCog::from_index(127_408, "mem://miniswhite_u8.tif", index));
     let mut cpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
     cpu_ctx.gpu = None;
 
