@@ -257,7 +257,7 @@ pub fn matches_any_prefix(prefixes: &[String], uri: &str) -> bool {
 
 /// Same as [`matches_any_prefix`], with opt-in symlink canonicalization for local paths
 /// (`COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS=1`).
-pub fn matches_any_prefix_with_opts(
+pub(super) fn matches_any_prefix_with_opts(
     prefixes: &[String],
     uri: &str,
     resolve_symlinks: bool,

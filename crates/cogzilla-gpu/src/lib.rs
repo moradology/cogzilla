@@ -37,7 +37,7 @@
 //! default) so CPU-only and WebAssembly builds never pull in `wgpu` or GPU drivers.
 
 #![forbid(unsafe_code)]
-#![warn(missing_debug_implementations)]
+#![warn(missing_debug_implementations, unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod batch;
