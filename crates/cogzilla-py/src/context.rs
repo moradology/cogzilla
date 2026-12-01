@@ -21,6 +21,7 @@ use std::sync::{Arc, OnceLock};
 
 use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
 use parking_lot::Mutex;
+#[cfg(not(feature = "gpu"))]
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

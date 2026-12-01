@@ -12,7 +12,7 @@
 //! - [`LimitError`] (`CogzillaError`)
 
 use cogzilla_tiler::{
-    CatalogError, IoError as EngineIoError, ProjError, TilerError, TmsError, ZarrError, ZonalError,
+    CatalogError, IoError as EngineIoError, TilerError, TmsError, ZarrError,
 };
 use pyo3::PyErr;
 use pyo3::create_exception;
@@ -171,23 +171,6 @@ pub fn io_err(err: EngineIoError) -> PyErr {
 
 pub fn tms_err(err: TmsError) -> PyErr {
     BadRequestError::new_err(err.to_string())
-}
-
-pub fn proj_err(err: ProjError) -> PyErr {
-    BadRequestError::new_err(err.to_string())
-}
-
-pub fn zonal_err(err: ZonalError) -> PyErr {
-    match err {
-        ZonalError::BadRequest(msg) => BadRequestError::new_err(msg),
-        ZonalError::SingularTransform
-        | ZonalError::InvalidGeometry(_)
-        | ZonalError::InvalidClassId { .. } => BadRequestError::new_err(err.to_string()),
-        ZonalError::UnsupportedGeometry { .. } => UnsupportedError::new_err(err.to_string()),
-        ZonalError::AllocationLimitExceeded { .. } => LimitError::new_err(err.to_string()),
-        ZonalError::Io(io) => io_err(io),
-        other => CogzillaError::new_err(other.to_string()),
-    }
 }
 
 pub fn catalog_err(err: CatalogError) -> PyErr {
