@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
-    BandSource, ResampleMode, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath,
+    BandSource, ResampleMode, RgbStyle, SingleBandStyle, render_bandmath,
     render_complex_coherence_tile, render_complex_tile, render_dem_algorithm, render_expr_vm,
     render_lupton_rgb, render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
     render_terrain_tile,
@@ -439,7 +439,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 return Ok((
-                    empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
+                    crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                     RenderPath::FusedCpu,
                 ));
             };
@@ -471,7 +471,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             ) else {
                 self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 return Ok((
-                    empty_tile_bytes(N as u32, req.format, req.style.output_bands()),
+                    crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                     RenderPath::FusedCpu,
                 ));
             };

@@ -543,11 +543,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         if scenes.is_empty() {
             return Ok(Some(MosaicRenderReport {
                 output: EncodedOutput {
-                    bytes: cogzilla_kernel::empty_tile_bytes(
-                        geobox.width,
-                        fmt,
-                        plan.style.output_bands(),
-                    ),
+                    bytes: crate::encode::empty_tile_for_style(geobox.width, fmt, &plan.style),
                     content_type: crate::encode::raster_content_type(fmt),
                     path: RenderPath::FusedCpu,
                 },
@@ -1106,10 +1102,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 let scene_hrefs = self.catalog_scene_hrefs(&target_geobox).await?;
                 if scene_hrefs.is_empty() {
                     return Ok(EncodedOutput {
-                        bytes: cogzilla_kernel::empty_tile_bytes(
+                        bytes: crate::encode::empty_tile_for_style(
                             target_geobox.width,
                             fmt,
-                            plan.style.output_bands(),
+                            &plan.style,
                         ),
                         content_type: raster_content_type(fmt),
                         path: RenderPath::FusedCpu,

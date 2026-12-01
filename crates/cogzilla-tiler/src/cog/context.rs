@@ -496,11 +496,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         .empty_short_circuits
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok((
-                        cogzilla_kernel::empty_tile_bytes(
-                            req.tile_size,
-                            req.format,
-                            req.style.output_bands(),
-                        ),
+                        crate::encode::empty_tile_for_style(req.tile_size, req.format, req.style),
                         RenderPath::FusedCpu,
                     ));
                 }
