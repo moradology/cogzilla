@@ -48,6 +48,28 @@ where
     let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
     let engine = Arc::clone(engine);
     let StacContext { prefix: stac_prefix, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
+    let stac_array = array_asked(&pq, sub.last());
+    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
+
+    if method == Method::GET && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _]) {
+        let stac_source = match pgstac_item.take() {
+            Some(item) => StacSource::Item(item),
+            None => match StacSource::from_urls(pq.urls.clone()) {
+                Ok(src) => src,
+                Err(e) => return error_to_http_response(&e),
+            },
+        };
+        let (tms, zs, xs, ys) = match sub {
+            ["tiles", tms, zs, xs, ys] => (*tms, *zs, *xs, *ys),
+            ["tiles", zs, xs, ys] => ("WebMercatorQuad", *zs, *xs, *ys),
+            _ => unreachable!(),
+        };
+        return tiles::handle_tile(
+            &engine, stac_source, stac_prefix, pq, sub, tms, (zs, xs, ys), path, raw_query,
+            if_none_match, stac_array, stac_has_typed_retype,
+        ).await;
+    }
+
     #[cfg(feature = "pgstac")]
     let stac_x_assets = pq.assets.clone();
     let (stac_urls_hdr, stac_item_hdr) = (pq.urls.clone(), pgstac_item.clone());
@@ -57,8 +79,6 @@ where
     }).collect();
     let (stac_req_assets, stac_req_bidx_by_name, stac_req_bidx, stac_req_expr) =
         (pq.assets.clone(), pq.asset_bidx_by_name.clone(), pq.bidx.clone(), pq.expr_raw.clone());
-    let stac_array = array_asked(&pq, sub.last());
-    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
     let attach_resolved_stac_assets = |resp: &mut super::Resp| {
         if resp.status().is_success()
@@ -80,18 +100,6 @@ where
         let mut resp = stats_post::handle_post_statistics(&engine, &method, stac_source, stac_prefix, pq, req).await.unwrap_or_else(|e| error_to_http_response(&e));
         attach_resolved_stac_assets(&mut resp);
         return resp;
-    }
-
-    if method == Method::GET && matches!(sub, ["tiles", _, _, _, _] | ["tiles", _, _, _]) {
-        let (tms, zs, xs, ys) = match sub {
-            ["tiles", tms, zs, xs, ys] => (*tms, *zs, *xs, *ys),
-            ["tiles", zs, xs, ys] => ("WebMercatorQuad", *zs, *xs, *ys),
-            _ => unreachable!(),
-        };
-        return tiles::handle_tile(
-            &engine, stac_source, stac_prefix, pq, sub, tms, (zs, xs, ys), path, raw_query,
-            if_none_match, stac_array, stac_has_typed_retype, &attach_resolved_stac_assets,
-        ).await;
     }
 
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
