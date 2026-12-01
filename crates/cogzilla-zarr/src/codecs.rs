@@ -974,9 +974,10 @@ fn lz4_error(chunk_key: &str, detail: impl Into<String>) -> ZarrError {
 /// Frames that need a dictionary are rejected. Bytes after the frame are ignored, as
 /// `lz4.frame.decompress` ignores them.
 ///
-/// Memory is reserved and written in proportion to the input: the reservation is the header's
-/// content size (rejected when above `expected`) or else `expected`, and never more than 255
-/// times the input length, which is the most LZ4 can expand it to.
+/// Memory is reserved and written in proportion to the input. The header's content size
+/// (rejected when above `expected`) is reserved up front, capped at 255 times the input length,
+/// which is the most LZ4 can expand it to. Without one the vector starts at four times the input
+/// length, capped at `expected`, and grows as blocks arrive.
 fn decompress_lz4_frame(
     src: &[u8],
     expected: usize,
@@ -1045,8 +1046,14 @@ fn decompress_lz4_frame(
     }
     // The most this frame may decode to: what its header declares, else the caller's limit.
     let limit = content_size.map_or(expected, |size| size as usize);
+    // Reserve what the header declares. Without a declared size `expected` may be the 128 MiB
+    // cap, so start from four times the input and let the vector grow from there.
+    let reserve = match content_size {
+        Some(_) => limit.min(src.len().saturating_mul(255)),
+        None => limit.min(src.len().saturating_mul(4)),
+    };
     let mut out = Vec::new();
-    out.try_reserve_exact(limit.min(src.len().saturating_mul(255)))
+    out.try_reserve_exact(reserve)
         .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
 
     let mut content_hasher = (flg & 0x04 != 0).then(|| XxHash32::with_seed(0));
@@ -1081,11 +1088,16 @@ fn decompress_lz4_frame(
                     format!("lz4 frame output exceeds {limit} bytes"),
                 ));
             }
+            out.try_reserve(len)
+                .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
             out.extend_from_slice(block);
         } else {
             // Safe-mode `lz4_flex` writes into an initialised slice. Its length is bounded by the
             // block size, the output limit and LZ4's maximum expansion of this block.
-            out.resize(start + max_block.min(room).min(len.saturating_mul(255)), 0);
+            let fill = max_block.min(room).min(len.saturating_mul(255));
+            out.try_reserve(fill)
+                .map_err(|e| lz4_error(chunk_key, e.to_string()))?;
+            out.resize(start + fill, 0);
             let (decoded, target) = out.split_at_mut(start);
             let written = if linked && start > 0 {
                 let window = &decoded[start.saturating_sub(WINDOW)..];
