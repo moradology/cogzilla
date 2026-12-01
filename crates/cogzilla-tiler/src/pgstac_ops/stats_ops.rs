@@ -94,7 +94,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     scenes: Vec<(String, Vec<String>)>,
     mask: &PolygonMask,
     params: &StatsPlanesParams<'_>,
-    burn_counts: fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, String>,
+    burn_counts: fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>,
 ) -> Result<Option<StatsPlanes>, TilerError> {
     let assets = params.assets;
     let mercator = params.mercator;
@@ -195,8 +195,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             };
             match read {
                 Ok(read) => {
-                    let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)
-                        .map_err(TilerError::BadRequest)?;
+                    let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)?;
                     let read: Vec<Vec<f32>> =
                         read.into_iter().map(|p| resize_nearest(p, size, (width, height))).collect();
                     planes.extend(plan.planes(&read));
@@ -336,7 +335,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             }
         }
         if algorithm.looks_around() && pad == 0 {
-            let inside = burn_counts(mask, bounds, (width, height), mercator).map_err(TilerError::BadRequest)?;
+            let inside = burn_counts(mask, bounds, (width, height), mercator)?;
             for band in &mut canvas {
                 for (v, hit) in band.iter_mut().zip(&inside) {
                     if *hit == 0 {
@@ -345,7 +344,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 }
             }
         }
-        let (bands, described) = algorithm.apply(canvas, whole, width, pixel).map_err(TilerError::BadRequest)?;
+        let (bands, described) = algorithm.apply(canvas, whole, width, pixel)?;
         canvas = bands;
         if pad > 0 {
             (width, height) = (width - 2 * pad, height - 2 * pad);

@@ -55,7 +55,7 @@ pub use self::tile_ops::{
     WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile,
 };
 pub use self::tms_ops::{
-    bbox_3857_to_wgs84_polygon, burn_polygon_counts, burn_polygon_mask,
+    PixelSelectionParamError, bbox_3857_to_wgs84_polygon, burn_polygon_counts, burn_polygon_mask,
     compute_band_statistics_from_planes, coords_in_degrees, float32_bins,
     grid_extent_wgs84_mercator, mosaic_item_assets_to_catalog_scene, pad_degenerate_wgs84_bbox,
     parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs,

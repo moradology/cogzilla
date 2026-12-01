@@ -76,7 +76,7 @@ pub(super) async fn part_image_of(
         let query = check_mosaic_query(&pq, pairs)?;
         let nearest = query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
         let planes_can = planes_read_all(&pq, &query);
-        let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?.flatten();
+        let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| engine_error(&e))?.flatten();
         let array = matches!(ext.or(pq.format_param.as_deref()), Some("npy"));
         let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
         let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;

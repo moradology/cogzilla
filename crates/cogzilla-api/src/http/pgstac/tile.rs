@@ -130,7 +130,7 @@ pub(super) async fn tile(
         }
         let index = normalized_index_as_band_math(&mut pq, Some(ext).filter(|e| !e.is_empty()));
         let query = check_mosaic_query(&pq, pairs)?;
-        let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?.flatten();
+        let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| engine_error(&e))?.flatten();
         let nodata = pq.nodata.map(|v| v as f32);
         let planes_wanted = wants_planes(&pq, &query) || custom.is_some() || nodata.is_some();
         let planes_can = planes_read_all(&pq, &query) && pq.algorithm.is_none();

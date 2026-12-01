@@ -448,7 +448,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let (v, bn, desc) = point_expression("(b2-b1)/(b2+b1);b1*2", &values, &names).unwrap();
     assert_eq!((v, bn, desc), (vec![json!(0.3847939640162507), json!(2120.0)], strs(&["b1", "b2"]), strs(&["(nir_b1-red_b1)/(nir_b1+red_b1)", "red_b1*2"])));
     assert_eq!(point_expression("b1+b2", &[Value::Null, json!(1.0)], &names).unwrap().0, [Value::Null]);
-    assert_eq!(point_expression("nir-red", &values, &names).unwrap_err(), "Invalid band/asset name 'nir'");
+    assert_eq!(point_expression("nir-red", &values, &names).unwrap_err().to_string(), "invalid request: Invalid band/asset name 'nir'");
     let body = json!({ "coordinates": [1.0, 2.0], "values": [1060.0, 2386.0], "band_names": ["red_b1", "nir_b1"], "band_descriptions": ["red_b1", "nir_b1"] });
     let fix = |q: &str| item_fixup(&["point", "1,2"], None, q, Bytes::from(body.to_string()), "application/json");
     let doc: Value = serde_json::from_slice(&fix("assets=red&assets=nir&expression=b2-b1").unwrap().0).unwrap();
@@ -665,16 +665,16 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         let (plan, described) = asset_bands(s, 3, as_band)?;
         let mut out = Vec::new();
         plan.pixel(&[109.0, 79.0, 46.0], &mut out);
-        Ok::<_, String>((out, described))
+        Ok::<_, EngineError>((out, described))
     };
     assert_eq!(pixel(&spec("visual", None, None), false).unwrap(), (vec![109.0, 79.0, 46.0], strs(&["visual_b1", "visual_b2", "visual_b3"])));
     assert_eq!(pixel(&spec("visual", Some(vec![3, 1]), None), false).unwrap(), (vec![46.0, 109.0], strs(&["visual_b3", "visual_b1"])));
     assert_eq!(pixel(&spec("visual", None, Some("b1+b2;b3")), false).unwrap(), (vec![188.0, 46.0], strs(&["visual_b1+b2", "visual_b3"])));
     assert_eq!(pixel(&spec("visual", Some(vec![3]), Some("b1*2")), false).unwrap().0, [218.0]);
     assert_eq!(pixel(&spec("visual", Some(vec![2]), None), true).unwrap(), (vec![79.0], strs(&["visual"])));
-    assert_eq!(pixel(&spec("visual", None, None), true).unwrap_err(), "Can't use `asset_as_band` for multibands asset");
-    assert_eq!(pixel(&spec("visual", Some(vec![9]), None), false).unwrap_err(), "band index 9 out of range (not in (1, 2, 3))");
-    assert_eq!(asset_bands(&spec("red", Some(vec![0]), None), 1, false).err().unwrap(), "band index 0 out of range (not in (1,))");
+    assert_eq!(pixel(&spec("visual", None, None), true).unwrap_err().to_string(), "invalid request: Can't use `asset_as_band` for multibands asset");
+    assert_eq!(pixel(&spec("visual", Some(vec![9]), None), false).unwrap_err().to_string(), "invalid request: band index 9 out of range (not in (1, 2, 3))");
+    assert_eq!(asset_bands(&spec("red", Some(vec![0]), None), 1, false).err().unwrap().to_string(), "invalid request: band index 0 out of range (not in (1,))");
     let planes = asset_bands(&spec("v", None, Some("b2/b1")), 2, false).unwrap().0.planes(&[vec![2.0, 0.0], vec![1.0, 1.0]]);
     assert_eq!((planes[0][0], planes[0][1]), (0.5, f64::MAX));
 }
@@ -858,7 +858,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         ("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#), BandAlgorithm::Openness { kind: cogzilla_tiler::deps::raster::OpennessKind::Negative, radius: 12, directions: 8, z: 1.0 }),
         ("shadows", Some(r#"{"azimuth":180,"altitude":20,"radius":16,"penumbra_deg":0}"#), BandAlgorithm::Shadows { azimuth: 180.0, altitude: 20.0, radius: 16, z: 1.0, penumbra_deg: 0.0 }),
     ] {
-        assert_eq!(BandAlgorithm::parse(name, params), Ok(Some(want)), "{name}");
+        assert_eq!(BandAlgorithm::parse(name, params).unwrap(), Some(want), "{name}");
     }
     assert!(matches!(BandAlgorithm::parse("contours", Some(r#"{"increment":2.5}"#)), Ok(Some(BandAlgorithm::Contours { increment, .. })) if increment == 2.5));
     assert!(matches!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)), Ok(Some(BandAlgorithm::Curvature { kind: cogzilla_tiler::deps::raster::CurvatureKind::Profile, buffer: 3, .. }))));
@@ -870,8 +870,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     ] {
         assert!(BandAlgorithm::parse(name, Some(bad)).is_err(), "{name} {bad}");
     }
-    assert!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"bogus"}"#)).unwrap_err().contains("literal_error"));
-    assert!(BandAlgorithm::parse("openness", Some(r#"{"kind":"bad"}"#)).unwrap_err().contains("literal_error"));
+    assert!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"bogus"}"#)).unwrap_err().to_string().contains("literal_error"));
+    assert!(BandAlgorithm::parse("openness", Some(r#"{"kind":"bad"}"#)).unwrap_err().to_string().contains("literal_error"));
     // Aspect, multidirectional hillshade, curvature, roughness, TPI, SVF, openness, shadows.
     let (east, en) = BandAlgorithm::Aspect { buffer: 0, z: 1.0 }.apply(vec![vec![20.0, 10.0, 0.0, 20.0, 10.0, 0.0, 20.0, 10.0, 0.0]], false, 3, (1.0, 1.0)).unwrap();
     assert!(en == ["aspect"] && (east[0][4] - 90.0).abs() < 1e-4);
@@ -914,7 +914,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         let req = crate::http::band_request::build_render_style(&pq, if def.id == AlgorithmId::Pansharpen { 4 } else { 3 }, SampleType::Float32).unwrap();
         assert!(matches!(req, RenderStyle::Dem { .. } | RenderStyle::Terrain { .. } | RenderStyle::LuptonRgb { .. } | RenderStyle::Pansharpen { .. } | RenderStyle::ExprVm { .. } | RenderStyle::ExprRgb { .. } | RenderStyle::Speckle { .. }), "{}", def.name);
         if def.id == AlgorithmId::NormalizedIndex {
-            assert_eq!(BandAlgorithm::parse(def.name, None), Ok(None));
+            assert_eq!(BandAlgorithm::parse(def.name, None).unwrap(), None);
             let mut pq_ni = crate::http::query::parse_query(Some("assets=red&assets=nir&algorithm=normalizedIndex"));
             assert!(normalized_index_as_band_math(&mut pq_ni, Some("png")) && pq_ni.expr_raw.as_deref() == Some("(b2-b1)/(b2+b1)"));
             continue;

@@ -37,7 +37,7 @@ pub const MAX_BANDS_PER_ITEM: usize = 32;
 pub type PartMask = (Arc<PolygonMask>, tokio::sync::OnceCell<Vec<bool>>);
 
 /// Burn callback turning a WGS84 [`PolygonMask`] into a boolean inside-mask on an output grid.
-pub type BurnMaskFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<bool>, String>;
+pub type BurnMaskFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<bool>, TilerError>;
 
 /// What a mosaic of planes is read over.
 #[derive(Debug)]
@@ -332,9 +332,7 @@ impl Window {
                         let mask = mask.clone();
                         tiler
                             .store
-                            .run_heavy_cpu(move || {
-                                burn_mask(&mask, bbox, out, mercator).map_err(TilerError::BadRequest)
-                            })
+                            .run_heavy_cpu(move || burn_mask(&mask, bbox, out, mercator))
                             .await?
                     })
                     .await?;

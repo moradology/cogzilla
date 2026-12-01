@@ -83,7 +83,6 @@ async fn feature_statistics(
         let (opts, cover_scale, single) = (req.opts.clone(), req.cover_scale, req.single);
         let stats = engine.store.run_heavy_cpu(move || {
             compute_band_statistics_from_planes(planes.canvas, &planes.descriptions, &rings, width, height, &opts, cover_scale, single)
-                .map_err(EngineError::BadRequest)
         }).await??;
         Ok(Some((stats, planes.used)))
     }.await;
@@ -108,7 +107,7 @@ pub(super) async fn mosaic_statistics(
             Some(name) => match BandAlgorithm::parse(name, query_value(pairs, "algorithm_params")) {
                 Ok(Some(a)) => { algorithm = Some(a); None }
                 Ok(None) => return Err(detail(StatusCode::BAD_REQUEST, format!("algorithm '{name}' is not supported on statistics routes (normalizedIndex is not with `expression`)"))),
-                Err(msg) => return Err(detail(StatusCode::BAD_REQUEST, msg)),
+                Err(err) => return Err(engine_error(&err)),
             },
         };
         let size = part_size_from_query(pairs)?;

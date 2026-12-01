@@ -300,8 +300,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     .into_iter()
                     .map(|v| v.as_f64().unwrap_or(f64::NAN))
                     .collect();
-                let (aplan, _) = asset_bands(spec, bands.len(), asset_as_band)
-                    .map_err(TilerError::BadRequest)?;
+                let (aplan, _) = asset_bands(spec, bands.len(), asset_as_band)?;
                 aplan.pixel(&bands, &mut scene_vals);
             }
             if missed || scene_vals.is_empty() {
