@@ -223,7 +223,7 @@ where
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => handle_cog_preview(&engine, &mut pq, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
-            Err(e) => Err(EngineError::BadRequest(e)),
+            Err(e) => Err(EngineError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => match parse_bbox4(bbox_seg) {
             Some((raw_bbox, ext_opt)) => handle_cog_bbox(&engine, &mut pq, raw_bbox, ext_opt, None, cog_has_typed_retype, &mut geo_meta).await,
@@ -232,14 +232,14 @@ where
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => match (parse_bbox4(bbox_seg), parse_wxh_ext(dims_ext)) {
             (Some((raw_bbox, _)), Ok((w, h, ext_opt))) => handle_cog_bbox(&engine, &mut pq, raw_bbox, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
             (None, _) => Err(EngineError::BadRequest("invalid bbox coordinates".into())),
-            (_, Err(e)) => Err(EngineError::BadRequest(e)),
+            (_, Err(e)) => Err(EngineError::BadRequest(e.to_string())),
         },
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
             handle_cog_feature(&engine, &mut pq, req, f.strip_prefix("feature."), None, cog_has_typed_retype, &mut geo_meta).await
         }
         (Method::POST, ["feature", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => handle_cog_feature(&engine, &mut pq, req, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
-            Err(e) => Err(EngineError::BadRequest(e)),
+            Err(e) => Err(EngineError::BadRequest(e.to_string())),
         },
         (_, ["statistics"]) => Err(EngineError::MethodNotAllowed("GET, POST, HEAD")),
         (_, [f]) if *f == "feature" || f.starts_with("feature.") => Err(EngineError::MethodNotAllowed("POST")),

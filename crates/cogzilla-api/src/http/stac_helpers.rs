@@ -147,7 +147,7 @@ pub(super) fn stac_asset_selected_bands<'a>(pq: &'a ParsedQuery, asset_name: &st
 
 pub(super) fn parse_dims_and_ext<'a>(dims_ext_opt: Option<&'a str>, fallback_ext: Option<&'a str>) -> Result<(Option<(u32, u32)>, Option<&'a str>), EngineError> {
     match dims_ext_opt {
-        Some(de) => { let (w, h, e) = parse_wxh_ext(de).map_err(EngineError::BadRequest)?; Ok((Some((w, h)), e)) }
+        Some(de) => { let (w, h, e) = parse_wxh_ext(de).map_err(|err| EngineError::BadRequest(err.to_string()))?; Ok((Some((w, h)), e)) }
         None => Ok((None, fallback_ext)),
     }
 }

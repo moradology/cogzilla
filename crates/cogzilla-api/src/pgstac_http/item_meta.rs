@@ -576,14 +576,14 @@ pub fn check_item_asset_options(
 }
 
 /// Mutate a `/stac` JSON response in-place to match titiler-pgstac's item response shapes.
-pub fn fixup_item_json_doc(
+pub fn fixup_item_json_doc<E>(
     sub: &[&str],
     extent: Option<([f64; 4], i64, i64)>,
     pairs: &[(String, String)],
     doc: &mut Value,
-    apply_point_math: impl FnOnce(&mut Value, &[(String, String)]) -> Result<(), String>,
-    apply_point_expr: impl FnOnce(&str, &[Value], &[String]) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String>,
-) -> Result<(), String> {
+    apply_point_math: impl FnOnce(&mut Value, &[(String, String)]) -> Result<(), E>,
+    apply_point_expr: impl FnOnce(&str, &[Value], &[String]) -> Result<(Vec<Value>, Vec<String>, Vec<String>), E>,
+) -> Result<(), E> {
     let strip = |assets: Option<&mut serde_json::Map<String, Value>>| {
         for info in assets.into_iter().flat_map(|m| m.values_mut()) {
             if let Some(info) = info.as_object_mut() {

@@ -25,7 +25,7 @@ pub(super) struct ZarrQuery {
     pub(super) dst_crs: Option<u16>,
     pub(super) shape_mask: bool,
     pub(super) area_weighted: bool,
-    pub(super) stats_opts: Result<crate::stats::StatsOptions, String>,
+    pub(super) stats_opts: Result<crate::stats::StatsOptions, Arc<crate::engine::EngineError>>,
 }
 
 /// Split comma-separated `dim1=val1,dim2=val2` selector strings when every comma-separated
@@ -55,7 +55,7 @@ fn expand_sel_specs(raw: Vec<String>) -> Vec<String> {
 impl ZarrQuery {
     pub(super) fn from_parts(common: RequestParams, mut zp: ZarrParams) -> Self {
         zp.sel = expand_sel_specs(zp.sel);
-        let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(|e| e.to_string());
+        let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(Arc::new);
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
         let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));

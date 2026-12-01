@@ -78,28 +78,33 @@ pub fn parse_y_scale_ext(seg: &str) -> Option<(u32, Option<u32>, Option<&str>)> 
     Some((y, scale, ext))
 }
 
-pub fn parse_wxh_ext(seg: &str) -> Result<(u32, u32, Option<&str>), String> {
+/// Error returned by [`parse_wxh_ext`] when a `{w}x{h}[.{ext}]` path segment is invalid.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DimsParseError {
+    #[error("invalid dimensions '{0}', expected {{w}}x{{h}}[.{{ext}}]")]
+    InvalidFormat(String),
+    #[error("requested dimensions {w}x{h} must be >= 1x1")]
+    ZeroDimension { w: u32, h: u32 },
+    #[error("requested dimensions {w}x{h} exceed maximum allowed size 4096x4096")]
+    ExceedsMaximum { w: u32, h: u32 },
+}
+
+pub fn parse_wxh_ext(seg: &str) -> Result<(u32, u32, Option<&str>), DimsParseError> {
     let (dims, ext) = match seg.split_once('.') {
         Some((d, e)) => (d, Some(e)),
         None => (seg, None),
     };
     let Some((ws, hs)) = dims.split_once('x') else {
-        return Err(format!(
-            "invalid dimensions '{seg}', expected {{w}}x{{h}}[.{{ext}}]"
-        ));
+        return Err(DimsParseError::InvalidFormat(seg.to_string()));
     };
     let (Some(w), Some(h)) = (parse_u32_like(ws), parse_u32_like(hs)) else {
-        return Err(format!(
-            "invalid dimensions '{seg}', expected {{w}}x{{h}}[.{{ext}}]"
-        ));
+        return Err(DimsParseError::InvalidFormat(seg.to_string()));
     };
     if w == 0 || h == 0 {
-        return Err(format!("requested dimensions {w}x{h} must be >= 1x1"));
+        return Err(DimsParseError::ZeroDimension { w, h });
     }
     if w > 4096 || h > 4096 {
-        return Err(format!(
-            "requested dimensions {w}x{h} exceed maximum allowed size 4096x4096"
-        ));
+        return Err(DimsParseError::ExceedsMaximum { w, h });
     }
     Ok((w, h, ext))
 }

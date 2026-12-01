@@ -25,8 +25,8 @@ pub(super) fn collection_search(
         collection,
         pairs,
         looks_like_datetime,
-        |s| cogzilla_tiler::deps::catalog::cql2::text::to_json(s).map_err(|e| e.to_string()),
-        |v| cogzilla_tiler::deps::catalog::cql2::text::json_to_json(v).map_err(|e| e.to_string()),
+        cogzilla_tiler::deps::catalog::cql2::text::to_json,
+        cogzilla_tiler::deps::catalog::cql2::text::json_to_json,
     )
     .map_err(param_error)
 }

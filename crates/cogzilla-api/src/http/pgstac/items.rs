@@ -151,13 +151,14 @@ pub(in crate::http) fn item_fixup(
     let Ok(mut doc) = serde_json::from_slice::<Value>(&body) else { return Ok((body, content_type)); };
     let pairs = query_pairs(raw_query);
     let ext_tuple = extent.map(|e| (e.wgs84, e.minzoom, e.maxzoom));
-    fixup_item_json_doc(sub, ext_tuple, &pairs, &mut doc, point_asset_math, |e, v, d| {
-        point_expression(e, v, d).map_err(|err| match err {
-            EngineError::BadRequest(msg) => msg,
-            other => other.to_string(),
-        })
-    })
-    .map_err(|msg| detail(StatusCode::BAD_REQUEST, msg))?;
+    fixup_item_json_doc(sub, ext_tuple, &pairs, &mut doc, point_asset_math, point_expression)
+        .map_err(|err| {
+            let msg = match err {
+                EngineError::BadRequest(msg) => msg,
+                other => other.to_string(),
+            };
+            detail(StatusCode::BAD_REQUEST, msg)
+        })?;
     Ok((Bytes::from(doc.to_string()), content_type))
 }
 

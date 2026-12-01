@@ -48,7 +48,7 @@ impl ZarrMaskRunner {
             .q
             .stats_opts
             .as_ref()
-            .map_err(|d| ZarrError::InvalidSelection { detail: d.clone() })?;
+            .map_err(|d| ZarrError::InvalidSelection { detail: d.to_string() })?;
         Ok(self
             .reader
             .mask_statistics_json(
@@ -74,7 +74,7 @@ pub(super) async fn handle_statistics(
     super::super::statistics::reject_zones_url_with_body(q.common.zones_url.as_deref(), &body_bytes)?;
 
     let reader = open_zarr_reader(engine, q, true, true).await?;
-    let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.clone()))?;
+    let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.to_string()))?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let body = reader
