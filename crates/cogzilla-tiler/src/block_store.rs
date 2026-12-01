@@ -20,12 +20,12 @@ static NEXT_BLOCK_STORE_COG_ID: AtomicU64 = AtomicU64::new(1u64 << 61);
 /// Allocate a process-unique synthetic [`OpenedCog::id`] for generic [`CogBlockStore`]
 /// views and standalone opens (disjoint from `TilerContext::next_cog_id`).
 #[inline]
-pub fn next_block_store_cog_id() -> u64 {
+pub(crate) fn next_block_store_cog_id() -> u64 {
     NEXT_BLOCK_STORE_COG_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Generic fallback helper for fetching COG blocks over any [`ByteStore`].
-pub async fn generic_get_blocks<S: ByteStore, const APPLY_MASK: bool>(
+pub(crate) async fn generic_get_blocks<S: ByteStore, const APPLY_MASK: bool>(
     store: &S,
     cache: &Arc<SingleflightBlockCache>,
     raw_cache: &Arc<RawBlockCache>,
@@ -62,7 +62,7 @@ pub async fn generic_get_blocks<S: ByteStore, const APPLY_MASK: bool>(
 }
 
 /// Generic fallback helper for sampling coarse overview blocks over any [`ByteStore`].
-pub async fn generic_sample_coarse_blocks<S: ByteStore>(
+pub(crate) async fn generic_sample_coarse_blocks<S: ByteStore>(
     store: &S,
     cache: &Arc<SingleflightBlockCache>,
     raw_cache: &Arc<RawBlockCache>,

@@ -62,7 +62,7 @@ pub(crate) struct TileWindow {
 }
 
 impl TileWindow {
-    pub fn from_proj(ifd: &IfdMeta, proj: &ProjectedMaskWindow) -> Self {
+    pub(crate) fn from_proj(ifd: &IfdMeta, proj: &ProjectedMaskWindow) -> Self {
         let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
         let (tw, th) = (ifd.tile_width as usize, ifd.tile_height as usize);
         let (tx0, tx1) = (proj.c0 / tw, (proj.c1 - 1) / tw);
@@ -83,7 +83,7 @@ impl TileWindow {
         }
     }
 
-    pub fn plane_indices(&self, ifd: &IfdMeta, plane: u16) -> Vec<Option<u32>> {
+    pub(crate) fn plane_indices(&self, ifd: &IfdMeta, plane: u16) -> Vec<Option<u32>> {
         let mut indices = Vec::with_capacity(self.blocks_x * self.blocks_y);
         for ty in self.ty0..self.ty0 + self.blocks_y {
             for tx in self.tx0..self.tx0 + self.blocks_x {
@@ -93,7 +93,7 @@ impl TileWindow {
         indices
     }
 
-    pub async fn fetch_cog_tiles<S: CogBlockStore>(
+    pub(crate) async fn fetch_cog_tiles<S: CogBlockStore>(
         &self,
         ctx: &TilerContext<S>,
         cog: &Arc<OpenedCog>,
@@ -115,7 +115,7 @@ impl TileWindow {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn stitch_tiles_into(
+    pub(crate) fn stitch_tiles_into(
         &self,
         tiles: &[Option<Arc<DecodedTile>>],
         band_in_tile: usize,
@@ -142,7 +142,7 @@ impl TileWindow {
         }
     }
 
-    pub fn stitch_tiles(
+    pub(crate) fn stitch_tiles(
         &self,
         tiles: &[Option<Arc<DecodedTile>>],
         band_in_tile: usize,
@@ -303,7 +303,7 @@ pub(crate) struct ExactGeomContext {
 }
 
 impl ExactGeomContext {
-    pub fn build(
+    pub(crate) fn build(
         proj: &ProjectedMaskWindow,
         crs: &CrsModel,
         p2c: &Affine2D,
@@ -341,14 +341,14 @@ impl ExactGeomContext {
         }
     }
 
-    pub fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
+    pub(crate) fn stats_for_plane(&self, pixels: &[f32], desc: &str, opts: &StatsOptions) -> serde_json::Value {
         compute_weighted_band_stats_with_geom(
             pixels, &self.cov, self.win_w, self.win_h, &self.area_model, opts.area_weighted,
             self.geom_kind, self.line_len_m.as_deref(), self.total_poly_area_px, desc, opts,
         )
     }
 
-    pub fn try_gpu_bands(
+    pub(crate) fn try_gpu_bands(
         &self,
         gpu: Option<&GpuBackend>,
         stats: &EngineStats,
@@ -367,7 +367,7 @@ impl ExactGeomContext {
     }
 
     /// Evaluate compiled band expressions on `band_bufs` with GPU fast paths and CPU fallback.
-    pub fn eval_expr_stats(
+    pub(crate) fn eval_expr_stats(
         &self,
         band_bufs: &[(u16, Vec<f32>)],
         exprs: &[(String, cogzilla_kernel::ExprProgram)],
@@ -535,6 +535,7 @@ pub(crate) fn admit_exact_window(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &Arc<OpenedCog>,
