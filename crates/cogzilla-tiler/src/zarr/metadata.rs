@@ -32,21 +32,48 @@ pub fn resolve_default_multiscale_group(
     }
 }
 
+/// Parameters for [`resolve_multiscale_group_for_tile`].
+pub struct ZarrMultiscaleTileParams<'a, Z: ZarrStore> {
+    pub caches: &'a ZarrCaches,
+    pub url: Option<&'a str>,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub hierarchy: &'a ZarrHierarchy,
+    pub explicit_group: Option<&'a str>,
+    pub variable: Option<&'a str>,
+    pub dst_crs: &'a CrsModel,
+    pub tile_bounds: [f64; 4],
+    pub out_dim: u32,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrMultiscaleTileParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrMultiscaleTileParams")
+            .field("url", &self.url)
+            .field("explicit_group", &self.explicit_group)
+            .field("variable", &self.variable)
+            .field("out_dim", &self.out_dim)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Resolve the best GeoZarr / OME-Zarr multiscale pyramid group for a tile request when no
 /// explicit `group` is pinned (#375).
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
-    caches: &ZarrCaches,
-    url: Option<&str>,
-    validator: &str,
-    store: &Z,
-    hierarchy: &ZarrHierarchy,
-    explicit_group: Option<&str>,
-    variable: Option<&str>,
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    out_dim: u32,
+    params: &ZarrMultiscaleTileParams<'_, Z>,
 ) -> Option<String> {
+    let ZarrMultiscaleTileParams {
+        caches,
+        url,
+        validator,
+        store,
+        hierarchy,
+        explicit_group,
+        variable,
+        dst_crs,
+        tile_bounds,
+        out_dim,
+    } = *params;
     let mut effective_group = explicit_group.map(str::to_string);
     if effective_group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
@@ -56,15 +83,15 @@ pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
             && let Some(base_meta) = base_g.array(&base_lvl.variable)
             && let Ok(base_geo) = caches
-                .resolve_geo_cached(
+                .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                     url,
                     validator,
                     store,
-                    &base_g,
-                    Some(&base_lvl.group_path),
-                    &base_lvl.variable,
-                    base_meta,
-                )
+                    group: &base_g,
+                    group_path: Some(&base_lvl.group_path),
+                    variable: &base_lvl.variable,
+                    meta: base_meta,
+                })
                 .await
         {
             let base_res = base_geo.nominal_resolution();
@@ -320,7 +347,15 @@ pub async fn build_zarr_validate_json<Z: ZarrStore>(
     let sharding = ShardingConfig::from_meta(sel_var.meta)?;
     let codecs: Vec<&str> = sel_var.meta.codecs.iter().map(|c| c.name.as_str()).collect();
     let geo_res = caches
-        .resolve_geo_cached(url, validator, store, group, group_path, &sel_var.name, sel_var.meta)
+        .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
+            url,
+            validator,
+            store,
+            group,
+            group_path,
+            variable: &sel_var.name,
+            meta: sel_var.meta,
+        })
         .await;
     let mut warnings = Vec::new();
     if !hierarchy.is_consolidated() {

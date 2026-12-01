@@ -11,7 +11,8 @@ use super::reader::ZarrReader;
 use super::render::resolve_temporal_axis_and_slices;
 use super::store_adapter::{ZarrByteStore, zarr_err_to_tiler_err};
 use super::timeseries::{
-    TimeseriesPointsOutput, TimeseriesZonesOutput, timeseries_at_points, timeseries_over_zones,
+    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrPointsTimeseriesParams,
+    ZarrZonesTimeseriesParams, timeseries_at_points, timeseries_over_zones,
 };
 
 impl<S: ZarrByteStore> ZarrReader<S> {
@@ -41,19 +42,19 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .await
         .map_err(zarr_err_to_tiler_err)?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
-        timeseries_at_points(
-            store_arc,
-            &self.asset.caches,
-            self.asset.store_prefix.clone(),
-            &self.asset.variable,
-            Arc::new(self.asset.meta.clone()),
-            &self.asset.dims,
-            &self.asset.geo,
-            &resolved,
+        timeseries_at_points(ZarrPointsTimeseriesParams {
+            store: store_arc,
+            caches: &self.asset.caches,
+            store_prefix: self.asset.store_prefix.clone(),
+            var_name: &self.asset.variable,
+            meta: Arc::new(self.asset.meta.clone()),
+            dims: &self.asset.dims,
+            geo: &self.asset.geo,
+            resolved: &resolved,
             points_lonlat,
             nodata,
             unscale,
-        )
+        })
         .await
     }
 
@@ -86,21 +87,21 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .await
         .map_err(zarr_err_to_tiler_err)?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
-        timeseries_over_zones(
-            store_arc,
-            &self.asset.caches,
-            self.asset.store_prefix.clone(),
-            &self.asset.variable,
-            Arc::new(self.asset.meta.clone()),
-            &self.asset.dims,
-            &self.asset.geo,
-            &resolved,
+        timeseries_over_zones(ZarrZonesTimeseriesParams {
+            store: store_arc,
+            caches: &self.asset.caches,
+            store_prefix: self.asset.store_prefix.clone(),
+            var_name: &self.asset.variable,
+            meta: Arc::new(self.asset.meta.clone()),
+            dims: &self.asset.dims,
+            geo: &self.asset.geo,
+            resolved: &resolved,
             zones,
             area_weighted,
             nodata,
             unscale,
             stats_opts,
-        )
+        })
         .await
     }
 

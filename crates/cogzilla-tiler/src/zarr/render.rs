@@ -23,17 +23,20 @@ use crate::gpu::{
     ZarrGpuSourceKey,
 };
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::grid_coords::{BuiltZarrRectCoords, build_zarr_rect_coords};
+use crate::zarr::grid_coords::{
+    BuiltZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
+};
 
 pub use super::render_encode::{
-    configure_band_source, encode_zarr_f64_plane, encode_zarr_npy,
+    ZarrF64EncodeParams, configure_band_source, encode_zarr_f64_plane, encode_zarr_npy,
     encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed, encode_zarr_raw_tif,
     f32_plane_to_le_bytes, resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
 pub use super::selection::{
-    ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts,
-    ZarrRenderSpec, coord_range_hint, effective_zarr_nodata, find_coord_meta, read_zarr_window,
-    resolve_non_spatial_slices_parts, resolve_temporal_axis_and_slices, resolve_zarr_selection,
+    ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrNonSpatialSliceParams,
+    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams, coord_range_hint,
+    effective_zarr_nodata, find_coord_meta, read_zarr_window, resolve_non_spatial_slices_parts,
+    resolve_temporal_axis_and_slices, resolve_zarr_selection,
 };
 
 fn build_gpu_source_key<'a>(
@@ -91,23 +94,53 @@ fn alg_halo_pixels(alg: Option<&ZarrAlg>, step_x: f64) -> usize {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn try_render_zarr_gpu(
-    gpu: Option<&GpuBackend>,
-    store_url: &str,
-    validator: &str,
-    array_path: &str,
-    selection: &ZarrBandSelection,
-    built: &BuiltZarrRectCoords,
-    src: &BandSource<'_>,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Option<Bytes> {
+/// Parameters for [`try_render_zarr_gpu`].
+#[derive(Clone, Copy)]
+pub struct ZarrGpuRenderParams<'a> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub store_url: &'a str,
+    pub validator: &'a str,
+    pub array_path: &'a str,
+    pub selection: &'a ZarrBandSelection,
+    pub built: &'a BuiltZarrRectCoords,
+    pub src: &'a BandSource<'a>,
+    pub dst_bounds: [f64; 4],
+    pub dst_epsg: u16,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: &'a ZarrRenderSpec,
+    pub fmt: OutputFormat,
+}
+
+impl std::fmt::Debug for ZarrGpuRenderParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrGpuRenderParams")
+            .field("store_url", &self.store_url)
+            .field("array_path", &self.array_path)
+            .field("out_w", &self.out_w)
+            .field("out_h", &self.out_h)
+            .finish_non_exhaustive()
+    }
+}
+
+pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
+    let ZarrGpuRenderParams {
+        gpu,
+        store_url,
+        validator,
+        array_path,
+        selection,
+        built,
+        src,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        opts,
+        spec,
+        fmt,
+    } = *params;
     let gpu = gpu?;
     let coords = built
         .coords
@@ -343,42 +376,64 @@ pub fn try_render_zarr_gpu(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`render_zarr_rect_scalar_plane`].
+pub struct ZarrRectScalarParams<'a, Z: ZarrStore> {
+    pub store: &'a Z,
+    pub caches: &'a ZarrCaches,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub out_w: u32,
+    pub out_h: u32,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: ZarrRenderSpec,
+    pub mode_override: Option<ResampleMode>,
+    pub gpu: Option<&'a dyn TemporalCubeGpu>,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrRectScalarParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrRectScalarParams")
+            .field("out_w", &self.out_w)
+            .field("out_h", &self.out_h)
+            .finish_non_exhaustive()
+    }
+}
+
 pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
-    store: &Z,
-    caches: &ZarrCaches,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    out_w: u32,
-    out_h: u32,
-    opts: &ZarrRenderOpts,
-    mut spec: ZarrRenderSpec,
-    mode_override: Option<ResampleMode>,
-    gpu: Option<&dyn TemporalCubeGpu>,
+    params: ZarrRectScalarParams<'_, Z>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let ZarrRectScalarParams {
+        store,
+        caches,
+        sel_var,
+        geo,
+        selection,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        opts,
+        mut spec,
+        mode_override,
+        gpu,
+    } = params;
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = alg_halo_pixels(spec.alg.as_ref(), step_x);
     let halo = expr_halo + alg_halo;
-    let Some(built) = build_zarr_rect_coords(
+    let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs,
-        None,
         dst_bounds,
         geo,
-        ifd_w,
-        ifd_h,
         out_w,
         out_h,
         halo,
-        None,
-        false,
-    )?
+        poly_mask: None,
+    })?
     else {
         return Err(ZarrError::NotFound {
             key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
@@ -386,21 +441,21 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     };
 
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
-        16,
-        &caps,
-        opts.nodata,
-        opts.unscale,
+        x0: built.wx0,
+        y0: built.wy0,
+        x1: built.wx1,
+        y1: built.wy1,
+        max_concurrency: 16,
+        caps: &caps,
+        nodata: opts.nodata,
+        unscale: opts.unscale,
         gpu,
-    )
+    })
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -435,56 +490,67 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Result<Bytes, ZarrError> {
-    Ok(render_zarr_coords_to_bytes_with_path(
-        gpu, stats, caches, store_url, validator, store, sel_var, geo, selection, dst_crs,
-        dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, spec, fmt,
-    )
-    .await?
-    .0)
+/// Parameters for [`render_zarr_coords_to_bytes`] and [`render_zarr_coords_to_bytes_with_path`].
+pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
+    pub gpu: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store_url: &'a str,
+    pub validator: &'a str,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub dst_crs: &'a CrsModel,
+    pub dst_bounds: [f64; 4],
+    pub dst_epsg: u16,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub opts: &'a ZarrRenderOpts,
+    pub spec: &'a ZarrRenderSpec,
+    pub fmt: OutputFormat,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrCoordsRenderParams")
+            .field("store_url", &self.store_url)
+            .field("out_w", &self.out_w)
+            .field("out_h", &self.out_h)
+            .finish_non_exhaustive()
+    }
+}
+
+pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
+    params: &ZarrCoordsRenderParams<'_, Z>,
+) -> Result<Bytes, ZarrError> {
+    Ok(render_zarr_coords_to_bytes_with_path(params).await?.0)
+}
+
 pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
-    gpu: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store_url: &str,
-    validator: &str,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
-    opts: &ZarrRenderOpts,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
+    params: &ZarrCoordsRenderParams<'_, Z>,
 ) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
+    let ZarrCoordsRenderParams {
+        gpu,
+        stats,
+        caches,
+        store_url,
+        validator,
+        store,
+        sel_var,
+        geo,
+        selection,
+        dst_crs,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        poly_mask,
+        opts,
+        spec,
+        fmt,
+    } = *params;
     use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
@@ -493,21 +559,15 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
             ),
         });
     }
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let Some(built) = build_zarr_rect_coords(
+    let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs,
-        Some(dst_epsg),
         dst_bounds,
         geo,
-        ifd_w,
-        ifd_h,
         out_w,
         out_h,
-        0,
+        halo: 0,
         poly_mask,
-        true,
-    )?
+    })?
     else {
         return Err(ZarrError::NotFound {
             key: if poly_mask.is_some() {
@@ -520,21 +580,21 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
 
     let caps = ZarrCaps::from_env();
     let temporal_gpu = gpu.and_then(|g| g.temporal_cube_gpu());
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
-        16,
-        &caps,
-        opts.nodata,
-        opts.unscale,
-        temporal_gpu,
-    )
+        x0: built.wx0,
+        y0: built.wy0,
+        x1: built.wx1,
+        y1: built.wy1,
+        max_concurrency: 16,
+        caps: &caps,
+        nodata: opts.nodata,
+        unscale: opts.unscale,
+        gpu: temporal_gpu,
+    })
     .await?;
     let refs = wb.block_refs();
     let src = configure_band_source(
@@ -554,30 +614,30 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
                 .coords
                 .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, opts.resample);
         return Ok((
-            encode_zarr_f64_plane(
-                &vals,
+            encode_zarr_f64_plane(&ZarrF64EncodeParams {
+                vals: &vals,
                 out_w,
                 out_h,
                 dst_bounds,
                 dst_epsg,
                 out_dtype,
-                opts.return_mask,
-                opts.tiff_options,
+                return_mask: opts.return_mask,
+                tiff_options: opts.tiff_options,
                 fmt,
-            ),
+            }),
             RenderPath::FusedCpu,
         ));
     }
 
     if !src.is_complex()
-        && let Some(gpu_bytes) = try_render_zarr_gpu(
+        && let Some(gpu_bytes) = try_render_zarr_gpu(&ZarrGpuRenderParams {
             gpu,
             store_url,
             validator,
-            &sel_var.store_prefix,
+            array_path: &sel_var.store_prefix,
             selection,
-            &built,
-            &src,
+            built: &built,
+            src: &src,
             dst_bounds,
             dst_epsg,
             out_w,
@@ -585,7 +645,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
             opts,
             spec,
             fmt,
-        )
+        })
     {
         if let Some(st) = stats {
             st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
@@ -606,19 +666,15 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
         opts.complex_mode
     };
     if halo > 0
-        && let Some(halo_built) = build_zarr_rect_coords(
+        && let Some(halo_built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
             dst_crs,
-            Some(dst_epsg),
             dst_bounds,
             geo,
-            ifd_w,
-            ifd_h,
             out_w,
             out_h,
             halo,
-            None,
-            false,
-        )?
+            poly_mask: None,
+        })?
     {
         let plane = if halo_built.wx0 >= built.wx0
             && halo_built.wy0 >= built.wy0
@@ -633,21 +689,21 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
                 effective_cm,
             )
         } else {
-            let wb_h = read_zarr_window(
+            let wb_h = read_zarr_window(&ZarrWindowReadParams {
                 store,
                 caches,
                 sel_var,
                 selection,
-                halo_built.wx0,
-                halo_built.wy0,
-                halo_built.wx1,
-                halo_built.wy1,
-                16,
-                &caps,
-                opts.nodata,
-                opts.unscale,
-                temporal_gpu,
-            )
+                x0: halo_built.wx0,
+                y0: halo_built.wy0,
+                x1: halo_built.wx1,
+                y1: halo_built.wy1,
+                max_concurrency: 16,
+                caps: &caps,
+                nodata: opts.nodata,
+                unscale: opts.unscale,
+                gpu: temporal_gpu,
+            })
             .await?;
             let refs_h = wb_h.block_refs();
             let src_h = configure_band_source(

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::algorithms::DemParams;
 use crate::zarr::cache::{ZarrCacheStats, ZarrCaches};
 use crate::zarr::render::{
-    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, resolve_zarr_selection,
+    ZarrAlg, ZarrBandSelection, ZarrRenderSpec, ZarrSelectionParams, resolve_zarr_selection,
 };
 
 /// Owned counterpart to [`SelectedVariable`] for moving across `'static` async closures
@@ -573,15 +573,15 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
             select_variable(hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
         && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
         && let Ok(lvl_geo) = caches
-            .resolve_geo_cached(
+            .resolve_geo_cached(&crate::zarr::cache::ZarrGeoResolveParams {
                 url,
                 validator,
                 store,
-                &lvl_group,
-                Some(&lvl.group_path),
-                &lvl_var.name,
-                lvl_var.meta,
-            )
+                group: &lvl_group,
+                group_path: Some(&lvl.group_path),
+                variable: &lvl_var.name,
+                meta: lvl_var.meta,
+            })
             .await
     {
         out.store_prefix = lvl_var.store_prefix.clone();
@@ -589,19 +589,20 @@ pub async fn resolve_zarr_profile_target<'a, Z: ZarrStore>(
         out.x_axis = lvl_var.dims.x_axis;
         out.y_axis = lvl_var.dims.y_axis;
         out.geo = lvl_geo;
-        if let Ok(sel_res @ ZarrBandSelection::Single(_)) = resolve_zarr_selection(
-            store,
-            hierarchy,
-            &lvl_group,
-            &lvl_var,
-            sel,
-            bidx,
-            decode_times,
-            temporal_op,
-            trend_unit,
-            threshold_explicit,
-        )
-        .await
+        if let Ok(sel_res @ ZarrBandSelection::Single(_)) =
+            resolve_zarr_selection(&ZarrSelectionParams {
+                store,
+                hierarchy,
+                group: &lvl_group,
+                sel_var: &lvl_var,
+                sel_params: sel,
+                bidx_0based: bidx,
+                decode_times,
+                temporal_op,
+                trend_unit,
+                threshold_explicit,
+            })
+            .await
         {
             out.band_idx = sel_res.single_band_idx();
         }

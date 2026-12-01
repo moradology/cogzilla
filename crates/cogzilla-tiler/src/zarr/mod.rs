@@ -36,14 +36,13 @@ pub use self::asset::{
 pub use self::reader::ZarrReader;
 pub use self::cache::{
     MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES, MAX_ZARR_SHARD_INDEX_CACHE_BYTES, ZarrCacheStats,
-    ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics, ZarrRefCache, ZarrRemoteChunkCache,
-    ZarrShardIndexCache,
+    ZarrCaches, ZarrGeoCache, ZarrGeoResolveParams, ZarrHierarchyCache, ZarrMetrics, ZarrRefCache,
+    ZarrRemoteChunkCache, ZarrShardIndexCache,
 };
-pub use self::grid::plan_zarr_rect_uv;
-pub use self::grid::ZarrRectPlan;
+pub use self::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 pub use self::grid_coords::{
-    BuiltZarrRectCoords, ZarrRectCoords, build_zarr_rect_coords, crs_is_separable_axis,
-    crs_models_exact_same, sample_zarr_scalar,
+    BuiltZarrRectCoords, ZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
+    crs_is_separable_axis, crs_models_exact_same, sample_zarr_scalar,
 };
 pub use self::grid_plan::{
     build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
@@ -51,7 +50,9 @@ pub use self::grid_plan::{
 };
 pub use self::render_encode::window_blocks_as_band_source;
 pub use self::render::{
-    ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
+    ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrCoordsRenderParams,
+    ZarrF64EncodeParams, ZarrGpuRenderParams, ZarrNonSpatialSliceParams, ZarrRectScalarParams,
+    ZarrRenderOpts, ZarrRenderSpec, ZarrSelectionParams, ZarrWindowReadParams,
     configure_band_source, coord_range_hint, effective_zarr_nodata, encode_zarr_f64_plane,
     encode_zarr_npy, encode_zarr_plane_typed, encode_zarr_plane_with_halo_typed,
     encode_zarr_raw_tif, f32_plane_to_le_bytes, find_coord_meta, make_zarr_multiband_key,
@@ -68,9 +69,9 @@ pub use self::store_open::{
     zarr_validators_hash,
 };
 pub use self::metadata::{
-    build_zarr_bounds_json, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
-    build_zarr_info_geojson, build_zarr_info_json, build_zarr_validate_json,
-    resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
+    ZarrMultiscaleTileParams, build_zarr_bounds_json, build_zarr_coordinate_json,
+    build_zarr_dataset_dict_json, build_zarr_info_geojson, build_zarr_info_json,
+    build_zarr_validate_json, resolve_default_multiscale_group, resolve_multiscale_group_for_tile,
 };
 pub use self::ops::{
     OwnedSelectedVariable, ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
@@ -81,24 +82,26 @@ pub use self::ops::{
     zarr_bbox_to_wgs84,
 };
 pub use self::tile::{
-    compute_contour_grid_dims, compute_preview_dims, compute_zarr_whole_stats_json,
-    extract_zarr_contours_bytes, parse_dims_ext, query_zarr_point_single,
-    render_zarr_contours_full, render_zarr_tile_fast_256, render_zarr_tile_raster_bytes,
-    split_bbox_ext,
+    ZarrContourExtractParams, ZarrContoursFullParams, ZarrPointQueryParams, ZarrTileFast256Params,
+    ZarrTileRenderParams, ZarrWholeStatsParams, compute_contour_grid_dims, compute_preview_dims,
+    compute_zarr_whole_stats_json, extract_zarr_contours_bytes, parse_dims_ext,
+    query_zarr_point_single, render_zarr_contours_full, render_zarr_tile_fast_256,
+    render_zarr_tile_raster_bytes, split_bbox_ext,
 };
 pub use self::timeseries::{
     PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, TimeseriesPointSeries,
-    TimeseriesPointsOutput, TimeseriesZonesOutput, build_timeseries_plan, eval_zone_slice_stats,
-    f64_to_json, is_points_geojson, prepare_feature_slots, prepare_mask_slots, slice_time_label,
-    timeseries_at_points, timeseries_over_zones,
+    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrFeatureSlotParams, ZarrMaskSlotParams,
+    ZarrPointsTimeseriesParams, ZarrZonesTimeseriesParams, build_timeseries_plan,
+    eval_zone_slice_stats, f64_to_json, is_points_geojson, prepare_feature_slots,
+    prepare_mask_slots, slice_time_label, timeseries_at_points, timeseries_over_zones,
 };
 pub use self::timeseries_exec::{
     TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
     run_zones_timeseries,
 };
 pub use self::zonal::{
-    PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot, compute_zarr_mask_stats,
-    compute_zarr_mask_stats_for_asset,
+    PreparedZarrZone, ZarrAssetMaskStatsParams, ZarrMaskStatsParams, ZoneChunkPixel, ZoneChunkSlot,
+    compute_zarr_mask_stats, compute_zarr_mask_stats_for_asset,
 };
 
 /// Flush all cached Zarr refs, hierarchies, curvilinear BVHs, remote chunks, and shard indexes

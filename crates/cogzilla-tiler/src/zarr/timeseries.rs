@@ -91,22 +91,37 @@ pub struct PreparedFeatureSlots {
     pub is_empty: bool,
 }
 
+/// Parameters for [`prepare_mask_slots`].
+#[derive(Debug)]
+pub struct ZarrMaskSlotParams<'a> {
+    pub meta: &'a ArrayMeta,
+    pub dims: &'a ArrangedDims,
+    pub geo: &'a ZarrGeo,
+    pub mask: &'a PolygonMask,
+    pub area_weighted: bool,
+    pub empty_if_outside: bool,
+    pub tile_w: usize,
+    pub tile_h: usize,
+}
+
 /// Pre-rasterize a [`PolygonMask`] and merge its active `(tx, ty)` spatial chunks into
 /// `active_map` / `active_chunks` so multiple zones share decoded chunks across the entire
 /// temporal cube.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_mask_slots(
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    geo: &ZarrGeo,
-    mask: &PolygonMask,
-    area_weighted: bool,
-    empty_if_outside: bool,
-    tile_w: usize,
-    tile_h: usize,
+    params: &ZarrMaskSlotParams<'_>,
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
+    let ZarrMaskSlotParams {
+        meta,
+        dims,
+        geo,
+        mask,
+        area_weighted,
+        empty_if_outside,
+        tile_w,
+        tile_h,
+    } = *params;
     let Some(zone) = PreparedZarrZone::prepare(meta, dims, geo, mask, empty_if_outside)
         .map_err(zarr_err_to_tiler_err)?
     else {
@@ -138,32 +153,50 @@ pub fn prepare_mask_slots(
     })
 }
 
+/// Parameters for [`prepare_feature_slots`].
+#[derive(Debug)]
+pub struct ZarrFeatureSlotParams<'a> {
+    pub meta: &'a ArrayMeta,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub geojson: &'a Value,
+    pub coord_crs_model: Option<&'a CrsModel>,
+    pub area_weighted: bool,
+    pub empty_if_outside: bool,
+    pub tile_w: usize,
+    pub tile_h: usize,
+}
+
 /// GeoJSON convenience wrapper around [`prepare_mask_slots`].
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_feature_slots(
-    meta: &ArrayMeta,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    geojson: &Value,
-    coord_crs_model: Option<&CrsModel>,
-    area_weighted: bool,
-    empty_if_outside: bool,
-    tile_w: usize,
-    tile_h: usize,
+    params: &ZarrFeatureSlotParams<'_>,
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
-    let (mask, _bbox) = PolygonMask::from_geojson_in_crs(geojson, coord_crs_model)
-        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
-    prepare_mask_slots(
+    let ZarrFeatureSlotParams {
         meta,
-        &sel_var.dims,
+        sel_var,
         geo,
-        &mask,
+        geojson,
+        coord_crs_model,
         area_weighted,
         empty_if_outside,
         tile_w,
         tile_h,
+    } = *params;
+    let (mask, _bbox) = PolygonMask::from_geojson_in_crs(geojson, coord_crs_model)
+        .map_err(|e| TilerError::BadRequest(e.to_string()))?;
+    prepare_mask_slots(
+        &ZarrMaskSlotParams {
+            meta,
+            dims: &sel_var.dims,
+            geo,
+            mask: &mask,
+            area_weighted,
+            empty_if_outside,
+            tile_w,
+            tile_h,
+        },
         active_map,
         active_chunks,
     )
@@ -195,21 +228,47 @@ pub fn eval_zone_slice_stats(
     acc.finalize_json(feat.geom_kind, None, var_name)
 }
 
+/// Parameters for [`timeseries_at_points`].
+pub struct ZarrPointsTimeseriesParams<'a> {
+    pub store: Arc<dyn ZarrStore>,
+    pub caches: &'a ZarrCaches,
+    pub store_prefix: String,
+    pub var_name: &'a str,
+    pub meta: Arc<ArrayMeta>,
+    pub dims: &'a ArrangedDims,
+    pub geo: &'a ZarrGeo,
+    pub resolved: &'a ResolvedTemporalAxis,
+    pub points_lonlat: &'a [(f64, f64)],
+    pub nodata: Option<f64>,
+    pub unscale: bool,
+}
+
+impl std::fmt::Debug for ZarrPointsTimeseriesParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrPointsTimeseriesParams")
+            .field("store_prefix", &self.store_prefix)
+            .field("var_name", &self.var_name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Extract chunk-amortized timeseries at one or more WGS84 `(lon, lat)` points.
-#[allow(clippy::too_many_arguments)]
 pub async fn timeseries_at_points(
-    store: Arc<dyn ZarrStore>,
-    caches: &ZarrCaches,
-    store_prefix: String,
-    var_name: &str,
-    meta: Arc<ArrayMeta>,
-    dims: &ArrangedDims,
-    geo: &ZarrGeo,
-    resolved: &ResolvedTemporalAxis,
-    points_lonlat: &[(f64, f64)],
-    nodata: Option<f64>,
-    unscale: bool,
+    params: ZarrPointsTimeseriesParams<'_>,
 ) -> Result<TimeseriesPointsOutput, TilerError> {
+    let ZarrPointsTimeseriesParams {
+        store,
+        caches,
+        store_prefix,
+        var_name,
+        meta,
+        dims,
+        geo,
+        resolved,
+        points_lonlat,
+        nodata,
+        unscale,
+    } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
     let ifd_w = meta.shape[dims.x_axis] as usize;
@@ -315,23 +374,51 @@ pub async fn timeseries_at_points(
     })
 }
 
+/// Parameters for [`timeseries_over_zones`].
+pub struct ZarrZonesTimeseriesParams<'a> {
+    pub store: Arc<dyn ZarrStore>,
+    pub caches: &'a ZarrCaches,
+    pub store_prefix: String,
+    pub var_name: &'a str,
+    pub meta: Arc<ArrayMeta>,
+    pub dims: &'a ArrangedDims,
+    pub geo: &'a ZarrGeo,
+    pub resolved: &'a ResolvedTemporalAxis,
+    pub zones: &'a [PolygonMask],
+    pub area_weighted: bool,
+    pub nodata: Option<f64>,
+    pub unscale: bool,
+    pub stats_opts: &'a StatsOptions,
+}
+
+impl std::fmt::Debug for ZarrZonesTimeseriesParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrZonesTimeseriesParams")
+            .field("store_prefix", &self.store_prefix)
+            .field("var_name", &self.var_name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Extract chunk-amortized zonal statistics timeseries over one or more [`PolygonMask`] zones.
-#[allow(clippy::too_many_arguments)]
 pub async fn timeseries_over_zones(
-    store: Arc<dyn ZarrStore>,
-    caches: &ZarrCaches,
-    store_prefix: String,
-    var_name: &str,
-    meta: Arc<ArrayMeta>,
-    dims: &ArrangedDims,
-    geo: &ZarrGeo,
-    resolved: &ResolvedTemporalAxis,
-    zones: &[PolygonMask],
-    area_weighted: bool,
-    nodata: Option<f64>,
-    unscale: bool,
-    stats_opts: &StatsOptions,
+    params: ZarrZonesTimeseriesParams<'_>,
 ) -> Result<TimeseriesZonesOutput, TilerError> {
+    let ZarrZonesTimeseriesParams {
+        store,
+        caches,
+        store_prefix,
+        var_name,
+        meta,
+        dims,
+        geo,
+        resolved,
+        zones,
+        area_weighted,
+        nodata,
+        unscale,
+        stats_opts,
+    } = params;
     let plan = build_timeseries_plan(&meta, dims, resolved, nodata, unscale)
         .map_err(zarr_err_to_tiler_err)?;
     let tile_w = (meta.chunk_shape[dims.x_axis] as usize).max(1);
@@ -342,14 +429,16 @@ pub async fn timeseries_over_zones(
     let mut prepared: Vec<PreparedFeatureSlots> = Vec::with_capacity(zones.len());
     for mask in zones {
         prepared.push(prepare_mask_slots(
-            &meta,
-            dims,
-            geo,
-            mask,
-            area_weighted,
-            true,
-            tile_w,
-            tile_h,
+            &ZarrMaskSlotParams {
+                meta: &meta,
+                dims,
+                geo,
+                mask,
+                area_weighted,
+                empty_if_outside: true,
+                tile_w,
+                tile_h,
+            },
             &mut active_map,
             &mut active_chunks,
         )?);
@@ -465,7 +554,6 @@ pub struct PreparedPointTimeseries {
 impl PreparedPointTimeseries {
     /// Plan a single `(px, py)` point in `coord_crs` (or WGS84 if `None`), returning `NotFound`
     /// when outside the dataset bounds.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_single(
         meta: &ArrayMeta,
         dims: &ArrangedDims,
@@ -633,7 +721,6 @@ pub struct PreparedZonesTimeseries {
 }
 
 impl PreparedZonesTimeseries {
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         sel_var: &SelectedVariable<'_>,
         geo: &ZarrGeo,
@@ -662,15 +749,17 @@ impl PreparedZonesTimeseries {
             fc_meta.reserve(feats.len());
             for feat in feats {
                 let prepared = prepare_feature_slots(
-                    sel_var.meta,
-                    sel_var,
-                    geo,
-                    feat,
-                    coord_crs_model,
-                    area_weighted,
-                    true,
-                    tile_w,
-                    tile_h,
+                    &ZarrFeatureSlotParams {
+                        meta: sel_var.meta,
+                        sel_var,
+                        geo,
+                        geojson: feat,
+                        coord_crs_model,
+                        area_weighted,
+                        empty_if_outside: true,
+                        tile_w,
+                        tile_h,
+                    },
                     &mut active_map,
                     &mut active_chunks,
                 )?;
@@ -682,15 +771,17 @@ impl PreparedZonesTimeseries {
             }
         } else {
             let prepared = prepare_feature_slots(
-                sel_var.meta,
-                sel_var,
-                geo,
-                geojson,
-                coord_crs_model,
-                area_weighted,
-                false,
-                tile_w,
-                tile_h,
+                &ZarrFeatureSlotParams {
+                    meta: sel_var.meta,
+                    sel_var,
+                    geo,
+                    geojson,
+                    coord_crs_model,
+                    area_weighted,
+                    empty_if_outside: false,
+                    tile_w,
+                    tile_h,
+                },
                 &mut active_map,
                 &mut active_chunks,
             )?;

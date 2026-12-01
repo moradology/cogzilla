@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use crate::engine_stats::EngineStats;
 use crate::gpu::{GpuBackend, try_gpu_weighted_polygon_bands};
 use crate::zarr::cache::ZarrCaches;
-use crate::zarr::render::{ZarrBandSelection, configure_band_source, read_zarr_window};
+use crate::zarr::render::{
+    ZarrBandSelection, ZarrWindowReadParams, configure_band_source, read_zarr_window,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
@@ -229,26 +231,55 @@ impl PreparedZarrZone {
     }
 }
 
+/// Parameters for [`compute_zarr_mask_stats`].
+pub struct ZarrMaskStatsParams<'a, Z: ZarrStore> {
+    pub gpu_backend: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store: &'a Z,
+    pub sel_var: &'a SelectedVariable<'a>,
+    pub geo: &'a ZarrGeo,
+    pub selection: &'a ZarrBandSelection,
+    pub mask: &'a PolygonMask,
+    pub area_weighted: bool,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub opts: &'a StatsOptions,
+    pub empty_if_outside: bool,
+    pub temporal_gpu: Option<&'a dyn TemporalCubeGpu>,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrMaskStatsParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrMaskStatsParams")
+            .field("area_weighted", &self.area_weighted)
+            .field("unscale", &self.unscale)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
 /// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
 /// when a hardware GPU backend is available.
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
-    gpu_backend: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store: &Z,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    selection: &ZarrBandSelection,
-    mask: &PolygonMask,
-    area_weighted: bool,
-    unscale: bool,
-    nodata: Option<f64>,
-    opts: &StatsOptions,
-    empty_if_outside: bool,
-    temporal_gpu: Option<&dyn TemporalCubeGpu>,
+    params: &ZarrMaskStatsParams<'_, Z>,
 ) -> Result<Value, ZarrError> {
+    let ZarrMaskStatsParams {
+        gpu_backend,
+        stats,
+        caches,
+        store,
+        sel_var,
+        geo,
+        selection,
+        mask,
+        area_weighted,
+        unscale,
+        nodata,
+        opts,
+        empty_if_outside,
+        temporal_gpu,
+    } = *params;
     let var_name = sel_var.name.as_str();
     let var_meta = sel_var.meta;
     let Some(zone) =
@@ -260,21 +291,21 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
     };
 
     let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window(
+    let wb = read_zarr_window(&ZarrWindowReadParams {
         store,
         caches,
         sel_var,
         selection,
-        zone.c0 as u32,
-        zone.r0 as u32,
-        (zone.c0 + zone.win_w) as u32,
-        (zone.r0 + zone.win_h) as u32,
-        16,
-        &caps,
+        x0: zone.c0 as u32,
+        y0: zone.r0 as u32,
+        x1: (zone.c0 + zone.win_w) as u32,
+        y1: (zone.r0 + zone.win_h) as u32,
+        max_concurrency: 16,
+        caps: &caps,
         nodata,
         unscale,
-        temporal_gpu,
-    )
+        gpu: temporal_gpu,
+    })
     .await?;
 
     let refs = wb.block_refs();
@@ -356,25 +387,55 @@ pub async fn compute_zarr_mask_stats<Z: ZarrStore>(
     Ok(json!({ "b1": b1 }))
 }
 
+/// Parameters for [`compute_zarr_mask_stats_for_asset`].
+pub struct ZarrAssetMaskStatsParams<'a, Z: ZarrStore> {
+    pub gpu_backend: Option<&'a GpuBackend>,
+    pub stats: Option<&'a EngineStats>,
+    pub caches: &'a ZarrCaches,
+    pub store: &'a Z,
+    pub store_prefix: &'a str,
+    pub var_name: &'a str,
+    pub meta: &'a ArrayMeta,
+    pub dims: &'a ArrangedDims,
+    pub geo: &'a ZarrGeo,
+    pub pinned: &'a [(usize, u64)],
+    pub mask: &'a PolygonMask,
+    pub area_weighted: bool,
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+    pub opts: &'a StatsOptions,
+}
+
+impl<Z: ZarrStore> std::fmt::Debug for ZarrAssetMaskStatsParams<'_, Z> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZarrAssetMaskStatsParams")
+            .field("store_prefix", &self.store_prefix)
+            .field("var_name", &self.var_name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Convenience wrapper for single-slice Zarr asset polygon statistics.
-#[allow(clippy::too_many_arguments)]
 pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
-    gpu_backend: Option<&GpuBackend>,
-    stats: Option<&EngineStats>,
-    caches: &ZarrCaches,
-    store: &Z,
-    store_prefix: &str,
-    var_name: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    geo: &ZarrGeo,
-    pinned: &[(usize, u64)],
-    mask: &PolygonMask,
-    area_weighted: bool,
-    unscale: bool,
-    nodata: Option<f64>,
-    opts: &StatsOptions,
+    params: &ZarrAssetMaskStatsParams<'_, Z>,
 ) -> Result<Value, ZarrError> {
+    let ZarrAssetMaskStatsParams {
+        gpu_backend,
+        stats,
+        caches,
+        store,
+        store_prefix,
+        var_name,
+        meta,
+        dims,
+        geo,
+        pinned,
+        mask,
+        area_weighted,
+        unscale,
+        nodata,
+        opts,
+    } = *params;
     let sel_var = SelectedVariable {
         name: var_name.to_string(),
         store_prefix: store_prefix.to_string(),
@@ -384,22 +445,22 @@ pub async fn compute_zarr_mask_stats_for_asset<Z: ZarrStore>(
         valid_max: None,
     };
     let selection = ZarrBandSelection::Single(pinned.to_vec());
-    compute_zarr_mask_stats(
+    compute_zarr_mask_stats(&ZarrMaskStatsParams {
         gpu_backend,
         stats,
         caches,
         store,
-        &sel_var,
+        sel_var: &sel_var,
         geo,
-        &selection,
+        selection: &selection,
         mask,
         area_weighted,
         unscale,
         nodata,
         opts,
-        false,
-        gpu_backend.and_then(|g| g.temporal_cube_gpu()),
-    )
+        empty_if_outside: false,
+        temporal_gpu: gpu_backend.and_then(|g| g.temporal_cube_gpu()),
+    })
     .await
 }
 
