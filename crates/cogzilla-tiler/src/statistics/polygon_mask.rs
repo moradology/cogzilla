@@ -240,21 +240,36 @@ pub(super) fn build_tile_polygon_mask(
     }
 }
 
+pub(super) struct StridedTileMaskParams<'a> {
+    pub(super) ifd: &'a cogzilla_tiff::IfdMeta,
+    pub(super) crs: &'a cogzilla_proj::CrsModel,
+    pub(super) pm: &'a PolygonMask,
+    pub(super) tx: u32,
+    pub(super) ty: u32,
+    pub(super) x_max: usize,
+    pub(super) y_max: usize,
+    pub(super) lx0: usize,
+    pub(super) ly0: usize,
+    pub(super) step: usize,
+}
+
 /// Build a compact polygon mask on the strided sample grid `(lx0..x_max).step_by(step)` ×
 /// `(ly0..y_max).step_by(step)` for overview-less IFDs exceeding `max_size`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_tile_polygon_mask_strided(
-    ifd: &cogzilla_tiff::IfdMeta,
-    crs: &cogzilla_proj::CrsModel,
-    pm: &PolygonMask,
-    tx: u32,
-    ty: u32,
-    x_max: usize,
-    y_max: usize,
-    lx0: usize,
-    ly0: usize,
-    step: usize,
+    p: &StridedTileMaskParams<'_>,
 ) -> Option<(Vec<u8>, usize)> {
+    let StridedTileMaskParams {
+        ifd,
+        crs,
+        pm,
+        tx,
+        ty,
+        x_max,
+        y_max,
+        lx0,
+        ly0,
+        step,
+    } = *p;
     if tile_probe_outside_polygon(ifd, crs, pm, tx, ty, x_max, y_max) {
         return None;
     }

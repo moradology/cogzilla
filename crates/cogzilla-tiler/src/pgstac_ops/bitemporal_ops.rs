@@ -432,7 +432,6 @@ pub struct TemporalTileGeom {
 
 /// Resolve tile geometry, buffered bounds, and CRS for either `WebMercatorQuad` or any other TMS.
 /// Returns `Ok(None)` when the tile is out of bounds (HTTP 204).
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_temporal_tile_geom(
     tms_def: &'static cogzilla_tms::TmsDef,
     zs: &str,

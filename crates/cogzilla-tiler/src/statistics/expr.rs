@@ -76,24 +76,43 @@ pub(super) fn stats_band_blocks(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ExprStatsParams<'a> {
+    pub(super) cog: &'a OpenedCog,
+    pub(super) ifd_idx: usize,
+    pub(super) ifd: &'a cogzilla_tiff::IfdMeta,
+    pub(super) poly_mask: Option<&'a PolygonMask>,
+    pub(super) unscale: bool,
+    pub(super) nodata_override: Option<f32>,
+    pub(super) step: usize,
+    pub(super) tile_xs: &'a Option<Vec<Vec<usize>>>,
+    pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
+    pub(super) total_pixels: usize,
+    pub(super) mask_total_pixels: usize,
+    pub(super) opts: &'a StatsOptions,
+    pub(super) exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
+    pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
+}
+
 pub(super) fn compute_expression_statistics_cpu(
-    cog: &OpenedCog,
-    ifd_idx: usize,
-    ifd: &cogzilla_tiff::IfdMeta,
-    poly_mask: Option<&PolygonMask>,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    step: usize,
-    tile_xs: &Option<Vec<Vec<usize>>>,
-    tile_ys: &Option<Vec<Vec<usize>>>,
-    total_pixels: usize,
-    mask_total_pixels: usize,
+    p: &ExprStatsParams<'_>,
     fetched: StatsTiles,
-    opts: &StatsOptions,
-    exprs: &[(String, cogzilla_kernel::ExprProgram)],
-    gpu: Option<&crate::gpu::GpuBackend>,
 ) -> serde_json::Value {
+    let ExprStatsParams {
+        cog,
+        ifd_idx,
+        ifd,
+        poly_mask,
+        unscale,
+        nodata_override,
+        step,
+        tile_xs,
+        tile_ys,
+        total_pixels,
+        mask_total_pixels,
+        opts,
+        exprs,
+        gpu,
+    } = *p;
     let denom_pixels = if poly_mask.is_some() {
         mask_total_pixels
     } else {

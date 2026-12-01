@@ -204,6 +204,15 @@ pub(crate) fn composite_rgba_first(
     }
 }
 
+struct MosaicSceneFoldParams<'a> {
+    scenes: &'a [Vec<String>],
+    scene_req: TileDispatch<'a>,
+    unscale: bool,
+    ahead: usize,
+    skip_unopened: bool,
+    total_pixels: usize,
+}
+
 struct SceneFoldOutcome {
     filled: usize,
     opened_any: bool,
@@ -412,7 +421,6 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     /// Read `f32` band planes of one raster over a WebMercator tile.
-    #[allow(clippy::too_many_arguments)]
     pub async fn raster_planes(
         &self,
         uri: &str,
@@ -562,17 +570,19 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn fold_mosaic_scenes(
         &self,
-        scenes: &[Vec<String>],
-        scene_req: TileDispatch<'_>,
-        unscale: bool,
-        ahead: usize,
-        skip_unopened: bool,
-        total_pixels: usize,
+        p: &MosaicSceneFoldParams<'_>,
         mut on_scene: impl FnMut(&Bytes, &mut usize),
     ) -> Result<SceneFoldOutcome, TilerError> {
+        let MosaicSceneFoldParams {
+            scenes,
+            scene_req,
+            unscale,
+            ahead,
+            skip_unopened,
+            total_pixels,
+        } = *p;
         let mut filled = 0usize;
         let mut opened_any = false;
         let mut last_err: Option<TilerError> = None;
@@ -677,12 +687,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             let outcome = self
                 .fold_mosaic_scenes(
-                    scenes,
-                    scene_req,
-                    false,
-                    ahead,
-                    skip_unopened,
-                    total_pixels,
+                    &MosaicSceneFoldParams {
+                        scenes,
+                        scene_req,
+                        unscale: false,
+                        ahead,
+                        skip_unopened,
+                        total_pixels,
+                    },
                     |src, filled| {
                         if src.len() == f32_bands * total_pixels * 8 {
                             composite_float_first::<f64, f64>(
@@ -751,12 +763,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 empty_tile_bytes(req.tile_size, OutputFormat::RawF32, f32_bands);
             let outcome = self
                 .fold_mosaic_scenes(
-                    scenes,
-                    scene_req,
-                    false,
-                    ahead,
-                    skip_unopened,
-                    total_pixels,
+                    &MosaicSceneFoldParams {
+                        scenes,
+                        scene_req,
+                        unscale: false,
+                        ahead,
+                        skip_unopened,
+                        total_pixels,
+                    },
                     |src, filled| {
                         if src.as_ptr() == empty_f32_sentinel.as_ptr() {
                             return;
@@ -813,12 +827,14 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         let outcome = self
             .fold_mosaic_scenes(
-                scenes,
-                base_scene_req,
-                req.unscale,
-                ahead,
-                skip_unopened,
-                total_pixels,
+                &MosaicSceneFoldParams {
+                    scenes,
+                    scene_req: base_scene_req,
+                    unscale: req.unscale,
+                    ahead,
+                    skip_unopened,
+                    total_pixels,
+                },
                 |src, filled| {
                     if src.as_ptr() == empty_rgba_sentinel.as_ptr() {
                         return;

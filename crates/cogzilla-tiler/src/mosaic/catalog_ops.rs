@@ -464,20 +464,49 @@ async fn open_scene_cogs<S: CogBlockStore>(
     Ok(out)
 }
 
+/// Parameters for [`query_mosaic_point_native`].
+pub struct MosaicPointQueryParams<'a> {
+    pub mosaic: &'a ResolvedMosaic,
+    pub params: &'a CatalogFilterParams,
+    pub xy: (f64, f64),
+    pub lonlat: (f64, f64),
+    pub mercator: (f64, f64),
+    pub expr_raw: Option<&'a str>,
+    pub bidx: &'a [u16],
+    pub unscale: bool,
+    pub nodata: Option<f64>,
+}
+
+impl std::fmt::Debug for MosaicPointQueryParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicPointQueryParams")
+            .field("xy", &self.xy)
+            .field("lonlat", &self.lonlat)
+            .field("mercator", &self.mercator)
+            .field("expr_raw", &self.expr_raw)
+            .field("bidx", &self.bidx)
+            .field("unscale", &self.unscale)
+            .field("nodata", &self.nodata)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Query a point against a [`ResolvedMosaic`] across up to 16 overlapping scenes.
-#[allow(clippy::too_many_arguments)]
 pub async fn query_mosaic_point_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
-    mosaic: &ResolvedMosaic,
-    params: &CatalogFilterParams,
-    (x, y): (f64, f64),
-    (lon, lat): (f64, f64),
-    (mx, my): (f64, f64),
-    expr_raw: Option<&str>,
-    bidx: &[u16],
-    unscale: bool,
-    nodata: Option<f64>,
+    p: &MosaicPointQueryParams<'_>,
 ) -> Result<Value, TilerError> {
+    let MosaicPointQueryParams {
+        mosaic,
+        params,
+        xy: (x, y),
+        lonlat: (lon, lat),
+        mercator: (mx, my),
+        expr_raw,
+        bidx,
+        unscale,
+        nodata,
+    } = *p;
     let (scenes, grouped) = query_scenes_3857(mosaic, [mx, my, mx, my], params, None).await?;
     let mut assets_out = Vec::new();
     let mut opened_any = false;

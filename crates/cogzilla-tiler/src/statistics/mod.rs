@@ -22,11 +22,12 @@ use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
 
-use self::cpu::compute_statistics_cpu;
+use self::cpu::{CpuStatsParams, compute_statistics_cpu};
 use self::polygon_mask::{
-    build_tile_polygon_mask, build_tile_polygon_mask_strided, tile_probe_outside_polygon,
+    StridedTileMaskParams, build_tile_polygon_mask, build_tile_polygon_mask_strided,
+    tile_probe_outside_polygon,
 };
-use self::resampled::{compute_resampled_statistics, polygon_window_dims};
+use self::resampled::{ResampledStatsParams, compute_resampled_statistics, polygon_window_dims};
 use self::tiles::StatsTiles;
 
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
@@ -592,7 +593,19 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             Some((out_w, out_h))
         };
         if dims.is_some() && opts.resample != ResampleMode::Nearest {
-            return compute_resampled_statistics(engine, cog, &crs, out_w, out_h, unscale, nodata_override, opts).await;
+            return compute_resampled_statistics(
+                engine,
+                &ResampledStatsParams {
+                    cog,
+                    crs: &crs,
+                    out_w,
+                    out_h,
+                    unscale,
+                    nodata_override,
+                    opts,
+                },
+            )
+            .await;
         }
         (idx, 1usize, dims, out_w * out_h, 0usize)
     };
@@ -687,9 +700,18 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                                 let y0_tile = (ty * ifd.tile_height) as usize;
                                 let lx0 = (step - (x0_tile % step)) % step;
                                 let ly0 = (step - (y0_tile % step)) % step;
-                                build_tile_polygon_mask_strided(
-                                    &ifd, &crs, &pm, tx, ty, x_max, y_max, lx0, ly0, step,
-                                )
+                                build_tile_polygon_mask_strided(&StridedTileMaskParams {
+                                    ifd: &ifd,
+                                    crs: &crs,
+                                    pm: &pm,
+                                    tx,
+                                    ty,
+                                    x_max,
+                                    y_max,
+                                    lx0,
+                                    ly0,
+                                    step,
+                                })
                             } else {
                                 build_tile_polygon_mask(&ifd, &crs, &pm, tx, ty, x_max, y_max)
                             };
@@ -841,34 +863,36 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let val = engine
             .run_heavy_cpu(move || {
                 compute_statistics_cpu(
-                    &cog_owned,
-                    ifd_idx,
-                    &crs,
-                    pm_owned.as_ref(),
-                    unscale,
-                    nodata_override,
-                    step,
-                    sample_dims,
+                    &CpuStatsParams {
+                        cog: &cog_owned,
+                        ifd_idx,
+                        poly_mask: pm_owned.as_ref(),
+                        unscale,
+                        nodata_override,
+                        step,
+                        sample_dims,
+                        opts: &opts_owned,
+                        gpu: gpu_owned.as_deref(),
+                    },
                     fetched,
-                    &opts_owned,
-                    gpu_owned.as_deref(),
                 )
             })
             .await;
         Ok(val)
     } else {
         Ok(compute_statistics_cpu(
-            cog,
-            ifd_idx,
-            &crs,
-            poly_mask,
-            unscale,
-            nodata_override,
-            step,
-            sample_dims,
+            &CpuStatsParams {
+                cog,
+                ifd_idx,
+                poly_mask,
+                unscale,
+                nodata_override,
+                step,
+                sample_dims,
+                opts,
+                gpu: engine.gpu.as_deref(),
+            },
             fetched,
-            opts,
-            engine.gpu.as_deref(),
         ))
     }
 }

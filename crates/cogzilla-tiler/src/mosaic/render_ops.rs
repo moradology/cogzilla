@@ -202,21 +202,33 @@ pub(crate) fn classify_scene_render_result(
     }
 }
 
+pub(crate) struct RawSceneFoldParams<'a> {
+    pub(crate) raw: &'a [u8],
+    pub(crate) n_px: usize,
+    pub(crate) method: Selection,
+    pub(crate) integer: bool,
+    pub(crate) absent: f32,
+    pub(crate) quality_expr: Option<&'a str>,
+    pub(crate) limit_hint: &'a str,
+}
+
 /// Validate, lazily initialize, check memory budgets, and fold one raw `f32` CHW scene
 /// into `fold`. Returns `Ok(true)` if the scene was added or `Ok(false)` if its shape
 /// did not match.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_raw_f32_scene_to_fold(
     fold: &mut Option<Fold>,
     taken: &mut usize,
-    raw: &[u8],
-    n_px: usize,
-    method: Selection,
-    integer: bool,
-    absent: f32,
-    quality_expr: Option<&str>,
-    limit_hint: &str,
+    p: &RawSceneFoldParams<'_>,
 ) -> Result<bool, TilerError> {
+    let RawSceneFoldParams {
+        raw,
+        n_px,
+        method,
+        integer,
+        absent,
+        quality_expr,
+        limit_hint,
+    } = *p;
     if n_px == 0 || !raw.len().is_multiple_of(n_px * 4) {
         return Ok(false);
     }
@@ -265,24 +277,45 @@ pub(crate) fn push_raw_f32_scene_to_fold(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for [`render_scene_crs_bbox`].
+#[derive(Debug)]
+pub struct SceneCrsBboxParams<'a> {
+    pub cogs: &'a [Arc<OpenedCog>],
+    pub bbox: [f64; 4],
+    pub dst_crs: &'a CrsModel,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub bands: &'a RenderStyle,
+    pub resample: ResampleMode,
+    pub fmt: OutputFormat,
+    pub nodata: Option<f32>,
+    pub custom_lut: Option<&'a CustomColormap>,
+    pub cf: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+    pub unscale: bool,
+}
+
 pub async fn render_scene_crs_bbox<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    out_w: u32,
-    out_h: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    fmt: OutputFormat,
-    nodata: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    cf: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    p: &SceneCrsBboxParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    let SceneCrsBboxParams {
+        cogs,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+    } = *p;
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
         return render_multi_asset_bbox_with_ortho(
@@ -356,18 +389,43 @@ pub struct MosaicTileSpec {
     pub unscale: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
+/// Callbacks for [`render_mosaic_scenes_pixel_selection`].
+pub struct MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint> {
+    pub apply_unscale: FUnscale,
+    pub resolve_lut: FLut,
+    pub resolve_resample: FResample,
+    pub paint_fn: FPaint,
+}
+
+impl<FUnscale, FLut, FResample, FPaint> std::fmt::Debug
+    for MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicPixelSelectionCallbacks")
+            .finish_non_exhaustive()
+    }
+}
+
+pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore, FUnscale, FLut, FResample, FPaint>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     failed_out: &mut Vec<String>,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
-    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
-) -> Result<Bytes, TilerError> {
+    cb: MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint>,
+) -> Result<Bytes, TilerError>
+where
+    FUnscale: Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    FLut: Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
+    FResample: Fn(&OpenedCog) -> ResampleMode,
+    FPaint: Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
+{
+    let MosaicPixelSelectionCallbacks {
+        apply_unscale,
+        resolve_lut,
+        resolve_resample,
+        paint_fn,
+    } = cb;
     let scenes = &scenes[..scenes.len().min(64)];
     let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
     let bbox_3857 = web_mercator_buffered_3857_bbox(
@@ -419,9 +477,25 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         let resample = resolve_resample(&cogs[0]);
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
-                tiler, &cogs, bbox_3857, &CrsModel::Epsg3857, out_dim, out_dim, None, &scene_bands,
-                resample, OutputFormat::RawF32, None, None, None, opts.return_mask, opts.unscale,
-            ).await,
+                tiler,
+                &SceneCrsBboxParams {
+                    cogs: &cogs,
+                    bbox: bbox_3857,
+                    dst_crs: &CrsModel::Epsg3857,
+                    out_w: out_dim,
+                    out_h: out_dim,
+                    poly_mask: None,
+                    bands: &scene_bands,
+                    resample,
+                    fmt: OutputFormat::RawF32,
+                    nodata: None,
+                    custom_lut: None,
+                    cf: None,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                },
+            )
+            .await,
             scene,
             Some(failed_out),
             &mut last_err,
@@ -439,13 +513,15 @@ pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
         push_raw_f32_scene_to_fold(
             &mut fold,
             &mut taken,
-            &raw,
-            n_px,
-            method,
-            integer,
-            absent,
-            opts.quality_expr,
-            "tile_size, buffer, or band count",
+            &RawSceneFoldParams {
+                raw: &raw,
+                n_px,
+                method,
+                integer,
+                absent,
+                quality_expr: opts.quality_expr,
+                limit_hint: "tile_size, buffer, or band count",
+            },
         )?;
     }
 
@@ -536,10 +612,12 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             treq,
             opts,
             failed_out,
-            apply_unscale,
-            resolve_lut,
-            resolve_resample,
-            paint_fn,
+            MosaicPixelSelectionCallbacks {
+                apply_unscale,
+                resolve_lut,
+                resolve_resample,
+                paint_fn,
+            },
         )
         .await;
     }
@@ -606,20 +684,22 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
                 let raw = match classify_scene_render_result(
                     render_scene_crs_bbox(
                         tiler,
-                        &cogs,
-                        bbox_3857,
-                        &CrsModel::Epsg3857,
-                        out_dim,
-                        out_dim,
-                        None,
-                        &scene_bands,
-                        resample,
-                        OutputFormat::RawF32,
-                        None,
-                        None,
-                        None,
-                        opts.return_mask,
-                        opts.unscale,
+                        &SceneCrsBboxParams {
+                            cogs: &cogs,
+                            bbox: bbox_3857,
+                            dst_crs: &CrsModel::Epsg3857,
+                            out_w: out_dim,
+                            out_h: out_dim,
+                            poly_mask: None,
+                            bands: &scene_bands,
+                            resample,
+                            fmt: OutputFormat::RawF32,
+                            nodata: None,
+                            custom_lut: None,
+                            cf: None,
+                            return_mask: opts.return_mask,
+                            unscale: opts.unscale,
+                        },
                     )
                     .await,
                     scene,
@@ -712,20 +792,22 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
             let scene_rgba = match classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
-                    &cogs,
-                    bbox_3857,
-                    &CrsModel::Epsg3857,
-                    out_dim,
-                    out_dim,
-                    None,
-                    &scene_bands,
-                    resample,
-                    OutputFormat::RawRgba,
-                    None,
-                    scene_lut.as_ref(),
-                    opts.color_formula,
-                    opts.return_mask,
-                    opts.unscale,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox: bbox_3857,
+                        dst_crs: &CrsModel::Epsg3857,
+                        out_w: out_dim,
+                        out_h: out_dim,
+                        poly_mask: None,
+                        bands: &scene_bands,
+                        resample,
+                        fmt: OutputFormat::RawRgba,
+                        nodata: None,
+                        custom_lut: scene_lut.as_ref(),
+                        cf: opts.color_formula,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
                 )
                 .await,
                 scene,
@@ -802,18 +884,43 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     }
 }
 
+/// Parameters for [`freshen_mosaic_tile_urls`].
+pub struct MosaicTileFreshenParams<'a> {
+    pub mosaic: &'a crate::mosaic::catalog_ops::ResolvedMosaic,
+    pub tms: &'a str,
+    pub z: u8,
+    pub x: u32,
+    pub y: u32,
+    pub buffer: f32,
+    pub params: &'a crate::mosaic::catalog_ops::CatalogFilterParams,
+}
+
+impl std::fmt::Debug for MosaicTileFreshenParams<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MosaicTileFreshenParams")
+            .field("tms", &self.tms)
+            .field("z", &self.z)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("buffer", &self.buffer)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Freshen cached store validators for scenes intersecting a mosaic tile.
-#[allow(clippy::too_many_arguments)]
 pub async fn freshen_mosaic_tile_urls<S: CogBlockStore>(
     store: &S,
-    mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
-    tms: &str,
-    z: u8,
-    x: u32,
-    y: u32,
-    buffer: f32,
-    params: &crate::mosaic::catalog_ops::CatalogFilterParams,
+    p: &MosaicTileFreshenParams<'_>,
 ) -> bool {
+    let MosaicTileFreshenParams {
+        mosaic,
+        tms,
+        z,
+        x,
+        y,
+        buffer,
+        params,
+    } = *p;
     let Some(tms_def) = cogzilla_tms::lookup_tms(tms) else {
         return false;
     };
