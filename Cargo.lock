@@ -644,6 +644,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-lz4"
+version = "0.14.0"
+dependencies = [
+ "lz4_flex",
+]
+
+[[package]]
 name = "cogzilla-ml"
 version = "0.14.0"
 dependencies = [
@@ -833,6 +840,7 @@ dependencies = [
  "base64 0.22.1",
  "cogzilla-codec",
  "cogzilla-kernel",
+ "cogzilla-lz4",
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",

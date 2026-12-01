@@ -1,0 +1,14 @@
+[package]
+name = "cogzilla-lz4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "LZ4 block decoder: a Rust port of the reference C decoder's fast loop and copy routines"
+
+[dependencies]
+
+[dev-dependencies]
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode"] }

@@ -100,6 +100,7 @@
     ],
     "cogzilla-zarr": [
       "cogzilla-codec",
+      "cogzilla-lz4",
       "cogzilla-parquet",
       "cogzilla-proj",
       "cogzilla-raster"
