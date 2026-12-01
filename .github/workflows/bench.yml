@@ -25,6 +25,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: ${{ inputs.target_cpu == 'native' && '-C target-cpu=native' || '' }}
+  COGZILLA_GPU_POLICY: never
 
 jobs:
   cogmark:
@@ -53,6 +54,7 @@ jobs:
           {
             echo "commit:     $GITHUB_SHA"
             echo "target_cpu: ${{ inputs.target_cpu }}"
+            echo "gpu_policy: ${COGZILLA_GPU_POLICY}"
             echo "runner:     $ImageOS $ImageVersion"
             echo "kernel:     $(uname -sr)"
             echo "cores:      $(nproc)"

@@ -277,13 +277,13 @@ async fn main() {
             samples.push(t0.elapsed().as_secs_f64() * 1e6);
         }
         let (med, p99) = summarize_us(samples);
-        println!("BM-01 ColdHeader (5 IFDs, mmap parse): median={med:.2} us  p99={p99:.2} us");
+        println!("BM-01 ColdHeader (5 IFDs, in-memory header parse): median={med:.2} us  p99={p99:.2} us");
         results.push(BenchResult {
             id: "BM-01".into(),
-            name: "ColdHeader".into(),
+            name: "ColdHeader (in-memory header parse)".into(),
             median_us: med,
             p99_us: p99,
-            throughput_note: format!("{:.0} opens/s", 1e6 / med),
+            throughput_note: format!("{:.0} parses/s", 1e6 / med),
             extra: serde_json::json!({"ifds": 5}),
         });
     }
@@ -748,7 +748,7 @@ async fn main() {
         for y in 1581..1585 {
             for x in 654..662 {
                 urls_merc.push(format!(
-                    "http://{addr}/tiles/mercator/12/{x}/{y}.png?rescale=0,1000&colormap=viridis"
+                    "http://{addr}/tiles/mercator/12/{x}/{y}.png?rescale=0,1000&colormap=viridis&resampling=bilinear"
                 ));
             }
         }
@@ -804,7 +804,7 @@ async fn main() {
         for y in 3164..3168 {
             for x in 1301..1309 {
                 urls_sat.push(format!(
-                    "http://{addr}/tiles/sat_rgb/13/{x}/{y}.png?bidx=1,2,3&rescale=0,0.35"
+                    "http://{addr}/tiles/sat_rgb/13/{x}/{y}.png?bidx=1,2,3&rescale=0,0.35&resampling=bilinear"
                 ));
             }
         }
