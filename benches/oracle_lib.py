@@ -128,7 +128,7 @@ def compare_images(
         apsnr = 99.0 if amse < 1e-9 else 20.0 * math.log10(255.0 / math.sqrt(amse))
     else:
         mae, psnr, amae, apsnr = 0.0, 99.0, 0.0, 99.0
-    ok = mask_pct >= min_mask_pct and psnr >= min_psnr and apsnr >= min_psnr
+    ok = bool(mask_pct >= min_mask_pct and psnr >= min_psnr and apsnr >= min_psnr)
     alpha_note = f" aMAE={amae:.2f} aPSNR={apsnr:.1f}dB" if amae > 0.0 else ""
     return ok, f"shape={im_a.shape[:2]} mask={mask_pct:.2f}% MAE={mae:.2f} PSNR={psnr:.1f}dB{alpha_note}"
 
@@ -168,18 +168,19 @@ def compare_arrays(
         low = np.finfo(a.dtype).min if a.dtype.kind == "f" else np.iinfo(a.dtype).min
         ma, mb = a[-1] > low, b[-1] > low
     mask = float((ma == mb).mean()) * 100.0
-    tops = set(np.unique(a[-1][ma]).tolist()) == set(np.unique(b[-1][mb]).tolist())
+    tops = bool(set(np.unique(a[-1][ma]).tolist()) == set(np.unique(b[-1][mb]).tolist()))
     both = ma & mb
     if not both.any():
-        return mask >= min_mask_pct and tops, f"{a.dtype} {a.shape}, mask {mask:.2f}%"
+        return bool(mask >= min_mask_pct and tops), f"{a.dtype} {a.shape}, mask {mask:.2f}%"
     va, vb = a[:-1][:, both].astype(np.float64), b[:-1][:, both].astype(np.float64)
     if a.dtype.kind == "f":
         # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
-        ha, hb = (va / 2.0).mean(), (vb / 2.0).mean()
-        close = ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol
+        ha, hb = float((va / 2.0).mean()), float((vb / 2.0).mean())
+        close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
+        mean_a, mean_b = float(va.mean()), float(vb.mean())
         return (
-            mask >= min_mask_pct and tops and close,
-            f"{a.dtype} {a.shape}, mask {mask:.2f}%, mean {va.mean():.5g} vs {vb.mean():.5g}",
+            bool(mask >= min_mask_pct and tops and close),
+            f"{a.dtype} {a.shape}, mask {mask:.2f}%, mean {mean_a:.5g} vs {mean_b:.5g}",
         )
     # Band by band: one wrong band is not hidden by the others.
     same = min(float((va[i] == vb[i]).mean()) * 100.0 for i in range(va.shape[0]))
@@ -189,11 +190,11 @@ def compare_arrays(
             for i in range(va.shape[0])
         ) * 100.0
         return (
-            mask >= min_mask_pct and tops and off <= 10.0,
+            bool(mask >= min_mask_pct and tops and off <= 10.0),
             f"{a.dtype} {a.shape}, mask {mask:.2f}%, values {off:.1f}% apart in the worst band",
         )
     return (
-        mask >= min_mask_pct and tops and same >= 75.0,
+        bool(mask >= min_mask_pct and tops and same >= 75.0),
         f"{a.dtype} {a.shape}, mask {mask:.2f}%, {same:.1f}% of values equal in the worst band",
     )
 
@@ -261,7 +262,7 @@ def compare_geotiffs(
         if said_a != said_b:
             return False, f"{said_a} vs {said_b}"
         ok, note = compare_arrays(arr_a, arr_b, smooth=smooth, masked=masked)
-        return ok, f"GeoTIFF, {note}"
+        return bool(ok), f"GeoTIFF, {note}"
 
     from rasterio.io import MemoryFile
 
@@ -573,7 +574,7 @@ def compare_response(content_type: str, a: bytes, b: bytes, **kw: Any) -> Diff:
             min_mask_pct=kw.get("min_mask_pct", 99.0),
             min_psnr=kw.get("min_psnr", 25.0),
         )
-        return ok, f"{ct}, {note}"
+        return bool(ok), f"{ct}, {note}"
     if ct in ("application/xml", "text/xml") or ct.endswith("+xml"):
         return compare_wmts_xml(
             a,
