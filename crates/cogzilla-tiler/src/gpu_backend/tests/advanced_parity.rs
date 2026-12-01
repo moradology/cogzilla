@@ -656,6 +656,7 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
         chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
         dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
         attributes: Default::default(),
+        unreadable: None,
     };
     let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
     let raw_coords: Vec<(usize, f64)> =

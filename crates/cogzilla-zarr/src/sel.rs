@@ -702,6 +702,7 @@ mod tests {
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: Some(vec![Some("time".into())]),
             attributes,
+            unreadable: None,
         }
     }
 

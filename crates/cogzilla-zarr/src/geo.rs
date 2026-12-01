@@ -887,6 +887,7 @@ pub async fn read_coord_1d_values_with_caps(
     meta: &ArrayMeta,
     caps: &ZarrCaps,
 ) -> Result<CoordValues, ZarrError> {
+    meta.require_readable()?;
     if meta.rank() != 1 {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected 1D coordinate array, got rank {}", meta.rank()),

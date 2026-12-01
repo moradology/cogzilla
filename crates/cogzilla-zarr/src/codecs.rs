@@ -144,6 +144,8 @@ pub(crate) fn canonical_codec_name(raw: &str) -> &str {
 /// Maximum sample width (in bytes) across `meta.dtype` and any intermediate wire dtype produced by
 /// dtype-changing codecs in `meta.codecs` or `sharding_indexed` `inner_codecs`.
 pub fn max_decoded_bytes_per_sample(meta: &ArrayMeta) -> Result<usize, ZarrError> {
+    // Reads size their caps here before any fetch, so an unreadable array costs no request.
+    meta.require_readable()?;
     let cur_dtype = meta.numeric_dtype()?;
     let mut max_bps = cur_dtype.bytes_per_sample();
     let sharding = crate::ShardingConfig::from_meta(meta)?;
@@ -339,6 +341,7 @@ pub fn decode_chunk_with_shape(
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
+    meta.require_readable()?;
     let (logical_bytes, stages) = resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
@@ -558,6 +561,7 @@ pub fn decode_string_chunk(
     chunk_key: &str,
     valid_elems: usize,
 ) -> Result<Vec<String>, ZarrError> {
+    meta.require_readable()?;
     let Some(sd) = &meta.string_dtype else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("array at {chunk_key:?} is not a string array"),
@@ -1118,6 +1122,7 @@ mod tests {
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: None,
             attributes: Default::default(),
+            unreadable: None,
         }
     }
 
@@ -1134,59 +1139,6 @@ mod tests {
 
     fn compress_zstd(src: &[u8]) -> Vec<u8> {
         cogzilla_codec::compress_zstd(src, 3).unwrap()
-    }
-
-    #[test]
-    #[ignore]
-    fn bench_v2_decode() {
-        use std::{hint::black_box, time::Instant};
-
-        const SIDE: usize = 1024;
-        const CHUNK_BYTES: usize = SIDE * SIDE * size_of::<f32>();
-        const BATCH_CHUNKS: usize = 256 * 1024 * 1024 / CHUNK_BYTES;
-
-        for (dtype, order) in [(">f4", "C"), ("<f4", "F"), ("<f4", "C")] {
-            let meta = ArrayMeta::from_v2_value(
-                &serde_json::json!({
-                    "zarr_format": 2,
-                    "shape": [SIDE, SIDE],
-                    "chunks": [SIDE, SIDE],
-                    "dtype": dtype,
-                    "order": order,
-                    "compressor": {"id": "zstd", "level": 3},
-                }),
-                None,
-            )
-            .unwrap();
-            let raw: Vec<u8> = (0..SIDE * SIDE)
-                .flat_map(|i| {
-                    let index = if order == "F" {
-                        (i % SIDE) * SIDE + i / SIDE
-                    } else {
-                        i
-                    };
-                    let value = index as f32 * 0.25 - 1.0;
-                    if dtype == ">f4" {
-                        value.to_be_bytes()
-                    } else {
-                        value.to_le_bytes()
-                    }
-                })
-                .collect();
-            let compressed = compress_zstd(&raw);
-
-            let mut batch_times = std::array::from_fn::<_, 9, _>(|_| {
-                let start = Instant::now();
-                for _ in 0..BATCH_CHUNKS {
-                    black_box(decode_chunk_bytes(&meta, black_box(&compressed), "0.0").unwrap());
-                }
-                start.elapsed()
-            });
-            batch_times.sort_unstable();
-            let mb_per_s =
-                (BATCH_CHUNKS * CHUNK_BYTES) as f64 / 1_000_000.0 / batch_times[4].as_secs_f64();
-            println!("v2 {dtype} order {order}: {mb_per_s:.2} MB/s");
-        }
     }
 
     #[test]
