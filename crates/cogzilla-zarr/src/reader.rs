@@ -335,8 +335,7 @@ pub enum ExactInt64Nodata {
 pub(crate) fn exact_i64_from_f64(v: f64) -> Option<i64> {
     if v.is_finite()
         && v.fract() == 0.0
-        && v >= (i64::MIN as f64)
-        && v < 9_223_372_036_854_775_808.0
+        && ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&v)
     {
         Some(v as i64)
     } else {
@@ -347,7 +346,7 @@ pub(crate) fn exact_i64_from_f64(v: f64) -> Option<i64> {
 /// Convert a finite integral `f64` in `[0, 2^64)` to its exact `u64` representation.
 #[inline]
 pub(crate) fn exact_u64_from_f64(v: f64) -> Option<u64> {
-    if v.is_finite() && v.fract() == 0.0 && v >= 0.0 && v < 18_446_744_073_709_551_616.0 {
+    if v.is_finite() && v.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&v) {
         Some(v as u64)
     } else {
         None
