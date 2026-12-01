@@ -602,6 +602,17 @@ pub fn empty_mosaic_tile_bytes(
     if fmt == cogzilla_kernel::OutputFormat::Npy {
         let raw = cogzilla_kernel::empty_tile_bytes(out_dim, cogzilla_kernel::OutputFormat::RawF32, nb);
         cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, out_dim, out_dim, return_mask)
+    } else if fmt == cogzilla_kernel::OutputFormat::NpyF64 {
+        let vals = vec![f64::NAN; nb * (out_dim as usize) * (out_dim as usize)];
+        cogzilla_kernel::encode_npy_typed_f64(
+            &vals,
+            nb,
+            out_dim as usize,
+            out_dim as usize,
+            cogzilla_raster::SampleType::Float64,
+            None,
+            return_mask,
+        )
     } else {
         cogzilla_kernel::empty_tile_bytes(out_dim, fmt, nb)
     }

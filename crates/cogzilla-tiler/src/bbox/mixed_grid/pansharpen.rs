@@ -90,7 +90,9 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     if !matches!(
         format,
         OutputFormat::RawF32
+            | OutputFormat::RawF64
             | OutputFormat::Npy
+            | OutputFormat::NpyF64
             | OutputFormat::Png
             | OutputFormat::Webp { .. }
             | OutputFormat::Jpeg { .. }
@@ -278,7 +280,10 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     let halo = eff_params.hpm_halo();
     let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
     let dly = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-    let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+    let is_float = matches!(
+        format,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    );
     let inv = inv3(rescale_min, rescale_max);
 
     let npix = w * h;

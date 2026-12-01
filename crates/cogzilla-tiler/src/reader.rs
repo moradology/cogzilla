@@ -495,6 +495,25 @@ pub fn encode_raster_buffer(
             content_type: raster_content_type(OutputFormat::Npy),
             path: RenderPath::Generic,
         }),
+        TilerOutputFormat::Raster(OutputFormat::NpyF64) => {
+            let mut vals = Vec::with_capacity(c * n);
+            for p in &plane_refs {
+                vals.extend(p.iter().map(|&v| f64::from(v)));
+            }
+            Ok(EncodedOutput {
+                bytes: cogzilla_kernel::encode_npy_typed_f64(
+                    &vals,
+                    c,
+                    h,
+                    w,
+                    cogzilla_raster::SampleType::Float64,
+                    None,
+                    plan.return_mask,
+                ),
+                content_type: raster_content_type(OutputFormat::NpyF64),
+                path: RenderPath::Generic,
+            })
+        }
         TilerOutputFormat::Raster(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(c * n * 4);
             for p in &plane_refs {
@@ -505,6 +524,19 @@ pub fn encode_raster_buffer(
             Ok(EncodedOutput {
                 bytes: bytes::Bytes::from(out),
                 content_type: raster_content_type(OutputFormat::RawF32),
+                path: RenderPath::Generic,
+            })
+        }
+        TilerOutputFormat::Raster(OutputFormat::RawF64) => {
+            let mut out = Vec::with_capacity(c * n * 8);
+            for p in &plane_refs {
+                for &v in *p {
+                    out.extend_from_slice(&f64::from(v).to_le_bytes());
+                }
+            }
+            Ok(EncodedOutput {
+                bytes: bytes::Bytes::from(out),
+                content_type: raster_content_type(OutputFormat::RawF64),
                 path: RenderPath::Generic,
             })
         }

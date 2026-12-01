@@ -122,8 +122,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut bands = build_bands(data_bands, sample_type)?;
         let scene_fmt = *eff_fmt.get_or_insert_with(|| resolve_scene_fmt(&cogs[0], &bands, sample_type));
-        let is_f32_out = matches!(scene_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
-        if !is_f32_out {
+        let is_float_out = matches!(
+            scene_fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        );
+        if !is_float_out {
             match bands {
                 RenderStyle::MultiBand { ref bands_1based }
                     if !(method.by_last_band() && matches!(bands_1based.len(), 2 | 4)) =>
@@ -194,7 +197,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             .await?;
             return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
         }
-        if is_f32_out || method != Selection::First {
+        if is_float_out || method != Selection::First {
             let raw = match classify_scene_render_result(
                 render_scene_crs_bbox(
                     tiler,
@@ -292,7 +295,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }));
     }
     let final_fmt = eff_fmt.unwrap_or(fmt);
-    if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) || method != Selection::First {
+    if matches!(
+        final_fmt,
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+    ) || method != Selection::First
+    {
         let gpu_selected = fold
             .as_ref()
             .and_then(|f| f.try_gpu_composite(tiler, out_w, out_h));
@@ -317,7 +324,32 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
             }
         }
-        if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
+        if matches!(
+            final_fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        ) {
+            if matches!(final_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                let vals_f64: Vec<f64> = combined.into_iter().map(f64::from).collect();
+                if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {
+                    return Ok((
+                        cogzilla_kernel::encode_npy_typed_f64(
+                            &vals_f64,
+                            out_nb,
+                            out_h as usize,
+                            out_w as usize,
+                            SampleType::Float64,
+                            None,
+                            opts.return_mask,
+                        ),
+                        used_assets,
+                    ));
+                }
+                let mut raw_buf = BytesMut::with_capacity(vals_f64.len() * 8);
+                for v in vals_f64 {
+                    raw_buf.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok((wrap_output(raw_buf.freeze(), final_fmt, true), used_assets));
+            }
             let mut raw_buf = BytesMut::with_capacity(combined.len() * 4);
             for v in combined {
                 raw_buf.extend_from_slice(&v.to_le_bytes());
