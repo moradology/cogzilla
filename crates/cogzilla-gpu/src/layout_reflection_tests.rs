@@ -1,35 +1,136 @@
 //! Checks every `#[repr(C)]` buffer struct against the WGSL struct it is bound to.
 //!
 //! Each test parses the shader with naga, finds the struct behind a `@group`/`@binding`,
-//! and compares member offsets and total size (array stride for array elements) with the
-//! Rust struct. Padding fields (`_pad*`) are skipped on both sides. A new field on either
-//! side fails the test until the other side and the field list below are updated.
+//! and compares it with the Rust struct member by member, in declaration order:
+//!
+//! - name, after stripping leading underscores on both sides (so a Rust `pad1` would match
+//!   WGSL `_pad1`); there is no alias table, a real rename has to be made on both sides;
+//! - element kind, element width and element count (`u32`, `i32` and `f32` are distinct;
+//!   `[f32; 4]` matches `vec4<f32>` or `array<f32, 4>`);
+//! - byte offset;
+//!
+//! and then the total size (array stride for array elements). `_pad*` members are compared
+//! like any other: several of them carry data (`terrain.wgsl` reads `_pad1`..`_pad3`).
+//! The Rust side is taken from the struct itself (`offset_of!`, and the field's type through
+//! [`RustShape`]), so the field list in each test only has to name the fields; the
+//! exhaustive destructure fails to compile when a Rust field is missing from it.
+//!
+//! `WelfordState` has no Rust struct: Rust only sizes and clears the buffers. Its test pins
+//! the stride at both bindings to `WELFORD_STATE_BYTES` and the members to a written list.
 //! Runs on the CPU; no GPU adapter is needed.
 
 use crate::expr::GpuInstr;
 use crate::jpeg::JpegParams;
 use crate::stats::{PartialStats, ResolvedStats, StatsParams};
-use wgpu::naga::{self, TypeInner};
+use wgpu::naga::{self, ScalarKind, TypeInner};
 
 fn parse_shader(name: &str, source: &str) -> naga::Module {
     naga::front::wgsl::parse_str(source)
         .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)))
 }
 
-fn is_padding(name: &str) -> bool {
-    name.starts_with("_pad") || name.starts_with("pad")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    U32,
+    I32,
+    F32,
 }
 
-pub(crate) fn assert_layout(
+/// What a member is made of: `count` elements of `kind`, tightly packed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub(crate) kind: Kind,
+    pub(crate) count: u32,
+}
+
+/// The [`Shape`] of a Rust field type that may appear in a buffer struct.
+pub(crate) trait RustShape {
+    const SHAPE: Shape;
+}
+impl RustShape for u32 {
+    const SHAPE: Shape = Shape {
+        kind: Kind::U32,
+        count: 1,
+    };
+}
+impl RustShape for i32 {
+    const SHAPE: Shape = Shape {
+        kind: Kind::I32,
+        count: 1,
+    };
+}
+impl RustShape for f32 {
+    const SHAPE: Shape = Shape {
+        kind: Kind::F32,
+        count: 1,
+    };
+}
+impl<T: RustShape, const N: usize> RustShape for [T; N] {
+    const SHAPE: Shape = Shape {
+        kind: T::SHAPE.kind,
+        count: T::SHAPE.count * N as u32,
+    };
+}
+
+/// The shape of the field a projection closure returns, without needing a value.
+pub(crate) fn shape_of<S, T: RustShape>(_: fn(&S) -> &T) -> Shape {
+    T::SHAPE
+}
+
+fn wgsl_shape(module: &naga::Module, ty: naga::Handle<naga::Type>, context: &str) -> Shape {
+    let scalar_kind = |scalar: naga::Scalar| match (scalar.kind, scalar.width) {
+        (ScalarKind::Uint, 4) => Kind::U32,
+        (ScalarKind::Sint, 4) => Kind::I32,
+        (ScalarKind::Float, 4) => Kind::F32,
+        other => panic!("{context}: unsupported WGSL scalar {other:?}"),
+    };
+    match &module.types[ty].inner {
+        TypeInner::Scalar(scalar) => Shape {
+            kind: scalar_kind(*scalar),
+            count: 1,
+        },
+        TypeInner::Vector { size, scalar } => {
+            // vec3 is 12 bytes with 16-byte alignment; the offset check covers what follows it.
+            Shape {
+                kind: scalar_kind(*scalar),
+                count: *size as u32,
+            }
+        }
+        TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(len),
+            stride,
+        } => {
+            let element = wgsl_shape(module, *base, context);
+            assert_eq!(
+                *stride,
+                element.count * 4,
+                "{context}: WGSL array element is padded, which a Rust array cannot mirror"
+            );
+            Shape {
+                kind: element.kind,
+                count: element.count * len.get(),
+            }
+        }
+        other => panic!("{context}: unsupported WGSL member type {other:?}"),
+    }
+}
+
+/// One member as both sides are compared: normalised name, shape, byte offset.
+type Member = (String, Shape, usize);
+
+fn normalise(name: &str) -> String {
+    name.trim_start_matches('_').to_owned()
+}
+
+/// The members and size (array stride for array elements) of the WGSL struct at a binding.
+fn wgsl_layout(
     shader_name: &str,
     source: &str,
     (group, binding): (u32, u32),
-    rust_type: &str,
-    rust_fields: &[(&str, usize)],
-    rust_size: usize,
-) {
+    context: &str,
+) -> (Vec<Member>, usize) {
     let module = parse_shader(shader_name, source);
-    let context = format!("{rust_type} at {shader_name} @group({group}) @binding({binding})");
     let (_, global) = module
         .global_variables
         .iter()
@@ -47,35 +148,95 @@ pub(crate) fn assert_layout(
     let TypeInner::Struct { members, span } = &ty.inner else {
         panic!("{context}: expected a WGSL struct, found {:?}", ty.inner);
     };
-
-    let rust_members: Vec<_> = rust_fields
+    let members = members
         .iter()
-        .filter(|(name, _)| !is_padding(name))
+        .map(|member| {
+            let name = member.name.as_deref().unwrap_or("<unnamed>");
+            let shape = wgsl_shape(&module, member.ty, &format!("{context}: WGSL {name}"));
+            (normalise(name), shape, member.offset as usize)
+        })
         .collect();
-    let wgsl_members: Vec<_> = members
+    (members, stride.unwrap_or(*span) as usize)
+}
+
+pub(crate) fn assert_layout(
+    shader_name: &str,
+    source: &str,
+    binding: (u32, u32),
+    rust_type: &str,
+    rust_fields: &[(&str, Shape, usize)],
+    rust_size: usize,
+) {
+    let context = format!(
+        "{rust_type} at {shader_name} @group({}) @binding({})",
+        binding.0, binding.1
+    );
+    let (wgsl_members, wgsl_size) = wgsl_layout(shader_name, source, binding, &context);
+    let rust_members: Vec<Member> = rust_fields
         .iter()
-        .filter(|member| !member.name.as_deref().is_some_and(is_padding))
+        .map(|(name, shape, offset)| (normalise(name), *shape, *offset))
         .collect();
     assert_eq!(
-        rust_members.len(),
-        wgsl_members.len(),
-        "{context}: non-padding member count (Rust vs WGSL)"
+        rust_members, wgsl_members,
+        "{context}: members as (name, shape, offset), Rust vs WGSL"
     );
-    for ((rust_field, offset), member) in rust_members.into_iter().zip(wgsl_members) {
-        let wgsl_field = member.name.as_deref().unwrap_or("<unnamed>");
+    assert_eq!(
+        rust_size, wgsl_size,
+        "{context}: Rust size vs WGSL struct span or array stride"
+    );
+}
+
+/// `WelfordState` as `temporal_welford.wgsl` must declare it. Rust never reads or writes a
+/// member; it allocates, binds and clears `WELFORD_STATE_BYTES` per element.
+pub(crate) fn assert_welford_state_layout(source: &str, rust_bytes: usize) {
+    const U: Kind = Kind::U32;
+    const F: Kind = Kind::F32;
+    let expected: Vec<Member> = [
+        ("n", U),
+        ("y_anchor", F),
+        ("last_y", F),
+        ("flags", U),
+        ("min_val", F),
+        ("max_val", F),
+        ("mean_y_hi", F),
+        ("mean_y_lo", F),
+        ("m2_y_hi", F),
+        ("m2_y_lo", F),
+        ("mean_t_hi", F),
+        ("mean_t_lo", F),
+        ("m2_t_hi", F),
+        ("m2_t_lo", F),
+        ("c_ty_hi", F),
+        ("c_ty_lo", F),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, (name, kind))| {
+        (
+            normalise(name),
+            Shape {
+                kind: *kind,
+                count: 1,
+            },
+            index * 4,
+        )
+    })
+    .collect();
+    for binding in [(0, 3), (0, 4)] {
+        let context = format!(
+            "WelfordState at TEMPORAL_WELFORD_WGSL @group({}) @binding({})",
+            binding.0, binding.1
+        );
+        let (members, stride) = wgsl_layout("TEMPORAL_WELFORD_WGSL", source, binding, &context);
         assert_eq!(
-            *offset, member.offset as usize,
-            "{context}: Rust {rust_field} offset vs WGSL {wgsl_field} offset"
+            expected, members,
+            "{context}: members as (name, shape, offset)"
+        );
+        assert_eq!(
+            rust_bytes, stride,
+            "{context}: WELFORD_STATE_BYTES vs WGSL array stride"
         );
     }
-    let (wgsl_size, layout) = match stride {
-        Some(stride) => (stride, "array stride"),
-        None => (*span, "struct span"),
-    };
-    assert_eq!(
-        rust_size, wgsl_size as usize,
-        "{context}: Rust size vs WGSL {layout}"
-    );
 }
 
 macro_rules! layout_tests {
@@ -88,14 +249,18 @@ macro_rules! layout_tests {
             fn $test() {
                 // Destructure exhaustively so every Rust field is accounted for.
                 let $rust { $($field: _,)+ } = <$rust as bytemuck::Zeroable>::zeroed();
-                let offsets = [$((stringify!($field), std::mem::offset_of!($rust, $field))),+];
+                let fields = [$((
+                    stringify!($field),
+                    $crate::layout_reflection_tests::shape_of(|value: &$rust| &value.$field),
+                    std::mem::offset_of!($rust, $field),
+                )),+];
                 $(
                     $crate::layout_reflection_tests::assert_layout(
                         stringify!($shader),
                         $crate::shaders::$shader,
                         ($group, $binding),
                         stringify!($rust),
-                        &offsets,
+                        &fields,
                         std::mem::size_of::<$rust>(),
                     );
                 )+
@@ -168,6 +333,14 @@ macro_rules! private_layout_tests {
                 num_groups, group_state_stride, _pad0, _pad1, _pad2,
             } => TEMPORAL_WELFORD_WGSL(0, 0);
             layout_slice_meta: SliceMeta { t_val, is_last } => TEMPORAL_WELFORD_WGSL(0, 2);
+        }
+
+        #[test]
+        fn layout_welford_state() {
+            $crate::layout_reflection_tests::assert_welford_state_layout(
+                $crate::shaders::TEMPORAL_WELFORD_WGSL,
+                WELFORD_STATE_BYTES,
+            );
         }
     };
     (mosaic) => {
