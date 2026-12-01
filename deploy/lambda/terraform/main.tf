@@ -115,6 +115,8 @@ resource "aws_lambda_function_url" "cogzilla" {
 }
 
 # Optional CloudFront CDN in front of the Function URL (honors cogzilla ETag + Cache-Control).
+# Whitelists Accept in the cache key (and forwards it to Lambda) so content-negotiated
+# routes like GET /colorMaps/viridis cache PNG, JSON, and HTML variants separately.
 resource "aws_cloudfront_cache_policy" "cogzilla" {
   count       = var.enable_cloudfront ? 1 : 0
   name        = "${var.function_name}-tiles-cache-policy"
@@ -127,13 +129,48 @@ resource "aws_cloudfront_cache_policy" "cogzilla" {
       cookie_behavior = "none"
     }
     headers_config {
-      header_behavior = "none"
+      header_behavior = "whitelist"
+      headers {
+        items = ["Accept"]
+      }
     }
     query_strings_config {
       query_string_behavior = "all"
     }
     enable_accept_encoding_brotli = false
     enable_accept_encoding_gzip   = false
+  }
+}
+
+# Copies the viewer's Host header into X-Forwarded-Host (and defaults X-Forwarded-Proto to https)
+# before CloudFront rewrites Host to the Lambda Function URL origin hostname.
+resource "aws_cloudfront_function" "forwarded_headers" {
+  count   = var.enable_cloudfront ? 1 : 0
+  name    = "${var.function_name}-forwarded-headers"
+  runtime = "cloudfront-js-2.0"
+  comment = "Copy viewer Host to X-Forwarded-Host and default X-Forwarded-Proto to https"
+  publish = true
+  code    = file("${path.module}/cloudfront_forwarded_headers.js")
+}
+
+# Forwards X-Forwarded-Host and X-Forwarded-Proto (plus all query strings) to Lambda while
+# leaving Host untouched so Lambda Function URL TLS/routing works.
+resource "aws_cloudfront_origin_request_policy" "cogzilla" {
+  count   = var.enable_cloudfront ? 1 : 0
+  name    = "${var.function_name}-origin-request-policy"
+  comment = "Forward viewer host/proto headers and query strings to Lambda Function URL"
+
+  cookies_config {
+    cookie_behavior = "none"
+  }
+  headers_config {
+    header_behavior = "whitelist"
+    headers {
+      items = ["X-Forwarded-Host", "X-Forwarded-Proto"]
+    }
+  }
+  query_strings_config {
+    query_string_behavior = "all"
   }
 }
 
@@ -157,13 +194,19 @@ resource "aws_cloudfront_distribution" "cogzilla" {
   }
 
   default_cache_behavior {
-    target_origin_id       = "cogzilla-lambda"
-    viewer_protocol_policy = "redirect-to-https"
+    target_origin_id         = "cogzilla-lambda"
+    viewer_protocol_policy   = "redirect-to-https"
     # CloudFront requires the full 7-method preset to allow POST (used by /points and /statistics).
-    allowed_methods        = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
-    cached_methods         = ["GET", "HEAD", "OPTIONS"]
-    cache_policy_id        = aws_cloudfront_cache_policy.cogzilla[0].id
-    compress               = false
+    allowed_methods          = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
+    cached_methods           = ["GET", "HEAD", "OPTIONS"]
+    cache_policy_id          = aws_cloudfront_cache_policy.cogzilla[0].id
+    origin_request_policy_id = aws_cloudfront_origin_request_policy.cogzilla[0].id
+    compress                 = false
+
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.forwarded_headers[0].arn
+    }
   }
 
   restrictions {
