@@ -14,7 +14,7 @@ c-codecs = ["cogzilla-codec/c-codecs"]
 
 [dependencies]
 bytes.workspace = true
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["all-pure"] }
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true
 

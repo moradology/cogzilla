@@ -9,16 +9,8 @@ homepage.workspace = true
 description = "Raster tile decompression and image encoding codecs (Deflate, LZW, Zstd, JPEG, WebP, JXL, LERC, PNG, predictors)"
 
 [features]
-default = [
-    "c-codecs",
-    "deflate",
-    "zstd",
-    "brotli",
-    "jpeg",
-    "webp",
-    "jxl",
-    "lerc",
-]
+default = ["all-pure", "c-codecs"]
+all-pure = ["deflate", "zstd", "brotli", "jpeg", "webp", "jxl", "lerc"]
 c-codecs = ["dep:libdeflater", "dep:zstd-sys", "dep:libwebp-sys"]
 deflate = ["dep:flate2"]
 zstd = ["dep:ruzstd"]

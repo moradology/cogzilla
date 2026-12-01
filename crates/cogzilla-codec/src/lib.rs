@@ -11,18 +11,20 @@
 //! # Example
 //!
 //! ```
-//! use cogzilla_codec::{
-//!     CompressionCodec, decode_varint_u64, encode_varint_u64,
-//! };
+//! use cogzilla_codec::{decode_varint_u64, encode_varint_u64};
 //!
 //! let mut buf = Vec::new();
 //! encode_varint_u64(300, &mut buf);
 //! let mut pos = 0;
 //! assert_eq!(decode_varint_u64(&buf, &mut pos), Ok(300));
 //!
+//! # #[cfg(feature = "deflate")]
+//! # {
+//! use cogzilla_codec::CompressionCodec;
 //! let compressed = CompressionCodec::Deflate.compress(b"cogzilla-tile-payload", 6)?;
 //! let restored = CompressionCodec::Deflate.decompress(&compressed, 64)?;
 //! assert_eq!(restored, b"cogzilla-tile-payload");
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 

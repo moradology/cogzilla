@@ -15,7 +15,7 @@ mozjpeg = ["dep:mozjpeg"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["all-pure"] }
 cogzilla-proj = { path = "../cogzilla-proj" }
 thiserror.workspace = true
 bytes.workspace = true
