@@ -876,3 +876,151 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
+    use serde_json::{Value, json};
+
+    let base = std::env::temp_dir().join(format!(
+        "cogzilla_zarr_crs_1266_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let write_utm_store = |name: &str, group_attrs: Value| -> String {
+        let dir = base.join(name);
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
+        let xs: Vec<f64> = (0..4).map(|i| 400_000.0 + (i as f64) * 30.0).collect();
+        let ys: Vec<f64> = (0..4).map(|i| 3_800_000.0 - (i as f64) * 30.0).collect();
+        let vals: Vec<f32> = (0..16).map(|i| 100.0 + i as f32).collect();
+        let root = json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": group_attrs,
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "x": {
+                        "zarr_format": 3, "node_type": "array", "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "fill_value": "NaN",
+                        "dimension_names": ["x"],
+                        "attributes": {}
+                    },
+                    "y": {
+                        "zarr_format": 3, "node_type": "array", "shape": [4],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "fill_value": "NaN",
+                        "dimension_names": ["y"],
+                        "attributes": {}
+                    },
+                    "band": {
+                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "fill_value": "NaN",
+                        "dimension_names": ["y", "x"],
+                        "attributes": {}
+                    }
+                }
+            }
+        });
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+        let f64_bytes = |s: &[f64]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let f32_bytes = |s: &[f32]| -> Vec<u8> { s.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        std::fs::write(dir.join("x/c/0"), f64_bytes(&xs)).unwrap();
+        std::fs::write(dir.join("y/c/0"), f64_bytes(&ys)).unwrap();
+        std::fs::write(dir.join("band/c/0/0"), f32_bytes(&vals)).unwrap();
+        dir.to_string_lossy().to_string()
+    };
+
+    let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
+    let wkt2_utm11 = r#"PROJCRS["WGS 84 / UTM zone 11N",ID["EPSG",32611]]"#;
+
+    // 1. Valid CRS metadata variants -> 200 with EPSG:32611 and working /zarr/point
+    let resolved_cases = [
+        ("crs_str", json!({"crs": "EPSG:32611"})),
+        ("proj_wkt2", json!({"proj:wkt2": wkt2_utm11})),
+        (
+            "proj_projjson",
+            json!({"proj:projjson": {"type": "ProjectedCRS", "id": {"authority": "EPSG", "code": 32611}}}),
+        ),
+        ("proj_epsg_str", json!({"proj:epsg": "32611"})),
+        ("epsg_str", json!({"epsg": "32611"})),
+    ];
+    // Compute a WGS84 lon/lat inside the UTM 11N grid (400045, 3799955)
+    let (lon, lat) = CrsModel::from_epsg(32611)
+        .unwrap()
+        .to_lonlat_deg(400_045.0, 3_799_955.0);
+
+    for (name, attrs) in resolved_cases {
+        let url = write_utm_store(name, attrs);
+        let (st, _, body) = zarr_get(&engine, &format!("/zarr/info?url={url}&variable=band")).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{name}: expected 200 on /zarr/info, got {st} body={}",
+            String::from_utf8_lossy(&body)
+        );
+        let info: Value = serde_json::from_slice(&body).unwrap();
+        let crs_str = info["crs"].as_str().unwrap_or_default();
+        assert!(
+            crs_str.contains("32611"),
+            "{name}: expected EPSG:32611 in /zarr/info, got {info}"
+        );
+
+        let (pst, _, pbody) = zarr_get(
+            &engine,
+            &format!("/zarr/point/{lon:.6},{lat:.6}?url={url}&variable=band"),
+        )
+        .await;
+        assert_eq!(
+            pst,
+            StatusCode::OK,
+            "{name}: expected 200 on /zarr/point, got {pst} body={}",
+            String::from_utf8_lossy(&pbody)
+        );
+    }
+
+    // 2. Uninterpretable CRS attributes & CRS-less UTM store -> 400 naming the attribute
+    let refused_cases = [
+        ("bad_wkt2", "proj:wkt2", json!({"proj:wkt2": r#"PROJCRS["Custom",CS[Cartesian,2]]"#})),
+        (
+            "bad_projjson",
+            "proj:projjson",
+            json!({"proj:projjson": {"type": "ProjectedCRS", "name": "Custom"}}),
+        ),
+        (
+            "bad_proj_code",
+            "proj:code",
+            json!({"proj:code": "urn:ogc:def:crs:EPSG::32611"}),
+        ),
+        ("bad_proj_epsg", "proj:epsg", json!({"proj:epsg": "not-a-code"})),
+        ("bad_crs", "crs", json!({"crs": "custom-crs"})),
+        ("no_crs_utm", "missing", json!({})),
+    ];
+    for (name, expected_attr, attrs) in refused_cases {
+        let url = write_utm_store(name, attrs);
+        let (st, _, body) = zarr_get(&engine, &format!("/zarr/info?url={url}&variable=band")).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{name}: expected 400 on /zarr/info, got {st} body={text}"
+        );
+        assert!(
+            text.contains(expected_attr),
+            "{name}: expected 400 body to name {expected_attr:?}, got {text}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
