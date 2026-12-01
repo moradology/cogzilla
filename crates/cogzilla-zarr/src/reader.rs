@@ -13,7 +13,10 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::max_decoded_bytes_per_sample;
-use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
+use crate::decode_pool::decode_parallel;
+use crate::sharding::{
+    ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
+};
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
     decode_sample_f64,
@@ -942,11 +945,11 @@ async fn read_chunk_coords_with_slices_and_caps(
         .collect();
 
     let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
+    let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
 
     if let Some(ref scfg) = sharding {
         let base_coords_ref = &base_chunk_coords;
-        let local_ns_ref = &local_non_spatial;
-        let results: Vec<Result<(usize, Option<DecodedBand>), ZarrError>> = stream::iter(jobs)
+        let fetched: Vec<_> = stream::iter(jobs)
             .map(|(slot, tx, ty)| {
                 let scfg = Arc::clone(scfg);
                 let index_cache = Arc::clone(&index_cache);
@@ -954,41 +957,58 @@ async fn read_chunk_coords_with_slices_and_caps(
                 chunk_coords[dims.y_axis] = ty as u64;
                 chunk_coords[dims.x_axis] = tx as u64;
                 async move {
-                    let decoded_opt =
-                        read_sharded_inner_chunk(store, prefix, meta, &scfg, &index_cache, &chunk_coords)
-                            .await?;
-                    let Some(decoded_bytes) = decoded_opt else {
-                        return Ok((slot, None));
-                    };
-                    let plane_bytes = extract_2d_plane_nd(
-                        effective_chunk_shape,
-                        dtype,
-                        dims.y_axis,
-                        dims.x_axis,
-                        local_ns_ref,
-                        &decoded_bytes,
-                    )?;
-                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                    let band = bytes_to_decoded_band(
-                        plane_bytes.as_ref(),
-                        dtype,
-                        tile_w,
-                        tile_h,
-                        valid_w,
-                        valid_h,
-                        nodata,
-                    );
-                    Ok((slot, Some(band)))
+                    fetch_sharded_inner_chunk_raw(
+                        store,
+                        prefix,
+                        meta,
+                        &scfg,
+                        &index_cache,
+                        &chunk_coords,
+                    )
+                    .await
+                    .transpose()
+                    .map(|result| result.map(|(raw, key)| (slot, tx, ty, key, raw)))
                 }
             })
             .buffer_unordered(concurrency)
+            .filter_map(std::future::ready)
             .collect()
             .await;
 
-        for res in results {
-            let (slot, band_opt) = res?;
-            blocks[slot] = band_opt;
+        // Keep fetch errors in completion order alongside any decode errors.
+        let work_bytes = fetched
+            .iter()
+            .filter(|result| result.is_ok())
+            .count()
+            .saturating_mul(decoded_chunk_bytes);
+        let results = decode_parallel(fetched, work_bytes, |result| {
+            let (slot, tx, ty, key, raw) = result?;
+            let decoded_bytes = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
+            let plane_bytes = extract_2d_plane_nd(
+                effective_chunk_shape,
+                dtype,
+                dims.y_axis,
+                dims.x_axis,
+                &local_non_spatial,
+                &decoded_bytes,
+            )?;
+            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+            let band = bytes_to_decoded_band(
+                plane_bytes.as_ref(),
+                dtype,
+                tile_w,
+                tile_h,
+                valid_w,
+                valid_h,
+                nodata,
+            );
+            Ok::<_, ZarrError>((slot, band))
+        });
+
+        for result in results {
+            let (slot, band) = result?;
+            blocks[slot] = Some(band);
         }
     } else {
         let keys: Vec<String> = jobs
@@ -1007,10 +1027,14 @@ async fn read_chunk_coords_with_slices_and_caps(
             .collect();
         let payloads =
             crate::virtual_store::fetch_chunk_payloads(store, &keys, has_fill, concurrency).await?;
-        for (((slot, tx, ty), key), raw_opt) in jobs.into_iter().zip(keys).zip(payloads) {
-            let Some(raw) = raw_opt else {
-                continue;
-            };
+        let fetched: Vec<_> = jobs
+            .into_iter()
+            .zip(keys)
+            .zip(payloads)
+            .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
+            .collect();
+        let work_bytes = fetched.len().saturating_mul(decoded_chunk_bytes);
+        let results = decode_parallel(fetched, work_bytes, |(slot, tx, ty, key, raw)| {
             let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
             let plane_bytes = extract_2d_plane_nd(
                 effective_chunk_shape,
@@ -1022,7 +1046,7 @@ async fn read_chunk_coords_with_slices_and_caps(
             )?;
             let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            blocks[slot] = Some(bytes_to_decoded_band(
+            let band = bytes_to_decoded_band(
                 plane_bytes.as_ref(),
                 dtype,
                 tile_w,
@@ -1030,7 +1054,12 @@ async fn read_chunk_coords_with_slices_and_caps(
                 valid_w,
                 valid_h,
                 nodata,
-            ));
+            );
+            Ok::<_, ZarrError>((slot, band))
+        });
+        for result in results {
+            let (slot, band) = result?;
+            blocks[slot] = Some(band);
         }
     }
 
@@ -1046,8 +1075,23 @@ async fn fetch_and_decode_nd_chunk(
     idx: &[u64],
     has_fill: bool,
 ) -> Result<Option<Vec<u8>>, ZarrError> {
+    fetch_nd_chunk_raw(store, prefix, meta, sharding, index_cache, idx, has_fill)
+        .await?
+        .map(|(raw, key)| decode_nd_chunk_raw(meta, sharding, &raw, &key))
+        .transpose()
+}
+
+async fn fetch_nd_chunk_raw(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    meta: &ArrayMeta,
+    sharding: Option<&ShardingConfig>,
+    index_cache: &ShardIndexCache,
+    idx: &[u64],
+    has_fill: bool,
+) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
     if let Some(scfg) = sharding {
-        return read_sharded_inner_chunk(store, prefix, meta, scfg, index_cache, idx).await;
+        return fetch_sharded_inner_chunk_raw(store, prefix, meta, scfg, index_cache, idx).await;
     }
     let rel_key = meta.chunk_key(idx);
     let full_key = if prefix.is_empty() {
@@ -1063,7 +1107,19 @@ async fn fetch_and_decode_nd_chunk(
             chunk_key: full_key,
         });
     };
-    decode_chunk_bytes(meta, &raw, &full_key).map(Some)
+    Ok(Some((raw, full_key)))
+}
+
+fn decode_nd_chunk_raw(
+    meta: &ArrayMeta,
+    sharding: Option<&ShardingConfig>,
+    raw: &[u8],
+    key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    match sharding {
+        Some(scfg) => decode_sharded_inner_chunk(meta, scfg, raw, key),
+        None => decode_chunk_bytes(meta, raw, key),
+    }
 }
 
 /// One resolved time step inside a physical temporal chunk group `tz`.
@@ -1376,13 +1432,13 @@ pub async fn read_timeseries_tz_slab(
 
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
+    let sharding = plan.sharding.as_deref();
     let mut chunks = vec![None; spatial_coords.len()];
-    let mut futs = stream::iter(spatial_coords.iter().copied().enumerate())
+    let fetched: Vec<_> = stream::iter(spatial_coords.iter().copied().enumerate())
         .map(|(slot, (tx, ty))| {
             let idx = plan.chunk_coords_for(tz, tx, ty);
-            let sharding = plan.sharding.as_deref();
             async move {
-                let decoded = fetch_and_decode_nd_chunk(
+                fetch_nd_chunk_raw(
                     store,
                     prefix,
                     meta,
@@ -1391,28 +1447,40 @@ pub async fn read_timeseries_tz_slab(
                     &idx,
                     plan.has_fill,
                 )
-                .await?;
-                if let Some(ref bytes) = decoded
-                    && bytes.len() < plan.expected_bytes
-                {
-                    return Err(ZarrError::Codec {
-                        codec: "chunk".into(),
-                        chunk_key: format!("tz[{tz}] slot[{slot}]"),
-                        detail: format!(
-                            "decoded N-D chunk len {} < expected {}",
-                            bytes.len(),
-                            plan.expected_bytes
-                        ),
-                    });
-                }
-                Ok::<_, ZarrError>((slot, decoded))
+                .await
+                .transpose()
+                .map(|result| result.map(|(raw, key)| (slot, raw, key)))
             }
         })
-        .buffered(concurrency);
+        .buffered(concurrency)
+        .filter_map(std::future::ready)
+        .collect()
+        .await;
 
-    while let Some(res) = futs.next().await {
-        let (slot, decoded) = res?;
-        chunks[slot] = decoded;
+    let work_bytes = fetched
+        .iter()
+        .filter(|result| result.is_ok())
+        .count()
+        .saturating_mul(plan.chunk_bytes);
+    let results = decode_parallel(fetched, work_bytes, |result| {
+        let (slot, raw, key) = result?;
+        let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
+        if bytes.len() < plan.expected_bytes {
+            return Err(ZarrError::Codec {
+                codec: "chunk".into(),
+                chunk_key: format!("tz[{tz}] slot[{slot}]"),
+                detail: format!(
+                    "decoded N-D chunk len {} < expected {}",
+                    bytes.len(),
+                    plan.expected_bytes
+                ),
+            });
+        }
+        Ok((slot, bytes))
+    });
+    for result in results {
+        let (slot, decoded) = result?;
+        chunks[slot] = Some(decoded);
     }
 
     Ok(TimeseriesTzSlab {
@@ -2507,6 +2575,160 @@ mod tests {
             dimension_names: Some(vec![Some("y".into()), Some("x".into())]),
             attributes: Default::default(),
             order_f: false,
+        }
+    }
+
+    fn window_reference_zstd_chunk(byte: u8, decoded_bytes: u32) -> Vec<u8> {
+        const BLOCK_BYTES: u32 = 128 * 1024;
+        // A single-segment Zstd frame with a four-byte content size and run-length blocks.
+        let mut encoded = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+        encoded.extend_from_slice(&decoded_bytes.to_le_bytes());
+        let block_count = decoded_bytes / BLOCK_BYTES;
+        for block in 1..=block_count {
+            let header = (BLOCK_BYTES << 3) | 0b10 | u32::from(block == block_count);
+            encoded.extend_from_slice(&header.to_le_bytes()[..3]);
+            encoded.push(byte);
+        }
+        encoded
+    }
+
+    #[tokio::test]
+    async fn window_read_matches_serial_reference() {
+        use serde_json::json;
+
+        let _test = crate::decode_pool::TEST_LOCK.lock().await;
+
+        const CHUNK_SIDE: u32 = 512;
+        const ARRAY_SIDE: u32 = 4 * CHUNK_SIDE;
+        const MISSING_SLOT: usize = 5;
+        const CORRUPT_SLOT: usize = 11;
+
+        let bytes_codec = json!({"name": "bytes", "configuration": {"endian": "little"}});
+        let chunk_codecs = json!([bytes_codec, {"name": "zstd", "configuration": {"level": 3}}]);
+        let make_meta = |chunk_side, codecs| {
+            ArrayMeta::from_v3_value(&json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [ARRAY_SIDE, ARRAY_SIDE],
+                "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [chunk_side, chunk_side]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "dimension_names": ["y", "x"],
+                "fill_value": -9999.0,
+                "codecs": codecs,
+            }))
+            .unwrap()
+        };
+        let inner_meta = make_meta(CHUNK_SIDE, chunk_codecs.clone());
+        let sharded_meta = make_meta(
+            ARRAY_SIDE,
+            json!([{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [CHUNK_SIDE, CHUNK_SIDE],
+                    "codecs": chunk_codecs,
+                    "index_codecs": [bytes_codec],
+                    "index_location": "end",
+                }
+            }]),
+        );
+
+        let mut payloads = Vec::new();
+        let mut reference = Vec::new();
+        let mut keys = Vec::new();
+        for slot in 0..16 {
+            let key = format!(
+                "arr/{}",
+                inner_meta.chunk_key(&[(slot / 4) as u64, (slot % 4) as u64])
+            );
+            let raw = (slot != MISSING_SLOT).then(|| {
+                window_reference_zstd_chunk(0x40 + slot as u8, 4 * CHUNK_SIDE * CHUNK_SIDE)
+            });
+            reference.push(raw.as_ref().map(|raw| {
+                let bytes = decode_chunk_bytes(&inner_meta, raw, &key).unwrap();
+                bytes_to_decoded_band(
+                    &bytes,
+                    SampleType::Float32,
+                    CHUNK_SIDE,
+                    CHUNK_SIDE,
+                    CHUNK_SIDE,
+                    CHUNK_SIDE,
+                    inner_meta.effective_nodata(),
+                )
+            }));
+            payloads.push(raw);
+            keys.push(key);
+        }
+
+        let make_store = |sharded: bool, payloads: &[Option<Vec<u8>>]| {
+            let mut store = MemoryStore::new();
+            if sharded {
+                let mut shard = Vec::new();
+                let mut index = Vec::new();
+                for raw in payloads {
+                    let (offset, len) = match raw {
+                        Some(raw) => (shard.len() as u64, raw.len() as u64),
+                        None => (u64::MAX, u64::MAX),
+                    };
+                    index.extend_from_slice(&offset.to_le_bytes());
+                    index.extend_from_slice(&len.to_le_bytes());
+                    if let Some(raw) = raw {
+                        shard.extend_from_slice(raw);
+                    }
+                }
+                shard.extend_from_slice(&index);
+                store.insert(format!("arr/{}", sharded_meta.chunk_key(&[0, 0])), shard);
+            } else {
+                for (key, raw) in keys.iter().zip(payloads) {
+                    if let Some(raw) = raw {
+                        store.insert(key, raw.clone());
+                    }
+                }
+            }
+            store
+        };
+
+        let mut damaged = payloads.clone();
+        damaged[CORRUPT_SLOT] = Some(vec![0]);
+        for (meta, sharded, expected_error) in [
+            (
+                &inner_meta,
+                false,
+                r#"codec "zstd" failed on chunk "arr/c/2/3": zstd decompression failed: truncated zstd frame"#,
+            ),
+            (
+                &sharded_meta,
+                true,
+                r#"codec "zstd" failed on chunk "arr/c/0/0#[2, 3]": zstd decompression failed: truncated zstd frame"#,
+            ),
+        ] {
+            let store = make_store(sharded, &payloads);
+            let window = read_chunk_window(&store, "arr", meta, 0, 0, ARRAY_SIDE, ARRAY_SIDE)
+                .await
+                .unwrap();
+            assert_eq!(window.blocks.len(), reference.len());
+            for (actual, expected) in window.blocks.iter().zip(&reference) {
+                let Some(expected) = expected else {
+                    assert!(actual.is_none());
+                    continue;
+                };
+                let actual = actual.as_ref().unwrap();
+                assert_eq!(actual.data.as_f32_slice(), expected.data.as_f32_slice());
+                assert_eq!(
+                    (actual.width, actual.height),
+                    (expected.width, expected.height)
+                );
+                assert_eq!(actual.stats.no_nodata, expected.stats.no_nodata);
+                assert_eq!(actual.stats.all_nodata, expected.stats.all_nodata);
+                assert_eq!(actual.stats.min, expected.stats.min);
+                assert_eq!(actual.stats.max, expected.stats.max);
+            }
+
+            let store = make_store(sharded, &damaged);
+            let error = read_chunk_window(&store, "arr", meta, 0, 0, ARRAY_SIDE, ARRAY_SIDE)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
         }
     }
 

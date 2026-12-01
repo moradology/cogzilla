@@ -379,6 +379,20 @@ pub async fn read_sharded_inner_chunk(
     index_cache: &ShardIndexCache,
     inner_idx: &[u64],
 ) -> Result<Option<Vec<u8>>, ZarrError> {
+    fetch_sharded_inner_chunk_raw(store, array_prefix, meta, cfg, index_cache, inner_idx)
+        .await?
+        .map(|(raw, key)| decode_sharded_inner_chunk(meta, cfg, &raw, &key))
+        .transpose()
+}
+
+pub(crate) async fn fetch_sharded_inner_chunk_raw(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    cfg: &ShardingConfig,
+    index_cache: &ShardIndexCache,
+    inner_idx: &[u64],
+) -> Result<Option<(Vec<u8>, String)>, ZarrError> {
     let ndim = inner_idx.len();
     let mut shard_idx = Vec::with_capacity(ndim);
     let mut local_idx = Vec::with_capacity(ndim);
@@ -455,15 +469,16 @@ pub async fn read_sharded_inner_chunk(
         });
     };
 
-    let inner_label = format!("{shard_key}#{local_idx:?}");
-    let decoded = decode_chunk_with_shape(
-        meta,
-        &cfg.inner_chunk_shape,
-        &cfg.inner_codecs,
-        &raw_inner,
-        &inner_label,
-    )?;
-    Ok(Some(decoded))
+    Ok(Some((raw_inner, format!("{shard_key}#{local_idx:?}"))))
+}
+
+pub(crate) fn decode_sharded_inner_chunk(
+    meta: &ArrayMeta,
+    cfg: &ShardingConfig,
+    raw: &[u8],
+    key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    decode_chunk_with_shape(meta, &cfg.inner_chunk_shape, &cfg.inner_codecs, raw, key)
 }
 
 fn parse_codec_list(val: Option<&Value>, field: &'static str) -> Result<Vec<CodecSpec>, ZarrError> {
