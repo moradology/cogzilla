@@ -414,8 +414,8 @@ impl GpuWeightedStatsReducer {
         }
         let n_bins = num_bins.clamp(1, 1000);
         let n_bands = bands.len();
-        let (num_wg, bind_groups) = self.prepare_weighted_common(
-            n_bands,
+        let (num_wg, bind_groups) = self.prepare_weighted_common(PrepareWeightedCommonParams {
+            n_slots: n_bands,
             len,
             win_w,
             covs,
@@ -426,29 +426,39 @@ impl GpuWeightedStatsReducer {
             n_bins,
             hist_range,
             max_elems,
-        );
+        });
         for (bi, &band) in bands.iter().enumerate() {
             self.queue
                 .write_buffer(&self.slots[bi].src_buf, 0, bytemuck::cast_slice(band));
         }
-        self.execute_weighted_slots(n_bands, num_wg, n_bins, hist_range, percentiles, &bind_groups, None)
+        self.execute_weighted_slots(ExecuteWeightedSlotsParams {
+            n_slots: n_bands,
+            num_wg,
+            n_bins,
+            hist_range,
+            percentiles,
+            stats_bgs: &bind_groups,
+            expr_pass: None,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_weighted_common(
         &mut self,
-        n_slots: usize,
-        len: usize,
-        win_w: usize,
-        covs: &[f32],
-        row_areas: &[f32],
-        area_weighted: bool,
-        cov_eps: f32,
-        pixel_set_eps: f32,
-        n_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        max_elems: usize,
+        p: PrepareWeightedCommonParams<'_>,
     ) -> (u32, Vec<wgpu::BindGroup>) {
+        let PrepareWeightedCommonParams {
+            n_slots,
+            len,
+            win_w,
+            covs,
+            row_areas,
+            area_weighted,
+            cov_eps,
+            pixel_set_eps,
+            n_bins,
+            hist_range,
+            max_elems,
+        } = p;
         let num_wg = ((len as u32).div_ceil(256)).clamp(1, MAX_WG);
         while self.slots.len() < n_slots {
             self.slots.push(WeightedBandSlot::new(
@@ -566,17 +576,19 @@ impl GpuWeightedStatsReducer {
         (num_wg, stats_bgs)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_weighted_slots(
         &self,
-        n_slots: usize,
-        num_wg: u32,
-        n_bins: usize,
-        hist_range: Option<(f64, f64)>,
-        percentiles: &[f64],
-        stats_bgs: &[wgpu::BindGroup],
-        expr_pass: Option<(u32, &[wgpu::BindGroup])>,
+        p: ExecuteWeightedSlotsParams<'_>,
     ) -> Result<Vec<GpuWeightedBandStats>, GpuError> {
+        let ExecuteWeightedSlotsParams {
+            n_slots,
+            num_wg,
+            n_bins,
+            hist_range,
+            percentiles,
+            stats_bgs,
+            expr_pass,
+        } = p;
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -725,8 +737,8 @@ impl GpuWeightedStatsReducer {
         let expr_wg = ((len as u32).div_ceil(256)).clamp(1, 65535);
         let n_exprs = exprs.len();
 
-        let (num_wg, stats_bgs) = self.prepare_weighted_common(
-            n_exprs,
+        let (num_wg, stats_bgs) = self.prepare_weighted_common(PrepareWeightedCommonParams {
+            n_slots: n_exprs,
             len,
             win_w,
             covs,
@@ -737,7 +749,7 @@ impl GpuWeightedStatsReducer {
             n_bins,
             hist_range,
             max_elems,
-        );
+        });
         if total_raw_elems > self.raw_bands_cap_elems {
             self.raw_bands_cap_elems = total_raw_elems;
             self.raw_bands_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -821,16 +833,42 @@ impl GpuWeightedStatsReducer {
             }));
         }
 
-        self.execute_weighted_slots(
-            n_exprs,
+        self.execute_weighted_slots(ExecuteWeightedSlotsParams {
+            n_slots: n_exprs,
             num_wg,
             n_bins,
             hist_range,
             percentiles,
-            &stats_bgs,
-            Some((expr_wg, &expr_bgs)),
-        )
+            stats_bgs: &stats_bgs,
+            expr_pass: Some((expr_wg, &expr_bgs)),
+        })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PrepareWeightedCommonParams<'a> {
+    n_slots: usize,
+    len: usize,
+    win_w: usize,
+    covs: &'a [f32],
+    row_areas: &'a [f32],
+    area_weighted: bool,
+    cov_eps: f32,
+    pixel_set_eps: f32,
+    n_bins: usize,
+    hist_range: Option<(f64, f64)>,
+    max_elems: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExecuteWeightedSlotsParams<'a> {
+    n_slots: usize,
+    num_wg: u32,
+    n_bins: usize,
+    hist_range: Option<(f64, f64)>,
+    percentiles: &'a [f64],
+    stats_bgs: &'a [wgpu::BindGroup],
+    expr_pass: Option<(u32, &'a [wgpu::BindGroup])>,
 }
 
 fn decode_weighted_readback(

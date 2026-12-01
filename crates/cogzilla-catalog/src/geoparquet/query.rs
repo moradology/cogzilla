@@ -26,6 +26,17 @@ use super::{
     PartitionSource, QUERY_CACHE_CAP,
 };
 
+#[derive(Debug, Clone, Copy)]
+struct RowGroupScanParams<'a> {
+    wgs84_bbox: [f64; 4],
+    dt_range: Option<DatetimeRange>,
+    collections: &'a [String],
+    cql_filter: Option<&'a Cql2Filter>,
+    extra_props: &'a [String],
+    wanted_assets: &'a [String],
+    need_datetime: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct QueryCacheKey {
     min_x_mm: i64,
@@ -273,13 +284,15 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                             .scan_row_group(
                                 &part,
                                 rg_idx,
-                                wgs84_bbox,
-                                dt_range,
-                                &eff_collections,
-                                cql_filter.as_ref(),
-                                &extra_props,
-                                &eff_assets,
-                                eff_sort_by_datetime,
+                                RowGroupScanParams {
+                                    wgs84_bbox,
+                                    dt_range,
+                                    collections: &eff_collections,
+                                    cql_filter: cql_filter.as_ref(),
+                                    extra_props: &extra_props,
+                                    wanted_assets: &eff_assets,
+                                    need_datetime: eff_sort_by_datetime,
+                                },
                             )
                             .await?;
                         for (_, scene, polys_opt) in rows {
@@ -334,13 +347,15 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         .scan_row_group(
                             &part,
                             rg_idx,
-                            wgs84_bbox,
-                            dt_range,
-                            &eff_collections,
-                            cql_filter.as_ref(),
-                            &extra_props,
-                            &eff_assets,
-                            true,
+                            RowGroupScanParams {
+                                wgs84_bbox,
+                                dt_range,
+                                collections: &eff_collections,
+                                cql_filter: cql_filter.as_ref(),
+                                extra_props: &extra_props,
+                                wanted_assets: &eff_assets,
+                                need_datetime: true,
+                            },
                         )
                         .await?;
                     for (ts_ns, scene, polys) in rows {
@@ -381,13 +396,15 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         .scan_row_group(
                             &part,
                             rg_idx,
-                            wgs84_bbox,
-                            dt_range,
-                            &eff_collections,
-                            cql_filter.as_ref(),
-                            &extra_props,
-                            &eff_assets,
-                            false,
+                            RowGroupScanParams {
+                                wgs84_bbox,
+                                dt_range,
+                                collections: &eff_collections,
+                                cql_filter: cql_filter.as_ref(),
+                                extra_props: &extra_props,
+                                wanted_assets: &eff_assets,
+                                need_datetime: false,
+                            },
                         )
                         .await?;
                     for row in rows {
@@ -424,19 +441,21 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn scan_row_group(
         &self,
         part: &OpenedPartition,
         rg_idx: usize,
-        wgs84_bbox: [f64; 4],
-        dt_range: Option<DatetimeRange>,
-        collections: &[String],
-        cql_filter: Option<&Cql2Filter>,
-        extra_props: &[String],
-        wanted_assets: &[String],
-        need_datetime: bool,
+        params: RowGroupScanParams<'_>,
     ) -> Result<Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)>, CatalogError> {
+        let RowGroupScanParams {
+            wgs84_bbox,
+            dt_range,
+            collections,
+            cql_filter,
+            extra_props,
+            wanted_assets,
+            need_datetime,
+        } = params;
         let [west, south, east, north] = wgs84_bbox;
         let rg = &part.meta.row_groups[rg_idx];
         let n_rows = rg.num_rows.max(0) as usize;

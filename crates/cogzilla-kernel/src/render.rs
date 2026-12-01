@@ -47,15 +47,15 @@ pub use self::complex::{
 };
 
 pub use self::dem::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, OpennessKind, dem_gradient, encode_contours_rgb,
-    encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
-    eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
-    empty_terrain_tile_bytes, render_terrain_tile, safe_rescale_denom, terrain_missing_planes,
-    terrain_missing_rgba,
+    CurvatureKind, DemAlgorithm, DemStencil3x3, OpennessKind, ShadedReliefStyle, dem_gradient,
+    encode_contours_rgb, encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb,
+    eval_dem_stencil, eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb,
+    render_dem_algorithm, empty_terrain_tile_bytes, render_terrain_tile, safe_rescale_denom,
+    terrain_missing_planes, terrain_missing_rgba,
 };
 pub use self::horizon::{
-    eval_horizon_plane, eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane,
-    oklab_modulate_rgb_horizon,
+    HorizonModulateParams, HorizonPlaneGrid, eval_horizon_plane, eval_horizon_plane_with_clean,
+    eval_shaded_relief_horizon_plane, oklab_modulate_rgb_horizon,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
@@ -72,8 +72,8 @@ pub use self::npy::{
     wrap_raw_f32_as_npy_with_mask,
 };
 use self::widened::{
-    AxisTapTable, lanczos3_lut, plan_separable_conv_scale, widened_plane_separable_into_with_tables,
-    widened_rgb_separable_stream_clean,
+    AxisTapTable, SeparableTables, lanczos3_lut, plan_separable_conv_scale,
+    widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
 pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
 pub use self::single_band::render_single_band;
@@ -1483,10 +1483,8 @@ fn sample_footprint_exact(
         };
     }
 
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn visit_footprint<F: FnMut(f32, f64)>(
-        src: &BandSource<'_>,
+    #[derive(Debug, Clone, Copy)]
+    struct FootprintBounds {
         x0: f64,
         x1: f64,
         y0: f64,
@@ -1495,8 +1493,20 @@ fn sample_footprint_exact(
         ix1: i32,
         iy0: i32,
         iy1: i32,
-        mut cb: F,
-    ) {
+    }
+
+    #[inline(always)]
+    fn visit_footprint<F: FnMut(f32, f64)>(src: &BandSource<'_>, fp: FootprintBounds, mut cb: F) {
+        let FootprintBounds {
+            x0,
+            x1,
+            y0,
+            y1,
+            ix0,
+            ix1,
+            iy0,
+            iy1,
+        } = fp;
         const MAX_EXACT_SPAN: i32 = 64;
         let nx = ix1 - ix0 + 1;
         let ny = iy1 - iy0 + 1;
@@ -1536,11 +1546,22 @@ fn sample_footprint_exact(
         }
     }
 
+    let fp = FootprintBounds {
+        x0,
+        x1,
+        y0,
+        y1,
+        ix0,
+        ix1,
+        iy0,
+        iy1,
+    };
+
     match mode {
         ResampleMode::Average => {
             let mut sum = 0.0f64;
             let mut wsum = 0.0f64;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, w| {
+            visit_footprint(src, fp, |s, w| {
                 sum += (s as f64) * w;
                 wsum += w;
             });
@@ -1553,7 +1574,7 @@ fn sample_footprint_exact(
         ResampleMode::Sum => {
             let mut sum = 0.0f64;
             let mut any = false;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, w| {
+            visit_footprint(src, fp, |s, w| {
                 sum += (s as f64) * w;
                 any = true;
             });
@@ -1562,7 +1583,7 @@ fn sample_footprint_exact(
         ResampleMode::Rms => {
             let mut sq = 0.0f64;
             let mut wsum = 0.0f64;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, w| {
+            visit_footprint(src, fp, |s, w| {
                 let sf = s as f64;
                 sq += sf * sf * w;
                 wsum += w;
@@ -1576,7 +1597,7 @@ fn sample_footprint_exact(
         ResampleMode::Min => {
             let mut best = f32::INFINITY;
             let mut any = false;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, _| {
+            visit_footprint(src, fp, |s, _| {
                 if s < best {
                     best = s;
                 }
@@ -1587,7 +1608,7 @@ fn sample_footprint_exact(
         ResampleMode::Max => {
             let mut best = f32::NEG_INFINITY;
             let mut any = false;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, _| {
+            visit_footprint(src, fp, |s, _| {
                 if s > best {
                     best = s;
                 }
@@ -1601,7 +1622,7 @@ fn sample_footprint_exact(
             let mut stack_bins = [(0u32, 0.0f32, 0.0f64); 64];
             let mut stack_len = 0usize;
             let mut heap_bins: Option<Vec<(u32, f32, f64)>> = None;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, w| {
+            visit_footprint(src, fp, |s, w| {
                 // Normalize -0.0 to +0.0 so they bin together.
                 let norm = if s == 0.0 { 0.0f32 } else { s };
                 let bits = norm.to_bits();
@@ -1652,7 +1673,7 @@ fn sample_footprint_exact(
             let mut stack_vals = [0.0f32; 64];
             let mut stack_len = 0usize;
             let mut heap_vals: Option<Vec<f32>> = None;
-            visit_footprint(src, x0, x1, y0, y1, ix0, ix1, iy0, iy1, |s, _| {
+            visit_footprint(src, fp, |s, _| {
                 if let Some(ref mut v) = heap_vals {
                     v.push(s);
                 } else if stack_len < stack_vals.len() {

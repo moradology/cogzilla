@@ -918,16 +918,18 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                     let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                         &raw,
-                        target_geobox.width,
-                        target_geobox.height,
                         SampleType::Float32,
                         None,
-                        target_geobox.bounds(),
-                        epsg,
-                        plan.return_mask,
                         first_nodata,
                         |v| v,
-                        *gt_opts,
+                        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                            width: target_geobox.width,
+                            height: target_geobox.height,
+                            bbox: target_geobox.bounds(),
+                            epsg,
+                            return_mask: plan.return_mask,
+                            options: *gt_opts,
+                        },
                     );
                     Ok(EncodedOutput {
                         bytes: tif_bytes,
@@ -1703,16 +1705,18 @@ fn encode_mosaic_composited_buffer(
                 .collect();
             let bytes = write_geotiff_typed_f32_chw_with_options(
                 &raw_f32,
-                w as u32,
-                h as u32,
                 SampleType::Float32,
                 plan.return_mask.then_some(alpha_f32.as_slice()),
-                buf.geobox.bounds(),
-                epsg,
-                plan.return_mask,
                 nodata,
                 |v| v,
-                *gt_opts,
+                cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                    width: w as u32,
+                    height: h as u32,
+                    bbox: buf.geobox.bounds(),
+                    epsg,
+                    return_mask: plan.return_mask,
+                    options: *gt_opts,
+                },
             );
             return Ok(EncodedOutput {
                 bytes,

@@ -548,19 +548,32 @@ fn build_geokey_directory(epsg: u16) -> [u16; 16] {
     ]
 }
 
-/// Populate an [`IfdBuilder`] in strictly ascending TIFF tag order.
-#[allow(clippy::too_many_arguments)]
-fn build_raster_ifd(
+#[derive(Debug, Clone, Copy)]
+struct RasterIfdParams<'a> {
     is_bigtiff: bool,
     is_overview: bool,
     width: u32,
     height: u32,
-    spec: &GeoTiffSpec<'_>,
+    spec: &'a GeoTiffSpec<'a>,
     options: GeoTiffWriteOptions,
     pixel_size: [f64; 2],
     corner: [f64; 2],
     tile_dims: Option<(u32, u32)>,
-) -> IfdBuilder {
+}
+
+/// Populate an [`IfdBuilder`] in strictly ascending TIFF tag order.
+fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
+    let RasterIfdParams {
+        is_bigtiff,
+        is_overview,
+        width,
+        height,
+        spec,
+        options,
+        pixel_size,
+        corner,
+        tile_dims,
+    } = p;
     let bands = spec.bands as usize;
     let planar = spec.layout == GeoTiffLayout::Planar && bands > 1;
     let bits = spec.sample.bits();
@@ -949,13 +962,15 @@ fn try_write_geotiff_placed_with_options(
                 let next_h = prev_h.div_ceil(2).max(1);
                 let next_buf = downsample_2x_raw(
                     prev_data,
-                    prev_w as usize,
-                    prev_h as usize,
-                    next_w as usize,
-                    next_h as usize,
-                    bands,
-                    spec.sample,
-                    planar,
+                    Downsample2xParams {
+                        src_w: prev_w as usize,
+                        src_h: prev_h as usize,
+                        dst_w: next_w as usize,
+                        dst_h: next_h as usize,
+                        bands,
+                        sample: spec.sample,
+                        planar,
+                    },
                 );
                 overview_buffers.push((next_w, next_h, next_buf));
                 prev_w = next_w;
@@ -1016,17 +1031,17 @@ fn try_write_geotiff_placed_with_options(
     let n_strips = if planar { bands } else { 1 };
     let strip_bytes = pixel_bytes / n_strips;
     let is_bigtiff = should_use_bigtiff(spec, options, 512);
-    let ifd = build_raster_ifd(
+    let ifd = build_raster_ifd(RasterIfdParams {
         is_bigtiff,
-        false,
-        spec.width,
-        spec.height,
+        is_overview: false,
+        width: spec.width,
+        height: spec.height,
         spec,
         options,
         pixel_size,
         corner,
-        None,
-    );
+        tile_dims: None,
+    });
     let header_len = if is_bigtiff { 16 } else { 8 };
     let mut out = BytesMut::with_capacity(header_len + ifd.serialized_bytes() + pixel_bytes.min(16 * 1024 * 1024));
     write_tiff_header(&mut out, is_bigtiff);
@@ -1172,17 +1187,17 @@ where
         .iter()
         .enumerate()
         .map(|(level, &(w, h))| {
-            build_raster_ifd(
+            build_raster_ifd(RasterIfdParams {
                 is_bigtiff,
-                level > 0,
-                w,
-                h,
+                is_overview: level > 0,
+                width: w,
+                height: h,
                 spec,
                 options,
                 pixel_size,
                 corner,
-                Some((tile_size, tile_size)),
-            )
+                tile_dims: Some((tile_size, tile_size)),
+            })
         })
         .collect();
 
@@ -1261,10 +1276,8 @@ where
     Ok(out.freeze())
 }
 
-/// 2x box downsample of a raw pixel buffer (`src_w × src_h` -> `dst_w × dst_h`).
-#[allow(clippy::too_many_arguments)]
-fn downsample_2x_raw(
-    src: &[u8],
+#[derive(Debug, Clone, Copy)]
+struct Downsample2xParams {
     src_w: usize,
     src_h: usize,
     dst_w: usize,
@@ -1272,7 +1285,19 @@ fn downsample_2x_raw(
     bands: usize,
     sample: GeoTiffSample,
     planar: bool,
-) -> Vec<u8> {
+}
+
+/// 2x box downsample of a raw pixel buffer (`src_w × src_h` -> `dst_w × dst_h`).
+fn downsample_2x_raw(src: &[u8], p: Downsample2xParams) -> Vec<u8> {
+    let Downsample2xParams {
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        bands,
+        sample,
+        planar,
+    } = p;
     let bw = sample.byte_width();
     let mut dst = vec![0u8; dst_w * dst_h * bands * bw];
     let src_plane_px = src_w * src_h;
@@ -1413,17 +1438,17 @@ fn write_geotiff_placed(
     debug_assert!(spec.width >= 1 && spec.height >= 1 && bands >= 1);
     debug_assert!(spec.sample_format_tag || spec.sample.format() == 1);
 
-    let ifd = build_raster_ifd(
-        false,
-        false,
-        spec.width,
-        spec.height,
+    let ifd = build_raster_ifd(RasterIfdParams {
+        is_bigtiff: false,
+        is_overview: false,
+        width: spec.width,
+        height: spec.height,
         spec,
-        GeoTiffWriteOptions::default(),
+        options: GeoTiffWriteOptions::default(),
         pixel_size,
         corner,
-        None,
-    );
+        tile_dims: None,
+    });
     let pixel_off = 8 + ifd.serialized_bytes();
     let file_len = pixel_off + pixel_bytes;
 
@@ -1792,6 +1817,23 @@ pub fn retype_f32_geotiff_with_options(
     .ok()
 }
 
+/// Grid dimensions, georeferencing, mask flag, and write options for typed GeoTIFF encoders.
+#[derive(Debug, Clone, Copy)]
+pub struct GeoTiffGridSpec {
+    /// Raster width in pixels.
+    pub width: u32,
+    /// Raster height in pixels.
+    pub height: u32,
+    /// Bounding box `[west, south, east, north]` in `epsg` CRS units.
+    pub bbox: [f64; 4],
+    /// EPSG spatial reference code.
+    pub epsg: u16,
+    /// Whether to append an alpha/validity mask band.
+    pub return_mask: bool,
+    /// Compression, predictor, tiling, and overview write options.
+    pub options: GeoTiffWriteOptions,
+}
+
 /// Write a band-major CHW `f64` array directly as an uncompressed GeoTIFF in `kind`
 /// (preserving exact `uint32`/`int32`/`int64` up to ±2^53 and 17-digit `float64` without `f32` quantization).
 #[allow(clippy::too_many_arguments)]
@@ -1808,29 +1850,33 @@ pub fn write_geotiff_typed_f64(
     write_geotiff_typed_f64_with_options(
         values,
         bands,
-        width,
-        height,
         kind,
-        bbox,
-        epsg,
-        return_mask,
-        GeoTiffWriteOptions::default(),
+        GeoTiffGridSpec {
+            width,
+            height,
+            bbox,
+            epsg,
+            return_mask,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
 }
 
 /// Like [`write_geotiff_typed_f64`] with [`GeoTiffWriteOptions`].
-#[allow(clippy::too_many_arguments)]
 pub fn write_geotiff_typed_f64_with_options(
     values: &[f64],
     bands: usize,
-    width: u32,
-    height: u32,
     kind: cogzilla_raster::SampleType,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
-    options: GeoTiffWriteOptions,
+    grid: GeoTiffGridSpec,
 ) -> Bytes {
+    let GeoTiffGridSpec {
+        width,
+        height,
+        bbox,
+        epsg,
+        return_mask,
+        options,
+    } = grid;
     let pixels = (width as usize) * (height as usize);
     let total_bands = (bands + usize::from(return_mask)) as u16;
     let (photometric, extra) =
@@ -1878,20 +1924,22 @@ pub fn write_geotiff_typed_f64_with_options(
 
 /// Single-pass CHW `f32` encoder directly into `kind` with [`GeoTiffWriteOptions`] (replacing
 /// the intermediate uncompressed `f32` strip round-trip in `/cog`, `/stac`, `/mosaicjson`, `/zarr`).
-#[allow(clippy::too_many_arguments)]
 pub fn write_geotiff_typed_f32_chw_with_options(
     raw_f32_chw: &[u8],
-    width: u32,
-    height: u32,
     kind: cogzilla_raster::SampleType,
     alpha_mask: Option<&[f32]>,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
     nodata_fill: Option<f64>,
     prepare: impl Fn(f64) -> f64,
-    options: GeoTiffWriteOptions,
+    grid: GeoTiffGridSpec,
 ) -> Bytes {
+    let GeoTiffGridSpec {
+        width,
+        height,
+        bbox,
+        epsg,
+        return_mask,
+        options,
+    } = grid;
     let width = width.max(1);
     let height = height.max(1);
     let pixels = (width as usize) * (height as usize);
@@ -2087,14 +2135,16 @@ pub fn encode_geotiff_f32_with_options(
     options: GeoTiffWriteOptions,
 ) -> Bytes {
     encode_geotiff_f32_with_alpha_mask_options(
-        width,
-        height,
         raw_f32_chw,
         None,
-        bbox,
-        epsg,
-        return_mask,
-        options,
+        GeoTiffGridSpec {
+            width,
+            height,
+            bbox,
+            epsg,
+            return_mask,
+            options,
+        },
     )
 }
 
@@ -2111,28 +2161,32 @@ pub fn encode_geotiff_f32_with_alpha_mask(
     return_mask: bool,
 ) -> Bytes {
     encode_geotiff_f32_with_alpha_mask_options(
-        width.clamp(1, 4096),
-        height.clamp(1, 4096),
         raw_f32_chw,
         alpha_mask,
-        bbox,
-        epsg,
-        return_mask,
-        GeoTiffWriteOptions::default(),
+        GeoTiffGridSpec {
+            width: width.clamp(1, 4096),
+            height: height.clamp(1, 4096),
+            bbox,
+            epsg,
+            return_mask,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn encode_geotiff_f32_with_alpha_mask_options(
-    width: u32,
-    height: u32,
     raw_f32_chw: &[u8],
     alpha_mask: Option<&[f32]>,
-    bbox: [f64; 4],
-    epsg: u16,
-    return_mask: bool,
-    options: GeoTiffWriteOptions,
+    grid: GeoTiffGridSpec,
 ) -> Bytes {
+    let GeoTiffGridSpec {
+        width,
+        height,
+        bbox,
+        epsg,
+        return_mask,
+        options,
+    } = grid;
     let width = width.max(1);
     let height = height.max(1);
     let n_px = (width as usize) * (height as usize);
@@ -2345,14 +2399,16 @@ pub fn encode_geotiff_from_f32_npy_with_options(
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         Some(encode_geotiff_f32_with_alpha_mask_options(
-            w,
-            h,
             raw_data,
             Some(&alpha_plane),
-            bbox,
-            epsg,
-            true,
-            options,
+            GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox,
+                epsg,
+                return_mask: true,
+                options,
+            },
         ))
     } else {
         Some(encode_geotiff_f32_with_options(

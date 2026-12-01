@@ -736,6 +736,7 @@ thread_local! {
 }
 
 /// Precomputed widened-kernel taps for every output column (or row) of a separable plan.
+#[derive(Debug)]
 pub(super) struct AxisTapTable {
     start: Vec<i32>,
     count: Vec<u32>,
@@ -1171,24 +1172,47 @@ pub(super) fn widened_plane_separable_with_tables(
     rows: &AxisTapTable,
 ) -> Vec<f32> {
     let mut out = vec![f32::NAN; us.len() * vs.len()];
-    widened_plane_separable_into_with_tables(us, vs, src, mode, scale_x, scale_y, cols, rows, &mut out);
+    widened_plane_separable_into_with_tables(
+        us,
+        vs,
+        src,
+        SeparableTables {
+            mode,
+            scale_x,
+            scale_y,
+            cols,
+            rows,
+        },
+        &mut out,
+    );
     out
 }
 
 /// Zero-allocation twin of [`widened_plane_separable_with_tables`] writing into caller-provided
 /// `out` (`out.len() == us.len() * vs.len()`).
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SeparableTables<'a> {
+    pub(super) mode: ResampleMode,
+    pub(super) scale_x: f32,
+    pub(super) scale_y: f32,
+    pub(super) cols: &'a AxisTapTable,
+    pub(super) rows: &'a AxisTapTable,
+}
+
 pub(super) fn widened_plane_separable_into_with_tables(
     us: &[f32],
     vs: &[f32],
     src: &BandSource<'_>,
-    mode: ResampleMode,
-    scale_x: f32,
-    scale_y: f32,
-    cols: &AxisTapTable,
-    rows: &AxisTapTable,
+    tbl: SeparableTables<'_>,
     out: &mut [f32],
 ) {
+    let SeparableTables {
+        mode,
+        scale_x,
+        scale_y,
+        cols,
+        rows,
+    } = tbl;
     let (w, h) = (us.len(), vs.len());
     debug_assert_eq!(out.len(), w * h);
     let (Some((c_lo, c_hi)), Some((r_lo, r_hi))) = (cols.span(), rows.span()) else {
@@ -1410,20 +1434,22 @@ fn h_pass_clean_dispatch(
 /// Keeps 3 compact ring buffers (`3 * ring * N` floats, ~54 KiB for 512px Lanczos3) in L1/L2
 /// cache instead of materializing 3 full `N x N` planes (3 MiB), eliminating both memory traffic
 /// and per-thread scratch RSS overhead.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
     u: &[f32; N],
     v: &[f32; N],
     srcs: &[BandSource<'_>; 3],
-    mode: ResampleMode,
-    scale_x: f32,
-    scale_y: f32,
-    cols: &AxisTapTable,
-    rows: &AxisTapTable,
+    tbl: SeparableTables<'_>,
     mut emit_row: F,
 ) where
     F: FnMut(usize, &[f32; N], &[f32; N], &[f32; N]),
 {
+    let SeparableTables {
+        mode,
+        scale_x,
+        scale_y,
+        cols,
+        rows,
+    } = tbl;
     let (Some((c_lo, c_hi)), Some((r_lo, r_hi))) = (cols.span(), rows.span()) else {
         let nans = [f32::NAN; N];
         for py in 0..N {
@@ -1871,7 +1897,16 @@ mod widened_kernel_tests {
             let cols = AxisTapTable::build(mode, &u[..], scale, 96);
             let rows = AxisTapTable::build(mode, &v[..], scale, 96);
             widened_rgb_separable_stream_clean(
-                &u, &v, &srcs, mode, scale, scale, &cols, &rows,
+                &u,
+                &v,
+                &srcs,
+                SeparableTables {
+                    mode,
+                    scale_x: scale,
+                    scale_y: scale,
+                    cols: &cols,
+                    rows: &rows,
+                },
                 |py, rr, rg, rb| {
                     for px in 0..32 {
                         for (b, got) in [rr[px], rg[px], rb[px]].into_iter().enumerate() {

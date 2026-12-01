@@ -26,20 +26,31 @@ use crate::slab::BlockStats;
 /// # Safety
 /// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure
 /// `slice.len() >= w * h * 3`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Debug)]
+struct Rgb3U8Stats<'a> {
+    any_valid: &'a mut [bool; 3],
+    any_nodata: &'a mut [bool; 3],
+    min_u8: &'a mut [u8; 3],
+    max_u8: &'a mut [u8; 3],
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn reconstruct_u8_rgb3_neon(
     slice: &mut [u8],
     w: usize,
     h: usize,
     horizontal_diff: bool,
     nd_u8: Option<u8>,
-    any_valid: &mut [bool; 3],
-    any_nodata: &mut [bool; 3],
-    min_u8: &mut [u8; 3],
-    max_u8: &mut [u8; 3],
+    stats: &mut Rgb3U8Stats<'_>,
 ) {
+    let Rgb3U8Stats {
+        any_valid,
+        any_nodata,
+        min_u8,
+        max_u8,
+    } = stats;
     use std::arch::aarch64::*;
     // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
     let zero = unsafe { vdupq_n_u8(0) };
@@ -406,18 +417,20 @@ unsafe fn u16_pred2_row_neon(
 /// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `slice.len() >= w * h * 3`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn reconstruct_u8_rgb3_avx2(
     slice: &mut [u8],
     w: usize,
     h: usize,
     horizontal_diff: bool,
     nd_u8: Option<u8>,
-    any_valid: &mut [bool; 3],
-    any_nodata: &mut [bool; 3],
-    min_u8: &mut [u8; 3],
-    max_u8: &mut [u8; 3],
+    stats: &mut Rgb3U8Stats<'_>,
 ) {
+    let Rgb3U8Stats {
+        any_valid,
+        any_nodata,
+        min_u8,
+        max_u8,
+    } = stats;
     use std::arch::x86_64::*;
     let zero = _mm_setzero_si128();
     let v255 = _mm_set1_epi8(-1i8);
@@ -1104,20 +1117,31 @@ pub fn reconstruct_u16(
 }
 
 /// Zero-cost generic integer reconstructor (Predictor 1 or Predictor 2) into `BandData::F32`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_int_to_f32<T: Copy + Default>(
-    raw: &[u8],
+#[derive(Debug, Clone, Copy)]
+struct IntTileSpec {
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
     bytes_per_sample: usize,
     horizontal_diff: bool,
+}
+
+#[inline(always)]
+fn reconstruct_int_to_f32<T: Copy + Default>(
+    raw: &[u8],
+    spec: IntTileSpec,
     nodata: Option<f32>,
     read_sample: impl Fn(&[u8], usize) -> T,
     wrapping_add: impl Fn(T, T) -> T,
     to_f32: impl Fn(T) -> f32,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let IntTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        bytes_per_sample,
+        horizontal_diff,
+    } = spec;
     let (pixels, _, _) =
         validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
@@ -1179,19 +1203,21 @@ fn reconstruct_int_to_f32<T: Copy + Default>(
 
 /// Zero-cost generic integer reconstructor (Predictor 1 or Predictor 2) into `BandData::F64`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn reconstruct_int_to_f64<T: Copy + Default>(
     raw: &[u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    bytes_per_sample: usize,
-    horizontal_diff: bool,
+    spec: IntTileSpec,
     nodata: Option<f64>,
     read_sample: impl Fn(&[u8], usize) -> T,
     wrapping_add: impl Fn(T, T) -> T,
     to_f64: impl Fn(T) -> f64,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let IntTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        bytes_per_sample,
+        horizontal_diff,
+    } = spec;
     let (pixels, _, _) =
         validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
@@ -1267,11 +1293,13 @@ pub fn reconstruct_i16(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     reconstruct_int_to_f32(
         raw,
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        2,
-        horizontal_diff,
+        IntTileSpec {
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            bytes_per_sample: 2,
+            horizontal_diff,
+        },
         nodata,
         |buf, idx| {
             let off = idx * 2;
@@ -1296,11 +1324,13 @@ pub fn reconstruct_i8(
 ) -> Result<Vec<DecodedBand>, CodecError> {
     reconstruct_int_to_f32(
         raw,
-        tile_w,
-        tile_h,
-        bands_in_tile,
-        1,
-        horizontal_diff,
+        IntTileSpec {
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            bytes_per_sample: 1,
+            horizontal_diff,
+        },
         nodata,
         |buf, idx| buf[idx] as i8,
         i8::wrapping_add,
@@ -1309,24 +1339,28 @@ pub fn reconstruct_i8(
 }
 
 /// Reconstruct `uint32` or `int32` Predictor 1 or Predictor 2 -> `BandData::F64`.
-#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_int32(
     raw: &[u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    byte_order: ByteOrder,
+    tile: super::ReconstructTileSpec,
     signed: bool,
     horizontal_diff: bool,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    reconstruct_int_to_f64(
-        raw,
+    let super::ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
-        4,
-        horizontal_diff,
+        byte_order,
+    } = tile;
+    reconstruct_int_to_f64(
+        raw,
+        IntTileSpec {
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            bytes_per_sample: 4,
+            horizontal_diff,
+        },
         nodata,
         |buf, idx| {
             let off = idx * 4;
@@ -1343,25 +1377,29 @@ pub fn reconstruct_int32(
 
 /// Reconstruct 64-bit unsigned (`Uint64`) or signed (`Int64`) integer tiles into `BandData::F64`,
 /// supporting both `Predictor::None` and `Predictor::HorizontalInt`.
-#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_int64(
     raw: &[u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
-    byte_order: ByteOrder,
+    tile: super::ReconstructTileSpec,
     signed: bool,
     horizontal_diff: bool,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let (chunks, _) = raw.as_chunks::<8>();
-    reconstruct_int_to_f64(
-        raw,
+    let super::ReconstructTileSpec {
         tile_w,
         tile_h,
         bands_in_tile,
-        8,
-        horizontal_diff,
+        byte_order,
+    } = tile;
+    let (chunks, _) = raw.as_chunks::<8>();
+    reconstruct_int_to_f64(
+        raw,
+        IntTileSpec {
+            tile_w,
+            tile_h,
+            bands_in_tile,
+            bytes_per_sample: 8,
+            horizontal_diff,
+        },
         nodata,
         |_, idx| {
             let bytes = chunks[idx];
@@ -1378,17 +1416,19 @@ pub fn reconstruct_int64(
 /// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
 /// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
 /// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
-#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_complex_int(
     raw: &[u8],
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
+    tile: super::ReconstructTileSpec,
     is_i32: bool,
-    byte_order: ByteOrder,
     horizontal_diff: bool,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let super::ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    } = tile;
     let bytes_per_complex = if is_i32 { 8 } else { 4 };
     let (pixels, _, _) =
         validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, bytes_per_complex)?;
@@ -1576,19 +1616,15 @@ pub fn reconstruct_u8(
 
         #[cfg(target_arch = "aarch64")]
         let handled = if let Some(slice) = std::sync::Arc::get_mut(&mut rgb) {
+            let mut stats = Rgb3U8Stats {
+                any_valid: &mut any_valid,
+                any_nodata: &mut any_nodata,
+                min_u8: &mut min_u8,
+                max_u8: &mut max_u8,
+            };
             // SAFETY: NEON is mandatory on `aarch64`; `slice.len() == pixels * 3 == w * h * 3`.
             unsafe {
-                reconstruct_u8_rgb3_neon(
-                    slice,
-                    w,
-                    h,
-                    horizontal_diff,
-                    nd_u8,
-                    &mut any_valid,
-                    &mut any_nodata,
-                    &mut min_u8,
-                    &mut max_u8,
-                );
+                reconstruct_u8_rgb3_neon(slice, w, h, horizontal_diff, nd_u8, &mut stats);
             }
             true
         } else {
@@ -1599,19 +1635,15 @@ pub fn reconstruct_u8(
         let handled = if std::is_x86_feature_detected!("avx2")
             && let Some(slice) = std::sync::Arc::get_mut(&mut rgb)
         {
+            let mut stats = Rgb3U8Stats {
+                any_valid: &mut any_valid,
+                any_nodata: &mut any_nodata,
+                min_u8: &mut min_u8,
+                max_u8: &mut max_u8,
+            };
             // SAFETY: AVX2 availability verified above; `slice.len() == pixels * 3 == w * h * 3`.
             unsafe {
-                reconstruct_u8_rgb3_avx2(
-                    slice,
-                    w,
-                    h,
-                    horizontal_diff,
-                    nd_u8,
-                    &mut any_valid,
-                    &mut any_nodata,
-                    &mut min_u8,
-                    &mut max_u8,
-                );
+                reconstruct_u8_rgb3_avx2(slice, w, h, horizontal_diff, nd_u8, &mut stats);
             }
             true
         } else {

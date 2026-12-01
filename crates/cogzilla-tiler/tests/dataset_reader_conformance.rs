@@ -56,16 +56,18 @@ fn make_gradient_wgs84_cog(
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

@@ -662,20 +662,33 @@ pub fn oklab_modulate_rgb(
 }
 
 /// Evaluate one fused hypsometric shaded-relief pixel from a 5-tap neighborhood and colormap.
+/// Color ramp, rescale range, and DEM algorithm parameters for shaded relief evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct ShadedReliefStyle<'a> {
+    /// Minimum elevation value mapped to LUT index 0.
+    pub min_val: f32,
+    /// Precomputed inverse range `1.0 / (max_val - min_val)`.
+    pub inv_range: f32,
+    /// 256-entry RGB colormap lookup table.
+    pub lut_rgb: &'a [[u8; 3]; 256],
+    /// Optional custom discrete/continuous colormap override.
+    pub custom: Option<&'a CustomColormap>,
+    /// Shaded-relief DEM algorithm configuration.
+    pub alg: DemAlgorithm,
+}
+
+/// Evaluate a single Shaded Relief pixel (hypsometric tint modulated in OKLab by
+/// single- or multi-directional hillshade illumination) from its 5-tap cardinal cross `[n, w, z_c, e, s]`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub fn eval_shaded_relief_pixel(
-    n: f32,
-    w: f32,
-    z_c: f32,
-    e: f32,
-    s: f32,
-    min_val: f32,
-    inv_range: f32,
-    lut_rgb: &[[u8; 3]; 256],
-    custom: Option<&CustomColormap>,
-    alg: DemAlgorithm,
-) -> [u8; 4] {
+pub fn eval_shaded_relief_pixel(cross: [f32; 5], style: ShadedReliefStyle<'_>) -> [u8; 4] {
+    let [n, w, z_c, e, s] = cross;
+    let ShadedReliefStyle {
+        min_val,
+        inv_range,
+        lut_rgb,
+        custom,
+        alg,
+    } = style;
     if !z_c.is_finite() {
         return [0, 0, 0, 0];
     }
@@ -938,19 +951,29 @@ pub fn eval_dem_stencil(
 /// AVX2, from contiguous loads of `row0`, `row1`, `row2` (`N + 2` floats each, the rows above,
 /// at and below), writing rescaled `u8` indices. Clean tiles hold no NaN (block statistics
 /// count NaN as nodata), so no neighbour is missing.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HillshadeRowParams {
+    pub(super) azimuth_deg: f32,
+    pub(super) altitude_deg: f32,
+    pub(super) z_factor: f32,
+    pub(super) inv_range: f32,
+    pub(super) min_val: f32,
+}
+
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_hillshade_row_clean<const N: usize>(
-    row0: &[f32],
-    row1: &[f32],
-    row2: &[f32],
-    azimuth_deg: f32,
-    altitude_deg: f32,
-    z_factor: f32,
-    inv_range: f32,
-    min_val: f32,
+    rows: [&[f32]; 3],
+    params: HillshadeRowParams,
     out_idx: &mut [u8],
 ) {
+    let [row0, row1, row2] = rows;
+    let HillshadeRowParams {
+        azimuth_deg,
+        altitude_deg,
+        z_factor,
+        inv_range,
+        min_val,
+    } = params;
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let (sun_e, sun_n, sun_u, neg_z_scale, pos_z_scale) = {
         let zenith = (90.0 - altitude_deg).to_radians();
@@ -1579,19 +1602,24 @@ pub fn render_dem_algorithm<const N: usize>(
             let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
             let min_val = style.rescale_min;
             let lut = style.colormap.lut();
+            let sr_style = ShadedReliefStyle {
+                min_val,
+                inv_range,
+                lut_rgb: &lut.rgb,
+                custom: None,
+                alg,
+            };
             let horizon_rgba = if alg.uses_horizon_lighting() {
                 Some(super::horizon::eval_shaded_relief_horizon_plane(
                     elev,
-                    N,
-                    N,
-                    halo,
-                    pixel_size,
-                    pixel_size,
-                    min_val,
-                    inv_range,
-                    &lut.rgb,
-                    None,
-                    alg,
+                    super::horizon::HorizonPlaneGrid {
+                        w: N,
+                        h: N,
+                        halo,
+                        dx_m: pixel_size,
+                        dy_m: pixel_size,
+                    },
+                    sr_style,
                     halo_clean,
                 ))
             } else {
@@ -1613,8 +1641,8 @@ pub fn render_dem_algorithm<const N: usize>(
                             } else {
                                 let c = px + halo;
                                 eval_shaded_relief_pixel(
-                                    elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
-                                    min_val, inv_range, &lut.rgb, None, alg,
+                                    [elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c]],
+                                    sr_style,
                                 )
                             };
                             let off = (py * N + px) * 4;
@@ -1654,8 +1682,8 @@ pub fn render_dem_algorithm<const N: usize>(
                             for px in 0..N {
                                 let c = px + halo;
                                 let px_rgba = eval_shaded_relief_pixel(
-                                    elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
-                                    min_val, inv_range, &lut.rgb, None, alg,
+                                    [elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c]],
+                                    sr_style,
                                 );
                                 if px_rgba[3] < 255 {
                                     all_opaque = false;
@@ -1695,14 +1723,14 @@ pub fn render_dem_algorithm<const N: usize>(
                 let r2 = (py + 2) * pad;
                 let row_idx = &mut sc.row_buf[..N];
                 eval_hillshade_row_clean::<N>(
-                    &elev[r0..r0 + pad],
-                    &elev[r1..r1 + pad],
-                    &elev[r2..r2 + pad],
-                    azimuth_deg,
-                    altitude_deg,
-                    z_factor,
-                    inv_range,
-                    min_val,
+                    [&elev[r0..r0 + pad], &elev[r1..r1 + pad], &elev[r2..r2 + pad]],
+                    HillshadeRowParams {
+                        azimuth_deg,
+                        altitude_deg,
+                        z_factor,
+                        inv_range,
+                        min_val,
+                    },
                     row_idx,
                 );
                 filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);

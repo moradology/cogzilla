@@ -20,8 +20,21 @@ pub use pred3::{
     reconstruct_f16, reconstruct_f64, reconstruct_predictor3,
 };
 
-use crate::CodecError;
+use crate::{ByteOrder, CodecError};
 use crate::slab::BlockStats;
+
+/// Tile dimensions and byte order shared across predictor reconstruction entry points.
+#[derive(Debug, Clone, Copy)]
+pub struct ReconstructTileSpec {
+    /// Tile width in pixels.
+    pub tile_w: u32,
+    /// Tile height in pixels.
+    pub tile_h: u32,
+    /// Number of interleaved bands in the tile.
+    pub bands_in_tile: usize,
+    /// Byte order of multi-byte samples in the raw tile buffer.
+    pub byte_order: ByteOrder,
+}
 
 /// Validate tile dimensions and input buffer length once before entering any reconstruction loop.
 ///

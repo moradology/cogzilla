@@ -15,6 +15,18 @@ use crate::context::{GpuContext, GpuError};
 use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform, readback_staging_sync};
 use cogzilla_raster::TemporalOp;
 
+#[derive(Debug, Clone, Copy)]
+struct SlotBatchParams<'a> {
+    state_base: u32,
+    state_row_stride: u32,
+    width: u32,
+    height: u32,
+    slices_f32: &'a [f32],
+    t_vals: &'a [f32],
+    is_last: &'a [bool],
+    merge: bool,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct TemporalParams {
@@ -393,20 +405,22 @@ impl GpuTemporalReducer {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_slot_batch_into(
         &mut self,
         state_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
-        state_base: u32,
-        state_row_stride: u32,
-        width: u32,
-        height: u32,
-        slices_f32: &[f32],
-        t_vals: &[f32],
-        is_last: &[bool],
-        merge: bool,
+        p: SlotBatchParams<'_>,
     ) -> Result<(), GpuError> {
+        let SlotBatchParams {
+            state_base,
+            state_row_stride,
+            width,
+            height,
+            slices_f32,
+            t_vals,
+            is_last,
+            merge,
+        } = p;
         let w = width as usize;
         let h = height as usize;
         let plane = w
@@ -522,14 +536,16 @@ impl GpuTemporalReducer {
         self.push_slot_batch_into(
             &grid.state_buf,
             &grid.out_buf,
-            state_base,
-            state_row_stride,
-            width,
-            height,
-            slices_f32,
-            t_vals,
-            is_last,
-            merge,
+            SlotBatchParams {
+                state_base,
+                state_row_stride,
+                width,
+                height,
+                slices_f32,
+                t_vals,
+                is_last,
+                merge,
+            },
         )
     }
 
@@ -552,14 +568,16 @@ impl GpuTemporalReducer {
         self.push_slot_batch_into(
             &state_buf,
             &out_buf,
-            state_base,
-            state_row_stride,
-            width,
-            height,
-            slices_f32,
-            t_vals,
-            is_last,
-            merge,
+            SlotBatchParams {
+                state_base,
+                state_row_stride,
+                width,
+                height,
+                slices_f32,
+                t_vals,
+                is_last,
+                merge,
+            },
         )
     }
 

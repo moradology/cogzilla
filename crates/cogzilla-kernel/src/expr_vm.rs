@@ -580,17 +580,23 @@ impl ExprProgram {
                 eval_ops_rect(
                     &self.ops,
                     self.max_depth,
-                    band_planes,
-                    full_w,
-                    full_h,
-                    total_halo,
-                    &[],
-                    &[],
-                    out_w,
-                    out_h,
-                    0,
-                    &mut sc.row_stack,
-                    &mut sc.row_out,
+                    &EvalRectCtx {
+                        band_planes,
+                        full_w,
+                        _full_h: full_h,
+                        total_halo,
+                        stage_planes: &[],
+                        stages: &[],
+                    },
+                    EvalRectRegion {
+                        rw: out_w,
+                        rh: out_h,
+                        req_halo: 0,
+                    },
+                    EvalRectScratch {
+                        row_stack: &mut sc.row_stack,
+                        row_out: &mut sc.row_out,
+                    },
                     out,
                 );
             });
@@ -666,17 +672,23 @@ impl ExprProgram {
                 eval_ops_rect(
                     &stage.input_ops,
                     stage.input_max_depth,
-                    band_planes,
-                    full_w,
-                    full_h,
-                    total_halo,
-                    &sc.stage_planes[..i],
-                    &self.stages[..i],
-                    iw,
-                    ih,
-                    in_halo,
-                    &mut sc.row_stack,
-                    &mut sc.row_out,
+                    &EvalRectCtx {
+                        band_planes,
+                        full_w,
+                        _full_h: full_h,
+                        total_halo,
+                        stage_planes: &sc.stage_planes[..i],
+                        stages: &self.stages[..i],
+                    },
+                    EvalRectRegion {
+                        rw: iw,
+                        rh: ih,
+                        req_halo: in_halo,
+                    },
+                    EvalRectScratch {
+                        row_stack: &mut sc.row_stack,
+                        row_out: &mut sc.row_out,
+                    },
                     &mut sc.in_buf[..in_len],
                 );
                 if is_last_direct {
@@ -697,17 +709,23 @@ impl ExprProgram {
                 eval_ops_rect(
                     &self.ops,
                     self.max_depth,
-                    band_planes,
-                    full_w,
-                    full_h,
-                    total_halo,
-                    &sc.stage_planes[..n_stages],
-                    &self.stages,
-                    out_w,
-                    out_h,
-                    0,
-                    &mut sc.row_stack,
-                    &mut sc.row_out,
+                    &EvalRectCtx {
+                        band_planes,
+                        full_w,
+                        _full_h: full_h,
+                        total_halo,
+                        stage_planes: &sc.stage_planes[..n_stages],
+                        stages: &self.stages,
+                    },
+                    EvalRectRegion {
+                        rw: out_w,
+                        rh: out_h,
+                        req_halo: 0,
+                    },
+                    EvalRectScratch {
+                        row_stack: &mut sc.row_stack,
+                        row_out: &mut sc.row_out,
+                    },
                     out,
                 );
             }
@@ -1220,23 +1238,47 @@ enum RowSource<'a, const N: usize> {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_ops_rect(
-    ops: &[Op],
-    max_depth: u8,
-    band_planes: &[&[f32]],
+#[derive(Debug, Clone, Copy)]
+struct EvalRectCtx<'a> {
+    band_planes: &'a [&'a [f32]],
     full_w: usize,
     _full_h: usize,
     total_halo: usize,
-    stage_planes: &[Vec<f32>],
-    stages: &[ExprStage],
+    stage_planes: &'a [Vec<f32>],
+    stages: &'a [ExprStage],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EvalRectRegion {
     rw: usize,
     rh: usize,
     req_halo: usize,
-    row_stack: &mut Vec<[f32; 64]>,
-    row_out: &mut [f32; 64],
+}
+
+#[derive(Debug)]
+struct EvalRectScratch<'a> {
+    row_stack: &'a mut Vec<[f32; 64]>,
+    row_out: &'a mut [f32; 64],
+}
+
+fn eval_ops_rect(
+    ops: &[Op],
+    max_depth: u8,
+    ctx: &EvalRectCtx<'_>,
+    rect: EvalRectRegion,
+    scratch: EvalRectScratch<'_>,
     out: &mut [f32],
 ) {
+    let EvalRectCtx {
+        band_planes,
+        full_w,
+        _full_h,
+        total_halo,
+        stage_planes,
+        stages,
+    } = *ctx;
+    let EvalRectRegion { rw, rh, req_halo } = rect;
+    let EvalRectScratch { row_stack, row_out } = scratch;
     let band_margin = total_halo - req_halo;
     let out_w = full_w - 2 * total_halo;
     let needed = (max_depth as usize).max(1);

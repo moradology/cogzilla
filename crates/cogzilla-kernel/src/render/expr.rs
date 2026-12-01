@@ -487,7 +487,6 @@ pub fn render_expr_vm<const N: usize>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_expr_vm_halo<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],

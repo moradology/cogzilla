@@ -127,6 +127,7 @@ pub use render::{
     encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel, encode_terrain_rgb,
     encode_terrarium_rgb, dem_gradient, eval_dem_stencil, eval_horizon_plane,
     eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane, eval_shaded_relief_pixel,
+    HorizonModulateParams, HorizonPlaneGrid, ShadedReliefStyle,
     eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr, oklab_modulate_rgb,
     oklab_modulate_rgb_horizon, lowpass_pan_box_into, pansharpen_hpm_strip, pansharpen_pixel,
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,

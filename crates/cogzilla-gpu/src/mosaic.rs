@@ -7,6 +7,19 @@ use crate::context::{GpuContext, GpuError};
 
 pub use cogzilla_raster::GpuPixelSelection;
 
+#[derive(Debug, Clone, Copy)]
+struct PrepareStyledParams<'a> {
+    width: u32,
+    height: u32,
+    plane_stride: u32,
+    num_scenes: u32,
+    method: GpuPixelSelection,
+    rescale_min: f32,
+    rescale_max: f32,
+    lut_rgba_u32: &'a [u32; 256],
+    output: GpuPixelOutput,
+}
+
 /// GPU-resident stack of `1..=32` aligned scene planes (`width * height` `f32` each).
 /// For 3-band RGB stacks created by [`GpuMosaicCompositor::upload_rgb_scenes`], the buffer holds
 /// `3 * num_scenes` planes laid out band-major (`R`, then `G`, then `B`).
@@ -545,17 +558,17 @@ impl GpuMosaicCompositor {
             MosaicOutput::Styled { lut, out, rescale } => {
                 let (width, height, plane_stride, num_scenes, direct_bytes) =
                     self.resolve_single_upload(&upload)?;
-                self.prepare_styled(
+                self.prepare_styled(PrepareStyledParams {
                     width,
                     height,
                     plane_stride,
                     num_scenes,
-                    selection,
-                    rescale.0,
-                    rescale.1,
-                    lut,
-                    out,
-                );
+                    method: selection,
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    lut_rgba_u32: lut,
+                    output: out,
+                });
                 let binding = self.single_binding(&upload, direct_bytes);
                 let bytes = self.run_styled_binding(binding, width, height, out)?;
                 Ok(MosaicCompositeResult::Bytes(bytes))
@@ -1069,19 +1082,18 @@ impl GpuMosaicCompositor {
         Ok((plane_stride, num_scenes, total_bytes as u64))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_styled(
-        &mut self,
-        width: u32,
-        height: u32,
-        plane_stride: u32,
-        num_scenes: u32,
-        method: GpuPixelSelection,
-        rescale_min: f32,
-        rescale_max: f32,
-        lut_rgba_u32: &[u32; 256],
-        output: GpuPixelOutput,
-    ) {
+    fn prepare_styled(&mut self, p: PrepareStyledParams<'_>) {
+        let PrepareStyledParams {
+            width,
+            height,
+            plane_stride,
+            num_scenes,
+            method,
+            rescale_min,
+            rescale_max,
+            lut_rgba_u32,
+            output,
+        } = p;
         let w = width as usize;
         let h = height as usize;
         let words_per_row = match output {

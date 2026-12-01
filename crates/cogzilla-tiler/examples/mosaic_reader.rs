@@ -15,16 +15,18 @@ fn make_const_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
     let raw: Vec<u8> = (0..16 * 16).flat_map(|_| val.to_le_bytes()).collect();
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        16,
-        16,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: 16,
+            height: 16,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

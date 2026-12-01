@@ -35,16 +35,18 @@ fn make_synthetic_geotiff(width: u32, height: u32, bands: usize, base_val: f32) 
     let half = 20_037_508.342_789_244;
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        width,
-        height,
         SampleType::Float32,
         None,
-        [-half, -half, half, half],
-        3857,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+            width,
+            height,
+            bbox: [-half, -half, half, half],
+            epsg: 3857,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
 }
 

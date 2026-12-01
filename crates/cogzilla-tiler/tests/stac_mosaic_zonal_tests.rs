@@ -42,16 +42,18 @@ fn make_const_cog_bytes(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> 
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }
@@ -73,16 +75,18 @@ fn make_split_cog_bytes(
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

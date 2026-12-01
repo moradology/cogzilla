@@ -317,8 +317,12 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             hpm_g.resize(strip_px, 0.0);
             hpm_b.resize(strip_px, 0.0);
             cogzilla_kernel::pansharpen_hpm_strip(
-                &band_strips[0], &band_strips[1], &band_strips[2], nir_strip, pan_strip,
-                w, sh, halo, &eff_params, &mut hpm_r[..strip_px], &mut hpm_g[..strip_px], &mut hpm_b[..strip_px],
+                [&band_strips[0], &band_strips[1], &band_strips[2]],
+                nir_strip,
+                pan_strip,
+                (w, sh, halo),
+                &eff_params,
+                [&mut hpm_r[..strip_px], &mut hpm_g[..strip_px], &mut hpm_b[..strip_px]],
             );
             write_pan_rgb_chunk(
                 is_float, &mut out_planes, &mut rgba, row0 * w,
@@ -328,9 +332,15 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             for sy in 0..sh {
                 let s_off = sy * w;
                 cogzilla_kernel::pansharpen_scanline(
-                    &band_strips[0][s_off..s_off + w], &band_strips[1][s_off..s_off + w],
-                    &band_strips[2][s_off..s_off + w], nir_strip.map(|n| &n[s_off..s_off + w]),
-                    &pan_strip[s_off..s_off + w], &eff_params, &mut row_r, &mut row_g, &mut row_b,
+                    [
+                        &band_strips[0][s_off..s_off + w],
+                        &band_strips[1][s_off..s_off + w],
+                        &band_strips[2][s_off..s_off + w],
+                    ],
+                    nir_strip.map(|n| &n[s_off..s_off + w]),
+                    &pan_strip[s_off..s_off + w],
+                    &eff_params,
+                    [&mut row_r, &mut row_g, &mut row_b],
                 );
                 write_pan_rgb_chunk(
                     is_float, &mut out_planes, &mut rgba, (row0 + sy) * w,

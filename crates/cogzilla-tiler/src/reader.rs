@@ -192,16 +192,18 @@ pub fn encode_raster_buffer(
             let alpha_f32: Vec<f32> = alpha.iter().map(|&a| if a != 0 { 255.0 } else { 0.0 }).collect();
             let bytes = write_geotiff_typed_f32_chw_with_options(
                 &raw_f32,
-                w as u32,
-                h as u32,
                 SampleType::Float32,
                 plan.return_mask.then_some(alpha_f32.as_slice()),
-                buf.geobox.bounds(),
-                epsg,
-                plan.return_mask,
                 nodata,
                 |v| v,
-                *opts,
+                cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                    width: w as u32,
+                    height: h as u32,
+                    bbox: buf.geobox.bounds(),
+                    epsg,
+                    return_mask: plan.return_mask,
+                    options: *opts,
+                },
             );
             Ok(EncodedOutput {
                 bytes,
@@ -433,16 +435,18 @@ mod tests {
         }
         write_geotiff_typed_f32_chw_with_options(
             &raw,
-            w,
-            h,
             SampleType::Float32,
             None,
-            [-123.0, 37.0, -122.0, 38.0],
-            4326,
-            false,
             None,
             |v| v,
-            GeoTiffWriteOptions::default(),
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox: [-123.0, 37.0, -122.0, 38.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
         )
         .to_vec()
     }

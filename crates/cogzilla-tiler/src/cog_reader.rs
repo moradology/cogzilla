@@ -1140,16 +1140,18 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 .await?;
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                     &raw,
-                    geobox.width,
-                    geobox.height,
                     SampleType::Float32,
                     None,
-                    geobox.bounds(),
-                    epsg,
-                    plan.return_mask,
                     cog.index.nodata.map(f64::from),
                     |v| v,
-                    *gt_opts,
+                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                        width: geobox.width,
+                        height: geobox.height,
+                        bbox: geobox.bounds(),
+                        epsg,
+                        return_mask: plan.return_mask,
+                        options: *gt_opts,
+                    },
                 );
                 return Ok(EncodedOutput {
                     bytes: tif_bytes,

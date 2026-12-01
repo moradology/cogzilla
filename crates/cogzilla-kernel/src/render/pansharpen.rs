@@ -153,21 +153,16 @@ pub fn lowpass_pan_box_into(
 /// Apply High-Pass Modulation (`method == "hpm"`) on `w x sh` MS strips using a halo-padded
 /// `(w + 2*halo) x (sh + 2*halo)` `PAN` strip, with nodata-aware low-pass normalization and
 /// scale-invariant dark-shadow ratio clamping.
-#[allow(clippy::too_many_arguments)]
 pub fn pansharpen_hpm_strip(
-    r: &[f32],
-    g: &[f32],
-    b: &[f32],
+    rgb: [&[f32]; 3],
     nir: Option<&[f32]>,
     pan_padded: &[f32],
-    w: usize,
-    sh: usize,
-    halo: usize,
+    (w, sh, halo): (usize, usize, usize),
     params: &PansharpenParams,
-    out_r: &mut [f32],
-    out_g: &mut [f32],
-    out_b: &mut [f32],
+    out_rgb: [&mut [f32]; 3],
 ) {
+    let [r, g, b] = rgb;
+    let [out_r, out_g, out_b] = out_rgb;
     let Some(npix) = w.checked_mul(sh) else {
         out_r.fill(f32::NAN);
         out_g.fill(f32::NAN);
@@ -242,18 +237,15 @@ pub fn pansharpen_hpm_strip(
 }
 
 /// Fuse a scanline of co-registered `(R, G, B, [NIR], PAN)` slices into `(out_r, out_g, out_b)`.
-#[allow(clippy::too_many_arguments)]
 pub fn pansharpen_scanline(
-    r: &[f32],
-    g: &[f32],
-    b: &[f32],
+    rgb: [&[f32]; 3],
     nir: Option<&[f32]>,
     pan: &[f32],
     params: &PansharpenParams,
-    out_r: &mut [f32],
-    out_g: &mut [f32],
-    out_b: &mut [f32],
+    out_rgb: [&mut [f32]; 3],
 ) {
+    let [r, g, b] = rgb;
+    let [out_r, out_g, out_b] = out_rgb;
     let n = r
         .len()
         .min(g.len())
@@ -371,7 +363,13 @@ mod tests {
         for method in [PansharpenMethod::Brovey, PansharpenMethod::Ihs, PansharpenMethod::Weighted] {
             let params = PansharpenParams::from_weights(method, None, false).unwrap();
             let (mut or, mut og, mut ob) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
-            pansharpen_scanline(&up_r, &up_g, &up_b, None, &pan, &params, &mut or, &mut og, &mut ob);
+            pansharpen_scanline(
+                [&up_r, &up_g, &up_b],
+                None,
+                &pan,
+                &params,
+                [&mut or, &mut og, &mut ob],
+            );
             let p = psnr_u16(&or, &gt_r, 8000.0);
             assert!(
                 p > 35.0 && p - psnr_ms > 8.0,
@@ -480,18 +478,12 @@ mod tests {
             let mut hpm_g = vec![0.0f32; w * h];
             let mut hpm_b = vec![0.0f32; w * h];
             pansharpen_hpm_strip(
-                &up_r,
-                &up_g,
-                &up_b,
+                [&up_r, &up_g, &up_b],
                 None,
                 &pan_pad,
-                w,
-                h,
-                halo,
+                (w, h, halo),
                 &params,
-                &mut hpm_r,
-                &mut hpm_g,
-                &mut hpm_b,
+                [&mut hpm_r, &mut hpm_g, &mut hpm_b],
             );
 
             // Check PSNR against truth (away from the 2px land/water step) AND spectral ratio preservation.
@@ -525,18 +517,16 @@ mod tests {
                 let p_len = (sh + 2 * halo) * pw;
                 let (mut sr, mut sg, mut sb) = (vec![0.0f32; w * sh], vec![0.0f32; w * sh], vec![0.0f32; w * sh]);
                 pansharpen_hpm_strip(
-                    &up_r[s_off..s_off + w * sh],
-                    &up_g[s_off..s_off + w * sh],
-                    &up_b[s_off..s_off + w * sh],
+                    [
+                        &up_r[s_off..s_off + w * sh],
+                        &up_g[s_off..s_off + w * sh],
+                        &up_b[s_off..s_off + w * sh],
+                    ],
                     None,
                     &pan_pad[p_off..p_off + p_len],
-                    w,
-                    sh,
-                    halo,
+                    (w, sh, halo),
                     &params,
-                    &mut sr,
-                    &mut sg,
-                    &mut sb,
+                    [&mut sr, &mut sg, &mut sb],
                 );
                 for i in 0..(w * sh) {
                     assert!(
@@ -565,19 +555,40 @@ mod tests {
         let ms_g = vec![0.1f32; w * h];
         let ms_b = vec![0.1f32; w * h];
         let (mut or, mut og, mut ob) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
-        pansharpen_hpm_strip(&ms_r, &ms_g, &ms_b, None, &pan_shadow, w, h, halo, &params, &mut or, &mut og, &mut ob);
+        pansharpen_hpm_strip(
+            [&ms_r, &ms_g, &ms_b],
+            None,
+            &pan_shadow,
+            (w, h, halo),
+            &params,
+            [&mut or, &mut og, &mut ob],
+        );
         assert!(or[4] <= 0.1 * 4.0 + 1e-5 && or[4].is_finite(), "shadow blowout: {}", or[4]);
 
         // Zero-radiance neighborhood returns unmodulated MS (matching Brovey).
         let pan_zero = vec![0.0f32; pw * ph];
-        pansharpen_hpm_strip(&ms_r, &ms_g, &ms_b, None, &pan_zero, w, h, halo, &params, &mut or, &mut og, &mut ob);
+        pansharpen_hpm_strip(
+            [&ms_r, &ms_g, &ms_b],
+            None,
+            &pan_zero,
+            (w, h, halo),
+            &params,
+            [&mut or, &mut og, &mut ob],
+        );
         assert!((or[4] - 0.1).abs() < 1e-6);
 
         // Nodata-aware lowpass ignores NaN neighbor while keeping conjunctive NaN at NaN center.
         let mut pan_nan = vec![10.0f32; pw * ph];
         pan_nan[0] = f32::NAN;
         pan_nan[(2 + halo) * pw + (2 + halo)] = f32::NAN;
-        pansharpen_hpm_strip(&ms_r, &ms_g, &ms_b, None, &pan_nan, w, h, halo, &params, &mut or, &mut og, &mut ob);
+        pansharpen_hpm_strip(
+            [&ms_r, &ms_g, &ms_b],
+            None,
+            &pan_nan,
+            (w, h, halo),
+            &params,
+            [&mut or, &mut og, &mut ob],
+        );
         assert!((or[0] - 0.1).abs() < 1e-5, "valid pixel next to NaN neighbor should normalize over valid neighbors");
         assert!(or[8].is_nan(), "NaN center PAN must yield conjunctive NaN");
     }

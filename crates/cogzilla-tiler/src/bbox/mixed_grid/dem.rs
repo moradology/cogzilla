@@ -200,20 +200,25 @@ pub(super) fn eval_dem_planes<'a>(
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb;
         let mut rgba_out = vec![0u8; w * h * 4];
+        let sr_style = cogzilla_kernel::ShadedReliefStyle {
+            min_val: rescale.0,
+            inv_range: inv,
+            lut_rgb,
+            custom: custom_lut,
+            alg: resolved,
+        };
         if resolved.uses_horizon_lighting() {
             let all_fin = base.iter().all(|v| v.is_finite());
             let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
                 &base,
-                w,
-                h,
-                halo,
-                dx as f32,
-                dy as f32,
-                rescale.0,
-                inv,
-                lut_rgb,
-                custom_lut,
-                resolved,
+                cogzilla_kernel::HorizonPlaneGrid {
+                    w,
+                    h,
+                    halo,
+                    dx_m: dx as f32,
+                    dy_m: dy as f32,
+                },
+                sr_style,
                 all_fin,
             );
             for (idx, px) in h_rgba.into_iter().enumerate() {
@@ -234,16 +239,14 @@ pub(super) fn eval_dem_planes<'a>(
                     }
                     let cx = col + halo;
                     let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                        base[r0 + cx],
-                        base[r1 + cx - 1],
-                        base[r1 + cx],
-                        base[r1 + cx + 1],
-                        base[r2 + cx],
-                        rescale.0,
-                        inv,
-                        lut_rgb,
-                        custom_lut,
-                        resolved,
+                        [
+                            base[r0 + cx],
+                            base[r1 + cx - 1],
+                            base[r1 + cx],
+                            base[r1 + cx + 1],
+                            base[r2 + cx],
+                        ],
+                        sr_style,
                     );
                     rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
                 }

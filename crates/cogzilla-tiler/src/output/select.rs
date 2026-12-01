@@ -330,13 +330,15 @@ pub fn wrap_geotiff_fmt(
             cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_options(
                 &vals,
                 n_bands,
-                w,
-                h,
                 SampleType::Float64,
-                bbox,
-                epsg,
-                return_mask,
-                tiff_options,
+                cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                    width: w,
+                    height: h,
+                    bbox,
+                    epsg,
+                    return_mask,
+                    options: tiff_options,
+                },
             )
         } else if matches!(fmt, OutputFormat::Npy) {
             if let Some(tif) = cogzilla_tiff::geotiff::encode_geotiff_from_f32_npy_with_options(

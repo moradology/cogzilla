@@ -37,16 +37,18 @@ fn make_synthetic_3band_cog_bytes() -> Vec<u8> {
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        [-10.0, 40.0, -9.0, 41.0],
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: [-10.0, 40.0, -9.0, 41.0],
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

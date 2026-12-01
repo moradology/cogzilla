@@ -1738,7 +1738,7 @@ impl CrsModel {
                         if local.is_finite() && local > warped_min_res {
                             local
                         } else {
-                            self.bounds_fallback_res(
+                            self.bounds_fallback_res(BoundsFallbackParams {
                                 pixel_to_crs,
                                 width,
                                 height,
@@ -1746,10 +1746,18 @@ impl CrsModel {
                                 hf,
                                 tms,
                                 x_scale,
-                            )
+                            })
                         }
                     } else {
-                        self.bounds_fallback_res(pixel_to_crs, width, height, wf, hf, tms, 1.0)
+                        self.bounds_fallback_res(BoundsFallbackParams {
+                            pixel_to_crs,
+                            width,
+                            height,
+                            wf,
+                            hf,
+                            tms,
+                            x_scale: 1.0,
+                        })
                     };
                     (px_res, wf, hf)
                 }
@@ -1759,31 +1767,32 @@ impl CrsModel {
         zoom_range_from_res(res, warp_w, warp_h, cell0, max_z)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn bounds_fallback_res(
-        &self,
-        pixel_to_crs: &Affine2D,
-        width: u32,
-        height: u32,
-        wf: f64,
-        hf: f64,
-        tms: ZoomTms,
-        x_scale: f64,
-    ) -> f64 {
-        let [w, s, e, n] = self.wgs84_bounds_affine(pixel_to_crs, width, height);
-        let (span_x, span_y, floor) = match tms {
+    fn bounds_fallback_res(&self, p: BoundsFallbackParams<'_>) -> f64 {
+        let [w, s, e, n] = self.wgs84_bounds_affine(p.pixel_to_crs, p.width, p.height);
+        let (span_x, span_y, floor) = match p.tms {
             ZoomTms::WebMercator => {
                 let (a0, b0) = lonlat_deg_to_mercator(w, s);
                 let (a1, b1) = lonlat_deg_to_mercator(e, n);
                 ((a1 - a0).abs(), (b1 - b0).abs(), 1.0)
             }
-            ZoomTms::WorldCrs84 => ((e - w).abs() * x_scale, (n - s).abs(), 1e-6),
+            ZoomTms::WorldCrs84 => ((e - w).abs() * p.x_scale, (n - s).abs(), 1e-6),
         };
-        span_x.max(span_y).max(floor) / wf.max(hf)
+        span_x.max(span_y).max(floor) / p.wf.max(p.hf)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
+struct BoundsFallbackParams<'a> {
+    pixel_to_crs: &'a Affine2D,
+    width: u32,
+    height: u32,
+    wf: f64,
+    hf: f64,
+    tms: ZoomTms,
+    x_scale: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ZoomTms {
     WebMercator,
     WorldCrs84,
