@@ -12,7 +12,7 @@ use cogzilla_proj::{CrsModel, LonDomain, geodesic_inverse, normalize_geographic_
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
-use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
+use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units_inner};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
     ArrayMeta, ArrangedDims, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
@@ -536,7 +536,7 @@ pub async fn resolve_geo_with_caps(
         .array(&y_name)
         .and_then(|a| a.attributes.get("units"))
         .and_then(serde_json::Value::as_str);
-    let crs = resolve_crs_with_units(group, meta, x_units, y_units)?;
+    let (crs, crs_defaulted) = resolve_crs_with_units_inner(group, meta, x_units, y_units)?;
     let y_meta = group.array(&y_name).ok_or_else(|| ZarrError::InvalidSelection {
         detail: format!("Y coordinate array {y_name:?} not found in group"),
     })?;
@@ -563,6 +563,9 @@ pub async fn resolve_geo_with_caps(
                 index: 0,
                 detail: format!("X coordinate length {} != array width {w}", x_vals.len()),
             });
+        }
+        if crs_defaulted {
+            validate_defaulted_geographic_coords(&x_vals, &y_vals)?;
         }
 
         return derive_1d_geo_with_dtypes(
@@ -603,6 +606,9 @@ pub async fn resolve_geo_with_caps(
             read_coord_2d_with_dims(store, &group.child_prefix(&x_name), x_meta, &x_dims),
         )
         .await?;
+        if crs_defaulted {
+            validate_defaulted_geographic_coords(&xs, &ys)?;
+        }
 
         let is_geo = crs.model.is_geographic();
         let grid = Arc::new(CurvilinearGrid2D::new(
@@ -642,6 +648,37 @@ pub async fn resolve_geo_with_caps(
             x_meta.rank()
         ),
     })
+}
+
+/// Reject the implicit `EPSG:4326` default when the store declares no CRS metadata and the
+/// coordinate values are clearly outside geographic degree bounds (e.g. projected metres).
+fn validate_defaulted_geographic_coords(xs: &[f64], ys: &[f64]) -> Result<(), ZarrError> {
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    for &x in xs {
+        if x.is_finite() {
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+        }
+    }
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for &y in ys {
+        if y.is_finite() {
+            y_min = y_min.min(y);
+            y_max = y_max.max(y);
+        }
+    }
+    if y_min < -90.5 || y_max > 90.5 || x_min < -360.5 || x_max > 360.5 {
+        return Err(ZarrError::UnsupportedCrs {
+            crs: "missing".into(),
+            detail: format!(
+                "store declares no CRS metadata and coordinate bounds \
+                 x=[{x_min}, {x_max}], y=[{y_min}, {y_max}] are outside geographic degree range"
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Derive georeferencing (`Regular` or `Rectilinear1D`) from 1-D cell-center coordinate arrays,

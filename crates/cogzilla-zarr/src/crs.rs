@@ -6,10 +6,11 @@
 //! Resolution priority:
 //! 1. CF `grid_mapping` structured attributes (`grid_mapping_name` + projection parameters) mapped
 //!    directly onto `cogzilla_proj::CrsModel`.
-//! 2. Explicit EPSG code from GeoZarr `proj:code` / `proj:epsg`, an `epsg` / `epsg_code`
-//!    attribute, or a trailing `AUTHORITY["EPSG",...]` / `ID["EPSG",...]` scraped from
-//!    `spatial_ref` / `crs_wkt`.
-//! 3. Default to `EPSG:4326` (`CrsModel::Geographic`) ONLY when the store declares no CRS at all.
+//! 2. Explicit EPSG code from GeoZarr `proj:code` / `proj:epsg`, an `epsg` / `epsg_code` / `crs`
+//!    attribute (numeric or string), WKT `AUTHORITY["EPSG",...]` / `ID["EPSG",...]` from
+//!    `spatial_ref` / `crs_wkt` / `proj:wkt2`, or PROJJSON `id` from `proj:projjson`.
+//! 3. Default to `EPSG:4326` (`CrsModel::Geographic`) ONLY when the store declares no CRS at all
+//!    (and coordinates look geographic when resolved via [`crate::resolve_geo`]).
 //!    A CRS that is named/present but cannot be modelled returns `ZarrError::UnsupportedCrs`
 //!    rather than silently falling back to `EPSG:4326`.
 
@@ -47,6 +48,17 @@ pub fn resolve_crs_with_units(
     x_units: Option<&str>,
     y_units: Option<&str>,
 ) -> Result<ZarrCrs, ZarrError> {
+    resolve_crs_with_units_inner(group, meta, x_units, y_units).map(|(crs, _)| crs)
+}
+
+/// Internal variant that also returns `true` when the CRS was defaulted to `EPSG:4326`
+/// because no CRS metadata attribute was declared anywhere on the store.
+pub(crate) fn resolve_crs_with_units_inner(
+    group: &GroupView<'_>,
+    meta: &ArrayMeta,
+    x_units: Option<&str>,
+    y_units: Option<&str>,
+) -> Result<(ZarrCrs, bool), ZarrError> {
     // Locate the CF grid_mapping variable if declared on the array (or fallback `spatial_ref` / `crs`).
     let gm_name = meta
         .attributes
@@ -70,45 +82,77 @@ pub fn resolve_crs_with_units(
     if let Some(attrs) = gm_attrs
         && let Some(gm_proj) = attrs.get("grid_mapping_name").and_then(Value::as_str)
     {
-        return crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units);
+        return crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units).map(|c| (c, false));
     }
 
-    // 2. Explicit EPSG / GeoZarr `proj:code` / `proj:epsg` / WKT `AUTHORITY` on:
+    // 2. Explicit EPSG / GeoZarr `proj:code` / `proj:epsg` / `crs` / WKT / PROJJSON on:
     //    (a) grid_mapping variable attributes, (b) array attributes, (c) group attributes.
     let attr_sources: [Option<&BTreeMap<String, Value>>; 3] =
         [gm_attrs, Some(&meta.attributes), Some(group.attributes())];
 
     for attrs in attr_sources.into_iter().flatten() {
         if let Some(crs) = try_crs_from_epsg_or_geozarr(attrs)? {
-            return Ok(crs);
+            return Ok((crs, false));
         }
     }
 
+    let mut first_wkt_or_projjson_err: Option<ZarrError> = None;
     for attrs in attr_sources.into_iter().flatten() {
-        if let Some(wkt) = attrs
-            .get("spatial_ref")
-            .or_else(|| attrs.get("crs_wkt"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(code) = extract_epsg_from_wkt(wkt) {
-                let model = CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
-                    crs: format!("EPSG:{code}"),
-                    detail: e.to_string(),
-                })?;
-                return Ok(ZarrCrs {
-                    model,
-                    epsg: Some(code),
-                    description: format!("EPSG:{code}"),
-                });
+        for key in ["spatial_ref", "crs_wkt", "proj:wkt2"] {
+            if let Some(val) = attrs.get(key)
+                && !val.is_null()
+            {
+                match parse_wkt_attr_value(key, val) {
+                    Ok(code) => return resolve_epsg(code).map(|c| (c, false)),
+                    Err(e) => {
+                        if first_wkt_or_projjson_err.is_none() {
+                            first_wkt_or_projjson_err = Some(e);
+                        }
+                    }
+                }
             }
-            let snippet: String = wkt.chars().take(80).collect();
-            return Err(ZarrError::UnsupportedCrs {
-                crs: snippet,
-                detail: "WKT CRS has no recognized trailing EPSG authority code".into(),
-            });
         }
+        if let Some(gp) = attrs.get("geo-proj").and_then(Value::as_object)
+            && let Some(val) = gp.get("wkt2")
+            && !val.is_null()
+        {
+            match parse_wkt_attr_value("geo-proj.wkt2", val) {
+                Ok(code) => return resolve_epsg(code).map(|c| (c, false)),
+                Err(e) => {
+                    if first_wkt_or_projjson_err.is_none() {
+                        first_wkt_or_projjson_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(val) = attrs.get("proj:projjson")
+            && !val.is_null()
+        {
+            match parse_projjson_attr_value("proj:projjson", val) {
+                Ok(code) => return resolve_epsg(code).map(|c| (c, false)),
+                Err(e) => {
+                    if first_wkt_or_projjson_err.is_none() {
+                        first_wkt_or_projjson_err = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(gp) = attrs.get("geo-proj").and_then(Value::as_object)
+            && let Some(val) = gp.get("projjson")
+            && !val.is_null()
+        {
+            match parse_projjson_attr_value("geo-proj.projjson", val) {
+                Ok(code) => return resolve_epsg(code).map(|c| (c, false)),
+                Err(e) => {
+                    if first_wkt_or_projjson_err.is_none() {
+                        first_wkt_or_projjson_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = first_wkt_or_projjson_err {
+        return Err(err);
     }
 
     // If `grid_mapping` explicitly named a variable that does not exist in the group, refuse
@@ -123,11 +167,14 @@ pub fn resolve_crs_with_units(
     }
 
     // 3. No CRS metadata declared anywhere -> default to EPSG:4326 (matching TiTiler).
-    Ok(ZarrCrs {
-        model: CrsModel::Geographic,
-        epsg: Some(4326),
-        description: "EPSG:4326".into(),
-    })
+    Ok((
+        ZarrCrs {
+            model: CrsModel::Geographic,
+            epsg: Some(4326),
+            description: "EPSG:4326".into(),
+        },
+        true,
+    ))
 }
 
 fn crs_from_cf_grid_mapping(
@@ -137,13 +184,20 @@ fn crs_from_cf_grid_mapping(
     y_units: Option<&str>,
 ) -> Result<ZarrCrs, ZarrError> {
     // Check if an explicit EPSG code is also attached (for `epsg` reporting)
-    let explicit_epsg = extract_explicit_epsg(attrs).or_else(|| {
-        attrs
-            .get("spatial_ref")
-            .or_else(|| attrs.get("crs_wkt"))
-            .and_then(Value::as_str)
-            .and_then(extract_epsg_from_wkt)
-    });
+    let explicit_epsg = extract_explicit_epsg(attrs)
+        .or_else(|| {
+            attrs
+                .get("spatial_ref")
+                .or_else(|| attrs.get("crs_wkt"))
+                .or_else(|| attrs.get("proj:wkt2"))
+                .and_then(Value::as_str)
+                .and_then(extract_epsg_from_wkt)
+        })
+        .or_else(|| {
+            attrs
+                .get("proj:projjson")
+                .and_then(extract_epsg_from_projjson)
+        });
 
     let ellip = parse_cf_ellipsoid(attrs);
     let fe = attr_f64(attrs, "false_easting").unwrap_or(0.0);
@@ -380,71 +434,278 @@ fn crs_from_cf_grid_mapping(
     })
 }
 
+fn resolve_epsg(code: u16) -> Result<ZarrCrs, ZarrError> {
+    let model = CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+        crs: format!("EPSG:{code}"),
+        detail: e.to_string(),
+    })?;
+    Ok(ZarrCrs {
+        model,
+        epsg: Some(code),
+        description: format!("EPSG:{code}"),
+    })
+}
+
 fn try_crs_from_epsg_or_geozarr(
     attrs: &BTreeMap<String, Value>,
 ) -> Result<Option<ZarrCrs>, ZarrError> {
-    if let Some(code) = extract_explicit_epsg(attrs) {
-        let model = CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
-            crs: format!("EPSG:{code}"),
-            detail: e.to_string(),
-        })?;
-        return Ok(Some(ZarrCrs {
-            model,
-            epsg: Some(code),
-            description: format!("EPSG:{code}"),
-        }));
+    for key in ["proj:epsg", "epsg", "epsg_code"] {
+        if let Some(val) = attrs.get(key)
+            && !val.is_null()
+        {
+            let code = parse_epsg_code_value(key, val)?;
+            return resolve_epsg(code).map(Some);
+        }
     }
 
-    // Check for GeoZarr `proj:code` with a non-EPSG authority (refuse rather than silently fallback)
-    if let Some(code_str) = attrs
-        .get("proj:code")
-        .or_else(|| attrs.get("geo-proj").and_then(|v| v.get("code")))
-        .and_then(Value::as_str)
+    if let Some(gp) = attrs.get("geo-proj").and_then(Value::as_object) {
+        if let Some(val) = gp.get("epsg")
+            && !val.is_null()
+        {
+            let code = parse_epsg_code_value("geo-proj.epsg", val)?;
+            return resolve_epsg(code).map(Some);
+        }
+        if let Some(val) = gp.get("code")
+            && !val.is_null()
+        {
+            let code = parse_proj_code_value("geo-proj.code", val)?;
+            return resolve_epsg(code).map(Some);
+        }
+    }
+
+    if let Some(val) = attrs.get("proj:code")
+        && !val.is_null()
     {
-        return Err(ZarrError::UnsupportedCrs {
-            crs: code_str.to_string(),
-            detail: "unsupported proj:code authority (expected EPSG:<code>)".into(),
-        });
+        let code = parse_proj_code_value("proj:code", val)?;
+        return resolve_epsg(code).map(Some);
+    }
+
+    if let Some(val) = attrs.get("crs")
+        && !val.is_null()
+    {
+        let code = parse_crs_attr_value("crs", val)?;
+        return resolve_epsg(code).map(Some);
     }
 
     Ok(None)
 }
 
 fn extract_explicit_epsg(attrs: &BTreeMap<String, Value>) -> Option<u16> {
-    // Direct numeric `epsg`, `epsg_code`, `proj:epsg`, or `geo-proj.epsg`
     for key in ["proj:epsg", "epsg", "epsg_code"] {
-        if let Some(n) = attrs.get(key).and_then(Value::as_u64)
-            && let Ok(code) = u16::try_from(n)
+        if let Some(val) = attrs.get(key)
+            && !val.is_null()
+            && let Ok(code) = parse_epsg_code_value(key, val)
         {
             return Some(code);
         }
     }
     if let Some(gp) = attrs.get("geo-proj").and_then(Value::as_object) {
-        if let Some(n) = gp.get("epsg").and_then(Value::as_u64)
-            && let Ok(code) = u16::try_from(n)
+        if let Some(val) = gp.get("epsg")
+            && !val.is_null()
+            && let Ok(code) = parse_epsg_code_value("geo-proj.epsg", val)
         {
             return Some(code);
         }
-        if let Some(s) = gp.get("code").and_then(Value::as_str)
-            && let Some(code) = parse_epsg_str(s)
+        if let Some(val) = gp.get("code")
+            && !val.is_null()
+            && let Ok(code) = parse_proj_code_value("geo-proj.code", val)
         {
             return Some(code);
         }
     }
-    if let Some(s) = attrs.get("proj:code").and_then(Value::as_str)
-        && let Some(code) = parse_epsg_str(s)
+    if let Some(val) = attrs.get("proj:code")
+        && !val.is_null()
+        && let Ok(code) = parse_proj_code_value("proj:code", val)
+    {
+        return Some(code);
+    }
+    if let Some(val) = attrs.get("crs")
+        && !val.is_null()
+        && let Ok(code) = parse_crs_attr_value("crs", val)
     {
         return Some(code);
     }
     None
 }
 
+fn crs_snippet(s: &str) -> String {
+    s.chars().take(80).collect()
+}
+
+fn parse_epsg_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+    match val {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64()
+                && let Ok(code) = u16::try_from(u)
+                && code > 0
+            {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: format!("{attr}={n}"),
+                detail: format!("invalid {attr} attribute: expected positive EPSG integer code"),
+            })
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(code) = trimmed
+                .parse::<u16>()
+                .ok()
+                .filter(|&c| c > 0)
+                .or_else(|| parse_epsg_str(trimmed))
+            {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: crs_snippet(trimmed),
+                detail: format!(
+                    "invalid {attr} attribute (expected numeric EPSG code or EPSG:<code>)"
+                ),
+            })
+        }
+        _ => Err(ZarrError::UnsupportedCrs {
+            crs: attr.to_string(),
+            detail: format!("invalid {attr} attribute: expected integer or string EPSG code"),
+        }),
+    }
+}
+
+fn parse_proj_code_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+    match val {
+        Value::String(s) => {
+            if let Some(code) = parse_epsg_str(s) {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: crs_snippet(s.trim()),
+                detail: format!("unsupported {attr} authority (expected EPSG:<code>)"),
+            })
+        }
+        _ => Err(ZarrError::UnsupportedCrs {
+            crs: attr.to_string(),
+            detail: format!("invalid {attr} attribute: expected string EPSG:<code>"),
+        }),
+    }
+}
+
+fn parse_crs_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(code) = parse_epsg_str(trimmed).or_else(|| extract_epsg_from_wkt(trimmed)) {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: crs_snippet(trimmed),
+                detail: format!(
+                    "unsupported {attr} attribute (expected EPSG:<code>, WKT with EPSG authority, or PROJJSON with EPSG id)"
+                ),
+            })
+        }
+        Value::Object(_) => extract_epsg_from_projjson(val).ok_or_else(|| {
+            ZarrError::UnsupportedCrs {
+                crs: attr.to_string(),
+                detail: format!(
+                    "unsupported {attr} attribute: PROJJSON object has no recognized EPSG identifier"
+                ),
+            }
+        }),
+        _ => Err(ZarrError::UnsupportedCrs {
+            crs: attr.to_string(),
+            detail: format!(
+                "unsupported {attr} attribute: expected EPSG:<code> string, WKT string, or PROJJSON object"
+            ),
+        }),
+    }
+}
+
+fn parse_wkt_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: attr.to_string(),
+                    detail: format!("{attr} attribute is empty"),
+                });
+            }
+            if let Some(code) = extract_epsg_from_wkt(trimmed) {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: crs_snippet(trimmed),
+                detail: format!("{attr} WKT CRS has no recognized trailing EPSG authority code"),
+            })
+        }
+        _ => Err(ZarrError::UnsupportedCrs {
+            crs: attr.to_string(),
+            detail: format!("invalid {attr} attribute: expected WKT string"),
+        }),
+    }
+}
+
+fn parse_projjson_attr_value(attr: &str, val: &Value) -> Result<u16, ZarrError> {
+    match val {
+        Value::Object(_) => extract_epsg_from_projjson(val).ok_or_else(|| {
+            ZarrError::UnsupportedCrs {
+                crs: attr.to_string(),
+                detail: format!("{attr} PROJJSON has no recognized EPSG identifier"),
+            }
+        }),
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s.trim())
+                && let Some(code) = extract_epsg_from_projjson(&parsed)
+            {
+                return Ok(code);
+            }
+            Err(ZarrError::UnsupportedCrs {
+                crs: attr.to_string(),
+                detail: format!("{attr} PROJJSON has no recognized EPSG identifier"),
+            })
+        }
+        _ => Err(ZarrError::UnsupportedCrs {
+            crs: attr.to_string(),
+            detail: format!("invalid {attr} attribute: expected PROJJSON object"),
+        }),
+    }
+}
+
+fn extract_epsg_from_projjson_id(id: &Value) -> Option<u16> {
+    let obj = id.as_object()?;
+    let authority = obj.get("authority")?.as_str()?.trim();
+    if !authority.eq_ignore_ascii_case("EPSG") {
+        return None;
+    }
+    match obj.get("code")? {
+        Value::Number(n) => n.as_u64().and_then(|v| u16::try_from(v).ok()).filter(|&c| c > 0),
+        Value::String(s) => s.trim().parse::<u16>().ok().filter(|&c| c > 0),
+        _ => None,
+    }
+}
+
+fn extract_epsg_from_projjson(val: &Value) -> Option<u16> {
+    let obj = val.as_object()?;
+    if let Some(id) = obj.get("id")
+        && let Some(code) = extract_epsg_from_projjson_id(id)
+    {
+        return Some(code);
+    }
+    if let Some(ids) = obj.get("ids").and_then(Value::as_array) {
+        for id in ids {
+            if let Some(code) = extract_epsg_from_projjson_id(id) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
 fn parse_epsg_str(s: &str) -> Option<u16> {
     let trimmed = s.trim();
-    let rest = trimmed
-        .strip_prefix("EPSG:")
-        .or_else(|| trimmed.strip_prefix("epsg:"))?;
-    rest.trim().parse::<u16>().ok()
+    if trimmed.len() < 5 || !trimmed.is_char_boundary(5) || !trimmed[..5].eq_ignore_ascii_case("epsg:") {
+        return None;
+    }
+    trimmed[5..].trim().parse::<u16>().ok().filter(|&c| c > 0)
 }
 
 /// Re-export canonical WKT EPSG extraction from `cogzilla-proj`.
@@ -718,5 +979,316 @@ mod tests {
         let krovak = resolve_crs(&g, g.array("b_krovak").unwrap()).unwrap();
         assert_eq!(krovak.epsg, Some(5514));
         assert!(matches!(krovak.model, CrsModel::DatumShifted { .. }));
+    }
+
+    async fn resolve_with_attrs(
+        group_attrs: serde_json::Value,
+        array_attrs: serde_json::Value,
+    ) -> Result<ZarrCrs, ZarrError> {
+        let mut s = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": group_attrs,
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "band": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": array_attrs
+                    }
+                }
+            }
+        });
+        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&s).await.unwrap();
+        let g = h.group(None).unwrap();
+        resolve_crs(&g, g.array("band").unwrap())
+    }
+
+    #[tokio::test]
+    async fn resolves_crs_wkt2_projjson_and_string_codes_issue_1266() {
+        let wkt2_utm11 = r#"PROJCRS["WGS 84 / UTM zone 11N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4326]],CONVERSION["UTM zone 11N",METHOD["Transverse Mercator",ID["EPSG",9807]]],CS[Cartesian,2],AXIS["(E)",east,ORDER[1],LENGTHUNIT["metre",1]],AXIS["(N)",north,ORDER[2],LENGTHUNIT["metre",1]],ID["EPSG",32611]]"#;
+        let projjson_utm11 = serde_json::json!({
+            "$schema": "https://proj.org/schemas/v0.7/projjson.schema.json",
+            "type": "ProjectedCRS",
+            "name": "WGS 84 / UTM zone 11N",
+            "base_crs": { "name": "WGS 84", "id": { "authority": "EPSG", "code": 4326 } },
+            "id": { "authority": "EPSG", "code": 32611 }
+        });
+
+        // 1. Group attribute `crs: "EPSG:32611"`
+        let c = resolve_with_attrs(
+            serde_json::json!({"crs": "EPSG:32611"}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+        assert!(matches!(c.model, CrsModel::TransverseMercator(_)));
+
+        // 1b. Array attribute `crs` as WKT2 and PROJJSON object
+        let c = resolve_with_attrs(
+            serde_json::json!({}),
+            serde_json::json!({"crs": wkt2_utm11}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        let c = resolve_with_attrs(
+            serde_json::json!({}),
+            serde_json::json!({"crs": projjson_utm11.clone()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        // 2. `proj:wkt2` only
+        let c = resolve_with_attrs(
+            serde_json::json!({"proj:wkt2": wkt2_utm11}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        // 3. `proj:projjson` only (numeric code, string code, `ids` array, JSON-encoded string)
+        let c = resolve_with_attrs(
+            serde_json::json!({"proj:projjson": projjson_utm11}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        let c = resolve_with_attrs(
+            serde_json::json!({
+                "proj:projjson": {
+                    "type": "ProjectedCRS",
+                    "id": { "authority": "epsg", "code": "32611" }
+                }
+            }),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        let c = resolve_with_attrs(
+            serde_json::json!({
+                "proj:projjson": {
+                    "type": "ProjectedCRS",
+                    "ids": [{ "authority": "EPSG", "code": 32611 }]
+                }
+            }),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+
+        // 4. String-valued `proj:epsg` and `epsg` (both bare digits and `EPSG:n`)
+        for (k, v) in [
+            ("proj:epsg", "32611"),
+            ("proj:epsg", "EPSG:32611"),
+            ("epsg", "32611"),
+            ("epsg", "epsg:32611"),
+            ("epsg_code", "32611"),
+        ] {
+            let c = resolve_with_attrs(
+                serde_json::json!({k: v}),
+                serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(c.epsg, Some(32611), "failed for {k}={v}");
+        }
+
+        // 5. Control: numeric `proj:epsg: 26711` resolves with datum shift
+        let c = resolve_with_attrs(
+            serde_json::json!({"proj:epsg": 26711}),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(26711));
+        assert!(matches!(c.model, CrsModel::DatumShifted { .. }));
+
+        // 6. Combined `proj:wkt2` (no authority) + `proj:projjson` (with EPSG id) resolves
+        let c = resolve_with_attrs(
+            serde_json::json!({
+                "proj:wkt2": r#"PROJCRS["Custom",CS[Cartesian,2]]"#,
+                "proj:projjson": {
+                    "type": "ProjectedCRS",
+                    "id": { "authority": "EPSG", "code": 32611 }
+                }
+            }),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.epsg, Some(32611));
+    }
+
+    #[tokio::test]
+    async fn refuses_uninterpretable_crs_attributes_naming_the_attribute_issue_1266() {
+        let cases: &[(&str, serde_json::Value)] = &[
+            // `proj:wkt2` without authority / unparseable / empty / wrong type
+            (
+                "proj:wkt2",
+                serde_json::json!({"proj:wkt2": r#"PROJCRS["Custom",UNIT["metre",1,ID["EPSG",9001]]]"#}),
+            ),
+            ("proj:wkt2", serde_json::json!({"proj:wkt2": "not valid wkt"})),
+            ("proj:wkt2", serde_json::json!({"proj:wkt2": ""})),
+            ("proj:wkt2", serde_json::json!({"proj:wkt2": 42})),
+            // `proj:projjson` without top-level EPSG id (must NOT fall back to base_crs.id = 4326!)
+            (
+                "proj:projjson",
+                serde_json::json!({
+                    "proj:projjson": {
+                        "type": "ProjectedCRS",
+                        "name": "Custom Local",
+                        "base_crs": { "name": "WGS 84", "id": { "authority": "EPSG", "code": 4326 } }
+                    }
+                }),
+            ),
+            (
+                "proj:projjson",
+                serde_json::json!({
+                    "proj:projjson": {
+                        "type": "GeographicCRS",
+                        "id": { "authority": "OGC", "code": "CRS84" }
+                    }
+                }),
+            ),
+            ("proj:projjson", serde_json::json!({"proj:projjson": 123})),
+            // Invalid `proj:epsg`, `epsg`, `crs`
+            ("proj:epsg", serde_json::json!({"proj:epsg": "not-a-code"})),
+            ("proj:epsg", serde_json::json!({"proj:epsg": -1})),
+            ("proj:epsg", serde_json::json!({"proj:epsg": true})),
+            ("epsg", serde_json::json!({"epsg": "abc"})),
+            ("crs", serde_json::json!({"crs": "urn:ogc:def:crs:EPSG::32611"})),
+            ("crs", serde_json::json!({"crs": {"type": "ProjectedCRS", "name": "No ID"}})),
+            ("crs", serde_json::json!({"crs": 32611})),
+            // Controls: WKT without authority and non-EPSG `proj:code`
+            (
+                "crs_wkt",
+                serde_json::json!({"crs_wkt": r#"PROJCS["Custom",UNIT["metre",1]]"#}),
+            ),
+            (
+                "proj:code",
+                serde_json::json!({"proj:code": "urn:ogc:def:crs:EPSG::32611"}),
+            ),
+        ];
+
+        for (expected_attr, group_attrs) in cases {
+            let err = resolve_with_attrs(group_attrs.clone(), serde_json::json!({}))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ZarrError::UnsupportedCrs { .. }),
+                "expected UnsupportedCrs for {expected_attr} ({group_attrs}), got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_attr),
+                "error for {group_attrs} should name {expected_attr:?}, got: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_epsg_4326_applies_only_for_no_crs_with_geographic_coords() {
+        let make_store = |xs: &[f64], ys: &[f64], group_attrs: serde_json::Value| {
+            let mut s = MemoryStore::new();
+            let x_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let y_bytes: Vec<u8> = ys.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let root = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": group_attrs,
+                "consolidated_metadata": {
+                    "kind": "inline",
+                    "metadata": {
+                        "x": {
+                            "zarr_format": 3, "node_type": "array", "shape": [xs.len()],
+                            "data_type": "float64",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [xs.len()]}},
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "fill_value": "NaN",
+                            "dimension_names": ["x"],
+                            "attributes": {}
+                        },
+                        "y": {
+                            "zarr_format": 3, "node_type": "array", "shape": [ys.len()],
+                            "data_type": "float64",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ys.len()]}},
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "fill_value": "NaN",
+                            "dimension_names": ["y"],
+                            "attributes": {}
+                        },
+                        "band": {
+                            "zarr_format": 3, "node_type": "array", "shape": [ys.len(), xs.len()],
+                            "data_type": "float32",
+                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ys.len(), xs.len()]}},
+                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                            "fill_value": "NaN",
+                            "dimension_names": ["y", "x"],
+                            "attributes": {}
+                        }
+                    }
+                }
+            });
+            s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            s.insert("x/c/0", x_bytes);
+            s.insert("y/c/0", y_bytes);
+            s
+        };
+
+        // Geographic coordinates with no CRS -> defaults to EPSG:4326
+        let s_geo = make_store(
+            &[-120.0, -119.0, -118.0, -117.0],
+            &[35.0, 34.0, 33.0, 32.0],
+            serde_json::json!({}),
+        );
+        let h_geo = ZarrHierarchy::open(&s_geo).await.unwrap();
+        let g_geo = h_geo.group(None).unwrap();
+        let geo = crate::resolve_geo(&s_geo, &g_geo, g_geo.array("band").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(geo.crs.epsg, Some(4326));
+        assert!(geo.crs.model.is_geographic());
+
+        // Projected UTM coordinates with NO CRS -> refused with UnsupportedCrs
+        let s_utm_nocrs = make_store(
+            &[400_000.0, 400_030.0, 400_060.0, 400_090.0],
+            &[3_800_000.0, 3_799_970.0, 3_799_940.0, 3_799_910.0],
+            serde_json::json!({}),
+        );
+        let h_utm = ZarrHierarchy::open(&s_utm_nocrs).await.unwrap();
+        let g_utm = h_utm.group(None).unwrap();
+        let err = crate::resolve_geo(&s_utm_nocrs, &g_utm, g_utm.array("band").unwrap())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::UnsupportedCrs { .. }), "{err:?}");
+
+        // Same UTM coordinates WITH `crs: "EPSG:32611"` -> resolves cleanly
+        let s_utm = make_store(
+            &[400_000.0, 400_030.0, 400_060.0, 400_090.0],
+            &[3_800_000.0, 3_799_970.0, 3_799_940.0, 3_799_910.0],
+            serde_json::json!({"crs": "EPSG:32611"}),
+        );
+        let h_utm_ok = ZarrHierarchy::open(&s_utm).await.unwrap();
+        let g_utm_ok = h_utm_ok.group(None).unwrap();
+        let geo_utm = crate::resolve_geo(&s_utm, &g_utm_ok, g_utm_ok.array("band").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(geo_utm.crs.epsg, Some(32611));
+        assert!(matches!(geo_utm.crs.model, CrsModel::TransverseMercator(_)));
     }
 }
