@@ -241,6 +241,10 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
 
     let (nodata_type, nodata_value) = match desc.nodata_exact {
         Some(v) if v.is_nan() => ("Nodata", Some(serde_json::Value::Null)),
+        Some(v) if v.is_infinite() => (
+            "Nodata",
+            Some(serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })),
+        ),
         Some(v) => ("Nodata", Some(serde_json::json!(v))),
         None if desc.has_alpha => ("Alpha", None),
         None if full.mask_ifd.is_some() => ("Mask", None),
@@ -288,6 +292,12 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
     }
     if let Some(nv) = nodata_value {
         info["nodata_value"] = nv;
+    }
+    if let Some(ref raw_nd) = cog.index.nodata_raw {
+        info["nodata_raw"] = serde_json::json!(raw_nd);
+        info["warnings"] = serde_json::json!([format!(
+            "GDAL_NODATA tag {raw_nd:?} has no numeric prefix and was ignored"
+        )]);
     }
     if let Some(ref pal) = cog.index.color_map {
         let nd_idx: Option<usize> = cog
@@ -433,6 +443,12 @@ pub fn build_cog_validate<S: CogBlockStore>(
         }
     }
 
+    if let Some(ref raw_nd) = cog.index.nodata_raw {
+        warnings.push(format!(
+            "GDAL_NODATA tag {raw_nd:?} has no numeric prefix and was ignored"
+        ));
+    }
+
     let is_cog = errors.is_empty() && (!strict || warnings.is_empty());
 
     let compression = match full.compression {
@@ -448,21 +464,16 @@ pub fn build_cog_validate<S: CogBlockStore>(
         cogzilla_tiff::Compression::LercDeflate => Some("LERC_DEFLATE"),
         cogzilla_tiff::Compression::LercZstd => Some("LERC_ZSTD"),
     };
-    let color_space = match full.photometric {
-        0 => "MinIsWhite",
-        1 => "MinIsBlack",
-        2 => "RGB",
-        3 => "Palette",
-        5 => "CMYK",
-        6 => "YCbCr",
-        _ => "Unknown",
-    };
+    let color_space = cogzilla_tiff::photometric_name(full.photometric);
     let interleave = match full.planar_config {
         PlanarConfig::Chunky => "pixel",
         PlanarConfig::Planar => "band",
     };
     let nodata_json = match desc.nodata_exact {
         Some(v) if v.is_nan() => serde_json::json!("nan"),
+        Some(v) if v.is_infinite() => {
+            serde_json::json!(if v.is_sign_negative() { "-inf" } else { "inf" })
+        }
         Some(v) => serde_json::json!(v),
         None => serde_json::Value::Null,
     };

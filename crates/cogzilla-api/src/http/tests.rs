@@ -379,6 +379,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::HttpStatus { status: 404, url: "https://example.com/missing.tif".into() }, StatusCode::NOT_FOUND),
         (cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")), StatusCode::NOT_FOUND),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Corrupt("not a tiff")), StatusCode::BAD_REQUEST),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPhotometric { code: 8, name: "CIELab" }), StatusCode::BAD_REQUEST),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedCompression(34712)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPredictor(99)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
@@ -1605,4 +1606,191 @@ async fn forwarded_host_trust_public_url_and_vary_prevent_cache_poisoning() {
     assert!(!v.iter().any(|t| t == "host" || t == "x-forwarded-host"), "fixed public_url WMTS vary: {v:?}");
 
     let _ = std::fs::remove_file(&tmp_cog);
+}
+
+#[tokio::test]
+async fn gdal_nodata_parsing_and_unsupported_photometric_1288() {
+    // Helper to build a minimal georeferenced EPSG:4326 tiled 8-bit GeoTIFF with custom
+    // PhotometricInterpretation and optional GDAL_NODATA ASCII tag.
+    let build_geotiff = |photometric: u16, gdal_nodata: Option<&str>, pixels: &[u8]| -> Vec<u8> {
+        let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) { 3 } else { 1 };
+        let w = 4u32;
+        let h = 4u32;
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+
+        let n_entries: u16 = 15 + u16::from(gdal_nodata.is_some());
+        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
+        let mut extra = Vec::new();
+
+        let bps_val = if spp == 1 {
+            8u32
+        } else {
+            let off = (ifd_end + extra.len()) as u32;
+            for _ in 0..spp {
+                extra.extend_from_slice(&8u16.to_le_bytes());
+            }
+            off
+        };
+        let scale_off = (ifd_end + extra.len()) as u32;
+        for v in [1.0f64, 1.0, 0.0] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = (ifd_end + extra.len()) as u32;
+        for v in [0.0f64, 0.0, 0.0, 0.0, 4.0, 0.0] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let gkd_off = (ifd_end + extra.len()) as u32;
+        for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
+            extra.extend_from_slice(&v.to_le_bytes());
+        }
+        let tile_off = (ifd_end + extra.len()) as u32;
+        extra.extend_from_slice(pixels);
+
+        let nodata_entry = gdal_nodata.map(|s| {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            let count = bytes.len() as u32;
+            let val = if count <= 4 {
+                let mut inline = [0u8; 4];
+                inline[..bytes.len()].copy_from_slice(&bytes);
+                u32::from_le_bytes(inline)
+            } else {
+                let off = (ifd_end + extra.len()) as u32;
+                extra.extend_from_slice(&bytes);
+                off
+            };
+            (42113u16, 2u16, count, val)
+        });
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 4, 1, w),
+            (257, 4, 1, h),
+            (258, 3, spp as u32, bps_val),
+            (259, 3, 1, 1),
+            (262, 3, 1, photometric as u32),
+            (277, 3, 1, spp as u32),
+            (284, 3, 1, 1),
+            (322, 4, 1, w),
+            (323, 4, 1, h),
+            (324, 4, 1, tile_off),
+            (325, 4, 1, pixels.len() as u32),
+            (339, 3, 1, 1),
+            (33550, 12, 3, scale_off),
+            (33922, 12, 6, tie_off),
+            (34735, 3, 16, gkd_off),
+        ];
+        if let Some(ne) = nodata_entry {
+            entries.push(ne);
+        }
+        entries.sort_by_key(|e| e.0);
+
+        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        }
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&extra);
+        tiff
+    };
+
+    let pid = std::process::id();
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+
+    // 1. GDAL_NODATA leading numeric prefixes: "7,0" -> 7.0, "0x07" -> 0.0, "7e0" / "  7" / "+7" -> 7.0
+    // Pixels contain 4 values of 7, 4 values of 0, and 8 values of 42 so statistics verify nodata masking.
+    let pixels_1b: Vec<u8> = vec![7, 7, 7, 7, 0, 0, 0, 0, 42, 42, 42, 42, 42, 42, 42, 42];
+    for (tag_idx, (raw_tag, expected_nd, expected_valid_count)) in [
+        ("7,0", serde_json::json!(7.0), 12u64),
+        ("0x07", serde_json::json!(0.0), 12u64),
+        ("7 ", serde_json::json!(7.0), 12u64),
+        ("  7", serde_json::json!(7.0), 12u64),
+        ("7e0", serde_json::json!(7.0), 12u64),
+        ("+7", serde_json::json!(7.0), 12u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = std::env::temp_dir().join(format!("cogzilla_1288_nd_{tag_idx}_{pid}.tif"));
+        std::fs::write(&p, build_geotiff(1, Some(raw_tag), &pixels_1b)).unwrap();
+        let url = p.display().to_string();
+
+        let (st, _, b) = get_req(&engine, &format!("/cog/info?url={url}")).await;
+        assert_eq!(st, StatusCode::OK, "raw_tag={raw_tag:?}");
+        let info: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(info["nodata_type"], "Nodata", "raw_tag={raw_tag:?}");
+        assert_eq!(info["nodata_value"], expected_nd, "raw_tag={raw_tag:?}");
+        assert!(info.get("nodata_raw").is_none(), "raw_tag={raw_tag:?}");
+
+        let (st, _, b) = get_req(&engine, &format!("/cog/statistics?url={url}")).await;
+        assert_eq!(st, StatusCode::OK, "stats raw_tag={raw_tag:?}");
+        let stats: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(stats["b1"]["valid_pixels"], expected_valid_count, "stats raw_tag={raw_tag:?}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // 2. GDAL_NODATA = "nan" and "-inf"
+    for (name, raw_tag, expected_val) in [
+        ("nan", "nan", serde_json::Value::Null),
+        ("neginf", "-inf", serde_json::json!("-inf")),
+    ] {
+        let p = std::env::temp_dir().join(format!("cogzilla_1288_{name}_{pid}.tif"));
+        std::fs::write(&p, build_geotiff(1, Some(raw_tag), &pixels_1b)).unwrap();
+        let url = p.display().to_string();
+        let (st, _, b) = get_req(&engine, &format!("/cog/info?url={url}")).await;
+        assert_eq!(st, StatusCode::OK);
+        let info: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(info["nodata_type"], "Nodata");
+        assert_eq!(info["nodata_value"], expected_val);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // 3. GDAL_NODATA with no numeric prefix ("none") is reported in /cog/info instead of dropped.
+    let p_none = std::env::temp_dir().join(format!("cogzilla_1288_none_{pid}.tif"));
+    std::fs::write(&p_none, build_geotiff(1, Some("none"), &pixels_1b)).unwrap();
+    let url_none = p_none.display().to_string();
+    let (st, _, b) = get_req(&engine, &format!("/cog/info?url={url_none}")).await;
+    assert_eq!(st, StatusCode::OK);
+    let info: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(info["nodata_type"], "None");
+    assert_eq!(info["nodata_raw"], "none");
+    let warnings = info["warnings"].as_array().expect("warnings array present for unparseable GDAL_NODATA");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("none"))));
+    let _ = std::fs::remove_file(&p_none);
+
+    // 4. Unsupported photometric interpretations are refused with HTTP 400 naming the color space.
+    for (code, expected_name) in [
+        (8u16, "CIELab"),
+        (9, "ICCLab"),
+        (10, "ITULab"),
+        (32803, "CFA"),
+        (32844, "LogL"),
+        (32845, "LogLuv"),
+        (5, "CMYK"),
+    ] {
+        let spp: usize = if matches!(code, 8..=10) { 3 } else { 1 };
+        let px = vec![128u8; 4 * 4 * spp];
+        let p = std::env::temp_dir().join(format!("cogzilla_1288_photo_{code}_{pid}.tif"));
+        std::fs::write(&p, build_geotiff(code, None, &px)).unwrap();
+        let url = p.display().to_string();
+
+        for ep in [
+            format!("/cog/info?url={url}"),
+            format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}"),
+        ] {
+            let (st, _, b) = get_req(&engine, &ep).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {expected_name} on {ep}");
+            let body_str = std::str::from_utf8(&b).unwrap();
+            assert!(
+                body_str.contains(expected_name),
+                "expected 400 body to name {expected_name}, got: {body_str}"
+            );
+        }
+        let _ = std::fs::remove_file(&p);
+    }
 }
