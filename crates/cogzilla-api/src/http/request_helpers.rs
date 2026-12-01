@@ -395,6 +395,33 @@ pub(super) async fn open_query_urls(
         .collect()
 }
 
+/// Validate freshness of cached source URIs plus any optional `?dem_url=` before a
+/// `tile_cache` lookup, and synchronize the tile-cache invalidation epoch.
+///
+/// Checks `dem_url` even if an earlier URI returned an error so callers that tolerate
+/// individual missing assets (e.g. dynamic mosaics) still invalidate a changed DEM.
+/// Always calls `engine.sync_tile_cache_epoch()` so stale cached tiles are flushed.
+pub(crate) async fn ensure_sources_fresh_for_cache(
+    engine: &TileEngine,
+    uris: &[String],
+    dem_url: Option<&str>,
+) -> Result<(), cogzilla_tiler::deps::io::IoError> {
+    let mut first_err = if uris.is_empty() {
+        None
+    } else {
+        engine.store.ensure_uris_fresh(uris).await.err()
+    };
+    if let Some(dem) = dem_url
+        && !uris.iter().any(|u| u == dem)
+        && let Err(e) = engine.store.ensure_uris_fresh(&[dem.to_string()]).await
+        && first_err.is_none()
+    {
+        first_err = Some(e);
+    }
+    engine.sync_tile_cache_epoch();
+    first_err.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

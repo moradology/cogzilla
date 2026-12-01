@@ -19,7 +19,7 @@ use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonla
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
@@ -341,12 +341,10 @@ async fn handle_cog_tile(
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
     // which already checks freshness on `open_uri` — skipping `ensure_uris_fresh` avoids a
     // duplicate stat/freshness check per tile request.
-    if engine.tile_cache.max_bytes() > 0 {
-        if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
-            engine.sync_tile_cache_epoch();
-            return error_to_http_response(&EngineError::Io(e));
-        }
-        engine.sync_tile_cache_epoch();
+    if engine.tile_cache.max_bytes() > 0
+        && let Err(e) = ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref()).await
+    {
+        return error_to_http_response(&EngineError::Io(e));
     }
     let parsed_xyz = parse_u8_like(zs).zip(parse_u32_like(xs)).zip(parse_y_scale_ext(ys));
     if let Some(((z, x), (y, sc, Some(ext)))) = parsed_xyz
@@ -810,19 +808,9 @@ where
     // Whole-dataset GET /cog/statistics: route through singleflight + generation-keyed cache
     // with ETag opt-in, while keeping POST bodies, zones_url, streamed NDJSON, and errors uncached.
     if *method == Method::GET && pq.zones_url.is_none() {
-        let mut fresh_uris = pq.urls.clone();
-        if let Some(dem_url) = pq.dem_url.as_deref()
-            && !fresh_uris.iter().any(|u| u == dem_url)
-        {
-            fresh_uris.push(dem_url.to_string());
-        }
-        if !fresh_uris.is_empty() {
-            if let Err(e) = engine.store.ensure_uris_fresh(&fresh_uris).await {
-                engine.sync_tile_cache_epoch();
-                return Err(EngineError::Io(e));
-            }
-            engine.sync_tile_cache_epoch();
-        }
+        ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref())
+            .await
+            .map_err(EngineError::Io)?;
         let generation = engine.store.invalidation_epoch.load(std::sync::atomic::Ordering::Acquire);
         let cache_key = format!("GET:{path}?{raw_query}#repr=application/json#gen={generation}");
         let cached = engine

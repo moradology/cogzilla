@@ -19,7 +19,7 @@ use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene
 use crate::http::ogc::{TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::stats::{PolygonMask, encode_auto_image};
 use hyper::{Method, Request, StatusCode};
@@ -171,10 +171,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
         let flat_urls = flatten_grouped_hrefs(&scenes);
-        if !flat_urls.is_empty() {
-            let _ = engine.store.ensure_uris_fresh(&flat_urls).await;
-            engine.sync_tile_cache_epoch();
-        }
+        let _ = ensure_sources_fresh_for_cache(engine, &flat_urls, pq.dem_url.as_deref()).await;
         MosaicTilePlan::OtherTms { epsg: tms_def.epsg, tb, dst_crs, wgs, scenes }
     } else {
         let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
@@ -189,10 +186,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             Err(e) => return to_http_response(engine, Err(e), if_none_match),
         };
         let flat_used = flatten_grouped_hrefs(&scenes);
-        if !flat_used.is_empty() {
-            let _ = engine.store.ensure_uris_fresh(&flat_used).await;
-            engine.sync_tile_cache_epoch();
-        }
+        let _ = ensure_sources_fresh_for_cache(engine, &flat_used, pq.dem_url.as_deref()).await;
         MosaicTilePlan::WebMercator { buf_bbox, scenes, flat_used }
     };
 

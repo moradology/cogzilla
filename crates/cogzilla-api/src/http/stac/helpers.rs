@@ -291,10 +291,6 @@ pub(super) async fn plan_stac_tile_assets(
         (names, Some(plan))
     };
 
-    if let Some(dem_url) = pq.dem_url.as_deref() {
-        push_unique_url(&mut cog_urls, dem_url);
-    }
-
     Ok(SelectedStacTilePlan {
         items,
         names,

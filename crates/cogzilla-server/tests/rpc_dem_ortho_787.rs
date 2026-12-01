@@ -10,10 +10,15 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use common::{TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
+use cogzilla_io::CogStore;
 use cogzilla_proj::RpcModel;
+use cogzilla_server::engine::TileEngine;
 use cogzilla_tiff::RpcCoeffs;
+use common::{MockHttpRangeServer, TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::json;
 
@@ -661,4 +666,217 @@ async fn dem_url_enforces_allowed_url_prefixes_403() {
         assert_eq!(get(&engine, &format!("/cog/point/-122.25,37.75?url={rpc_u}&dem_url={bad_dem}")).await.status, StatusCode::FORBIDDEN);
         assert_eq!(get(&engine, &format!("/cog/tiles/WebMercatorQuad/12/657/1583.png?url={rpc_u}&dem_url={bad_dem}")).await.status, StatusCode::FORBIDDEN);
     }
+}
+
+/// Regression test for #1303: `/cog/tiles` and `/mosaicjson/tiles` with `?dem_url=` must
+/// include `dem_url` in the pre-cache freshness check so replacing a local DEM in place
+/// immediately invalidates cached tiles and returns a new ETag + updated pixels.
+#[tokio::test]
+async fn cog_and_mosaic_tiles_with_local_dem_url_invalidate_tile_cache_on_replace_1303() {
+    let dir = TempDir::new("1303_local_dem_cache");
+    let rpc = sample_oblique_rpc(false);
+    let arr92 = rpc_to_92_doubles(&rpc);
+    let rpc_path = dir.join("scene.tif");
+    write_f32_tiled_cog(&rpc_path, 128, 128, None, None, Some(&arr92), pattern_at);
+
+    let dem_geo = Some([-122.35, 37.85, 0.20 / 64.0, 0.20 / 64.0]);
+    let dem_path = dir.join("dem.tif");
+    write_f32_tiled_cog(&dem_path, 64, 64, dem_geo, None, None, |_, _| 10.0);
+
+    let store = Arc::new(CogStore::new(16 * 1024 * 1024));
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(store, 4 * 1024 * 1024));
+    let (u_rpc, u_dem) = (rpc_path.to_string_lossy(), dem_path.to_string_lossy());
+
+    // 1. /cog/tiles with TileCache enabled: warm hit, then replace local DEM in place -> immediate bust.
+    let cog_tile_url = format!(
+        "/cog/tiles/WebMercatorQuad/12/657/1583.png?url={u_rpc}&dem_url={u_dem}&rescale=0,13000"
+    );
+    let r1 = get(&engine, &cog_tile_url).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    let etag1 = r1.etag().expect("cached /cog/tiles response must have ETag").to_string();
+
+    let hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+    let r1_warm = get(&engine, &cog_tile_url).await;
+    assert_eq!(r1_warm.status, StatusCode::OK);
+    assert_eq!(r1_warm.body, r1.body);
+    assert_eq!(r1_warm.etag(), Some(etag1.as_str()));
+    assert!(
+        engine.tile_cache.hits.load(Ordering::Relaxed) > hits_before,
+        "second request before DEM change must hit TileCache"
+    );
+
+    // Replace DEM in place from 10 m -> 200 m via atomic rename.
+    let dem_v2 = dir.join("dem_v2.tif");
+    write_f32_tiled_cog(&dem_v2, 64, 64, dem_geo, None, None, |_, _| 200.0);
+    std::fs::rename(&dem_v2, &dem_path).unwrap();
+
+    let r2 = get(&engine, &cog_tile_url).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    let etag2 = r2.etag().expect("updated /cog/tiles response must have ETag").to_string();
+    assert_ne!(r2.body, r1.body, "/cog/tiles must re-render after local DEM replacement");
+    assert_ne!(etag2, etag1, "/cog/tiles must return a new ETag after local DEM replacement");
+
+    // 2. /stac/tiles with TileCache enabled: warm hit, then replace local DEM in place -> immediate bust.
+    let item_path = dir.join("item.json");
+    std::fs::write(
+        &item_path,
+        serde_json::to_vec(&json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "rpc-dem-1303",
+            "bbox": [-122.35, 37.65, -122.15, 37.85],
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [-122.35, 37.65], [-122.15, 37.65], [-122.15, 37.85], [-122.35, 37.85], [-122.35, 37.65]
+                ]]
+            },
+            "properties": { "datetime": "2026-01-01T00:00:00Z" },
+            "assets": { "red": { "href": "./scene.tif", "type": "image/tiff; application=geotiff" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let u_item = item_path.to_string_lossy();
+    let stac_tile_url = format!(
+        "/stac/tiles/WebMercatorQuad/12/657/1583.png?url={u_item}&assets=red&dem_url={u_dem}&rescale=0,13000"
+    );
+    let s1 = get(&engine, &stac_tile_url).await;
+    assert_eq!(s1.status, StatusCode::OK);
+    let s_etag1 = s1.etag().expect("cached /stac/tiles response must have ETag").to_string();
+
+    let stac_hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+    let s1_warm = get(&engine, &stac_tile_url).await;
+    assert_eq!(s1_warm.status, StatusCode::OK);
+    assert_eq!(s1_warm.body, s1.body);
+    assert!(
+        engine.tile_cache.hits.load(Ordering::Relaxed) > stac_hits_before,
+        "second /stac/tiles request before DEM change must hit TileCache"
+    );
+
+    // Replace DEM in place from 200 m -> 500 m.
+    let dem_v3 = dir.join("dem_v3.tif");
+    write_f32_tiled_cog(&dem_v3, 64, 64, dem_geo, None, None, |_, _| 500.0);
+    std::fs::rename(&dem_v3, &dem_path).unwrap();
+
+    let s2 = get(&engine, &stac_tile_url).await;
+    assert_eq!(s2.status, StatusCode::OK);
+    let s_etag2 = s2.etag().expect("updated /stac/tiles response must have ETag").to_string();
+    assert_ne!(s2.body, s1.body, "/stac/tiles must re-render after local DEM replacement");
+    assert_ne!(s_etag2, s_etag1, "/stac/tiles must return a new ETag after local DEM replacement");
+
+    // 3. /mosaicjson/tiles with TileCache enabled: shared freshness helper invalidates cache on DEM replace.
+    let mj_path = dir.join("mosaic.json");
+    let qk: String = (0..12u8)
+        .rev()
+        .map(|bit| {
+            let d = (((657u32 >> bit) & 1) | (((1583u32 >> bit) & 1) << 1)) as u8;
+            (b'0' + d) as char
+        })
+        .collect();
+    std::fs::write(
+        &mj_path,
+        serde_json::to_vec(&json!({
+            "mosaicjson": "0.0.2",
+            "minzoom": 10,
+            "maxzoom": 14,
+            "quadkey_zoom": 12,
+            "bounds": [-122.35, 37.65, -122.15, 37.85],
+            "tiles": { qk: [u_rpc.as_ref()] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let u_mj = mj_path.to_string_lossy();
+    let mj_tile_url = format!(
+        "/mosaicjson/tiles/WebMercatorQuad/12/657/1583.png?url={u_mj}&dem_url={u_dem}&rescale=0,13000"
+    );
+    let m1 = get(&engine, &mj_tile_url).await;
+    assert_eq!(m1.status, StatusCode::OK);
+
+    let mj_hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+    let m1_warm = get(&engine, &mj_tile_url).await;
+    assert_eq!(m1_warm.status, StatusCode::OK);
+    assert!(
+        engine.tile_cache.hits.load(Ordering::Relaxed) > mj_hits_before,
+        "second /mosaicjson/tiles request before DEM change must hit TileCache"
+    );
+
+    // Replace DEM in place from 500 m -> 750 m and confirm TileCache misses (cache was invalidated).
+    let dem_v4 = dir.join("dem_v4.tif");
+    write_f32_tiled_cog(&dem_v4, 64, 64, dem_geo, None, None, |_, _| 750.0);
+    std::fs::rename(&dem_v4, &dem_path).unwrap();
+
+    let mj_misses_before = engine.tile_cache.misses.load(Ordering::Relaxed);
+    let m2 = get(&engine, &mj_tile_url).await;
+    assert_eq!(m2.status, StatusCode::OK);
+    assert!(
+        engine.tile_cache.misses.load(Ordering::Relaxed) > mj_misses_before,
+        "/mosaicjson/tiles must invalidate TileCache after local DEM replacement"
+    );
+}
+
+/// Regression test for #1303: `/cog/tiles` with a remote HTTP `?dem_url=` served with an ETag
+/// validator must revalidate the DEM after `remote_cache_ttl` expires and invalidate `TileCache`.
+#[tokio::test]
+async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_1303() {
+    let dir = TempDir::new("1303_http_dem_cache");
+    let rpc = sample_oblique_rpc(false);
+    let arr92 = rpc_to_92_doubles(&rpc);
+    let rpc_path = dir.join("scene.tif");
+    write_f32_tiled_cog(&rpc_path, 128, 128, None, None, Some(&arr92), pattern_at);
+
+    let dem_geo = Some([-122.35, 37.85, 0.20 / 64.0, 0.20 / 64.0]);
+    let dem_v1_path = dir.join("dem_v1.tif");
+    let dem_v2_path = dir.join("dem_v2.tif");
+    write_f32_tiled_cog(&dem_v1_path, 64, 64, dem_geo, None, None, |_, _| 10.0);
+    write_f32_tiled_cog(&dem_v2_path, 64, 64, dem_geo, None, None, |_, _| 200.0);
+    let dem_v1_bytes = std::fs::read(&dem_v1_path).unwrap();
+    let dem_v2_bytes = std::fs::read(&dem_v2_path).unwrap();
+
+    let mock = MockHttpRangeServer::start().await;
+    let dem_http_url = mock.put("/dem.tif", dem_v1_bytes, "\"dem-v1\"").await;
+
+    let mut store = CogStore::new(16 * 1024 * 1024);
+    store.remote_cache_ttl = Duration::from_millis(60);
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(store),
+        4 * 1024 * 1024,
+    ));
+
+    let u_rpc = rpc_path.to_string_lossy();
+    let tile_url = format!(
+        "/cog/tiles/WebMercatorQuad/12/657/1583.png?url={u_rpc}&dem_url={dem_http_url}&rescale=0,13000"
+    );
+
+    let r1 = get(&engine, &tile_url).await;
+    assert_eq!(r1.status, StatusCode::OK);
+    let etag1 = r1.etag().expect("cached /cog/tiles response must have ETag").to_string();
+
+    // Within TTL, tile cache serves the warm entry without hitting the DEM origin.
+    let reqs_before_warm = mock.stats.requests.load(Ordering::SeqCst);
+    let r1_warm = get(&engine, &tile_url).await;
+    assert_eq!(r1_warm.status, StatusCode::OK);
+    assert_eq!(r1_warm.body, r1.body);
+    assert_eq!(
+        mock.stats.requests.load(Ordering::SeqCst),
+        reqs_before_warm,
+        "within TTL, warm tile hit should not contact the DEM origin"
+    );
+
+    // Update the remote DEM with a new ETag and wait for TTL to expire.
+    let _ = mock.put("/dem.tif", dem_v2_bytes, "\"dem-v2\"").await;
+    tokio::time::sleep(Duration::from_millis(90)).await;
+
+    let r2 = get(&engine, &tile_url).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    let etag2 = r2.etag().expect("revalidated /cog/tiles response must have ETag").to_string();
+    assert!(
+        mock.stats.requests.load(Ordering::SeqCst) > reqs_before_warm,
+        "after TTL expiry, /cog/tiles must revalidate the HTTP DEM origin"
+    );
+    assert_ne!(r2.body, r1.body, "/cog/tiles must re-render after HTTP DEM ETag changes");
+    assert_ne!(etag2, etag1, "/cog/tiles must return a new ETag after HTTP DEM ETag changes");
+
+    mock.abort();
 }

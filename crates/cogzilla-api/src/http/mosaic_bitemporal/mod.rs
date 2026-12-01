@@ -36,7 +36,7 @@ use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::read_limited_body;
+use crate::http::request_helpers::{ensure_sources_fresh_for_cache, read_limited_body};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
@@ -122,8 +122,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     let plan = match prepare_temporal_tile_plan(catalog.as_ref(), &windows, tms, z, x, y, sc, pq.tile_size, pq.buffer).await {
         Ok(p) => p, Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
-    let _ = engine.store.ensure_uris_fresh(&plan.all_urls).await;
-    engine.sync_tile_cache_epoch();
+    let _ = ensure_sources_fresh_for_cache(engine, &plan.all_urls, pq.dem_url.as_deref()).await;
 
     let base_key = format!("{path}?{raw_query}");
     let cache_key = cache_key_for_windows(&base_key, &windows, &plan.window_urls);
