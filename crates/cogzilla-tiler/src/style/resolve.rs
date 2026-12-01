@@ -1,7 +1,9 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
+use std::hash::Hash;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_io::SyncMap;
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
@@ -20,8 +22,80 @@ use crate::algorithms::params as algorithm_params;
 /// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
 const MAX_EXPR_CACHE_ENTRIES: usize = 512;
 
-static EXPR_DEFAULT_CACHE: OnceLock<SyncMap<String, ExprProgram>> = OnceLock::new();
-static EXPR_BUDGET_CACHE: OnceLock<SyncMap<(usize, String), ExprProgram>> = OnceLock::new();
+struct CachedExpr {
+    prog: ExprProgram,
+    stamp: AtomicU64,
+}
+
+/// Bounded concurrent LRU cache of compiled [`ExprProgram`]s backed by [`SyncMap`].
+///
+/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
+/// `DashMap`), and inserts at capacity evict only the least-recently-used entry.
+struct BoundedExprCache<K> {
+    map: SyncMap<K, CachedExpr>,
+    clock: AtomicU64,
+    cap: usize,
+}
+
+impl<K: Eq + Hash + Clone> BoundedExprCache<K> {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: SyncMap::new(),
+            clock: AtomicU64::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    fn get<Q>(&self, key: &Q) -> Option<ExprProgram>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.with_value(key, |entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.stamp.store(ts, Ordering::Relaxed);
+            entry.prog.clone()
+        })
+    }
+
+    fn insert(&self, key: K, prog: ExprProgram) {
+        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            let Some(oldest) = self
+                .map
+                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(
+            key,
+            CachedExpr {
+                prog,
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.contains_key(key)
+    }
+}
+
+static EXPR_DEFAULT_CACHE: OnceLock<BoundedExprCache<String>> = OnceLock::new();
+static EXPR_BUDGET_CACHE: OnceLock<BoundedExprCache<(usize, String)>> = OnceLock::new();
 
 /// Match a trivial single-band reference expression: whitespace-trimmed `b<N>` where `<N>` is a
 /// positive 1-based integer (`>= 1`) with no leading zeros, operators, internal whitespace, or
@@ -57,32 +131,26 @@ fn split_expression_outputs(raw: &str, max_outputs: usize) -> Result<Vec<&str>, 
     Ok(parts)
 }
 
-/// Compile `expr` with `max_ops`, reusing a bounded process-wide cache of compiled
+/// Compile `expr` with `max_ops`, reusing a bounded process-wide LRU cache of compiled
 /// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
 fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
     let effective_max_ops = max_ops.max(ExprProgram::MAX_OPS);
     if effective_max_ops == ExprProgram::MAX_OPS {
-        let cache = EXPR_DEFAULT_CACHE.get_or_init(SyncMap::new);
-        if let Some(prog) = cache.get_cloned(expr) {
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        if let Some(prog) = cache.get(expr) {
             return Ok(prog);
         }
         let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
-        if cache.len() >= MAX_EXPR_CACHE_ENTRIES {
-            cache.clear();
-        }
         cache.insert(expr.to_owned(), prog.clone());
         return Ok(prog);
     }
-    let cache = EXPR_BUDGET_CACHE.get_or_init(SyncMap::new);
+    let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
     let key = (effective_max_ops, expr.to_owned());
-    if let Some(prog) = cache.get_cloned(&key) {
+    if let Some(prog) = cache.get(&key) {
         return Ok(prog);
     }
     let prog = ExprProgram::compile_with_limit(expr, effective_max_ops)
         .map_err(TilerError::BadRequest)?;
-    if cache.len() >= MAX_EXPR_CACHE_ENTRIES {
-        cache.clear();
-    }
     cache.insert(key, prog.clone());
     Ok(prog)
 }
@@ -1413,5 +1481,42 @@ mod tests {
         );
         assert_eq!(resolve_expression_preset("sar_rgb"), Some(SpectralExpr::SarRgb));
         assert_eq!(resolve_expression_preset("b1 + b2"), None);
+    }
+
+    #[test]
+    fn expr_cache_evicts_lru_without_clear_all_storm() {
+        let cache: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+        for i in 0..MAX_EXPR_CACHE_ENTRIES {
+            let expr = format!("b1 + {i}");
+            let prog = ExprProgram::compile(&expr).unwrap();
+            cache.insert(expr, prog);
+        }
+        assert_eq!(cache.len(), MAX_EXPR_CACHE_ENTRIES);
+
+        // Touch the oldest entry (`b1 + 0`) so `b1 + 1` becomes the least-recently-used entry.
+        assert!(cache.get("b1 + 0").is_some());
+
+        // Inserting the 513th distinct expression must evict only `b1 + 1`, keeping 512 entries warm.
+        let expr_512 = format!("b1 + {MAX_EXPR_CACHE_ENTRIES}");
+        let prog_512 = ExprProgram::compile(&expr_512).unwrap();
+        cache.insert(expr_512.clone(), prog_512);
+
+        assert_eq!(cache.len(), MAX_EXPR_CACHE_ENTRIES);
+        assert!(cache.contains_key("b1 + 0"), "recently touched entry must stay warm");
+        assert!(!cache.contains_key("b1 + 1"), "least-recently-used entry must be evicted");
+        assert!(cache.contains_key(&expr_512), "newly inserted entry must be cached");
+        for i in 2..MAX_EXPR_CACHE_ENTRIES {
+            assert!(
+                cache.contains_key(&format!("b1 + {i}")),
+                "warm entry b1 + {i} must not be cleared"
+            );
+        }
+
+        // Also exercise compile_expr_cached end-to-end across 513 distinct expressions.
+        for i in 0..=MAX_EXPR_CACHE_ENTRIES {
+            compile_expr_cached(&format!("b1 * 1 + {i}"), ExprProgram::MAX_OPS).unwrap();
+        }
+        let default_cache = EXPR_DEFAULT_CACHE.get().expect("default cache initialized");
+        assert_eq!(default_cache.len(), MAX_EXPR_CACHE_ENTRIES);
     }
 }

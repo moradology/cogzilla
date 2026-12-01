@@ -22,7 +22,7 @@ use crate::error::TilerError;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub struct CatalogCaches {
     #[cfg(feature = "stac")]
-    pub stac_cache: SyncMap<String, Arc<crate::stac::StacItem>>,
+    pub stac_cache: crate::stac::BoundedStacCache,
     #[cfg(feature = "mosaic")]
     pub mosaicjson_cache: SyncMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
     #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
@@ -55,12 +55,22 @@ impl CatalogCaches {
     pub fn new() -> Self {
         Self {
             #[cfg(feature = "stac")]
-            stac_cache: SyncMap::new(),
+            stac_cache: crate::stac::BoundedStacCache::default(),
             #[cfg(feature = "mosaic")]
             mosaicjson_cache: SyncMap::new(),
             #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
             geoparquet_cache: SyncMap::new(),
         }
+    }
+
+    /// Clear all cached STAC items (along with their freshness validators) and catalog entries.
+    pub fn clear(&self) {
+        #[cfg(feature = "stac")]
+        self.stac_cache.clear();
+        #[cfg(feature = "mosaic")]
+        self.mosaicjson_cache.clear();
+        #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+        self.geoparquet_cache.clear();
     }
 }
 

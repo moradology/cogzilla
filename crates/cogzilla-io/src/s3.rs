@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -829,12 +830,94 @@ pub(crate) fn parse_iso8601_utc_epoch(s: &str) -> Option<u64> {
     Some((days as u64) * 86_400 + hour * 3600 + min * 60 + sec)
 }
 
-/// Global lock-free cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
+/// Maximum number of `(endpoint, bucket) -> region` entries retained in [`BucketRegionCache`].
+const MAX_BUCKET_REGION_CACHE_ENTRIES: usize = 1024;
+
+struct CachedBucketRegion {
+    region: String,
+    stamp: AtomicU64,
+}
+
+/// Bounded concurrent LRU cache mapping `(endpoint, bucket) -> discovered AWS region`.
+pub struct BucketRegionCache {
+    map: DashMap<String, CachedBucketRegion, ahash::RandomState>,
+    clock: AtomicU64,
+    cap: usize,
+}
+
+impl std::fmt::Debug for BucketRegionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BucketRegionCache")
+            .field("len", &self.map.len())
+            .field("cap", &self.cap)
+            .finish()
+    }
+}
+
+impl BucketRegionCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            clock: AtomicU64::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<String> {
+        self.map.get(key).map(|entry| {
+            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            entry.value().stamp.store(ts, Ordering::Relaxed);
+            entry.value().region.clone()
+        })
+    }
+
+    pub fn insert(&self, key: String, region: String) {
+        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
+            let mut oldest: Option<(String, u64)> = None;
+            for entry in self.map.iter() {
+                let s = entry.value().stamp.load(Ordering::Relaxed);
+                if oldest.as_ref().is_none_or(|(_, best)| s < *best) {
+                    oldest = Some((entry.key().clone(), s));
+                }
+            }
+            match oldest {
+                Some((evict_key, _)) => {
+                    self.map.remove(&evict_key);
+                }
+                None => break,
+            }
+        }
+        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        self.map.insert(
+            key,
+            CachedBucketRegion {
+                region,
+                stamp: AtomicU64::new(ts),
+            },
+        );
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&self) {
+        self.map.clear();
+    }
+}
+
+/// Global bounded LRU cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
 /// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
-pub fn bucket_region_cache() -> &'static DashMap<String, String, ahash::RandomState> {
-    static CACHE: std::sync::OnceLock<DashMap<String, String, ahash::RandomState>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
+pub fn bucket_region_cache() -> &'static BucketRegionCache {
+    static CACHE: std::sync::OnceLock<BucketRegionCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES))
 }
 
 fn bucket_region_cache_key(cfg: &S3Config, bucket: &str) -> String {
@@ -1181,7 +1264,6 @@ async fn list_s3_page(
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
-        .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
     // Parameters stay in SigV4 canonical (byte) order.
     let continuation = continuation_token
@@ -1323,7 +1405,6 @@ async fn fetch_s3_inner(
     let region_key = bucket_region_cache_key(cfg, bucket);
     let mut region = bucket_region_cache()
         .get(&region_key)
-        .map(|r| r.clone())
         .unwrap_or_else(|| cfg.region.clone());
 
     let mut region_redirected = false;
@@ -1497,10 +1578,7 @@ async fn fetch_s3_inner(
                 .map(|s| s.trim().to_string())
                 .filter(|s| is_valid_aws_region(s) && s != &region)
             {
-                let cache = bucket_region_cache();
-                if cache.len() < 4096 {
-                    cache.insert(region_key.clone(), discovered.clone());
-                }
+                bucket_region_cache().insert(region_key.clone(), discovered.clone());
                 region = discovered;
                 region_redirected = true;
                 drop(permit);
@@ -1894,6 +1972,38 @@ mod uri_tests {
                 _ => None,
             }),
             Some("eu-central-1".to_string())
+        );
+    }
+
+    #[test]
+    fn bucket_region_cache_enforces_lru_cap() {
+        let cache = BucketRegionCache::new(MAX_BUCKET_REGION_CACHE_ENTRIES);
+        for i in 0..MAX_BUCKET_REGION_CACHE_ENTRIES {
+            cache.insert(format!("bucket-{i}"), format!("us-west-{}", i % 2 + 1));
+        }
+        assert_eq!(cache.len(), MAX_BUCKET_REGION_CACHE_ENTRIES);
+
+        // Touch `bucket-0` so `bucket-1` becomes the least-recently-used entry.
+        assert_eq!(cache.get("bucket-0").as_deref(), Some("us-west-1"));
+
+        // Insert 100 more distinct buckets; cache must stay strictly capped at 1,024 entries.
+        for i in MAX_BUCKET_REGION_CACHE_ENTRIES..(MAX_BUCKET_REGION_CACHE_ENTRIES + 100) {
+            cache.insert(format!("bucket-{i}"), "eu-central-1".to_string());
+        }
+        assert_eq!(cache.len(), MAX_BUCKET_REGION_CACHE_ENTRIES);
+        assert_eq!(
+            cache.get("bucket-0").as_deref(),
+            Some("us-west-1"),
+            "recently accessed bucket must remain cached"
+        );
+        assert!(
+            cache.get("bucket-1").is_none(),
+            "least-recently-used bucket must be evicted"
+        );
+        assert_eq!(
+            cache.get(&format!("bucket-{}", MAX_BUCKET_REGION_CACHE_ENTRIES + 99)).as_deref(),
+            Some("eu-central-1"),
+            "newest bucket must be cached"
         );
     }
 }
