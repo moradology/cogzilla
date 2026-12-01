@@ -1,14 +1,14 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets=temp_zarr\")).await"
+expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets=temp_zarr\")).await"
 ---
 <?xml version="1.0" encoding="UTF-8"?>
-<Capabilities xmlns="http://HOST/wmts/1.0"
-    xmlns:ows="http://HOST/ows/1.1"
-    xmlns:xlink="http://HOST/1999/xlink"
-    xmlns:xsi="http://HOST/2001/XMLSchema-instance"
-    xmlns:gml="http://HOST/gml"
-    xsi:schemaLocation="http://HOST/wmts/1.0 http://HOST/wmts/1.0/wmtsGetCapabilities_response.xsd"
+<Capabilities xmlns="http://www.opengis.net/wmts/1.0"
+    xmlns:ows="http://www.opengis.net/ows/1.1"
+    xmlns:xlink="http://www.w3.org/1999/xlink"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xmlns:gml="http://www.opengis.net/gml"
+    xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd"
     version="1.0.0">
     <ows:ServiceIdentification>
         <ows:Title>zarr-only-item</ows:Title>
@@ -19,7 +19,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <ows:Operation name="GetCapabilities">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/stac/WMTSCapabilities.xml?url=FIXTURES/item.json&amp;assets=temp_zarr">
+                    <ows:Get xlink:href="http://SERVER/stac/WMTSCapabilities.xml?url=FIXTURES/item.json&amp;assets=temp_zarr">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -32,7 +32,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <ows:Operation name="GetTile">
             <ows:DCP>
                 <ows:HTTP>
-                    <ows:Get xlink:href="http://HOST/stac/tiles">
+                    <ows:Get xlink:href="http://SERVER/stac/tiles">
                         <ows:Constraint name="GetEncoding">
                             <ows:AllowedValues>
                                 <ows:Value>RESTful</ows:Value>
@@ -67,7 +67,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/CDB1GlobalGrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/CDB1GlobalGrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_CanadianNAD83_LCC</ows:Title>
@@ -99,7 +99,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/CanadianNAD83_LCC/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/CanadianNAD83_LCC/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_EuropeanETRS89_LAEAQuad</ows:Title>
@@ -124,7 +124,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/EuropeanETRS89_LAEAQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/EuropeanETRS89_LAEAQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_GNOSISGlobalGrid</ows:Title>
@@ -156,7 +156,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/GNOSISGlobalGrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/GNOSISGlobalGrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_LINZAntarticaMapTilegrid</ows:Title>
@@ -188,7 +188,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/LINZAntarticaMapTilegrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/LINZAntarticaMapTilegrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_NZTM2000Quad</ows:Title>
@@ -297,7 +297,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/NZTM2000Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/NZTM2000Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_UPSAntarcticWGS84Quad</ows:Title>
@@ -329,7 +329,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/UPSAntarcticWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/UPSAntarcticWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_UPSArcticWGS84Quad</ows:Title>
@@ -361,7 +361,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/UPSArcticWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/UPSArcticWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_UTM31WGS84Quad</ows:Title>
@@ -393,7 +393,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/UTM31WGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/UTM31WGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_WGS1984Quad</ows:Title>
@@ -418,7 +418,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/WGS1984Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/WGS1984Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_WebMercatorQuad</ows:Title>
@@ -443,7 +443,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_WorldCRS84Quad</ows:Title>
@@ -468,7 +468,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/WorldCRS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/WorldCRS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <Layer>
             <ows:Title>zarr-only-item_WorldMercatorWGS84Quad</ows:Title>
@@ -500,12 +500,12 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
                     </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
-            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/stac/tiles/WorldMercatorWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+            <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/WorldMercatorWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
         </Layer>
         <TileMatrixSet>
             <ows:Title>CDB1GlobalGrid</ows:Title>
             <ows:Identifier>CDB1GlobalGrid</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/4326</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/4326</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>388251.5722</ScaleDenominator>
@@ -519,7 +519,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>CanadianNAD83_LCC</ows:Title>
             <ows:Identifier>CanadianNAD83_LCC</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3978</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3978</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>145000000.000000</ScaleDenominator>
@@ -542,7 +542,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>EuropeanETRS89_LAEAQuad</ows:Title>
             <ows:Identifier>EuropeanETRS89_LAEAQuad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3035</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3035</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>62779017.86</ScaleDenominator>
@@ -556,7 +556,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>GNOSISGlobalGrid</ows:Title>
             <ows:Identifier>GNOSISGlobalGrid</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/4326</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/4326</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>139770566</ScaleDenominator>
@@ -724,7 +724,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>UPSAntarcticWGS84Quad</ows:Title>
             <ows:Identifier>UPSAntarcticWGS84Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/5042</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/5042</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>458726544.4</ScaleDenominator>
@@ -747,7 +747,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>UPSArcticWGS84Quad</ows:Title>
             <ows:Identifier>UPSArcticWGS84Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/5041</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/5041</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>1</ows:Identifier>
                 <ScaleDenominator>229363272.2</ScaleDenominator>
@@ -770,7 +770,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>UTM31WGS84Quad</ows:Title>
             <ows:Identifier>UTM31WGS84Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/32631</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/32631</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>2</ows:Identifier>
                 <ScaleDenominator>139536352.3</ScaleDenominator>
@@ -793,7 +793,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>WGS1984Quad</ows:Title>
             <ows:Identifier>WGS1984Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/4326</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/4326</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>1</ows:Identifier>
                 <ScaleDenominator>139770566</ScaleDenominator>
@@ -807,7 +807,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>WebMercatorQuad</ows:Title>
             <ows:Identifier>WebMercatorQuad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3857</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>2</ows:Identifier>
                 <ScaleDenominator>139770566</ScaleDenominator>
@@ -821,7 +821,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>WorldCRS84Quad</ows:Title>
             <ows:Identifier>WorldCRS84Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/OGC/1.3/CRS84</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/OGC/1.3/CRS84</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>1</ows:Identifier>
                 <ScaleDenominator>139770566</ScaleDenominator>
@@ -835,7 +835,7 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
         <TileMatrixSet>
             <ows:Title>WorldMercatorWGS84Quad</ows:Title>
             <ows:Identifier>WorldMercatorWGS84Quad</ows:Identifier>
-            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3395</ows:SupportedCRS>
+            <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3395</ows:SupportedCRS>
             <TileMatrix>
                 <ows:Identifier>2</ows:Identifier>
                 <ScaleDenominator>139770566</ScaleDenominator>
@@ -856,5 +856,5 @@ expression: "xml_document(&format!(\"/stac/WMTSCapabilities.xml?url={url}&assets
             </TileMatrix>
         </TileMatrixSet>
     </Contents>
-    <ServiceMetadataURL xlink:href="http://HOST/stac/WMTSCapabilities.xml?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
+    <ServiceMetadataURL xlink:href="http://SERVER/stac/WMTSCapabilities.xml?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
 </Capabilities>

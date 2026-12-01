@@ -1,0 +1,319 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "spec[\"paths\"]"
+---
+{
+  "/collections/{collection_id}/WMTSCapabilities.xml": {
+    "get": {
+      "summary": "pgSTAC collection WMTS capabilities"
+    }
+  },
+  "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+    "get": {
+      "summary": "Image of a pgSTAC collection mosaic over a bounding box"
+    }
+  },
+  "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets": {
+    "get": {
+      "summary": "Items intersecting a bounding box"
+    }
+  },
+  "/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+    "get": {
+      "summary": "Image of a pgSTAC collection mosaic over a bounding box, at a size"
+    }
+  },
+  "/collections/{collection_id}/feature": {
+    "post": {
+      "summary": "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, format from the pixels"
+    }
+  },
+  "/collections/{collection_id}/feature.{format}": {
+    "post": {
+      "summary": "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature"
+    }
+  },
+  "/collections/{collection_id}/feature/{width}x{height}.{format}": {
+    "post": {
+      "summary": "Image of a pgSTAC collection mosaic clipped to a GeoJSON feature, at a size"
+    }
+  },
+  "/collections/{collection_id}/info": {
+    "get": {
+      "summary": "pgSTAC collection mosaic metadata"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml": {
+    "get": {
+      "summary": "pgSTAC item WMTS capabilities"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/asset_statistics": {
+    "get": {
+      "summary": "pgSTAC item per-asset statistics"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/assets": {
+    "get": {
+      "summary": "Assets of a pgSTAC item"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+    "get": {
+      "summary": "pgSTAC item image for a bounding box"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+    "get": {
+      "summary": "pgSTAC item image for a bounding box, at a size"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/feature": {
+    "post": {
+      "summary": "pgSTAC item image for a GeoJSON feature, format from the pixels"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/feature.{format}": {
+    "post": {
+      "summary": "pgSTAC item image for a GeoJSON feature"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/feature/{width}x{height}.{format}": {
+    "post": {
+      "summary": "pgSTAC item image for a GeoJSON feature, at a size"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/info": {
+    "get": {
+      "summary": "pgSTAC item asset metadata"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/info.geojson": {
+    "get": {
+      "summary": "pgSTAC item asset metadata as GeoJSON"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/point/{lon},{lat}": {
+    "get": {
+      "summary": "pgSTAC item values at a point"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/preview": {
+    "get": {
+      "summary": "pgSTAC item preview, format from the pixels"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/preview.{format}": {
+    "get": {
+      "summary": "pgSTAC item preview"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/preview/{width}x{height}.{format}": {
+    "get": {
+      "summary": "pgSTAC item preview, at a size"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/renders": {
+    "get": {
+      "summary": "pgSTAC item renders"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/renders/{render_id}": {
+    "get": {
+      "summary": "One of a pgSTAC item's renders"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/statistics": {
+    "get": {
+      "summary": "pgSTAC item statistics"
+    },
+    "post": {
+      "summary": "pgSTAC item statistics under GeoJSON features"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/tiles": {
+    "get": {
+      "summary": "pgSTAC item tilesets"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}": {
+    "get": {
+      "summary": "pgSTAC item tileset description"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+    "get": {
+      "summary": "Render pgSTAC item tile, format from the pixels"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+    "get": {
+      "summary": "Render pgSTAC item tile"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/map.html": {
+    "get": {
+      "summary": "pgSTAC item map viewer"
+    }
+  },
+  "/collections/{collection_id}/items/{item_id}/{tileMatrixSetId}/tilejson.json": {
+    "get": {
+      "summary": "pgSTAC item TileJSON 3.0"
+    }
+  },
+  "/collections/{collection_id}/point/{lon},{lat}": {
+    "get": {
+      "summary": "Values of the items under a point"
+    }
+  },
+  "/collections/{collection_id}/point/{lon},{lat}/assets": {
+    "get": {
+      "summary": "Items covering a point"
+    }
+  },
+  "/collections/{collection_id}/statistics": {
+    "post": {
+      "summary": "Statistics of a pgSTAC collection mosaic under GeoJSON features"
+    }
+  },
+  "/collections/{collection_id}/tiles": {
+    "get": {
+      "summary": "pgSTAC collection tilesets"
+    }
+  },
+  "/collections/{collection_id}/tiles/{tileMatrixSetId}": {
+    "get": {
+      "summary": "pgSTAC collection tileset description"
+    }
+  },
+  "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+    "get": {
+      "summary": "Render pgSTAC collection mosaic tile, format from the pixels"
+    }
+  },
+  "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+    "get": {
+      "summary": "Render pgSTAC collection mosaic tile"
+    }
+  },
+  "/collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets": {
+    "get": {
+      "summary": "Items covering a tile"
+    }
+  },
+  "/collections/{collection_id}/{tileMatrixSetId}/map.html": {
+    "get": {
+      "summary": "pgSTAC collection map viewer"
+    }
+  },
+  "/collections/{collection_id}/{tileMatrixSetId}/tilejson.json": {
+    "get": {
+      "summary": "pgSTAC collection TileJSON 3.0"
+    }
+  },
+  "/searches/": {
+    "get": {
+      "summary": "List registered pgSTAC searches"
+    }
+  },
+  "/searches/list": {
+    "get": {
+      "summary": "List registered pgSTAC searches"
+    }
+  },
+  "/searches/register": {
+    "post": {
+      "summary": "Register a pgSTAC search"
+    }
+  },
+  "/searches/{search_id}/WMTSCapabilities.xml": {
+    "get": {
+      "summary": "pgSTAC search WMTS capabilities"
+    }
+  },
+  "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+    "get": {
+      "summary": "Image of a pgSTAC search mosaic over a bounding box"
+    }
+  },
+  "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/assets": {
+    "get": {
+      "summary": "Items intersecting a bounding box"
+    }
+  },
+  "/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+    "get": {
+      "summary": "Image of a pgSTAC search mosaic over a bounding box, at a size"
+    }
+  },
+  "/searches/{search_id}/feature": {
+    "post": {
+      "summary": "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, format from the pixels"
+    }
+  },
+  "/searches/{search_id}/feature.{format}": {
+    "post": {
+      "summary": "Image of a pgSTAC search mosaic clipped to a GeoJSON feature"
+    }
+  },
+  "/searches/{search_id}/feature/{width}x{height}.{format}": {
+    "post": {
+      "summary": "Image of a pgSTAC search mosaic clipped to a GeoJSON feature, at a size"
+    }
+  },
+  "/searches/{search_id}/info": {
+    "get": {
+      "summary": "pgSTAC search metadata"
+    }
+  },
+  "/searches/{search_id}/point/{lon},{lat}": {
+    "get": {
+      "summary": "Values of the items under a point"
+    }
+  },
+  "/searches/{search_id}/point/{lon},{lat}/assets": {
+    "get": {
+      "summary": "Items covering a point"
+    }
+  },
+  "/searches/{search_id}/statistics": {
+    "post": {
+      "summary": "Statistics of a pgSTAC search mosaic under GeoJSON features"
+    }
+  },
+  "/searches/{search_id}/tiles": {
+    "get": {
+      "summary": "pgSTAC search tilesets"
+    }
+  },
+  "/searches/{search_id}/tiles/{tileMatrixSetId}": {
+    "get": {
+      "summary": "pgSTAC search tileset description"
+    }
+  },
+  "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+    "get": {
+      "summary": "Render pgSTAC search mosaic tile, format from the pixels"
+    }
+  },
+  "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+    "get": {
+      "summary": "Render pgSTAC search mosaic tile"
+    }
+  },
+  "/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets": {
+    "get": {
+      "summary": "Items covering a tile"
+    }
+  },
+  "/searches/{search_id}/{tileMatrixSetId}/map.html": {
+    "get": {
+      "summary": "pgSTAC search map viewer"
+    }
+  },
+  "/searches/{search_id}/{tileMatrixSetId}/tilejson.json": {
+    "get": {
+      "summary": "pgSTAC search TileJSON 3.0"
+    }
+  }
+}

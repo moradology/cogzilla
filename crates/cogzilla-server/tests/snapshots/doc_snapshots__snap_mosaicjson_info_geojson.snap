@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/mosaicjson/info.geojson?url={url}\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/mosaicjson/info.geojson?url={url}\")).await"
 ---
 {
   "bbox": [
@@ -43,7 +43,7 @@ expression: "json_document(&format!(\"/mosaicjson/info.geojson?url={url}\")).awa
       -122.0,
       38.0
     ],
-    "crs": "http://HOST/def/crs/EPSG/0/4326",
+    "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
     "maxzoom": 16,
     "minzoom": 10,
     "mosaic_maxzoom": 16,

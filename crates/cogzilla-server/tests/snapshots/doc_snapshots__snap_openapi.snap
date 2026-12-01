@@ -1,0 +1,2238 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
+---
+{
+  "components": {
+    "schemas": {
+      "GeoJSONFeature": {
+        "description": "GeoJSON Feature, FeatureCollection, or Geometry",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "MosaicJSON": {
+        "properties": {
+          "bounds": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "maxzoom": {
+            "type": "integer"
+          },
+          "minzoom": {
+            "type": "integer"
+          },
+          "mosaicjson": {
+            "type": "string"
+          },
+          "quadkey_zoom": {
+            "type": "integer"
+          },
+          "tiles": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "mosaicjson",
+          "minzoom",
+          "maxzoom",
+          "tiles"
+        ],
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "distinct_parameters": [
+    "{\"description\":\"1-based band indexes\",\"in\":\"query\",\"name\":\"bidx\",\"required\":false,\"schema\":{\"items\":{\"type\":\"integer\"},\"type\":\"array\"}}",
+    "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)\",\"in\":\"query\",\"name\":\"cover_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)\",\"in\":\"query\",\"name\":\"all_touched\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Additional STAC extension URIs\",\"in\":\"query\",\"name\":\"extensions\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Additive elevation offset in metres applied to sampled DEM or constant height\",\"in\":\"query\",\"name\":\"rpc_height_offset\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Algorithm identifier\",\"in\":\"path\",\"name\":\"algorithmId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Alias for f\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Apply TIFF/Zarr scale & offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Apply dataset internal scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Apply dataset scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Asset key name (default 'data')\",\"in\":\"query\",\"name\":\"asset_name\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Asset media type or 'auto'\",\"in\":\"query\",\"name\":\"asset_media_type\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Asset roles\",\"in\":\"query\",\"name\":\"asset_roles\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Band math expression (e.g. (b1-b2)/(b1+b2))\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Band math expression\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Band math expression(s) or spectral preset(s) separated by ';'\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Band math expression(s) separated by ';'\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Boundary densification points per edge\",\"in\":\"query\",\"name\":\"geometry_densify\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Bounding box minx,miny,maxx,maxy\",\"in\":\"query\",\"name\":\"BBOX\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Bounding box minx,miny,maxx,maxy\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)\",\"in\":\"query\",\"name\":\"tiff_tile_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"CQL2 filter language ('cql2-text' or 'cql2-json')\",\"in\":\"query\",\"name\":\"filter-lang\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CQL2 filter language\",\"in\":\"query\",\"name\":\"filter-lang\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CQL2 predicate filter (cql2-text or cql2-json)\",\"in\":\"query\",\"name\":\"filter\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CQL2 predicate filter\",\"in\":\"query\",\"name\":\"filter\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS for GetMap (e.g. EPSG:3857, CRS:84, EPSG:4326)\",\"in\":\"query\",\"name\":\"CRS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of `bbox` coordinates (default WGS84)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of bbox coordinates (default EPSG:4326)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of bbox coordinates\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of bbox parameter\",\"in\":\"query\",\"name\":\"bbox-crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of incoming GeoJSON geometry\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of input coordinates (e.g. EPSG:3857)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of lon,lat coordinates (default EPSG:4326)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of lon,lat coordinates\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS of optional ?bbox= filter (default WGS84)\",\"in\":\"query\",\"name\":\"bbox_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Category values to count\",\"in\":\"query\",\"name\":\"c\",\"required\":false,\"schema\":{\"items\":{\"type\":\"number\"},\"type\":\"array\"}}",
+    "{\"description\":\"Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)\",\"in\":\"query\",\"name\":\"zones_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)\",\"in\":\"query\",\"name\":\"zones_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Colorbar height\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Colorbar orientation (horizontal or vertical)\",\"in\":\"query\",\"name\":\"orientation\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Colorbar width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Colormap identifier\",\"in\":\"path\",\"name\":\"colorMapId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Colormap type (explicit or linear)\",\"in\":\"query\",\"name\":\"colormap_type\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Comma-separated 1-based band indices\",\"in\":\"query\",\"name\":\"bidx\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Comma-separated STAC collection IDs\",\"in\":\"query\",\"name\":\"collections\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Comma-separated collection IDs\",\"in\":\"query\",\"name\":\"collections\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Comma-separated min,max histogram range\",\"in\":\"query\",\"name\":\"histogram_range\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)\",\"in\":\"query\",\"name\":\"columns\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)\",\"in\":\"query\",\"name\":\"complex_mode\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Constant ellipsoidal height in metres for RPC00B orthorectification (overrides RPC HEIGHT_OFF)\",\"in\":\"query\",\"name\":\"rpc_height\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)\",\"in\":\"query\",\"name\":\"increment\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Coordinate array name\",\"in\":\"path\",\"name\":\"name\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Coordinate decimal precision\",\"in\":\"query\",\"name\":\"geometry_precision\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"DEM COG/GeoTIFF URL for live per-pixel DEM-assisted RPC00B orthorectification\",\"in\":\"query\",\"name\":\"dem_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Dataset URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Decode CF time coordinates to ISO-8601 (default true)\",\"in\":\"query\",\"name\":\"decode_times\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)\",\"in\":\"query\",\"name\":\"tiff_tiled\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Emit EPSG:<code> instead of OGC URI\",\"in\":\"query\",\"name\":\"use_epsg\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing\",\"in\":\"query\",\"name\":\"datetime_a\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Epoch t2 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing\",\"in\":\"query\",\"name\":\"datetime_b\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Explicit finite threshold required by count_above, count_below, and degree_days\",\"in\":\"query\",\"name\":\"threshold\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Explicit output height\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Explicit output width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Explicit preview height\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Explicit preview width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Explicit vector sampling grid height (>= 2)\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Explicit vector sampling grid width (>= 2)\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Filter or target CRS\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)\",\"in\":\"query\",\"name\":\"step_m\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"GeoTIFF compression codec (none, deflate, zlib, zstd)\",\"in\":\"query\",\"name\":\"tiff_compression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Group subtree path\",\"in\":\"query\",\"name\":\"group\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Histogram bin count or comma-separated edges\",\"in\":\"query\",\"name\":\"histogram_bins\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Include 2x downsampled overview IFDs in coarsest-to-finest COG order\",\"in\":\"query\",\"name\":\"tiff_overviews\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include GeoJSON geometry in zonal JSON response (default true)\",\"in\":\"query\",\"name\":\"return_geometry\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include alpha/validity mask in output\",\"in\":\"query\",\"name\":\"return_mask\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include eo extension properties\",\"in\":\"query\",\"name\":\"with_eo\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)\",\"in\":\"query\",\"name\":\"return_geometry\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include proj extension properties\",\"in\":\"query\",\"name\":\"with_proj\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Include raster extension band stats\",\"in\":\"query\",\"name\":\"with_raster\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"JSON-encoded algorithm parameters\",\"in\":\"query\",\"name\":\"algorithm_params\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"JSON-encoded custom discrete or interval colormap\",\"in\":\"query\",\"name\":\"colormap\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Latitude or Y coordinate\",\"in\":\"path\",\"name\":\"lat\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Longitude or X coordinate\",\"in\":\"path\",\"name\":\"lon\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Maximum X\",\"in\":\"path\",\"name\":\"maxx\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Maximum Y\",\"in\":\"path\",\"name\":\"maxy\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Maximum contour/isoband elevation (clamped to dataset range)\",\"in\":\"query\",\"name\":\"maxz\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Maximum grid dimension for vector extraction (default 512)\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum image dimension for statistics sampling\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum matching scenes to scan per query\",\"in\":\"query\",\"name\":\"scan_limit\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum output dimension\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum preview dimension\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Maximum size for raster statistics\",\"in\":\"query\",\"name\":\"max_size\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Minimum X\",\"in\":\"path\",\"name\":\"minx\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Minimum Y\",\"in\":\"path\",\"name\":\"miny\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Minimum contour/isoband elevation (clamped to dataset range)\",\"in\":\"query\",\"name\":\"minz\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)\",\"in\":\"query\",\"name\":\"pixel_selection\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"MosaicJSON document URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Named rio-tiler colormap\",\"in\":\"query\",\"name\":\"colormap_name\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr\",\"in\":\"query\",\"name\":\"rescale\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Optional bounding box minx,miny,maxx,maxy\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)\",\"in\":\"query\",\"name\":\"datetime_c\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Optional epoch t4 ISO-8601/RFC3339 instant or interval (max 4 windows)\",\"in\":\"query\",\"name\":\"datetime_d\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output format (image/png, image/jpeg, image/webp, image/tiff)\",\"in\":\"query\",\"name\":\"FORMAT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output height\",\"in\":\"path\",\"name\":\"height\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output image CRS\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image format (png, jpeg, webp, tif, npy)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image format (png, jpg, webp, tif, npy)\",\"in\":\"path\",\"name\":\"format\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image format override (png, jpg, webp, tif, npy)\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image format override\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image format\",\"in\":\"path\",\"name\":\"format\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image height (1..4096)\",\"in\":\"query\",\"name\":\"HEIGHT\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output image height in pixels\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output image width (1..4096)\",\"in\":\"query\",\"name\":\"WIDTH\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output image width in pixels\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output map CRS\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output tile format (png, jpg, webp, tif, npy, mvt, pbf)\",\"in\":\"path\",\"name\":\"format\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output tile pixel dimension\",\"in\":\"query\",\"name\":\"tilesize\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output vector format (geojson, mvt, or pbf; default geojson)\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output width\",\"in\":\"path\",\"name\":\"width\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Override asset href\",\"in\":\"query\",\"name\":\"asset_href\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override internal nodata value (number or 'nan')\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override internal nodata value\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override maximum zoom level\",\"in\":\"query\",\"name\":\"maxzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Override maximum zoom\",\"in\":\"query\",\"name\":\"maxzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Override minimum zoom level\",\"in\":\"query\",\"name\":\"minzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Override minimum zoom\",\"in\":\"query\",\"name\":\"minzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Override nodata sentinel\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override nodata value\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override pixel_selection for epoch window t1\",\"in\":\"query\",\"name\":\"pixel_selection_a\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override pixel_selection for epoch window t2\",\"in\":\"query\",\"name\":\"pixel_selection_b\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override pixel_selection for epoch window t3\",\"in\":\"query\",\"name\":\"pixel_selection_c\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Override pixel_selection for epoch window t4\",\"in\":\"query\",\"name\":\"pixel_selection_d\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"PMTiles v3 archive path or HTTP/S3/GCS/Azure URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Per-TMS zoom overrides\",\"in\":\"query\",\"name\":\"zooms\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Per-asset band expression (asset|expr)\",\"in\":\"query\",\"name\":\"asset_expression\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Per-asset band index (asset|bidx)\",\"in\":\"query\",\"name\":\"asset_bidx\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Percentiles to compute (0..100)\",\"in\":\"query\",\"name\":\"p\",\"required\":false,\"schema\":{\"items\":{\"type\":\"number\"},\"type\":\"array\"}}",
+    "{\"description\":\"Point X / longitude coordinate\",\"in\":\"path\",\"name\":\"lon\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Point Y / latitude coordinate\",\"in\":\"path\",\"name\":\"lat\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Point interpolation method: nearest (default), bilinear, or cubic\",\"in\":\"query\",\"name\":\"resampling\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Point resampling method (nearest, bilinear, cubic)\",\"in\":\"query\",\"name\":\"resampling\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Preview height\",\"in\":\"path\",\"name\":\"height\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Preview width\",\"in\":\"path\",\"name\":\"width\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"RFC 3339 timestamp or interval\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"RFC 3339 timestamp or start/end interval filter\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"RFC3339 datetime\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)\",\"in\":\"query\",\"name\":\"algorithm\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Registered mosaic catalog name\",\"in\":\"path\",\"name\":\"name\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Render identifier\",\"in\":\"path\",\"name\":\"render_id\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Repeatable xarray-style coordinate selector (dim=val, dim=method::val, or dim=start..end)\",\"in\":\"query\",\"name\":\"sel\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)\",\"in\":\"query\",\"name\":\"sel\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Resampling method (nearest, bilinear, cubic, lanczos)\",\"in\":\"query\",\"name\":\"resampling\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Resampling method\",\"in\":\"query\",\"name\":\"resampling\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Response format (json or html)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Response format (json or ndjson)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Response format (json, png, jpg, webp)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Return categorical pixel counts\",\"in\":\"query\",\"name\":\"categorical\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"STAC Collection ID\",\"in\":\"query\",\"name\":\"collection\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"STAC Collection link URL\",\"in\":\"query\",\"name\":\"collection_url\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"STAC Item ID\",\"in\":\"query\",\"name\":\"id\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"STAC Item URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"STAC asset names (optionally with |bidx= or |expression=)\",\"in\":\"query\",\"name\":\"assets\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
+    "{\"description\":\"Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low\",\"in\":\"query\",\"name\":\"quality_expr\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Set to 'native' to emit exact native grid cell intersections along the transect\",\"in\":\"query\",\"name\":\"mode\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Sort scenes newest-first before compositing\",\"in\":\"query\",\"name\":\"sort_by_datetime\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Source read padding in pixels\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)\",\"in\":\"query\",\"name\":\"temporal_op\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)\",\"in\":\"query\",\"name\":\"tiff_predictor\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Target CRS for bounds\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Target CRS for preview\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Target CRS for statistics resampling\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Terrain elevation encoding override (terrarium or terrainrgb)\",\"in\":\"query\",\"name\":\"terrain_encoding\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Tile buffer in pixels\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Tile column\",\"in\":\"path\",\"name\":\"x\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile image format (png, jpg, webp, tif)\",\"in\":\"query\",\"name\":\"tile_format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)\",\"in\":\"query\",\"name\":\"tile_format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Tile pixel dimension\",\"in\":\"query\",\"name\":\"tilesize\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile row\",\"in\":\"path\",\"name\":\"y\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile scale factor (1..4)\",\"in\":\"path\",\"name\":\"scale\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile scale factor (1..4)\",\"in\":\"query\",\"name\":\"tile_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile zoom level override (defaults to archive max_zoom)\",\"in\":\"query\",\"name\":\"z\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Tile zoom level\",\"in\":\"path\",\"name\":\"z\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"TileMatrixSet identifier (WebMercatorQuad)\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"TileMatrixSet identifier\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Time denominator for trend_slope / harmonic reducers (year, day, step)\",\"in\":\"query\",\"name\":\"trend_unit\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Treat each asset as a single band in expressions\",\"in\":\"query\",\"name\":\"asset_as_band\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Treat warnings as validation errors\",\"in\":\"query\",\"name\":\"strict\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Uniform geodesic sample count (2..=4096, default 256)\",\"in\":\"query\",\"name\":\"samples\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Use RPC00B sensor model instead of GeoTransform/GCPs when both exist\",\"in\":\"query\",\"name\":\"rpc\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Variable name\",\"in\":\"query\",\"name\":\"variable\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"WMS request type (GetCapabilities or GetMap)\",\"in\":\"query\",\"name\":\"REQUEST\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"WMS version (1.3.0 or 1.1.1)\",\"in\":\"query\",\"name\":\"VERSION\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Warp resampling method\",\"in\":\"query\",\"name\":\"reproject\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)\",\"in\":\"query\",\"name\":\"area_weighted\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Weight zonal statistics by WGS84 ellipsoidal pixel area (default true)\",\"in\":\"query\",\"name\":\"area_weighted\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Zarr array variable name\",\"in\":\"query\",\"name\":\"variable\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Zarr group subtree path\",\"in\":\"query\",\"name\":\"group\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Zarr store URL\",\"in\":\"query\",\"name\":\"url\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)\",\"in\":\"query\",\"name\":\"id_field\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"rio-color formula (e.g. Gamma RGB 1.5)\",\"in\":\"query\",\"name\":\"color_formula\",\"required\":false,\"schema\":{\"type\":\"string\"}}"
+  ],
+  "distinct_responses": [
+    "200 {\"content\":{\"application/geo+json\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"application/json\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"application/vnd.oai.openapi+json\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"application/xml\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"image/png\":{}},\"description\":\"Successful Response\"}",
+    "200 {\"content\":{\"text/html\":{}},\"description\":\"Successful Response\"}",
+    "400 {\"description\":\"Bad Request\"}",
+    "404 {\"description\":\"Not Found\"}",
+    "422 {\"content\":{\"application/json\":{\"schema\":{\"$ref\":\"#/components/schemas/HTTPValidationError\"}}},\"description\":\"Validation Error\"}"
+  ],
+  "info": {
+    "description": "Zero-GDAL Rust + SIMD drop-in TiTiler COG, STAC, MosaicJSON, Zarr & PMTiles tile server",
+    "title": "cogzilla",
+    "version": "VERSION"
+  },
+  "openapi": "3.1.0",
+  "operations": {
+    "GET /": {
+      "parameters": "f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Landing page",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /algorithms": {
+      "parameters": "f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List available raster algorithms",
+      "tags": [
+        "Algorithms"
+      ]
+    },
+    "GET /algorithms/{algorithmId}": {
+      "parameters": "{algorithmId}* f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Get algorithm metadata and parameters",
+      "tags": [
+        "Algorithms"
+      ]
+    },
+    "GET /api": {
+      "parameters": "",
+      "responses": "200 application/vnd.oai.openapi+json | 400 | 404 | 422 application/json",
+      "summary": "OpenAPI 3.1 specification",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /api.html": {
+      "parameters": "",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Swagger UI documentation",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /cog/WMTSCapabilities.xml": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF OGC WMTS Capabilities (all TMS)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF bounding-box crop",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Cloud Optimized GeoTIFF bounding-box crop",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/bounds": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF WGS84 bounds",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/contours": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox coord_crs dst_crs format max_size width height increment minz maxz",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on Cloud Optimized GeoTIFF",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/info": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF metadata",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/info.geojson": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF GeoJSON metadata",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/map": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox bbox-crs crs width height max_size f",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF OGC API Maps",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/map.html": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample Cloud Optimized GeoTIFF pixel values at point",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/preview": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF preview (auto format)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/preview.{format}": {
+      "parameters": "{format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF preview",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/preview/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Cloud Optimized GeoTIFF preview",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/stac": {
+      "parameters": "url* id collection collection_url datetime asset_name asset_href asset_media_type asset_roles with_proj with_raster with_eo extensions geometry_densify geometry_precision max_size",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Generate STAC 1.1.0 Item for COG",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/statistics": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tilejson.json": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset crs f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List Cloud Optimized GeoTIFF tilesets",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* url* rpc rpc_height dem_url rpc_height_offset crs f minzoom maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF tileset metadata",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF tile (auto format)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF tile",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF scaled tile (auto format)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF scaled tile",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/validate": {
+      "parameters": "url* strict",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Validate COG structure and layout",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/viewer": {
+      "parameters": "",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF interactive viewer",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/wms": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* VERSION CRS BBOX WIDTH HEIGHT FORMAT",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF OGC WMTS Capabilities",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF interactive map viewer",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /cog/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Cloud Optimized GeoTIFF TileJSON 3.0",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "GET /colorMaps": {
+      "parameters": "f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List all 211 rio-tiler colormaps",
+      "tags": [
+        "ColorMaps"
+      ]
+    },
+    "GET /colorMaps/{colorMapId}": {
+      "parameters": "{colorMapId}* f format orientation width height",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Get colormap RGBA LUT or colorbar image",
+      "tags": [
+        "ColorMaps"
+      ]
+    },
+    "GET /conformance": {
+      "parameters": "f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "OGC API conformance classes",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /docs": {
+      "parameters": "",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Swagger UI documentation",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /healthz": {
+      "parameters": "",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Health check",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /mosaic/{name}/WMTSCapabilities.xml": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog OGC WMTS Capabilities (all TMS)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/assets": {
+      "parameters": "{name}* bbox coord_crs datetime collections filter filter-lang",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List intersecting catalog scene assets",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog bounding-box crop",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}/assets": {
+      "parameters": "{name}* {minx}* {miny}* {maxx}* {maxy}* coord_crs datetime collections filter filter-lang",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a bounding box",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Mosaic Catalog bounding-box crop",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/bounds": {
+      "parameters": "{name}* crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog WGS84 bounds",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/info": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog metadata",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/info.geojson": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog GeoJSON metadata",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/map.html": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample Mosaic Catalog pixel values at point",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/point/{lon},{lat}/assets": {
+      "parameters": "{name}* {lon}* {lat}* coord_crs datetime collections filter filter-lang",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a point",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/statistics": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field return_geometry f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tilejson.json": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List Mosaic Catalog tilesets",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs f minzoom maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog tileset metadata",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog tile (auto format)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog tile",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets": {
+      "parameters": "{name}* {tileMatrixSetId}* {z}* {x}* {y}* datetime collections filter filter-lang",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a tile",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog scaled tile (auto format)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog scaled tile",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/viewer": {
+      "parameters": "{name}*",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog interactive viewer",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog OGC WMTS Capabilities",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog interactive map viewer",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaic/{name}/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Mosaic Catalog TileJSON 3.0",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "GET /mosaicjson/": {
+      "parameters": "url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Read MosaicJSON document",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/WMTSCapabilities.xml": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON OGC WMTS Capabilities (all TMS)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON bounding-box crop",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/bbox/{minx},{miny},{maxx},{maxy}/assets": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* coord_crs url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a bounding box",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized MosaicJSON bounding-box crop",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/bounds": {
+      "parameters": "url* crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON WGS84 bounds",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/info": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON metadata",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/info.geojson": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON GeoJSON metadata",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/map.html": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample MosaicJSON pixel values at point",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/point/{lon},{lat}/assets": {
+      "parameters": "{lon}* {lat}* coord_crs url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a point",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/statistics": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field return_geometry f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tilejson.json": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List MosaicJSON tilesets",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d crs f minzoom maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON tileset metadata",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON tile (auto format)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON tile",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List mosaic assets intersecting a tile",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON scaled tile (auto format)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON scaled tile",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/viewer": {
+      "parameters": "",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON interactive viewer",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON OGC WMTS Capabilities",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON interactive map viewer",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /mosaicjson/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "MosaicJSON TileJSON 3.0",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "GET /openapi.json": {
+      "parameters": "",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "OpenAPI 3.1 specification",
+      "tags": [
+        "Meta"
+      ]
+    },
+    "GET /pmtiles/WMTSCapabilities.xml": {
+      "parameters": "url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "PMTiles OGC WMTS Capabilities (WebMercatorQuad)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/bounds": {
+      "parameters": "url* crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "PMTiles bounds",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/info": {
+      "parameters": "url* terrain_encoding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "PMTiles archive header, metadata & capabilities",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/info.geojson": {
+      "parameters": "url* terrain_encoding crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "PMTiles GeoJSON metadata",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/map.html": {
+      "parameters": "url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "PMTiles interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* terrain_encoding z bidx expression nodata coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample elevation or raster pixel values at lon,lat from PMTiles",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tilejson.json": {
+      "parameters": "url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "PMTiles TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles tile (auto format)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles tile",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles scaled tile (auto format)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles scaled tile",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{z}/{x}/{y}": {
+      "parameters": "{z}* {x}* {y}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles tile (auto format)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{z}/{x}/{y}.{format}": {
+      "parameters": "{z}* {x}* {y}* {format}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles tile",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{z}* {x}* {y}* {scale}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles scaled tile (auto format)",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/tiles/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{z}* {x}* {y}* {scale}* {format}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Serve or dynamically render PMTiles scaled tile",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "PMTiles OGC WMTS Capabilities",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "PMTiles interactive map viewer",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /pmtiles/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* url* terrain_encoding bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "PMTiles TileJSON 3.0",
+      "tags": [
+        "PMTiles"
+      ]
+    },
+    "GET /stac/WMTSCapabilities.xml": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog OGC WMTS Capabilities (all TMS)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/asset_statistics": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Per-asset STAC statistics",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/assets": {
+      "parameters": "url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List STAC Item raster assets",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog bounding-box crop",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized SpatioTemporal Asset Catalog bounding-box crop",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/bounds": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog WGS84 bounds",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/contours": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox coord_crs dst_crs format max_size width height increment minz maxz",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on SpatioTemporal Asset Catalog",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/info": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog metadata",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/info.geojson": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog GeoJSON metadata",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/map": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox bbox-crs crs width height max_size f",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog OGC API Maps",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/map.html": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample SpatioTemporal Asset Catalog pixel values at point",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/preview": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog preview (auto format)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/preview.{format}": {
+      "parameters": "{format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog preview",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/preview/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized SpatioTemporal Asset Catalog preview",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/renders": {
+      "parameters": "url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List STAC Item render definitions",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/renders/{render_id}": {
+      "parameters": "{render_id}* url*",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Get a STAC Item render definition",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/statistics": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tilejson.json": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset crs f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List SpatioTemporal Asset Catalog tilesets",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset crs f minzoom maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog tileset metadata",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog tile (auto format)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog tile",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog scaled tile (auto format)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog scaled tile",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/viewer": {
+      "parameters": "",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog interactive viewer",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog OGC WMTS Capabilities",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog interactive map viewer",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /stac/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "SpatioTemporal Asset Catalog TileJSON 3.0",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "GET /tileMatrixSets": {
+      "parameters": "f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List supported OGC TileMatrixSets",
+      "tags": [
+        "OGC Tiles"
+      ]
+    },
+    "GET /tileMatrixSets/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Get OGC TileMatrixSet 2.0 definition",
+      "tags": [
+        "OGC Tiles"
+      ]
+    },
+    "GET /zarr/WMTSCapabilities.xml": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Zarr OGC WMTS Capabilities (all TMS)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr bounding-box crop",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Zarr bounding-box crop",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/bounds": {
+      "parameters": "url* crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr WGS84 bounds",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/contours": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox coord_crs dst_crs format max_size width height increment minz maxz",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on Zarr",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/dataset/": {
+      "parameters": "url* group",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List data variables in a Zarr store or group",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/dataset/coordinates/{name}": {
+      "parameters": "{name}* url* group decode_times",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Return 1-D coordinate array values (with optional CF time decoding)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/dataset/dict": {
+      "parameters": "url* group",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Return xarray-style dataset dictionary (dims, attrs, coords, data_vars)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/dataset/dimensions": {
+      "parameters": "url* group",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Return dimension names and sizes for a Zarr store or group",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/dataset/keys": {
+      "parameters": "url* group",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List data variable keys in a Zarr store or group",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/info": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr metadata",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/info.geojson": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold crs",
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Zarr GeoJSON metadata",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/map.html": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Zarr interactive map viewer (WebMercatorQuad)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/point/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject coord_crs",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Sample Zarr pixel values at point",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/preview": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr preview (auto format)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/preview.{format}": {
+      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr preview",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/preview/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Zarr preview",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/statistics": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tilejson.json": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr TileJSON 3.0 (WebMercatorQuad)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold crs f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "List Zarr tilesets",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles/{tileMatrixSetId}": {
+      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold crs f minzoom maxzoom",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr tileset metadata",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr tile (auto format)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr tile",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr scaled tile (auto format)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr scaled tile",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/timeseries/{lon},{lat}": {
+      "parameters": "{lon}* {lat}* url* variable group sel decode_times coord_crs resampling nodata unscale f",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/validate": {
+      "parameters": "url* variable group",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Validate Zarr v2/v3 structure, codecs, sharding, regularity and CRS",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml": {
+      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "responses": "200 application/xml | 400 | 404 | 422 application/json",
+      "summary": "Zarr OGC WMTS Capabilities",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/{tileMatrixSetId}/map.html": {
+      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 text/html | 400 | 404 | 422 application/json",
+      "summary": "Zarr interactive map viewer",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "GET /zarr/{tileMatrixSetId}/tilejson.json": {
+      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Zarr TileJSON 3.0",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /cog/feature": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF GeoJSON feature crop (auto format)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /cog/feature.{format}": {
+      "parameters": "{format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Cloud Optimized GeoTIFF GeoJSON feature crop",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /cog/feature/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Cloud Optimized GeoTIFF GeoJSON feature crop",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /cog/points": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression coord_crs resampling unscale nodata",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Morton-ordered batch multi-point sampling on Cloud Optimized GeoTIFF (up to COGZILLA_MAX_BATCH_POINTS coordinates)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /cog/profile": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Geodesic elevation/band transect profile along LineString or MultiLineString on Cloud Optimized GeoTIFF",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /cog/statistics": {
+      "parameters": "url* rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f cover_scale all_touched",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Polygon-clipped Cloud Optimized GeoTIFF statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)",
+      "tags": [
+        "Cloud Optimized GeoTIFF"
+      ]
+    },
+    "POST /mosaic/register": {
+      "parameters": "",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Register a MosaicJSON, STAC FeatureCollection, STAC API search, or single/partitioned/Hive/Iceberg STAC-GeoParquet catalog",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/feature": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog GeoJSON feature crop (auto format)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/feature.{format}": {
+      "parameters": "{format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Mosaic Catalog GeoJSON feature crop",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/feature/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Mosaic Catalog GeoJSON feature crop",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/points": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression coord_crs resampling unscale nodata",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Morton-ordered batch multi-point sampling on Mosaic Catalog (up to COGZILLA_MAX_BATCH_POINTS coordinates)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/profile": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Geodesic elevation/band transect profile along LineString or MultiLineString on Mosaic Catalog",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaic/{name}/statistics": {
+      "parameters": "{name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field return_geometry f cover_scale all_touched",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Polygon-clipped Mosaic Catalog statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)",
+      "tags": [
+        "Mosaic Catalog"
+      ]
+    },
+    "POST /mosaicjson/feature": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON GeoJSON feature crop (auto format)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/feature.{format}": {
+      "parameters": "{format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render MosaicJSON GeoJSON feature crop",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/feature/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized MosaicJSON GeoJSON feature crop",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/points": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression coord_crs resampling unscale nodata",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Morton-ordered batch multi-point sampling on MosaicJSON (up to COGZILLA_MAX_BATCH_POINTS coordinates)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/profile": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Geodesic elevation/band transect profile along LineString or MultiLineString on MosaicJSON",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/statistics": {
+      "parameters": "url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field return_geometry f cover_scale all_touched",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Polygon-clipped MosaicJSON statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /mosaicjson/validate": {
+      "parameters": "",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/MosaicJSON"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Validate a MosaicJSON document",
+      "tags": [
+        "MosaicJSON"
+      ]
+    },
+    "POST /stac/feature": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog GeoJSON feature crop (auto format)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /stac/feature.{format}": {
+      "parameters": "{format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render SpatioTemporal Asset Catalog GeoJSON feature crop",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /stac/feature/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized SpatioTemporal Asset Catalog GeoJSON feature crop",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /stac/points": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression coord_crs resampling unscale nodata",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Morton-ordered batch multi-point sampling on SpatioTemporal Asset Catalog (up to COGZILLA_MAX_BATCH_POINTS coordinates)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /stac/profile": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Geodesic elevation/band transect profile along LineString or MultiLineString on SpatioTemporal Asset Catalog",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /stac/statistics": {
+      "parameters": "url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f cover_scale all_touched",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Polygon-clipped SpatioTemporal Asset Catalog statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)",
+      "tags": [
+        "SpatioTemporal Asset Catalog"
+      ]
+    },
+    "POST /zarr/feature": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr GeoJSON feature crop (auto format)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/feature.{format}": {
+      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render Zarr GeoJSON feature crop",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/feature/{width}x{height}.{format}": {
+      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "Render sized Zarr GeoJSON feature crop",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/points": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Morton-ordered batch multi-point sampling on Zarr (up to COGZILLA_MAX_BATCH_POINTS coordinates)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/profile": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Geodesic elevation/band transect profile along LineString or MultiLineString on Zarr",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/statistics": {
+      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f cover_scale all_touched",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
+      "summary": "Polygon-clipped Zarr statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)",
+      "tags": [
+        "Zarr"
+      ]
+    },
+    "POST /zarr/timeseries": {
+      "parameters": "url* variable group sel decode_times coord_crs resampling nodata unscale f area_weighted return_geometry",
+      "requestBody": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/GeoJSONFeature"
+            }
+          }
+        },
+        "required": true
+      },
+      "responses": "200 application/json | 400 | 404 | 422 application/json",
+      "summary": "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",
+      "tags": [
+        "Zarr"
+      ]
+    }
+  }
+}

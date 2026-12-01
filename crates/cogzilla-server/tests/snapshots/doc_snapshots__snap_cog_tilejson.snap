@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/cog/WebMercatorQuad/tilejson.json?url={url}\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/cog/WebMercatorQuad/tilejson.json?url={url}\")).await"
 ---
 {
   "band_descriptions": [
@@ -36,7 +36,7 @@ expression: "json_document(&format!(\"/cog/WebMercatorQuad/tilejson.json?url={ur
   "scheme": "xyz",
   "tilejson": "3.0.0",
   "tiles": [
-    "http://HOST/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/synth_sat_utm10n_rgb.tif"
+    "http://SERVER/cog/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/synth_sat_utm10n_rgb.tif"
   ],
   "version": "1.0.0"
 }

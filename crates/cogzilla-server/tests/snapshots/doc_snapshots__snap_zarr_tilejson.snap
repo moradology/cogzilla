@@ -1,6 +1,6 @@
 ---
 source: crates/cogzilla-server/tests/doc_snapshots.rs
-expression: "json_document(&format!(\"/zarr/WebMercatorQuad/tilejson.json?url={url}\")).await"
+expression: "json_document(Some(&temp),\n&format!(\"/zarr/WebMercatorQuad/tilejson.json?url={url}\")).await"
 ---
 {
   "bounds": [
@@ -20,7 +20,7 @@ expression: "json_document(&format!(\"/zarr/WebMercatorQuad/tilejson.json?url={u
   "scheme": "xyz",
   "tilejson": "3.0.0",
   "tiles": [
-    "http://HOST/zarr/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/geotiff_twin.zarr"
+    "http://SERVER/zarr/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/geotiff_twin.zarr"
   ],
   "version": "1.0.0"
 }
