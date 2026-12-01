@@ -12,7 +12,7 @@ pub mod engine;
 pub mod options;
 pub mod store;
 
-pub use engine::{WasmEngine, WasmError};
+pub use engine::{DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError};
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
     build_dem_params, build_render_plan, parse_colormap, parse_pixel_selection, parse_resample,
@@ -147,6 +147,13 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
+    /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).
+    #[wasm_bindgen]
+    pub fn set_zarr_latest_ttl_ms(ms: u32) {
+        engine().set_zarr_latest_ttl(std::time::Duration::from_millis(u64::from(ms)));
+    }
+
     /// Return live client-side cache & fetch telemetry.
     #[wasm_bindgen]
     pub fn cache_stats() -> Result<JsValue, JsValue> {
@@ -158,5 +165,5 @@ mod browser_bindings {
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
     cache_stats, clear_caches, open_cog, open_zarr, register_local_cog, render_tile,
-    render_zarr_tile,
+    render_zarr_tile, set_zarr_latest_ttl_ms,
 };
