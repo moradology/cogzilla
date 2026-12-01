@@ -2176,9 +2176,11 @@ impl CogStore {
             self.s3_cfg.clone(),
             self.metrics.clone(),
             self.upstream_limiter.clone(),
-            self.inner.dynamic_creds.clone(),
-            self.inner.gcs_token_cache.clone(),
-            self.inner.azure_token_cache.clone(),
+            crate::backend::CloudAuthCaches {
+                dynamic_creds: self.inner.dynamic_creds.clone(),
+                gcs_token_cache: self.inner.gcs_token_cache.clone(),
+                azure_token_cache: self.inner.azure_token_cache.clone(),
+            },
         )
     }
 
@@ -3431,24 +3433,26 @@ impl CogStore {
                             .clone();
                         self.enqueue_parallel_remote_span_decodes::<APPLY_MASK>(
                             ctx,
-                            span,
-                            data,
+                            RemoteSpanPayload { span, data },
                             &meta,
-                            owned,
                             &mut decode_set,
-                            results,
-                            &mut fetch_err,
+                            RemoteSpanDecodeState {
+                                owned,
+                                results,
+                                fetch_err: &mut fetch_err,
+                            },
                         )
                         .await;
                     } else {
                         self.decode_remote_span_inline::<APPLY_MASK>(
                             ctx,
-                            span,
-                            data,
+                            RemoteSpanPayload { span, data },
                             remote_val.as_ref(),
-                            owned,
-                            results,
-                            &mut fetch_err,
+                            RemoteSpanDecodeState {
+                                owned,
+                                results,
+                                fetch_err: &mut fetch_err,
+                            },
                         )
                         .await;
                     }
@@ -3489,18 +3493,20 @@ impl CogStore {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn enqueue_parallel_remote_span_decodes<const APPLY_MASK: bool>(
         &self,
         ctx: &BlockFetchContext<'_>,
-        span: crate::backend::CoalescedSpan,
-        data: bytes::Bytes,
+        payload: RemoteSpanPayload,
         meta: &Arc<IfdMeta>,
-        owned: &mut [OwnedBlockSlot],
         decode_set: &mut tokio::task::JoinSet<Result<(usize, Arc<DecodedTile>), IoError>>,
-        results: &mut [Option<Arc<DecodedTile>>],
-        fetch_err: &mut Option<IoError>,
+        state: RemoteSpanDecodeState<'_>,
     ) {
+        let RemoteSpanPayload { span, data } = payload;
+        let RemoteSpanDecodeState {
+            owned,
+            results,
+            fetch_err,
+        } = state;
         let byte_order = ctx.cog.index.byte_order;
         let nodata = ctx.cog.index.nodata_f64;
         for item in span.items {
@@ -3625,17 +3631,19 @@ impl CogStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn decode_remote_span_inline<const APPLY_MASK: bool>(
         &self,
         ctx: &BlockFetchContext<'_>,
-        span: crate::backend::CoalescedSpan,
-        data: bytes::Bytes,
+        payload: RemoteSpanPayload,
         remote_val: Option<&crate::backend::RemoteValidator>,
-        owned: &mut [OwnedBlockSlot],
-        results: &mut [Option<Arc<DecodedTile>>],
-        fetch_err: &mut Option<IoError>,
+        state: RemoteSpanDecodeState<'_>,
     ) {
+        let RemoteSpanPayload { span, data } = payload;
+        let RemoteSpanDecodeState {
+            owned,
+            results,
+            fetch_err,
+        } = state;
         let byte_order = ctx.cog.index.byte_order;
         let nodata = ctx.cog.index.nodata_f64;
         let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
@@ -3967,15 +3975,17 @@ impl CogStore {
                 .clone()
                 .unwrap_or_else(crate::s3::S3Config::from_env_full);
             return crate::s3::fetch_s3_object_capped(
-                &self.cloud_client,
+                &crate::s3::S3RequestContext {
+                    client: &self.cloud_client,
+                    cfg: &cfg,
+                    dynamic_creds: Some(&self.inner.dynamic_creds),
+                    limiter: Some(&self.upstream_limiter),
+                    metrics: Some(&self.metrics),
+                },
                 bucket,
                 key,
-                &cfg,
-                Some(&self.inner.dynamic_creds),
                 None,
                 max_bytes,
-                Some(&self.upstream_limiter),
-                Some(&self.metrics),
             )
             .await;
         }
@@ -4404,14 +4414,16 @@ impl CogStore {
                 .clone()
                 .unwrap_or_else(crate::s3::S3Config::from_env_full);
             let keys = crate::s3::list_s3_prefix(
-                &self.cloud_client,
+                &crate::s3::S3RequestContext {
+                    client: &self.cloud_client,
+                    cfg: &cfg,
+                    dynamic_creds: Some(&self.inner.dynamic_creds),
+                    limiter: Some(&self.upstream_limiter),
+                    metrics: Some(&self.metrics),
+                },
                 bucket,
                 &prefix,
-                &cfg,
-                Some(&self.inner.dynamic_creds),
                 backend_keys,
-                Some(&self.upstream_limiter),
-                Some(&self.metrics),
             )
             .await?;
             return Ok(normalize_relative(keys, &prefix));
@@ -4521,6 +4533,19 @@ struct BlockProbeOutcome {
     waiters: Vec<BlockWaiter>,
     /// Deduplicates identical `tile_indices` within a single `get_blocks_inner` call.
     seen_owned: HashMap<u32, usize>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct RemoteSpanPayload {
+    span: crate::backend::CoalescedSpan,
+    data: bytes::Bytes,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct RemoteSpanDecodeState<'a> {
+    owned: &'a mut [OwnedBlockSlot],
+    results: &'a mut [Option<Arc<DecodedTile>>],
+    fetch_err: &'a mut Option<IoError>,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

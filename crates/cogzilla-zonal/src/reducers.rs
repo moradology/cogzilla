@@ -58,7 +58,6 @@ impl Ord for OrderedF64 {
 ///   or `w_i = cov_i` when `area_weighted == false`.
 /// - `min`, `max`, `unique`, `majority`, `minority`: over valid pixels with `cov > 0`.
 /// - `valid_pixels`, `masked_pixels`, `valid_percent`: counts of pixels with `cov > 0`.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_weighted_band_stats(
     pixels: &[f32],
     cov: &[f64],
@@ -211,7 +210,6 @@ pub fn compute_weighted_f64_band_stats_with_params(
     compute_weighted_band_stats_inner(pixels, params)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_weighted_band_stats_with_geom(
     pixels: &[f32],
     cov: &[f64],
@@ -244,7 +242,6 @@ pub fn compute_weighted_band_stats_with_geom(
 
 /// Exact 64-bit `f64` variant of [`compute_weighted_band_stats_with_geom`] preserving full
 /// precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
-#[allow(clippy::too_many_arguments)]
 pub fn compute_weighted_f64_band_stats_with_geom(
     pixels: &[f64],
     cov: &[f64],

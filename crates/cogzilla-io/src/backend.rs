@@ -32,6 +32,18 @@ use crate::retry::{is_retryable_status, is_retryable_transport_error, retry_back
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::{DynamicCredsCache, S3Config, parse_s3_uri};
 
+/// Shared credential and OAuth token caches for S3, GCS, and Azure backends.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Default)]
+pub struct CloudAuthCaches {
+    /// Cached AWS STS / IMDS / SSO credentials.
+    pub dynamic_creds: Arc<DynamicCredsCache>,
+    /// Cached GCS OAuth2 access tokens.
+    pub gcs_token_cache: Arc<GcsTokenCache>,
+    /// Cached Azure OAuth2 access tokens.
+    pub azure_token_cache: Arc<AzureTokenCache>,
+}
+
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub enum CogSource {
@@ -222,23 +234,23 @@ impl CogSource {
             s3_cfg,
             metrics,
             limiter,
-            Arc::new(DynamicCredsCache::default()),
-            Arc::new(GcsTokenCache::default()),
-            Arc::new(AzureTokenCache::default()),
+            CloudAuthCaches::default(),
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn open_remote_with_caches(
         uri: &str,
         client: reqwest::Client,
         s3_cfg: Option<S3Config>,
         metrics: Arc<IoMetrics>,
         limiter: Arc<AimdLimiter>,
-        dynamic_creds: Arc<DynamicCredsCache>,
-        gcs_token_cache: Arc<GcsTokenCache>,
-        azure_token_cache: Arc<AzureTokenCache>,
+        caches: CloudAuthCaches,
     ) -> Result<Self, IoError> {
+        let CloudAuthCaches {
+            dynamic_creds,
+            gcs_token_cache,
+            azure_token_cache,
+        } = caches;
         if let Some((bucket, key)) = parse_s3_uri(uri) {
             let cfg = s3_cfg.unwrap_or_else(S3Config::from_env_full);
             Ok(Self::RemoteS3 {
@@ -347,15 +359,17 @@ impl CogSource {
                 let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
                 let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
                 let data = crate::s3::fetch_s3_object_capped(
-                    client,
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
                     bucket,
                     key,
-                    s3_cfg,
-                    Some(dynamic_creds),
                     Some(&range_hdr),
                     expected_len,
-                    Some(limiter),
-                    Some(metrics),
                 )
                 .await?;
                 Ok(RangeResponse {
@@ -433,14 +447,16 @@ impl CogSource {
                 limiter,
             } => {
                 let bytes = fetch_azure_range_with_cache(
-                    client,
+                    &crate::cloud::AzureRequestContext {
+                        client,
+                        cfg,
+                        token_cache,
+                        metrics,
+                        limiter,
+                    },
                     target,
-                    cfg,
-                    token_cache,
                     start,
                     end,
-                    metrics,
-                    limiter,
                 )
                 .await?;
                 Ok(RangeResponse {
@@ -519,15 +535,17 @@ impl CogSource {
             } => {
                 let range_hdr = format!("bytes=-{suffix_bytes}");
                 let res = crate::s3::fetch_s3_suffix_with_size(
-                    client,
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
                     bucket,
                     key,
-                    s3_cfg,
-                    Some(dynamic_creds),
                     &range_hdr,
                     suffix_bytes as usize,
-                    Some(limiter),
-                    Some(metrics),
                 )
                 .await;
                 match res {
@@ -629,15 +647,17 @@ impl CogSource {
                 limiter,
             } => {
                 let res = crate::s3::fetch_s3_suffix_with_size(
-                    client,
+                    &crate::s3::S3RequestContext {
+                        client,
+                        cfg: s3_cfg,
+                        dynamic_creds: Some(dynamic_creds),
+                        limiter: Some(limiter),
+                        metrics: Some(metrics),
+                    },
                     bucket,
                     key,
-                    s3_cfg,
-                    Some(dynamic_creds),
                     "bytes=0-0",
                     1,
-                    Some(limiter),
-                    Some(metrics),
                 )
                 .await;
                 match res {
