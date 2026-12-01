@@ -154,7 +154,7 @@ pub(super) fn handle_map_html(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let origin = cogzilla_tiler::deps::tms::normalize_http_origin(host);
+    let origin = crate::api::normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
     Ok(text_ok(build_map_html(&format!("{origin}/zarr/{}/tilejson.json{qs}", tms.id)), "text/html; charset=utf-8"))
 }

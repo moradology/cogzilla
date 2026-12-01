@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::{MosaicItem, SearchRecord, jsonb_key_order};
+use cogzilla_pgstac::{MosaicItem, SearchRecord, jsonb_key_order};
 
-pub use cogzilla_raster::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
+pub use cogzilla_tiler::deps::raster::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
 
 /// Python's `str()` of a JSON value, which is what `urlencode` writes into a link.
 pub fn py_str(v: &Value) -> String {
@@ -314,7 +314,7 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
 /// handling antimeridian-crossing bounds via `cogzilla-tms`.
 pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
     if let Ok(zu8) = u8::try_from(z)
-        && let Some(tms) = cogzilla_tms::lookup_tms("WebMercatorQuad")
+        && let Some(tms) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
         && let Some(m) = tms.matrix(zu8)
     {
         let (min_col, max_col, min_row, max_row) = tms.tile_limits_for_wgs84_bounds(m, bounds);
@@ -327,7 +327,7 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
         });
     }
     const EPS: f64 = 1e-11;
-    const MAX_LAT: f64 = cogzilla_proj::WEB_MERCATOR_MAX_LAT;
+    const MAX_LAT: f64 = cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT;
     let z_clamped = z.clamp(0, 30) as u32;
     let n = (1u64 << z_clamped) as f64;
     let last = (1u64 << z_clamped) - 1;
@@ -373,7 +373,7 @@ pub fn render_wmts_xml(
     layers: &[(String, String, (i64, i64))],
 ) -> String {
     const TMS: &str = "WebMercatorQuad";
-    let origin = cogzilla_tms::normalize_http_origin(host);
+    let origin = crate::api::normalize_http_origin(host);
     let this_url = if raw_query.is_empty() {
         format!("{origin}{base}/WMTSCapabilities.xml")
     } else {
@@ -388,7 +388,7 @@ pub fn render_wmts_xml(
         .iter()
         .map(|(name, _, _)| format!("{title}_{TMS}_{name}"))
         .collect();
-    let layer_specs: Vec<cogzilla_tms::WmtsLayerSpec<'_>> = layers
+    let layer_specs: Vec<cogzilla_tiler::deps::tms::WmtsLayerSpec<'_>> = layers
         .iter()
         .zip(&layer_ids)
         .map(|((_, qs, (minzoom, maxzoom)), id)| {
@@ -397,7 +397,7 @@ pub fn render_wmts_xml(
             } else {
                 format!("{origin}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}?{qs}")
             };
-            cogzilla_tms::WmtsLayerSpec {
+            cogzilla_tiler::deps::tms::WmtsLayerSpec {
                 title: id.as_str(),
                 identifier: id.as_str(),
                 style_id: id.as_str(),
@@ -412,7 +412,7 @@ pub fn render_wmts_xml(
         })
         .collect();
 
-    cogzilla_tms::build_wmts_capabilities_xml(&cogzilla_tms::WmtsCapabilitiesSpec {
+    cogzilla_tiler::deps::tms::build_wmts_capabilities_xml(&cogzilla_tiler::deps::tms::WmtsCapabilitiesSpec {
         service_title: "Web Map Tile Service by TiTiler",
         capabilities_url: &this_url,
         tile_base_url: &this_url,
@@ -430,8 +430,8 @@ pub fn build_collection_search(
     looks_like_datetime: impl Fn(&str) -> bool,
     cql2_text_to_json: impl Fn(&str) -> Result<Value, String>,
     cql2_json_to_json: impl Fn(&Value) -> Result<Value, String>,
-) -> Result<(Value, Value), crate::query_params::ParamError> {
-    use crate::query_params::{ParamError, query_value};
+) -> Result<(Value, Value), super::query_params::ParamError> {
+    use super::query_params::{ParamError, query_value};
     let mut search = serde_json::Map::new();
     search.insert("collections".into(), json!([id]));
     search.insert("filter-lang".into(), json!("cql2-json"));
@@ -502,8 +502,8 @@ pub fn build_collection_search(
 pub fn mosaic_extent(
     metadata: &Value,
     pairs: &[(String, String)],
-) -> Result<(i64, i64, [f64; 4]), crate::query_params::ParamError> {
-    use crate::query_params::{ParamError, py_number, py_whole, query_value};
+) -> Result<(i64, i64, [f64; 4]), super::query_params::ParamError> {
+    use super::query_params::{ParamError, py_number, py_whole, query_value};
     let zoom = |name: &'static str| -> Result<Option<i64>, ParamError> {
         match query_value(pairs, name) {
             None => Ok(None),
@@ -523,9 +523,9 @@ pub fn mosaic_extent(
         .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
         .unwrap_or([
             -180.0,
-            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            -cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT,
             180.0,
-            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT,
         ]);
     Ok((minzoom, maxzoom, bounds))
 }

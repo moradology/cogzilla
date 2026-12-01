@@ -3,12 +3,12 @@
 
 use serde_json::{Value, json};
 
-use crate::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
-use crate::search_meta::{
+use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
+use super::search_meta::{
     bounding_box, encoded_query, info_links, is_doc_negotiation_param, quote_plus, render_wmts_xml,
     search_json, unknown_asset_message,
 };
-use crate::{MosaicItem, PgStac, PgStacError, SearchRecord};
+use cogzilla_pgstac::{MosaicItem, PgStac, PgStacError, SearchRecord};
 
 /// Validate and parse WMTS parameters and assemble the layer list, then render XML.
 #[allow(clippy::too_many_arguments)]
@@ -35,7 +35,7 @@ pub fn build_wmts_xml(
     let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
     let media_type = match tile_format {
         "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "npy" | "tif" | "tiff" => {
-            cogzilla_tms::wmts_media_type(tile_format)
+            cogzilla_tiler::deps::tms::wmts_media_type(tile_format)
         }
         "jp2" => {
             return Err(ParamError::BadRequest(format!(
@@ -207,9 +207,9 @@ pub fn build_tilejson_doc(
         Some(f) if !f.is_empty() => format!(".{f}"),
         _ => String::new(),
     };
-    let origin = cogzilla_tms::normalize_http_origin(host);
+    let origin = crate::api::normalize_http_origin(host);
     let tiles = format!("{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
-    let mut out = cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
+    let mut out = cogzilla_tiler::deps::tms::build_tilejson_3(&cogzilla_tiler::deps::tms::TileJsonSpec {
         name: None,
         version: "1.0.0",
         tiles: vec![tiles],
@@ -315,8 +315,8 @@ pub async fn register_temporal_window_search(
 pub struct ValidatedMosaicRaw {
     pub assets: Vec<(String, Option<Vec<u16>>, Option<String>)>,
     pub asset_as_band: bool,
-    pub limits: crate::SearchLimits,
-    pub lookup: crate::Lookup,
+    pub limits: cogzilla_pgstac::SearchLimits,
+    pub lookup: cogzilla_pgstac::Lookup,
 }
 
 /// Validate the pure query-parameter portion of `check_mosaic_query`.
@@ -340,11 +340,11 @@ pub fn validate_mosaic_query_raw(
     {
         return Err(ParamError::BadRequest("Could not parse the colormap value.".into()));
     }
-    if let Some(err) = crate::query_params::validate_colormap_name(pairs, is_valid_colormap) {
+    if let Some(err) = super::query_params::validate_colormap_name(pairs, is_valid_colormap) {
         return Err(err);
     }
     if let Some(e) = first_non_own_error {
-        return Err(crate::query_params::classify_parse_error(e));
+        return Err(super::query_params::classify_parse_error(e));
     }
     if has_percentile_rescale {
         return Err(ParamError::BadRequest(
@@ -356,7 +356,7 @@ pub fn validate_mosaic_query_raw(
             return Err(ParamError::invalid("query", flag, "Input should be a valid boolean"));
         }
     }
-    let assets = crate::query_params::parse_assets_raw(pairs)?;
+    let assets = super::query_params::parse_assets_raw(pairs)?;
     if assets.is_empty() {
         return Err(ParamError::Missing("assets"));
     }
@@ -382,8 +382,8 @@ pub fn validate_mosaic_query_raw(
     Ok(ValidatedMosaicRaw {
         assets,
         asset_as_band,
-        limits: crate::query_params::parse_limits(pairs)?,
-        lookup: crate::query_params::parse_lookup(pairs)?,
+        limits: super::query_params::parse_limits(pairs)?,
+        lookup: super::query_params::parse_lookup(pairs)?,
     })
 }
 
@@ -394,10 +394,10 @@ pub async fn query_temporal_window_items(
     pg: &PgStac,
     windows: &[(String, bool)],
     geometry: &Value,
-    base_limits: crate::SearchLimits,
+    base_limits: cogzilla_pgstac::SearchLimits,
     asset_names: &[String],
-    grid: Option<crate::SampleGrid>,
-    lookup: crate::Lookup,
+    grid: Option<cogzilla_pgstac::SampleGrid>,
+    lookup: cogzilla_pgstac::Lookup,
     is_intersection: bool,
     referenced_epochs: &[usize],
 ) -> Result<Option<Vec<std::sync::Arc<Vec<MosaicItem>>>>, PgStacError> {
@@ -445,12 +445,12 @@ pub fn extract_window_scenes(
             let mut scenes = Vec::with_capacity(items.len().min(max_scenes));
             for item in items.iter().take(max_scenes) {
                 match resolve_asset_hrefs(item, asset_names.iter().map(String::as_str)) {
-                    Ok(hrefs) => scenes.push((crate::search_meta::item_name(item), hrefs)),
+                    Ok(hrefs) => scenes.push((super::search_meta::item_name(item), hrefs)),
                     Err(e @ ParamError::Forbidden(_)) => return Err(e),
                     Err(_) if strict_assets => {
                         return Err(ParamError::BadRequest(format!(
                             "missing requested asset on item '{}'",
-                            crate::search_meta::item_name(item)
+                            super::search_meta::item_name(item)
                         )));
                     }
                     Err(_) => continue,
@@ -506,32 +506,32 @@ pub fn validate_item_path_errors(
     let of_path = match rest {
         ["tiles", tms, zs, xs, ys] => unknown_tms(tms).or_else(|| match parse_y_ext(ys) {
             None => Some(ParamError::invalid("path", "y", "Input should be a valid integer")),
-            Some((y, ext)) => crate::query_params::parse_zxy_raw(zs, xs, y)
+            Some((y, ext)) => super::query_params::parse_zxy_raw(zs, xs, y)
                 .err()
-                .or_else(|| crate::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))),
+                .or_else(|| super::query_params::validate_format_ext(ext.filter(|_| ys.contains('.')))),
         }),
         ["tiles", tms] | [tms, "tilejson.json" | "map.html"] => unknown_tms(tms),
-        ["point", at] => crate::query_params::parse_point_coords(&decode_seg(at)).err(),
-        ["bbox", _, dims] => match crate::query_params::parse_path_size(dims, pairs) {
+        ["point", at] => super::query_params::parse_point_coords(&decode_seg(at)).err(),
+        ["bbox", _, dims] => match super::query_params::parse_path_size(dims, pairs) {
             Err(e @ ParamError::Invalid { .. }) => Some(e),
-            _ => crate::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
+            _ => super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
         },
-        ["preview", dims] => crate::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
-        [one] if one.starts_with("preview.") => crate::query_params::validate_format_ext(one.strip_prefix("preview.")),
+        ["preview", dims] => super::query_params::validate_format_ext(dims.split_once('.').map(|(_, ext)| ext)),
+        [one] if one.starts_with("preview.") => super::query_params::validate_format_ext(one.strip_prefix("preview.")),
         _ => None,
     };
     of_path.or_else(|| {
         pq_errors.iter().find_map(|e| {
-            let parsed = crate::query_params::SharedParseError::parse(e);
+            let parsed = super::query_params::SharedParseError::parse(e);
             let name = parsed
                 .parameter()
-                .filter(|name| crate::item_meta::item_route_reads(is_post, rest, name))?;
+                .filter(|name| super::item_meta::item_route_reads(is_post, rest, name))?;
             if matches!(name, "max_size" | "width" | "height") {
                 let unread = pairs
                     .iter()
                     .rev()
                     .find(|(k, _)| k == name)
-                    .is_some_and(|(_, v)| !crate::query_params::py_whole(v));
+                    .is_some_and(|(_, v)| !super::query_params::py_whole(v));
                 let static_name = match name {
                     "max_size" => "max_size",
                     "width" => "width",
@@ -542,4 +542,59 @@ pub fn validate_item_path_errors(
             parsed.is_invalid_value().then(|| parsed.into_param_error(e))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn remote_pgstac_item_rejects_local_file_asset_href() {
+        let remote_evil = MosaicItem {
+            id: "evil".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([(
+                "visual".into(),
+                serde_json::json!({ "href": "file:///data/private.tif" }),
+            )]),
+            self_href: Some("https://stac.example/collections/c/items/evil".into()),
+        };
+        let err = resolve_asset_hrefs(&remote_evil, ["visual"]).unwrap_err();
+        assert!(matches!(err, ParamError::Forbidden(_)), "{err:?}");
+
+        // Local/no-self item referencing a local file continues to work.
+        let local_item = MosaicItem {
+            id: "local".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([(
+                "visual".into(),
+                serde_json::json!({ "href": "file:///data/local.tif" }),
+            )]),
+            self_href: None,
+        };
+        assert_eq!(
+            resolve_asset_hrefs(&local_item, ["visual"]).unwrap(),
+            vec!["file:///data/local.tif"]
+        );
+
+        // Remote item referencing a remote asset succeeds.
+        let remote_ok = MosaicItem {
+            id: "ok".into(),
+            collection: None,
+            bbox: None,
+            assets: BTreeMap::from([(
+                "visual".into(),
+                serde_json::json!({ "href": "https://cdn.example/ok.tif" }),
+            )]),
+            self_href: Some("https://stac.example/collections/c/items/ok".into()),
+        };
+        assert_eq!(
+            resolve_asset_hrefs(&remote_ok, ["visual"]).unwrap(),
+            vec!["https://cdn.example/ok.tif"]
+        );
+    }
 }

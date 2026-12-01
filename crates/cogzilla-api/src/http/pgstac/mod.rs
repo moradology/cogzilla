@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_pgstac::query_params::{ParamError, query_value};
-use cogzilla_pgstac::search_meta::{bbox_polygon, item_name};
+use crate::pgstac_http::query_params::{ParamError, query_value};
+use crate::pgstac_http::search_meta::{bbox_polygon, item_name};
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile, python_float};
@@ -22,14 +22,14 @@ use cogzilla_tiler::deps::kernel::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 #[cfg(test)]
-use cogzilla_pgstac::item_meta::{
+use crate::pgstac_http::item_meta::{
     ProjGrid, item_proj_grid, item_render_json, item_renders, item_route_needs_assets,
     readable_assets, urlencode_doseq,
 };
 #[cfg(test)]
-use cogzilla_pgstac::query_params::{error_parameter, own_error, own_size_error};
+use crate::pgstac_http::query_params::{error_parameter, own_error, own_size_error};
 #[cfg(test)]
-use cogzilla_pgstac::search_meta::{layer_queries, tile_limits};
+use crate::pgstac_http::search_meta::{layer_queries, tile_limits};
 #[cfg(test)]
 use cogzilla_tiler::pgstac_ops::{AssetSpec, MosaicColormap, PartSize, as_geotiff, point_expression};
 #[cfg(test)]
@@ -60,7 +60,7 @@ pub(super) use self::items::{
 pub(super) use self::point::point_asset_math_reads;
 pub(super) use self::routes::{handle, openapi_paths};
 pub(super) use self::validation::{plain_numbers, query_pairs};
-pub(super) use cogzilla_pgstac::item_meta::{asset_math_asked, item_preview_route};
+pub(super) use crate::pgstac_http::item_meta::{asset_math_asked, item_preview_route};
 
 const MAX_SCENES_PER_TILE: usize = 256;
 const MAX_SCENES_PER_POINT: usize = 16;
@@ -132,7 +132,6 @@ fn param_error(err: ParamError) -> Resp {
         ParamError::Forbidden(msg) => detail(StatusCode::FORBIDDEN, msg),
         ParamError::NotFound => detail(StatusCode::NOT_FOUND, "Not Found"),
         ParamError::NotFoundMsg(msg) => detail(StatusCode::NOT_FOUND, msg),
-        other => detail(StatusCode::BAD_REQUEST, other.to_string()),
     }
 }
 

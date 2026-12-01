@@ -2,7 +2,7 @@
 use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
 use cogzilla_pgstac::PgStac;
-use cogzilla_pgstac::query_params::query_value;
+use crate::pgstac_http::query_params::query_value;
 use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::RenderStyle;

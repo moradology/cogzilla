@@ -19,17 +19,6 @@ pub fn normalize_http_origin(host: &str) -> String {
     }
 }
 
-/// Normalize a host or base URL and append `forwarded_prefix` when not already present.
-pub fn normalize_http_origin_with_prefix(host: &str, forwarded_prefix: &str) -> String {
-    let origin = normalize_http_origin(host);
-    let prefix = forwarded_prefix.trim_end_matches('/');
-    if !prefix.is_empty() && !origin.ends_with(prefix) {
-        format!("{origin}{prefix}")
-    } else {
-        origin
-    }
-}
-
 /// Canonical MIME media type for WMTS `<Format>` and `<ResourceURL format="...">`.
 pub fn wmts_media_type(tile_format: &str) -> &'static str {
     match tile_format.to_ascii_lowercase().as_str() {
@@ -315,14 +304,6 @@ mod tests {
     fn origin_normalization() {
         assert_eq!(normalize_http_origin("localhost:8080/"), "http://localhost:8080");
         assert_eq!(normalize_http_origin("https://example.com/"), "https://example.com");
-        assert_eq!(
-            normalize_http_origin_with_prefix("http://example.com", "/tiles"),
-            "http://example.com/tiles"
-        );
-        assert_eq!(
-            normalize_http_origin_with_prefix("http://example.com/tiles/", "/tiles"),
-            "http://example.com/tiles"
-        );
     }
 
     #[test]

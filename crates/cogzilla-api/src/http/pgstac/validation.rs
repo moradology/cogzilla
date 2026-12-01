@@ -1,7 +1,7 @@
 use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
-use cogzilla_pgstac::query_params::{own_error, parse_point_coords, query_value};
+use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
 use crate::http::Resp;
@@ -9,8 +9,8 @@ use crate::http::parsing::percent_decode;
 use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, invalid_param, param_error};
 use crate::http::query::{ParsedQuery, RescaleSpec};
 use hyper::StatusCode;
-use cogzilla_pgstac::mosaic_meta::validate_mosaic_query_raw;
-use cogzilla_pgstac::query_params::{
+use crate::pgstac_http::mosaic_meta::validate_mosaic_query_raw;
+use crate::pgstac_http::query_params::{
     check_expression_names, classify_parse_error, parse_zxy_raw, validate_format_ext,
     validate_render_query, validate_tileset_format,
 };
@@ -23,11 +23,11 @@ pub(in crate::http) fn query_pairs(raw_query: &str) -> Vec<(String, String)> {
 }
 
 pub(in crate::http) fn plain_numbers(raw_query: &str) -> String {
-    cogzilla_pgstac::query_params::plain_numbers(raw_query, |k| crate::http::query_key(k).into_owned(), percent_decode)
+    crate::pgstac_http::query_params::plain_numbers(raw_query, |k| crate::http::query_key(k).into_owned(), percent_decode)
 }
 
 pub(super) fn tile_bounds_error(pairs: &[(String, String)]) -> Option<Resp> {
-    cogzilla_pgstac::query_params::tile_bounds_error(pairs).map(param_error)
+    crate::pgstac_http::query_params::tile_bounds_error(pairs).map(param_error)
 }
 
 pub(super) fn point_query_error(pairs: &[(String, String)]) -> Option<Resp> {
@@ -47,11 +47,11 @@ pub(super) fn render_query_error(pairs: &[(String, String)]) -> Option<Resp> {
 }
 
 pub(super) fn parse_limits(pairs: &[(String, String)]) -> Result<SearchLimits, Resp> {
-    cogzilla_pgstac::query_params::parse_limits(pairs).map_err(param_error)
+    crate::pgstac_http::query_params::parse_limits(pairs).map_err(param_error)
 }
 
 pub(super) fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, Resp> {
-    cogzilla_pgstac::query_params::parse_lookup(pairs).map_err(param_error)
+    crate::pgstac_http::query_params::parse_lookup(pairs).map_err(param_error)
 }
 
 pub(super) fn tile_grid(scale: Option<u32>, pq: &ParsedQuery) -> Option<SampleGrid> {
@@ -61,8 +61,8 @@ pub(super) fn tile_grid(scale: Option<u32>, pq: &ParsedQuery) -> Option<SampleGr
 
 pub(super) fn part_grid(size: PartSize, bbox: [f64; 4]) -> Option<SampleGrid> {
     match size {
-        PartSize::Exact(w, h) => cogzilla_pgstac::query_params::sample_grid_for_part(Some((w, h)), None, None, None, bbox),
-        PartSize::Query { max_size, width, height } => cogzilla_pgstac::query_params::sample_grid_for_part(None, width, height, max_size, bbox),
+        PartSize::Exact(w, h) => crate::pgstac_http::query_params::sample_grid_for_part(Some((w, h)), None, None, None, bbox),
+        PartSize::Query { max_size, width, height } => crate::pgstac_http::query_params::sample_grid_for_part(None, width, height, max_size, bbox),
     }
 }
 
@@ -88,7 +88,7 @@ pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
 }
 
 pub(super) fn parse_assets(pairs: &[(String, String)]) -> Result<Vec<AssetSpec>, Resp> {
-    cogzilla_pgstac::query_params::parse_assets_raw(pairs)
+    crate::pgstac_http::query_params::parse_assets_raw(pairs)
         .map(|items| items.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect())
         .map_err(param_error)
 }
@@ -185,14 +185,14 @@ pub(super) fn point_coords(seg: &str) -> Result<(f64, f64), Resp> {
 }
 
 pub(super) fn path_size<'a>(dims: &'a str, pairs: &[(String, String)]) -> Result<(PartSize, Option<&'a str>), Resp> {
-    let ((max_size, width, height, exact), ext) = cogzilla_pgstac::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
+    let ((max_size, width, height, exact), ext) = crate::pgstac_http::query_params::parse_path_size(dims, pairs).map_err(param_error)?;
     Ok((if exact { PartSize::Exact(width.unwrap_or(0), height.unwrap_or(0)) } else { PartSize::Query { max_size, width, height } }, ext))
 }
 
 pub(super) fn format_error(ext: Option<&str>) -> Option<Resp> { validate_format_ext(ext).map(param_error) }
 
 pub(super) fn part_size_from_query(pairs: &[(String, String)]) -> Result<PartSize, Resp> {
-    let (max_size, width, height) = cogzilla_pgstac::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
+    let (max_size, width, height) = crate::pgstac_http::query_params::parse_part_size_from_query(pairs).map_err(param_error)?;
     Ok(PartSize::Query { max_size, width, height })
 }
 

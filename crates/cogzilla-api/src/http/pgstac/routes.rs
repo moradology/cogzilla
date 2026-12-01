@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{PgStac, SearchRecord};
-use cogzilla_pgstac::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods, openapi_paths_json};
-use cogzilla_pgstac::query_params::{is_known_format, py_whole, query_value};
-use cogzilla_pgstac::search_meta::{bbox_polygon, layer_queries};
+use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods, openapi_paths_json};
+use crate::pgstac_http::query_params::{is_known_format, py_whole, query_value};
+use crate::pgstac_http::search_meta::{bbox_polygon, layer_queries};
 use cogzilla_tiler::deps::proj::mercator_to_lonlat_deg;
 use cogzilla_tiler::pgstac_ops::{PartSize, posted_geojson_3857_to_4326};
 use crate::http::Resp;
@@ -22,7 +22,7 @@ use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
-use cogzilla_pgstac::mosaic_meta::{build_info_doc, validate_item_path_errors};
+use crate::pgstac_http::mosaic_meta::{build_info_doc, validate_item_path_errors};
 
 pub(in crate::http) fn openapi_paths() -> Value {
     openapi_paths_json()
