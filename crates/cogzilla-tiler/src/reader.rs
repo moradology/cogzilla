@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
 use cogzilla_kernel::OutputFormat;
-use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
-use cogzilla_raster::SampleType;
+use cogzilla_tiff::geotiff::{
+    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+    try_write_geotiff_affine_with_options,
+};
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::buffer::RasterBuffer;
+use crate::buffer::{BandBuffer, RasterBuffer, RasterPlanes, RasterStorage};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::plan::{
@@ -159,12 +161,319 @@ pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     })
 }
 
+fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, TilerError> {
+    match planes {
+        RasterPlanes::Bool(_) | RasterPlanes::U8(_) => Ok(GeoTiffSample::U8),
+        RasterPlanes::I8(_) => Ok(GeoTiffSample::I8),
+        RasterPlanes::U16(_) => Ok(GeoTiffSample::U16),
+        RasterPlanes::I16(_) => Ok(GeoTiffSample::I16),
+        RasterPlanes::U32(_) => Ok(GeoTiffSample::U32),
+        RasterPlanes::I32(_) => Ok(GeoTiffSample::I32),
+        RasterPlanes::U64(_) => Ok(GeoTiffSample::U64),
+        RasterPlanes::I64(_) => Ok(GeoTiffSample::I64),
+        RasterPlanes::F32(_) => Ok(GeoTiffSample::F32),
+        RasterPlanes::F64(_) => Ok(GeoTiffSample::F64),
+        RasterPlanes::F16(_)
+        | RasterPlanes::ComplexF32(_)
+        | RasterPlanes::ComplexF64(_) => Err(TilerError::BadRequest(format!(
+            "cannot encode GeoTIFF: unsupported sample type {:?}",
+            planes.sample_type()
+        ))),
+    }
+}
+
+fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, count: usize) {
+    match planes {
+        RasterPlanes::Bool(v) => {
+            for &b in v.iter().take(count) {
+                out.extend_from_slice(&[u8::from(b != 0)]);
+            }
+        }
+        RasterPlanes::U8(v) => out.extend_from_slice(&v[..count.min(v.len())]),
+        RasterPlanes::I8(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::U16(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::I16(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::U32(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::I32(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::U64(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::I64(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::F32(s) => {
+            for &x in s.as_slice().iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::F64(v) => {
+            for &x in v.iter().take(count) {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        RasterPlanes::F16(_)
+        | RasterPlanes::ComplexF32(_)
+        | RasterPlanes::ComplexF64(_) => {}
+    }
+}
+
+fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
+    match sample {
+        GeoTiffSample::U8 => {
+            for &a in alpha {
+                out.extend_from_slice(&[if a != 0 { 255u8 } else { 0u8 }]);
+            }
+        }
+        GeoTiffSample::I8 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 127i8 } else { 0i8 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U16 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u16 } else { 0u16 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I16 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i16 } else { 0i16 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u32 } else { 0u32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i32 } else { 0i32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::U64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255u64 } else { 0u64 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::I64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255i64 } else { 0i64 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::F32 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255.0f32 } else { 0.0f32 }).to_le_bytes());
+            }
+        }
+        GeoTiffSample::F64 => {
+            for &a in alpha {
+                out.extend_from_slice(&(if a != 0 { 255.0f64 } else { 0.0f64 }).to_le_bytes());
+            }
+        }
+    }
+}
+
+fn encode_geotiff_from_buffer(
+    buf: &RasterBuffer,
+    opts: GeoTiffWriteOptions,
+    return_mask: bool,
+) -> Result<EncodedOutput, TilerError> {
+    let w = buf.width();
+    let h = buf.height();
+    let n = buf.pixels();
+    let bands = buf.bands();
+    if w == 0 || h == 0 || bands == 0 {
+        return Err(TilerError::BadRequest(format!(
+            "cannot encode empty GeoTIFF ({bands}x{h}x{w})"
+        )));
+    }
+    let epsg = geobox_geotiff_epsg(&buf.geobox)?;
+    let t = buf.geobox.affine;
+    let affine = [t.a, t.b, t.c, t.d, t.e, t.f];
+    let nodata_str = buf
+        .band_meta
+        .first()
+        .and_then(|m| m.nodata)
+        .map(|nd| if nd.is_nan() { "nan".to_string() } else { nd.to_string() });
+
+    let data_bands = u16::try_from(bands)
+        .map_err(|_| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
+    let total_bands = data_bands
+        .checked_add(u16::from(return_mask))
+        .ok_or_else(|| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
+
+    let build_spec = |sample: GeoTiffSample| -> (GeoTiffPhotometric, Vec<u16>) {
+        let is_rgb = data_bands == 3 && sample == GeoTiffSample::U8;
+        let photometric = if is_rgb {
+            GeoTiffPhotometric::Rgb
+        } else {
+            GeoTiffPhotometric::MinIsBlack
+        };
+        let first_extra = if is_rgb { 3 } else { 1 };
+        let extra = (first_extra..total_bands)
+            .map(|b| if return_mask && b + 1 == total_bands { 2 } else { 0 })
+            .collect();
+        (photometric, extra)
+    };
+
+    let bytes = match &buf.storage {
+        RasterStorage::ContiguousChw { bands: c, data } => {
+            let expected = c
+                .checked_mul(n)
+                .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
+            if data.len() < expected {
+                return Err(TilerError::BadRequest(format!(
+                    "contiguous raster buffer truncated: expected {expected} samples, got {}",
+                    data.len()
+                )));
+            }
+            let sample = raster_planes_geotiff_sample(data)?;
+            let (photometric, extra) = build_spec(sample);
+            let spec = GeoTiffSpec {
+                width: w as u32,
+                height: h as u32,
+                bands: total_bands,
+                sample,
+                sample_format_tag: true,
+                layout: GeoTiffLayout::Planar,
+                photometric,
+                extra_samples: &extra,
+                nodata: nodata_str.as_deref(),
+                bbox: buf.geobox.bounds(),
+                epsg,
+            };
+            try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+                write_raster_planes_le(out, data, expected);
+                if return_mask {
+                    let alpha = buf.mask.to_alpha_vec(n);
+                    write_mask_plane_le(out, &alpha, sample);
+                }
+            })
+            .map_err(|e| TilerError::BadRequest(e.to_string()))?
+        }
+        RasterStorage::Heterogeneous(band_bufs) => {
+            let uniform_sample: Option<GeoTiffSample> = band_bufs
+                .iter()
+                .map(|b| match b {
+                    BandBuffer::Scalar(p) => raster_planes_geotiff_sample(p).ok(),
+                    BandBuffer::ComplexF32 { .. } | BandBuffer::ComplexF64 { .. } => None,
+                })
+                .try_fold(None, |acc, cur| {
+                    let s = cur?;
+                    match acc {
+                        None => Some(Some(s)),
+                        Some(prev) if prev == s => Some(Some(prev)),
+                        Some(_) => None,
+                    }
+                })
+                .flatten();
+
+            if let Some(sample) = uniform_sample {
+                let (photometric, extra) = build_spec(sample);
+                let spec = GeoTiffSpec {
+                    width: w as u32,
+                    height: h as u32,
+                    bands: total_bands,
+                    sample,
+                    sample_format_tag: true,
+                    layout: GeoTiffLayout::Planar,
+                    photometric,
+                    extra_samples: &extra,
+                    nodata: nodata_str.as_deref(),
+                    bbox: buf.geobox.bounds(),
+                    epsg,
+                };
+                try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+                    for b in band_bufs {
+                        if let BandBuffer::Scalar(p) = b {
+                            write_raster_planes_le(out, p, n);
+                        }
+                    }
+                    if return_mask {
+                        let alpha = buf.mask.to_alpha_vec(n);
+                        write_mask_plane_le(out, &alpha, sample);
+                    }
+                })
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?
+            } else {
+                let sample = GeoTiffSample::F32;
+                let (photometric, extra) = build_spec(sample);
+                let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
+                for b in 0..bands {
+                    let p = buf
+                        .band_to_f32(b)
+                        .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+                    planes.push(p);
+                }
+                let spec = GeoTiffSpec {
+                    width: w as u32,
+                    height: h as u32,
+                    bands: total_bands,
+                    sample,
+                    sample_format_tag: true,
+                    layout: GeoTiffLayout::Planar,
+                    photometric,
+                    extra_samples: &extra,
+                    nodata: nodata_str.as_deref(),
+                    bbox: buf.geobox.bounds(),
+                    epsg,
+                };
+                try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+                    for p in &planes {
+                        for &v in p.iter().take(n) {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    if return_mask {
+                        let alpha = buf.mask.to_alpha_vec(n);
+                        write_mask_plane_le(out, &alpha, sample);
+                    }
+                })
+                .map_err(|e| TilerError::BadRequest(e.to_string()))?
+            }
+        }
+    };
+
+    Ok(EncodedOutput {
+        bytes,
+        content_type: "image/tiff; application=geotiff",
+        path: RenderPath::Generic,
+    })
+}
+
 /// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.
 /// Always reports [`RenderPath::Generic`].
 pub fn encode_raster_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
+    if let TilerOutputFormat::GeoTiff(opts) = &plan.format {
+        return encode_geotiff_from_buffer(buf, *opts, plan.return_mask);
+    }
+
     let w = buf.width();
     let h = buf.height();
     let n = buf.pixels();
@@ -180,37 +489,7 @@ pub fn encode_raster_buffer(
     let alpha = buf.mask.to_alpha_vec(n);
 
     match &plan.format {
-        TilerOutputFormat::GeoTiff(opts) => {
-            let epsg = geobox_geotiff_epsg(&buf.geobox)?;
-            let nodata = buf.band_meta.first().and_then(|m| m.nodata);
-            let mut raw_f32 = Vec::with_capacity(c * n * 4);
-            for p in &plane_refs {
-                for &v in *p {
-                    raw_f32.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            let alpha_f32: Vec<f32> = alpha.iter().map(|&a| if a != 0 { 255.0 } else { 0.0 }).collect();
-            let bytes = write_geotiff_typed_f32_chw_with_options(
-                &raw_f32,
-                SampleType::Float32,
-                plan.return_mask.then_some(alpha_f32.as_slice()),
-                nodata,
-                |v| v,
-                cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                    width: w as u32,
-                    height: h as u32,
-                    bbox: buf.geobox.bounds(),
-                    epsg,
-                    return_mask: plan.return_mask,
-                    options: *opts,
-                },
-            );
-            Ok(EncodedOutput {
-                bytes,
-                content_type: "image/tiff; application=geotiff",
-                path: RenderPath::Generic,
-            })
-        }
+        TilerOutputFormat::GeoTiff(_) => unreachable!("handled above"),
         TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
             bytes: encode_npy_f32_planes(&plane_refs, w, h),
             content_type: raster_content_type(OutputFormat::Npy),
@@ -418,6 +697,8 @@ mod tests {
     use cogzilla_kernel::{ColormapName, ResampleMode};
     use cogzilla_proj::CrsModel;
 
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
     use crate::buffer::{BandMeta, RasterMask, RasterPlanes, RasterStorage};
     use crate::cog::TilerContext;
     use crate::cog_reader::CogReader;
@@ -599,6 +880,116 @@ mod tests {
         assert!(
             matches!(encode_err, Err(TilerError::NotImplemented(_))),
             "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
+        );
+    }
+
+    #[test]
+    fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+        use cogzilla_tiff::{Compression, Predictor};
+
+        let geobox = GeoBox::from_bbox([-123.0, 37.0, -122.0, 38.0], CrsModel::Geographic, 3, 2)
+            .unwrap();
+        let plan = RenderPlan::new(
+            RenderStyle::MultiBand {
+                bands_1based: vec![1],
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions {
+                compression: Compression::Deflate,
+                predictor: Some(Predictor::HorizontalInt),
+                tile_size: Some(16),
+                overviews: false,
+                ..GeoTiffWriteOptions::default()
+            }),
+        );
+
+        let check_dtype = |planes: RasterPlanes, expected_type: SampleType| {
+            let buf = RasterBuffer {
+                geobox: geobox.clone(),
+                storage: RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: planes,
+                },
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default()],
+            };
+            let out = encode_raster_buffer(&buf, &plan).unwrap();
+            let parsed = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
+            assert_eq!(parsed.full_res().layout.sample_type, expected_type);
+        };
+
+        check_dtype(RasterPlanes::U16(vec![300; 6]), SampleType::Uint16);
+        check_dtype(RasterPlanes::U32(vec![16_777_217; 6]), SampleType::Uint32);
+        check_dtype(RasterPlanes::I32(vec![-16_777_217; 6]), SampleType::Int32);
+        check_dtype(
+            RasterPlanes::F64(vec![1.0 + 2.0f64.powi(-40); 6]),
+            SampleType::Float64,
+        );
+        check_dtype(RasterPlanes::U64(vec![1u64 << 50; 6]), SampleType::Uint64);
+        check_dtype(RasterPlanes::I64(vec![-(1i64 << 50); 6]), SampleType::Int64);
+
+        // Unsupported sample types must return an explicit BadRequest error.
+        for unsupported in [
+            RasterPlanes::F16(vec![half::f16::from_f32(1.0); 6]),
+            RasterPlanes::ComplexF32(vec![[1.0, 2.0]; 6]),
+            RasterPlanes::ComplexF64(vec![[1.0, 2.0]; 6]),
+        ] {
+            let sample_ty = unsupported.sample_type();
+            let buf = RasterBuffer {
+                geobox: geobox.clone(),
+                storage: RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: unsupported,
+                },
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default()],
+            };
+            let err = encode_raster_buffer(&buf, &plan);
+            assert!(
+                matches!(err, Err(TilerError::BadRequest(_))),
+                "expected BadRequest for unsupported {sample_ty:?}, got {err:?}"
+            );
+        }
+        let _ = SampleType::Float32;
+    }
+
+    #[test]
+    fn encode_raster_buffer_preserves_rotated_sheared_affine() {
+        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+        use cogzilla_tms::Affine2D;
+
+        let affine = Affine2D {
+            a: 2.0,
+            b: 0.5,
+            c: 10.0,
+            d: 0.25,
+            e: -3.0,
+            f: 20.0,
+        };
+        let geobox = GeoBox::new(CrsModel::Epsg3857, affine, 3, 2).unwrap();
+        let buf = RasterBuffer {
+            geobox,
+            storage: RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::U16(vec![10, 20, 30, 40, 50, 60]),
+            },
+            mask: RasterMask::AllValid,
+            band_meta: vec![BandMeta::default()],
+        };
+        let plan = RenderPlan::new(
+            RenderStyle::MultiBand {
+                bands_1based: vec![1],
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+        );
+        let out = encode_raster_buffer(&buf, &plan).unwrap();
+        let parsed = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
+        assert_eq!(parsed.geo_keys.projected_cs_type, Some(3857));
+        let p = parsed.full_res().pixel_to_crs;
+        assert_eq!(
+            (p.a, p.b, p.c, p.d, p.e, p.f),
+            (2.0, 0.5, 10.0, 0.25, -3.0, 20.0)
         );
     }
 }

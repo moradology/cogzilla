@@ -751,3 +751,80 @@ def test_from_numpy_fortran_and_strided_layouts(dtype):
     flipped = base[:, ::-1, ::-1]
     res_flip = cogzilla.RasterArray.from_numpy(flipped, gbox)
     assert np.array_equal(res_flip.data, flipped)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value", "expected_dtype"),
+    [
+        (np.uint16, 300, "uint16"),
+        (np.uint32, 16_777_217, "uint32"),
+        (np.int32, -16_777_217, "int32"),
+        (np.float64, 1.0 + 2.0**-40, "float64"),
+    ],
+)
+def test_to_cog_bytes_preserves_exact_dtype_and_values(dtype, value, expected_dtype):
+    """Regression test for #1148: to_cog_bytes() must preserve exact integer/float64 dtypes and values."""
+    rasterio = pytest.importorskip("rasterio")
+
+    gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 4.0, 4.0], crs="EPSG:4326", width=4, height=4)
+    src = np.full((1, 4, 4), value, dtype=dtype)
+    arr = cogzilla.RasterArray.from_numpy(src, gbox)
+    assert arr.dtype == expected_dtype
+
+    cog_bytes = arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)
+    with rasterio.io.MemoryFile(cog_bytes) as mem, mem.open() as ds:
+        assert ds.dtypes == (expected_dtype,)
+        read_back = ds.read()
+        assert read_back.dtype == np.dtype(expected_dtype)
+        assert np.array_equal(read_back, src)
+
+
+def test_rotated_sheared_geobox_to_cog_bytes_and_to_xarray():
+    """Regression test for #1149: rotated/sheared GeoBoxes must preserve affine in COG and xarray exports."""
+    rasterio = pytest.importorskip("rasterio")
+    xr = pytest.importorskip("xarray")
+
+    affine = (2.0, 0.5, 10.0, 0.25, -3.0, 20.0)
+    a, b, c0, d, e, f0 = affine
+    gbox = cogzilla.GeoBox("EPSG:3857", affine, 3, 2)
+    src = np.arange(1, 7, dtype=np.uint16).reshape(1, 2, 3)
+    arr = cogzilla.RasterArray.from_numpy(src, gbox)
+
+    # 1. to_cog_bytes() must emit exact 6-parameter affine via ModelTransformationTag
+    cog_bytes = arr.to_cog_bytes(compression="deflate", predictor=2, tile_size=16, overviews=False)
+    with rasterio.io.MemoryFile(cog_bytes) as mem, mem.open() as ds:
+        assert ds.crs.to_epsg() == 3857
+        assert tuple(ds.transform)[:6] == pytest.approx(affine, abs=1e-12)
+        assert ds.dtypes == ("uint16",)
+        assert np.array_equal(ds.read(), src)
+
+    # 2. to_xarray() must emit 2-D ("y", "x") pixel-center coordinates xc/yc for rotated/sheared grids
+    da = arr.to_xarray()
+    assert isinstance(da, xr.DataArray)
+    assert da.dims == ("band", "y", "x")
+    assert "xc" in da.coords and "yc" in da.coords
+    assert "x" not in da.coords and "y" not in da.coords
+    assert da.coords["xc"].dims == ("y", "x")
+    assert da.coords["yc"].dims == ("y", "x")
+    assert da.coords["xc"].shape == (2, 3)
+    assert da.coords["yc"].shape == (2, 3)
+    assert float(da.coords["xc"][0, 0]) == pytest.approx(11.25, abs=1e-12)
+    assert float(da.coords["yc"][0, 0]) == pytest.approx(18.625, abs=1e-12)
+    for r in range(2):
+        for c in range(3):
+            expected_x = a * (c + 0.5) + b * (r + 0.5) + c0
+            expected_y = d * (c + 0.5) + e * (r + 0.5) + f0
+            assert float(da.coords["xc"][r, c]) == pytest.approx(expected_x, abs=1e-12)
+            assert float(da.coords["yc"][r, c]) == pytest.approx(expected_y, abs=1e-12)
+    assert da.attrs["crs"] == "EPSG:3857"
+    assert tuple(da.attrs["transform"]) == pytest.approx(affine, abs=1e-12)
+
+    # 3. Axis-aligned grids must still emit 1-D x and y coordinates
+    axis_gbox = cogzilla.GeoBox.from_bbox([0.0, 0.0, 6.0, 4.0], crs="EPSG:3857", width=3, height=2)
+    axis_da = cogzilla.RasterArray.from_numpy(src, axis_gbox).to_xarray()
+    assert axis_da.dims == ("band", "y", "x")
+    assert "x" in axis_da.coords and "y" in axis_da.coords
+    assert axis_da.coords["x"].ndim == 1
+    assert axis_da.coords["y"].ndim == 1
+    assert np.allclose(axis_da.coords["x"].values, [1.0, 3.0, 5.0])
+    assert np.allclose(axis_da.coords["y"].values, [3.0, 1.0])
