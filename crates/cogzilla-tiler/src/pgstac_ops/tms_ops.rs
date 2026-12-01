@@ -536,7 +536,6 @@ pub fn resolve_part_bboxes(
 }
 
 /// Resolve `(bounds, epsg)` for an item `bbox` route's `Content-Bbox` / `Content-Crs` headers.
-#[allow(clippy::too_many_arguments)]
 pub fn resolve_item_bbox_placed(
     bbox: [f64; 4],
     coord_crs_raw: Option<&str>,

@@ -21,7 +21,7 @@ use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
 use super::encoding::{
     MosaicColormap, encode_picture, npy_array, paint_bands, png_of_16_bits, rescale_byte,
 };
-use super::warp_io::{resampled_planes, warp_nearest};
+use super::warp_io::{ResampledPlanesParams, WarpNearestParams, resampled_planes, warp_nearest};
 use super::warp_math::{
     AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, band_math, engine_gathers_too_little,
     fold_within_limits, in_raster_type, part_dims, resize_nearest, warped_resolution,
@@ -101,6 +101,18 @@ pub struct Look<'a> {
     pub mapped: bool,
 }
 
+/// Parameters for [`Window::read`].
+#[derive(Debug)]
+pub struct WindowReadParams<'a> {
+    pub href: &'a str,
+    pub bands_1based: &'a [u16],
+    pub resampling: ResampleMode,
+    pub reproject: ResampleMode,
+    pub max_values: usize,
+    pub pool: bool,
+    pub nodata: Option<f32>,
+}
+
 impl Window {
     pub fn dims(&self) -> (u32, u32) {
         match self {
@@ -124,18 +136,20 @@ impl Window {
     }
 
     /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
-    #[allow(clippy::too_many_arguments)]
     pub async fn read<S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,
-        href: &str,
-        bands_1based: &[u16],
-        resampling: ResampleMode,
-        reproject: ResampleMode,
-        max_values: usize,
-        pool: bool,
-        nodata: Option<f32>,
+        p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
+        let WindowReadParams {
+            href,
+            bands_1based,
+            resampling,
+            reproject,
+            max_values,
+            pool,
+            nodata,
+        } = *p;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
                 let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?;
@@ -156,7 +170,22 @@ impl Window {
                                 wanted.len()
                             )));
                         }
-                        let planes = match resampled_planes(tiler, &cog, [w, s, e, n], true, (side, side), &wanted, None, resample, request.unscale, nodata).await {
+                        let planes = match resampled_planes(
+                            tiler,
+                            &ResampledPlanesParams {
+                                cog: &cog,
+                                bounds: [w, s, e, n],
+                                mercator: true,
+                                size: (side, side),
+                                bands: &wanted,
+                                shape: None,
+                                resample,
+                                unscale: request.unscale,
+                                nodata,
+                            },
+                        )
+                        .await
+                        {
                             Ok(planes) => planes,
                             Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; side * side]; wanted.len()],
                             Err(e) => return Err(e),
@@ -178,8 +207,21 @@ impl Window {
                 }
                 let own = |span: f64| ((span / res).round() as u64).max(1);
                 let read = warp_nearest(
-                    tiler, &cog, &crs, [w, s, e, n], true, (side, side), (own(e - w), own(n - s)),
-                    WarpPath::Direct, request.unscale, pool, &wanted, true, nodata,
+                    tiler,
+                    &WarpNearestParams {
+                        cog: &cog,
+                        crs: &crs,
+                        bounds: [w, s, e, n],
+                        mercator: true,
+                        size: (side, side),
+                        native: (own(e - w), own(n - s)),
+                        path: WarpPath::Direct,
+                        unscale: request.unscale,
+                        pool,
+                        only: &wanted,
+                        every_pixel: true,
+                        nodata,
+                    },
                 )
                 .await?;
                 let mut planes = Vec::with_capacity(wanted.len());
@@ -214,7 +256,22 @@ impl Window {
         if resample == ResampleMode::Nearest || mercator || lines_or_points {
             let out = (width as usize, height as usize);
             let mut planes: Vec<Vec<f32>> = if resample != ResampleMode::Nearest {
-                match resampled_planes(tiler, &cog, bbox, mercator, out, &wanted, None, resample, unscale, nodata).await {
+                match resampled_planes(
+                    tiler,
+                    &ResampledPlanesParams {
+                        cog: &cog,
+                        bounds: bbox,
+                        mercator,
+                        size: out,
+                        bands: &wanted,
+                        shape: None,
+                        resample,
+                        unscale,
+                        nodata,
+                    },
+                )
+                .await
+                {
                     Ok(planes) => in_raster_type(planes, sample_type, unscale),
                     Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; out.0 * out.1]; wanted.len()],
                     Err(e) => return Err(e),
@@ -237,7 +294,25 @@ impl Window {
                         own.0, own.1
                     )));
                 }
-                let read = match warp_nearest(tiler, &cog, &crs, bbox, mercator, own, native, WarpPath::Direct, unscale, true, &[], true, nodata).await {
+                let read = match warp_nearest(
+                    tiler,
+                    &WarpNearestParams {
+                        cog: &cog,
+                        crs: &crs,
+                        bounds: bbox,
+                        mercator,
+                        size: own,
+                        native,
+                        path: WarpPath::Direct,
+                        unscale,
+                        pool: true,
+                        only: &[],
+                        every_pixel: true,
+                        nodata,
+                    },
+                )
+                .await
+                {
                     Ok(read) => read,
                     Err(TilerError::NotFound(_)) => vec![vec![f32::NAN; own.0 * own.1]; all],
                     Err(e) => return Err(e),
@@ -274,7 +349,21 @@ impl Window {
             return Ok((planes, sample_type));
         }
         let shape = mask.as_ref().map(|(mask, _)| mask.as_ref());
-        let planes = resampled_planes(tiler, &cog, bbox, false, (width as usize, height as usize), &wanted, shape, resample, unscale, nodata).await?;
+        let planes = resampled_planes(
+            tiler,
+            &ResampledPlanesParams {
+                cog: &cog,
+                bounds: bbox,
+                mercator: false,
+                size: (width as usize, height as usize),
+                bands: &wanted,
+                shape,
+                resample,
+                unscale,
+                nodata,
+            },
+        )
+        .await?;
         Ok((in_raster_type(planes, sample_type, unscale), sample_type))
     }
 }
@@ -292,7 +381,18 @@ impl PlanesTile {
         };
         let (planes, sample_type) = self
             .window
-            .read(tiler, href, wanted, self.resampling, self.reproject, MAX_PLANE_VALUES / self.assets.len().max(1), self.pool, self.nodata)
+            .read(
+                tiler,
+                &WindowReadParams {
+                    href,
+                    bands_1based: wanted,
+                    resampling: self.resampling,
+                    reproject: self.reproject,
+                    max_values: MAX_PLANE_VALUES / self.assets.len().max(1),
+                    pool: self.pool,
+                    nodata: self.nodata,
+                },
+            )
             .await?;
         let planes = match &spec.expression {
             Some(expression) => band_math(expression, &planes)?,

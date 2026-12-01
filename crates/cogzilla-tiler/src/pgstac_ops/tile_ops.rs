@@ -103,7 +103,6 @@ impl<
 }
 
 /// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).
-#[allow(clippy::too_many_arguments)]
 pub async fn render_web_mercator_mosaic_tile<
     S: crate::block_store::CogBlockStore,
     FParseFmt,

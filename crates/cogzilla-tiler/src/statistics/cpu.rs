@@ -6,23 +6,39 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
-use super::expr::{build_stats_separable_coords, compute_expression_statistics_cpu, stats_band_blocks};
+use super::expr::{
+    ExprStatsParams, build_stats_separable_coords, compute_expression_statistics_cpu,
+    stats_band_blocks,
+};
 use super::tiles::StatsTiles;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CpuStatsParams<'a> {
+    pub(super) cog: &'a OpenedCog,
+    pub(super) ifd_idx: usize,
+    pub(super) poly_mask: Option<&'a PolygonMask>,
+    pub(super) unscale: bool,
+    pub(super) nodata_override: Option<f32>,
+    pub(super) step: usize,
+    pub(super) sample_dims: Option<(usize, usize)>,
+    pub(super) opts: &'a StatsOptions,
+    pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
+}
+
 pub(super) fn compute_statistics_cpu(
-    cog: &OpenedCog,
-    ifd_idx: usize,
-    _crs: &cogzilla_proj::CrsModel,
-    poly_mask: Option<&PolygonMask>,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    step: usize,
-    sample_dims: Option<(usize, usize)>,
+    p: &CpuStatsParams<'_>,
     fetched: StatsTiles,
-    opts: &StatsOptions,
-    gpu: Option<&crate::gpu::GpuBackend>,
 ) -> serde_json::Value {
+    let CpuStatsParams {
+        cog,
+        ifd_idx,
+        poly_mask,
+        unscale,
+        nodata_override,
+        step,
+        sample_dims,
+        opts,
+        gpu,
+    } = *p;
     let ifd = &cog.index.ifds[ifd_idx];
     let count = ifd.samples_per_pixel as usize;
     let total_pixels = if let Some((ow, oh)) = sample_dims {
@@ -75,21 +91,23 @@ pub(super) fn compute_statistics_cpu(
         && !exprs.is_empty()
     {
         return compute_expression_statistics_cpu(
-            cog,
-            ifd_idx,
-            ifd,
-            poly_mask,
-            unscale,
-            nodata_override,
-            step,
-            &tile_xs,
-            &tile_ys,
-            total_pixels,
-            mask_total_pixels,
+            &ExprStatsParams {
+                cog,
+                ifd_idx,
+                ifd,
+                poly_mask,
+                unscale,
+                nodata_override,
+                step,
+                tile_xs: &tile_xs,
+                tile_ys: &tile_ys,
+                total_pixels,
+                mask_total_pixels,
+                opts,
+                exprs,
+                gpu,
+            },
             fetched,
-            opts,
-            exprs,
-            gpu,
         );
     }
 

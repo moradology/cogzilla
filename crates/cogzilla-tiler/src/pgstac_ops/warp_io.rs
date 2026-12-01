@@ -18,24 +18,43 @@ use super::warp_math::{
     row_source_positions, source_cell,
 };
 
+/// Parameters for [`warp_nearest`].
+#[derive(Debug)]
+pub struct WarpNearestParams<'a> {
+    pub cog: &'a Arc<OpenedCog>,
+    pub crs: &'a CrsModel,
+    pub bounds: [f64; 4],
+    pub mercator: bool,
+    pub size: (usize, usize),
+    pub native: (u64, u64),
+    pub path: WarpPath,
+    pub unscale: bool,
+    pub pool: bool,
+    pub only: &'a [u16],
+    pub every_pixel: bool,
+    pub nodata: Option<f32>,
+}
+
 /// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
 /// read the way GDAL's nearest-neighbour warp reads it.
-#[allow(clippy::too_many_arguments)]
 pub async fn warp_nearest<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    cog: &Arc<OpenedCog>,
-    crs: &CrsModel,
-    bounds: [f64; 4],
-    mercator: bool,
-    (width, height): (usize, usize),
-    native: (u64, u64),
-    path: WarpPath,
-    unscale: bool,
-    pool: bool,
-    only: &[u16],
-    every_pixel: bool,
-    nodata: Option<f32>,
+    p: &WarpNearestParams<'_>,
 ) -> Result<Vec<Vec<f32>>, TilerError> {
+    let WarpNearestParams {
+        cog,
+        crs,
+        bounds,
+        mercator,
+        size: (width, height),
+        native,
+        path,
+        unscale,
+        pool,
+        only,
+        every_pixel,
+        nodata,
+    } = *p;
     if let (Some(named), Some(ifd)) = (nodata, cog.index.ifds.first())
         && !nodata_fits(named, ifd.sample_type)
     {
@@ -200,20 +219,36 @@ pub async fn warp_nearest<S: CogBlockStore>(
     Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
 }
 
+/// Parameters for [`resampled_planes`].
+#[derive(Debug)]
+pub struct ResampledPlanesParams<'a> {
+    pub cog: &'a Arc<OpenedCog>,
+    pub bounds: [f64; 4],
+    pub mercator: bool,
+    pub size: (usize, usize),
+    pub bands: &'a [u16],
+    pub shape: Option<&'a PolygonMask>,
+    pub resample: ResampleMode,
+    pub unscale: bool,
+    pub nodata: Option<f32>,
+}
+
 /// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.
-#[allow(clippy::too_many_arguments)]
 pub async fn resampled_planes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
-    cog: &Arc<OpenedCog>,
-    bounds: [f64; 4],
-    mercator: bool,
-    (width, height): (usize, usize),
-    bands: &[u16],
-    shape: Option<&PolygonMask>,
-    resample: ResampleMode,
-    unscale: bool,
-    nodata: Option<f32>,
+    p: &ResampledPlanesParams<'_>,
 ) -> Result<Vec<Vec<f32>>, TilerError> {
+    let ResampledPlanesParams {
+        cog,
+        bounds,
+        mercator,
+        size: (width, height),
+        bands,
+        shape,
+        resample,
+        unscale,
+        nodata,
+    } = *p;
     let mut planes = Vec::with_capacity(bands.len());
     let cogs = std::slice::from_ref(cog);
     let (w, h) = (width as u32, height as u32);

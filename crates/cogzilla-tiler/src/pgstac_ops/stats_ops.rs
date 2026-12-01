@@ -15,7 +15,7 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 use super::algorithms::BandAlgorithm;
-use super::warp_io::{resampled_planes, warp_nearest};
+use super::warp_io::{ResampledPlanesParams, WarpNearestParams, resampled_planes, warp_nearest};
 use super::warp_math::{
     AssetSpec, PartSize, WarpPath, asset_bands, fold_within_limits, in_raster_type, part_dims,
     resize_nearest, warped_grid,
@@ -156,12 +156,42 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 _ => WarpPath::Direct,
             };
             let read = if resample == ResampleMode::Nearest {
-                warp_nearest(tiler, cog, &crs, own_bounds, mercator, size, native, path, params.unscale, true, &[], false, params.nodata).await
+                warp_nearest(
+                    tiler,
+                    &WarpNearestParams {
+                        cog,
+                        crs: &crs,
+                        bounds: own_bounds,
+                        mercator,
+                        size,
+                        native,
+                        path,
+                        unscale: params.unscale,
+                        pool: true,
+                        only: &[],
+                        every_pixel: false,
+                        nodata: params.nodata,
+                    },
+                )
+                .await
             } else {
                 let every: Vec<u16> = (1..=cog.index.full_res().samples_per_pixel).collect();
-                resampled_planes(tiler, cog, own_bounds, mercator, size, &every, None, resample, params.unscale, params.nodata)
-                    .await
-                    .map(|planes| in_raster_type(planes, cog.index.full_res().sample_type, params.unscale))
+                resampled_planes(
+                    tiler,
+                    &ResampledPlanesParams {
+                        cog,
+                        bounds: own_bounds,
+                        mercator,
+                        size,
+                        bands: &every,
+                        shape: None,
+                        resample,
+                        unscale: params.unscale,
+                        nodata: params.nodata,
+                    },
+                )
+                .await
+                .map(|planes| in_raster_type(planes, cog.index.full_res().sample_type, params.unscale))
             };
             match read {
                 Ok(read) => {

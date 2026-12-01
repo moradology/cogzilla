@@ -40,7 +40,7 @@ pub use self::encoding::{
 #[cfg(feature = "native-io")]
 pub use self::planes::{
     AssetRead, BurnMaskFn, ItemBands, Look, MAX_BANDS_PER_ITEM, MAX_PLANE_VALUES, PartMask,
-    PlanesTile, Reading, Window,
+    PlanesTile, Reading, Window, WindowReadParams,
 };
 #[cfg(feature = "native-io")]
 pub use self::point_ops::sample_mosaic_points;
@@ -64,7 +64,7 @@ pub use self::tms_ops::{
     wants_planes_mosaic,
 };
 #[cfg(feature = "native-io")]
-pub use self::warp_io::{resampled_planes, warp_nearest};
+pub use self::warp_io::{ResampledPlanesParams, WarpNearestParams, resampled_planes, warp_nearest};
 pub use self::warp_math::{
     AssetBands, AssetSpec, MAX_HELD_BYTES, MAX_PART_SIDE, MAX_WORKING_BYTES, PICTURE_TOLERANCE,
     PartSize, WarpPath, Wgs84Grid, approx_scanline, asset_bands, band_math, check_working_bytes,

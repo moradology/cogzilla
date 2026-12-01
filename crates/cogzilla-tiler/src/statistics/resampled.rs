@@ -12,6 +12,16 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 
+pub(super) struct ResampledStatsParams<'a> {
+    pub(super) cog: &'a Arc<OpenedCog>,
+    pub(super) crs: &'a cogzilla_proj::CrsModel,
+    pub(super) out_w: usize,
+    pub(super) out_h: usize,
+    pub(super) unscale: bool,
+    pub(super) nodata_override: Option<f32>,
+    pub(super) opts: &'a StatsOptions,
+}
+
 /// A whole raster's statistics read at `out_w`×`out_h` with a resampling other than nearest,
 /// as rio-tiler takes them: from its preview, which GDAL reads with that resampling. The read
 /// is the one `/preview` draws (GDAL's kernels, widened when shrinking); a resampled value
@@ -19,17 +29,19 @@ use crate::error::TilerError;
 /// the type's range, and one that lands on the nodata value is masked, as rio-tiler masks
 /// it (a cubic kernel's undershoot beside nodata 0); then scales and offsets (`unscale`) and
 /// band math are applied to those values, as rio-tiler applies them after the read.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     engine: &TilerContext<S>,
-    cog: &Arc<OpenedCog>,
-    crs: &cogzilla_proj::CrsModel,
-    out_w: usize,
-    out_h: usize,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    opts: &StatsOptions,
+    p: &ResampledStatsParams<'_>,
 ) -> Result<serde_json::Value, TilerError> {
+    let ResampledStatsParams {
+        cog,
+        crs,
+        out_w,
+        out_h,
+        unscale,
+        nodata_override,
+        opts,
+    } = *p;
     let full = cog.index.full_res();
     let count = full.samples_per_pixel;
     let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);

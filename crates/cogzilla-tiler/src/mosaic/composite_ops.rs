@@ -23,7 +23,8 @@ use crate::mosaic::engine::composite_rgba_first;
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, SceneRenderStep, classify_scene_render_result, default_raw_band_count,
-    push_raw_f32_scene_to_fold, reads_whole_numbers, render_scene_crs_bbox,
+    RawSceneFoldParams, SceneCrsBboxParams, push_raw_f32_scene_to_fold, reads_whole_numbers,
+    render_scene_crs_bbox,
     scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
@@ -172,17 +173,49 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let resample = resolve_resample(&cogs[0]);
         if scenes.len() == 1 && method == Selection::First {
             let d = render_scene_crs_bbox(
-                tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                scene_fmt, None, custom_lut.as_ref(), opts.color_formula, opts.return_mask, opts.unscale,
-            ).await?;
+                tiler,
+                &SceneCrsBboxParams {
+                    cogs: &cogs,
+                    bbox,
+                    dst_crs,
+                    out_w,
+                    out_h,
+                    poly_mask,
+                    bands: &bands,
+                    resample,
+                    fmt: scene_fmt,
+                    nodata: None,
+                    custom_lut: custom_lut.as_ref(),
+                    cf: opts.color_formula,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                },
+            )
+            .await?;
             return Ok((wrap_output(d, scene_fmt, true), scene.clone()));
         }
         if is_f32_out || method != Selection::First {
             let raw = match classify_scene_render_result(
                 render_scene_crs_bbox(
-                    tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                    OutputFormat::RawF32, None, None, None, opts.return_mask, opts.unscale,
-                ).await,
+                    tiler,
+                    &SceneCrsBboxParams {
+                        cogs: &cogs,
+                        bbox,
+                        dst_crs,
+                        out_w,
+                        out_h,
+                        poly_mask,
+                        bands: &bands,
+                        resample,
+                        fmt: OutputFormat::RawF32,
+                        nodata: None,
+                        custom_lut: None,
+                        cf: None,
+                        return_mask: opts.return_mask,
+                        unscale: opts.unscale,
+                    },
+                )
+                .await,
                 scene,
                 None,
                 &mut last_err,
@@ -196,13 +229,15 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             if !push_raw_f32_scene_to_fold(
                 &mut fold,
                 &mut taken,
-                &raw,
-                total_px,
-                method,
-                integer,
-                absent,
-                opts.quality_expr,
-                "width, height, or band count",
+                &RawSceneFoldParams {
+                    raw: &raw,
+                    n_px: total_px,
+                    method,
+                    integer,
+                    absent,
+                    quality_expr: opts.quality_expr,
+                    limit_hint: "width, height, or band count",
+                },
             )? {
                 continue;
             }
@@ -214,9 +249,25 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         }
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
-                tiler, &cogs, bbox, dst_crs, out_w, out_h, poly_mask, &bands, resample,
-                OutputFormat::RawRgba, None, custom_lut.as_ref(), opts.color_formula, opts.return_mask, opts.unscale,
-            ).await,
+                tiler,
+                &SceneCrsBboxParams {
+                    cogs: &cogs,
+                    bbox,
+                    dst_crs,
+                    out_w,
+                    out_h,
+                    poly_mask,
+                    bands: &bands,
+                    resample,
+                    fmt: OutputFormat::RawRgba,
+                    nodata: None,
+                    custom_lut: custom_lut.as_ref(),
+                    cf: opts.color_formula,
+                    return_mask: opts.return_mask,
+                    unscale: opts.unscale,
+                },
+            )
+            .await,
             scene,
             None,
             &mut last_err,
@@ -573,9 +624,25 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             });
         let raw = match classify_scene_render_result(
             render_scene_crs_bbox(
-                tiler, &cogs, eff_bbox, &dst_crs, out_w, out_h, None, &bands, opts.resample,
-                OutputFormat::RawF32, None, None, None, true, opts.unscale,
-            ).await,
+                tiler,
+                &SceneCrsBboxParams {
+                    cogs: &cogs,
+                    bbox: eff_bbox,
+                    dst_crs: &dst_crs,
+                    out_w,
+                    out_h,
+                    poly_mask: None,
+                    bands: &bands,
+                    resample: opts.resample,
+                    fmt: OutputFormat::RawF32,
+                    nodata: None,
+                    custom_lut: None,
+                    cf: None,
+                    return_mask: true,
+                    unscale: opts.unscale,
+                },
+            )
+            .await,
             scene,
             None,
             &mut last_err,
@@ -589,13 +656,15 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         if !push_raw_f32_scene_to_fold(
             &mut fold,
             &mut taken,
-            &raw,
-            total_px,
-            method,
-            integer,
-            absent,
-            opts.quality_expr,
-            "max_size, width, height, or band count",
+            &RawSceneFoldParams {
+                raw: &raw,
+                n_px: total_px,
+                method,
+                integer,
+                absent,
+                quality_expr: opts.quality_expr,
+                limit_hint: "max_size, width, height, or band count",
+            },
         )? {
             continue;
         }
