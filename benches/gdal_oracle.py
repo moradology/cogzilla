@@ -7,6 +7,7 @@ and TiTiler HTTP (uvicorn), plus validates cogzilla pixel accuracy against GDAL.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import http.server
 import io
@@ -20,17 +21,13 @@ import threading
 import time
 from pathlib import Path
 
-import httpx
-import numpy as np
-from PIL import Image
-import rasterio
-from rasterio.enums import Resampling
-from rio_tiler.io import Reader as RioReader
-from rio_tiler.colormap import cmap as rio_cmap
-
 FIXTURES = Path(__file__).parent / "fixtures"
 RESULTS = Path(__file__).parent / "results"
 PARITY_DIR = RESULTS / "parity"
+
+PARITY_MIN_MASK_AGREE_PCT = 99.0
+PARITY_MAX_P99_REL = 0.05
+PARITY_MIN_CORR = 0.99
 
 
 def summarize_us(samples_s: list[float]) -> tuple[float, float]:
@@ -40,69 +37,192 @@ def summarize_us(samples_s: list[float]) -> tuple[float, float]:
     return med, p99
 
 
-def verify_parity():
-    """Compare cogzilla raw f32 tiles against rio-tiler/GDAL WarpedVRT pixel-by-pixel."""
-    print("\n=== GDAL Parity Gate ===")
-    checks = [
-        ("mercator_z12_f32.bin", "mercator_4k_zstd_p3.tif", (657, 1582, 12), [1]),
-        ("geo4326_z12_f32.bin", "geo4326_4k_deflate_p3.tif", (657, 1583, 12), [1]),
-        ("sat_utm10n_rgb_z12_f32.bin", "satellite_utm10n_rgb_zstd_p3.tif", (652, 1583, 12), [1, 2, 3]),
-        ("albers5070_z12_f32.bin", "albers5070_2k_zstd_p3.tif", (662, 1595, 12), [1]),
-    ]
-    report = {}
-    for dump_name, cog_name, (x, y, z), bands in checks:
-        dump_path = PARITY_DIR / dump_name
-        if not dump_path.exists():
-            print(f"  [SKIP] {dump_name} not found")
-            continue
-        cw = np.fromfile(dump_path, dtype="<f4").reshape(len(bands), 256, 256)
-        with RioReader(str(FIXTURES / cog_name)) as src:
+def _read_gdal_reference(kind: str, spec: tuple, xyz: tuple[int, int, int], fixtures_dir: Path):
+    """Compute the GDAL / rio-tiler f32 reference array (C, 256, 256) with NaN for masked pixels."""
+    import numpy as np
+    from rio_tiler.io import Reader as RioReader
+
+    x, y, z = xyz
+    if kind == "single":
+        cog_name, bands = spec
+        with RioReader(str(fixtures_dir / cog_name)) as src:
             img = src.tile(x, y, z, indexes=bands, resampling_method="bilinear")
             gd = img.data.astype(np.float32)
-            # Apply mask -> NaN
-            gd_masked = np.where(img.mask[None, :, :] == 0, np.nan, gd)
+            return np.where(img.mask[None, :, :] == 0, np.nan, gd)
 
-        # Compare interior pixels (excluding 1px border where GDAL edge-clamp vs NaN can differ slightly)
+    if kind == "ndvi":
+        cog_name, bands = spec
+        with RioReader(str(fixtures_dir / cog_name)) as src:
+            img = src.tile(x, y, z, indexes=bands, resampling_method="bilinear")
+            gd = img.data.astype(np.float32)
+            gd = np.where(img.mask[None, :, :] == 0, np.nan, gd)
+        a, b = gd[0], gd[1]
+        denom = a + b
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ndvi = np.where(np.abs(denom) < 1e-6, np.nan, (a - b) / denom).astype(np.float32)
+        return ndvi[None, :, :]
+
+    if kind == "multi_rgb":
+        planes = []
+        for cog_name in spec:
+            with RioReader(str(fixtures_dir / cog_name)) as src:
+                img = src.tile(x, y, z, indexes=[1], resampling_method="bilinear")
+                plane = img.data[0].astype(np.float32)
+                plane = np.where(img.mask == 0, np.nan, plane)
+                planes.append(plane)
+        return np.stack(planes, axis=0)
+
+    if kind == "sar_rgb":
+        vv_name, vh_name = spec
+        with RioReader(str(fixtures_dir / vv_name)) as rvv, RioReader(str(fixtures_dir / vh_name)) as rvh:
+            a1 = rvv.tile(x, y, z, indexes=[1], resampling_method="bilinear")
+            a2 = rvh.tile(x, y, z, indexes=[1], resampling_method="bilinear")
+            vv = np.where(a1.mask == 0, np.nan, a1.data[0].astype(np.float32))
+            vh = np.where(a2.mask == 0, np.nan, a2.data[0].astype(np.float32))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vv_db = np.where(vv > 0.0, 10.0 * np.log10(vv), np.nan).astype(np.float32)
+            vh_db = np.where(vh > 0.0, 10.0 * np.log10(vh), np.nan).astype(np.float32)
+            diff_db = (vv_db - vh_db).astype(np.float32)
+        return np.stack([vv_db, vh_db, diff_db], axis=0)
+
+    raise ValueError(f"Unknown parity check kind: {kind}")
+
+
+def verify_parity(
+    parity_dir: Path = PARITY_DIR,
+    fixtures_dir: Path = FIXTURES,
+) -> tuple[dict, list[str]]:
+    """Compare all cogzilla parity dumps against rio-tiler/GDAL WarpedVRT pixel-by-pixel."""
+    print("\n=== GDAL Parity Gate ===")
+    checks: list[tuple[str, str, tuple, tuple[int, int, int], int]] = [
+        ("mercator_z12_f32.bin", "single", ("mercator_4k_zstd_p3.tif", [1]), (657, 1582, 12), 1),
+        ("geo4326_z12_f32.bin", "single", ("geo4326_4k_deflate_p3.tif", [1]), (657, 1583, 12), 1),
+        ("sat_utm10n_rgb_z12_f32.bin", "single", ("satellite_utm10n_rgb_zstd_p3.tif", [1, 2, 3]), (652, 1583, 12), 3),
+        ("sat_utm10n_ndvi_z12_f32.bin", "ndvi", ("satellite_utm10n_rgb_zstd_p3.tif", [1, 2]), (652, 1583, 12), 1),
+        ("albers5070_z12_f32.bin", "single", ("albers5070_2k_zstd_p3.tif", [1]), (662, 1595, 12), 1),
+    ]
+    if (fixtures_dir / "landsat_c2_B4.tif").exists():
+        lsat_files = ("landsat_c2_B4.tif", "landsat_c2_B3.tif", "landsat_c2_B2.tif")
+        checks.extend([
+            ("landsat_c2_rgb_z12_f32.bin", "multi_rgb", lsat_files, (652, 1583, 12), 3),
+            ("opera_sar_rgb_z12_f32.bin", "sar_rgb", ("opera_rtc_s1_VV.tif", "opera_rtc_s1_VH.tif"), (652, 1583, 12), 3),
+            ("landsat_c2_z8_f32.bin", "multi_rgb", lsat_files, (40, 98, 8), 3),
+            ("landsat_c2_z10_f32.bin", "multi_rgb", lsat_files, (163, 395, 10), 3),
+            ("landsat_c2_z14_f32.bin", "multi_rgb", lsat_files, (2608, 6332, 14), 3),
+        ])
+
+    report: dict = {}
+    failures: list[str] = []
+
+    for dump_name, kind, spec, xyz, n_bands in checks:
+        dump_path = parity_dir / dump_name
+        if not dump_path.exists():
+            msg = f"{dump_name}: missing parity dump ({dump_path})"
+            print(f"  [FAIL] {msg}")
+            report[dump_name] = {"passed": False, "error": "missing"}
+            failures.append(msg)
+            continue
+
+        import numpy as np
+
+        expected_bytes = n_bands * 256 * 256 * 4
+        actual_bytes = dump_path.stat().st_size
+        if actual_bytes != expected_bytes:
+            msg = f"{dump_name}: expected {expected_bytes} bytes, got {actual_bytes}"
+            print(f"  [FAIL] {msg}")
+            report[dump_name] = {"passed": False, "error": msg}
+            failures.append(msg)
+            continue
+
+        cw = np.fromfile(dump_path, dtype="<f4").reshape(n_bands, 256, 256)
+        gd_masked = _read_gdal_reference(kind, spec, xyz, fixtures_dir)
+
+        # Compare interior pixels (excluding 2px border where GDAL edge-clamp vs NaN can differ slightly)
         cw_in = cw[:, 2:-2, 2:-2]
         gd_in = gd_masked[:, 2:-2, 2:-2]
         both_valid = np.isfinite(cw_in) & np.isfinite(gd_in)
         mask_agree = float(np.mean(np.isfinite(cw_in) == np.isfinite(gd_in))) * 100.0
         if np.any(both_valid):
-            diff = np.abs(cw_in[both_valid] - gd_in[both_valid])
-            scale = np.maximum(np.abs(gd_in[both_valid]), 1.0)
+            cw_vals = cw_in[both_valid].ravel()
+            gd_vals = gd_in[both_valid].ravel()
+            diff = np.abs(cw_vals - gd_vals)
+            scale = np.maximum(np.abs(gd_vals), 1.0)
             max_abs = float(np.max(diff))
             mean_abs = float(np.mean(diff))
             p99_rel = float(np.percentile(diff / scale, 99))
-            # Check correlation
-            corr = float(np.corrcoef(cw_in[both_valid].ravel(), gd_in[both_valid].ravel())[0, 1])
+            if float(np.std(cw_vals)) > 0.0 and float(np.std(gd_vals)) > 0.0:
+                corr = float(np.corrcoef(cw_vals, gd_vals)[0, 1])
+            else:
+                corr = 1.0 if max_abs < 1e-5 else 0.0
         else:
             max_abs = mean_abs = p99_rel = 0.0
             corr = 1.0
 
+        item_failures: list[str] = []
+        if mask_agree < PARITY_MIN_MASK_AGREE_PCT:
+            item_failures.append(f"mask_agree={mask_agree:.2f}% < {PARITY_MIN_MASK_AGREE_PCT:.2f}%")
+        if p99_rel > PARITY_MAX_P99_REL:
+            item_failures.append(f"p99_rel={p99_rel:.6f} > {PARITY_MAX_P99_REL:.6f}")
+        if np.isfinite(corr) and corr < PARITY_MIN_CORR:
+            item_failures.append(f"corr={corr:.7f} < {PARITY_MIN_CORR:.4f}")
+
+        passed = len(item_failures) == 0
+        tag = "PASS" if passed else "FAIL"
         print(
-            f"  {dump_name:28s}: mask_agree={mask_agree:6.2f}%  mean_abs={mean_abs:.5f}  "
+            f"  [{tag}] {dump_name:28s}: mask_agree={mask_agree:6.2f}%  mean_abs={mean_abs:.5f}  "
             f"p99_rel={p99_rel:.6f}  corr={corr:.7f}"
         )
-        report[dump_name] = {
+        entry = {
+            "passed": passed,
             "mask_agree_pct": mask_agree,
             "mean_abs": mean_abs,
             "max_abs": max_abs,
             "p99_rel": p99_rel,
             "corr": corr,
         }
+        if item_failures:
+            entry["failures"] = item_failures
+            failures.append(f"{dump_name}: " + "; ".join(item_failures))
+        report[dump_name] = entry
 
     # Verify PNG decodability with Pillow
-    png_path = PARITY_DIR / "mercator_z12.png"
-    if png_path.exists():
-        im = Image.open(png_path)
-        arr = np.array(im)
-        print(f"  mercator_z12.png decoded cleanly via PIL: mode={im.mode}, shape={arr.shape}")
-        report["mercator_png_valid"] = {"mode": im.mode, "shape": list(arr.shape)}
+    png_path = parity_dir / "mercator_z12.png"
+    if not png_path.exists():
+        msg = f"mercator_z12.png: missing parity dump ({png_path})"
+        print(f"  [FAIL] {msg}")
+        report["mercator_png_valid"] = {"passed": False, "error": "missing"}
+        failures.append(msg)
+    else:
+        import numpy as np
+        from PIL import Image
 
-    return report
+        try:
+            im = Image.open(png_path)
+            arr = np.array(im)
+            if arr.shape[:2] != (256, 256):
+                msg = f"mercator_z12.png: unexpected shape {arr.shape}, expected (256, 256, ...)"
+                print(f"  [FAIL] {msg}")
+                report["mercator_png_valid"] = {"passed": False, "mode": im.mode, "shape": list(arr.shape), "error": msg}
+                failures.append(msg)
+            else:
+                print(f"  [PASS] mercator_z12.png decoded cleanly via PIL: mode={im.mode}, shape={arr.shape}")
+                report["mercator_png_valid"] = {"passed": True, "mode": im.mode, "shape": list(arr.shape)}
+        except Exception as exc:
+            msg = f"mercator_z12.png: failed to decode PNG ({exc})"
+            print(f"  [FAIL] {msg}")
+            report["mercator_png_valid"] = {"passed": False, "error": str(exc)}
+            failures.append(msg)
+
+    return report, failures
 
 
 def run_gdal_benchmarks() -> list[dict]:
+    import httpx
+    import numpy as np
+    import rasterio
+    from rio_tiler.colormap import cmap as rio_cmap
+    from rio_tiler.io import Reader as RioReader
+
     print("\n=== COGMark Benchmark Suite (GDAL / rio-tiler / TiTiler) ===")
     results = []
 
@@ -541,14 +661,58 @@ def run_gdal_benchmarks() -> list[dict]:
     return results
 
 
-def main():
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    parity = verify_parity()
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="GDAL / rio-tiler / TiTiler benchmark harness and pixel-accuracy parity gate."
+    )
+    parser.add_argument(
+        "--parity-only",
+        action="store_true",
+        help="Run only the pixel parity gate and exit without running GDAL/TiTiler benchmarks.",
+    )
+    parser.add_argument(
+        "--parity-dir",
+        type=Path,
+        default=PARITY_DIR,
+        help="Directory containing cogmark parity dumps (default: benches/results/parity).",
+    )
+    parser.add_argument(
+        "--fixtures-dir",
+        type=Path,
+        default=FIXTURES,
+        help="Directory containing benchmark COG fixtures (default: benches/fixtures).",
+    )
+    parser.add_argument(
+        "--results-dir",
+        type=Path,
+        default=RESULTS,
+        help="Directory to write gdal_results.json (default: benches/results).",
+    )
+    args = parser.parse_args()
+
+    args.results_dir.mkdir(parents=True, exist_ok=True)
+    parity, parity_failures = verify_parity(
+        parity_dir=args.parity_dir,
+        fixtures_dir=args.fixtures_dir,
+    )
+    if parity_failures:
+        print(f"\nParity gate FAILED ({len(parity_failures)} failure(s)):", file=sys.stderr)
+        for failure in parity_failures:
+            print(f"  - {failure}", file=sys.stderr)
+        out = {"parity": parity, "parity_failures": parity_failures, "gdal": []}
+        (args.results_dir / "gdal_results.json").write_text(json.dumps(out, indent=2))
+        return 1
+
+    if args.parity_only:
+        print("\nParity gate PASSED.")
+        return 0
+
     gdal_results = run_gdal_benchmarks()
-    out = {"parity": parity, "gdal": gdal_results}
-    (RESULTS / "gdal_results.json").write_text(json.dumps(out, indent=2))
-    print(f"Saved GDAL results to {RESULTS / 'gdal_results.json'}")
+    out = {"parity": parity, "parity_failures": [], "gdal": gdal_results}
+    (args.results_dir / "gdal_results.json").write_text(json.dumps(out, indent=2))
+    print(f"Saved GDAL results to {args.results_dir / 'gdal_results.json'}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
