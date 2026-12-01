@@ -1110,29 +1110,6 @@ impl TmsDef {
     }
 }
 
-pub fn list_all_tms_json(host: &str) -> serde_json::Value {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", host.trim_end_matches('/'))
-    };
-    let sets: Vec<serde_json::Value> = ALL_TMS
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "id": t.id,
-                "title": t.title,
-                "links": [{
-                    "href": format!("{origin}/tileMatrixSets/{}", t.id),
-                    "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-scheme",
-                    "type": "application/json",
-                }]
-            })
-        })
-        .collect();
-    serde_json::json!({ "tileMatrixSets": sets })
-}
-
 pub fn get_tms_def_json(id: &str) -> Result<serde_json::Value, TmsError> {
     lookup_tms(id)
         .map(TmsDef::to_ogc_json)
@@ -1161,13 +1138,6 @@ mod tests {
             get_tms_def_json("NoSuchTms"),
             Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "NoSuchTms"
         ));
-    }
-
-    #[test]
-    fn list_all_tms_json_contains_13_entries() {
-        let val = list_all_tms_json("example.com");
-        let arr = val["tileMatrixSets"].as_array().unwrap();
-        assert_eq!(arr.len(), 13);
     }
 
     #[test]

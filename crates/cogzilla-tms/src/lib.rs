@@ -34,11 +34,10 @@ pub use error::TmsError;
 pub use geobox::{DEFAULT_MAX_GEOBOX_DIM, GeoBox};
 pub use metadata::{
     TileJsonSpec, WmtsCapabilitiesSpec, WmtsLayerSpec, build_tilejson_3,
-    build_wmts_capabilities_xml, normalize_http_origin, normalize_http_origin_with_prefix,
-    wmts_media_type,
+    build_wmts_capabilities_xml, normalize_http_origin, wmts_media_type,
 };
 pub use tms::{
-    ALL_TMS, TileMatrixDef, TileRangeIter, TmsDef, get_tms_def_json, list_all_tms_json,
-    lookup_tms, lookup_tms_or_err, tile_origin_span,
+    ALL_TMS, TileMatrixDef, TileRangeIter, TmsDef, get_tms_def_json, lookup_tms,
+    lookup_tms_or_err, tile_origin_span,
 };
 pub use utm::auto_utm_epsg;

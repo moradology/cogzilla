@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{Lookup, PgStac};
-use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
-use cogzilla_pgstac::search_meta::bbox_polygon;
+use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
+use crate::pgstac_http::search_meta::bbox_polygon;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, rings_on_grid};
@@ -16,8 +16,8 @@ use crate::stats::PolygonMask;
 use hyper::StatusCode;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
-use cogzilla_pgstac::mosaic_meta::{build_statistics_feature, build_statistics_response};
-use cogzilla_pgstac::query_params::parse_raw_stats_params;
+use crate::pgstac_http::mosaic_meta::{build_statistics_feature, build_statistics_response};
+use crate::pgstac_http::query_params::parse_raw_stats_params;
 
 pub(super) fn stats_options(pairs: &[(String, String)]) -> Result<(StatsOptions, usize), Resp> {
     let raw = parse_raw_stats_params(pairs).map_err(param_error)?;

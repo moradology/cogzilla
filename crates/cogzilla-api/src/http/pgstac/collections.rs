@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{PgStac, SearchRecord};
-use cogzilla_pgstac::query_params::query_value;
-use cogzilla_pgstac::search_meta::{build_collection_search, tile_limits};
+use crate::pgstac_http::query_params::query_value;
+use crate::pgstac_http::search_meta::{build_collection_search, tile_limits};
 use cogzilla_tiler::pgstac_ops::{tms_tile_limits, tms_tilejson_extent};
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, db_error, detail, invalid_param, json_resp, missing_query_param, param_error};
@@ -11,7 +11,7 @@ use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use std::sync::Arc;
 use crate::http::query::looks_like_rfc3339_datetime as looks_like_datetime;
-use cogzilla_pgstac::mosaic_meta::{
+use crate::pgstac_http::mosaic_meta::{
     build_tilejson_doc, build_tileset_doc, build_tilesets_doc, build_wmts_xml,
 };
 
@@ -56,7 +56,7 @@ pub(super) fn mosaic_extent(
     metadata: &Value,
     pairs: &[(String, String)],
 ) -> Result<(i64, i64, [f64; 4]), Resp> {
-    cogzilla_pgstac::search_meta::mosaic_extent(metadata, pairs).map_err(param_error)
+    crate::pgstac_http::search_meta::mosaic_extent(metadata, pairs).map_err(param_error)
 }
 
 pub(super) fn tileset(

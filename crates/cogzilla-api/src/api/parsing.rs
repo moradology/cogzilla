@@ -437,7 +437,7 @@ pub fn apply_tilejson_overrides(
     tms: &str,
     raw_query: &str,
 ) {
-    let origin = cogzilla_tiler::deps::tms::normalize_http_origin(host);
+    let origin = super::normalize_http_origin(host);
     let filtered_query: String = raw_query
         .split('&')
         .filter(|pair| {

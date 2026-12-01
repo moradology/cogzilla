@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::point_expr::Program;
 use cogzilla_pgstac::SearchRecord;
-use cogzilla_pgstac::item_meta::{ProjGrid, edge_points, item_proj_grid, item_render_json, item_renders, item_route_needs_assets, readable_assets, urlencode_doseq};
-use cogzilla_pgstac::query_params::error_parameter;
+use crate::pgstac_http::item_meta::{ProjGrid, edge_points, item_proj_grid, item_render_json, item_renders, item_route_needs_assets, readable_assets, urlencode_doseq};
+use crate::pgstac_http::query_params::error_parameter;
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_tiler::pgstac_ops::{MAX_BANDS_PER_ITEM, MAX_PART_SIDE, grid_extent_wgs84_mercator, point_expression, resolve_item_bbox_placed};
@@ -19,8 +19,8 @@ use crate::stac::{StacItem, stac_item_from_json};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use cogzilla_pgstac::item_meta::CHECKED_PARAMS as CHECKED;
-use cogzilla_pgstac::item_meta::{
+use crate::pgstac_http::item_meta::CHECKED_PARAMS as CHECKED;
+use crate::pgstac_http::item_meta::{
     check_item_asset_options, filter_item_search_query, fixup_item_json_doc, item_mosaic_item,
     item_renders_list_doc, item_self_href, parse_preview_zero_dims, parse_respelled_headers,
     validate_item_readable_assets,
@@ -33,7 +33,7 @@ pub(in crate::http) fn item_asset_options(rest: &[&str], raw_query: &str) -> Res
 }
 
 fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
-    cogzilla_pgstac::item_meta::item_route_reads(*method == Method::POST, rest, name)
+    crate::pgstac_http::item_meta::item_route_reads(*method == Method::POST, rest, name)
 }
 
 pub(in crate::http) fn item_passes_over(method: &Method, rest: &[&str], name: &str) -> bool {
@@ -265,11 +265,11 @@ pub(in crate::http) async fn item_route(
 
 #[cfg(test)]
 pub(super) fn without_search_options(raw_query: &str) -> String {
-    cogzilla_pgstac::item_meta::without_search_options(raw_query, |k| crate::http::query_key(k).into_owned())
+    crate::pgstac_http::item_meta::without_search_options(raw_query, |k| crate::http::query_key(k).into_owned())
 }
 
 pub(super) fn item_picture_by_asset(rest: &[&str], pairs: &[(String, String)]) -> bool {
-    cogzilla_pgstac::item_meta::is_item_picture_by_asset(
+    crate::pgstac_http::item_meta::is_item_picture_by_asset(
         rest, pairs,
         |seg| matches!(crate::http::parsing::parse_bbox4(seg), Some((_, Some(_)))),
         |dims| matches!(crate::http::parsing::parse_wxh_ext(dims), Ok((_, _, Some(_)))),

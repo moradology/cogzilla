@@ -13,6 +13,8 @@ pub mod config;
 pub mod engine;
 pub mod http;
 pub mod openapi;
+#[cfg(feature = "pgstac")]
+pub mod pgstac_http;
 pub mod stac;
 pub mod stats;
 pub mod tile_cache;

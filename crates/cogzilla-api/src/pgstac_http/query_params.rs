@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 
-use crate::item_meta::CHECKED_PARAMS;
-use crate::search_meta::{list_item_links, quote_plus, search_json};
-use crate::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
+use super::item_meta::CHECKED_PARAMS;
+use super::search_meta::{list_item_links, quote_plus, search_json};
+use cogzilla_pgstac::{Lookup, SearchField, SearchLimits, SearchOrder, SearchRecord};
 
 /// Structured parameter validation error (mapped to HTTP 400/404/422 by the HTTP shell).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -206,7 +206,7 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
 ///
 /// Centralizes string-format parsing in one place so classification helpers
 /// ([`error_parameter`], [`own_error`], [`own_size_error`], [`classify_parse_error`])
-/// and [`crate::mosaic_meta::validate_item_path_errors`] match on typed variants
+/// and [`super::mosaic_meta::validate_item_path_errors`] match on typed variants
 /// instead of repeating ad-hoc string prefix/suffix checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharedParseError<'a> {
@@ -497,7 +497,7 @@ pub fn sample_grid_for_part(
     height: Option<u32>,
     max_size: Option<u32>,
     bbox: [f64; 4],
-) -> Option<crate::SampleGrid> {
+) -> Option<cogzilla_pgstac::SampleGrid> {
     let ratio = (bbox[3] - bbox[1]) / (bbox[2] - bbox[0]);
     if !(ratio.is_finite() && ratio > 0.0) {
         return None;
@@ -511,7 +511,7 @@ pub fn sample_grid_for_part(
         (None, None, None, Some(m)) => (m, scaled(m, ratio)),
         _ => return None,
     };
-    crate::SampleGrid::for_image(w, h, false)
+    cogzilla_pgstac::SampleGrid::for_image(w, h, false)
 }
 
 /// Validate `f` for tileset / tilesets endpoints (`html` or `json`).
@@ -858,7 +858,7 @@ mod param_error_tests {
         assert!(err2.to_string().contains("too large"));
 
         assert_eq!(ParamError::NotFound.to_string(), "not found");
-        assert_eq!(crate::Lookup::default(), crate::Lookup::Configured);
+        assert_eq!(cogzilla_pgstac::Lookup::default(), cogzilla_pgstac::Lookup::Configured);
     }
 
     #[test]

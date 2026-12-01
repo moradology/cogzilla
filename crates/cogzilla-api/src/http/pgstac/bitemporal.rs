@@ -6,7 +6,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::catalog::catalog::DatetimeRange;
 use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
 use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_pgstac::mosaic_meta::{
+use crate::pgstac_http::mosaic_meta::{
     build_statistics_feature, build_statistics_response, collect_window_hrefs,
     extract_window_scenes, query_temporal_window_items, register_temporal_windows,
 };
@@ -35,7 +35,7 @@ use crate::http::responses::{attach_tile_geo_headers, to_http_response_cached};
 use crate::stats::{PolygonMask, extract_geojson_crs};
 use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 
-use cogzilla_pgstac::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
+use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
 use super::search::asset_hrefs;
 use super::stats::stats_options;
 use super::tile::checked_tile_side;
@@ -136,7 +136,7 @@ fn build_window_scenes(
 ) -> Result<Vec<TemporalWindowScenes>, EngineError> {
     let raw = extract_window_scenes(per_win_items, asset_names, per_win_cap, strict)
         .map_err(|e| match e {
-            cogzilla_pgstac::query_params::ParamError::Forbidden(msg) => {
+            crate::pgstac_http::query_params::ParamError::Forbidden(msg) => {
                 EngineError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(msg))
             }
             other => EngineError::BadRequest(other.to_string()),

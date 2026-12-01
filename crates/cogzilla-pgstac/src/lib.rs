@@ -2,47 +2,24 @@
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! A client for a pgSTAC database, plus TiTiler-pgSTAC HTTP compatibility helpers.
+//! A pure async PostgreSQL client for a pgSTAC database.
 //!
 //! # Architecture
 //!
-//! This crate is organized into two clearly separated layers:
-//!
-//! 1. **Core database client** (exported at the crate root: [`PgStac`], [`PgStacConfig`],
-//!    [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`MosaicItem`], [`Lookup`],
-//!    [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
-//!    - The compatibility path runs the same SQL titiler-pgstac runs (`search_query` to
-//!      register a search, `geojsonsearch` to list the items that cover a geometry), so the
-//!      items are pgSTAC's own answer.
-//!    - The lean path ([`PgStac::items_for_pixels`]) lists the items a picture needs with
-//!      plain queries and falls back to the compatibility path for anything it cannot answer.
-//!    - Both need read access to the `pgstac` schema and install nothing in the database.
-//! 2. **TiTiler HTTP compatibility layer** ([`compat`], also available at the legacy
-//!    top-level paths [`search_meta`], [`mosaic_meta`], [`item_meta`], and [`query_params`]):
-//!    - Pure, database-free HTTP query parameter parsing/validation and TiTiler JSON
-//!      response shaping (plus thin mosaic orchestration helpers in [`mosaic_meta`]).
+//! Exports the database client and core domain types ([`PgStac`], [`PgStacConfig`],
+//! [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`MosaicItem`], [`Lookup`],
+//! [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
+//! - The compatibility path runs the same SQL titiler-pgstac runs (`search_query` to
+//!   register a search, `geojsonsearch` to list the items that cover a geometry), so the
+//!   items are pgSTAC's own answer.
+//! - The lean path ([`PgStac::items_for_pixels`]) lists the items a picture needs with
+//!   plain queries and falls back to the compatibility path for anything it cannot answer.
+//! - Both need read access to the `pgstac` schema and install nothing in the database.
 
 mod config;
 mod coverage;
-pub mod item_meta;
 mod lean;
-pub mod mosaic_meta;
-pub mod query_params;
-pub mod search_meta;
 mod tls;
-
-/// TiTiler-pgSTAC HTTP compatibility helpers (query parsing, validation, and JSON shaping).
-///
-/// Most of these modules are pure and require no database connection; [`mosaic_meta`] also
-/// holds a few thin orchestration helpers that call into [`PgStac`]. Re-exported here to
-/// separate the HTTP compatibility layer from the core database client at the crate root,
-/// while the original top-level module paths remain available for backwards compatibility.
-pub mod compat {
-    pub use crate::item_meta;
-    pub use crate::mosaic_meta;
-    pub use crate::query_params;
-    pub use crate::search_meta;
-}
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -968,11 +945,8 @@ mod tests {
             "assets": { "visual": { "href": "file:///data/private.tif" } }
         }))
         .unwrap();
-        let err = crate::mosaic_meta::resolve_asset_hrefs(&remote_evil, ["visual"]).unwrap_err();
-        assert!(
-            matches!(err, crate::query_params::ParamError::Forbidden(_)),
-            "{err:?}"
-        );
+        let href = remote_evil.asset_href("visual").unwrap();
+        assert!(remote_evil.check_asset_href_remote_policy(&href).is_err());
 
         // Local/no-self item referencing a local file continues to work.
         let local_item = MosaicItem::from_feature(&serde_json::json!({
@@ -980,10 +954,8 @@ mod tests {
             "assets": { "visual": { "href": "file:///data/local.tif" } }
         }))
         .unwrap();
-        assert_eq!(
-            crate::mosaic_meta::resolve_asset_hrefs(&local_item, ["visual"]).unwrap(),
-            vec!["file:///data/local.tif"]
-        );
+        let href = local_item.asset_href("visual").unwrap();
+        assert!(local_item.check_asset_href_remote_policy(&href).is_ok());
 
         // Remote item referencing a remote asset succeeds.
         let remote_ok = MosaicItem::from_feature(&serde_json::json!({
@@ -992,10 +964,8 @@ mod tests {
             "assets": { "visual": { "href": "https://cdn.example/ok.tif" } }
         }))
         .unwrap();
-        assert_eq!(
-            crate::mosaic_meta::resolve_asset_hrefs(&remote_ok, ["visual"]).unwrap(),
-            vec!["https://cdn.example/ok.tif"]
-        );
+        let href = remote_ok.asset_href("visual").unwrap();
+        assert!(remote_ok.check_asset_href_remote_policy(&href).is_ok());
     }
 
     #[test]
@@ -1051,13 +1021,5 @@ mod tests {
         assert!(pg_disabled.collections.is_none());
         assert!(pg_disabled.item_docs.is_none());
         assert!(pg_disabled.plans.is_none());
-    }
-
-    #[test]
-    fn compat_namespace_reexports_http_compat_modules() {
-        assert!(crate::compat::query_params::is_known_format("png"));
-        assert!(!crate::compat::item_meta::CHECKED_PARAMS.is_empty());
-        assert_eq!(crate::compat::search_meta::quote_plus("a b"), "a+b");
-        let _ = crate::compat::mosaic_meta::collect_window_hrefs(&[], &[], 0);
     }
 }

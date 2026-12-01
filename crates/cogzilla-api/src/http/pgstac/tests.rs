@@ -13,8 +13,8 @@ use crate::http::pgstac::validation::{check_mosaic_query, normalized_index_as_ba
 use super::*;
 use crate::http::format::item_stack_names;
 use cogzilla_tiler::zonal_grid as zonal;
-use cogzilla_pgstac::query_params::request_expression;
-use cogzilla_pgstac::search_meta::{encoded_query, quote_plus};
+use crate::pgstac_http::query_params::request_expression;
+use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
 fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_string()).collect() }
 fn utm(epsg: u16) -> CrsModel { CrsModel::from_geo_keys(&cogzilla_tiler::deps::tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(epsg), ..Default::default() }).unwrap() }
@@ -1038,10 +1038,10 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let feat = json!({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}, "properties": {}});
     let fc = json!({"type": "FeatureCollection", "features": vec![feat; 5]});
     let body = serde_json::to_vec(&fc).unwrap();
-    let err = cogzilla_pgstac::query_params::parse_feature_or_fc_capped(Some(&body), 4).unwrap_err();
+    let err = crate::pgstac_http::query_params::parse_feature_or_fc_capped(Some(&body), 4).unwrap_err();
     assert_eq!(param_error(err).status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        cogzilla_pgstac::query_params::parse_feature_or_fc_capped(Some(&body), 5).unwrap().0.len(),
+        crate::pgstac_http::query_params::parse_feature_or_fc_capped(Some(&body), 5).unwrap().0.len(),
         5
     );
     assert_eq!(part_size_from_query(&query_pairs("width=4097")).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);

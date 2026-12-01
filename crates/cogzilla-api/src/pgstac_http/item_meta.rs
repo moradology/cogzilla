@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 
-use crate::jsonb_key_order;
-use crate::search_meta::{py_str, py_truthy, quote_plus};
+use cogzilla_pgstac::jsonb_key_order;
+use super::search_meta::{py_str, py_truthy, quote_plus};
 
 /// The asset media types rio-tiler reads by default. An asset with no type is taken too.
 pub const READABLE_ASSET_TYPES: [&str; 12] = [
@@ -411,14 +411,14 @@ pub fn item_self_href(doc: &Value) -> &str {
         .unwrap_or("")
 }
 
-/// Build a [`crate::MosaicItem`] from a STAC item JSON document and its readable asset list.
+/// Build a [`cogzilla_pgstac::MosaicItem`] from a STAC item JSON document and its readable asset list.
 pub fn item_mosaic_item(
     collection: &str,
     item_id: &str,
     doc: &Value,
     readable: &[String],
     self_href: &str,
-) -> crate::MosaicItem {
+) -> cogzilla_pgstac::MosaicItem {
     let assets: std::collections::BTreeMap<String, Value> = doc["assets"]
         .as_object()
         .map(|a| {
@@ -433,7 +433,7 @@ pub fn item_mosaic_item(
         6 => Some([b[0].as_f64()?, b[1].as_f64()?, b[3].as_f64()?, b[4].as_f64()?]),
         _ => None,
     });
-    crate::MosaicItem {
+    cogzilla_pgstac::MosaicItem {
         id: item_id.to_string(),
         collection: Some(collection.to_string()),
         bbox,
@@ -463,15 +463,15 @@ pub fn item_renders_list_doc(host: &str, base: &str, item_id: &str, doc: &Value)
 pub fn validate_item_readable_assets(
     assets: &[String],
     readable: &[String],
-) -> Result<(), crate::query_params::ParamError> {
+) -> Result<(), super::query_params::ParamError> {
     if assets.is_empty() {
-        return Err(crate::query_params::ParamError::Missing("assets"));
+        return Err(super::query_params::ParamError::Missing("assets"));
     }
     for asset in assets {
         let name = asset.split('|').next().unwrap_or(asset);
         if !readable.iter().any(|r| r == name) {
             let known: Vec<String> = readable.iter().map(|r| format!("'{r}'")).collect();
-            return Err(crate::query_params::ParamError::NotFoundMsg(format!(
+            return Err(super::query_params::ParamError::NotFoundMsg(format!(
                 "'{name}' is not valid, should be one of [{}]",
                 known.join(", ")
             )));
@@ -534,8 +534,8 @@ pub fn parse_respelled_headers(bbox: &str, crs: &str) -> Option<([f64; 4], u16)>
 pub fn check_item_asset_options(
     rest: &[&str],
     pairs: &[(String, String)],
-) -> Result<Option<(Vec<(String, Vec<u16>)>, Vec<u16>)>, crate::query_params::ParamError> {
-    use crate::query_params::{ParamError, parse_assets_raw};
+) -> Result<Option<(Vec<(String, Vec<u16>)>, Vec<u16>)>, super::query_params::ParamError> {
+    use super::query_params::{ParamError, parse_assets_raw};
     if item_preview_route(rest) || matches!(rest, ["statistics"]) {
         return Ok(None);
     }
@@ -613,7 +613,7 @@ pub fn fixup_item_json_doc(
                 }
             }
             apply_point_math(doc, pairs)?;
-            if let Some(expression) = crate::query_params::request_expression(pairs) {
+            if let Some(expression) = super::query_params::request_expression(pairs) {
                 let values = doc["values"].as_array().cloned().unwrap_or_default();
                 let descriptions: Vec<String> = doc["band_descriptions"]
                     .as_array()
@@ -630,10 +630,10 @@ pub fn fixup_item_json_doc(
         [_, "tilejson.json"] => {
             if let Some((wgs84, minzoom, maxzoom)) = extent {
                 doc["bounds"] = json!(wgs84);
-                if crate::query_params::query_value(pairs, "minzoom").is_none() {
+                if super::query_params::query_value(pairs, "minzoom").is_none() {
                     doc["minzoom"] = json!(minzoom);
                 }
-                if crate::query_params::query_value(pairs, "maxzoom").is_none() {
+                if super::query_params::query_value(pairs, "maxzoom").is_none() {
                     doc["maxzoom"] = json!(maxzoom);
                 }
                 let minzoom_val = doc["minzoom"].clone();
@@ -662,7 +662,7 @@ pub fn is_item_picture_by_asset(
         ["bbox", seg] => has_bbox_ext(seg),
         ["bbox", _, dims]
             if matches!(
-                crate::query_params::parse_path_size(dims, pairs),
+                super::query_params::parse_path_size(dims, pairs),
                 Ok(((_, _, _, false), Some(_)))
             ) =>
         {
@@ -680,13 +680,13 @@ pub fn is_item_picture_by_asset(
         .map(|(_, ext)| ext)
         .filter(|ext| !ext.contains(','))
         .or_else(|| {
-            crate::query_params::query_value(pairs, "format")
-                .or_else(|| crate::query_params::query_value(pairs, "f"))
+            super::query_params::query_value(pairs, "format")
+                .or_else(|| super::query_params::query_value(pairs, "f"))
         });
     if matches!(format, Some("npy" | "tif" | "tiff")) {
         return true;
     }
-    let Ok(specs) = crate::query_params::parse_assets_raw(pairs) else { return false };
+    let Ok(specs) = super::query_params::parse_assets_raw(pairs) else { return false };
     specs.iter().any(|(_, _, expr)| expr.is_some())
         || (specs.len() > 1 && specs.iter().any(|(_, idx, _)| idx.is_some()))
 }

@@ -121,5 +121,5 @@ pub(crate) fn multi_epoch_slot_epochs(plan: &MultiEpochPlan, pre_expansion_asset
     cogzilla_tiler::stac::multi_epoch_slot_epochs(plan, &tiler_assets, asset_as_band)
 }
 
-pub fn list_tms_json(host: &str) -> serde_json::Value { cogzilla_tiler::deps::tms::list_all_tms_json(host) }
+pub fn list_tms_json(host: &str) -> serde_json::Value { crate::api::list_all_tms_json(host) }
 pub fn get_tms_json(id: &str) -> Result<serde_json::Value, EngineError> { Ok(cogzilla_tiler::deps::tms::get_tms_def_json(id)?) }

@@ -1,6 +1,6 @@
-use cogzilla_pgstac::search_meta::register_links;
+use crate::pgstac_http::search_meta::register_links;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_pgstac::query_params::query_value;
+use crate::pgstac_http::query_params::query_value;
 use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
 use crate::http::Resp;
@@ -10,15 +10,15 @@ use crate::http::request_helpers::read_limited_body;
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use cogzilla_pgstac::mosaic_meta::resolve_asset_hrefs;
-use cogzilla_pgstac::query_params::{build_list_searches_response, parse_list_searches_query};
+use crate::pgstac_http::mosaic_meta::resolve_asset_hrefs;
+use crate::pgstac_http::query_params::{build_list_searches_response, parse_list_searches_query};
 
 pub(super) fn tile_polygon(tile: TileCoord) -> Value {
     tile_polygon_wgs84(tile)
 }
 
 pub(super) fn split_register_body(body: Value) -> Result<(Value, Value), Resp> {
-    cogzilla_pgstac::search_meta::split_register_body(body)
+    crate::pgstac_http::search_meta::split_register_body(body)
         .map_err(|(field, msg)| invalid_param("body", field, msg))
 }
 
