@@ -12,7 +12,7 @@ use crate::http::parsing::{parse_y_scale_ext, percent_decode};
 use crate::http::pgstac::{Ctx, db_error, detail, engine_error, json_resp, param_error, placed, placed_as, source_identity};
 use crate::http::pgstac::collections::{WmtsSource, tileset, tilesets, wmts};
 use crate::http::pgstac::point::point_asset_math;
-use crate::http::pgstac::routes::{item_path_error, mosaic_route};
+use crate::http::pgstac::routes::{MosaicRouteReq, item_path_error, mosaic_route};
 use crate::http::pgstac::validation::{check_tms, parse_zxy, point_query_error, query_pairs, tile_bounds_error, tileset_format_error};
 use crate::http::query::{ParsedQuery, QueryParseError};
 use crate::stac::{StacItem, stac_item_from_json};
@@ -263,7 +263,7 @@ pub(in crate::http) async fn item_route(
         let ctx = Ctx { only: Some(&only), ..*ctx };
         let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest, |k| crate::http::query_key(k).into_owned());
         let (own, pairs) = (crate::http::query::parse_searches_request(&query).common, query_pairs(&query));
-        return Done(Box::pin(mosaic_route(&ctx, pg, &base, &rec, rest, body.as_ref(), own, &pairs)).await);
+        return Done(Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, rec: &rec, rest, body: body.as_ref() }, own, &pairs)).await);
     }
     ItemRoute::Stac(item, extent)
 }

@@ -15,7 +15,7 @@ use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output, geotiff_stage_options, stac_tile_in_its_type};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::{data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
-use crate::http::ogc::{build_resolved_tile_request_for_tms, build_tile_request_for_tms};
+use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut_opt;
@@ -30,12 +30,28 @@ use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
 use cogzilla_tiler::deps::tms::GeoBox;
 
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StacTileReq<'a> {
+    pub(super) stac_prefix: &'a str,
+    pub(super) sub: &'a [&'a str],
+    pub(super) tms: &'a str,
+    pub(super) zs: &'a str,
+    pub(super) xs: &'a str,
+    pub(super) ys: &'a str,
+    pub(super) path: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) if_none_match: Option<&'a str>,
+    pub(super) stac_has_typed_retype: bool,
+}
+
 pub(super) async fn handle_tile(
-    engine: &Arc<TileEngine>, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery,
-    _sub: &[&str], tms: &str, (zs, xs, ys): (&str, &str, &str), path: &str, raw_query: &str,
-    if_none_match: Option<&str>, stac_array: Option<ArrayAsked>, stac_has_typed_retype: bool,
+    engine: &Arc<TileEngine>,
+    stac_source: StacSource,
+    pq: ParsedQuery,
+    req: &StacTileReq<'_>,
+    stac_array: Option<ArrayAsked>,
 ) -> Resp {
+    let StacTileReq { stac_prefix, sub: _sub, tms, zs, xs, ys, path, raw_query, if_none_match, stac_has_typed_retype } = *req;
     let plan = match plan_stac_tile_assets(engine, &stac_source, &pq).await {
         Ok(p) => p,
         Err(e) => {
@@ -91,7 +107,9 @@ pub(super) async fn handle_tile(
                 let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
                 let db_cog = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
                 let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
-                    engine, coord, sc, ext, &mut pq_stac, &cogs, slot_bands.as_deref(), db_cog, st, tms, true,
+                    engine, &mut pq_stac, &cogs, slot_bands.as_deref(),
+                    &TileRequestParams { tile: coord, scale_opt: sc, ext_opt: ext, default_bands: db_cog, sample_type: st },
+                    tms, true,
                 ).await?;
                 let grid_cog = target_grid_cog(&cogs, &tr.style);
                 if !Arc::ptr_eq(grid_cog, &cogs[0]) {
@@ -99,7 +117,7 @@ pub(super) async fn handle_tile(
                 }
                 (tr, ct, etag)
             } else {
-                let (tr, ct) = build_tile_request_for_tms(Some(engine), coord, sc, ext, &pq_stac, db, st, tms, first_cog, true)?;
+                let (tr, ct) = build_tile_request_for_tms(Some(engine), &pq_stac, &TileRequestParams { tile: coord, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, tms, first_cog, true)?;
                 (tr, ct, None)
             };
             let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };

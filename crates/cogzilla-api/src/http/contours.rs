@@ -17,14 +17,14 @@ use cogzilla_tiler::vector::{
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
-use crate::http::band_request::{apply_unscale_cogs, build_band_request_from_style, resolve_bbox_query_dims_with_ortho};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, build_band_request_from_style, resolve_bbox_query_dims_with_ortho};
 use crate::http::format::{data_band_count, widest_sample_type};
 use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::build_style_for_output;
 use crate::http::parsing::resolve_input_bbox;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac_helpers::{expand_stac_asset_bidx, render_stac_bbox_opt_with_ortho};
+use crate::http::stac_helpers::{StacBboxRenderSpec, expand_stac_asset_bidx, render_stac_bbox_opt_with_ortho};
 
 pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
@@ -75,7 +75,7 @@ fn resolve_contour_bbox_dims(
     let in_crs_pair = pq.bbox_crs.as_ref().map(|(c, e)| (c, *e)).or_else(|| pq.coord_crs.as_ref().zip(pq.coord_crs_epsg));
     let resolved_raw = pq.bbox_param.map(|raw| resolve_input_bbox(raw, in_crs_pair.map(|(c, _)| c))).transpose()?;
     let (wgs_bbox, dst_bbox) = resolve_contour_wgs_and_dst_bbox(ds_wgs, resolved_raw, in_crs_pair, &dst_crs, dst_epsg)?;
-    let (raw_w, raw_h) = resolve_bbox_query_dims_with_ortho(engine, primary_cog, &dst_crs, wgs_bbox, dst_bbox, max_dim, pq.width, pq.height, &ortho);
+    let (raw_w, raw_h) = resolve_bbox_query_dims_with_ortho(engine, primary_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox, dst_bbox, max_dim, q_w: pq.width, q_h: pq.height, ortho: &ortho });
     if pq.width.is_some_and(|x| x < 2) || pq.height.is_some_and(|y| y < 2) {
         return Err(EngineError::BadRequest("contour grid width and height must be >= 2".into()));
     }
@@ -189,8 +189,17 @@ async fn resolve_stac_contour_cogs(
     }
     let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine, &items, &plan, pq.zarr_variable.as_deref(), pq.zarr_group.as_deref(),
-        &pq.zarr_sel, pq.zarr_decode_times, pq.nodata, true,
+        engine,
+        &items,
+        &plan,
+        &crate::stac::StacZarrOpenOpts {
+            top_variable: pq.zarr_variable.as_deref(),
+            top_group: pq.zarr_group.as_deref(),
+            top_sel: &pq.zarr_sel,
+            decode_times: pq.zarr_decode_times,
+            nodata: pq.nodata,
+            require_pinned: true,
+        },
     ).await?;
     let pre_assets = resolved.as_polymorphic();
     let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
@@ -209,18 +218,23 @@ async fn resolve_stac_contour_cogs(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn render_stac_scalar_grid(
-    engine: &TileEngine,
-    stac: &StacContourCogs,
+#[derive(Debug, Clone, Copy)]
+struct ScalarGridSpec<'a> {
     bbox: [f64; 4],
-    crs: &CrsModel,
+    crs: &'a CrsModel,
     w: u32,
     h: u32,
     resample: ResampleMode,
-    ortho: &cogzilla_tiler::ortho::OrthoOptions,
-    label: &str,
+    ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
+    label: &'a str,
+}
+
+async fn render_stac_scalar_grid(
+    engine: &TileEngine,
+    stac: &StacContourCogs,
+    spec: &ScalarGridSpec<'_>,
 ) -> Result<Vec<f64>, EngineError> {
+    let ScalarGridSpec { bbox, crs, w, h, resample, ortho, label } = *spec;
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
     if stac.cogs.len() == 1
         && let BandRequest::Single { band_1based, .. } = &bands
@@ -265,9 +279,28 @@ async fn render_stac_scalar_grid(
         }
         return Ok(out);
     }
+    let style = cogzilla_tiler::RenderStyle::from(&bands);
     let raw = render_stac_bbox_opt_with_ortho(
-        engine, &stac.cogs, stac.slot_bands.as_deref(), bbox, crs, false, w, h, None,
-        &cogzilla_tiler::RenderStyle::from(&bands), resample, OutputFormat::RawF32, stac.pq.nodata.map(|v| v as f32), None, None, true, stac.pq.unscale, ortho,
+        engine,
+        &stac.cogs,
+        &StacBboxRenderSpec {
+            slot_bands: stac.slot_bands.as_deref(),
+            bbox,
+            dst_crs: crs,
+            native_preview: false,
+            out_w: w,
+            out_h: h,
+            poly_mask: None,
+            bands: &style,
+            resample,
+            fmt: OutputFormat::RawF32,
+            nodata: stac.pq.nodata.map(|v| v as f32),
+            custom_lut: None,
+            cf: None,
+            return_mask: true,
+            unscale: stac.pq.unscale,
+            ortho,
+        },
     ).await?;
     decode_scalar_f32_bytes(&raw, w, h, label)
 }
@@ -294,7 +327,7 @@ pub(super) async fn handle_stac_contours(
     let stac = resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
-    let values = render_stac_scalar_grid(engine, &stac, dst_bbox, &dst_crs, out_w, out_h, vector_resample(&stac.pq, mode), &ortho, "STAC scalar contour").await?;
+    let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: dst_bbox, crs: &dst_crs, w: out_w, h: out_h, resample: vector_resample(&stac.pq, mode), ortho: &ortho, label: "STAC scalar contour" }).await?;
     encode_pixel_center_contours(dst_bbox, &dst_crs, out_w, out_h, values, mode, &spec, fmt)
 }
 
@@ -347,7 +380,7 @@ pub(super) async fn handle_stac_vector_tile(
     if !passes {
         return Err(EngineError::NotFound("tile is outside STAC asset bounds".into()));
     }
-    let values = render_stac_scalar_grid(engine, &stac, plan.render_bbox, &tms_crs, plan.sample_w, plan.sample_h, plan.resample, &ortho, "STAC scalar vector tile").await?;
+    let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: plan.render_bbox, crs: &tms_crs, w: plan.sample_w, h: plan.sample_h, resample: plan.resample, ortho: &ortho, label: "STAC scalar vector tile" }).await?;
     encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
 }
 
@@ -481,13 +514,15 @@ mod tests {
         let values = render_stac_scalar_grid(
             &engine,
             &stac,
-            bbox,
-            &CrsModel::Geographic,
-            w,
-            h,
-            ResampleMode::Nearest,
-            &cogzilla_tiler::ortho::OrthoOptions::default(),
-            "test STAC f64 contour",
+            &ScalarGridSpec {
+                bbox,
+                crs: &CrsModel::Geographic,
+                w,
+                h,
+                resample: ResampleMode::Nearest,
+                ortho: &cogzilla_tiler::ortho::OrthoOptions::default(),
+                label: "test STAC f64 contour",
+            },
         )
         .await
         .unwrap();

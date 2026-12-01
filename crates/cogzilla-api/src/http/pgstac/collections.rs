@@ -106,13 +106,15 @@ pub(super) struct WmtsSource<'a> {
 
 pub(super) fn wmts(ctx: &Ctx<'_>, base: &str, source: WmtsSource<'_>, pairs: &[(String, String)]) -> Resp {
     let xml = match build_wmts_xml(
-        ctx.host,
-        base,
-        ctx.raw_query,
-        source.title,
-        source.bounds,
-        source.minzoom,
-        source.maxzoom,
+        &crate::pgstac_http::mosaic_meta::PgStacWmtsRequest {
+            host: ctx.host,
+            base,
+            raw_query: ctx.raw_query,
+            title: source.title,
+            bounds: source.bounds,
+            minzoom: source.minzoom,
+            maxzoom: source.maxzoom,
+        },
         source.default_layers,
         pairs,
         |k| crate::http::query_key(k).into_owned(),

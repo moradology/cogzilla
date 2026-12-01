@@ -14,28 +14,42 @@ use serde_json::{Value, json};
 use super::normalize_http_origin;
 use super::parsing::filter_tile_template_query;
 
+/// Shared parameters for building an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document.
+#[derive(Debug, Clone, Copy)]
+pub struct WmtsParams<'a> {
+    pub host: &'a str,
+    pub family: &'a str,
+    pub title: &'a str,
+    pub bounds: [f64; 4],
+    pub tile_format: &'a str,
+    pub tile_scale: u32,
+    pub tile_query: &'a str,
+    pub capabilities_query: &'a str,
+    pub use_epsg: bool,
+}
+
 /// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document for `/cog`, `/stac`, or `/mosaicjson`
 /// advertising a single TileMatrixSet.
-#[allow(clippy::too_many_arguments)]
 pub fn build_wmts_capabilities(
-    host: &str,
-    family: &str,
     tms: &str,
-    title: &str,
-    bounds: [f64; 4],
     minzoom: u8,
     maxzoom: u8,
-    tile_format: &str,
-    tile_scale: u32,
-    tile_query: &str,
-    capabilities_query: &str,
-    use_epsg: bool,
+    params: &WmtsParams<'_>,
 ) -> String {
-    build_wmts_capabilities_multi(
+    build_wmts_capabilities_multi(&[(tms, minzoom, maxzoom)], Some(tms), params)
+}
+
+/// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document advertising one or more TileMatrixSets.
+/// When `explicit_tms` is `None` (root `/{family}/WMTSCapabilities.xml`), advertises a `<Layer>`
+/// and `<TileMatrixSet>` for every entry in `tms_entries` (all 13 supported TMSs).
+pub fn build_wmts_capabilities_multi(
+    tms_entries: &[(&str, u8, u8)],
+    explicit_tms: Option<&str>,
+    params: &WmtsParams<'_>,
+) -> String {
+    let WmtsParams {
         host,
         family,
-        &[(tms, minzoom, maxzoom)],
-        Some(tms),
         title,
         bounds,
         tile_format,
@@ -43,26 +57,7 @@ pub fn build_wmts_capabilities(
         tile_query,
         capabilities_query,
         use_epsg,
-    )
-}
-
-/// Build an OGC WMTS 1.0.0 `WMTSCapabilities.xml` document advertising one or more TileMatrixSets.
-/// When `explicit_tms` is `None` (root `/{family}/WMTSCapabilities.xml`), advertises a `<Layer>`
-/// and `<TileMatrixSet>` for every entry in `tms_entries` (all 13 supported TMSs).
-#[allow(clippy::too_many_arguments)]
-pub fn build_wmts_capabilities_multi(
-    host: &str,
-    family: &str,
-    tms_entries: &[(&str, u8, u8)],
-    explicit_tms: Option<&str>,
-    title: &str,
-    bounds: [f64; 4],
-    tile_format: &str,
-    tile_scale: u32,
-    tile_query: &str,
-    capabilities_query: &str,
-    use_epsg: bool,
-) -> String {
+    } = *params;
     let origin = normalize_http_origin(host);
     let scale_str = if tile_scale > 1 {
         format!("@{tile_scale}x")
@@ -186,18 +181,31 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     Ok(tj)
 }
 
+/// Parameters for [`build_stac_zarr_tilejson`].
+#[derive(Debug, Clone, Copy)]
+pub struct StacZarrTileJsonParams<'a> {
+    pub item_id: &'a str,
+    pub host: &'a str,
+    pub stac_prefix: &'a str,
+    pub tms: &'a str,
+    pub raw_query: &'a str,
+    pub minz: u8,
+    pub maxz: u8,
+    pub wgs: [f64; 4],
+}
+
 /// Build a TileJSON 3.0.0 document for a Zarr asset served under a STAC route prefix.
-#[allow(clippy::too_many_arguments)]
-pub fn build_stac_zarr_tilejson(
-    item_id: &str,
-    host: &str,
-    stac_prefix: &str,
-    tms: &str,
-    raw_query: &str,
-    minz: u8,
-    maxz: u8,
-    wgs: [f64; 4],
-) -> Value {
+pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
+    let StacZarrTileJsonParams {
+        item_id,
+        host,
+        stac_prefix,
+        tms,
+        raw_query,
+        minz,
+        maxz,
+        wgs,
+    } = *params;
     let origin = normalize_http_origin(host);
     let qs = if raw_query.is_empty() {
         String::new()
@@ -335,18 +343,30 @@ pub fn build_zarr_tilejson(
     })
 }
 
+/// Options for [`build_zarr_wmts_xml`].
+#[derive(Debug, Clone, Copy)]
+pub struct ZarrWmtsOptions<'a> {
+    pub host: &'a str,
+    pub raw_query: &'a str,
+    pub tile_format: &'a str,
+    pub tile_scale: u32,
+    pub use_epsg: bool,
+}
+
 /// Build a WMTS 1.0.0 Capabilities XML document for `/zarr/{tms}/WMTSCapabilities.xml`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_zarr_wmts_xml(
     tms: &TmsDef,
     geo: &ZarrGeo,
     var_name: &str,
-    host: &str,
-    raw_query: &str,
-    tile_format: &str,
-    tile_scale: u32,
-    use_epsg: bool,
+    opts: &ZarrWmtsOptions<'_>,
 ) -> String {
+    let ZarrWmtsOptions {
+        host,
+        raw_query,
+        tile_format,
+        tile_scale,
+        use_epsg,
+    } = *opts;
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);

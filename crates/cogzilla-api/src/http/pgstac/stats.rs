@@ -8,7 +8,7 @@ use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, bur
 use cogzilla_tiler::zonal_grid::{Bins, StatsOptions};
 use crate::engine::EngineError;
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, no_content, param_error, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
 use crate::http::pgstac::validation::{MosaicQuery, check_coord_crs, check_mosaic_query, drawn_in_mercator, part_grid, part_size_from_query};
 use crate::http::query::ParsedQuery;
@@ -64,7 +64,7 @@ async fn feature_statistics(
     if bbox.iter().any(|c| !c.is_finite()) {
         return Err(detail(StatusCode::BAD_REQUEST, "the feature reaches past the edge of Web Mercator, 85.05 degrees north or south"));
     }
-    let items = pixel_items(ctx, pg, &search_box, hash, req.query.limits, &names, sampled, lookup).await.map_err(|e| db_error(&e))?;
+    let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &search_box, hash, limits: req.query.limits, names: &names, grid: sampled, lookup }).await.map_err(|e| db_error(&e))?;
     if items.is_empty() { return Ok(None); }
     let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
     let engine = ctx.engine;

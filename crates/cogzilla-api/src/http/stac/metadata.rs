@@ -3,7 +3,7 @@
 use crate::http::stac::helpers::{asset_info_json, compute_epochs_wgs84_bounds, resolve_stac_epochs_raw};
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
-use crate::api::metadata::{build_stac_zarr_tilejson, build_tilejson_with_ortho};
+use crate::api::metadata::{StacZarrTileJsonParams, build_stac_zarr_tilejson, build_tilejson_with_ortho};
 use crate::api::ogc::build_renders_collection_json;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::geo::reproject_wgs84_bounds;
@@ -11,7 +11,7 @@ use crate::http::ogc::{build_ogc_tileset_json, build_ogc_tilesets_list, build_st
 use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query, percent_decode_opts, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
-use crate::stats::{build_wmts_capabilities, build_wmts_capabilities_multi};
+use crate::stats::{WmtsParams, build_wmts_capabilities, build_wmts_capabilities_multi};
 use cogzilla_tiler::stac::server_helpers::{combined_item_id, list_item_asset_keys};
 
 
@@ -72,7 +72,16 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
         StacRasterAsset::Zarr(z) => {
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
-            build_stac_zarr_tilejson(&raw.items[0].id, host, stac_prefix, tms, raw_query, minz, maxz, z.wgs84_bounds)
+            build_stac_zarr_tilejson(&StacZarrTileJsonParams {
+                item_id: &raw.items[0].id,
+                host,
+                stac_prefix,
+                tms,
+                raw_query,
+                minz,
+                maxz,
+                wgs: z.wgs84_bounds,
+            })
         }
     };
     if raw.items.len() > 1 {
@@ -116,14 +125,25 @@ pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, p
     let _ = assets[0].crs_and_bounds_with_ortho(&engine.tiler, &ortho)?;
     let bounds = compute_epochs_wgs84_bounds(engine, &raw.items, Some((&assets, &raw.slot_epochs, &raw.referenced_epochs, raw.footprint_mode)), pq).await?;
     let (item_id, fmt, scale, tile_q) = (combined_item_id(&raw.items), pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
+    let wmts_params = WmtsParams {
+        host,
+        family: "stac",
+        title: &item_id,
+        bounds,
+        tile_format: fmt,
+        tile_scale: scale,
+        tile_query: &tile_q,
+        capabilities_query: raw_query,
+        use_epsg: pq.use_epsg,
+    };
     let xml = if let Some(tms) = explicit_tms {
         let (dmin, dmax) = cogzilla_tiler::deps::tms::lookup_tms(tms).or_else(|| cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad"))
             .map(|t| assets[0].zoom_range(&engine.tiler, t, &ortho)).transpose()?.unwrap_or((0, 24));
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
-        build_wmts_capabilities(host, "stac", tms, &item_id, bounds, minz, maxz, fmt, scale, &tile_q, raw_query, pq.use_epsg)
+        build_wmts_capabilities(tms, minz, maxz, &wmts_params)
     } else {
         let entries = cogzilla_tiler::stac::route_ops::stac_all_tms_zoom_entries(&engine.tiler, &assets[0], &ortho, pq.minzoom, pq.maxzoom)?;
-        build_wmts_capabilities_multi(host, "stac", &entries, None, &item_id, bounds, fmt, scale, &tile_q, raw_query, pq.use_epsg)
+        build_wmts_capabilities_multi(&entries, None, &wmts_params)
     };
     Ok((Bytes::from(xml), "application/xml"))
 }

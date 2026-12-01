@@ -10,11 +10,11 @@ use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, Plan
 use crate::engine::BandRequest;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
-use crate::http::ogc::build_tile_request;
+use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::paint::Paint;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
-use crate::http::pgstac::part::{part_image_of, run_crs_mosaic};
+use crate::http::pgstac::{Ctx, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
+use crate::http::pgstac::part::{PartImageSpec, part_image_of, run_crs_mosaic};
 use crate::http::pgstac::search::{collect_scenes, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::validation::{TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math, planes_read_all, renderer_assets, tile_grid, wants_planes};
 use crate::http::query::ParsedQuery;
@@ -51,11 +51,18 @@ pub(super) fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> R
     checked_tile_side_with_max(scale, default_tile_size, crate::config::Config::global().max_tilesize)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PgTileReq<'a> {
+    pub(super) id: &'a str,
+    pub(super) scale: Option<u32>,
+    pub(super) ext: &'a str,
+}
+
 pub(super) async fn render_non_mercator_tms_tile(
-    ctx: &Ctx<'_>, pg: &PgStac, id: &str, tms_def: &'static cogzilla_tiler::deps::tms::TmsDef,
-    addr: TmsTileAddr, scale: Option<u32>, ext: &str, mut pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>, pg: &PgStac, tms_def: &'static cogzilla_tiler::deps::tms::TmsDef,
+    addr: TmsTileAddr, req: &PgTileReq<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
+    let PgTileReq { id, scale, ext } = *req;
     let res: Result<Resp, Resp> = async {
         let side = checked_tile_side(scale, pq.tile_size)?;
         if (pq.buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
@@ -66,7 +73,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             (pq.buffer, pq.coord_crs_3857, pq.coord_crs, pq.coord_crs_epsg) = (0.0, false, None, None);
             const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
             let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
-            let resp = Box::pin(part_image_of(ctx, pg, id, &under, Some(&under), bbox, None, PartSize::Exact(grown, grown), (!ext.is_empty()).then_some(ext), pq, &filtered)).await;
+            let resp = Box::pin(part_image_of(ctx, pg, &PartImageSpec { hash: id, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: (!ext.is_empty()).then_some(ext) }, pq, &filtered)).await;
             return Ok(placed_as(resp, bbox, 4326, Some(if tms_def.id == "WorldCRS84Quad" { "crs84" } else { "epsg:4326" })));
         }
         let dst_crs = tms_def.crs_model().map_err(|e| engine_error(&e.into()))?;
@@ -83,7 +90,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         if matches!(format, Some((OutputFormat::RawF32, _))) {
             return Err(detail(StatusCode::BAD_REQUEST, "bare arrays are not written on non-WebMercator pgSTAC tiles; ask for `.npy` or `.tif`"));
         }
-        let items = pixel_items(ctx, pg, &under, id, query.limits, &names, None, query.lookup).await.map_err(|e| db_error(&e))?;
+        let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &under, hash: id, limits: query.limits, names: &names, grid: None, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
         let dim = grown as usize;
@@ -104,11 +111,11 @@ pub(super) async fn render_non_mercator_tms_tile(
     match res { Ok(r) | Err(r) => r }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn tile(
-    ctx: &Ctx<'_>, pg: &PgStac, id: &str, tile: TileCoord, scale: Option<u32>,
-    ext: &str, mut pq: ParsedQuery, pairs: &[(String, String)],
+    ctx: &Ctx<'_>, pg: &PgStac, tile: TileCoord, req: &PgTileReq<'_>,
+    mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
+    let PgTileReq { id, scale, ext } = *req;
     let res: Result<Resp, Resp> = async {
         let side = checked_tile_side(scale, pq.tile_size)?;
         let odd_for_renderer = !matches!(side, 256 | 512)
@@ -126,7 +133,7 @@ pub(super) async fn tile(
             const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
             let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
             let under = tile_polygon(tile);
-            return Ok(Box::pin(part_image_of(ctx, pg, id, &under, Some(&under), bbox, None, PartSize::Exact(grown, grown), (!ext.is_empty()).then_some(ext), pq, &filtered)).await);
+            return Ok(Box::pin(part_image_of(ctx, pg, &PartImageSpec { hash: id, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: (!ext.is_empty()).then_some(ext) }, pq, &filtered)).await);
         }
         let index = normalized_index_as_band_math(&mut pq, Some(ext).filter(|e| !e.is_empty()));
         let query = check_mosaic_query(&pq, pairs)?;
@@ -138,7 +145,8 @@ pub(super) async fn tile(
         let expression = pq.expr_raw.clone();
         let names = if planes_wanted { expression_names(&pq, &query)? } else { renderer_assets(&mut pq, &query)? };
         let grid = if pq.nodata.is_some() { None } else { tile_grid(scale, &pq) };
-        let items = pixel_items(ctx, pg, &tile_polygon(tile), id, query.limits, &names, grid, query.lookup).await.map_err(|e| db_error(&e))?;
+        let tile_geom = tile_polygon(tile);
+        let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry: &tile_geom, hash: id, limits: query.limits, names: &names, grid, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
 
@@ -170,7 +178,7 @@ pub(super) async fn tile(
                 numeric_rescales: || pq.numeric_rescales(),
                 first_numeric_rescale: || pq_ref.first_numeric_rescale(),
                 build_tile_request: |default_bands, st, first: &Arc<cogzilla_tiler::deps::io::OpenedCog>| {
-                    let (treq, ct) = build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))?;
+                    let (treq, ct) = build_tile_request(Some(engine), pq_ref, &TileRequestParams { tile, scale_opt: scale, ext_opt: Some(explicit.as_str()), default_bands, sample_type: st }, false, Some(first))?;
                     let bands = crate::http::band_request::build_band_request_from_style(&treq.style)?;
                     Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
                 },

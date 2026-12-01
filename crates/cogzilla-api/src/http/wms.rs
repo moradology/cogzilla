@@ -137,7 +137,10 @@ pub(super) async fn handle_cog_wms(
             let st = widest_sample_type(&cogs);
             let mut pq_wms = pq.clone();
             let mut bands = crate::http::ogc::build_resolved_style_for_output(
-                engine, &mut pq_wms, &cogs, None, db, st, fmt, ct,
+                engine,
+                &mut pq_wms,
+                &cogs,
+                &crate::http::ogc::OutputStyleSpec { slot_bands: None, default_bands: db, sample_type: st, fmt, ct },
             )
             .await?;
             let pq = &pq_wms;

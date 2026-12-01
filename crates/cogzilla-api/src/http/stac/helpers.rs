@@ -2,12 +2,12 @@
 
 use crate::stac::{EpochFootprintMode, ResolvedAssets, StacRasterAsset, select_stac_asset_names};
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::band_request::{aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample};
-use crate::http::ogc::{build_resolved_style_for_output, build_style_for_output};
+use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::ogc::{OutputStyleSpec, build_resolved_style_for_output, build_style_for_output};
 use crate::http::parsing::{apply_info_bounds_crs, resolve_query_dims};
 use crate::http::query::ParsedQuery;
 use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options, stac_zarr_slot_opts};
@@ -72,20 +72,33 @@ pub(super) async fn resolve_stac_poly(
     let names = select_stac_asset_names(item, &pq.assets, expr_raw)?;
     let slot_opts = stac_zarr_slot_opts(pq, &names);
     resolve_stac_assets_poly(
-        engine, item, &pq.assets, &slot_opts, pq.zarr_variable.as_deref(), pq.zarr_group.as_deref(),
-        &pq.zarr_sel, pq.zarr_decode_times, expr_raw, nodata, require_pinned,
+        engine,
+        item,
+        &pq.assets,
+        &slot_opts,
+        expr_raw,
+        &crate::stac::StacZarrOpenOpts {
+            top_variable: pq.zarr_variable.as_deref(),
+            top_group: pq.zarr_group.as_deref(),
+            top_sel: &pq.zarr_sel,
+            decode_times: pq.zarr_decode_times,
+            nodata,
+            require_pinned,
+        },
     ).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn primary_query_dims_with_ortho(
-    engine: &TileEngine, asset: &StacRasterAsset, dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
-    src_wgs84: [f64; 4], dst_bbox: [f64; 4], max_size: u32, req_w: Option<u32>, req_h: Option<u32>,
-    ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    query: &BboxDimsQuery<'_>,
 ) -> (u32, u32) {
     match asset {
-        StacRasterAsset::Cog(cog) => resolve_bbox_query_dims_with_ortho(engine, cog, dst_crs, src_wgs84, dst_bbox, max_size, req_w, req_h, ortho),
-        StacRasterAsset::Zarr(_) => { let (dw, dh) = aspect_preserving_dims(dst_bbox, max_size); resolve_query_dims(dw, dh, req_w, req_h) }
+        StacRasterAsset::Cog(cog) => resolve_bbox_query_dims_with_ortho(engine, cog, query),
+        StacRasterAsset::Zarr(_) => {
+            let (dw, dh) = aspect_preserving_dims(query.dst_bbox, query.max_dim);
+            resolve_query_dims(dw, dh, query.q_w, query.q_h)
+        }
     }
 }
 
@@ -97,15 +110,18 @@ pub(super) fn target_grid_asset<'a>(assets: &'a [StacRasterAsset], style: &Rende
     &assets[target_grid_asset_index(assets.len(), style)]
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn build_resolved_style_for_assets(
-    engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>,
-    data_bands: u16, st: cogzilla_tiler::deps::raster::SampleType, fmt: OutputFormat, ct: &str,
+    engine: &TileEngine,
+    pq: &mut ParsedQuery,
+    assets: &[StacRasterAsset],
+    spec: &OutputStyleSpec<'_>,
 ) -> Result<RenderStyle, EngineError> {
     if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
         let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        build_resolved_style_for_output(engine, pq, &cogs, slot_bands, data_bands, st, fmt, ct).await
-    } else { build_style_for_output(pq, data_bands, st, fmt, ct) }
+        build_resolved_style_for_output(engine, pq, &cogs, spec).await
+    } else {
+        build_style_for_output(pq, spec.default_bands, spec.sample_type, spec.fmt, spec.ct)
+    }
 }
 
 pub(super) fn asset_info_json(
@@ -137,8 +153,19 @@ pub(super) async fn compute_epochs_wgs84_bounds(
         |item, names| async move {
             let slot_opts = stac_zarr_slot_opts(pq, &names);
             let (_, resolved, _) = resolve_stac_assets_poly(
-                engine, &item, &names, &slot_opts, pq.zarr_variable.as_deref(),
-                pq.zarr_group.as_deref(), &pq.zarr_sel, pq.zarr_decode_times, None, None, false,
+                engine,
+                &item,
+                &names,
+                &slot_opts,
+                None,
+                &crate::stac::StacZarrOpenOpts {
+                    top_variable: pq.zarr_variable.as_deref(),
+                    top_group: pq.zarr_group.as_deref(),
+                    top_sel: &pq.zarr_sel,
+                    decode_times: pq.zarr_decode_times,
+                    nodata: None,
+                    require_pinned: false,
+                },
             ).await?;
             Ok(resolved.as_polymorphic())
         },
@@ -170,8 +197,17 @@ pub(super) async fn resolve_stac_epochs_raw(
     }
     let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, expr_raw, &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
-        engine, &items, &plan, pq.zarr_variable.as_deref(), pq.zarr_group.as_deref(),
-        &pq.zarr_sel, pq.zarr_decode_times, nodata, require_pinned,
+        engine,
+        &items,
+        &plan,
+        &crate::stac::StacZarrOpenOpts {
+            top_variable: pq.zarr_variable.as_deref(),
+            top_group: pq.zarr_group.as_deref(),
+            top_sel: &pq.zarr_sel,
+            decode_times: pq.zarr_decode_times,
+            nodata,
+            require_pinned,
+        },
     ).await?;
     Ok(ResolvedStacRaw {
         slot_epochs: plan.selections.iter().map(|s| s.epoch_1based).collect(),
@@ -272,13 +308,15 @@ pub(super) async fn open_stac_tile_plan_for_render(
             &plan.items[0],
             &pq.assets,
             &slot_opts,
-            pq.zarr_variable.as_deref(),
-            pq.zarr_group.as_deref(),
-            &pq.zarr_sel,
-            pq.zarr_decode_times,
             pq.expr_raw.as_deref(),
-            pq.nodata,
-            require_pinned,
+            &crate::stac::StacZarrOpenOpts {
+                top_variable: pq.zarr_variable.as_deref(),
+                top_group: pq.zarr_group.as_deref(),
+                top_sel: &pq.zarr_sel,
+                decode_times: pq.zarr_decode_times,
+                nodata: pq.nodata,
+                require_pinned,
+            },
         )
         .await?;
         let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
@@ -311,12 +349,14 @@ pub(super) async fn open_stac_tile_plan_for_render(
         engine,
         &plan.items,
         &multi_plan,
-        pq.zarr_variable.as_deref(),
-        pq.zarr_group.as_deref(),
-        &pq.zarr_sel,
-        pq.zarr_decode_times,
-        pq.nodata,
-        require_pinned,
+        &crate::stac::StacZarrOpenOpts {
+            top_variable: pq.zarr_variable.as_deref(),
+            top_group: pq.zarr_group.as_deref(),
+            top_sel: &pq.zarr_sel,
+            decode_times: pq.zarr_decode_times,
+            nodata: pq.nodata,
+            require_pinned,
+        },
     )
     .await?;
     let raw = ResolvedStacRaw {

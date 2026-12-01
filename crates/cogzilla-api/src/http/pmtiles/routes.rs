@@ -14,7 +14,7 @@ use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
 use crate::http::responses::{attach_tile_geo_headers, cache_control_header, etag_matches};
-use crate::stats::{build_map_html, build_wmts_capabilities};
+use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
 use http_body_util::Full;
 use hyper::{Method, Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
@@ -52,10 +52,10 @@ where
         ["map.html"] => handle_map_html(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query).await,
         [tms, "map.html"] => handle_map_html(&engine.store, pmtiles, url, tms, host, raw_query).await,
         ["tiles", zs, xs, ys] => {
-            handle_tile(engine, url, path, "WebMercatorQuad", zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, &PmTileRoute { url, path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }, &pq, &pp).await
         }
         ["tiles", tms, zs, xs, ys] => {
-            handle_tile(engine, url, path, tms, zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, &PmTileRoute { url, path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }, &pq, &pp).await
         }
         ["point", coords] => handle_point(&engine.store, pmtiles, url, &percent_decode(coords), &pq, &pp).await,
         _ => Err(TilerError::NotFound(format!("unknown PMTiles route {path}"))),
@@ -241,8 +241,20 @@ async fn handle_wmts(
     let tile_scale = pq.tile_scale.unwrap_or(1).clamp(1, 4);
     let tile_query = crate::http::parsing::filter_tile_template_query(raw_query);
     let xml = build_wmts_capabilities(
-        host, "pmtiles", tms_id, meta.name.as_deref().unwrap_or(url), bounds,
-        minzoom, maxzoom, tile_format, tile_scale, &tile_query, raw_query, pq.use_epsg,
+        tms_id,
+        minzoom,
+        maxzoom,
+        &WmtsParams {
+            host,
+            family: "pmtiles",
+            title: meta.name.as_deref().unwrap_or(url),
+            bounds,
+            tile_format,
+            tile_scale,
+            tile_query: &tile_query,
+            capabilities_query: raw_query,
+            use_epsg: pq.use_epsg,
+        },
     );
     Ok(plain_resp(StatusCode::OK, Bytes::from(xml), "application/xml"))
 }
@@ -318,25 +330,29 @@ fn can_zero_decode_passthrough(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_cached_tile(
-    engine: &TileEngine,
-    rendered: Result<crate::tile_cache::CachedTile, EngineError>,
-    validator: &str,
-    tms_id: &str,
+#[derive(Debug, Clone, Copy)]
+struct PmTileCacheMeta<'a> {
+    validator: &'a str,
+    tms_id: &'a str,
     z: u8,
     x: u32,
     y: u32,
     scale_opt: Option<u32>,
+    if_none_match: Option<&'a str>,
+}
+
+fn finish_cached_tile(
+    engine: &TileEngine,
+    rendered: Result<crate::tile_cache::CachedTile, EngineError>,
+    meta: &PmTileCacheMeta<'_>,
     pq: &ParsedQuery,
-    if_none_match: Option<&str>,
 ) -> Result<super::super::Resp, TilerError> {
     match rendered {
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-            let etag = crate::tile_cache::compute_tile_etag(Some(validator), &cached.bytes);
-            let mut resp = cached_resp_with_etag(engine, cached.bytes, cached.content_type, etag, if_none_match);
-            attach_tile_geo_headers(&mut resp, tms_id, z, x, y, scale_opt, pq);
+            let etag = crate::tile_cache::compute_tile_etag(Some(meta.validator), &cached.bytes);
+            let mut resp = cached_resp_with_etag(engine, cached.bytes, cached.content_type, etag, meta.if_none_match);
+            attach_tile_geo_headers(&mut resp, meta.tms_id, meta.z, meta.x, meta.y, meta.scale_opt, pq);
             Ok(resp)
         }
         Err(e) => Err(e),
@@ -368,20 +384,25 @@ fn cached_resp_with_etag(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+struct PmTileRoute<'a> {
+    url: &'a str,
+    path: &'a str,
+    tms_id: &'a str,
+    zs: &'a str,
+    xs: &'a str,
+    ys: &'a str,
+    raw_query: &'a str,
+    if_none_match: Option<&'a str>,
+}
+
 async fn handle_tile(
     engine: &Arc<TileEngine>,
-    url: &str,
-    path: &str,
-    tms_id: &str,
-    zs: &str,
-    xs: &str,
-    ys: &str,
+    route: &PmTileRoute<'_>,
     pq: &ParsedQuery,
     pp: &PmTilesParams,
-    raw_query: &str,
-    if_none_match: Option<&str>,
 ) -> Result<super::super::Resp, TilerError> {
+    let PmTileRoute { url, path, tms_id, zs, xs, ys, raw_query, if_none_match } = *route;
     require_pmtiles_tms(tms_id)?;
     let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
         (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
@@ -416,7 +437,7 @@ async fn handle_tile(
             engine.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
             Ok((bytes, ct))
         }).await;
-        return finish_cached_tile(engine, rendered, &archive.validator, tms_id, z, x, y, scale_opt, pq, if_none_match);
+        return finish_cached_tile(engine, rendered, &PmTileCacheMeta { validator: &archive.validator, tms_id, z, x, y, scale_opt, if_none_match }, pq);
     }
 
     // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
@@ -509,5 +530,5 @@ async fn handle_tile(
         rendered = engine.tile_cache.get_or_render(fresh_key, || render_once(&active_archive)).await;
     }
 
-    finish_cached_tile(engine, rendered, &active_archive.validator, tms_id, z, x, y, scale_opt, pq, if_none_match)
+    finish_cached_tile(engine, rendered, &PmTileCacheMeta { validator: &active_archive.validator, tms_id, z, x, y, scale_opt, if_none_match }, pq)
 }

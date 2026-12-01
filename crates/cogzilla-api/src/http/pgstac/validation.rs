@@ -122,9 +122,16 @@ pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
 
 pub(super) fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<MosaicQuery, Resp> {
     let raw = validate_mosaic_query_raw(
-        !pq.assets.is_empty(), pq.has_percentile_rescale(), pq.buffer, pq.unscale,
-        pq.errors.iter().find(|e| !own_error(e)),
-        pairs, MAX_ASSETS_PER_ITEM, |n| ColormapName::from_str_opt(n).is_some(),
+        &crate::pgstac_http::mosaic_meta::MosaicQueryRawInput {
+            has_assets: !pq.assets.is_empty(),
+            has_percentile_rescale: pq.has_percentile_rescale(),
+            buffer: pq.buffer,
+            unscale: pq.unscale,
+            first_non_own_error: pq.errors.iter().find(|e| !own_error(e)),
+            max_assets_per_item: MAX_ASSETS_PER_ITEM,
+        },
+        pairs,
+        |n| ColormapName::from_str_opt(n).is_some(),
     ).map_err(param_error)?;
     let selection = parse_pixel_selection_with_quality(query_value(pairs, "pixel_selection"), pq.quality_expr.as_deref())
         .map_err(|err| match err {

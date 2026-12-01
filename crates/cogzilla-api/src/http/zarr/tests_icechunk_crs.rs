@@ -151,19 +151,21 @@ fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<([u8; 8], Vec<(Vec<u32>, IcC
     wrap_ic_zstd(2, &fb.finish(root))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_ic_snapshot(
+struct IcSnapshotSpec<'a> {
     sid: [u8; 12],
     lat_id: [u8; 8],
     lon_id: [u8; 8],
     elev_id: [u8; 8],
     w: u64,
     h: u64,
-    lat_json: &[u8],
-    lon_json: &[u8],
-    elev_json: &[u8],
+    lat_json: &'a [u8],
+    lon_json: &'a [u8],
+    elev_json: &'a [u8],
     mid: [u8; 12],
-) -> Vec<u8> {
+}
+
+fn build_ic_snapshot(spec: &IcSnapshotSpec<'_>) -> Vec<u8> {
+    let IcSnapshotSpec { sid, lat_id, lon_id, elev_id, w, h, lat_json, lon_json, elev_json, mid } = *spec;
     let mut fb = TestFb::new();
     let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(br#"{"attributes":{}}"#), fb.push_table(4, &[]));
     let mut ntabs = vec![fb.push_table(
@@ -266,7 +268,7 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
                 ])
             };
             for (sid, sid_s, mid) in [(snap_t0, &snap_t0_id, man0), (snap_t1, &snap_t1_id, man1), (snap_ssrf, &snap_ssrf_id, man_ssrf)] {
-                r.insert(format!("/repo/snapshots/{sid_s}"), build_ic_snapshot(sid, lat_id, lon_id, node_id, dim, dim, &lat_json, &lon_json, &meta_json, mid));
+                r.insert(format!("/repo/snapshots/{sid_s}"), build_ic_snapshot(&IcSnapshotSpec { sid, lat_id, lon_id, elev_id: node_id, w: dim, h: dim, lat_json: &lat_json, lon_json: &lon_json, elev_json: &meta_json, mid }));
             }
             r.insert(format!("/repo/manifests/{}", encode_crockford(&man0)), mk_man(man0, IcChunkRef::Native(chk0, 0, comp_t0.len() as u64)));
             r.insert(format!("/repo/manifests/{}", encode_crockford(&man1)), mk_man(man1, IcChunkRef::Native(chk1, 0, comp_t1.len() as u64)));

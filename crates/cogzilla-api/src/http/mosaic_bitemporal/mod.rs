@@ -33,7 +33,7 @@ use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_selected};
-use crate::http::ogc::build_tile_request;
+use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
@@ -61,11 +61,23 @@ pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpt
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(in crate::http) struct TemporalOutputSpec {
+    pub(in crate::http) out_w: u32,
+    pub(in crate::http) out_h: u32,
+    pub(in crate::http) bbox: [f64; 4],
+    pub(in crate::http) epsg: u16,
+    pub(in crate::http) fmt: OutputFormat,
+    pub(in crate::http) ct: &'static str,
+    pub(in crate::http) auto_fmt: bool,
+}
+
 pub(in crate::http) fn encode_temporal_selected_output(
-    selected: Selected, out_w: u32, out_h: u32, bbox: [f64; 4], epsg: u16,
-    fmt: OutputFormat, ct: &'static str, auto_fmt: bool, pq: &ParsedQuery,
+    selected: Selected,
+    spec: &TemporalOutputSpec,
+    pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
+    let TemporalOutputSpec { out_w, out_h, bbox, epsg, fmt, ct, auto_fmt } = *spec;
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
         let data = encode_temporal_raw_f32_or_npy(&selected, out_w, out_h, matches!(fmt, OutputFormat::Npy), pq.return_mask);
         return Ok((wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
@@ -86,12 +98,26 @@ pub(in crate::http) fn encode_temporal_selected_output(
     Ok(finalize_image_output(encoded, ct, fmt, false, out_w, out_h, bbox, epsg, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TemporalTileReq<'a> {
+    pub(super) tms: &'a str,
+    pub(super) z: u8,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) sc: Option<u32>,
+    pub(super) ext: Option<&'a str>,
+    pub(super) path: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) if_none_match: Option<&'a str>,
+}
+
 pub(super) async fn render_temporal_mosaic_tile(
-    engine: &TileEngine, catalog: Arc<dyn SceneCatalog>, tms: &str,
-    (z, x, y, sc, ext): (u8, u32, u32, Option<u32>, Option<&str>),
-    pq: &ParsedQuery, path: &str, raw_query: &str, if_none_match: Option<&str>,
+    engine: &TileEngine,
+    catalog: Arc<dyn SceneCatalog>,
+    req: &TemporalTileReq<'_>,
+    pq: &ParsedQuery,
 ) -> Resp {
+    let TemporalTileReq { tms, z, x, y, sc, ext, path, raw_query, if_none_match } = *req;
     let windows = match parse_window_specs(pq) { Ok(w) => w, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
     let plan = match prepare_temporal_tile_plan(catalog.as_ref(), &windows, tms, z, x, y, sc, pq.tile_size, pq.buffer).await {
         Ok(p) => p, Err(e) => return to_http_response(engine, Err(e), if_none_match),
@@ -109,7 +135,13 @@ pub(super) async fn render_temporal_mosaic_tile(
         let mut pq_fmt = pq_owned.clone();
         pq_fmt.expr_raw = None;
         pq_fmt.algorithm = None;
-        let (treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, &pq_fmt, 1, SampleType::Float32, false, None)?;
+        let (treq, ct) = build_tile_request(
+            Some(engine),
+            &pq_fmt,
+            &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: 1, sample_type: SampleType::Float32 },
+            false,
+            None,
+        )?;
         let opts = temporal_raster_opts(&pq_owned)?;
         let comp = composite_temporal_windows_raster(
             &engine.tiler, &opts, &windows_owned, &urls_owned, buf_bbox, &dst_crs, out_dim, out_dim, None,
@@ -125,7 +157,11 @@ pub(super) async fn render_temporal_mosaic_tile(
         let mut extra_headers = Vec::new();
         push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        let (bytes, out_ct) = encode_temporal_selected_output(comp.selected, out_dim, out_dim, buf_bbox, dst_epsg, fmt, ct, auto_fmt, &pq_owned)?;
+        let (bytes, out_ct) = encode_temporal_selected_output(
+            comp.selected,
+            &TemporalOutputSpec { out_w: out_dim, out_h: out_dim, bbox: buf_bbox, epsg: dst_epsg, fmt, ct, auto_fmt },
+            &pq_owned,
+        )?;
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
@@ -138,12 +174,24 @@ pub(super) async fn render_temporal_mosaic_tile(
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn render_temporal_mosaic_bbox(
-    engine: &TileEngine, catalog: &dyn SceneCatalog, out_bbox: [f64; 4], wgs_bbox: [f64; 4],
-    dst_crs: &CrsModel, dst_epsg: u16, out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>,
-    pq: &ParsedQuery, ext: &str,
+struct TemporalBboxTarget<'a> {
+    out_bbox: [f64; 4],
+    wgs_bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&'a PolygonMask>,
+    ext: &'a str,
+}
+
+async fn render_temporal_mosaic_bbox(
+    engine: &TileEngine,
+    catalog: &dyn SceneCatalog,
+    target: &TemporalBboxTarget<'_>,
+    pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str, Vec<String>), EngineError> {
+    let TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask, ext } = *target;
     let windows = parse_window_specs(pq)?;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
@@ -156,19 +204,28 @@ pub(super) async fn render_temporal_mosaic_bbox(
         |cog| resolve_resample(Some(engine), pq, Some(cog), dst_epsg),
         |b, cogs| apply_unscale_cogs(b, cogs, None),
     ).await?;
-    let (bytes, ct) = encode_temporal_selected_output(comp.selected, out_w, out_h, out_bbox, dst_epsg, eff_fmt, ct, false, pq)?;
+    let (bytes, ct) = encode_temporal_selected_output(
+        comp.selected,
+        &TemporalOutputSpec { out_w, out_h, bbox: out_bbox, epsg: dst_epsg, fmt: eff_fmt, ct, auto_fmt: false },
+        pq,
+    )?;
     Ok((bytes, ct, comp.used_assets))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_catalog_subroute<B>(
-    engine: Arc<TileEngine>, catalog: Arc<dyn SceneCatalog>, method: Method, sub: &[&str],
-    pq: ParsedQuery, req: hyper::Request<B>, path: &str, raw_query: &str, if_none_match: Option<&str>,
+    ctx: crate::http::RequestCtx<'_>,
+    catalog: Arc<dyn SceneCatalog>,
+    method: Method,
+    sub: &[&str],
+    pq: ParsedQuery,
+    req: hyper::Request<B>,
 ) -> Resp
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
+    let crate::http::RequestCtx { engine, path, raw_query, if_none_match, .. } = ctx;
+    let engine = Arc::clone(engine);
     if matches!(sub, ["statistics"]) && matches!(method, Method::GET | Method::POST) {
         return stats::handle_temporal_mosaic_statistics(&engine, &method, pq, catalog, req).await.unwrap_or_else(|e| crate::http::responses::error_to_http_response(&e));
     }
@@ -189,11 +246,16 @@ where
             let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext((sub.len() == 3).then_some(sub[2]), bbox_ext)?);
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.coord_crs_epsg, pq.coord_crs_3857, explicit_dims, pq.max_size, pq.width, pq.height)?;
-            let (b, ct, used) = render_temporal_mosaic_bbox(&engine, catalog.as_ref(), out_bbox, wgs_bbox, &dst_crs, dst_epsg, out_w, out_h, None, &pq, ext_opt.or(pq.format_param.as_deref()).unwrap_or("png")).await?;
+            let (b, ct, used) = render_temporal_mosaic_bbox(
+                &engine,
+                catalog.as_ref(),
+                &TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: None, ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png") },
+                &pq,
+            ).await?;
             x_assets = used; geo_meta = Some((out_bbox, Some(dst_epsg), false)); Ok((b, ct))
         }.await,
-        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => handle_temporal_feature(&engine, catalog.as_ref(), &pq, None, s.strip_prefix("feature."), req, &mut geo_meta, &mut x_assets).await,
-        (&Method::POST, ["feature", dims_ext]) => handle_temporal_feature(&engine, catalog.as_ref(), &pq, Some(dims_ext), None, req, &mut geo_meta, &mut x_assets).await,
+        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (None, s.strip_prefix("feature.")), req, &mut geo_meta, &mut x_assets).await,
+        (&Method::POST, ["feature", dims_ext]) => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (Some(dims_ext), None), req, &mut geo_meta, &mut x_assets).await,
         _ => Err(EngineError::NotFound(path.to_string())),
     };
     let mut resp = to_http_response(&engine, res, if_none_match);
@@ -201,10 +263,9 @@ where
     resp
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_temporal_feature<B>(
-    engine: &TileEngine, catalog: &dyn SceneCatalog, pq: &ParsedQuery, dims_ext_opt: Option<&str>,
-    feat_ext_opt: Option<&str>, req: hyper::Request<B>,
+    engine: &TileEngine, catalog: &dyn SceneCatalog, pq: &ParsedQuery,
+    (dims_ext_opt, feat_ext_opt): (Option<&str>, Option<&str>), req: hyper::Request<B>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>, x_assets: &mut Vec<String>,
 ) -> Result<(Bytes, &'static str), EngineError>
 where
@@ -215,7 +276,12 @@ where
     let geojson: serde_json::Value = serde_json::from_slice(&read_limited_body(req.into_body()).await?).map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(&mask, bbox, resolve_bbox_dst_crs(pq), pq.coord_crs_epsg, explicit_dims, pq.max_size, pq.width, pq.height)?;
-    let (b, ct, used) = render_temporal_mosaic_bbox(engine, catalog, out_bbox, bbox, &dst_crs, dst_epsg, out_w, out_h, pq.shape_mask.then_some(&mask), pq, ext_opt.or(pq.format_param.as_deref()).unwrap_or("png")).await?;
+    let (b, ct, used) = render_temporal_mosaic_bbox(
+        engine,
+        catalog,
+        &TemporalBboxTarget { out_bbox, wgs_bbox: bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: pq.shape_mask.then_some(&mask), ext: ext_opt.or(pq.format_param.as_deref()).unwrap_or("png") },
+        pq,
+    ).await?;
     *x_assets = used; *geo_meta = Some((out_bbox, Some(dst_epsg), false));
     Ok((b, ct))
 }

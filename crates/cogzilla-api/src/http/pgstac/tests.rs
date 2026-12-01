@@ -1231,10 +1231,13 @@ fn temporal_output_encoder_colour_and_band_parity() {
 
     let pq = crate::http::query::parse_query(Some("rescale=0,255"));
 
+    use crate::http::mosaic_bitemporal::TemporalOutputSpec;
     // 1-band greyscale PNG encodes as PNG greyscale-alpha (color type 4) or greyscale (0).
     let sel1 = Selected { bands: 1, values: vec![10.0, 20.0, 30.0, 40.0] };
     let (png1, ct1) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel1, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+        sel1,
+        &TemporalOutputSpec { out_w: 2, out_h: 2, bbox: [0.0, 0.0, 1.0, 1.0], epsg: 4326, fmt: OutputFormat::Png, ct: "image/png", auto_fmt: false },
+        &pq,
     )
     .unwrap();
     assert_eq!(ct1, "image/png");
@@ -1245,7 +1248,9 @@ fn temporal_output_encoder_colour_and_band_parity() {
     // 3-band PNG with identical RGB values still encodes as colour RGB/RGBA (color type 2 or 6).
     let sel3 = Selected { bands: 3, values: vec![100.0; 12] };
     let (png3, ct3) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel3, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+        sel3,
+        &TemporalOutputSpec { out_w: 2, out_h: 2, bbox: [0.0, 0.0, 1.0, 1.0], epsg: 4326, fmt: OutputFormat::Png, ct: "image/png", auto_fmt: false },
+        &pq,
     )
     .unwrap();
     assert_eq!(ct3, "image/png");
@@ -1254,14 +1259,18 @@ fn temporal_output_encoder_colour_and_band_parity() {
     // 2-band visual output is rejected consistently.
     let sel2 = Selected { bands: 2, values: vec![1.0; 8] };
     assert!(crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel2, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Png, "image/png", false, &pq,
+        sel2,
+        &TemporalOutputSpec { out_w: 2, out_h: 2, bbox: [0.0, 0.0, 1.0, 1.0], epsg: 4326, fmt: OutputFormat::Png, ct: "image/png", auto_fmt: false },
+        &pq,
     )
     .is_err());
 
     // NPY output produces a valid NPY header.
     let sel_npy = Selected { bands: 1, values: vec![1.5, 2.5, 3.5, 4.5] };
     let (npy, ct_npy) = crate::http::mosaic_bitemporal::encode_temporal_selected_output(
-        sel_npy, 2, 2, [0.0, 0.0, 1.0, 1.0], 4326, OutputFormat::Npy, "application/x-binary", false, &pq,
+        sel_npy,
+        &TemporalOutputSpec { out_w: 2, out_h: 2, bbox: [0.0, 0.0, 1.0, 1.0], epsg: 4326, fmt: OutputFormat::Npy, ct: "application/x-binary", auto_fmt: false },
+        &pq,
     )
     .unwrap();
     assert_eq!(ct_npy, "application/x-binary");

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_tiler::deps::io::OpenedCog;
 use cogzilla_tiler::stac::native_assets::{
-    NativeOpenedZarrAsset, open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
+    open_multi_epoch_assets_with_zarr, resolve_stac_assets_with_zarr,
 };
 
 pub(crate) use cogzilla_tiler::stac::native_assets::{
@@ -61,25 +61,64 @@ pub(crate) use cogzilla_tiler::stac::rewrite_stac_expr;
 #[cfg(feature = "pgstac")]
 pub(crate) use cogzilla_tiler::stac::inspect_temporal_window_expr;
 
-#[allow(clippy::too_many_arguments)]
-async fn open_server_zarr(
-    store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>,
-    sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool,
-) -> Result<Arc<NativeOpenedZarrAsset>, cogzilla_tiler::TilerError> {
-    crate::http::zarr::open_zarr_asset(
-        &store, &href, v.as_deref(), g.as_deref(), &sel, bidx, decode_times, cube_hint.as_deref(), require_pinned,
-    ).await
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StacZarrOpenOpts<'a> {
+    pub(crate) top_variable: Option<&'a str>,
+    pub(crate) top_group: Option<&'a str>,
+    pub(crate) top_sel: &'a [String],
+    pub(crate) decode_times: bool,
+    pub(crate) nodata: Option<f64>,
+    pub(crate) require_pinned: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl Default for StacZarrOpenOpts<'_> {
+    fn default() -> Self {
+        Self {
+            top_variable: None,
+            top_group: None,
+            top_sel: &[],
+            decode_times: true,
+            nodata: None,
+            require_pinned: false,
+        }
+    }
+}
+
 pub(crate) async fn resolve_stac_assets_poly(
-    engine: &TileEngine, item: &StacItem, requested_assets: &[String], slot_zarr_opts: &[StacZarrSlotOpts],
-    top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
-    decode_times: bool, expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
+    engine: &TileEngine,
+    item: &StacItem,
+    requested_assets: &[String],
+    slot_zarr_opts: &[StacZarrSlotOpts],
+    expr_raw: Option<&str>,
+    opts: &StacZarrOpenOpts<'_>,
 ) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
     resolve_stac_assets_with_zarr(
-        &engine.store, item, requested_assets, slot_zarr_opts, top_variable, top_group, top_sel,
-        decode_times, expr_raw, nodata, require_pinned, open_server_zarr,
+        &engine.store,
+        item,
+        requested_assets,
+        slot_zarr_opts,
+        opts.top_variable,
+        opts.top_group,
+        opts.top_sel,
+        opts.decode_times,
+        expr_raw,
+        opts.nodata,
+        opts.require_pinned,
+        |store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>, sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool| async move {
+            crate::http::zarr::open_zarr_asset(
+                &store,
+                &href,
+                &crate::http::zarr::ZarrOpenOpts {
+                    variable_hint: v.as_deref(),
+                    group_hint: g.as_deref(),
+                    sel: &sel,
+                    bidx_0based: bidx,
+                    decode_times,
+                    cube_vars_hint: cube_hint.as_deref(),
+                    require_pinned,
+                },
+            ).await
+        },
     ).await
 }
 
@@ -87,7 +126,7 @@ pub async fn resolve_stac_assets(
     engine: &TileEngine, item: &StacItem, requested_assets: &[String], expr_raw: Option<&str>, nodata: Option<f64>,
 ) -> Result<(Vec<String>, Vec<Arc<OpenedCog>>, Option<String>), EngineError> {
     let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
-        engine, item, requested_assets, &[], None, None, &[], true, expr_raw, nodata, false,
+        engine, item, requested_assets, &[], expr_raw, &StacZarrOpenOpts { nodata, ..Default::default() },
     ).await?;
     match resolved {
         ResolvedAssets::AllCog(cogs) => Ok((names, cogs, rewritten_expr)),
@@ -106,14 +145,37 @@ pub(crate) fn plan_multi_epoch_stac(
     cogzilla_tiler::stac::plan_multi_epoch_stac(items, &specs, asset_bidx_by_name, expr_raw, top_bidx)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_multi_epoch_assets(
-    engine: &TileEngine, items: &[Arc<StacItem>], plan: &MultiEpochPlan,
-    top_variable: Option<&str>, top_group: Option<&str>, top_sel: &[String],
-    decode_times: bool, nodata: Option<f64>, require_pinned: bool,
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    plan: &MultiEpochPlan,
+    opts: &StacZarrOpenOpts<'_>,
 ) -> Result<ResolvedAssets, EngineError> {
     open_multi_epoch_assets_with_zarr(
-        &engine.store, items, plan, top_variable, top_group, top_sel, decode_times, nodata, require_pinned, open_server_zarr,
+        &engine.store,
+        items,
+        plan,
+        opts.top_variable,
+        opts.top_group,
+        opts.top_sel,
+        opts.decode_times,
+        opts.nodata,
+        opts.require_pinned,
+        |store: Arc<cogzilla_tiler::deps::io::CogStore>, href: String, v: Option<String>, g: Option<String>, sel: Vec<String>, bidx: Option<u64>, decode_times: bool, cube_hint: Option<Vec<String>>, require_pinned: bool| async move {
+            crate::http::zarr::open_zarr_asset(
+                &store,
+                &href,
+                &crate::http::zarr::ZarrOpenOpts {
+                    variable_hint: v.as_deref(),
+                    group_hint: g.as_deref(),
+                    sel: &sel,
+                    bidx_0based: bidx,
+                    decode_times,
+                    cube_vars_hint: cube_hint.as_deref(),
+                    require_pinned,
+                },
+            ).await
+        },
     ).await
 }
 

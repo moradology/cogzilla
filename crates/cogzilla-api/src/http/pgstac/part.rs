@@ -14,7 +14,7 @@ use crate::http::array_type::ArrayRule;
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
 use crate::http::paint::Paint;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, db_error, detail, engine_error, no_content, pixel_items, placed_as, resolve_planes_kind};
+use crate::http::pgstac::{Ctx, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed_as, resolve_planes_kind};
 use crate::http::pgstac::search::collect_scenes;
 use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets, resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes};
 use crate::http::query::ParsedQuery;
@@ -53,20 +53,26 @@ pub(super) async fn run_crs_mosaic(
     render_crs_bbox_mosaic(&engine.tiler, params, cb).await
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn part_image(
-    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, geometry: &Value, bbox: [f64; 4],
-    mask: Option<&PolygonMask>, size: PartSize, ext: Option<&str>, pq: ParsedQuery, pairs: &[(String, String)],
-) -> Resp {
-    part_image_of(ctx, pg, hash, geometry, None, bbox, mask, size, ext, pq, pairs).await
+pub(super) struct PartImageSpec<'a> {
+    pub(super) hash: &'a str,
+    pub(super) geometry: &'a Value,
+    pub(super) searched: Option<&'a Value>,
+    pub(super) bbox: [f64; 4],
+    pub(super) mask: Option<&'a PolygonMask>,
+    pub(super) size: PartSize,
+    pub(super) ext: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn part_image_of(
-    ctx: &Ctx<'_>, pg: &PgStac, hash: &str, geometry: &Value, searched: Option<&Value>,
-    bbox: [f64; 4], mask: Option<&PolygonMask>, size: PartSize, ext: Option<&str>,
-    mut pq: ParsedQuery, pairs: &[(String, String)],
+pub(super) async fn part_image(
+    ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
+    part_image_of(ctx, pg, spec, pq, pairs).await
+}
+
+pub(super) async fn part_image_of(
+    ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
+) -> Resp {
+    let PartImageSpec { hash, geometry, searched, bbox, mask, size, ext } = *spec;
     let res: Result<Resp, Resp> = async {
         if let Some(resp) = format_error(ext) { return Err(resp); }
         let index = normalized_index_as_band_math(&mut pq, ext);
@@ -108,7 +114,7 @@ pub(super) async fn part_image_of(
         let whole_box = matches!(format, Some((OutputFormat::Jpeg { .. }, _))) && pq.rescale.is_empty();
         let mask = (!whole_box).then_some(mask).flatten();
         let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
-        let items = pixel_items(ctx, pg, geometry, hash, query.limits, &names, grid, query.lookup).await.map_err(|e| db_error(&e))?;
+        let items = pixel_items(ctx, pg, &PixelItemsQuery { geometry, hash, limits: query.limits, names: &names, grid, lookup: query.lookup }).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
 
@@ -168,7 +174,6 @@ pub(super) async fn part_image_of(
     match res { Ok(r) | Err(r) => r }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn feature_image(
     ctx: &Ctx<'_>, pg: &PgStac, hash: &str, rest: &[&str],
     body: Option<&Bytes>, pq: ParsedQuery, pairs: &[(String, String)],
@@ -177,5 +182,6 @@ pub(super) async fn feature_image(
     let geojson = match parse_feature_body(body) { Ok(g) => g, Err(r) => return r };
     let (mask, bbox) = match PolygonMask::from_geojson(&polygons_of_collection(&geojson)) { Ok(m) => m, Err(e) => return engine_error(&e.into()) };
     let mask_opt = pq.shape_mask.then_some(&mask);
-    part_image(ctx, pg, hash, &bbox_polygon(bbox), bbox, mask_opt, size, ext, pq, pairs).await
+    let geom = bbox_polygon(bbox);
+    part_image(ctx, pg, &PartImageSpec { hash, geometry: &geom, searched: None, bbox, mask: mask_opt, size, ext }, pq, pairs).await
 }

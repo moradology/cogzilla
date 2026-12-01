@@ -576,7 +576,6 @@ pub fn check_item_asset_options(
 }
 
 /// Mutate a `/stac` JSON response in-place to match titiler-pgstac's item response shapes.
-#[allow(clippy::too_many_arguments)]
 pub fn fixup_item_json_doc(
     sub: &[&str],
     extent: Option<([f64; 4], i64, i64)>,

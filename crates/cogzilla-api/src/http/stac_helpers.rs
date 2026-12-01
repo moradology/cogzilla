@@ -106,16 +106,35 @@ pub(super) fn stac_stats_band_math<A: StacAssetLike>(
     Ok((cogs, slot_bands, Some(compiled)))
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StacBboxRenderSpec<'a> {
+    pub(super) slot_bands: Option<&'a [u16]>,
+    pub(super) bbox: [f64; 4],
+    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    pub(super) native_preview: bool,
+    pub(super) out_w: u32,
+    pub(super) out_h: u32,
+    pub(super) poly_mask: Option<&'a PolygonMask>,
+    pub(super) bands: &'a RenderStyle,
+    pub(super) resample: ResampleMode,
+    pub(super) fmt: OutputFormat,
+    pub(super) nodata: Option<f32>,
+    pub(super) custom_lut: Option<&'a CustomColormap>,
+    pub(super) cf: Option<&'a ColorFormula>,
+    pub(super) return_mask: bool,
+    pub(super) unscale: bool,
+    pub(super) ortho: &'a cogzilla_tiler::ortho::OrthoOptions,
+}
+
 pub(super) async fn render_stac_bbox_opt_with_ortho(
-    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], slot_bands: Option<&[u16]>,
-    bbox: [f64; 4], dst_crs: &cogzilla_tiler::deps::proj::CrsModel, native_preview: bool,
-    out_w: u32, out_h: u32, poly_mask: Option<&PolygonMask>, bands: &RenderStyle,
-    resample: ResampleMode, fmt: OutputFormat, nodata: Option<f32>,
-    custom_lut: Option<&CustomColormap>, cf: Option<&ColorFormula>,
-    return_mask: bool, unscale: bool, ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
+    spec: &StacBboxRenderSpec<'_>,
 ) -> Result<Bytes, EngineError> {
-    tile_helpers::render_stac_bbox_opt_with_ortho(&engine.tiler, cogs, slot_bands, bbox, dst_crs, native_preview, out_w, out_h, poly_mask, bands, resample, fmt, nodata, custom_lut, cf, return_mask, unscale, ortho).await
+    tile_helpers::render_stac_bbox_opt_with_ortho(
+        &engine.tiler, cogs, spec.slot_bands, spec.bbox, spec.dst_crs, spec.native_preview,
+        spec.out_w, spec.out_h, spec.poly_mask, spec.bands, spec.resample, spec.fmt,
+        spec.nodata, spec.custom_lut, spec.cf, spec.return_mask, spec.unscale, spec.ortho,
+    ).await
 }
 
 pub(super) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::deps::proj::CrsModel, u16)> {

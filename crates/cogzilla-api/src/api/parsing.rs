@@ -556,20 +556,35 @@ pub fn filter_tile_template_query(raw_query: &str) -> String {
         .join("&")
 }
 
+/// Parameters for [`apply_tilejson_overrides`].
+#[derive(Debug, Clone, Copy)]
+pub struct TileJsonOverrideParams<'a> {
+    pub tile_scale: Option<u32>,
+    pub tile_format: Option<&'a str>,
+    pub minzoom: Option<u8>,
+    pub maxzoom: Option<u8>,
+    pub host: &'a str,
+    pub route_prefix: &'a str,
+    pub tms: &'a str,
+    pub raw_query: &'a str,
+}
+
 /// Apply TiTiler `minzoom`, `maxzoom`, `tile_format`, and `tile_scale` query overrides to a
 /// TileJSON document, stripping those TileJSON-only params from the forwarded tile URL template.
-#[allow(clippy::too_many_arguments)]
 pub fn apply_tilejson_overrides(
     tj: &mut serde_json::Value,
-    tile_scale: Option<u32>,
-    tile_format: Option<&str>,
-    minzoom: Option<u8>,
-    maxzoom: Option<u8>,
-    host: &str,
-    route_prefix: &str,
-    tms: &str,
-    raw_query: &str,
+    params: &TileJsonOverrideParams<'_>,
 ) {
+    let TileJsonOverrideParams {
+        tile_scale,
+        tile_format,
+        minzoom,
+        maxzoom,
+        host,
+        route_prefix,
+        tms,
+        raw_query,
+    } = *params;
     let origin = super::normalize_http_origin(host);
     let filtered_query: String = raw_query
         .split('&')

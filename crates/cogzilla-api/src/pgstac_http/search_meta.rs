@@ -359,19 +359,34 @@ pub fn bounding_box(bounds: [f64; 4]) -> Value {
     })
 }
 
+/// Parameters for [`render_wmts_xml`].
+#[derive(Debug, Clone, Copy)]
+pub struct PgStacWmtsRenderSpec<'a> {
+    pub host: &'a str,
+    pub base: &'a str,
+    pub raw_query: &'a str,
+    pub title: &'a str,
+    pub bounds: [f64; 4],
+    pub tile_format: &'a str,
+    pub media_type: &'a str,
+    pub use_epsg: bool,
+}
+
 /// Render an OGC WMTS 1.0.0 Capabilities XML document for WebMercatorQuad layers.
-#[allow(clippy::too_many_arguments)]
 pub fn render_wmts_xml(
-    host: &str,
-    base: &str,
-    raw_query: &str,
-    title: &str,
-    bounds: [f64; 4],
-    tile_format: &str,
-    media_type: &str,
-    use_epsg: bool,
+    spec: &PgStacWmtsRenderSpec<'_>,
     layers: &[(String, String, (i64, i64))],
 ) -> String {
+    let PgStacWmtsRenderSpec {
+        host,
+        base,
+        raw_query,
+        title,
+        bounds,
+        tile_format,
+        media_type,
+        use_epsg,
+    } = *spec;
     const TMS: &str = "WebMercatorQuad";
     let origin = crate::api::normalize_http_origin(host);
     let this_url = if raw_query.is_empty() {

@@ -9,11 +9,11 @@ use crate::http::Resp;
 use crate::http::parsing::{parse_bbox4, parse_y_scale_ext};
 use crate::http::pgstac::{Ctx, bitemporal, detail, engine_error, invalid_param, json_resp, method_not_allowed, missing_query_param, no_content, param_error};
 use crate::http::pgstac::collections::{WmtsSource, collection_mosaic, mosaic_extent, tilejson, tileset, tilesets, wmts};
-use crate::http::pgstac::part::{feature_image, part_image};
+use crate::http::pgstac::part::{PartImageSpec, feature_image, part_image};
 use crate::http::pgstac::point::point_values;
 use crate::http::pgstac::search::{find_search, geometry_assets, list, register, tile_assets_geom, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::stats::mosaic_statistics;
-use crate::http::pgstac::tile::{render_non_mercator_tms_tile, tile};
+use crate::http::pgstac::tile::{PgTileReq, render_non_mercator_tms_tile, tile};
 use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_grid, part_size_from_query, path_size, point_coords, query_pairs, render_query_error, tile_bounds_error, tileset_format_error};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
@@ -69,7 +69,8 @@ where
                     Err(e) => return engine_error(&e),
                 }
             };
-            Box::pin(mosaic_route(&ctx, pg, &format!("/{family}/{id}"), &rec, rest, body.as_ref(), pq, &pairs)).await
+            let base = format!("/{family}/{id}");
+            Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, rec: &rec, rest, body: body.as_ref() }, pq, &pairs)).await
         }
         _ => not_found(),
     }
@@ -135,17 +136,21 @@ fn posted_in_degrees(body: &Bytes) -> Option<Bytes> {
     posted_geojson_3857_to_4326(body).map(Bytes::from)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MosaicRouteReq<'a> {
+    pub(super) base: &'a str,
+    pub(super) rec: &'a SearchRecord,
+    pub(super) rest: &'a [&'a str],
+    pub(super) body: Option<&'a Bytes>,
+}
+
 pub(super) async fn mosaic_route(
     ctx: &Ctx<'_>,
     pg: &PgStac,
-    base: &str,
-    rec: &SearchRecord,
-    rest: &[&str],
-    body: Option<&Bytes>,
+    req: &MosaicRouteReq<'_>,
     mut pq: ParsedQuery,
     pairs: &[(String, String)],
 ) -> Resp {
+    let MosaicRouteReq { base, rec, rest, body } = *req;
     let not_found = || detail(StatusCode::NOT_FOUND, "Not Found");
     if body.is_some() != (route_method(rest) == Some(Method::POST)) {
         return if body.is_some() && route_method(rest).is_none() { not_found() } else { method_not_allowed(route_method(rest)) };
@@ -167,7 +172,13 @@ pub(super) async fn mosaic_route(
         None => (body, pairs),
     };
     if pq.has_temporal_windows() && ctx.only.is_none() && is_temporal_mosaic_route(rest) {
-        return Box::pin(bitemporal::handle_pgstac_temporal_mosaic(ctx, pg, base, rec, rest, body, as_posted, pq, pairs)).await;
+        return Box::pin(bitemporal::handle_pgstac_temporal_mosaic(
+            ctx,
+            pg,
+            &bitemporal::PgTemporalMosaicReq { base, rec, rest, body, as_posted },
+            pq,
+            pairs,
+        )).await;
     }
     match rest {
         ["info"] => json_resp(StatusCode::OK, &build_info_doc(ctx.host, base, rec)),
@@ -228,7 +239,7 @@ pub(super) async fn mosaic_route(
                     Ok(_) if format_error(Some(ext)).is_some() => format_error(Some(ext)).unwrap_or_else(not_found),
                     Ok(None) if pq.assets.is_empty() => missing_query_param("assets"),
                     Ok(None) => no_content(),
-                    Ok(Some(coord)) => tile(ctx, pg, &rec.hash, coord, scale, ext, pq, pairs).await,
+                    Ok(Some(coord)) => tile(ctx, pg, coord, &PgTileReq { id: &rec.hash, scale, ext }, pq, pairs).await,
                 }
             } else {
                 match parse_tms_addr(tms_def, zs, xs, y) {
@@ -236,7 +247,7 @@ pub(super) async fn mosaic_route(
                     Ok(_) if format_error(Some(ext)).is_some() => format_error(Some(ext)).unwrap_or_else(not_found),
                     Ok(None) if pq.assets.is_empty() => missing_query_param("assets"),
                     Ok(None) => no_content(),
-                    Ok(Some(addr)) => render_non_mercator_tms_tile(ctx, pg, &rec.hash, tms_def, addr, scale, ext, pq, pairs).await,
+                    Ok(Some(addr)) => render_non_mercator_tms_tile(ctx, pg, tms_def, addr, &PgTileReq { id: &rec.hash, scale, ext }, pq, pairs).await,
                 }
             }
         }
@@ -250,7 +261,8 @@ pub(super) async fn mosaic_route(
             };
             let Some(ext) = ext else { return invalid_param("path", "format", "Input should be 'png', 'npy', 'tif', 'tiff', 'jpeg', 'jpg', 'jp2', 'webp' or 'pngraw'"); };
             let size = match part_size_from_query(pairs) { Ok(s) => s, Err(r) => return r };
-            part_image(ctx, pg, &rec.hash, &bbox_polygon(bbox), bbox, None, size, Some(ext), pq, pairs).await
+            let geom = bbox_polygon(bbox);
+            part_image(ctx, pg, &PartImageSpec { hash: &rec.hash, geometry: &geom, searched: None, bbox, mask: None, size, ext: Some(ext) }, pq, pairs).await
         }
         ["bbox", bbox, "assets"] => {
             let Some(([w, s, e, n], None)) = parse_bbox4(bbox) else { return not_found(); };
@@ -278,7 +290,8 @@ pub(super) async fn mosaic_route(
         ["bbox", seg, dims] => {
             let Some((bbox, None)) = parse_bbox4(seg) else { return not_found(); };
             let (size, ext) = match path_size(dims, pairs) { Ok(p) => p, Err(r) => return r };
-            part_image(ctx, pg, &rec.hash, &bbox_polygon(bbox), bbox, None, size, ext, pq, pairs).await
+            let geom = bbox_polygon(bbox);
+            part_image(ctx, pg, &PartImageSpec { hash: &rec.hash, geometry: &geom, searched: None, bbox, mask: None, size, ext }, pq, pairs).await
         }
         ["statistics"] => mosaic_statistics(ctx, pg, &rec.hash, body, as_posted, pq, pairs).await,
         ["point", lonlat] => point_values(ctx, pg, &rec.hash, lonlat, &pq, pairs).await,

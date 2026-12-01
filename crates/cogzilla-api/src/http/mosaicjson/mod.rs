@@ -121,39 +121,43 @@ fn is_temporal_mosaic_route(method: &Method, segs: &[&str]) -> bool {
     cogzilla_tiler::mosaic::catalog_ops::is_temporal_mosaic_subroute(*method == Method::GET, *method == Method::POST, sub, valid_tile)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_temporal_mosaic<B>(
-    engine: Arc<TileEngine>, method: Method, segs: &[&str], pq: ParsedQuery, req: Request<B>,
-    path: &str, raw_query: &str, if_none_match: Option<&str>,
+    ctx: RequestCtx<'_>, method: Method, segs: &[&str], pq: ParsedQuery, req: Request<B>,
 ) -> Resp
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) { return to_http_response(&engine, Err(e), if_none_match); }
+    let RequestCtx { engine, path, raw_query, if_none_match, .. } = ctx;
+    if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) { return to_http_response(engine, Err(e), if_none_match); }
     let (cat_res, sub): (Result<Arc<dyn SceneCatalog>, EngineError>, &[&str]) = match segs {
         ["mosaicjson", rest @ ..] => (match pq.urls.first() {
-            Some(u) => super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(&engine, u, raw_query).await,
+            Some(u) => super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, u, raw_query).await,
             None => Err(EngineError::BadRequest("missing ?url=".into())),
         }, rest),
         ["mosaic", "tiles", ..] => (if pq.urls.len() == 1 {
-            super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(&engine, &pq.urls[0], raw_query).await
+            super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, &pq.urls[0], raw_query).await
         } else { Err(EngineError::BadRequest("temporal mosaic differencing requires a single ?url= catalog".into())) }, &segs[1..]),
         ["mosaic", cat_name, rest @ ..] => (engine.get_catalog(cat_name).ok_or_else(|| EngineError::NotFound(format!("unknown mosaic catalog '{cat_name}'"))), rest),
         _ => unreachable!(),
     };
-    let catalog = match cat_res { Ok(c) => c, Err(e) => return to_http_response(&engine, Err(e), if_none_match) };
+    let catalog = match cat_res { Ok(c) => c, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
     if method == Method::GET && let Some((tms, zs, xs, ys)) = match sub {
         ["tiles", tms, zs, xs, ys] => Some((*tms, zs, xs, ys)),
         ["tiles", zs, xs, ys] => Some(("WebMercatorQuad", zs, xs, ys)),
         _ => None,
     } {
         let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
-            return to_http_response(&engine, Err(EngineError::BadRequest("invalid mosaic tile coord".into())), if_none_match);
+            return to_http_response(engine, Err(EngineError::BadRequest("invalid mosaic tile coord".into())), if_none_match);
         };
-        return super::mosaic_bitemporal::render_temporal_mosaic_tile(&engine, catalog, tms, (z, x, y, sc, ext), &pq, path, raw_query, if_none_match).await;
+        return super::mosaic_bitemporal::render_temporal_mosaic_tile(
+            engine,
+            catalog,
+            &super::mosaic_bitemporal::TemporalTileReq { tms, z, x, y, sc, ext, path, raw_query, if_none_match },
+            &pq,
+        ).await;
     }
-    super::mosaic_bitemporal::handle_catalog_subroute(engine, catalog, method, sub, pq, req, path, raw_query, if_none_match).await
+    super::mosaic_bitemporal::handle_catalog_subroute(ctx, catalog, method, sub, pq, req).await
 }
 
 pub(super) async fn handle<B>(ctx: RequestCtx<'_>, method: Method, segs: &[&str], pq: ParsedQuery, req: Request<B>) -> Resp
@@ -161,13 +165,13 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
+    let RequestCtx { engine, path, raw_query, forwarded_prefix, if_none_match, .. } = ctx;
     let engine = Arc::clone(engine);
     if pq.has_percentile_rescale() {
         return error_to_http_response(&EngineError::BadRequest("rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max".into()));
     }
     if pq.has_temporal_windows() && is_temporal_mosaic_route(&method, segs) {
-        return Box::pin(handle_temporal_mosaic(engine, method, segs, pq, req, path, raw_query, if_none_match)).await;
+        return Box::pin(handle_temporal_mosaic(ctx, method, segs, pq, req)).await;
     }
     if method == Method::POST && path == "/mosaic/register" {
         return to_http_response(&engine, routes::handle_register(&engine, forwarded_prefix, req).await, if_none_match);
@@ -198,8 +202,8 @@ where
                 let (mosaic, body) = (endpoint.resolve(&engine).await?, read_limited_body(req.into_body()).await?);
                 analytics::handle_mosaic_catalog_profile(&engine, mosaic.as_catalog().as_ref(), &pq, raw_query, &body).await
             }.await,
-            [f] if *f == "feature" || f.starts_with("feature.") => routes::handle_mosaic_feature(&engine, &endpoint, &pq, None, f.strip_prefix("feature."), segs.last().copied(), req, &mut geo_meta, &mut x_assets).await,
-            ["feature", dims_ext] => routes::handle_mosaic_feature(&engine, &endpoint, &pq, Some(dims_ext), None, segs.last().copied(), req, &mut geo_meta, &mut x_assets).await,
+            [f] if *f == "feature" || f.starts_with("feature.") => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: None, feat_ext_opt: f.strip_prefix("feature."), last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
+            ["feature", dims_ext] => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: Some(dims_ext), feat_ext_opt: None, last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
             _ => return method_not_allowed_for_sub(sub),
         };
         let mut resp = to_http_response(&engine, res, if_none_match);
@@ -209,13 +213,13 @@ where
 
     if method == Method::GET && !matches!(sub, ["validate" | "statistics" | "feature" | "points" | "profile", ..]) {
         if let ["tiles", tms, zs, xs, ys] = sub && *ys != "assets" {
-            return tiles::render_mosaic_endpoint_tile(&engine, &endpoint, tms, (zs, xs, ys), &pq, path, raw_query, segs.last().copied(), if_none_match).await;
+            return tiles::render_mosaic_endpoint_tile(&engine, &endpoint, &tiles::MosaicTileReq { tms, zs, xs, ys, path, raw_query, last_seg: segs.last().copied(), if_none_match }, &pq).await;
         }
         if let ["tiles", zs, xs, ys] = sub {
-            return tiles::render_mosaic_endpoint_tile(&engine, &endpoint, "WebMercatorQuad", (zs, xs, ys), &pq, path, raw_query, segs.last().copied(), if_none_match).await;
+            return tiles::render_mosaic_endpoint_tile(&engine, &endpoint, &tiles::MosaicTileReq { tms: "WebMercatorQuad", zs, xs, ys, path, raw_query, last_seg: segs.last().copied(), if_none_match }, &pq).await;
         }
         let (mut geo_meta, mut x_assets) = (None, Vec::new());
-        let res = routes::handle_mosaic_get(&engine, &endpoint, sub, &pq, host, forwarded_prefix, path, raw_query, segs.last().copied(), &mut geo_meta, &mut x_assets).await;
+        let res = routes::handle_mosaic_get(ctx, &endpoint, sub, &pq, segs.last().copied(), &mut geo_meta, &mut x_assets).await;
         let mut resp = to_http_response(&engine, res, if_none_match);
         attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
         return resp;

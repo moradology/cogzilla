@@ -16,7 +16,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::finalize_image_output;
 use crate::http::band_request::apply_unscale_cogs;
 use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
-use crate::http::ogc::{build_tile_request, method_not_allowed_resp};
+use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
@@ -252,13 +252,13 @@ async fn handle_registered_tile(
         let mut pq_tile = pq.clone();
         let auto_etag = if pq_tile.has_percentile_rescale() {
             let ext_eff = ext.or(pq_tile.format_param.as_deref()).unwrap_or("png");
-            let (fmt_probe, ct_probe) = parse_ext_format(ext_eff, pq_tile.webp_quality, pq_tile.jpeg_quality)?;
-            crate::stats::auto_rescale::resolve_cog_rescale(engine, &mut pq_tile, &cogs, None, db, st, fmt_probe, ct_probe).await?
+            let _ = parse_ext_format(ext_eff, pq_tile.webp_quality, pq_tile.jpeg_quality)?;
+            crate::stats::auto_rescale::resolve_cog_rescale(engine, &mut pq_tile, &cogs, None, db, st).await?
         } else {
             None
         };
         let pq = &pq_tile;
-        let (mut treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, pq, db, st, false, Some(&cogs[0]))?;
+        let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&cogs[0]))?;
         if pq.unscale {
             apply_unscale_cogs(&mut treq.style, &cogs, None);
         }

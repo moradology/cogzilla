@@ -9,22 +9,26 @@ use super::zarr_caches_for_store;
 pub(crate) type OpenedZarrAsset =
     cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ZarrOpenOpts<'a> {
+    pub(crate) variable_hint: Option<&'a str>,
+    pub(crate) group_hint: Option<&'a str>,
+    pub(crate) sel: &'a [String],
+    pub(crate) bidx_0based: Option<u64>,
+    pub(crate) decode_times: bool,
+    pub(crate) cube_vars_hint: Option<&'a [String]>,
+    pub(crate) require_pinned: bool,
+}
+
 pub(crate) async fn open_zarr_asset(
     io: &Arc<cogzilla_tiler::deps::io::CogStore>,
     href: &str,
-    variable_hint: Option<&str>,
-    group_hint: Option<&str>,
-    sel: &[String],
-    bidx_0based: Option<u64>,
-    decode_times: bool,
-    cube_vars_hint: Option<&[String]>,
-    require_pinned: bool,
+    opts: &ZarrOpenOpts<'_>,
 ) -> Result<Arc<OpenedZarrAsset>, EngineError> {
     let caches = zarr_caches_for_store(io);
     Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
-        io, &caches, href, variable_hint, group_hint, sel, bidx_0based,
-        decode_times, cube_vars_hint, require_pinned,
+        io, &caches, href, opts.variable_hint, opts.group_hint, opts.sel, opts.bidx_0based,
+        opts.decode_times, opts.cube_vars_hint, opts.require_pinned,
     ))
     .await
 }

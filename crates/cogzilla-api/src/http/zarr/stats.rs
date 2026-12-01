@@ -22,7 +22,7 @@ use crate::stats::PolygonMask;
 use super::query::{
     ZarrQuery, open_zarr_reader, parse_output_format, zarr_render_spec_from_query,
 };
-use super::render::{render_zarr_via_reader, resolve_zarr_auto_rescale};
+use super::render::{ZarrRenderGrid, render_zarr_via_reader, resolve_zarr_auto_rescale};
 use crate::http::responses::json_ok;
 use super::ServerZarrReader;
 
@@ -92,9 +92,18 @@ pub(super) async fn handle_statistics(
             q: q.clone(),
         };
         return super::super::statistics::execute_zones_statistics(
-            engine, zones_url, q.common.id_field.as_deref(), q.common.columns.as_deref(),
-            q.common.return_geometry, coord_crs_model.as_ref(), Some(ds_bounds),
-            q.common.bbox_param, q.common.bbox_crs.as_ref().map(|(c, _)| c), ndjson,
+            engine,
+            &super::super::statistics::ZonesStatsRequest {
+                zones_url,
+                id_field: q.common.id_field.as_deref(),
+                columns: q.common.columns.as_deref(),
+                return_geometry: q.common.return_geometry,
+                explicit_coord_crs: coord_crs_model.as_ref(),
+                dataset_wgs84_bounds: Some(ds_bounds),
+                bbox_param: q.common.bbox_param,
+                bbox_crs: q.common.bbox_crs.as_ref().map(|(c, _)| c),
+                ndjson,
+            },
             move |mask, _| {
                 let r = runner.clone();
                 async move { Ok((r.run(mask).await?, Vec::new())) }
@@ -150,8 +159,15 @@ pub(super) async fn handle_post_points(
     };
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let doc = super::super::analytics::handle_zarr_points_from_parts(
-        &reader.asset.store, &reader.asset.store_prefix, &reader.asset.meta,
-        reader.asset.dims.x_axis, reader.asset.dims.y_axis, &reader.asset.geo, band_idx,
+        &super::super::analytics::ZarrSampleSource {
+            store: &reader.asset.store,
+            array_prefix: &reader.asset.store_prefix,
+            meta: &reader.asset.meta,
+            x_axis: reader.asset.dims.x_axis,
+            y_axis: reader.asset.dims.y_axis,
+            geo: &reader.asset.geo,
+            band_idx,
+        },
         coord_crs_model.as_ref(), q.zp.resample, q.common.unscale, q.common.nodata,
         q.common.expr_raw.as_deref(), &body,
     )
@@ -198,8 +214,16 @@ pub(super) async fn handle_post_profile(
     )
     .await;
     let doc = super::super::analytics::finish_zarr_profile(
-        &reader.asset.store, &target.store_prefix, target.meta, target.x_axis, target.y_axis,
-        &target.geo, target.band_idx, &prof, resample, q.common.unscale, q.common.nodata,
+        &super::super::analytics::ZarrSampleSource {
+            store: &reader.asset.store,
+            array_prefix: &target.store_prefix,
+            meta: target.meta,
+            x_axis: target.x_axis,
+            y_axis: target.y_axis,
+            geo: &target.geo,
+            band_idx: target.band_idx,
+        },
+        &prof, resample, q.common.unscale, q.common.nodata,
         q.common.expr_raw.as_deref(),
     )
     .await?;
@@ -225,7 +249,9 @@ pub(super) async fn handle_post_feature(
     let (dst_crs, dst_epsg, dst_bounds) =
         resolve_zarr_feature_bounds(&mask, wgs_bbox, q_res.coord_crs, q_res.dst_crs)?;
     let encoded = render_zarr_via_reader(
-        &reader, &dst_crs, dst_bounds, dst_epsg, out_w, out_h, q_res.shape_mask.then_some(&mask),
+        &reader,
+        &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
+        q_res.shape_mask.then_some(&mask),
         &q_res, fmt, content_type,
     )
     .await?;

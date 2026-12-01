@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::deps::zarr::{SelectedVariable, ZarrError, ZarrHierarchy};
 
@@ -18,7 +17,6 @@ use cogzilla_tiler::auto_rescale::{RescaleInput, resolve_cog_rescale_core};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::query::{ParsedQuery, RescaleSpec};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_cog_rescale(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
@@ -26,8 +24,6 @@ pub(crate) async fn resolve_cog_rescale(
     slot_bands: Option<&[u16]>,
     default_bands: u16,
     sample_type: SampleType,
-    _fmt: OutputFormat,
-    _ct: &str,
 ) -> Result<Option<String>, EngineError> {
     if !pq.has_percentile_rescale() {
         return Ok(None);
@@ -61,22 +57,26 @@ pub(crate) async fn resolve_cog_rescale(
     Ok(Some(etag_salt))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ZarrRescaleRequest<'a> {
+    pub(crate) group_path: Option<&'a str>,
+    pub(crate) variable: Option<&'a str>,
+    pub(crate) band_idx: Option<u64>,
+    pub(crate) expression: Option<&'a str>,
+    pub(crate) algorithm: Option<&'a str>,
+    pub(crate) threshold: f32,
+    pub(crate) unscale: bool,
+    pub(crate) nodata: Option<f64>,
+    pub(crate) validator: &'a str,
+}
+
 pub(crate) async fn resolve_zarr_rescale(
     engine: &TileEngine,
     store: &crate::http::zarr::ServerZarrStore,
     hierarchy: &ZarrHierarchy,
     sel_var: &SelectedVariable<'_>,
-    group_path: Option<&str>,
-    variable: Option<&str>,
-    band_idx: Option<u64>,
     rescale: &mut Option<RescaleSpec>,
-    expression: Option<&str>,
-    algorithm: Option<&str>,
-    threshold: f32,
-    unscale: bool,
-    nodata: Option<f64>,
-    validator: &str,
+    req: &ZarrRescaleRequest<'_>,
 ) -> Result<Option<String>, ZarrError> {
     let Some(RescaleSpec::Percentile(p_lo, p_hi)) = *rescale else {
         return Ok(None);
@@ -86,17 +86,17 @@ pub(crate) async fn resolve_zarr_rescale(
         store,
         hierarchy,
         sel_var,
-        group_path,
-        variable,
-        band_idx,
+        req.group_path,
+        req.variable,
+        req.band_idx,
         f64::from(p_lo),
         f64::from(p_hi),
-        expression,
-        algorithm,
-        threshold,
-        unscale,
-        nodata.map(|v| v as f32),
-        validator,
+        req.expression,
+        req.algorithm,
+        req.threshold,
+        req.unscale,
+        req.nodata.map(|v| v as f32),
+        req.validator,
     )
     .await?;
     *rescale = Some(RescaleSpec::Numeric(lo, hi));

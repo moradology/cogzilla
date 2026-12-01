@@ -6,25 +6,39 @@ use serde_json::{Value, json};
 use crate::api::parsing::QueryParseError;
 use super::query_params::{ParamError, parse_bool_strict, query_value, tile_bounds_error};
 use super::search_meta::{
-    bounding_box, encoded_query, info_links, is_doc_negotiation_param, quote_plus, render_wmts_xml,
-    search_json, unknown_asset_message,
+    PgStacWmtsRenderSpec, bounding_box, encoded_query, info_links, is_doc_negotiation_param,
+    quote_plus, render_wmts_xml, search_json, unknown_asset_message,
 };
 use cogzilla_pgstac::{MosaicItem, PgStac, PgStacError, SearchRecord};
 
+/// Parameters for [`build_wmts_xml`].
+#[derive(Debug, Clone, Copy)]
+pub struct PgStacWmtsRequest<'a> {
+    pub host: &'a str,
+    pub base: &'a str,
+    pub raw_query: &'a str,
+    pub title: &'a str,
+    pub bounds: [f64; 4],
+    pub minzoom: i64,
+    pub maxzoom: i64,
+}
+
 /// Validate and parse WMTS parameters and assemble the layer list, then render XML.
-#[allow(clippy::too_many_arguments)]
 pub fn build_wmts_xml(
-    host: &str,
-    base: &str,
-    raw_query: &str,
-    title: &str,
-    bounds: [f64; 4],
-    minzoom: i64,
-    maxzoom: i64,
+    req: &PgStacWmtsRequest<'_>,
     default_layers: Vec<(String, String)>,
     pairs: &[(String, String)],
     query_key_norm: impl Fn(&str) -> String,
 ) -> Result<String, ParamError> {
+    let PgStacWmtsRequest {
+        host,
+        base,
+        raw_query,
+        title,
+        bounds,
+        minzoom,
+        maxzoom,
+    } = *req;
     const TMS: &str = "WebMercatorQuad";
     let of_tiles: Vec<(String, String)> =
         pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
@@ -111,20 +125,21 @@ pub fn build_wmts_xml(
     }
 
     Ok(render_wmts_xml(
-        host,
-        base,
-        raw_query,
-        title,
-        bounds,
-        tile_format,
-        media_type,
-        use_epsg,
+        &PgStacWmtsRenderSpec {
+            host,
+            base,
+            raw_query,
+            title,
+            bounds,
+            tile_format,
+            media_type,
+            use_epsg,
+        },
         &layers,
     ))
 }
 
 /// Build the JSON body for `GET {base}/tiles/{tms}`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_tileset_doc(
     host: &str,
     base: &str,
@@ -183,7 +198,6 @@ pub fn build_tilesets_doc<'a>(
 }
 
 /// Build the TileJSON 3.0.0 document for `GET {base}/{tms}/tilejson.json`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_tilejson_doc(
     host: &str,
     base: &str,
@@ -320,18 +334,31 @@ pub struct ValidatedMosaicRaw {
     pub lookup: cogzilla_pgstac::Lookup,
 }
 
+/// Parsed query flags for [`validate_mosaic_query_raw`].
+#[derive(Debug, Clone, Copy)]
+pub struct MosaicQueryRawInput<'a> {
+    pub has_assets: bool,
+    pub has_percentile_rescale: bool,
+    pub buffer: f32,
+    pub unscale: bool,
+    pub first_non_own_error: Option<&'a QueryParseError>,
+    pub max_assets_per_item: usize,
+}
+
 /// Validate the pure query-parameter portion of `check_mosaic_query`.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_mosaic_query_raw(
-    has_assets: bool,
-    has_percentile_rescale: bool,
-    buffer: f32,
-    unscale: bool,
-    first_non_own_error: Option<&QueryParseError>,
+    input: &MosaicQueryRawInput<'_>,
     pairs: &[(String, String)],
-    max_assets_per_item: usize,
     is_valid_colormap: impl Fn(&str) -> bool,
 ) -> Result<ValidatedMosaicRaw, ParamError> {
+    let MosaicQueryRawInput {
+        has_assets,
+        has_percentile_rescale,
+        buffer,
+        unscale,
+        first_non_own_error,
+        max_assets_per_item,
+    } = *input;
     if !has_assets {
         return Err(ParamError::Missing("assets"));
     }
@@ -388,20 +415,35 @@ pub fn validate_mosaic_query_raw(
     })
 }
 
+/// Parameters for [`query_temporal_window_items`].
+#[derive(Debug, Clone, Copy)]
+pub struct TemporalWindowQuery<'a> {
+    pub windows: &'a [(String, bool)],
+    pub geometry: &'a Value,
+    pub base_limits: cogzilla_pgstac::SearchLimits,
+    pub asset_names: &'a [String],
+    pub grid: Option<cogzilla_pgstac::SampleGrid>,
+    pub lookup: cogzilla_pgstac::Lookup,
+    pub is_intersection: bool,
+    pub referenced_epochs: &'a [usize],
+}
+
 /// Query pgSTAC items across all temporal windows, disabling early-exit for non-`First` windows.
 /// Returns `Ok(None)` when the footprint rule (`is_intersection`) finds no coverage (HTTP 204).
-#[allow(clippy::too_many_arguments)]
 pub async fn query_temporal_window_items(
     pg: &PgStac,
-    windows: &[(String, bool)],
-    geometry: &Value,
-    base_limits: cogzilla_pgstac::SearchLimits,
-    asset_names: &[String],
-    grid: Option<cogzilla_pgstac::SampleGrid>,
-    lookup: cogzilla_pgstac::Lookup,
-    is_intersection: bool,
-    referenced_epochs: &[usize],
+    query: &TemporalWindowQuery<'_>,
 ) -> Result<Option<Vec<std::sync::Arc<Vec<MosaicItem>>>>, PgStacError> {
+    let TemporalWindowQuery {
+        windows,
+        geometry,
+        base_limits,
+        asset_names,
+        grid,
+        lookup,
+        is_intersection,
+        referenced_epochs,
+    } = *query;
     let mut per_win = Vec::with_capacity(windows.len());
     for (search_hash, is_first) in windows {
         let mut lim = base_limits;
@@ -490,7 +532,6 @@ pub async fn register_temporal_windows(
 }
 
 /// Pure path/format/size/query error check for `/collections/{c}/items/{i}/...` before DB lookup.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_item_path_errors(
     is_post: bool,
     rest: &[&str],

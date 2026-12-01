@@ -257,7 +257,7 @@ fn zarr_render_spec_applies_algorithms_expr_colormap_and_color_formula() {
     let render = |qs: &str, plane: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16, fmt: OutputFormat| {
         let q = parse_zarr_q(qs);
         let spec = zarr_render_spec_from_query(&q).unwrap();
-        encode_zarr_plane(plane, w, h, bbox, epsg, &q, &spec, fmt)
+        encode_zarr_plane(plane, (w, h), bbox, epsg, &q, &spec, fmt)
     };
 
     // 1. Unknown algorithm and invalid expression/color_formula must fail validation.
