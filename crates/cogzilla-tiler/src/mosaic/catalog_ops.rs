@@ -12,7 +12,6 @@ use cogzilla_catalog::MosaicJsonCatalog;
 use cogzilla_io::{ByteStore, IoError, OpenedCog};
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_catalog::coverage::SampleGrid;
-use dashmap::DashMap;
 use serde_json::{Value, json};
 
 use crate::block_store::CogBlockStore;
@@ -265,52 +264,20 @@ pub fn geoparquet_opts_from_json(spec: &Value) -> GeoparquetOptions {
     opts
 }
 
-const REMOTE_GEOPARQUET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+/// Maximum number of cached [`GeoparquetCatalog`] entries retained per [`BoundedGeoparquetCache`].
+pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalCatalogStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum GeoparquetCacheValidator {
-    Local(LocalCatalogStamp),
-    Remote { fetched_at: std::time::Instant },
-}
-
-fn geoparquet_cache_validators()
--> &'static DashMap<String, GeoparquetCacheValidator, ahash::RandomState> {
-    static VALIDATORS: std::sync::OnceLock<
-        DashMap<String, GeoparquetCacheValidator, ahash::RandomState>,
-    > = std::sync::OnceLock::new();
-    VALIDATORS.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
-}
-
-fn local_catalog_stamp(uri: &str) -> Option<LocalCatalogStamp> {
-    if cogzilla_io::is_remote_uri(uri) {
-        return None;
-    }
-    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
-        Ok(Some(p)) => p,
-        Ok(None) => uri,
-        Err(()) => return None,
-    };
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(LocalCatalogStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    })
-}
+/// Bounded concurrent LRU cache of opened [`GeoparquetCatalog`] handles and their freshness
+/// validators.
+///
+/// Held per [`crate::context::CatalogCaches`] (and standalone callers) so distinct
+/// [`TilerContext`] instances are completely isolated, clearing the cache clears validators
+/// atomically, and inserts at capacity evict only the least-recently-used entry.
+pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
+    crate::context::BoundedValidatedCache<GeoparquetCatalog<S>, MAX_GEOPARQUET_CACHE_ENTRIES>;
 
 pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
-    cache: &DashMap<String, Arc<GeoparquetCatalog<S>>, ahash::RandomState>,
+    cache: &BoundedGeoparquetCache<S>,
     store: &Arc<S>,
     url: &str,
     opts: GeoparquetOptions,
@@ -330,39 +297,18 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
             opts.sort_by_datetime
         )
     };
-    let validators = geoparquet_cache_validators();
-    if let Some(cached) = cache.get(&key) {
-        let fresh = validators.get(&key).is_some_and(|v| match *v {
-            GeoparquetCacheValidator::Local(prev) => {
-                local_catalog_stamp(url).is_some_and(|cur| cur == prev)
-            }
-            GeoparquetCacheValidator::Remote { fetched_at } => {
-                fetched_at.elapsed() < REMOTE_GEOPARQUET_CACHE_TTL
-            }
-        });
-        if fresh {
-            return Ok(cached.value().clone());
+    if let Some((cached, validator)) = cache.get_with_validator(&key) {
+        if validator.is_some_and(|v| v.is_fresh(url)) {
+            return Ok(cached);
         }
-        drop(cached);
         cache.remove(&key);
-        validators.remove(&key);
     }
-    let pre_stamp = local_catalog_stamp(url);
+    let pre_stamp = crate::context::local_file_stamp(url);
     let cat = GeoparquetCatalog::open(Arc::clone(store), url, opts)
         .await
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-    if cache.len() >= 64 {
-        cache.clear();
-        validators.clear();
-    }
-    let validator = match pre_stamp {
-        Some(stamp) => GeoparquetCacheValidator::Local(stamp),
-        None => GeoparquetCacheValidator::Remote {
-            fetched_at: std::time::Instant::now(),
-        },
-    };
-    validators.insert(key.clone(), validator);
-    cache.insert(key, Arc::clone(&cat));
+    let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
+    cache.insert_with_validator(key, Arc::clone(&cat), validator);
     Ok(cat)
 }
 
@@ -422,7 +368,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
 
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
 pub async fn resolve_catalog_from_uri<S: ByteStore>(
-    cache: &DashMap<String, Arc<GeoparquetCatalog<S>>, ahash::RandomState>,
+    cache: &BoundedGeoparquetCache<S>,
     store: &Arc<S>,
     uri: &str,
     geoparquet_opts: GeoparquetOptions,
@@ -862,4 +808,191 @@ pub fn validate_dynamic_mosaic_tile_urls(z: u8, urls: &[String]) -> Result<(), T
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_parquet::compact::{CompactType, CompactWriter};
+    use cogzilla_parquet::{PARQUET_MAGIC, PhysicalType, Repetition};
+
+    fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
+        let mut pfile = Vec::from(*PARQUET_MAGIC);
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 11);
+        let write_group = |w: &mut CompactWriter, name: &str, rep: Repetition, kids: i32| {
+            let mut l = 0;
+            w.write_i32_field(&mut l, 3, rep as i32);
+            w.write_str_field(&mut l, 4, name);
+            w.write_i32_field(&mut l, 5, kids);
+            w.write_stop();
+        };
+        let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType, rep: Repetition| {
+            let mut l = 0;
+            w.write_i32_field(&mut l, 1, pt as i32);
+            w.write_i32_field(&mut l, 3, rep as i32);
+            w.write_str_field(&mut l, 4, name);
+            w.write_stop();
+        };
+        write_group(&mut fmd, "schema", Repetition::Required, 2);
+        write_group(&mut fmd, "bbox", Repetition::Required, 4);
+        write_leaf(&mut fmd, "xmin", PhysicalType::Double, Repetition::Required);
+        write_leaf(&mut fmd, "ymin", PhysicalType::Double, Repetition::Required);
+        write_leaf(&mut fmd, "xmax", PhysicalType::Double, Repetition::Required);
+        write_leaf(&mut fmd, "ymax", PhysicalType::Double, Repetition::Required);
+        write_group(&mut fmd, "assets", Repetition::Optional, 1);
+        write_group(&mut fmd, "key_value", Repetition::Repeated, 2);
+        write_leaf(&mut fmd, "key", PhysicalType::ByteArray, Repetition::Required);
+        write_group(&mut fmd, "value", Repetition::Optional, 1);
+        write_leaf(&mut fmd, "href", PhysicalType::ByteArray, Repetition::Required);
+
+        fmd.write_i64_field(&mut fl, 3, 0);
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 0);
+
+        let geo_json = json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": {
+                "geometry": {
+                    "encoding": "WKB",
+                    "geometry_types": ["Polygon"],
+                    "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                    "bbox": bbox
+                }
+            }
+        });
+        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut kl = 0;
+        fmd.write_str_field(&mut kl, 1, "geo");
+        fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
+        fmd.write_stop();
+        fmd.write_stop();
+
+        pfile.extend_from_slice(&fmd.buf);
+        pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+        pfile.extend_from_slice(PARQUET_MAGIC);
+        pfile
+    }
+
+    #[tokio::test]
+    async fn bounded_geoparquet_cache_evicts_lru_without_clear_all_storm() {
+        let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+        let cache: BoundedGeoparquetCache<cogzilla_io::MemoryByteStore> =
+            BoundedGeoparquetCache::default();
+
+        for i in 0..=MAX_GEOPARQUET_CACHE_ENTRIES {
+            let uri = format!("https://example.com/catalogs/cat-{i}.parquet");
+            let blob = build_minimal_stac_geoparquet([i as f64, 0.0, (i + 1) as f64, 1.0]);
+            store.insert(&uri, blob);
+        }
+
+        // Fill cache to exact capacity (64).
+        for i in 0..MAX_GEOPARQUET_CACHE_ENTRIES {
+            let uri = format!("https://example.com/catalogs/cat-{i}.parquet");
+            resolve_geoparquet_catalog_cached(&cache, &store, &uri, GeoparquetOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache.len(), MAX_GEOPARQUET_CACHE_ENTRIES);
+
+        // Touch entry 0 so entry 1 becomes least-recently-used.
+        let key0 = "https://example.com/catalogs/cat-0.parquet";
+        let key1 = "https://example.com/catalogs/cat-1.parquet";
+        let hit0 =
+            resolve_geoparquet_catalog_cached(&cache, &store, key0, GeoparquetOptions::default())
+                .await
+                .unwrap();
+        assert_eq!(hit0.bounds_wgs84(), Some([0.0, 0.0, 1.0, 1.0]));
+
+        // Insert 65th catalog: only entry 1 should be evicted, leaving all other 63 + new warm.
+        let key_new = format!(
+            "https://example.com/catalogs/cat-{MAX_GEOPARQUET_CACHE_ENTRIES}.parquet"
+        );
+        resolve_geoparquet_catalog_cached(&cache, &store, &key_new, GeoparquetOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(cache.len(), MAX_GEOPARQUET_CACHE_ENTRIES);
+        assert!(cache.contains_key(key0), "recently accessed catalog must stay cached");
+        assert!(cache.has_validator(key0));
+        assert!(!cache.contains_key(key1), "LRU catalog must be evicted");
+        assert!(!cache.has_validator(key1), "evicted catalog validator must be removed");
+        assert!(cache.contains_key(&key_new), "newly inserted catalog must be cached");
+        assert!(cache.has_validator(&key_new));
+        for i in 2..MAX_GEOPARQUET_CACHE_ENTRIES {
+            let k = format!("https://example.com/catalogs/cat-{i}.parquet");
+            assert!(cache.contains_key(&k), "warm catalog {k} must not be cleared");
+        }
+    }
+
+    #[tokio::test]
+    async fn geoparquet_cache_and_validators_are_isolated_per_tiler_context_and_cleared_together() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "cogzilla-gp-iso-{}-{nanos}.parquet",
+            std::process::id()
+        ));
+        let uri = path.to_str().unwrap();
+        std::fs::write(&path, build_minimal_stac_geoparquet([1.0, 2.0, 3.0, 4.0])).unwrap();
+
+        let store_a = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
+        let store_b = Arc::new(cogzilla_io::CogStore::new(1024 * 1024));
+        let ctx_a = TilerContext::from_cog_store((*store_a).clone());
+        let ctx_b = TilerContext::from_cog_store((*store_b).clone());
+
+        let cat_a = resolve_geoparquet_catalog_cached(
+            &ctx_a.catalog_caches.geoparquet_cache,
+            &store_a,
+            uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        let cat_b = resolve_geoparquet_catalog_cached(
+            &ctx_b.catalog_caches.geoparquet_cache,
+            &store_b,
+            uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(!Arc::ptr_eq(&cat_a, &cat_b));
+        assert_eq!(cat_a.bounds_wgs84(), Some([1.0, 2.0, 3.0, 4.0]));
+        assert_eq!(cat_b.bounds_wgs84(), Some([1.0, 2.0, 3.0, 4.0]));
+        assert!(ctx_a.catalog_caches.geoparquet_cache.has_validator(uri));
+        assert!(ctx_b.catalog_caches.geoparquet_cache.has_validator(uri));
+
+        // Clearing ctx_a must clear its geoparquet cache + validator without affecting ctx_b.
+        ctx_a.catalog_caches.clear();
+        assert!(ctx_a.catalog_caches.geoparquet_cache.is_empty());
+        assert!(!ctx_a.catalog_caches.geoparquet_cache.has_validator(uri));
+        assert_eq!(ctx_b.catalog_caches.geoparquet_cache.len(), 1);
+        assert!(ctx_b.catalog_caches.geoparquet_cache.has_validator(uri));
+
+        // Modifying the local file on disk must invalidate ctx_b's cached entry via its validator.
+        std::fs::write(
+            &path,
+            build_minimal_stac_geoparquet([10.0, 20.0, 30.0, 40.0]),
+        )
+        .unwrap();
+        let cat_b_updated = resolve_geoparquet_catalog_cached(
+            &ctx_b.catalog_caches.geoparquet_cache,
+            &store_b,
+            uri,
+            GeoparquetOptions::default(),
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cat_b_updated.bounds_wgs84(), Some([10.0, 20.0, 30.0, 40.0]));
+    }
 }

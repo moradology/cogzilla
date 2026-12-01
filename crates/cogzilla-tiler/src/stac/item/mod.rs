@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::SyncMap;
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
@@ -476,190 +474,12 @@ pub fn validate_stac_item_hrefs(item: &StacItem, item_uri: &str) -> Result<(), T
 /// Maximum number of cached [`StacItem`] entries retained per [`BoundedStacCache`].
 pub const MAX_STAC_CACHE_ENTRIES: usize = 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
-const REMOTE_STAC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LocalStacStamp {
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy)]
-enum StacCacheValidator {
-    Local(LocalStacStamp),
-    Remote { fetched_at: std::time::Instant },
-}
-
-struct CachedStacEntry {
-    item: Arc<StacItem>,
-    #[cfg(not(target_arch = "wasm32"))]
-    validator: Option<StacCacheValidator>,
-    stamp: AtomicU64,
-}
-
 /// Bounded concurrent LRU cache of parsed [`StacItem`] documents and their freshness validators.
 ///
 /// Held per [`crate::context::CatalogCaches`] (and [`crate::stac::native_assets`] callers) so
 /// distinct [`TilerContext`] instances are completely isolated, clearing the cache clears
 /// validators atomically, and inserts at capacity evict only the least-recently-used entry.
-pub struct BoundedStacCache {
-    map: SyncMap<String, CachedStacEntry>,
-    clock: AtomicU64,
-    cap: usize,
-}
-
-impl std::fmt::Debug for BoundedStacCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoundedStacCache")
-            .field("len", &self.map.len())
-            .field("cap", &self.cap)
-            .finish()
-    }
-}
-
-impl Default for BoundedStacCache {
-    fn default() -> Self {
-        Self::new(MAX_STAC_CACHE_ENTRIES)
-    }
-}
-
-impl BoundedStacCache {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            map: SyncMap::new(),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
-        }
-    }
-
-    #[inline]
-    pub fn get(&self, key: &str) -> Option<Arc<StacItem>> {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            Arc::clone(&entry.item)
-        })
-    }
-
-    #[inline]
-    pub fn get_cloned(&self, key: &str) -> Option<Arc<StacItem>> {
-        self.get(key)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    fn get_with_validator(
-        &self,
-        key: &str,
-    ) -> Option<(Arc<StacItem>, Option<StacCacheValidator>)> {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            (Arc::clone(&entry.item), entry.validator)
-        })
-    }
-
-    fn evict_if_full(&self, incoming_key: &str) {
-        while self.map.len() >= self.cap && !self.map.contains_key(incoming_key) {
-            let Some(oldest) = self
-                .map
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-            else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-    }
-
-    pub fn insert(&self, key: String, item: Arc<StacItem>) {
-        self.evict_if_full(&key);
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedStacEntry {
-                item,
-                #[cfg(not(target_arch = "wasm32"))]
-                validator: None,
-                stamp: AtomicU64::new(ts),
-            },
-        );
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn insert_with_validator(
-        &self,
-        key: String,
-        item: Arc<StacItem>,
-        validator: StacCacheValidator,
-    ) {
-        self.evict_if_full(&key);
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedStacEntry {
-                item,
-                validator: Some(validator),
-                stamp: AtomicU64::new(ts),
-            },
-        );
-    }
-
-    pub fn remove(&self, key: &str) -> Option<Arc<StacItem>> {
-        self.map.remove(key).map(|(_, entry)| entry.item)
-    }
-
-    pub fn clear(&self) {
-        self.map.clear();
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
-    #[inline]
-    pub fn contains_key(&self, key: &str) -> bool {
-        self.map.contains_key(key)
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn has_validator(&self, key: &str) -> bool {
-        self.map
-            .with_value(key, |entry| entry.validator.is_some())
-            .unwrap_or(false)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn local_stac_stamp(uri: &str) -> Option<LocalStacStamp> {
-    if cogzilla_io::is_remote_uri(uri) {
-        return None;
-    }
-    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
-        Ok(Some(p)) => p,
-        Ok(None) => uri,
-        Err(()) => return None,
-    };
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
-    Some(LocalStacStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    })
-}
+pub type BoundedStacCache = crate::context::BoundedValidatedCache<StacItem, MAX_STAC_CACHE_ENTRIES>;
 
 /// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.
 pub async fn load_stac_item<S: CogBlockStore>(
@@ -669,13 +489,7 @@ pub async fn load_stac_item<S: CogBlockStore>(
     cogzilla_io::check_uri_allowed(uri)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((hit, validator)) = ctx.catalog_caches.stac_cache.get_with_validator(uri) {
-        let fresh = validator.is_some_and(|v| match v {
-            StacCacheValidator::Local(prev) => local_stac_stamp(uri).is_some_and(|cur| cur == prev),
-            StacCacheValidator::Remote { fetched_at } => {
-                fetched_at.elapsed() < REMOTE_STAC_CACHE_TTL
-            }
-        });
-        if fresh {
+        if validator.is_some_and(|v| v.is_fresh(uri)) {
             return Ok(hit);
         }
         ctx.catalog_caches.stac_cache.remove(uri);
@@ -685,7 +499,7 @@ pub async fn load_stac_item<S: CogBlockStore>(
         return Ok(hit);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let pre_stamp = local_stac_stamp(uri);
+    let pre_stamp = crate::context::local_file_stamp(uri);
     let raw_bytes = ctx
         .store
         .get_bytes_capped(uri, MAX_STAC_JSON_BYTES)
@@ -697,12 +511,7 @@ pub async fn load_stac_item<S: CogBlockStore>(
     let item = Arc::new(item);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let validator = match pre_stamp {
-            Some(stamp) => StacCacheValidator::Local(stamp),
-            None => StacCacheValidator::Remote {
-                fetched_at: std::time::Instant::now(),
-            },
-        };
+        let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
         ctx.catalog_caches
             .stac_cache
             .insert_with_validator(uri.to_string(), Arc::clone(&item), validator);

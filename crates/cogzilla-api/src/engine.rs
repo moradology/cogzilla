@@ -230,8 +230,7 @@ pub struct TileEngine {
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
     pub stac_cache: cogzilla_tiler::stac::BoundedStacCache,
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
-    pub geoparquet_cache:
-        DashMap<String, Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
+    pub geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache,
     pub tile_cache: Arc<TileCache>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
@@ -291,7 +290,7 @@ impl TileEngine {
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
             stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
-            geoparquet_cache: DashMap::with_hasher(ahash::RandomState::new()),
+            geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache::default(),
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache,
             tile_cache_epoch: AtomicU64::new(0),
