@@ -11,6 +11,10 @@ use crate::predictor::{finalize_stats, f16_to_f32, quantize_f16_nodata};
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 use crate::{BlockLayout, CodecError, MAX_DECODED_TILE_BYTES};
 
+/// Upper bound on `feed_bytes` loop iterations per tile so a hostile or stalled
+/// codestream cannot spin a worker thread even if the parser makes minimal progress.
+const MAX_JXL_FEED_ITERS: usize = 65_536;
+
 /// Map a `jxl-oxide` error to `CodecError::Unsupported` (501) for unsupported profiles/CMS
 /// gaps or `CodecError::Jxl` (502) for truncated or corrupt bitstreams.
 fn classify_jxl_error(err: &(dyn std::error::Error + 'static)) -> CodecError {
@@ -129,15 +133,29 @@ pub(crate) fn decode_jxl_tile(
         .build_uninit();
 
     let mut rest = compressed;
+    let mut init_iters = 0usize;
     let mut image = loop {
+        init_iters += 1;
+        if init_iters > MAX_JXL_FEED_ITERS {
+            return Err(CodecError::Jxl(
+                "JPEG-XL header initialization exceeded iteration limit".into(),
+            ));
+        }
         let consumed = uninit
             .feed_bytes(rest)
             .map_err(|e| classify_jxl_error(&*e))?;
-        rest = &rest[consumed..];
+        rest = rest.get(consumed..).ok_or_else(|| {
+            CodecError::Jxl("JPEG-XL decoder reported consumed bytes past end of tile".into())
+        })?;
         match uninit.try_init().map_err(|e| classify_jxl_error(&*e))? {
             InitializeResult::NeedMoreData(next) => {
                 if rest.is_empty() {
                     return Err(CodecError::Jxl("truncated JPEG-XL header".into()));
+                }
+                if consumed == 0 {
+                    return Err(CodecError::Jxl(
+                        "JPEG-XL decoder stalled during header initialization".into(),
+                    ));
                 }
                 uninit = next;
             }
@@ -196,12 +214,21 @@ pub(crate) fn decode_jxl_tile(
         (w, h, meta.bit_depth, ec_bds)
     };
 
+    let mut feed_iters = 0usize;
     while !rest.is_empty() && !image.is_loading_done() {
+        feed_iters += 1;
+        if feed_iters > MAX_JXL_FEED_ITERS {
+            return Err(CodecError::Jxl(
+                "JPEG-XL frame decode exceeded iteration limit".into(),
+            ));
+        }
         let consumed = image
             .feed_bytes(rest)
             .map_err(|e| classify_jxl_error(&*e))?;
-        rest = &rest[consumed..];
-        if consumed == 0 && !rest.is_empty() {
+        rest = rest.get(consumed..).ok_or_else(|| {
+            CodecError::Jxl("JPEG-XL decoder reported consumed bytes past end of tile".into())
+        })?;
+        if consumed == 0 {
             return Err(CodecError::Jxl(
                 "JPEG-XL decoder stalled before consuming tile bytes".into(),
             ));
@@ -999,5 +1026,93 @@ mod tests {
         assert_eq!(t_edge.bands[0].data.get_f32(0), 12.0);
         assert_eq!(t_edge.bands[0].data.get_f32(1), 34.0);
         assert_eq!(t_edge.bands[0].data.get_f32(2), 0.0);
+    }
+
+    #[test]
+    fn jxl_stalling_and_malformed_codestreams_fail_fast() {
+        use std::time::{Duration, Instant};
+
+        let ifd = test_ifd(16, 16, 1, SampleType::Uint8, PlanarConfig::Chunky, vec![]);
+        let valid = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Uint(8), &[], &[&[1, 2, 3, 4]]);
+
+        // 1. 1-byte bare codestream signature prefix (0xFF): WaitingSignature consumes 0 bytes.
+        let bare_sig_prefix = vec![0xFF];
+
+        // 2. Partial ISOBMFF container signature prefix: WaitingSignature consumes 0 bytes.
+        let isobmff_sig_prefix = vec![0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L'];
+
+        // 3. ~60-byte ISOBMFF container with JXL signature + ftyp + truncated jxlc + 3-byte
+        //    trailing box header fragment: WaitingBoxHeader returns NeedMoreData with 0 consumed.
+        let mut isobmff_trailing_hdr = wrap_isobmff_jxl(&valid[..4]);
+        isobmff_trailing_hdr.extend_from_slice(&[0x00, 0x00, 0x00]);
+        assert!(
+            isobmff_trailing_hdr.len() <= 64,
+            "expected ~60-byte payload, got {}",
+            isobmff_trailing_hdr.len()
+        );
+
+        // 4. ISOBMFF container with jxlp box header followed by < 4 index bytes:
+        //    WaitingJxlpIndex consumes 0 bytes.
+        let mut isobmff_short_jxlp = Vec::new();
+        isobmff_short_jxlp.extend_from_slice(&12u32.to_be_bytes());
+        isobmff_short_jxlp.extend_from_slice(b"JXL \r\n\x87\n");
+        isobmff_short_jxlp.extend_from_slice(&20u32.to_be_bytes());
+        isobmff_short_jxlp.extend_from_slice(b"jxlp");
+        isobmff_short_jxlp.extend_from_slice(&[0x00, 0x00]);
+
+        // 5. ISOBMFF container with brob box header followed by < 4 inner type bytes:
+        //    InAuxBox(brob) consumes 0 bytes.
+        let mut isobmff_short_brob = Vec::new();
+        isobmff_short_brob.extend_from_slice(&12u32.to_be_bytes());
+        isobmff_short_brob.extend_from_slice(b"JXL \r\n\x87\n");
+        isobmff_short_brob.extend_from_slice(&20u32.to_be_bytes());
+        isobmff_short_brob.extend_from_slice(b"brob");
+        isobmff_short_brob.extend_from_slice(b"Ex");
+
+        // 6. ISOBMFF container with extended-size box header (size == 1) truncated before 16 bytes.
+        let mut isobmff_ext_size_trunc = Vec::new();
+        isobmff_ext_size_trunc.extend_from_slice(&12u32.to_be_bytes());
+        isobmff_ext_size_trunc.extend_from_slice(b"JXL \r\n\x87\n");
+        isobmff_ext_size_trunc.extend_from_slice(&1u32.to_be_bytes());
+        isobmff_ext_size_trunc.extend_from_slice(b"jxlc");
+        isobmff_ext_size_trunc.extend_from_slice(&[0x00, 0x00, 0x00, 0x40]);
+
+        // 7. ISOBMFF container with valid header + truncated frame + trailing partial box header
+        //    (exercises the post-init feed_bytes loop).
+        let mut isobmff_post_init_stall = wrap_isobmff_jxl(&valid[..valid.len() - 2]);
+        isobmff_post_init_stall.extend_from_slice(&[0x00, 0x00, 0x10]);
+
+        // 8. Crafted ~60-byte bare codestream (0xFF 0x0A followed by corrupt/zero-padded bytes).
+        let mut bare_corrupt_60 = vec![0xFF, 0x0A];
+        bare_corrupt_60.resize(60, 0x00);
+
+        let cases: &[(&str, &[u8])] = &[
+            ("bare_sig_prefix", &bare_sig_prefix),
+            ("isobmff_sig_prefix", &isobmff_sig_prefix),
+            ("isobmff_trailing_hdr", &isobmff_trailing_hdr),
+            ("isobmff_short_jxlp", &isobmff_short_jxlp),
+            ("isobmff_short_brob", &isobmff_short_brob),
+            ("isobmff_ext_size_trunc", &isobmff_ext_size_trunc),
+            ("isobmff_post_init_stall", &isobmff_post_init_stall),
+            ("bare_corrupt_60", &bare_corrupt_60),
+        ];
+
+        for (name, payload) in cases {
+            let start = Instant::now();
+            let res = decode_tile(payload, &ifd, None);
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(100),
+                "case {name} took {elapsed:?} (expected < 100ms)"
+            );
+            let err = match res {
+                Err(e) => e,
+                Ok(_) => panic!("case {name} unexpectedly decoded"),
+            };
+            assert!(
+                matches!(err, CodecError::Jxl(_) | CodecError::Unsupported(_)),
+                "case {name} returned unexpected error: {err:?}"
+            );
+        }
     }
 }
