@@ -59,6 +59,9 @@ pub mod store;
 pub mod temporal;
 pub mod virtual_store;
 
+#[cfg(test)]
+mod lz4_tests;
+
 use std::collections::BTreeMap;
 
 use serde_json::Value;

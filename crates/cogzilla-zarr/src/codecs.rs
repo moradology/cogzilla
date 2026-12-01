@@ -1,7 +1,7 @@
 //! Zarr chunk codec chain execution: bytes -> native-endian C-order sample bytes.
 //!
 //! Reuses `libdeflater` (`gzip`, `zlib`) and `zstd-sys` (`zstd`) already linked by the workspace,
-//! plus pure-Rust bounds-checked `lz4` (raw numcodecs block + frame), `shuffle`, `bitshuffle`,
+//! plus `lz4` (raw numcodecs block + frame, decoded with `lz4_flex` in safe mode), `shuffle`, `bitshuffle`,
 //! `bytes` endianness, and `transpose`.
 
 use serde_json::Value;
@@ -956,106 +956,48 @@ fn decompress_lz4_frame(
     expected: usize,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    if src.len() < 7 {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: "truncated lz4 frame header".into(),
-        });
-    }
-    let flg = src[4];
-    let version = (flg >> 6) & 0b11;
-    if version != 0b01 {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: format!("unsupported lz4 frame version {version}"),
-        });
-    }
-    let has_block_checksum = (flg & 0x10) != 0;
-    let has_content_size = (flg & 0x08) != 0;
-    let has_dict_id = (flg & 0x01) != 0;
-    let mut pos = 6usize; // magic(4) + FLG(1) + BD(1)
-    if has_content_size {
-        let Some(&csize_bytes) = src.get(pos..).and_then(|s| s.first_chunk::<8>()) else {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated lz4 frame content size".into(),
-            });
-        };
-        let csize = u64::from_le_bytes(csize_bytes);
-        if csize > expected as u64 {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: format!("lz4 frame content size {csize} exceeds expected {expected}"),
-            });
-        }
-        pos += 8;
-    }
-    if has_dict_id {
-        pos += 4;
-    }
-    pos += 1; // HC byte
-    if pos > src.len() {
-        return Err(ZarrError::Codec {
-            codec: "lz4".into(),
-            chunk_key: chunk_key.into(),
-            detail: "truncated lz4 frame descriptor".into(),
-        });
-    }
+    use std::io::Read;
 
-    let mut out = Vec::with_capacity(expected);
-    loop {
-        let Some(&raw_sz_bytes) = src.get(pos..).and_then(|s| s.first_chunk::<4>()) else {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated lz4 block size".into(),
-            });
-        };
-        let raw_sz = u32::from_le_bytes(raw_sz_bytes);
-        pos += 4;
-        if raw_sz == 0 {
-            break; // EndMark
+    let codec_error = |detail| ZarrError::Codec {
+        codec: "lz4".into(),
+        chunk_key: chunk_key.into(),
+        detail,
+    };
+    let limit = expected
+        .checked_add(1)
+        .ok_or_else(|| codec_error("lz4 frame output size limit overflows usize".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(limit)
+        .map_err(|error| codec_error(error.to_string()))?;
+    out.resize(limit, 0);
+
+    let mut reader = lz4_flex::frame::FrameDecoder::new(src).take(limit as u64);
+    let mut written = 0;
+    while written < limit {
+        let count = reader
+            .read(&mut out[written..])
+            .map_err(|error| codec_error(error.to_string()))?;
+        if count == 0 {
+            break;
         }
-        let uncompressed = (raw_sz & 0x8000_0000) != 0;
-        let block_sz = (raw_sz & 0x7FFF_FFFF) as usize;
-        if pos + block_sz > src.len() {
-            return Err(ZarrError::Codec {
-                codec: "lz4".into(),
-                chunk_key: chunk_key.into(),
-                detail: "truncated lz4 frame block".into(),
-            });
-        }
-        let block = &src[pos..pos + block_sz];
-        pos += block_sz;
-        if has_block_checksum {
-            if pos + 4 > src.len() {
-                return Err(ZarrError::Codec {
-                    codec: "lz4".into(),
-                    chunk_key: chunk_key.into(),
-                    detail: "truncated lz4 block checksum".into(),
-                });
-            }
-            pos += 4;
-        }
-        let remaining = expected.saturating_sub(out.len());
-        if uncompressed {
-            if block.len() > remaining {
-                return Err(ZarrError::Codec {
-                    codec: "lz4".into(),
-                    chunk_key: chunk_key.into(),
-                    detail: "lz4 uncompressed block exceeds expected size".into(),
-                });
-            }
-            out.extend_from_slice(block);
-        } else {
-            decompress_lz4_block(block, &mut out, remaining, chunk_key)?;
-        }
+        written += count;
     }
+    if written > expected {
+        return Err(codec_error(format!(
+            "lz4 frame output exceeds expected size {expected}"
+        )));
+    }
+    out.truncate(written);
     Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn decompress_lz4_frame_for_test(
+    src: &[u8],
+    expected: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    decompress_lz4_frame(src, expected, chunk_key)
 }
 
 fn parse_transpose_order(
