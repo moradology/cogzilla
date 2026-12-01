@@ -267,7 +267,25 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, || async move {
+        self.get_or_render_full(key, false, || async move {
+            let (bytes, ct) = render_fn().await?;
+            Ok((bytes, ct, None, Vec::new()))
+        })
+        .await
+    }
+
+    /// Like [`Self::get_or_render`], but always generates a deterministic weak `ETag` even for
+    /// non-binary representations such as `application/json`.
+    pub async fn get_or_render_with_forced_etag<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
+    {
+        self.get_or_render_full(key, true, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, Vec::new()))
         })
@@ -286,7 +304,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Vec<(HeaderName, HeaderValue)>), EngineError>>,
     {
-        self.get_or_render_full(key, || async move {
+        self.get_or_render_full(key, false, || async move {
             let (bytes, ct, headers) = render_fn().await?;
             Ok((bytes, ct, None, headers))
         })
@@ -305,16 +323,36 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
     {
-        self.get_or_render_full(key, || async move {
+        self.get_or_render_full(key, false, || async move {
             let (bytes, ct, etag_extra) = render_fn().await?;
             Ok((bytes, ct, etag_extra, Vec::new()))
         })
         .await
     }
 
+    /// Like [`Self::get_or_render_with_etag`], but also caches extra response headers
+    /// (e.g. `x-assets`, `x-failed-assets`) alongside the encoded tile and ETag.
+    pub async fn get_or_render_with_etag_and_headers<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = Result<
+                (Bytes, &'static str, Option<String>, Vec<(HeaderName, HeaderValue)>),
+                EngineError,
+            >,
+        >,
+    {
+        self.get_or_render_full(key, false, render_fn).await
+    }
+
     async fn get_or_render_full<F, Fut>(
         &self,
         key: String,
+        force_etag: bool,
         render_fn: F,
     ) -> Result<CachedTile, EngineError>
     where
@@ -374,7 +412,7 @@ impl TileCache {
                         };
                         return match f().await {
                             Ok((bytes, content_type, etag_extra, extra_headers)) => {
-                                let etag = is_binary_content_type(content_type).then(|| match etag_extra {
+                                let etag = (force_etag || is_binary_content_type(content_type)).then(|| match etag_extra {
                                     Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
                                     None => compute_tile_etag(Some(&key), &bytes),
                                 });

@@ -181,6 +181,169 @@ pub(super) async fn resolve_stac_epochs_raw(
     })
 }
 
+pub(super) struct SelectedStacTilePlan {
+    pub(super) items: Vec<Arc<StacItem>>,
+    pub(super) names: Vec<String>,
+    pub(super) multi_epoch_plan: Option<crate::stac::MultiEpochPlan>,
+    pub(super) zarr_urls: Vec<String>,
+    pub(super) cog_urls: Vec<String>,
+}
+
+fn push_unique_url(out: &mut Vec<String>, url: &str) {
+    if !out.iter().any(|existing| existing == url) {
+        out.push(url.to_string());
+    }
+}
+
+/// Metadata-only STAC tile asset selection: loads item documents (from cache or store) and
+/// resolves ONLY the selected asset names and hrefs (plus any auxiliary DEM dependency) without
+/// opening any raster/pixel files.
+pub(super) async fn plan_stac_tile_assets(
+    engine: &TileEngine,
+    stac_source: &StacSource,
+    pq: &ParsedQuery,
+) -> Result<SelectedStacTilePlan, EngineError> {
+    let items = stac_source.load_epochs(engine).await?;
+    let mut zarr_urls = Vec::new();
+    let mut cog_urls = Vec::new();
+
+    let (names, multi_epoch_plan) = if items.len() == 1 {
+        let item = &items[0];
+        let names = select_stac_asset_names(item, &pq.assets, pq.expr_raw.as_deref())?;
+        for name in &names {
+            if let Some(meta) = item.assets.get(name) {
+                if meta.format == crate::stac::AssetFormat::Zarr {
+                    push_unique_url(&mut zarr_urls, &meta.href);
+                } else {
+                    push_unique_url(&mut cog_urls, &meta.href);
+                }
+            }
+        }
+        (names, None)
+    } else {
+        let plan = crate::stac::plan_multi_epoch_stac(
+            &items,
+            &pq.asset_entries,
+            &pq.asset_bidx_by_name,
+            pq.expr_raw.as_deref(),
+            &pq.bidx,
+        )?;
+        let names = plan.qualified_names.clone();
+        for sel in &plan.selections {
+            if let Some(item) = items.get(sel.epoch_1based.saturating_sub(1))
+                && let Some(meta) = item.assets.get(&sel.asset_name)
+            {
+                if meta.format == crate::stac::AssetFormat::Zarr {
+                    push_unique_url(&mut zarr_urls, &meta.href);
+                } else {
+                    push_unique_url(&mut cog_urls, &meta.href);
+                }
+            }
+        }
+        (names, Some(plan))
+    };
+
+    if let Some(dem_url) = pq.dem_url.as_deref() {
+        push_unique_url(&mut cog_urls, dem_url);
+    }
+
+    Ok(SelectedStacTilePlan {
+        items,
+        names,
+        multi_epoch_plan,
+        zarr_urls,
+        cog_urls,
+    })
+}
+
+/// Open the raster/Zarr assets for a pre-selected [`SelectedStacTilePlan`] (invoked only by the
+/// singleflight leader on cache miss).
+pub(super) async fn open_stac_tile_plan_for_render(
+    engine: &TileEngine,
+    plan: SelectedStacTilePlan,
+    pq: &mut ParsedQuery,
+    stac_prefix: &str,
+    require_pinned: bool,
+) -> Result<ResolvedStacExpanded, EngineError> {
+    if plan.items.len() == 1 {
+        let slot_opts = stac_zarr_slot_opts(pq, &plan.names);
+        let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
+            engine,
+            &plan.items[0],
+            &pq.assets,
+            &slot_opts,
+            pq.zarr_variable.as_deref(),
+            pq.zarr_group.as_deref(),
+            &pq.zarr_sel,
+            pq.zarr_decode_times,
+            pq.expr_raw.as_deref(),
+            pq.nodata,
+            require_pinned,
+        )
+        .await?;
+        let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
+        let selection_opts = stac_entry_options(pq, &names);
+        let (assets, slot_bands) = expand_stac_asset_bidx(
+            pq,
+            &names,
+            resolved.as_polymorphic(),
+            rewritten_expr,
+            stac_prefix == "stac",
+        )?;
+        let slot_epochs = vec![1usize; assets.len()];
+        return Ok(ResolvedStacExpanded {
+            items: plan.items,
+            names,
+            assets,
+            slot_bands,
+            slot_epochs,
+            referenced_epochs: vec![1],
+            footprint_mode: EpochFootprintMode::Union,
+            slot_descriptions: None,
+            selection_opts,
+            rewritten_expr: pq.expr_raw.clone(),
+        });
+    }
+    let Some(multi_plan) = plan.multi_epoch_plan else {
+        return Err(EngineError::BadRequest("internal error: multi-epoch plan missing".into()));
+    };
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        &plan.items,
+        &multi_plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        pq.nodata,
+        require_pinned,
+    )
+    .await?;
+    let raw = ResolvedStacRaw {
+        slot_epochs: multi_plan.selections.iter().map(|s| s.epoch_1based).collect(),
+        names: multi_plan.qualified_names.clone(),
+        rewritten_expr: multi_plan.rewritten_expr.clone(),
+        referenced_epochs: multi_plan.referenced_epochs.clone(),
+        footprint_mode: multi_plan.footprint_mode,
+        items: plan.items,
+        resolved,
+        plan: Some(multi_plan),
+    };
+    let expr_orig = pq.expr_raw.take();
+    let (expanded, clear_bidx) = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(
+        raw,
+        expr_orig.as_deref(),
+        pq.asset_as_band,
+    )?;
+    pq.expr_raw = expanded.rewritten_expr.clone();
+    pq.asset_exprs.clear();
+    pq.asset_bidx.clear();
+    if clear_bidx {
+        pq.bidx.clear();
+    }
+    Ok(expanded)
+}
+
 pub(super) async fn resolve_stac_epochs_for_render(
     engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {

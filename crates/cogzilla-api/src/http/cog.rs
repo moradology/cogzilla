@@ -141,7 +141,7 @@ where
     let cog_array = array_asked(&pq, sub.last());
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
-        return match handle_cog_statistics(&engine, &method, pq, req).await {
+        return match handle_cog_statistics(&engine, &method, pq, req, path, raw_query, if_none_match).await {
             Ok(r) => r,
             Err(e) => error_to_http_response(&e),
         };
@@ -673,8 +673,71 @@ fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::Opene
     build_band_request_from_style(&style)
 }
 
+async fn compute_whole_cog_statistics_json(
+    engine: &Arc<TileEngine>,
+    pq: &ParsedQuery,
+) -> Result<(Bytes, &'static str), EngineError> {
+    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let full = cogs[0].index.full_res();
+    let db = data_band_count(full);
+    let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
+    if let Some(def) = dem_def && def.is_visual_only() {
+        return Err(EngineError::BadRequest(format!(
+            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+            def.name
+        )));
+    }
+    let is_dem_alg = dem_def.is_some_and(|d| {
+        matches!(d.kind, cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed)
+            || matches!(d.id, cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen)
+    });
+    let ortho = pq.ortho_options();
+    let json = if is_dem_alg {
+        let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
+        let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
+        let (out_w, out_h) = resolve_query_dims(
+            ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1),
+            ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1),
+            pq.width,
+            pq.height,
+        );
+        let bands = build_dem_bands(pq, &cogs)?;
+        let stats_opts = build_stats_options(pq, false)?;
+        compute_cog_whole_dem_stats(
+            &engine.tiler,
+            &cogs,
+            bbox,
+            out_w,
+            out_h,
+            &bands,
+            pq.resample,
+            effective_nodata_override(&cogs, pq.nodata),
+            pq.unscale,
+            pq.algorithm.as_deref().unwrap_or("algorithm"),
+            &stats_opts,
+            &ortho,
+        )
+        .await?
+    } else {
+        let stats_opts = build_stats_options_with_bands(pq, true, db, Some(reads_type(&cogs)))?;
+        compute_statistics_with_options_and_ortho(
+            &engine.tiler,
+            &cogs[0],
+            pq.max_size,
+            None,
+            pq.unscale,
+            effective_nodata_override(&cogs, pq.nodata),
+            &stats_opts,
+            &ortho,
+        )
+        .await?
+    };
+    Ok((Bytes::from(json.to_string()), "application/json"))
+}
+
 async fn handle_cog_statistics<B>(
     engine: &Arc<TileEngine>, method: &Method, pq: ParsedQuery, req: Request<B>,
+    path: &str, raw_query: &str, if_none_match: Option<&str>,
 ) -> Result<Resp, EngineError>
 where
     B: hyper::body::Body,
@@ -684,6 +747,36 @@ where
     let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
     let body_bytes = if *method == Method::POST { read_limited_body(req.into_body()).await? } else { Bytes::new() };
     super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+
+    // Whole-dataset GET /cog/statistics: route through singleflight + generation-keyed cache
+    // with ETag opt-in, while keeping POST bodies, zones_url, streamed NDJSON, and errors uncached.
+    if *method == Method::GET && pq.zones_url.is_none() {
+        let mut fresh_uris = pq.urls.clone();
+        if let Some(dem_url) = pq.dem_url.as_deref()
+            && !fresh_uris.iter().any(|u| u == dem_url)
+        {
+            fresh_uris.push(dem_url.to_string());
+        }
+        if !fresh_uris.is_empty() {
+            if let Err(e) = engine.store.ensure_uris_fresh(&fresh_uris).await {
+                engine.sync_tile_cache_epoch();
+                return Err(EngineError::Io(e));
+            }
+            engine.sync_tile_cache_epoch();
+        }
+        let generation = engine.store.invalidation_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let cache_key = format!("GET:{path}?{raw_query}#repr=application/json#gen={generation}");
+        let cached = engine
+            .tile_cache
+            .get_or_render_with_forced_etag(cache_key, || compute_whole_cog_statistics_json(engine, &pq))
+            .await;
+        return Ok(to_http_response_cached(engine, cached, if_none_match));
+    }
+
+    if body_bytes.is_empty() && pq.zones_url.is_none() {
+        let (bytes, ct) = compute_whole_cog_statistics_json(engine, &pq).await?;
+        return Ok(plain_resp(StatusCode::OK, bytes, ct));
+    }
 
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let full = cogs[0].index.full_res();
@@ -724,21 +817,6 @@ where
                 }
             },
         ).await;
-    }
-
-    if *method == Method::GET || body_bytes.is_empty() {
-        let json = if is_dem_alg {
-            let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
-            let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
-            let (out_w, out_h) = resolve_query_dims(((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1), ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1), pq.width, pq.height);
-            let bands = build_dem_bands(&pq, &cogs)?;
-            let stats_opts = build_stats_options(&pq, false)?;
-            compute_cog_whole_dem_stats(&engine.tiler, &cogs, bbox, out_w, out_h, &bands, pq.resample, effective_nodata_override(&cogs, pq.nodata), pq.unscale, pq.algorithm.as_deref().unwrap_or("algorithm"), &stats_opts, &ortho).await?
-        } else {
-            let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-            compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, None, pq.unscale, effective_nodata_override(&cogs, pq.nodata), &stats_opts, &ortho).await?
-        };
-        return Ok(plain_resp(StatusCode::OK, Bytes::from(json.to_string()), "application/json"));
     }
 
     let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;

@@ -1028,3 +1028,268 @@ fn parsed_query_dem_params_registry_and_band_algorithm_defaults_agree_919() {
     assert_eq!(pq.contour_minz, minz as f32);
     assert_eq!(pq.contour_maxz, maxz as f32);
 }
+
+#[tokio::test]
+async fn mosaic_tile_selects_scenes_once_and_preserves_headers_across_miss_and_hit_956() {
+    use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCatalog {
+        scene_uri: String,
+        queries: Arc<AtomicUsize>,
+    }
+
+    impl SceneCatalog for CountingCatalog {
+        fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            vec![self.scene_uri.clone()]
+        }
+
+        fn len(&self) -> usize {
+            1
+        }
+    }
+
+    let world = 20_037_508.342_789_244_f64;
+    let pid = std::process::id();
+    let raw: Vec<u8> = (0..16 * 16).flat_map(|_| 120.0f32.to_le_bytes()).collect();
+    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_mosaic_956_{pid}.tif"));
+    std::fs::write(
+        &tmp_cog,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(16, 16, &raw, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let queries = Arc::new(AtomicUsize::new(0));
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    engine.register_catalog(
+        "counting_956",
+        Arc::new(CountingCatalog {
+            scene_uri: tmp_cog.display().to_string(),
+            queries: Arc::clone(&queries),
+        }),
+    );
+
+    // 1. WebMercatorQuad cache miss must perform exactly 1 scene selection (not 2).
+    let uri_3857 = "/mosaic/counting_956/tiles/WebMercatorQuad/0/0/0.png?rescale=0,255";
+    let (st1, hdrs1, body1) = get_req(&engine, uri_3857).await;
+    assert_eq!(st1, StatusCode::OK, "body={}", String::from_utf8_lossy(&body1));
+    assert!(body1.starts_with(b"\x89PNG"));
+    assert_eq!(queries.load(Ordering::SeqCst), 1, "miss must run 1 scene query, not 2");
+    let x_assets_1 = hdrs1.get("x-assets").expect("miss must return x-assets").to_str().unwrap().to_string();
+    assert!(x_assets_1.contains("cogzilla_mosaic_956_"), "x-assets={x_assets_1}");
+
+    // 2. WebMercatorQuad warm cache hit preserves exact bytes and x-assets header.
+    let (st2, hdrs2, body2) = get_req(&engine, uri_3857).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(body2, body1);
+    assert_eq!(hdrs2.get("x-assets").unwrap().to_str().unwrap(), x_assets_1);
+    assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), 1);
+    assert_eq!(queries.load(Ordering::SeqCst), 2, "hit runs 1 freshness scene query and 0 render/header queries");
+
+    // 3. Non-WebMercatorQuad TMS (WorldCRS84Quad) also performs exactly 1 scene selection on miss.
+    let before_crs84 = queries.load(Ordering::SeqCst);
+    let uri_crs84 = "/mosaic/counting_956/tiles/WorldCRS84Quad/0/0/0.png?rescale=0,255";
+    let (st3, hdrs3, body3) = get_req(&engine, uri_crs84).await;
+    assert_eq!(st3, StatusCode::OK, "body={}", String::from_utf8_lossy(&body3));
+    assert!(body3.starts_with(b"\x89PNG"));
+    assert_eq!(queries.load(Ordering::SeqCst) - before_crs84, 1, "non-3857 miss must run 1 scene query");
+    let x_assets_3 = hdrs3.get("x-assets").expect("non-3857 miss must return x-assets").to_str().unwrap().to_string();
+
+    let (st4, hdrs4, body4) = get_req(&engine, uri_crs84).await;
+    assert_eq!(st4, StatusCode::OK);
+    assert_eq!(body4, body3);
+    assert_eq!(hdrs4.get("x-assets").unwrap().to_str().unwrap(), x_assets_3);
+    assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), 2);
+
+    let _ = std::fs::remove_file(&tmp_cog);
+}
+
+#[tokio::test]
+async fn stac_tile_only_freshens_and_opens_selected_assets_956() {
+    use std::sync::atomic::Ordering;
+
+    let world = 20_037_508.342_789_244_f64;
+    let pid = std::process::id();
+    let raw_a: Vec<u8> = (0..16 * 16).flat_map(|_| 80.0f32.to_le_bytes()).collect();
+    let raw_b: Vec<u8> = (0..16 * 16).flat_map(|_| 160.0f32.to_le_bytes()).collect();
+    let tmp_selected = std::env::temp_dir().join(format!("cogzilla_stac_sel_956_{pid}.tif"));
+    let tmp_unselected = std::env::temp_dir().join(format!("cogzilla_stac_unsel_956_{pid}.tif"));
+    let tmp_item = std::env::temp_dir().join(format!("cogzilla_stac_item_956_{pid}.json"));
+
+    std::fs::write(
+        &tmp_selected,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(16, 16, &raw_a, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+    std::fs::write(
+        &tmp_unselected,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(16, 16, &raw_b, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let mut assets_map = serde_json::Map::new();
+    assets_map.insert(
+        "b04".into(),
+        serde_json::json!({ "href": tmp_selected.display().to_string(), "type": "image/tiff; application=geotiff" }),
+    );
+    assets_map.insert(
+        "unused_real".into(),
+        serde_json::json!({ "href": tmp_unselected.display().to_string(), "type": "image/tiff; application=geotiff" }),
+    );
+    for i in 0..8 {
+        assets_map.insert(
+            format!("unused_missing_{i}"),
+            serde_json::json!({ "href": format!("/nonexistent/cogzilla_956_unused_{i}.tif"), "type": "image/tiff; application=geotiff" }),
+        );
+    }
+    let item_json = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "multi-asset-956",
+        "geometry": { "type": "Polygon", "coordinates": [[[-180.0,-85.0],[180.0,-85.0],[180.0,85.0],[-180.0,85.0],[-180.0,-85.0]]] },
+        "bbox": [-180.0, -85.0, 180.0, 85.0],
+        "properties": { "datetime": "2025-01-01T00:00:00Z" },
+        "assets": assets_map,
+    });
+    std::fs::write(&tmp_item, item_json.to_string()).unwrap();
+
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    let uri = format!(
+        "/stac/tiles/WebMercatorQuad/0/0/0.png?url={}&assets=b04&rescale=0,255",
+        tmp_item.display()
+    );
+
+    // 1. Cold request opens ONLY the selected asset `b04`, not any unselected asset.
+    let (st1, hdrs1, body1) = get_req(&engine, &uri).await;
+    assert_eq!(st1, StatusCode::OK, "body={}", String::from_utf8_lossy(&body1));
+    assert!(body1.starts_with(b"\x89PNG"));
+    assert_eq!(hdrs1.get("x-assets").unwrap().to_str().unwrap(), "b04");
+    assert_eq!(engine.store.open_uri_count(), 1, "only selected asset b04 should be opened");
+
+    // 2. Pre-open `unused_real` into the store, then overwrite it on disk with different size.
+    //    Because `unused_real` is NOT selected by `?assets=b04`, freshness checks must ignore it
+    //    and the tile request must stay a warm cache hit with unchanged invalidation epoch.
+    let _ = engine.store.open_uri(&tmp_unselected.display().to_string()).await.unwrap();
+    let epoch_before = engine.store.invalidation_epoch.load(Ordering::Acquire);
+    let raw_b_bigger: Vec<u8> = (0..32 * 32).flat_map(|_| 200.0f32.to_le_bytes()).collect();
+    std::fs::write(
+        &tmp_unselected,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(32, 32, &raw_b_bigger, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let (st2, hdrs2, body2) = get_req(&engine, &uri).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(body2, body1);
+    assert_eq!(hdrs2.get("x-assets").unwrap().to_str().unwrap(), "b04");
+    assert_eq!(engine.store.invalidation_epoch.load(Ordering::Acquire), epoch_before, "unselected asset must not be freshness-checked");
+    assert_eq!(engine.tile_cache.hits.load(Ordering::Relaxed), 1);
+
+    // 3. Overwriting the SELECTED asset `b04` MUST trigger freshness invalidation and re-render.
+    let raw_a_updated: Vec<u8> = (0..32 * 32).flat_map(|_| 220.0f32.to_le_bytes()).collect();
+    std::fs::write(
+        &tmp_selected,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(32, 32, &raw_a_updated, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let (st3, hdrs3, body3) = get_req(&engine, &uri).await;
+    assert_eq!(st3, StatusCode::OK);
+    assert_ne!(body3, body1, "updated selected asset must invalidate tile cache and re-render");
+    assert_eq!(hdrs3.get("x-assets").unwrap().to_str().unwrap(), "b04");
+    assert!(engine.store.invalidation_epoch.load(Ordering::Acquire) > epoch_before);
+
+    for p in [&tmp_selected, &tmp_unselected, &tmp_item] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[tokio::test]
+async fn cog_get_statistics_coalesces_singleflight_and_invalidates_on_change_956() {
+    use std::sync::atomic::Ordering;
+
+    let world = 20_037_508.342_789_244_f64;
+    let pid = std::process::id();
+    let raw_v1: Vec<u8> = (0..16 * 16).flat_map(|_| 10.0f32.to_le_bytes()).collect();
+    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_stats_956_{pid}.tif"));
+    std::fs::write(
+        &tmp_cog,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(16, 16, &raw_v1, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+        4 * 1024 * 1024,
+    ));
+    let uri = format!("/cog/statistics?url={}", tmp_cog.display());
+
+    // 1. 8 concurrent identical GET /cog/statistics requests coalesce into 1 compute.
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let eng = Arc::clone(&engine);
+        let u = uri.clone();
+        handles.push(tokio::spawn(async move { get_req(&eng, &u).await }));
+    }
+    let mut etag_v1 = None;
+    for h in handles {
+        let (st, hdrs, body) = h.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["b1"]["mean"].as_f64().unwrap(), 10.0);
+        let etag = hdrs
+            .get(hyper::header::ETAG)
+            .expect("GET /cog/statistics must emit ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        if let Some(ref prev) = etag_v1 {
+            assert_eq!(prev, &etag);
+        } else {
+            etag_v1 = Some(etag);
+        }
+    }
+    assert_eq!(engine.tile_cache.misses.load(Ordering::Relaxed), 1, "concurrent GET /cog/statistics must coalesce into 1 miss");
+    assert_eq!(
+        engine.tile_cache.hits.load(Ordering::Relaxed) + engine.tile_cache.coalesced.load(Ordering::Relaxed),
+        7
+    );
+
+    // 2. Conditional GET with matching If-None-Match returns 304 Not Modified.
+    let etag_v1 = etag_v1.unwrap();
+    let (st_304, _, body_304) = send_req(
+        &engine,
+        Method::GET,
+        &uri,
+        &[("if-none-match", etag_v1.as_str())],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+
+    // 3. Updating the underlying COG invalidates cached statistics and changes the ETag.
+    let raw_v2: Vec<u8> = (0..32 * 32).flat_map(|_| 42.0f32.to_le_bytes()).collect();
+    std::fs::write(
+        &tmp_cog,
+        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(32, 32, &raw_v2, [-world, -world, world, world], 3857, false),
+    )
+    .unwrap();
+
+    let (st_v2, hdrs_v2, body_v2) = get_req(&engine, &uri).await;
+    assert_eq!(st_v2, StatusCode::OK, "body={}", String::from_utf8_lossy(&body_v2));
+    let j_v2: serde_json::Value = serde_json::from_slice(&body_v2).unwrap();
+    assert_eq!(j_v2["b1"]["mean"].as_f64().unwrap(), 42.0);
+    let etag_v2 = hdrs_v2.get(hyper::header::ETAG).unwrap().to_str().unwrap();
+    assert_ne!(etag_v2, etag_v1, "ETag must change when input COG changes");
+    assert_eq!(engine.tile_cache.misses.load(Ordering::Relaxed), 2);
+
+    let _ = std::fs::remove_file(&tmp_cog);
+}

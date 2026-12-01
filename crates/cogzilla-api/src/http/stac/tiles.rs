@@ -1,7 +1,9 @@
 //! Thin tile rendering handler (`/stac/tiles/{tms}/{z}/{x}/{y}`) backed by
 //! [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`) with TileCache & ETag.
 
-use crate::http::stac::helpers::{render_stac_with_plan, resolve_stac_epochs_for_render};
+use crate::http::stac::helpers::{
+    open_stac_tile_plan_for_render, plan_stac_tile_assets, render_stac_with_plan,
+};
 use crate::stac::StacRasterAsset;
 use cogzilla_tiler::deps::proj::TileCoord;
 use crate::http::{contours, zarr};
@@ -17,10 +19,13 @@ use crate::http::ogc::{build_resolved_tile_request_for_tms, build_tile_request_f
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut_opt;
-use crate::http::responses::{TileGeoOpts, attach_tile_geo_headers_opts, to_http_response_cached};
+use crate::http::responses::{
+    TileGeoOpts, attach_tile_geo_headers_opts, error_to_http_response, to_http_response_cached,
+};
 use crate::stac::StacSource;
+use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 use std::sync::Arc;
-use cogzilla_tiler::stac::route_ops::{check_stac_tile_bounds_native, collect_cached_stac_urls};
+use cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native;
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
 use cogzilla_tiler::deps::tms::GeoBox;
 
@@ -30,17 +35,18 @@ pub(super) async fn handle_tile(
     engine: &Arc<TileEngine>, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery,
     _sub: &[&str], tms: &str, (zs, xs, ys): (&str, &str, &str), path: &str, raw_query: &str,
     if_none_match: Option<&str>, stac_array: Option<ArrayAsked>, stac_has_typed_retype: bool,
-    attach_resolved_stac_assets: &(dyn Fn(&mut Resp) + Sync),
 ) -> Resp {
-    if let StacSource::Urls(urls) = &stac_source && !urls.is_empty() && urls.iter().any(|u| !engine.stac_cache.contains_key(u)) {
-        let _ = stac_source.load_epochs(engine).await;
-    }
-    let (item_opt, urls_slice) = match &stac_source {
-        StacSource::Item(it) => (Some(it.as_ref()), &[][..]),
-        StacSource::Urls(urls) => (None, urls.as_slice()),
+    let plan = match plan_stac_tile_assets(engine, &stac_source, &pq).await {
+        Ok(p) => p,
+        Err(e) => {
+            #[cfg(feature = "pgstac")]
+            if stac_prefix != "stac" {
+                return pgstac::engine_error(&e);
+            }
+            return error_to_http_response(&e);
+        }
     };
-    let (zarr_urls, asset_urls) = collect_cached_stac_urls(&engine.stac_cache, item_opt, urls_slice);
-    let zarr_val = zarr::zarr_validators_hash(&engine.store, &zarr_urls).await;
+    let zarr_val = zarr::zarr_validators_hash(&engine.store, &plan.zarr_urls).await;
     let cache_key = match (&stac_source, zarr_val) {
         #[cfg(feature = "pgstac")]
         (StacSource::Item(item), Some(zv)) => format!("{path}?{raw_query}#{:x}:{zv}", pgstac::source_identity(&item.assets)),
@@ -49,7 +55,10 @@ pub(super) async fn handle_tile(
         (_, Some(zv)) => format!("{path}?{raw_query}#{zv}"),
         (_, None) => format!("{path}?{raw_query}"),
     };
-    if !asset_urls.is_empty() { let _ = engine.store.ensure_uris_fresh(&asset_urls).await; engine.sync_tile_cache_epoch(); }
+    if !plan.cog_urls.is_empty() {
+        let _ = engine.store.ensure_uris_fresh(&plan.cog_urls).await;
+        engine.sync_tile_cache_epoch();
+    }
     let (stac_tile_geo, stac_tile_source) = (TileGeoOpts::from_pq(&pq), stac_source.clone());
 
     if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
@@ -61,10 +70,12 @@ pub(super) async fn handle_tile(
         return to_http_response_cached(engine, cached, if_none_match);
     }
 
-    let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || {
-        stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {
+    let cached = engine.tile_cache.get_or_render_with_etag_and_headers(cache_key, || async move {
+        let mut extra_headers = Vec::new();
+        push_redacted_asset_header(&mut extra_headers, "x-assets", &plan.names);
+        let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {
             let mut pq_stac = pq;
-            let r = resolve_stac_epochs_for_render(engine, &stac_source, &mut pq_stac, stac_prefix, true).await?;
+            let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, stac_prefix, true).await?;
             let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
                 return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
             };
@@ -156,13 +167,17 @@ pub(super) async fn handle_tile(
                 pq_stac.jpeg_quality, pq_stac.return_mask, geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
             );
             Ok((out_bytes, out_ct, auto_etag))
-        })
+        }).await?;
+        Ok((bytes, ct, auto_etag, extra_headers))
     }).await;
 
     #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
+    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    attach_resolved_stac_assets(&mut resp);
+    if let Some(extra) = extra_headers {
+        attach_cached_headers(&mut resp, &extra);
+    }
     if let (Some(z), Some(x), Some((y, sc, _))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) {
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
     }
