@@ -1392,7 +1392,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 if let Some(obj) = json.as_object()
                     && let Some((_, v)) = obj.iter().next()
                 {
-                    bands.insert(format!("b{}", i + 1), crate::cog_reader::json_to_band_stats(v));
+                    bands.insert(format!("b{}", i + 1), crate::reader::json_to_band_stats(v));
                 }
             }
             Ok(crate::plan::DatasetStatistics { bands })

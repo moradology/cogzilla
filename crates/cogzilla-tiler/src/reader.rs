@@ -9,6 +9,7 @@ use cogzilla_kernel::OutputFormat;
 use cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
+use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
 use crate::buffer::RasterBuffer;
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
@@ -314,6 +315,95 @@ pub fn encode_raster_buffer(
             "vector tile rendering requires a specialized DatasetReader::render implementation"
                 .into(),
         )),
+    }
+}
+
+/// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
+/// preserving categorical `categories`, categorical `histogram` payloads, and sorted percentiles.
+pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    let count_field = |k: &str| {
+        v.get(k)
+            .and_then(|x| {
+                x.as_u64()
+                    .map(|n| StatCount::Int(n as usize))
+                    .or_else(|| x.as_f64().map(StatCount::Float))
+            })
+            .unwrap_or(StatCount::Int(0))
+    };
+
+    let categories = v
+        .get("categories")
+        .and_then(|c| c.as_object())
+        .cloned();
+    let category_areas = v
+        .get("category_areas")
+        .and_then(|c| c.as_object())
+        .cloned();
+
+    let hist = if categories.is_some() {
+        BandHistogram::Categorical(
+            v.get("histogram")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([[], []])),
+        )
+    } else {
+        v.get("histogram")
+            .and_then(|h| h.as_array())
+            .and_then(|arr| {
+                let counts: Vec<u64> = arr
+                    .first()?
+                    .as_array()?
+                    .iter()
+                    .map(|x| x.as_u64().unwrap_or(0))
+                    .collect();
+                let edges: Vec<f64> = arr
+                    .get(1)?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|x| x.as_f64())
+                    .collect();
+                Some(BandHistogram::NumericInt(counts, edges))
+            })
+            .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()))
+    };
+
+    let mut percentiles = Vec::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if let Some(rest) = k.strip_prefix("percentile_")
+                && let Ok(p) = rest.parse::<f64>()
+            {
+                percentiles.push((p, val.as_f64().map(StatScalar::F64)));
+            }
+        }
+    }
+    percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    BandStats {
+        min: f("min").map(StatScalar::F64),
+        max: f("max").map(StatScalar::F64),
+        mean: f("mean"),
+        count: count_field("count"),
+        sum: f("sum").unwrap_or(0.0),
+        std: f("std"),
+        median: f("median").map(StatScalar::F64),
+        majority: f("majority").map(StatScalar::F64),
+        minority: f("minority").map(StatScalar::F64),
+        unique: count_field("unique"),
+        valid_percent: f("valid_percent").unwrap_or(0.0),
+        masked_pixels: count_field("masked_pixels"),
+        valid_pixels: count_field("valid_pixels"),
+        percentiles,
+        histogram: hist,
+        categories,
+        category_areas,
+        area: v.get("area").map(|a| a.as_f64()),
+        length: f("length"),
+        description: v
+            .get("description")
+            .and_then(|d| d.as_str())
+            .map(String::from),
     }
 }
 
