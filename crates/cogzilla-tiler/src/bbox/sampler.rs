@@ -450,21 +450,26 @@ impl<'a> BboxSampler<'a> {
         let ring = self.sample_halo_ring(src, halo);
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb;
+        let sr_style = cogzilla_kernel::ShadedReliefStyle {
+            min_val: rescale.0,
+            inv_range: inv,
+            lut_rgb,
+            custom: custom_lut,
+            alg: algorithm,
+        };
         if algorithm.uses_horizon_lighting() {
             let (dx_m, dy_m) = self.dem_dxy(algorithm);
             let all_fin = ring.iter().all(|v| v.is_finite());
             return cogzilla_kernel::eval_shaded_relief_horizon_plane(
                 &ring,
-                self.w,
-                self.h,
-                halo,
-                dx_m,
-                dy_m,
-                rescale.0,
-                inv,
-                lut_rgb,
-                custom_lut,
-                algorithm,
+                cogzilla_kernel::HorizonPlaneGrid {
+                    w: self.w,
+                    h: self.h,
+                    halo,
+                    dx_m,
+                    dy_m,
+                },
+                sr_style,
                 all_fin,
             );
         }
@@ -477,16 +482,14 @@ impl<'a> BboxSampler<'a> {
             for px in 0..self.w {
                 let c = px + halo;
                 out[py * self.w + px] = cogzilla_kernel::eval_shaded_relief_pixel(
-                    ring[r0 + c],
-                    ring[r1 + c - 1],
-                    ring[r1 + c],
-                    ring[r1 + c + 1],
-                    ring[r2 + c],
-                    rescale.0,
-                    inv,
-                    lut_rgb,
-                    custom_lut,
-                    algorithm,
+                    [
+                        ring[r0 + c],
+                        ring[r1 + c - 1],
+                        ring[r1 + c],
+                        ring[r1 + c + 1],
+                        ring[r2 + c],
+                    ],
+                    sr_style,
                 );
             }
         }
@@ -686,18 +689,12 @@ impl<'a> BboxSampler<'a> {
             });
             let pan_pad = self.sample_halo_ring(&s_pan, halo);
             cogzilla_kernel::pansharpen_hpm_strip(
-                &ms_r,
-                &ms_g,
-                &ms_b,
+                [&ms_r, &ms_g, &ms_b],
                 ms_nir.as_deref(),
                 &pan_pad,
-                self.w,
-                self.h,
-                halo,
+                (self.w, self.h, halo),
                 params,
-                &mut out_r,
-                &mut out_g,
-                &mut out_b,
+                [&mut out_r, &mut out_g, &mut out_b],
             );
         } else {
             self.coord_map.for_each_uv(self.w, self.h, |i, u, v| {

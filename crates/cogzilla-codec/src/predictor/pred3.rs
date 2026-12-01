@@ -25,23 +25,60 @@ use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 /// # Safety
 /// Must be called on an `aarch64` target (NEON is mandatory). Caller must ensure `dst_f32`
 /// points to at least 16 writable `f32` elements.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Debug)]
+struct BandF32Stats<'a> {
+    any_valid: &'a mut bool,
+    any_nodata: &'a mut bool,
+    min_val: &'a mut f32,
+    max_val: &'a mut f32,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Debug)]
+struct Rgb3F32Stats<'a> {
+    any_valid: &'a mut [bool; 3],
+    any_nodata: &'a mut [bool; 3],
+    min_val: &'a mut [f32; 3],
+    max_val: &'a mut [f32; 3],
+}
+
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn transpose_and_store_16_f32_neon(
-    b0: std::arch::aarch64::uint8x16_t, // LSB (p3)
-    b1: std::arch::aarch64::uint8x16_t, // byte 1 (p2)
-    b2: std::arch::aarch64::uint8x16_t, // byte 2 (p1)
-    b3: std::arch::aarch64::uint8x16_t, // MSB (p0)
-    dst_f32: *mut f32,
+#[derive(Clone, Copy)]
+struct NeonNodataCfg {
     has_finite_nd: bool,
     v_nd: std::arch::aarch64::float32x4_t,
     v_nan: std::arch::aarch64::float32x4_t,
-    v_min: &mut std::arch::aarch64::float32x4_t,
-    v_max: &mut std::arch::aarch64::float32x4_t,
-    v_any_valid: &mut std::arch::aarch64::uint32x4_t,
-    v_any_nodata: &mut std::arch::aarch64::uint32x4_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+struct NeonStatsAcc<'a> {
+    v_min: &'a mut std::arch::aarch64::float32x4_t,
+    v_max: &'a mut std::arch::aarch64::float32x4_t,
+    v_any_valid: &'a mut std::arch::aarch64::uint32x4_t,
+    v_any_nodata: &'a mut std::arch::aarch64::uint32x4_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose_and_store_16_f32_neon(
+    bytes: [std::arch::aarch64::uint8x16_t; 4], // [LSB (p3), byte 1 (p2), byte 2 (p1), MSB (p0)]
+    dst_f32: *mut f32,
+    nd: NeonNodataCfg,
+    acc: NeonStatsAcc<'_>,
 ) {
+    let [b0, b1, b2, b3] = bytes;
+    let NeonNodataCfg {
+        has_finite_nd,
+        v_nd,
+        v_nan,
+    } = nd;
+    let NeonStatsAcc {
+        v_min,
+        v_max,
+        v_any_valid,
+        v_any_nodata,
+    } = acc;
     use std::arch::aarch64::*;
     // SAFETY: NEON is mandatory on `aarch64`, and caller guarantees 16 writable `f32`s at `dst_f32`;
     // `vst1q_f32` accepts unaligned pointers on AArch64.
@@ -105,19 +142,19 @@ unsafe fn transpose_and_store_16_f32_neon(
 /// `p0..p3` each have length `>= dst.len()`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn unshuffle_row_stride1_neon(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
+    planes: [&[u8]; 4],
     dst: &mut [f32],
     finite_nodata: Option<f32>,
-    any_valid: &mut bool,
-    any_nodata: &mut bool,
-    min_val: &mut f32,
-    max_val: &mut f32,
+    stats: BandF32Stats<'_>,
 ) {
+    let [p0, p1, p2, p3] = planes;
+    let BandF32Stats {
+        any_valid,
+        any_nodata,
+        min_val,
+        max_val,
+    } = stats;
     use std::arch::aarch64::*;
     let n = dst.len();
     let mut i = 0usize;
@@ -145,18 +182,19 @@ unsafe fn unshuffle_row_stride1_neon(
             let b2 = vld1q_u8(p1.as_ptr().add(i));
             let b3 = vld1q_u8(p0.as_ptr().add(i));
             transpose_and_store_16_f32_neon(
-                b0,
-                b1,
-                b2,
-                b3,
+                [b0, b1, b2, b3],
                 dst.as_mut_ptr().add(i),
-                has_finite_nd,
-                v_nd,
-                v_nan,
-                &mut v_min,
-                &mut v_max,
-                &mut v_any_valid,
-                &mut v_any_nodata,
+                NeonNodataCfg {
+                    has_finite_nd,
+                    v_nd,
+                    v_nan,
+                },
+                NeonStatsAcc {
+                    v_min: &mut v_min,
+                    v_max: &mut v_max,
+                    v_any_valid: &mut v_any_valid,
+                    v_any_nodata: &mut v_any_nodata,
+                },
             );
         }
         i += 16;
@@ -207,21 +245,20 @@ unsafe fn unshuffle_row_stride1_neon(
 /// `p0..p3` each have `>= dst0.len() * 3` bytes and `dst1.len() >= dst0.len()`, `dst2.len() >= dst0.len()`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn unshuffle_row_stride3_neon(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
-    dst0: &mut [f32],
-    dst1: &mut [f32],
-    dst2: &mut [f32],
+    planes: [&[u8]; 4],
+    dst: [&mut [f32]; 3],
     finite_nodata: Option<f32>,
-    any_valid: &mut [bool; 3],
-    any_nodata: &mut [bool; 3],
-    min_val: &mut [f32; 3],
-    max_val: &mut [f32; 3],
+    stats: &mut Rgb3F32Stats<'_>,
 ) {
+    let [p0, p1, p2, p3] = planes;
+    let [dst0, dst1, dst2] = dst;
+    let Rgb3F32Stats {
+        any_valid,
+        any_nodata,
+        min_val,
+        max_val,
+    } = stats;
     use std::arch::aarch64::*;
     let w = dst0.len();
     let mut x = 0usize;
@@ -252,47 +289,43 @@ unsafe fn unshuffle_row_stride3_neon(
             let d1 = vld3q_u8(p1.as_ptr().add(byte_off));
             let d0 = vld3q_u8(p0.as_ptr().add(byte_off));
 
+            let nd_cfg = NeonNodataCfg {
+                has_finite_nd,
+                v_nd,
+                v_nan,
+            };
             transpose_and_store_16_f32_neon(
-                d3.0,
-                d2.0,
-                d1.0,
-                d0.0,
+                [d3.0, d2.0, d1.0, d0.0],
                 dst0.as_mut_ptr().add(x),
-                has_finite_nd,
-                v_nd,
-                v_nan,
-                &mut v_min[0],
-                &mut v_max[0],
-                &mut v_av[0],
-                &mut v_an[0],
+                nd_cfg,
+                NeonStatsAcc {
+                    v_min: &mut v_min[0],
+                    v_max: &mut v_max[0],
+                    v_any_valid: &mut v_av[0],
+                    v_any_nodata: &mut v_an[0],
+                },
             );
             transpose_and_store_16_f32_neon(
-                d3.1,
-                d2.1,
-                d1.1,
-                d0.1,
+                [d3.1, d2.1, d1.1, d0.1],
                 dst1.as_mut_ptr().add(x),
-                has_finite_nd,
-                v_nd,
-                v_nan,
-                &mut v_min[1],
-                &mut v_max[1],
-                &mut v_av[1],
-                &mut v_an[1],
+                nd_cfg,
+                NeonStatsAcc {
+                    v_min: &mut v_min[1],
+                    v_max: &mut v_max[1],
+                    v_any_valid: &mut v_av[1],
+                    v_any_nodata: &mut v_an[1],
+                },
             );
             transpose_and_store_16_f32_neon(
-                d3.2,
-                d2.2,
-                d1.2,
-                d0.2,
+                [d3.2, d2.2, d1.2, d0.2],
                 dst2.as_mut_ptr().add(x),
-                has_finite_nd,
-                v_nd,
-                v_nan,
-                &mut v_min[2],
-                &mut v_max[2],
-                &mut v_av[2],
-                &mut v_an[2],
+                nd_cfg,
+                NeonStatsAcc {
+                    v_min: &mut v_min[2],
+                    v_max: &mut v_max[2],
+                    v_any_valid: &mut v_av[2],
+                    v_any_nodata: &mut v_an[2],
+                },
             );
         }
         x += 16;
@@ -351,19 +384,19 @@ unsafe fn unshuffle_row_stride3_neon(
 /// Caller must verify `is_x86_feature_detected!("avx2")` and ensure `p0..p3` each have `>= dst.len()` bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn unshuffle_row_stride1_avx2(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
+    planes: [&[u8]; 4],
     dst: &mut [f32],
     finite_nodata: Option<f32>,
-    any_valid: &mut bool,
-    any_nodata: &mut bool,
-    min_val: &mut f32,
-    max_val: &mut f32,
+    stats: BandF32Stats<'_>,
 ) {
+    let [p0, p1, p2, p3] = planes;
+    let BandF32Stats {
+        any_valid,
+        any_nodata,
+        min_val,
+        max_val,
+    } = stats;
     use std::arch::x86_64::*;
     let n = dst.len();
     let mut i = 0usize;
@@ -493,21 +526,20 @@ unsafe fn unshuffle_row_stride1_avx2(
 /// and `dst0..dst2` each have `>= w` elements (where `w = dst0.len()`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn unshuffle_row_stride3_avx2(
-    p0: &[u8],
-    p1: &[u8],
-    p2: &[u8],
-    p3: &[u8],
-    dst0: &mut [f32],
-    dst1: &mut [f32],
-    dst2: &mut [f32],
+    planes: [&[u8]; 4],
+    dst: [&mut [f32]; 3],
     finite_nodata: Option<f32>,
-    any_valid: &mut [bool; 3],
-    any_nodata: &mut [bool; 3],
-    min_val: &mut [f32; 3],
-    max_val: &mut [f32; 3],
+    stats: &mut Rgb3F32Stats<'_>,
 ) {
+    let [p0, p1, p2, p3] = planes;
+    let [dst0, dst1, dst2] = dst;
+    let Rgb3F32Stats {
+        any_valid,
+        any_nodata,
+        min_val,
+        max_val,
+    } = stats;
     use std::arch::x86_64::*;
     let w = dst0.len();
     let mut x = 0usize;
@@ -729,16 +761,15 @@ pub fn reconstruct_predictor3(
             // SAFETY: NEON is mandatory on `aarch64`; `p0..p3` and `dst_row` all have length `w`.
             unsafe {
                 unshuffle_row_stride1_neon(
-                    p0,
-                    p1,
-                    p2,
-                    p3,
+                    [p0, p1, p2, p3],
                     dst_row,
                     finite_nodata,
-                    &mut any_valid,
-                    &mut any_nodata,
-                    &mut min_val,
-                    &mut max_val,
+                    BandF32Stats {
+                        any_valid: &mut any_valid,
+                        any_nodata: &mut any_nodata,
+                        min_val: &mut min_val,
+                        max_val: &mut max_val,
+                    },
                 );
             }
             #[cfg(target_arch = "x86_64")]
@@ -747,16 +778,15 @@ pub fn reconstruct_predictor3(
                     // SAFETY: AVX2 availability verified above; `p0..p3` and `dst_row` all have length `w`.
                     unsafe {
                         unshuffle_row_stride1_avx2(
-                            p0,
-                            p1,
-                            p2,
-                            p3,
+                            [p0, p1, p2, p3],
                             dst_row,
                             finite_nodata,
-                            &mut any_valid,
-                            &mut any_nodata,
-                            &mut min_val,
-                            &mut max_val,
+                            BandF32Stats {
+                                any_valid: &mut any_valid,
+                                any_nodata: &mut any_nodata,
+                                min_val: &mut min_val,
+                                max_val: &mut max_val,
+                            },
                         );
                     }
                 } else {
@@ -847,19 +877,21 @@ pub fn reconstruct_predictor3(
             // SAFETY: NEON is mandatory on `aarch64`; `p0..p3` each have `samples_per_row == w * 3` bytes
             // and each destination row slice has length `w`.
             unsafe {
+                let mut stats = Rgb3F32Stats {
+                    any_valid: &mut any_valid,
+                    any_nodata: &mut any_nodata,
+                    min_val: &mut min_val,
+                    max_val: &mut max_val,
+                };
                 unshuffle_row_stride3_neon(
-                    p0,
-                    p1,
-                    p2,
-                    p3,
-                    &mut s0[row_off..row_off + w],
-                    &mut s1[row_off..row_off + w],
-                    &mut s2[row_off..row_off + w],
+                    [p0, p1, p2, p3],
+                    [
+                        &mut s0[row_off..row_off + w],
+                        &mut s1[row_off..row_off + w],
+                        &mut s2[row_off..row_off + w],
+                    ],
                     finite_nodata,
-                    &mut any_valid,
-                    &mut any_nodata,
-                    &mut min_val,
-                    &mut max_val,
+                    &mut stats,
                 );
             }
             #[cfg(target_arch = "x86_64")]
@@ -868,19 +900,21 @@ pub fn reconstruct_predictor3(
                     // SAFETY: AVX2 availability verified above; `p0..p3` each have `samples_per_row == w * 3` bytes
                     // and each destination row slice has length `w`.
                     unsafe {
+                        let mut stats = Rgb3F32Stats {
+                            any_valid: &mut any_valid,
+                            any_nodata: &mut any_nodata,
+                            min_val: &mut min_val,
+                            max_val: &mut max_val,
+                        };
                         unshuffle_row_stride3_avx2(
-                            p0,
-                            p1,
-                            p2,
-                            p3,
-                            &mut s0[row_off..row_off + w],
-                            &mut s1[row_off..row_off + w],
-                            &mut s2[row_off..row_off + w],
+                            [p0, p1, p2, p3],
+                            [
+                                &mut s0[row_off..row_off + w],
+                                &mut s1[row_off..row_off + w],
+                                &mut s2[row_off..row_off + w],
+                            ],
                             finite_nodata,
-                            &mut any_valid,
-                            &mut any_nodata,
-                            &mut min_val,
-                            &mut max_val,
+                            &mut stats,
                         );
                     }
                 } else {
@@ -1253,18 +1287,20 @@ pub fn reconstruct_f64(
 /// Reconstruct complex floating-point tiles (`CFloat32` when `!is_f64`, `CFloat64` when `is_f64`)
 /// across Predictor 1 (`None`), Predictor 2 (`HorizontalInt`), and Predictor 3 (`FloatingPoint`)
 /// using component stride `2 * bands_in_tile`, deinterleaving `(re, im)` into paired planar slabs.
-#[allow(clippy::too_many_arguments)]
 pub fn reconstruct_complex_float(
     raw: &[u8],
     raw_mut: Option<&mut [u8]>,
-    tile_w: u32,
-    tile_h: u32,
-    bands_in_tile: usize,
+    tile: super::ReconstructTileSpec,
     is_f64: bool,
-    byte_order: ByteOrder,
     predictor: crate::Predictor,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let super::ReconstructTileSpec {
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    } = tile;
     let bytes_per_complex = if is_f64 { 16 } else { 8 };
     let (buf_mut, active_len) = match predictor {
         crate::Predictor::FloatingPoint => {

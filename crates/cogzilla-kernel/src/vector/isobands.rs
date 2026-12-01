@@ -240,10 +240,7 @@ pub fn march_isobands(
                     (u8::from(a_tl) << 3) | (u8::from(a_tr) << 2) | (u8::from(a_br) << 1) | u8::from(a_bl);
                 emit_level_segs(
                     mask_lo,
-                    tl_lo,
-                    tr_lo,
-                    br_lo,
-                    bl_lo,
+                    [tl_lo, tr_lo, br_lo, bl_lo],
                     lo,
                     false,
                     |side| match side {
@@ -260,10 +257,7 @@ pub fn march_isobands(
                     (u8::from(b_tl) << 3) | (u8::from(b_tr) << 2) | (u8::from(b_br) << 1) | u8::from(b_bl);
                 emit_level_segs(
                     mask_hi,
-                    tl_hi,
-                    tr_hi,
-                    br_hi,
-                    bl_hi,
+                    [tl_hi, tr_hi, br_hi, bl_hi],
                     hi,
                     true,
                     |side| match side {
@@ -392,18 +386,15 @@ pub fn march_isobands(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_level_segs(
     mask: u8,
-    tl: f64,
-    tr: f64,
-    br: f64,
-    bl: f64,
+    corners: [f64; 4],
     z: f64,
     reverse: bool,
     edge_pt: impl Fn(CellEdge) -> (TopoVertex, [f64; 2], [f64; 2]),
     push_seg: &mut impl FnMut(TopoVertex, TopoVertex, [f64; 2], [f64; 2], [f64; 2], [f64; 2]),
 ) {
+    let [tl, tr, br, bl] = corners;
     if mask == 0 || mask == 15 {
         return;
     }

@@ -1040,16 +1040,18 @@ fn encode_modality_geotiff(
         .collect();
     Ok(write_geotiff_typed_f32_chw_with_options(
         &raw_bytes,
-        width,
-        height,
         SampleType::Float32,
         Some(&alpha_f32),
-        bounds,
-        patch.epsg,
-        false,
         m.nodata,
         |v| v,
-        opts,
+        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+            width,
+            height,
+            bbox: bounds,
+            epsg: patch.epsg,
+            return_mask: false,
+            options: opts,
+        },
     ))
 }
 

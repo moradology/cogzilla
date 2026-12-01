@@ -129,16 +129,18 @@ fn make_3band_3857_cog(tile: TileCoord) -> Vec<u8> {
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        [min_x, min_y, max_x, max_y],
-        3857,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }
@@ -157,16 +159,18 @@ fn make_1band_3857_cog(tile: TileCoord, offset: f32) -> Vec<u8> {
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        [min_x, min_y, max_x, max_y],
-        3857,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }
@@ -180,16 +184,18 @@ fn make_const_wgs84_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
     }
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        w,
-        h,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: w,
+            height: h,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

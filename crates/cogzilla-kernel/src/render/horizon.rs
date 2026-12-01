@@ -10,7 +10,6 @@ use std::f32::consts::TAU;
 
 use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
-use crate::colormap::CustomColormap;
 
 use super::dem::{dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb};
 use super::rescale_u8;
@@ -756,18 +755,37 @@ pub fn eval_horizon_plane(
 /// Modulate an sRGB color in OKLab space combining local Lambertian relief (`dot`, `flat_dot`,
 /// `blend_intensity`), optional ray-marched solar cast shadow (`shadow_lit` in `[0, 1]`), and
 /// optional Sky-View Factor ambient occlusion (`svf` in `[0, 1]`, `ambient_svf` strength).
+/// Horizon lighting, shadow, and sky-view-factor modulation parameters for OKLab shaded relief.
+#[derive(Debug, Clone, Copy)]
+pub struct HorizonModulateParams {
+    /// Surface-normal dot product with the sun direction.
+    pub dot: f32,
+    /// Reference dot product of a flat horizontal surface.
+    pub flat_dot: f32,
+    /// Blend intensity in `0.0..=1.0`.
+    pub blend_intensity: f32,
+    /// Direct-sun illumination factor from horizon shadowing (`0.0..=1.0`).
+    pub shadow_lit: f32,
+    /// Whether cast shadows are enabled.
+    pub cast_shadows: bool,
+    /// Sky-view factor in `0.0..=1.0`.
+    pub svf: f32,
+    /// Ambient sky-view-factor modulation weight in `0.0..=1.0`.
+    pub ambient_svf: f32,
+}
+
 #[inline(always)]
-#[allow(clippy::too_many_arguments, clippy::excessive_precision)]
-pub fn oklab_modulate_rgb_horizon(
-    rgb: [u8; 3],
-    dot: f32,
-    flat_dot: f32,
-    blend_intensity: f32,
-    shadow_lit: f32,
-    cast_shadows: bool,
-    svf: f32,
-    ambient_svf: f32,
-) -> [u8; 3] {
+#[allow(clippy::excessive_precision)]
+pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8; 3] {
+    let HorizonModulateParams {
+        dot,
+        flat_dot,
+        blend_intensity,
+        shadow_lit,
+        cast_shadows,
+        svf,
+        ambient_svf,
+    } = p;
     let blend = blend_intensity.clamp(0.0, 1.0);
     let amb = ambient_svf.clamp(0.0, 1.0);
     if !cast_shadows && amb <= 0.0 {
@@ -873,21 +891,41 @@ pub fn oklab_modulate_rgb_horizon(
 
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor
 /// ambient occlusion over an `(h + 2*halo) x (w + 2*halo)` padded elevation buffer.
-#[allow(clippy::too_many_arguments)]
+/// Output dimensions, halo width, and ground pixel spacing for horizon shaded-relief evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct HorizonPlaneGrid {
+    /// Output width in pixels.
+    pub w: usize,
+    /// Output height in pixels.
+    pub h: usize,
+    /// Padding halo around the output plane in pixels.
+    pub halo: usize,
+    /// Ground pixel width in meters.
+    pub dx_m: f32,
+    /// Ground pixel height in meters.
+    pub dy_m: f32,
+}
+
 pub fn eval_shaded_relief_horizon_plane(
     elev: &[f32],
-    w: usize,
-    h: usize,
-    halo: usize,
-    dx_m: f32,
-    dy_m: f32,
-    min_val: f32,
-    inv_range: f32,
-    lut_rgb: &[[u8; 3]; 256],
-    custom: Option<&CustomColormap>,
-    alg: DemAlgorithm,
+    grid: HorizonPlaneGrid,
+    style: super::dem::ShadedReliefStyle<'_>,
     all_finite: bool,
 ) -> Vec<[u8; 4]> {
+    let HorizonPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m,
+        dy_m,
+    } = grid;
+    let super::dem::ShadedReliefStyle {
+        min_val,
+        inv_range,
+        lut_rgb,
+        custom,
+        alg,
+    } = style;
     let Some(nout) = w.checked_mul(h) else {
         return Vec::new();
     };
@@ -988,13 +1026,15 @@ pub fn eval_shaded_relief_horizon_plane(
             let svf = svf_plane.as_ref().map_or(1.0, |p| p[i]);
             let [mr, mg, mb] = oklab_modulate_rgb_horizon(
                 [r, g, b],
-                dot,
-                flat_dot,
-                blend_intensity,
-                shadow_lit,
-                cast_shadows,
-                svf,
-                ambient_svf,
+                HorizonModulateParams {
+                    dot,
+                    flat_dot,
+                    blend_intensity,
+                    shadow_lit,
+                    cast_shadows,
+                    svf,
+                    ambient_svf,
+                },
             );
             out[i] = [mr, mg, mb, a];
         }

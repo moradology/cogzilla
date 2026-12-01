@@ -1221,16 +1221,18 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 .await?;
                 let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f32_chw_with_options(
                     &raw,
-                    geobox.width,
-                    geobox.height,
                     cogzilla_raster::SampleType::Float32,
                     None,
-                    geobox.bounds(),
-                    epsg,
-                    plan.return_mask,
                     cogs[0].index.nodata.map(f64::from),
                     |v| v,
-                    *gt_opts,
+                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                        width: geobox.width,
+                        height: geobox.height,
+                        bbox: geobox.bounds(),
+                        epsg,
+                        return_mask: plan.return_mask,
+                        options: *gt_opts,
+                    },
                 );
                 return Ok(crate::plan::EncodedOutput {
                     bytes: tif_bytes,
@@ -1451,16 +1453,18 @@ mod tests {
         }
         write_geotiff_typed_f32_chw_with_options(
             &raw,
-            w,
-            h,
             SampleType::Float32,
             None,
-            [-10.0, 40.0, -9.0, 41.0],
-            4326,
-            false,
             None,
             |v| v,
-            GeoTiffWriteOptions::default(),
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: w,
+                height: h,
+                bbox: [-10.0, 40.0, -9.0, 41.0],
+                epsg: 4326,
+                return_mask: false,
+                options: GeoTiffWriteOptions::default(),
+            },
         )
         .to_vec()
     }

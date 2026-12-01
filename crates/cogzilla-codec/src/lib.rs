@@ -1827,12 +1827,14 @@ fn decode_tile_rows_exact_impl(
         let mut bands = reconstruct_bands(
             RawTileBuf::Shared(&compressed[..expected_bytes]),
             ifd,
-            tile_h,
-            bands_in_tile,
-            byte_order,
-            Predictor::None,
-            recon_nodata,
-            recon_nodata_f64,
+            ReconstructBandsParams {
+                tile_h,
+                bands_in_tile,
+                byte_order,
+                pred: Predictor::None,
+                recon_nodata,
+                recon_nodata_f64,
+            },
         )?;
         apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
         return Ok(DecodedTile { bands });
@@ -2277,12 +2279,14 @@ fn decode_tile_rows_exact_impl(
         let mut bands = reconstruct_bands(
             RawTileBuf::Mut(raw_slice),
             ifd,
-            tile_h,
-            bands_in_tile,
-            eff_byte_order,
-            eff_predictor,
-            recon_nodata,
-            recon_nodata_f64,
+            ReconstructBandsParams {
+                tile_h,
+                bands_in_tile,
+                byte_order: eff_byte_order,
+                pred: eff_predictor,
+                recon_nodata,
+                recon_nodata_f64,
+            },
         )?;
 
         apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
@@ -2471,17 +2475,35 @@ impl RawTileBuf<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reconstruct_bands(
-    raw: RawTileBuf<'_>,
-    ifd: &BlockLayout,
+#[derive(Debug, Clone, Copy)]
+struct ReconstructBandsParams {
     tile_h: u32,
     bands_in_tile: usize,
     byte_order: ByteOrder,
     pred: Predictor,
     recon_nodata: Option<f32>,
     recon_nodata_f64: Option<f64>,
+}
+
+fn reconstruct_bands(
+    raw: RawTileBuf<'_>,
+    ifd: &BlockLayout,
+    params: ReconstructBandsParams,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    let ReconstructBandsParams {
+        tile_h,
+        bands_in_tile,
+        byte_order,
+        pred,
+        recon_nodata,
+        recon_nodata_f64,
+    } = params;
+    let tile = predictor::ReconstructTileSpec {
+        tile_w: ifd.tile_width,
+        tile_h,
+        bands_in_tile,
+        byte_order,
+    };
     let horiz = pred == Predictor::HorizontalInt;
     match (ifd.sample_type, pred, raw) {
         (SampleType::Float32, Predictor::None, r) => predictor::reconstruct_predictor1(
@@ -2540,26 +2562,12 @@ fn reconstruct_bands(
             horiz,
             recon_nodata,
         ),
-        (SampleType::Uint32, _, r) => predictor::reconstruct_int32(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            byte_order,
-            false,
-            horiz,
-            recon_nodata_f64,
-        ),
-        (SampleType::Int32, _, r) => predictor::reconstruct_int32(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            byte_order,
-            true,
-            horiz,
-            recon_nodata_f64,
-        ),
+        (SampleType::Uint32, _, r) => {
+            predictor::reconstruct_int32(r.as_slice(), tile, false, horiz, recon_nodata_f64)
+        }
+        (SampleType::Int32, _, r) => {
+            predictor::reconstruct_int32(r.as_slice(), tile, true, horiz, recon_nodata_f64)
+        }
         (SampleType::Uint1, _, r) => predictor::reconstruct_subbyte(
             r.as_slice(),
             ifd.tile_width,
@@ -2583,26 +2591,12 @@ fn reconstruct_bands(
             bands_in_tile,
             recon_nodata,
         ),
-        (SampleType::Uint64, _, r) => predictor::reconstruct_int64(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            byte_order,
-            false,
-            horiz,
-            recon_nodata_f64,
-        ),
-        (SampleType::Int64, _, r) => predictor::reconstruct_int64(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            byte_order,
-            true,
-            horiz,
-            recon_nodata_f64,
-        ),
+        (SampleType::Uint64, _, r) => {
+            predictor::reconstruct_int64(r.as_slice(), tile, false, horiz, recon_nodata_f64)
+        }
+        (SampleType::Int64, _, r) => {
+            predictor::reconstruct_int64(r.as_slice(), tile, true, horiz, recon_nodata_f64)
+        }
         (SampleType::Float16, Predictor::None, r) => predictor::reconstruct_f16_uncompressed(
             r.as_slice(),
             ifd.tile_width,
@@ -2643,35 +2637,18 @@ fn reconstruct_bands(
         (SampleType::Float64, _, RawTileBuf::Shared(_)) => {
             unreachable!("Float64 with predictor always uses scratch buffer")
         }
-        (SampleType::CInt16, _, r) => predictor::reconstruct_complex_int(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            false,
-            byte_order,
-            horiz,
-            recon_nodata_f64,
-        ),
-        (SampleType::CInt32, _, r) => predictor::reconstruct_complex_int(
-            r.as_slice(),
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
-            true,
-            byte_order,
-            horiz,
-            recon_nodata_f64,
-        ),
+        (SampleType::CInt16, _, r) => {
+            predictor::reconstruct_complex_int(r.as_slice(), tile, false, horiz, recon_nodata_f64)
+        }
+        (SampleType::CInt32, _, r) => {
+            predictor::reconstruct_complex_int(r.as_slice(), tile, true, horiz, recon_nodata_f64)
+        }
         (SampleType::CFloat32, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
             predictor::reconstruct_complex_float(
                 &[],
                 Some(r),
-                ifd.tile_width,
-                tile_h,
-                bands_in_tile,
+                tile,
                 false,
-                byte_order,
                 Predictor::FloatingPoint,
                 recon_nodata_f64,
             )
@@ -2682,11 +2659,8 @@ fn reconstruct_bands(
         (SampleType::CFloat32, p, r) => predictor::reconstruct_complex_float(
             r.as_slice(),
             None,
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
+            tile,
             false,
-            byte_order,
             p,
             recon_nodata_f64,
         ),
@@ -2694,11 +2668,8 @@ fn reconstruct_bands(
             predictor::reconstruct_complex_float(
                 &[],
                 Some(r),
-                ifd.tile_width,
-                tile_h,
-                bands_in_tile,
+                tile,
                 true,
-                byte_order,
                 Predictor::FloatingPoint,
                 recon_nodata_f64,
             )
@@ -2709,11 +2680,8 @@ fn reconstruct_bands(
         (SampleType::CFloat64, p, r) => predictor::reconstruct_complex_float(
             r.as_slice(),
             None,
-            ifd.tile_width,
-            tile_h,
-            bands_in_tile,
+            tile,
             true,
-            byte_order,
             p,
             recon_nodata_f64,
         ),

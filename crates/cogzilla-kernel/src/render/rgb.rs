@@ -9,7 +9,7 @@ use crate::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_r
 use crate::source::BandSource;
 
 use super::{
-    AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, coord_plan_scale,
+    AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
     empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
     plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic,
     sample_general_unwidened, sample_nearest, sample_val, widened_plane,
@@ -1642,7 +1642,16 @@ pub fn render_rgb_bands<const N: usize>(
                                 sc.row_buf.resize(N * 3, 0);
                             }
                             widened_rgb_separable_stream_clean(
-                                u, v, srcs, mode, sx, sy, &cols, &rows,
+                                u,
+                                v,
+                                srcs,
+                                SeparableTables {
+                                    mode,
+                                    scale_x: sx,
+                                    scale_y: sy,
+                                    cols: &cols,
+                                    rows: &rows,
+                                },
                                 |py, rr, rg, rb| {
                                     let row = &mut sc.row_buf[..N * 3];
                                     for px in 0..N {
@@ -1665,7 +1674,16 @@ pub fn render_rgb_bands<const N: usize>(
                         }
                         let buf = &mut sc.img_buf[..total];
                         widened_rgb_separable_stream_clean(
-                            u, v, srcs, mode, sx, sy, &cols, &rows,
+                            u,
+                            v,
+                            srcs,
+                            SeparableTables {
+                                mode,
+                                scale_x: sx,
+                                scale_y: sy,
+                                cols: &cols,
+                                rows: &rows,
+                            },
                             |py, rr, rg, rb| {
                                 let row = &mut buf[py * N * 3..(py + 1) * N * 3];
                                 for px in 0..N {
@@ -1688,14 +1706,21 @@ pub fn render_rgb_bands<const N: usize>(
                         }
                     }
                     let [p0, p1, p2] = &mut *planes;
+                    let tbl = SeparableTables {
+                        mode,
+                        scale_x: sx,
+                        scale_y: sy,
+                        cols: &cols,
+                        rows: &rows,
+                    };
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[0], mode, sx, sy, &cols, &rows, &mut p0[..len],
+                        &u[..], &v[..], &srcs[0], tbl, &mut p0[..len],
                     );
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[1], mode, sx, sy, &cols, &rows, &mut p1[..len],
+                        &u[..], &v[..], &srcs[1], tbl, &mut p1[..len],
                     );
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], &srcs[2], mode, sx, sy, &cols, &rows, &mut p2[..len],
+                        &u[..], &v[..], &srcs[2], tbl, &mut p2[..len],
                     );
                     render_rgb_planes::<N>([&p0[..len], &p1[..len], &p2[..len]], style, clean, fill)
                 })

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_raster::SampleType;
 
-use super::dem::eval_hillshade_row_clean;
+use super::dem::{HillshadeRowParams, eval_hillshade_row_clean};
 use super::rgb::{
     CleanRgbNearestPlan, bilinear_rgb_single_block_row, sample_rgb_bilinear_row_clean,
     sample_rgb_nearest_row_clean,
@@ -58,10 +58,11 @@ fn single_src<'a>(b: &'a [Option<&'a DecodedBand>; 1]) -> BandSource<'a> {
     BandSource::new(d.width, d.height, d.width, d.height, 0, 0, 1, 1, b)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sep_plan<const N: usize>(
-    u0: f32, du: f32, v0: f32, dv: f32,
-    src_min_col: i32, src_max_col: i32, src_min_row: i32, src_max_row: i32,
+    (u0, du): (f32, f32),
+    (v0, dv): (f32, f32),
+    (src_min_col, src_max_col): (i32, i32),
+    (src_min_row, src_max_row): (i32, i32),
 ) -> CoordPlan<N> {
     CoordPlan::Separable1D {
         u: Box::new(std::array::from_fn(|i| u0 + (i as f32) * du)),
@@ -104,7 +105,7 @@ fn a_nodata_palette_keeps_the_colour_map_s_colours() {
 
 #[test]
 fn fused_rgb_bilinear_matches_scalar_for_u8_u16_and_f32() {
-    let plan = sep_plan::<32>(1.25, 1.73, 2.35, 1.61, 1, 60, 2, 60);
+    let plan = sep_plan::<32>((1.25, 1.73), (2.35, 1.61), (1, 60), (2, 60));
     let (tw, th) = (64u32, 64u32);
     let b_u8 = [u8_band(tw, th, |i| ((i * 7 + 3) % 256) as u8), u8_band(tw, th, |i| ((i * 11 + 17) % 256) as u8), u8_band(tw, th, |i| ((i * 13 + 29) % 256) as u8)];
     let b_u16 = [u16_band(tw, th, |i| ((i * 37 + 100) % 20000) as u16), u16_band(tw, th, |i| ((i * 53 + 200) % 20000) as u16), u16_band(tw, th, |i| ((i * 71 + 300) % 20000) as u16)];
@@ -224,8 +225,8 @@ fn dem_adjacent_tiles_have_zero_boundary_seam() {
     let blks = [Some(&band)];
     let src = single_src(&blks);
     let style = raw_f32_style(0.0, 90.0, ColormapName::Viridis, ResampleMode::Bilinear);
-    let left = render_dem_algorithm(&sep_plan::<32>(10.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, DemAlgorithm::Slope { z_factor: 1.0 }, 2.5, &style);
-    let right = render_dem_algorithm(&sep_plan::<32>(18.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, DemAlgorithm::Slope { z_factor: 1.0 }, 2.5, &style);
+    let left = render_dem_algorithm(&sep_plan::<32>((10.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, DemAlgorithm::Slope { z_factor: 1.0 }, 2.5, &style);
+    let right = render_dem_algorithm(&sep_plan::<32>((18.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, DemAlgorithm::Slope { z_factor: 1.0 }, 2.5, &style);
     let expected = read_f32::<32>(&left, 0, 16, 16);
     for py in 0..32 {
         for v in [read_f32::<32>(&left, 0, py, 31), read_f32::<32>(&right, 0, py, 0), read_f32::<32>(&left, 0, 0, py), read_f32::<32>(&left, 0, 31, py)] {
@@ -258,7 +259,17 @@ fn simd_cubic_and_hillshade_match_scalar() {
     let r1: [f32; 258] = std::array::from_fn(|i| src.sample_inbounds(i as u32 + 10, 11));
     let r2: [f32; 258] = std::array::from_fn(|i| src.sample_inbounds(i as u32 + 10, 12));
     let mut simd_out = [0u8; 256];
-    eval_hillshade_row_clean::<256>(&r0, &r1, &r2, 315.0, 45.0, 2.0, 1.0, 0.0, &mut simd_out);
+    eval_hillshade_row_clean::<256>(
+        [&r0, &r1, &r2],
+        HillshadeRowParams {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 2.0,
+            inv_range: 1.0,
+            min_val: 0.0,
+        },
+        &mut simd_out,
+    );
     let alg = DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 2.0 };
     for px in 0..256 {
         let c = px + 1;
@@ -267,7 +278,7 @@ fn simd_cubic_and_hillshade_match_scalar() {
     }
 
     // 3. Smoke-test 256x256 cubic hillshade PNG.
-    let plan = sep_plan::<256>(10.0, 1.5, 10.0, 1.5, 10, 400, 10, 400);
+    let plan = sep_plan::<256>((10.0, 1.5), (10.0, 1.5), (10, 400), (10, 400));
     let style = SingleBandStyle {
         rescale_min: 0.0, rescale_max: 255.0,
         colormap: ColormapName::from_str_opt("gray").unwrap(),
@@ -314,8 +325,8 @@ fn multidirectional_hillshade_flat_contrast_and_seamless() {
     let blks = [Some(&band)];
     let src = single_src(&blks);
     let style = raw_f32_style(0.0, 255.0, ColormapName::from_str_opt("gray").unwrap(), ResampleMode::Bilinear);
-    let left = render_dem_algorithm(&sep_plan::<32>(10.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, multi, 2.5, &style);
-    let right = render_dem_algorithm(&sep_plan::<32>(18.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, multi, 2.5, &style);
+    let left = render_dem_algorithm(&sep_plan::<32>((10.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, multi, 2.5, &style);
+    let right = render_dem_algorithm(&sep_plan::<32>((18.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, multi, 2.5, &style);
     let expected = read_f32::<32>(&left, 0, 16, 16);
     for py in 0..32 {
         assert_eq!(read_f32::<32>(&left, 0, py, 31), expected);
@@ -346,14 +357,14 @@ fn shaded_relief_oklab_neutral_flat_3plane_npy_and_seamless() {
         colormap: ColormapName::from_str_opt("terrain").unwrap(),
         resample: ResampleMode::Bilinear, format: OutputFormat::Png,
     };
-    let png = render_dem_algorithm(&sep_plan::<32>(10.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, sr_alg, 2.5, &style_png);
+    let png = render_dem_algorithm(&sep_plan::<32>((10.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, sr_alg, 2.5, &style_png);
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert!(matches!(png[25], 2 | 6));
 
     let style_raw = SingleBandStyle { format: OutputFormat::RawF32, ..style_png };
-    let left = render_dem_algorithm(&sep_plan::<32>(10.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, sr_alg, 2.5, &style_raw);
-    let overlap = render_dem_algorithm(&sep_plan::<32>(14.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, sr_alg, 2.5, &style_raw);
-    let right = render_dem_algorithm(&sep_plan::<32>(18.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, sr_alg, 2.5, &style_raw);
+    let left = render_dem_algorithm(&sep_plan::<32>((10.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, sr_alg, 2.5, &style_raw);
+    let overlap = render_dem_algorithm(&sep_plan::<32>((14.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, sr_alg, 2.5, &style_raw);
+    let right = render_dem_algorithm(&sep_plan::<32>((18.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, sr_alg, 2.5, &style_raw);
     assert_eq!(left.len(), 32 * 32 * 4 * 3);
     for py in 0..32 {
         for ch in 0..3 {
@@ -423,9 +434,9 @@ fn curvature_adjacent_tiles_have_zero_boundary_seam() {
     let src = single_src(&blks);
     let style = raw_f32_style(-0.05, 0.05, ColormapName::from_str_opt("rdbu_r").unwrap(), ResampleMode::Bilinear);
     let alg = DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 };
-    let left = render_dem_algorithm(&sep_plan::<32>(10.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, alg, 2.5, &style);
-    let right = render_dem_algorithm(&sep_plan::<32>(18.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, alg, 2.5, &style);
-    let overlap = render_dem_algorithm(&sep_plan::<32>(14.0, 0.25, 10.0, 0.25, 2, 50, 2, 50), &src, alg, 2.5, &style);
+    let left = render_dem_algorithm(&sep_plan::<32>((10.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, alg, 2.5, &style);
+    let right = render_dem_algorithm(&sep_plan::<32>((18.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, alg, 2.5, &style);
+    let overlap = render_dem_algorithm(&sep_plan::<32>((14.0, 0.25), (10.0, 0.25), (2, 50), (2, 50)), &src, alg, 2.5, &style);
     for py in 1..31 {
         assert!((read_f32::<32>(&right, 0, py, 0) - read_f32::<32>(&overlap, 0, py, 16)).abs() < 1e-6);
         assert!((read_f32::<32>(&left, 0, py, 31) - read_f32::<32>(&overlap, 0, py, 15)).abs() < 1e-6);
@@ -497,9 +508,9 @@ fn tpi_radius_16_adjacent_tiles_have_zero_boundary_seam() {
     let src = single_src(&blks);
     let style = raw_f32_style(-50.0, 50.0, ColormapName::from_str_opt("rdbu_r").unwrap(), ResampleMode::Bilinear);
     let alg = DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false };
-    let left = render_dem_algorithm(&sep_plan::<32>(32.0, 1.0, 48.0, 1.0, 32, 64, 48, 80), &src, alg, 30.0, &style);
-    let right = render_dem_algorithm(&sep_plan::<32>(64.0, 1.0, 48.0, 1.0, 64, 96, 48, 80), &src, alg, 30.0, &style);
-    let overlap = render_dem_algorithm(&sep_plan::<32>(48.0, 1.0, 48.0, 1.0, 48, 80, 48, 80), &src, alg, 30.0, &style);
+    let left = render_dem_algorithm(&sep_plan::<32>((32.0, 1.0), (48.0, 1.0), (32, 64), (48, 80)), &src, alg, 30.0, &style);
+    let right = render_dem_algorithm(&sep_plan::<32>((64.0, 1.0), (48.0, 1.0), (64, 96), (48, 80)), &src, alg, 30.0, &style);
+    let overlap = render_dem_algorithm(&sep_plan::<32>((48.0, 1.0), (48.0, 1.0), (48, 80), (48, 80)), &src, alg, 30.0, &style);
     for py in 0..32 {
         assert!((read_f32::<32>(&left, 0, py, 31) - read_f32::<32>(&overlap, 0, py, 15)).abs() < 1e-4);
         assert!((read_f32::<32>(&right, 0, py, 0) - read_f32::<32>(&overlap, 0, py, 16)).abs() < 1e-4);
@@ -522,7 +533,7 @@ fn npy_v1_header_is_64_byte_aligned_and_valid() {
 fn sample_rgb_nearest_row_clean_matches_scalar() {
     let (tw, th) = (64u32, 64u32);
     let n_px = (tw * th) as usize;
-    let plan = sep_plan::<256>(1.2, 0.23, 2.4, 0.22, 1, 62, 2, 62);
+    let plan = sep_plan::<256>((1.2, 0.23), (2.4, 0.22), (1, 62), (2, 62));
 
     let check = |bands: &[DecodedBand; 3], inv: [f32; 3], mins: [f32; 3], label: &str| {
         let refs: [[Option<&DecodedBand>; 1]; 3] = std::array::from_fn(|k| [Some(&bands[k])]);
@@ -562,7 +573,7 @@ fn sample_rgb_nearest_row_clean_matches_scalar() {
 fn single_block_u16_u8_and_rgb_separable_fast_paths_match_scalar() {
     let (tw, th) = (64u32, 64u32);
     let n_px = (tw * th) as usize;
-    let plan = sep_plan::<256>(1.25, 60.0 / 255.0, 1.75, 59.5 / 255.0, 1, 62, 1, 62);
+    let plan = sep_plan::<256>((1.25, 60.0 / 255.0), (1.75, 59.5 / 255.0), (1, 62), (1, 62));
     let CoordPlan::Separable1D { ref u, ref v, .. } = plan else { unreachable!() };
 
     let u16_a = u16_band(tw, th, |i| ((i * 29 + 17) % 3500) as u16);
@@ -656,9 +667,9 @@ fn expr_focal_adjacent_tiles_have_zero_boundary_seam() {
 
     for expr in ["focal_min(focal_max(b1 > 0.5, 3), 3)", "focal_mean(b1, 4)", "focal_std(b1, 3)", "grad(b1)"] {
         let prog = crate::expr_vm::ExprProgram::compile(expr).unwrap();
-        let left = render_expr_vm(&sep_plan::<32>(32.0, 1.0, 48.0, 1.0, 32, 64, 48, 80), &src, &prog, &style, (128, 128));
-        let right = render_expr_vm(&sep_plan::<32>(64.0, 1.0, 48.0, 1.0, 64, 96, 48, 80), &src, &prog, &style, (128, 128));
-        let overlap = render_expr_vm(&sep_plan::<32>(48.0, 1.0, 48.0, 1.0, 48, 80, 48, 80), &src, &prog, &style, (128, 128));
+        let left = render_expr_vm(&sep_plan::<32>((32.0, 1.0), (48.0, 1.0), (32, 64), (48, 80)), &src, &prog, &style, (128, 128));
+        let right = render_expr_vm(&sep_plan::<32>((64.0, 1.0), (48.0, 1.0), (64, 96), (48, 80)), &src, &prog, &style, (128, 128));
+        let overlap = render_expr_vm(&sep_plan::<32>((48.0, 1.0), (48.0, 1.0), (48, 80), (48, 80)), &src, &prog, &style, (128, 128));
         for py in 0..32 {
             assert!((read_f32::<32>(&left, 0, py, 31) - read_f32::<32>(&overlap, 0, py, 15)).abs() < 1e-6, "{expr} left py={py}");
             assert!((read_f32::<32>(&right, 0, py, 0) - read_f32::<32>(&overlap, 0, py, 16)).abs() < 1e-6, "{expr} right py={py}");
@@ -977,7 +988,17 @@ mod npy_typed_tests {
         assert!(rgb.iter().all(|&b| b == 100));
 
         let (r0, mut hs) = ([10.0f32; 7], [0xEEu8; 5]);
-        eval_hillshade_row_clean::<5>(&r0, &r0, &r0, 315.0, 45.0, 1.0, 1.0, 0.0, &mut hs);
+        eval_hillshade_row_clean::<5>(
+            [&r0, &r0, &r0],
+            HillshadeRowParams {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                inv_range: 1.0,
+                min_val: 0.0,
+            },
+            &mut hs,
+        );
         assert!(hs.iter().all(|&b| b == hs[0] && b != 0xEE));
     }
 
@@ -1007,7 +1028,17 @@ mod npy_typed_tests {
     #[test]
     fn audit87_simd_scalar_rounding_parity_and_downscale_footprint_edge() {
         let (r0, mut out) = ([10.0f32; 7], [0u8; 5]);
-        eval_hillshade_row_clean::<5>(&r0, &r0, &r0, 315.0, 40.0, 1.0, 1.0, 0.0, &mut out);
+        eval_hillshade_row_clean::<5>(
+            [&r0, &r0, &r0],
+            HillshadeRowParams {
+                azimuth_deg: 315.0,
+                altitude_deg: 40.0,
+                z_factor: 1.0,
+                inv_range: 1.0,
+                min_val: 0.0,
+            },
+            &mut out,
+        );
         assert_eq!(out, [209; 5]);
 
         let r_blk: [u8; 16] = [100, 100, 101, 101, 100, 100, 101, 101, 100, 100, 101, 101, 100, 100, 101, 101];
@@ -1119,9 +1150,9 @@ mod npy_typed_tests {
         let band = f32_band(256, 256, 0.0, 1500.0, |x, y| 500.0 + 300.0 * (x as f32 * 0.1).sin() * (y as f32 * 0.1).cos() + 2.0 * x as f32);
         let blocks = [Some(&band)];
         let src = single_src(&blocks);
-        let left_plan = sep_plan::<N>(64.0, 1.0, 96.0, 1.0, 0, 255, 0, 255);
-        let overlap_plan = sep_plan::<N>(96.0, 1.0, 96.0, 1.0, 0, 255, 0, 255);
-        let right_plan = sep_plan::<N>(128.0, 1.0, 96.0, 1.0, 0, 255, 0, 255);
+        let left_plan = sep_plan::<N>((64.0, 1.0), (96.0, 1.0), (0, 255), (0, 255));
+        let overlap_plan = sep_plan::<N>((96.0, 1.0), (96.0, 1.0), (0, 255), (0, 255));
+        let right_plan = sep_plan::<N>((128.0, 1.0), (96.0, 1.0), (0, 255), (0, 255));
         let base_style = raw_f32_style(0.0, 1.0, ColormapName::Grayscale, ResampleMode::Bilinear);
 
         for alg in [
@@ -1177,12 +1208,25 @@ mod npy_typed_tests {
             shadow_radius: 8,
             penumbra_deg: 0.0,
         };
+        let sr_style = ShadedReliefStyle {
+            min_val: 0.0,
+            inv_range: 1.0,
+            lut_rgb: &lut,
+            custom: None,
+            alg: sr_alg,
+        };
         let sr_short = eval_shaded_relief_horizon_plane(
-            &short_f32, 4, 4, 2, 30.0, 30.0, 0.0, 1.0, &lut, None, sr_alg, false,
+            &short_f32,
+            HorizonPlaneGrid { w: 4, h: 4, halo: 2, dx_m: 30.0, dy_m: 30.0 },
+            sr_style,
+            false,
         );
         assert_eq!(sr_short, vec![[0, 0, 0, 0]; 16]);
         let sr_zero_halo = eval_shaded_relief_horizon_plane(
-            &[100.0f32; 16], 4, 4, 0, 30.0, 30.0, 0.0, 1.0, &lut, None, sr_alg, true,
+            &[100.0f32; 16],
+            HorizonPlaneGrid { w: 4, h: 4, halo: 0, dx_m: 30.0, dy_m: 30.0 },
+            sr_style,
+            true,
         );
         assert_eq!(sr_zero_halo, vec![[0, 0, 0, 0]; 16]);
 
@@ -1219,8 +1263,12 @@ mod npy_typed_tests {
         };
         let (mut or, mut og, mut ob) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16]);
         pansharpen_hpm_strip(
-            &short_f32, &short_f32, &short_f32, None, &short_f32, 4, 4, 1, &params,
-            &mut or, &mut og, &mut ob,
+            [&short_f32, &short_f32, &short_f32],
+            None,
+            &short_f32,
+            (4, 4, 1),
+            &params,
+            [&mut or, &mut og, &mut ob],
         );
         assert!(or.iter().all(|v| v.is_nan()));
         assert!(og.iter().all(|v| v.is_nan()));
@@ -1324,7 +1372,7 @@ fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
     };
 
     // Plan 1: strictly in-bounds across all 4 blocks (including seams at x=31.x and y=31.x).
-    let plan_in = sep_plan::<64>(0.25, 57.5 / 63.0, 0.35, 57.4 / 63.0, 0, 58, 0, 58);
+    let plan_in = sep_plan::<64>((0.25, 57.5 / 63.0), (0.35, 57.4 / 63.0), (0, 58), (0, 58));
     // Plan 2: partially out-of-bounds on all 4 edges + reversed U direction.
     let plan_oob = CoordPlan::<64>::Separable1D {
         u: Box::new(std::array::from_fn(|i| 62.0 - (i as f32) * (66.0 / 63.0))),
@@ -1430,6 +1478,6 @@ fn multiblock_separable_row_run_is_bit_identical_to_generic_reference() {
     });
     let npot_refs = [Some(&npot_blocks[0]), Some(&npot_blocks[1]), Some(&npot_blocks[2]), Some(&npot_blocks[3])];
     let src_npot = BandSource::new(72, 72, 24, 24, 1, 1, 2, 2, &npot_refs);
-    let plan_npot = sep_plan::<64>(24.5, 45.0 / 63.0, 24.5, 45.0 / 63.0, 24, 70, 24, 70);
+    let plan_npot = sep_plan::<64>((24.5, 45.0 / 63.0), (24.5, 45.0 / 63.0), (24, 70), (24, 70));
     check_all("U16 non-pot tx0=1 ty0=1", &src_npot, &plan_npot, 0.0, 4096.0);
 }

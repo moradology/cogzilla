@@ -187,13 +187,27 @@ impl BandAlgorithm {
                     penumbra_deg: *penumbra_deg as f32,
                 };
                 let plane = &bands[0];
+                let sr_style = cogzilla_kernel::ShadedReliefStyle {
+                    min_val: *minz as f32,
+                    inv_range: inv,
+                    lut_rgb: lut,
+                    custom: None,
+                    alg,
+                };
                 let rgba: Vec<[u8; 4]> = if alg.uses_horizon_lighting() {
                     let r = alg.halo_pixels().max(1) as usize;
                     let padded = pad_f64_to_f32(plane, width, height, r);
                     cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                        &padded, width, height, r,
-                        pixel.0.abs().max(1e-9) as f32, pixel.1.abs().max(1e-9) as f32,
-                        *minz as f32, inv, lut, None, alg, false,
+                        &padded,
+                        cogzilla_kernel::HorizonPlaneGrid {
+                            w: width,
+                            h: height,
+                            halo: r,
+                            dx_m: pixel.0.abs().max(1e-9) as f32,
+                            dy_m: pixel.1.abs().max(1e-9) as f32,
+                        },
+                        sr_style,
+                        false,
                     )
                 } else {
                     let at = |r: isize, c: isize| -> f32 {
@@ -206,8 +220,8 @@ impl BandAlgorithm {
                     (0..height as isize)
                         .flat_map(|r| (0..width as isize).map(move |c| {
                             cogzilla_kernel::eval_shaded_relief_pixel(
-                                at(r - 1, c), at(r, c - 1), at(r, c), at(r, c + 1), at(r + 1, c),
-                                *minz as f32, inv, lut, None, alg,
+                                [at(r - 1, c), at(r, c - 1), at(r, c), at(r, c + 1), at(r + 1, c)],
+                                sr_style,
                             )
                         }))
                         .collect()
@@ -420,7 +434,14 @@ impl BandAlgorithm {
                     };
                     let pan_pad: Vec<f32> = pan.into_iter().map(|v| v as f32).collect();
                     let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h]);
-                    cogzilla_kernel::pansharpen_hpm_strip(&r_ms, &g_ms, &b_ms, nir_ms.as_deref(), &pan_pad, out_w, out_h, halo, &params, &mut ro, &mut go, &mut bo);
+                    cogzilla_kernel::pansharpen_hpm_strip(
+                        [&r_ms, &g_ms, &b_ms],
+                        nir_ms.as_deref(),
+                        &pan_pad,
+                        (out_w, out_h, halo),
+                        &params,
+                        [&mut ro, &mut go, &mut bo],
+                    );
                     return Ok((vec![f32_plane_to_f64(ro), f32_plane_to_f64(go), f32_plane_to_f64(bo)], names));
                 }
                 let (mut r_out, mut g_out, mut b_out) = (vec![f64::NAN; len], vec![f64::NAN; len], vec![f64::NAN; len]);

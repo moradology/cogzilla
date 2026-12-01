@@ -65,16 +65,18 @@ fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
     };
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        width,
-        height,
         SampleType::Float32,
         None,
-        bbox,
-        32610,
-        false,
         None,
         |v| v,
-        opts,
+        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+            width,
+            height,
+            bbox,
+            epsg: 32610,
+            return_mask: false,
+            options: opts,
+        },
     )
     .to_vec()
 }
@@ -103,16 +105,18 @@ fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
     };
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        width,
-        height,
         SampleType::Float32,
         None,
-        bbox,
-        32610,
-        false,
         None,
         |v| v,
-        opts,
+        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+            width,
+            height,
+            bbox,
+            epsg: 32610,
+            return_mask: false,
+            options: opts,
+        },
     )
     .to_vec()
 }
@@ -516,16 +520,18 @@ fn build_const_geo_cog(bounds: [f64; 4], width: u32, height: u32, val: f32) -> V
     let raw = f32_slice_to_le_bytes(&vals);
     write_geotiff_typed_f32_chw_with_options(
         &raw,
-        width,
-        height,
         SampleType::Float32,
         None,
-        bounds,
-        4326,
-        false,
         None,
         |v| v,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+            width,
+            height,
+            bbox: bounds,
+            epsg: 4326,
+            return_mask: false,
+            options: GeoTiffWriteOptions::default(),
+        },
     )
     .to_vec()
 }

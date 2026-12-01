@@ -81,13 +81,15 @@ pub fn encode_zarr_f64_plane(params: &ZarrF64EncodeParams<'_>) -> Bytes {
         OutputFormat::RawF32 => write_geotiff_typed_f64_with_options(
             vals,
             1,
-            out_w,
-            out_h,
             out_dtype,
-            dst_bounds,
-            dst_epsg,
-            return_mask,
-            tiff_options,
+            cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                width: out_w,
+                height: out_h,
+                bbox: dst_bounds,
+                epsg: dst_epsg,
+                return_mask,
+                options: tiff_options,
+            },
         ),
         _ => Bytes::new(),
     }
@@ -212,16 +214,18 @@ pub fn encode_zarr_raw_tif(
     }
     write_geotiff_typed_f32_chw_with_options(
         raw_f32_le,
-        out_w,
-        out_h,
         kind,
         opts.return_mask.then_some(alpha.as_slice()),
-        dst_bounds,
-        dst_epsg,
-        opts.return_mask,
         None,
         |v| v,
-        opts.tiff_options,
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
+            width: out_w,
+            height: out_h,
+            bbox: dst_bounds,
+            epsg: dst_epsg,
+            return_mask: opts.return_mask,
+            options: opts.tiff_options,
+        },
     )
 }
 
@@ -383,21 +387,26 @@ pub fn encode_zarr_plane_with_halo_typed(
         };
         let lut_rgb = &cmap.lut().rgb;
         let mut rgba = vec![0u8; w * h * 4];
+        let sr_style = cogzilla_kernel::ShadedReliefStyle {
+            min_val: rmin,
+            inv_range,
+            lut_rgb,
+            custom: spec.custom_cmap.as_ref(),
+            alg,
+        };
         if alg.uses_horizon_lighting() {
             let (dx, dy) = zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6);
             let all_fin = base_plane.iter().all(|v| v.is_finite());
             let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
                 base_plane,
-                w,
-                h,
-                halo,
-                dx as f32,
-                dy as f32,
-                rmin,
-                inv_range,
-                lut_rgb,
-                spec.custom_cmap.as_ref(),
-                alg,
+                cogzilla_kernel::HorizonPlaneGrid {
+                    w,
+                    h,
+                    halo,
+                    dx_m: dx as f32,
+                    dy_m: dy as f32,
+                },
+                sr_style,
                 all_fin,
             );
             for (idx, px) in h_rgba.into_iter().enumerate() {
@@ -418,16 +427,8 @@ pub fn encode_zarr_plane_with_halo_typed(
                     let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
                     let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
                     let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                        n,
-                        west,
-                        zc,
-                        east,
-                        s,
-                        rmin,
-                        inv_range,
-                        lut_rgb,
-                        spec.custom_cmap.as_ref(),
-                        alg,
+                        [n, west, zc, east, s],
+                        sr_style,
                     );
                     let idx = row * w + col;
                     rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);

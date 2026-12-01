@@ -13,8 +13,8 @@ use crate::png_fast::{
 use crate::source::BandSource;
 
 use super::{
-    AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, SingleBlockRef,
-    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
+    AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
+    SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
     encode_rgba_or_rgb_tail, fast_floor_i32, for_each_pixel_in_row, plan_separable_conv_scale,
     render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
     sample_cubic, sample_general_unwidened, sample_val, widened_plane,
@@ -436,11 +436,13 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                         row0_off,
                         row1_off,
                         run.max_lx as usize,
-                        &self.lx[run.start..run.end],
-                        &self.fx[run.start..run.end],
-                        fy,
-                        nd_ov,
-                        sc_off,
+                        BilinearRunParams {
+                            lx: &self.lx[run.start..run.end],
+                            fx: &self.fx[run.start..run.end],
+                            fy,
+                            nd_ov,
+                            sc_off,
+                        },
                         &mut out[run.start..run.end],
                     );
                 }
@@ -497,19 +499,30 @@ fn blend_quad<const CLEAN: bool>(v00: f32, v10: f32, v01: f32, v11: f32, fx: f32
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+struct BilinearRunParams<'a> {
+    lx: &'a [u32],
+    fx: &'a [f32],
+    fy: f32,
+    nd_ov: Option<f32>,
+    sc_off: Option<(f32, f32)>,
+}
+
 #[inline(always)]
 fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
     row0: &[T],
     row1: &[T],
-    lx: &[u32],
-    fx: &[f32],
-    fy: f32,
-    nd_ov: Option<f32>,
-    sc_off: Option<(f32, f32)>,
+    run: BilinearRunParams<'_>,
     dst: &mut [f32],
     to_f32: impl Fn(T) -> f32,
 ) {
+    let BilinearRunParams {
+        lx,
+        fx,
+        fy,
+        nd_ov,
+        sc_off,
+    } = run;
     if nd_ov.is_none() && sc_off.is_none() {
         for i in 0..dst.len() {
             let x = lx[i] as usize;
@@ -532,20 +545,22 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn sample_bilinear_block_run<const CLEAN: bool>(
     data: &BandData,
     row0_off: usize,
     row1_off: usize,
     max_lx: usize,
-    lx: &[u32],
-    fx: &[f32],
-    fy: f32,
-    nd_ov: Option<f32>,
-    sc_off: Option<(f32, f32)>,
+    run: BilinearRunParams<'_>,
     dst: &mut [f32],
 ) {
+    let BilinearRunParams {
+        lx,
+        fx,
+        fy,
+        nd_ov,
+        sc_off,
+    } = run;
     let span = max_lx + 2;
     match data {
         BandData::F32(slab) => {
@@ -553,11 +568,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, f32>(
                 &sl[row0_off..row0_off + span],
                 &sl[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| v,
             );
@@ -566,11 +577,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, u16>(
                 &data[row0_off..row0_off + span],
                 &data[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| v as f32,
             );
@@ -583,11 +590,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, u16>(
                 &data[row0_off..row0_off + span],
                 &data[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| if v == nd { f32::NAN } else { v as f32 },
             );
@@ -596,11 +599,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, u8>(
                 &data[row0_off..row0_off + span],
                 &data[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| v as f32,
             );
@@ -613,11 +612,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, u8>(
                 &data[row0_off..row0_off + span],
                 &data[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| if v == nd { f32::NAN } else { v as f32 },
             );
@@ -626,11 +621,7 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             bilinear_typed_loop::<CLEAN, f64>(
                 &s[row0_off..row0_off + span],
                 &s[row1_off..row1_off + span],
-                lx,
-                fx,
-                fy,
-                nd_ov,
-                sc_off,
+                run,
                 dst,
                 |v| v as f32,
             );
@@ -1125,7 +1116,17 @@ pub fn render_single_band<const N: usize>(
                         plane.resize(len, 0.0);
                     }
                     widened_plane_separable_into_with_tables(
-                        &u[..], &v[..], src, mode, sx, sy, &cols, &rows, &mut plane[..len],
+                        &u[..],
+                        &v[..],
+                        src,
+                        SeparableTables {
+                            mode,
+                            scale_x: sx,
+                            scale_y: sy,
+                            cols: &cols,
+                            rows: &rows,
+                        },
+                        &mut plane[..len],
                     );
                     render_plane_single::<N>(&plane[..len], style)
                 })

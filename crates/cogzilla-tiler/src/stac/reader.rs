@@ -487,16 +487,18 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 });
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                     &raw,
-                    target_geobox.width,
-                    target_geobox.height,
                     SampleType::Float32,
                     None,
-                    target_geobox.bounds(),
-                    epsg,
-                    plan.return_mask,
                     nodata,
                     |v| v,
-                    *gt_opts,
+                    cogzilla_tiff::geotiff::GeoTiffGridSpec {
+                        width: target_geobox.width,
+                        height: target_geobox.height,
+                        bbox: target_geobox.bounds(),
+                        epsg,
+                        return_mask: plan.return_mask,
+                        options: *gt_opts,
+                    },
                 );
                 return Ok(EncodedOutput {
                     bytes: tif_bytes,

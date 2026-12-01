@@ -103,22 +103,60 @@ fn rect_stats(
     (s, q, n)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn sw_tri_stats(
-    sat_sum: &[f64],
-    sat_sq: &[f64],
-    sat_cnt: &[u32],
-    diag_sw_sum: &[f64],
-    diag_sw_sq: &[f64],
-    diag_sw_cnt: &[u32],
+#[derive(Debug, Clone, Copy)]
+struct SatTables<'a> {
+    sum: &'a [f64],
+    sq: &'a [f64],
+    cnt: &'a [u32],
     stride: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiagTables<'a> {
+    sum: &'a [f64],
+    sq: &'a [f64],
+    cnt: &'a [u32],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PixelRect {
     x0: usize,
     y0: usize,
     x1: usize,
     y1: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RefinedLeeCtx<'a> {
+    h: usize,
+    max_sx: usize,
+    max_sy: usize,
+    mu0: f64,
+    alg: SpeckleAlgorithm,
+    sat: SatTables<'a>,
+    diag_sw: DiagTables<'a>,
+    diag_nw: DiagTables<'a>,
+}
+
+#[inline(always)]
+fn sw_tri_stats(
+    sat: SatTables<'_>,
+    diag_sw: DiagTables<'_>,
+    rect: PixelRect,
     c: isize,
 ) -> (f64, f64, u32) {
+    let SatTables {
+        sum: sat_sum,
+        sq: sat_sq,
+        cnt: sat_cnt,
+        stride,
+    } = sat;
+    let DiagTables {
+        sum: diag_sw_sum,
+        sq: diag_sw_sq,
+        cnt: diag_sw_cnt,
+    } = diag_sw;
+    let PixelRect { x0, y0, x1, y1 } = rect;
     let x0i = x0 as isize;
     let x1i = x1 as isize;
     let y0i = y0 as isize;
@@ -162,22 +200,25 @@ fn sw_tri_stats(
     (s, q, n)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn nw_tri_stats(
-    sat_sum: &[f64],
-    sat_sq: &[f64],
-    sat_cnt: &[u32],
-    diag_nw_sum: &[f64],
-    diag_nw_sq: &[f64],
-    diag_nw_cnt: &[u32],
-    stride: usize,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
+    sat: SatTables<'_>,
+    diag_nw: DiagTables<'_>,
+    rect: PixelRect,
     c2: isize,
 ) -> (f64, f64, u32) {
+    let SatTables {
+        sum: sat_sum,
+        sq: sat_sq,
+        cnt: sat_cnt,
+        stride,
+    } = sat;
+    let DiagTables {
+        sum: diag_nw_sum,
+        sq: diag_nw_sq,
+        cnt: diag_nw_cnt,
+    } = diag_nw;
+    let PixelRect { x0, y0, x1, y1 } = rect;
     let x0i = x0 as isize;
     let x1i = x1 as isize;
     let y0i = y0 as isize;
@@ -221,28 +262,24 @@ fn nw_tri_stats(
     (s, q, n)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_refined_lee_pixel(
-    z: f64,
-    sx: usize,
-    sy: usize,
-    h: usize,
-    max_sx: usize,
-    max_sy: usize,
-    stride: usize,
-    mu0: f64,
-    alg: SpeckleAlgorithm,
-    sat_sum: &[f64],
-    sat_sq: &[f64],
-    sat_cnt: &[u32],
-    diag_sw_sum: &[f64],
-    diag_sw_sq: &[f64],
-    diag_sw_cnt: &[u32],
-    diag_nw_sum: &[f64],
-    diag_nw_sq: &[f64],
-    diag_nw_cnt: &[u32],
-) -> f64 {
+fn eval_refined_lee_pixel(z: f64, sx: usize, sy: usize, ctx: &RefinedLeeCtx<'_>) -> f64 {
+    let RefinedLeeCtx {
+        h,
+        max_sx,
+        max_sy,
+        mu0,
+        alg,
+        sat,
+        diag_sw,
+        diag_nw,
+    } = *ctx;
+    let SatTables {
+        sum: sat_sum,
+        sq: sat_sq,
+        cnt: sat_cnt,
+        stride,
+    } = sat;
     if !z.is_finite() {
         return f64::NAN;
     }
@@ -326,36 +363,11 @@ fn eval_refined_lee_pixel(
         }
         1 => {
             let c = sxi - syi;
+            let rect = PixelRect { x0, y0, x1, y1 };
             if (center_m - m[2][0]).abs() <= (center_m - m[0][2]).abs() {
-                sw_tri_stats(
-                    sat_sum,
-                    sat_sq,
-                    sat_cnt,
-                    diag_sw_sum,
-                    diag_sw_sq,
-                    diag_sw_cnt,
-                    stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    c,
-                )
+                sw_tri_stats(sat, diag_sw, rect, c)
             } else {
-                let (sws, swq, swn) = sw_tri_stats(
-                    sat_sum,
-                    sat_sq,
-                    sat_cnt,
-                    diag_sw_sum,
-                    diag_sw_sq,
-                    diag_sw_cnt,
-                    stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    c - 1,
-                );
+                let (sws, swq, swn) = sw_tri_stats(sat, diag_sw, rect, c - 1);
                 (full_s - sws, full_q - swq, full_n - swn)
             }
         }
@@ -368,36 +380,11 @@ fn eval_refined_lee_pixel(
         }
         _ => {
             let c2 = sxi + syi;
+            let rect = PixelRect { x0, y0, x1, y1 };
             if (center_m - m[0][0]).abs() <= (center_m - m[2][2]).abs() {
-                nw_tri_stats(
-                    sat_sum,
-                    sat_sq,
-                    sat_cnt,
-                    diag_nw_sum,
-                    diag_nw_sq,
-                    diag_nw_cnt,
-                    stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    c2,
-                )
+                nw_tri_stats(sat, diag_nw, rect, c2)
             } else {
-                let (nws, nwq, nwn) = nw_tri_stats(
-                    sat_sum,
-                    sat_sq,
-                    sat_cnt,
-                    diag_nw_sum,
-                    diag_nw_sq,
-                    diag_nw_cnt,
-                    stride,
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    c2 - 1,
-                );
+                let (nws, nwq, nwn) = nw_tri_stats(sat, diag_nw, rect, c2 - 1);
                 (full_s - nws, full_q - nwq, full_n - nwn)
             }
         }
@@ -543,6 +530,29 @@ fn filter_sat_into<T: Copy>(
             let dnw_s = &sc.diag_nw_sum[..sat_len];
             let dnw_q = &sc.diag_nw_sq[..sat_len];
             let dnw_c = &sc.diag_nw_cnt[..sat_len];
+            let lee_ctx = RefinedLeeCtx {
+                h,
+                max_sx,
+                max_sy,
+                mu0,
+                alg,
+                sat: SatTables {
+                    sum: sat_sum,
+                    sq: sat_sq,
+                    cnt: sat_cnt,
+                    stride,
+                },
+                diag_sw: DiagTables {
+                    sum: dsw_s,
+                    sq: dsw_q,
+                    cnt: dsw_c,
+                },
+                diag_nw: DiagTables {
+                    sum: dnw_s,
+                    sq: dnw_q,
+                    cnt: dnw_c,
+                },
+            };
             for py in 0..out_h {
                 let sy = (offset_y + py).min(max_sy);
                 let out_row = py * out_w;
@@ -550,10 +560,7 @@ fn filter_sat_into<T: Copy>(
                 for px in 0..out_w {
                     let sx = (offset_x + px).min(max_sx);
                     let z = to_f64(padded[src_row + sx]);
-                    let val = eval_refined_lee_pixel(
-                        z, sx, sy, h, max_sx, max_sy, stride, mu0, alg, sat_sum, sat_sq, sat_cnt,
-                        dsw_s, dsw_q, dsw_c, dnw_s, dnw_q, dnw_c,
-                    );
+                    let val = eval_refined_lee_pixel(z, sx, sy, &lee_ctx);
                     write_out(out_row + px, val);
                 }
             }

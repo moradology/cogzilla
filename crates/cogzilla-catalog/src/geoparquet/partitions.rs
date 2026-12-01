@@ -660,33 +660,24 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         let mut bbox_mins = [None::<f64>; 4]; // xmin, ymin, xmax, ymax
 
         // Extract partition values
+        let part_ctx = IcebergPartitionCtx {
+            spec_fields: &spec_fields,
+            id_to_name: &id_to_name,
+            nr: nr_i64,
+        };
+        let mut part_acc = IcebergPartitionAcc {
+            props: &mut properties_bounds,
+            collections: &mut collections,
+            dt_lo: &mut dt_lo,
+            dt_hi: &mut dt_hi,
+        };
         if let Some(p_obj) = df.get("partition").and_then(Value::as_object) {
             for (k, v) in p_obj {
-                apply_iceberg_partition_kv(
-                    k,
-                    v,
-                    &spec_fields,
-                    &id_to_name,
-                    &mut properties_bounds,
-                    &mut collections,
-                    &mut dt_lo,
-                    &mut dt_hi,
-                    nr_i64,
-                );
+                apply_iceberg_partition_kv(k, v, &part_ctx, &mut part_acc);
             }
         } else if let Some(p_arr) = df.get("partition").and_then(Value::as_array) {
             for ((name, _, _), v) in spec_fields.iter().zip(p_arr.iter()) {
-                apply_iceberg_partition_kv(
-                    name,
-                    v,
-                    &spec_fields,
-                    &id_to_name,
-                    &mut properties_bounds,
-                    &mut collections,
-                    &mut dt_lo,
-                    &mut dt_hi,
-                    nr_i64,
-                );
+                apply_iceberg_partition_kv(name, v, &part_ctx, &mut part_acc);
             }
         }
 
@@ -842,21 +833,30 @@ async fn collect_iceberg_manifest_entries<S: ByteStore>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+struct IcebergPartitionCtx<'a> {
+    spec_fields: &'a [(&'a str, i64, &'a str)],
+    id_to_name: &'a HashMap<i64, String>,
+    nr: Option<i64>,
+}
+
+#[derive(Debug)]
+struct IcebergPartitionAcc<'a> {
+    props: &'a mut HashMap<String, ColumnStatSummary>,
+    collections: &'a mut Option<Vec<String>>,
+    dt_lo: &'a mut Option<i128>,
+    dt_hi: &'a mut Option<i128>,
+}
+
 fn apply_iceberg_partition_kv(
     key: &str,
     val: &Value,
-    spec_fields: &[(&str, i64, &str)],
-    id_to_name: &HashMap<i64, String>,
-    props: &mut HashMap<String, ColumnStatSummary>,
-    collections: &mut Option<Vec<String>>,
-    dt_lo: &mut Option<i128>,
-    dt_hi: &mut Option<i128>,
-    nr: Option<i64>,
+    ctx: &IcebergPartitionCtx<'_>,
+    acc: &mut IcebergPartitionAcc<'_>,
 ) {
-    let spec_match = spec_fields.iter().find(|(n, _, _)| *n == key);
+    let spec_match = ctx.spec_fields.iter().find(|(n, _, _)| *n == key);
     if let Some((_, src_id, transform)) = spec_match {
-        let src_name = id_to_name.get(src_id).map(String::as_str).unwrap_or(key);
+        let src_name = ctx.id_to_name.get(src_id).map(String::as_str).unwrap_or(key);
         if matches!(*transform, "year" | "month" | "day")
             && matches!(src_name, "datetime" | "properties.datetime")
             && let Some(n) = val.as_i64()
@@ -877,18 +877,18 @@ fn apply_iceberg_partition_kv(
                 _ => None,
             };
             if let Some((a, b)) = range {
-                *dt_lo = Some(a);
-                *dt_hi = Some(b);
+                *acc.dt_lo = Some(a);
+                *acc.dt_hi = Some(b);
             }
         }
     }
     if key == "collection"
         && let Some(s) = val.as_str()
     {
-        *collections = Some(vec![s.to_string()]);
+        *acc.collections = Some(vec![s.to_string()]);
     }
-    if let Some(sum) = parse_min_max_pair(key, val, val, Some(0), nr) {
-        props.insert(key.to_string(), sum);
+    if let Some(sum) = parse_min_max_pair(key, val, val, Some(0), ctx.nr) {
+        acc.props.insert(key.to_string(), sum);
     }
 }
 

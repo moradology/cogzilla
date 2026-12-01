@@ -249,17 +249,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         }
         raw_cf32_p3.extend_from_slice(&row_bytes);
     }
-    let bands = reconstruct_complex_float(
-        &[],
-        Some(&mut raw_cf32_p3),
-        2,
-        2,
-        1,
-        false,
-        ByteOrder::Little,
-        crate::Predictor::FloatingPoint,
-        None,
-    )
+    let bands = reconstruct_complex_float(&[], Some(&mut raw_cf32_p3), ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, crate::Predictor::FloatingPoint, None)
     .unwrap();
     assert_eq!(bands.len(), 1);
     for (i, &(want_re, want_im)) in pairs.iter().enumerate() {
@@ -278,16 +268,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         raw_ci16_p2.extend_from_slice(&r1.wrapping_sub(r0).to_be_bytes());
         raw_ci16_p2.extend_from_slice(&i1.wrapping_sub(i0).to_be_bytes());
     }
-    let ibands = reconstruct_complex_int(
-        &raw_ci16_p2,
-        2,
-        2,
-        1,
-        false,
-        ByteOrder::Big,
-        true,
-        None,
-    )
+    let ibands = reconstruct_complex_int(&raw_ci16_p2, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Big }, false, true, None)
     .unwrap();
     for (i, &(want_re, want_im)) in ipairs.iter().enumerate() {
         let (re, im) = ibands[0].data.get_complex_f32(i);
@@ -314,17 +295,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         drow[i] = drow[i].wrapping_sub(drow[i - 2]);
     }
     raw_cf64_p3.extend_from_slice(&drow);
-    let dbands = reconstruct_complex_float(
-        &[],
-        Some(&mut raw_cf64_p3),
-        2,
-        1,
-        1,
-        true,
-        ByteOrder::Little,
-        crate::Predictor::FloatingPoint,
-        None,
-    )
+    let dbands = reconstruct_complex_float(&[], Some(&mut raw_cf64_p3), ReconstructTileSpec { tile_w: 2, tile_h: 1, bands_in_tile: 1, byte_order: ByteOrder::Little }, true, crate::Predictor::FloatingPoint, None)
     .unwrap();
     for (i, &(want_re, want_im)) in dpairs.iter().enumerate() {
         let (re, im) = dbands[0].data.get_complex_f64(i);
@@ -391,7 +362,7 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i32: Vec<u8> = raw_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i32, w, h, bands, 4).unwrap();
-            let dec_i32 = reconstruct_int32(&enc_i32, w, h, bands, ByteOrder::Little, true, true, None).unwrap();
+            let dec_i32 = reconstruct_int32(&enc_i32, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: ByteOrder::Little }, true, true, None).unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(
@@ -408,7 +379,7 @@ fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
                 .collect();
             let mut enc_i64: Vec<u8> = raw_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
             encode_predictor2_le(&mut enc_i64, w, h, bands, 8).unwrap();
-            let dec_i64 = reconstruct_int64(&enc_i64, w, h, bands, ByteOrder::Little, true, true, None).unwrap();
+            let dec_i64 = reconstruct_int64(&enc_i64, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: ByteOrder::Little }, true, true, None).unwrap();
             for b in 0..bands {
                 for p in 0..pixels {
                     assert_eq!(
@@ -570,11 +541,11 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
             Err(CodecError::SizeMismatch { expected: 8, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_int32(immut, 2, 2, 1, ByteOrder::Little, true, false, None),
+            reconstruct_int32(immut, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, true, false, None),
             Err(CodecError::SizeMismatch { expected: 16, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_int64(immut, 2, 2, 1, ByteOrder::Little, false, true, None),
+            reconstruct_int64(immut, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, true, None),
             Err(CodecError::SizeMismatch { expected: 32, got }) if got == buf_len
         ));
         assert!(matches!(
@@ -612,39 +583,19 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
             Err(CodecError::SizeMismatch { expected: 32, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_complex_float(
-                immut,
-                None,
-                2,
-                2,
-                1,
-                false,
-                ByteOrder::Little,
-                crate::Predictor::None,
-                None,
-            ),
+            reconstruct_complex_float(immut, None, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, crate::Predictor::None, None),
             Err(CodecError::SizeMismatch { expected: 32, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_complex_float(
-                &[],
-                Some(&mut mut_buf),
-                2,
-                2,
-                1,
-                true,
-                ByteOrder::Little,
-                crate::Predictor::FloatingPoint,
-                None,
-            ),
+            reconstruct_complex_float(&[], Some(&mut mut_buf), ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, true, crate::Predictor::FloatingPoint, None),
             Err(CodecError::SizeMismatch { expected: 64, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_complex_int(immut, 2, 2, 1, false, ByteOrder::Little, false, None),
+            reconstruct_complex_int(immut, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, false, None),
             Err(CodecError::SizeMismatch { expected: 16, got }) if got == buf_len
         ));
         assert!(matches!(
-            reconstruct_complex_int(immut, 2, 2, 1, true, ByteOrder::Little, true, None),
+            reconstruct_complex_int(immut, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Little }, true, true, None),
             Err(CodecError::SizeMismatch { expected: 32, got }) if got == buf_len
         ));
     }
@@ -657,17 +608,7 @@ fn reconstruct_functions_reject_short_and_empty_slices_without_panicking() {
 
     // Missing mutable buffer for reconstruct_complex_float with Predictor::FloatingPoint
     assert!(matches!(
-        reconstruct_complex_float(
-            &short,
-            None,
-            1,
-            1,
-            1,
-            false,
-            ByteOrder::Little,
-            crate::Predictor::FloatingPoint,
-            None,
-        ),
+        reconstruct_complex_float(&short, None, ReconstructTileSpec { tile_w: 1, tile_h: 1, bands_in_tile: 1, byte_order: ByteOrder::Little }, false, crate::Predictor::FloatingPoint, None),
         Err(CodecError::Unsupported(_))
     ));
 
@@ -724,11 +665,11 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_int32(&buf, big_w, big_h, big_b, ByteOrder::Little, false, false, None),
+        reconstruct_int32(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, false, false, None),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_int64(&buf, big_w, big_h, big_b, ByteOrder::Little, false, false, None),
+        reconstruct_int64(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, false, false, None),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
@@ -772,21 +713,11 @@ fn reconstruct_functions_reject_overflowing_dimensions_without_panicking() {
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_complex_float(
-            &buf,
-            None,
-            big_w,
-            big_h,
-            big_b,
-            true,
-            ByteOrder::Little,
-            crate::Predictor::None,
-            None,
-        ),
+        reconstruct_complex_float(&buf, None, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, true, crate::Predictor::None, None),
         Err(CodecError::SizeMismatch { .. })
     ));
     assert!(matches!(
-        reconstruct_complex_int(&buf, big_w, big_h, big_b, true, ByteOrder::Little, false, None),
+        reconstruct_complex_int(&buf, ReconstructTileSpec { tile_w: big_w, tile_h: big_h, bands_in_tile: big_b, byte_order: ByteOrder::Little }, true, false, None),
         Err(CodecError::SizeMismatch { .. })
     ));
 }
@@ -1075,7 +1006,7 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                     })
                     .collect();
                 let got_i32 =
-                    reconstruct_int32(&raw_bytes, w, h, bands, bo, true, true, None).unwrap();
+                    reconstruct_int32(&raw_bytes, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: bo }, true, true, None).unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
                         assert_eq!(
@@ -1086,7 +1017,7 @@ fn reconstruct_predictor2_types_match_scalar_across_odd_widths_and_bands() {
                     }
                 }
                 let got_u32 =
-                    reconstruct_int32(&raw_bytes, w, h, bands, bo, false, true, None).unwrap();
+                    reconstruct_int32(&raw_bytes, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: bo }, false, true, None).unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
                         assert_eq!(
@@ -1328,7 +1259,7 @@ fn hostile_truncated_buffers_across_odd_widths_and_bands_return_err() {
                     Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
                 ));
                 assert!(matches!(
-                    reconstruct_int32(&buf, w, h, bands, ByteOrder::Little, true, true, None),
+                    reconstruct_int32(&buf, ReconstructTileSpec { tile_w: w, tile_h: h, bands_in_tile: bands, byte_order: ByteOrder::Little }, true, true, None),
                     Err(CodecError::SizeMismatch { expected, got }) if expected == exp && got == trunc
                 ));
             }
