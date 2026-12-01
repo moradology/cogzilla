@@ -29,36 +29,74 @@ use hyper::{Method, Request, StatusCode};
 use hyper::header::{CACHE_CONTROL, HeaderValue, IF_NONE_MATCH};
 use std::convert::Infallible;
 use std::sync::Arc;
-fn extract_host_and_prefix(uri: &hyper::Uri, headers: &hyper::HeaderMap) -> (String, String) {
+fn extract_host_and_prefix(
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
+    trust_proxy_headers: bool,
+    public_url: Option<&str>,
+) -> (String, String) {
+    if let Some(base) = public_url.and_then(crate::config::split_public_url) {
+        return base;
+    }
     let hdr = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let is_http = |s: &&str| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http");
-    let proto = hdr("x-forwarded-proto")
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(is_http)
-        .or_else(|| uri.scheme_str().filter(is_http))
-        .map(|s| if s.eq_ignore_ascii_case("https") { "https" } else { "http" })
-        .unwrap_or("http");
+    let proto = if trust_proxy_headers {
+        hdr("x-forwarded-proto")
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(is_http)
+            .or_else(|| uri.scheme_str().filter(is_http))
+    } else {
+        uri.scheme_str().filter(is_http)
+    }
+    .map(|s| if s.eq_ignore_ascii_case("https") { "https" } else { "http" })
+    .unwrap_or("http");
     let valid_host = |s: &&str| !s.is_empty() && !s.contains('@') && s.parse::<hyper::http::uri::Authority>().is_ok();
-    let host_raw = hdr("x-forwarded-host")
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(valid_host)
-        .or_else(|| hdr("host").map(str::trim).filter(valid_host))
-        .or_else(|| uri.authority().map(|a| a.as_str()))
-        .unwrap_or("127.0.0.1:8080");
-    let forwarded_prefix = hdr("x-forwarded-prefix")
-        .map(|s| s.trim().trim_end_matches('/'))
-        .filter(|s| {
-            !s.is_empty()
-                && s.starts_with('/')
-                && !s.contains("//")
-                && !s.contains("..")
-                && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
-        })
-        .map(str::to_string)
-        .unwrap_or_default();
+    let host_raw = if trust_proxy_headers {
+        hdr("x-forwarded-host")
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(valid_host)
+            .or_else(|| hdr("host").map(str::trim).filter(valid_host))
+    } else {
+        hdr("host").map(str::trim).filter(valid_host)
+    }
+    .or_else(|| uri.authority().map(|a| a.as_str()))
+    .unwrap_or("127.0.0.1:8080");
+    let forwarded_prefix = if trust_proxy_headers {
+        hdr("x-forwarded-prefix")
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.starts_with('/')
+                    && !s.contains("//")
+                    && !s.contains("..")
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+            })
+            .map(str::to_string)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     (format!("{proto}://{host_raw}{forwarded_prefix}"), forwarded_prefix)
+}
+
+/// Append host/proxy-header `Vary` tokens on responses whose links depend on request headers.
+///
+/// When `public_url` is configured, URLs are fixed and independent of request headers, so no
+/// host-based `Vary` tokens are added.
+fn append_host_vary(headers: &mut hyper::HeaderMap, engine: &TileEngine) {
+    if engine.public_url().is_some() {
+        return;
+    }
+    if engine.trust_proxy_headers() {
+        html::append_vary_tokens(
+            headers,
+            &["Host", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix"],
+        );
+    } else {
+        html::append_vary_tokens(headers, &["Host"]);
+    }
 }
 
 /// Whether a route may read `host` or `forwarded_prefix` (e.g. TileJSON, WMTS, OGC tilesets,
@@ -379,9 +417,16 @@ async fn handle_control_plane(
                 return Some(plain_resp(StatusCode::OK, Bytes::from_static(CONFORMANCE_JSON.as_bytes()), "application/json"));
             }
             "/" | "/index.html" => {
-                let (host, forwarded_prefix) = extract_host_and_prefix(uri, headers);
+                let (host, forwarded_prefix) = extract_host_and_prefix(
+                    uri,
+                    headers,
+                    engine.trust_proxy_headers(),
+                    engine.public_url(),
+                );
                 let accept = headers.get("accept").and_then(|v| v.to_str().ok());
-                return Some(render_landing_response(path, raw_query, &host, &forwarded_prefix, accept));
+                let mut resp = render_landing_response(path, raw_query, &host, &forwarded_prefix, accept);
+                append_host_vary(resp.headers_mut(), engine);
+                return Some(resp);
             }
             "/openapi.json" | "/api" => {
                 let ct = if path == "/api" { "application/vnd.oai.openapi+json;version=3.1" } else { "application/json" };
@@ -397,7 +442,12 @@ async fn handle_control_plane(
                 return Some(plain_resp(StatusCode::OK, body, ct));
             }
             "/docs" | "/api.html" => {
-                let (_, forwarded_prefix) = extract_host_and_prefix(uri, headers);
+                let (_, forwarded_prefix) = extract_host_and_prefix(
+                    uri,
+                    headers,
+                    engine.trust_proxy_headers(),
+                    engine.public_url(),
+                );
                 let spec_url_js = js_str_literal(&format!("{forwarded_prefix}/openapi.json"));
                 let html = format!(
                     "<!DOCTYPE html>\n<html><head><title>cogzilla API Docs</title>\n\
@@ -407,7 +457,9 @@ async fn handle_control_plane(
                      <script>SwaggerUIBundle({{url:{spec_url_js},dom_id:'#swagger-ui'}});</script>\n\
                      </body></html>"
                 );
-                return Some(plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8"));
+                let mut resp = plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8");
+                append_host_vary(resp.headers_mut(), engine);
+                return Some(resp);
             }
             "/stats" => return Some(plain_resp(StatusCode::OK, Bytes::from(metrics::render_stats_json(engine)), "application/json")),
             "/metrics" => return Some(plain_resp(StatusCode::OK, Bytes::from(metrics::render_prometheus_metrics(engine)), "text/plain; version=0.0.4; charset=utf-8")),
@@ -733,7 +785,14 @@ where
     let if_none_match = if_none_match_hv.as_ref().and_then(|v| v.to_str().ok());
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| extract_host_and_prefix(&uri, req.headers()));
+    let host_and_prefix = route_needs_host_and_prefix(&segs).then(|| {
+        extract_host_and_prefix(
+            &uri,
+            req.headers(),
+            engine.trust_proxy_headers(),
+            engine.public_url(),
+        )
+    });
     let (host, forwarded_prefix) = match &host_and_prefix {
         Some((h, p)) => (h.as_str(), p.as_str()),
         None => ("", ""),
@@ -756,7 +815,12 @@ where
     let item_preview_holder: Option<String>;
     #[cfg(feature = "pgstac")]
     let (req, segs) = match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
-        PgStacItemOutcome::Done(resp) => return Ok(resp),
+        PgStacItemOutcome::Done(mut resp) => {
+            if host_and_prefix.is_some() {
+                append_host_vary(resp.headers_mut(), &engine);
+            }
+            return Ok(resp);
+        }
         PgStacItemOutcome::Continue(req) => (req, segs),
         PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
             pgstac_item = Some(item);
@@ -782,7 +846,11 @@ where
         #[cfg(feature = "pgstac")]
         pgstac_item_extent,
     };
-    Ok(dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await)
+    let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
+    if host_and_prefix.is_some() {
+        append_host_vary(resp.headers_mut(), &engine);
+    }
+    Ok(resp)
 }
 
 #[cfg(test)]

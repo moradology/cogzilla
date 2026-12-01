@@ -48,6 +48,14 @@ struct Args {
     #[arg(long = "mosaic")]
     mosaics: Vec<String>,
 
+    /// Honor X-Forwarded-Host, X-Forwarded-Proto, and X-Forwarded-Prefix headers (overrides COGZILLA_TRUST_PROXY_HEADERS, default false)
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    trust_proxy_headers: Option<bool>,
+
+    /// Fixed public base URL (e.g. https://tiles.example.com or https://tiles.example.com/prefix; overrides COGZILLA_PUBLIC_URL)
+    #[arg(long)]
+    public_url: Option<String>,
+
     /// Print effective configuration (after applying CLI flags over env vars and defaults) and exit
     #[arg(long)]
     print_config: bool,
@@ -61,6 +69,8 @@ impl Args {
             disk_cache_mb: self.disk_cache_mb,
             disk_cache_dir: self.disk_cache_dir.clone(),
             mosaics: self.mosaics.clone(),
+            trust_proxy_headers: self.trust_proxy_headers,
+            public_url: self.public_url.clone(),
         }
     }
 }
@@ -122,6 +132,12 @@ async fn async_main() {
         .init();
 
     let args = Args::parse();
+    if let Some(ref raw_url) = args.public_url
+        && let Err(reason) = cogzilla_server::config::normalize_public_url(raw_url)
+    {
+        eprintln!("Invalid --public-url '{raw_url}': {reason}");
+        std::process::exit(2);
+    }
     let overrides = args.cli_overrides();
     if args.print_config {
         let (env_cfg, warnings) = Config::from_env();
