@@ -219,6 +219,7 @@ pub(super) fn parse_extended_param(k: &str, v: &str, pq: &mut ParsedQuery, pq_er
                 pq.expr_raw = Some(decoded);
             }
         }
+        // Accepted (0..=64) for TiTiler compatibility and ignored (no-op).
         "padding" => match parse_u32_like(v) {
             Some(p) if p <= 64 => {}
             _ => bad("expected padding in 0..=64"),

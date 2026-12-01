@@ -156,7 +156,7 @@ fn tms_tilejson_params() -> Vec<Value> {
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Int("tilesize", "Tile pixel dimension"),
         P::Num("buffer", "Tile buffer in pixels"),
-        P::Int("padding", "Source read padding in pixels"),
+        P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
     ])
 }
 
@@ -168,7 +168,7 @@ fn wmts_params() -> Vec<Value> {
         P::Str("tile_format", "Tile image format (png, jpg, webp, tif)"),
         P::Int("tile_scale", "Tile scale factor (1..4)"),
         P::Num("buffer", "Tile buffer in pixels"),
-        P::Int("padding", "Source read padding in pixels"),
+        P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
         P::Bool("use_epsg", "Emit EPSG:<code> instead of OGC URI"),
     ])
 }
@@ -316,7 +316,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
 
     // Tiles (4 TiTiler variants)
     let tile_q = concat(&[&extra_render, &ps(&[
-        P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Source read padding in pixels"),
+        P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
     ])]);
     add_tile_variants(
         paths,
