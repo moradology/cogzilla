@@ -15,7 +15,7 @@ pub const MAX_DECODED_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 /// - The slice is `max_out` capped at 255 times the input length, the most LZ4 can expand it to,
 ///   so a short input never costs a fill of the caller's whole limit.
 /// - A block that is almost all long literal runs (all of it, when LZ4 could not compress the
-///   data) is appended by [`copy_lz4_sequences`] instead, which writes each byte once. For such
+///   data) is appended by `copy_lz4_sequences` instead, which writes each byte once. For such
 ///   a block the fill is a large share of the work.
 pub fn decompress_lz4_block(
     src: &[u8],
