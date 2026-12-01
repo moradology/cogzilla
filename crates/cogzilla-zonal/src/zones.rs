@@ -2014,16 +2014,6 @@ pub mod test_fgb_builder {
         }
 
         fn push_table(&mut self, num_slots: usize, fields: &[(usize, TableField)]) -> usize {
-            // Compute table size first: 4 bytes soffset + slot sizes
-            let mut body_size = 4usize;
-            for (_, f) in fields {
-                body_size += match f {
-                    TableField::U8(_) | TableField::Bool(_) => 1,
-                    TableField::U16(_) => 2,
-                    TableField::I32(_) | TableField::Offset(_) => 4,
-                    TableField::U64(_) => 8,
-                };
-            }
             // Write fields in reverse, recording vtable relative offsets from table start!
             let mut slot_voffs = vec![0u16; num_slots];
             let mut bytes_written_for_fields = Vec::<u8>::new();
@@ -2033,10 +2023,6 @@ pub mod test_fgb_builder {
                 match f {
                     TableField::U8(v) => {
                         bytes_written_for_fields.push(v);
-                        cur_rel += 1;
-                    }
-                    TableField::Bool(v) => {
-                        bytes_written_for_fields.push(u8::from(v));
                         cur_rel += 1;
                     }
                     TableField::U16(v) => {
@@ -2051,15 +2037,13 @@ pub mod test_fgb_builder {
                         bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
                         cur_rel += 8;
                     }
-                    TableField::Offset(target) => {
+                    TableField::Offset(_) => {
                         // Placeholder 4 bytes; we patch relative offset after pushing vtable!
-                        let _ = target;
                         bytes_written_for_fields.extend_from_slice(&0u32.to_le_bytes());
                         cur_rel += 4;
                     }
                 }
             }
-            let _ = body_size;
             // Push vtable FIRST (at higher offset in reverse -> lower offset in final file? No: wait!
             // If table_pos - soffset = vtable_pos, then vtable MUST be at LOWER offset than table, i.e., pushed AFTER table in RevFb!)
             // Wait: if we push vtable AFTER table in RevFb, then soffset is positive (`table_pos - vtable_pos`).
@@ -2072,7 +2056,7 @@ pub mod test_fgb_builder {
             let mut rel_cursor = 4usize;
             for &(_, f) in fields {
                 match f {
-                    TableField::U8(_) | TableField::Bool(_) => rel_cursor += 1,
+                    TableField::U8(_) => rel_cursor += 1,
                     TableField::U16(_) => rel_cursor += 2,
                     TableField::I32(_) => rel_cursor += 4,
                     TableField::U64(_) => rel_cursor += 8,
@@ -2113,10 +2097,8 @@ pub mod test_fgb_builder {
     }
 
     #[derive(Clone, Copy)]
-    #[allow(dead_code)]
     enum TableField {
         U8(u8),
-        Bool(bool),
         U16(u16),
         I32(i32),
         U64(u64),

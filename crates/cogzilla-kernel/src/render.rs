@@ -612,7 +612,6 @@ fn bilinear_row_flat_dispatch<const N: usize>(
                 out_row,
             );
         }
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -631,7 +630,7 @@ fn bilinear_row_flat_dispatch<const N: usize>(
             return;
         }
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(target_arch = "aarch64"))]
     {
         let bc = base_col as f32;
         let max_x = row0.len().min(row1.len()).saturating_sub(2);
@@ -851,7 +850,6 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
                 &to_f32,
             );
         }
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -871,7 +869,7 @@ fn bilinear_row_typed_dispatch<T: Copy, F: Fn(T) -> f32, const N: usize>(
             return;
         }
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(target_arch = "aarch64"))]
     {
         let bc = base_col as f32;
         let max_x_u = row_len.saturating_sub(2);
@@ -1186,7 +1184,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let shuf2 = _mm_shuffle_ps::<1>(sums, sums);
             return _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
         }
-        #[allow(unreachable_code)]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         unsafe {
             let mut acc = 0.0f32;
             for j in 0..4 {

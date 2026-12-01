@@ -22,7 +22,6 @@ use crate::tags::{
 use crate::{Compression, Predictor};
 
 /// Sample type of every band (`BitsPerSample` + `SampleFormat`). Samples are little-endian.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeoTiffSample {
     U8,
@@ -69,7 +68,6 @@ impl GeoTiffSample {
 }
 
 /// How the pixel bytes handed to [`write_geotiff`] are ordered.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeoTiffLayout {
     /// Pixel-interleaved (`b0 b1 .. bn` per pixel): `PlanarConfiguration = 1`.

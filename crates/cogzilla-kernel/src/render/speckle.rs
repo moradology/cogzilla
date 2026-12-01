@@ -1073,8 +1073,6 @@ mod tests {
                         }
                     }
                 }
-                let q_fake = sq + sum * sum / cnt as f64;
-                let _ = q_fake;
                 // Compute directly against local variance around mu.
                 let var = sq / cnt as f64;
                 let cu2 = 1.0 / 2.0;

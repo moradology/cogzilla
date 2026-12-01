@@ -1715,8 +1715,8 @@ impl HotineObliqueMercator {
         let big_b = (1.0 + (e2 / (1.0 - e2)) * cos0.powi(4)).sqrt();
         let big_a = ellip.a * big_b * k0 * (1.0 - e2).sqrt() / (1.0 - e2 * sin0 * sin0);
 
-        let (big_e, big_d, big_f, g, u_c) = if phi0.abs() < 1e-10 {
-            (1.0, 1.0, 1.0, 0.0, 0.0)
+        let (big_e, big_d, g, u_c) = if phi0.abs() < 1e-10 {
+            (1.0, 1.0, 0.0, 0.0)
         } else {
             let t0 = (std::f64::consts::FRAC_PI_4 - 0.5 * phi0).tan()
                 / ((1.0 - e * sin0) / (1.0 + e * sin0)).powf(0.5 * e);
@@ -1730,9 +1730,8 @@ impl HotineObliqueMercator {
             } else {
                 ((big_a / big_b) * sqrt_d2_m1.atan2(alpha_c.cos())).copysign(phi0)
             };
-            (big_e, big_d, big_f, g, u_c)
+            (big_e, big_d, g, u_c)
         };
-        let _ = big_f;
         let gamma0 = (alpha_c.sin() / big_d).clamp(-1.0, 1.0).asin();
         let lon0 = if g.abs() < 1e-14 {
             lam_c

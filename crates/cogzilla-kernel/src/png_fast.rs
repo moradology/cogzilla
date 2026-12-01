@@ -143,7 +143,6 @@ fn filter_sub_row<const BPP: usize, const SHIFT: i32>(src: &[u8], dst_filtered: 
             out[i] = src[i].wrapping_sub(left);
             i += 1;
         }
-        return;
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -154,7 +153,7 @@ fn filter_sub_row<const BPP: usize, const SHIFT: i32>(src: &[u8], dst_filtered: 
         }
     }
 
-    #[allow(unreachable_code)]
+    #[cfg(not(target_arch = "aarch64"))]
     {
         let head = BPP.min(len);
         out[..head].copy_from_slice(&src[..head]);
