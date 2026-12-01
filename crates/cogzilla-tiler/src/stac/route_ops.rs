@@ -3,12 +3,13 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_kernel::{ResampleMode, expr_vm::ExprProgram};
 use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::Value;
 
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::bbox::grid::cogs_share_base_grid;
@@ -63,10 +64,10 @@ impl StacPreviewPlan {
 
 /// Choose the CRS, bounding boxes, dimensions, and native-preview mode for `/stac/preview`.
 #[allow(clippy::too_many_arguments)]
-pub fn choose_stac_preview_plan(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
-    grid_asset: &NativeStacAsset,
+pub fn choose_stac_preview_plan<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
+    grid_asset: &NativeStacAsset<S>,
     bbox: [f64; 4],
     multi_epoch: bool,
     footprint_mode: EpochFootprintMode,
@@ -134,9 +135,9 @@ pub fn choose_stac_preview_plan(
 /// Validate that a STAC tile intersects the resolved epoch footprints, returning `404 NotFound`
 /// if it does not.
 #[allow(clippy::too_many_arguments)]
-pub fn check_stac_tile_bounds_native(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     all_cog: bool,
     slot_epochs: &[usize],
     referenced_epochs: &[usize],
@@ -184,9 +185,9 @@ pub fn check_stac_tile_bounds_native(
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
 /// per-asset fanout + merge).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_stac_post_polygon_stats_native(
-    tiler: &Arc<TilerContext<CogStore>>,
-    assets: &[NativeStacAsset],
+pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    tiler: &Arc<TilerContext<S>>,
+    assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
     names: &[String],
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
@@ -271,10 +272,10 @@ pub fn describe_multi_epoch_expr_parts(
 
 /// Resolved raw STAC items, assets, and optional multi-epoch plan before band/slot expansion.
 #[derive(Debug)]
-pub struct ResolvedStacRaw {
+pub struct ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
     pub items: Vec<Arc<crate::stac::StacItem>>,
     pub names: Vec<String>,
-    pub resolved: crate::stac::native_assets::NativeResolvedAssets,
+    pub resolved: crate::stac::native_assets::NativeResolvedAssets<S>,
     pub rewritten_expr: Option<String>,
     pub plan: Option<crate::stac::MultiEpochPlan>,
     pub slot_epochs: Vec<usize>,
@@ -284,10 +285,10 @@ pub struct ResolvedStacRaw {
 
 /// Resolved and band-expanded STAC assets ready for rendering or statistics.
 #[derive(Debug)]
-pub struct ResolvedStacExpanded {
+pub struct ResolvedStacExpanded<S: ByteStore = cogzilla_io::CogStore> {
     pub items: Vec<Arc<crate::stac::StacItem>>,
     pub names: Vec<String>,
-    pub assets: Vec<NativeStacAsset>,
+    pub assets: Vec<NativeStacAsset<S>>,
     pub slot_bands: Option<Vec<u16>>,
     pub slot_epochs: Vec<usize>,
     pub referenced_epochs: Vec<usize>,
@@ -337,9 +338,9 @@ pub fn resolve_stac_header_assets(
 }
 
 /// Compute `(tms_id, minzoom, maxzoom)` entries for all registered TMS definitions.
-pub fn stac_all_tms_zoom_entries(
-    tiler: &TilerContext<CogStore>,
-    asset: &NativeStacAsset,
+pub fn stac_all_tms_zoom_entries<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    asset: &NativeStacAsset<S>,
     ortho: &OrthoOptions,
     req_minzoom: Option<u8>,
     req_maxzoom: Option<u8>,
@@ -370,9 +371,9 @@ pub fn collect_cached_stac_urls(
 }
 
 /// Load 1..=MAX_STAC_EPOCHS STAC items concurrently from `stac_cache` / `store`.
-pub async fn load_stac_urls_cached(
+pub async fn load_stac_urls_cached<S: ByteStore>(
     cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
-    store: &CogStore,
+    store: &S,
     urls: &[String],
 ) -> Result<Vec<Arc<crate::stac::StacItem>>, TilerError> {
     if urls.is_empty() {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
@@ -79,8 +79,8 @@ impl<FBands, FUnscale, FPaint, FRawSt> std::fmt::Debug
 }
 
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
-pub async fn render_crs_bbox_mosaic<FBands, FUnscale, FPaint, FRawSt>(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands, FUnscale, FPaint, FRawSt>(
+    tiler: &TilerContext<S>,
     p: &CrsMosaicParams<'_>,
     mut cb: CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>,
 ) -> Result<(Bytes, &'static str), TilerError>
@@ -110,7 +110,7 @@ where
     for (n, scene) in p.scenes.iter().enumerate() {
         let mut cogs = Vec::with_capacity(scene.len());
         for href in scene {
-            cogs.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
+            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
         }
         if n == 0 {
             raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
@@ -312,14 +312,14 @@ where
 
 /// Open the COGs of the first scene with `nodata` applied, and report whether any has an alpha
 /// band or a single-asset non-1/3 band count that the renderer should handle.
-pub async fn open_first_scene_cogs(
-    tiler: &TilerContext<CogStore>,
+pub async fn open_first_scene_cogs<S: crate::block_store::CogBlockStore>(
+    tiler: &TilerContext<S>,
     hrefs: &[String],
     nodata: Option<f32>,
 ) -> Result<(Vec<Arc<OpenedCog>>, bool), TilerError> {
     let mut first = Vec::with_capacity(hrefs.len());
     for href in hrefs {
-        first.push(tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?);
+        first.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from)))?);
     }
     let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())
         || (first.len() == 1 && !matches!(first[0].index.full_res().samples_per_pixel, 1 | 3));
@@ -327,8 +327,8 @@ pub async fn open_first_scene_cogs(
 }
 
 /// Compute output dimensions for a planes-rendered part image from the finest resolution of `first`.
-pub fn compute_part_planes_dims(
-    tiler: &TilerContext<CogStore>,
+pub fn compute_part_planes_dims<S: crate::block_store::CogBlockStore>(
+    tiler: &TilerContext<S>,
     first: &[Arc<OpenedCog>],
     mercator: bool,
     size: PartSize,
@@ -351,8 +351,8 @@ pub fn compute_part_planes_dims(
 }
 
 /// Render a multi-COG item tile to RGBA with optional `color_formula`, returning `(rgba, opaque)`.
-pub async fn render_item_tile_auto_rgba(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_item_tile_auto_rgba<S: crate::block_store::CogBlockStore>(
+    tiler: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     mut treq: crate::cog::TileRequest,
     color_formula: Option<&str>,

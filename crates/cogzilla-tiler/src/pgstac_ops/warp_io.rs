@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, mercator_to_lonlat_deg};
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::{render_mercator_bbox_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
@@ -20,8 +21,8 @@ use super::warp_math::{
 /// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
 /// read the way GDAL's nearest-neighbour warp reads it.
 #[allow(clippy::too_many_arguments)]
-pub async fn warp_nearest(
-    tiler: &TilerContext<CogStore>,
+pub async fn warp_nearest<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     cog: &Arc<OpenedCog>,
     crs: &CrsModel,
     bounds: [f64; 4],
@@ -139,7 +140,7 @@ pub async fn warp_nearest(
                 indices.push(Some(ifd.tile_index(tx, ty, plane as u16) as u32));
             }
         }
-        tiles.push(tiler.store.get_blocks(cog, level, &indices).await?);
+        tiles.push(tiler.get_blocks(cog, level, &indices).await?);
     }
 
     let cog_for_planes = cog.clone();
@@ -201,8 +202,8 @@ pub async fn warp_nearest(
 
 /// Bands of one raster on a grid in degrees or Web Mercator metres through the shared renderer.
 #[allow(clippy::too_many_arguments)]
-pub async fn resampled_planes(
-    tiler: &TilerContext<CogStore>,
+pub async fn resampled_planes<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     cog: &Arc<OpenedCog>,
     bounds: [f64; 4],
     mercator: bool,

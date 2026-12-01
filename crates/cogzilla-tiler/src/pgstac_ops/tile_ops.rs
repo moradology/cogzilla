@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
@@ -105,6 +105,7 @@ impl<
 /// Render a WebMercator mosaic tile (either via [`PlanesTile`] or the multi-COG mosaic renderer).
 #[allow(clippy::too_many_arguments)]
 pub async fn render_web_mercator_mosaic_tile<
+    S: crate::block_store::CogBlockStore,
     FParseFmt,
     FNumRescale,
     FFirstRescale,
@@ -116,7 +117,7 @@ pub async fn render_web_mercator_mosaic_tile<
     FArrKind,
     FPlanesKind,
 >(
-    tiler: &TilerContext<CogStore>,
+    tiler: &TilerContext<S>,
     p: &WebMercatorTileParams<'_>,
     cb: WebMercatorTileCallbacks<
         FParseFmt,
@@ -149,10 +150,10 @@ where
         for uri in p.scenes.iter().skip(1).take(MOSAIC_SCENES_AHEAD - 1).flatten() {
             let (store, uri) = (tiler.store.clone(), uri.clone());
             tokio::spawn(async move {
-                let _ = store.open_uri(&uri).await;
+                let _ = store.open_cog(&uri, crate::block_store::next_block_store_cog_id()).await;
             });
         }
-        let first = tiler.store.open_uri(&p.scenes[0][0]).await?;
+        let first = tiler.open_cog(&p.scenes[0][0]).await?;
         let full = first.index.full_res();
         let formula = p
             .color_formula
@@ -163,7 +164,7 @@ where
         if !p.planes_wanted && p.scenes[0].len() > 1 {
             let mut cogs = vec![first.clone()];
             for uri in &p.scenes[0][1..] {
-                cogs.push(tiler.store.open_uri(uri).await?);
+                cogs.push(tiler.open_cog(uri).await?);
             }
             one_grid = on_one_grid(&cogs);
         }
@@ -283,7 +284,7 @@ where
                 let mut reads = Vec::with_capacity(p.scenes[0].len());
                 reads.push(full.sample_type);
                 for uri in p.scenes[0].iter().skip(1) {
-                    reads.push(tiler.store.open_uri(uri).await?.index.full_res().sample_type);
+                    reads.push(tiler.open_cog(uri).await?.index.full_res().sample_type);
                 }
                 let kind = (cb.resolve_array_kind)(&reads, is_band_math).unwrap_or(full.sample_type);
                 let whole = !is_band_math
@@ -363,7 +364,7 @@ where
             if array {
                 let mut kind = full.sample_type;
                 for uri in p.scenes[0].iter().skip(1) {
-                    kind = wider_type(kind, tiler.store.open_uri(uri).await?.index.full_res().sample_type);
+                    kind = wider_type(kind, tiler.open_cog(uri).await?.index.full_res().sample_type);
                 }
                 let kind = match method {
                     Selection::Count => SampleType::Uint8,

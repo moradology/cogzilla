@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -12,6 +12,7 @@ use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::wider_type;
 use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::plan::RenderStyle;
 use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
@@ -83,8 +84,8 @@ pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) 
     }
 }
 
-pub async fn open_scene_cogs(
-    store: &CogStore,
+pub async fn open_scene_cogs<S: CogBlockStore>(
+    store: &S,
     scene: &[String],
     nodata: Option<f64>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
@@ -107,14 +108,22 @@ pub async fn open_scene_cogs(
         }
     };
     if scene.len() == 1 {
-        let cog = store.open_uri(&scene[0]).await.map_err(map_io)?;
+        let cog = store
+            .open_cog(&scene[0], next_block_store_cog_id())
+            .await
+            .map_err(map_io)?;
         return Ok(vec![store.with_nodata(&cog, nodata)]);
     }
     let mut js = tokio::task::JoinSet::new();
     for (idx, u) in scene.iter().enumerate() {
         let s = store.clone();
         let url = u.clone();
-        js.spawn(async move { Ok::<_, cogzilla_io::IoError>((idx, s.open_uri(&url).await?)) });
+        js.spawn(async move {
+            Ok::<_, cogzilla_io::IoError>((
+                idx,
+                s.open_cog(&url, next_block_store_cog_id()).await?,
+            ))
+        });
     }
     let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
     while let Some(res) = js.join_next().await {
@@ -126,8 +135,8 @@ pub async fn open_scene_cogs(
     Ok(slots.into_iter().flatten().collect())
 }
 
-pub async fn open_first_mosaic_scene_cogs(
-    store: &CogStore,
+pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
+    store: &S,
     scenes: &[Vec<String>],
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut last_err: Option<TilerError> = None;
@@ -145,8 +154,8 @@ pub async fn open_first_mosaic_scene_cogs(
 /// Open one scene's COGs using the unified mosaic error policy: skippable per-scene errors
 /// record the scene URLs (if `failed_out` is provided) and return `Ok(None)`, while fatal
 /// or request-level errors (`BadRequest`, `PayloadTooLarge`, etc.) propagate immediately.
-pub(crate) async fn try_open_scene_cogs(
-    store: &CogStore,
+pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
+    store: &S,
     scene: &[String],
     nodata: Option<f64>,
     failed_out: Option<&mut Vec<String>>,
@@ -257,8 +266,8 @@ pub(crate) fn push_raw_f32_scene_to_fold(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn render_scene_crs_bbox(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_scene_crs_bbox<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     bbox: [f64; 4],
     dst_crs: &CrsModel,
@@ -348,8 +357,8 @@ pub struct MosaicTileSpec {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn render_mosaic_scenes_pixel_selection(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
@@ -507,8 +516,8 @@ pub async fn render_mosaic_scenes_pixel_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn render_mosaic_scenes_styled(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     mut treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
@@ -793,10 +802,10 @@ pub async fn render_mosaic_scenes_styled(
     }
 }
 
-/// Freshen cached CogStore validators for scenes intersecting a mosaic tile.
+/// Freshen cached store validators for scenes intersecting a mosaic tile.
 #[allow(clippy::too_many_arguments)]
-pub async fn freshen_mosaic_tile_urls(
-    store: &CogStore,
+pub async fn freshen_mosaic_tile_urls<S: CogBlockStore>(
+    store: &S,
     mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
     tms: &str,
     z: u8,
@@ -834,8 +843,8 @@ pub async fn freshen_mosaic_tile_urls(
 
 /// Compute statistics for an empty polygon mask against a mosaic catalog by probing its first
 /// readable scene, falling back to an empty `b1` stats payload.
-pub async fn compute_mosaic_empty_mask_stats(
-    tiler: &TilerContext<CogStore>,
+pub async fn compute_mosaic_empty_mask_stats<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     mosaic: &crate::mosaic::catalog_ops::ResolvedMosaic,
     params: &crate::mosaic::catalog_ops::CatalogFilterParams,
     mask: &PolygonMask,
@@ -853,8 +862,7 @@ pub async fn compute_mosaic_empty_mask_stats(
     .await?;
     if let Some(first_url) = grouped.first().and_then(|g| g.first()) {
         match tiler
-            .store
-            .open_uri(first_url)
+            .open_cog(first_url)
             .await
             .map(|c| tiler.store.with_nodata(&c, nodata))
         {
@@ -871,7 +879,7 @@ pub async fn compute_mosaic_empty_mask_stats(
                 .await?;
                 return Ok((stats, Vec::new()));
             }
-            Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
+            Err(e) if e.is_fatal() => return Err(e),
             Err(_) => {}
         }
     }
@@ -931,7 +939,7 @@ mod tests {
         let three_band_uri = three_band_path.to_string_lossy().into_owned();
         let missing_uri = missing_path.to_string_lossy().into_owned();
 
-        let store = CogStore::new(16 * 1024 * 1024);
+        let store = cogzilla_io::CogStore::new(16 * 1024 * 1024);
         let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
         // --- Case A: BadRequest (band 3 requested on a 1-band scene followed by a 3-band scene) ---

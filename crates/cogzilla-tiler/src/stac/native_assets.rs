@@ -1,12 +1,13 @@
-//! Native (`CogStore` + `DashMap`) STAC item caching, `NativeStacAsset` handle,
-//! and COG/Zarr asset opening helpers.
+//! STAC item caching (`DashMap`), [`NativeStacAsset`] handle,
+//! and COG/Zarr asset opening helpers generic over [`CogBlockStore`].
 
 use std::sync::Arc;
 
-use cogzilla_io::OpenedCog;
+use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_raster::SampleType;
 use dashmap::DashMap;
 
+use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
@@ -19,19 +20,18 @@ use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 
 pub type NativeOpenedZarrAsset = OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
 
-/// Format-polymorphic native raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
+/// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
 #[derive(Debug, Clone)]
-pub enum NativeStacAsset {
+pub enum NativeStacAsset<S: ByteStore = cogzilla_io::CogStore> {
     Cog(Arc<OpenedCog>),
-    Zarr(Arc<NativeOpenedZarrAsset>),
+    Zarr(Arc<OpenedZarrAsset<Arc<S>>>),
 }
 
-impl NativeStacAsset {
+impl<S: ByteStore> NativeStacAsset<S> {
     pub fn band_count(&self) -> u16 {
         match self {
             Self::Cog(cog) => {
-                crate::stac::StacRasterAsset::<Arc<cogzilla_io::CogStore>>::Cog(Arc::clone(cog))
-                    .band_count()
+                crate::stac::StacRasterAsset::<Arc<S>>::Cog(Arc::clone(cog)).band_count()
             }
             Self::Zarr(_) => 1,
         }
@@ -51,9 +51,9 @@ impl NativeStacAsset {
         }
     }
 
-    pub fn wgs84_bounds_with_ortho(
+    pub fn wgs84_bounds_with_ortho<T: CogBlockStore>(
         &self,
-        ctx: &TilerContext<cogzilla_io::CogStore>,
+        ctx: &TilerContext<T>,
         ortho: &OrthoOptions,
     ) -> Result<[f64; 4], TilerError> {
         match self {
@@ -62,16 +62,16 @@ impl NativeStacAsset {
         }
     }
 
-    pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset<Arc<cogzilla_io::CogStore>> {
+    pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset<Arc<S>> {
         match self {
             Self::Cog(cog) => crate::stac::StacRasterAsset::Cog(Arc::clone(cog)),
             Self::Zarr(z) => crate::stac::StacRasterAsset::Zarr(Arc::clone(z)),
         }
     }
 
-    pub fn crs_and_bounds_with_ortho(
+    pub fn crs_and_bounds_with_ortho<T: CogBlockStore>(
         &self,
-        ctx: &TilerContext<cogzilla_io::CogStore>,
+        ctx: &TilerContext<T>,
         ortho: &OrthoOptions,
     ) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), TilerError> {
         match self {
@@ -113,9 +113,9 @@ impl NativeStacAsset {
         }
     }
 
-    pub fn zoom_range(
+    pub fn zoom_range<T: CogBlockStore>(
         &self,
-        ctx: &TilerContext<cogzilla_io::CogStore>,
+        ctx: &TilerContext<T>,
         tms: &cogzilla_tms::TmsDef,
         ortho: &OrthoOptions,
     ) -> Result<(u8, u8), TilerError> {
@@ -129,13 +129,13 @@ impl NativeStacAsset {
 /// Result of opening requested STAC assets: pure-COG preserves the zero-overhead fast path,
 /// while Zarr or mixed COG+Zarr items share the format-polymorphic plane/sampling pipeline.
 #[derive(Debug, Clone)]
-pub enum NativeResolvedAssets {
+pub enum NativeResolvedAssets<S: ByteStore = cogzilla_io::CogStore> {
     AllCog(Vec<Arc<OpenedCog>>),
-    Mixed(Vec<NativeStacAsset>),
+    Mixed(Vec<NativeStacAsset<S>>),
 }
 
-impl NativeResolvedAssets {
-    pub fn from_vec(vec: Vec<NativeStacAsset>) -> Self {
+impl<S: ByteStore> NativeResolvedAssets<S> {
+    pub fn from_vec(vec: Vec<NativeStacAsset<S>>) -> Self {
         if vec.iter().all(|a| matches!(a, NativeStacAsset::Cog(_))) {
             Self::AllCog(
                 vec.into_iter()
@@ -150,14 +150,14 @@ impl NativeResolvedAssets {
         }
     }
 
-    pub fn as_polymorphic(&self) -> Vec<NativeStacAsset> {
+    pub fn as_polymorphic(&self) -> Vec<NativeStacAsset<S>> {
         match self {
             Self::AllCog(v) => v.iter().cloned().map(NativeStacAsset::Cog).collect(),
             Self::Mixed(v) => v.clone(),
         }
     }
 
-    pub fn into_raster_assets(self) -> Vec<NativeStacAsset> {
+    pub fn into_raster_assets(self) -> Vec<NativeStacAsset<S>> {
         match self {
             Self::AllCog(v) => v.into_iter().map(NativeStacAsset::Cog).collect(),
             Self::Mixed(v) => v,
@@ -166,16 +166,16 @@ impl NativeResolvedAssets {
 }
 
 /// Load (or fetch from lock-free cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure.
-pub async fn load_stac_item_cached(
+pub async fn load_stac_item_cached<S: ByteStore>(
     cache: &DashMap<String, Arc<StacItem>, ahash::RandomState>,
-    store: &cogzilla_io::CogStore,
+    store: &S,
     uri: &str,
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
     if let Some(hit) = cache.get(uri) {
         return Ok(hit.clone());
     }
-    let raw_bytes = store.fetch_uri_bytes(uri, MAX_STAC_JSON_BYTES).await?;
+    let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
         .map_err(|e| TilerError::BadRequest(format!("invalid STAC JSON: {e}")))?;
     let item = stac_item_from_json(&val, uri);
@@ -189,22 +189,22 @@ pub async fn load_stac_item_cached(
 }
 
 /// Open a single STAC COG asset with optional RPC metadata / `.rpb` sidecar and nodata override.
-pub async fn open_stac_cog_asset(
-    store: &cogzilla_io::CogStore,
+pub async fn open_stac_cog_asset<S: CogBlockStore>(
+    store: &S,
     meta: &StacAssetMeta,
     item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     sidecar_href: Option<&str>,
     nodata: Option<f64>,
 ) -> Result<Arc<OpenedCog>, TilerError> {
     let mut cog = store
-        .open_uri(&meta.href)
+        .open_cog(&meta.href, next_block_store_cog_id())
         .await
         .map_err(|e| asset_fetch_error(&meta.href, e))?;
     if cog.index.rpc.is_none() {
         if let Some(rpc) = meta.rpc.clone().or(item_rpc) {
             cog = store.with_rpc(&cog, rpc);
         } else if let Some(rpb_href) = sidecar_href
-            && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
+            && let Ok(bytes) = store.get_bytes_capped(rpb_href, 256 * 1024).await
             && let Some(rpc) = cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
         {
             cog = store.with_rpc(&cog, rpc);
@@ -250,8 +250,8 @@ struct NativeOpenSlot {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn open_native_slots_with_zarr<F, Fut>(
-    store: &Arc<cogzilla_io::CogStore>,
+async fn open_native_slots_with_zarr<S: CogBlockStore, F, Fut>(
+    store: &Arc<S>,
     slots: Vec<NativeOpenSlot>,
     top_variable: Option<&str>,
     top_group: Option<&str>,
@@ -260,10 +260,10 @@ async fn open_native_slots_with_zarr<F, Fut>(
     nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
-) -> Result<NativeResolvedAssets, TilerError>
+) -> Result<NativeResolvedAssets<S>, TilerError>
 where
     F: Fn(
-            Arc<cogzilla_io::CogStore>,
+            Arc<S>,
             String,
             Option<String>,
             Option<String>,
@@ -274,7 +274,7 @@ where
             bool,
         ) -> Fut
         + Clone,
-    Fut: std::future::Future<Output = Result<Arc<NativeOpenedZarrAsset>, TilerError>>,
+    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
 {
     let futs = slots.into_iter().map(|slot| {
         let store_c = Arc::clone(store);
@@ -285,7 +285,7 @@ where
         Box::pin(async move {
             match slot.meta.format {
                 AssetFormat::Cog => open_stac_cog_asset(
-                    &store_c, &slot.meta, slot.item_rpc, slot.sidecar.as_deref(), nodata,
+                    store_c.as_ref(), &slot.meta, slot.item_rpc, slot.sidecar.as_deref(), nodata,
                 )
                 .await
                 .map(NativeStacAsset::Cog),
@@ -307,8 +307,8 @@ where
 
 /// Open and resolve STAC assets for a single item using `open_zarr` for Zarr assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_stac_assets_with_zarr<F, Fut>(
-    store: &Arc<cogzilla_io::CogStore>,
+pub async fn resolve_stac_assets_with_zarr<S: CogBlockStore, F, Fut>(
+    store: &Arc<S>,
     item: &StacItem,
     requested_assets: &[String],
     slot_zarr_opts: &[StacZarrSlotOpts],
@@ -320,10 +320,10 @@ pub async fn resolve_stac_assets_with_zarr<F, Fut>(
     nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
-) -> Result<(Vec<String>, NativeResolvedAssets, Option<String>), TilerError>
+) -> Result<(Vec<String>, NativeResolvedAssets<S>, Option<String>), TilerError>
 where
     F: Fn(
-            Arc<cogzilla_io::CogStore>,
+            Arc<S>,
             String,
             Option<String>,
             Option<String>,
@@ -334,7 +334,7 @@ where
             bool,
         ) -> Fut
         + Clone,
-    Fut: std::future::Future<Output = Result<Arc<NativeOpenedZarrAsset>, TilerError>>,
+    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
 {
     let names = crate::stac::item::select_stac_asset_names(item, requested_assets, expr_raw)?;
     let cube_hint = (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone());
@@ -369,8 +369,8 @@ where
 
 /// Open multi-epoch STAC assets for a [`crate::stac::MultiEpochPlan`] using `open_zarr` for Zarr assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn open_multi_epoch_assets_with_zarr<F, Fut>(
-    store: &Arc<cogzilla_io::CogStore>,
+pub async fn open_multi_epoch_assets_with_zarr<S: CogBlockStore, F, Fut>(
+    store: &Arc<S>,
     items: &[Arc<StacItem>],
     plan: &crate::stac::MultiEpochPlan,
     top_variable: Option<&str>,
@@ -380,10 +380,10 @@ pub async fn open_multi_epoch_assets_with_zarr<F, Fut>(
     nodata: Option<f64>,
     require_pinned: bool,
     open_zarr: F,
-) -> Result<NativeResolvedAssets, TilerError>
+) -> Result<NativeResolvedAssets<S>, TilerError>
 where
     F: Fn(
-            Arc<cogzilla_io::CogStore>,
+            Arc<S>,
             String,
             Option<String>,
             Option<String>,
@@ -394,7 +394,7 @@ where
             bool,
         ) -> Fut
         + Clone,
-    Fut: std::future::Future<Output = Result<Arc<NativeOpenedZarrAsset>, TilerError>>,
+    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
 {
     let mut slots = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {

@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
@@ -13,6 +14,15 @@ use cogzilla_io::{
     pick_strided_coords,
 };
 use cogzilla_tiff::PlanarConfig;
+
+static NEXT_BLOCK_STORE_COG_ID: AtomicU64 = AtomicU64::new(1u64 << 61);
+
+/// Allocate a process-unique synthetic [`OpenedCog::id`] for generic [`CogBlockStore`]
+/// views and standalone opens (disjoint from `TilerContext::next_cog_id`).
+#[inline]
+pub fn next_block_store_cog_id() -> u64 {
+    NEXT_BLOCK_STORE_COG_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Generic fallback helper for fetching COG blocks over any [`ByteStore`].
 pub async fn generic_get_blocks<S: ByteStore, const APPLY_MASK: bool>(
@@ -238,6 +248,97 @@ pub trait CogBlockStore: ByteStore {
     fn max_open_uris(&self) -> usize {
         1024
     }
+
+    /// Return a view of `cog` with `nodata` replacing its own `GDAL_NODATA` (or `cog` itself
+    /// when `nodata` is `None` or matches the file's nodata).
+    fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        let Some(nd) = nodata else {
+            return Arc::clone(cog);
+        };
+        let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
+            Some(own) => own == nd || (own.is_nan() && nd.is_nan()),
+            None => nd.is_nan(),
+        };
+        if same {
+            return Arc::clone(cog);
+        }
+        let fill = cog
+            .index
+            .nodata_f64
+            .or(cog.index.nodata.map(f64::from))
+            .unwrap_or(0.0);
+        let masked = cog.index.ifds.iter().any(|ifd| {
+            ifd.mask_ifd.is_some()
+                || cogzilla_codec::alpha_channel_index(
+                    ifd.samples_per_pixel as usize,
+                    &ifd.extra_samples,
+                )
+                .is_some()
+        });
+        let sparse_fill = (!fill.is_nan() && fill != nd && !masked).then_some(fill);
+        let mut index = cog.index.clone();
+        index.nodata = Some(nd as f32);
+        index.nodata_f64 = Some(nd);
+        let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
+            .with_validator(cog.validator.clone());
+        view.source_id = cog.source_id;
+        view.sparse_fill = sparse_fill;
+        Arc::new(view)
+    }
+
+    /// Return a view of `cog` with an external RPC00B sensor model attached.
+    fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiff::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        if !cogzilla_tiff::rpc::rpc_is_valid(&rpc) {
+            return Arc::clone(cog);
+        }
+        if cog.index.rpc.as_deref() == Some(&rpc) {
+            return Arc::clone(cog);
+        }
+        let mut index = cog.index.clone();
+        index.attach_rpc(rpc);
+        let mut view = OpenedCog::from_index(next_block_store_cog_id(), cog.uri.clone(), index)
+            .with_validator(cog.validator.clone());
+        view.source_id = cog.source_id;
+        view.sparse_fill = cog.sparse_fill;
+        Arc::new(view)
+    }
+
+    /// Freshen cached validators for `uris` when backed by a store with freshness tracking.
+    fn ensure_uris_fresh(
+        &self,
+        _uris: &[String],
+    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
+        async { Ok(()) }
+    }
+
+    /// Perform an HTTP `POST` with a JSON request body and a hard response byte cap.
+    fn post_json_capped(
+        &self,
+        url: &str,
+        _body: &str,
+        _max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let url_owned = url.to_string();
+        async move {
+            Err(IoError::Unsupported(format!(
+                "HTTP POST JSON is not supported by this store ({url_owned})"
+            )))
+        }
+    }
+
+    /// Run a heavy synchronous CPU task on the store's blocking pool when available,
+    /// falling back to inline execution on generic / wasm stores.
+    fn run_heavy_cpu<F, R>(&self, f: F) -> impl Future<Output = Result<R, IoError>> + MaybeSend
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        async move { Ok(f()) }
+    }
 }
 
 impl<T: CogBlockStore> CogBlockStore for Arc<T> {
@@ -320,6 +421,42 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
 
     fn max_open_uris(&self) -> usize {
         (**self).max_open_uris()
+    }
+
+    fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        (**self).with_nodata(cog, nodata)
+    }
+
+    fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiff::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        (**self).with_rpc(cog, rpc)
+    }
+
+    fn ensure_uris_fresh(
+        &self,
+        uris: &[String],
+    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
+        (**self).ensure_uris_fresh(uris)
+    }
+
+    fn post_json_capped(
+        &self,
+        url: &str,
+        body: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        (**self).post_json_capped(url, body, max_bytes)
+    }
+
+    fn run_heavy_cpu<F, R>(&self, f: F) -> impl Future<Output = Result<R, IoError>> + MaybeSend
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        (**self).run_heavy_cpu(f)
     }
 }
 
@@ -411,5 +548,59 @@ impl CogBlockStore for cogzilla_io::CogStore {
 
     fn max_open_uris(&self) -> usize {
         cogzilla_io::CogStore::max_open_uris(self)
+    }
+
+    fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
+        cogzilla_io::CogStore::with_nodata(self, cog, nodata)
+    }
+
+    fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiff::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        cogzilla_io::CogStore::with_rpc(self, cog, rpc)
+    }
+
+    fn ensure_uris_fresh(
+        &self,
+        uris: &[String],
+    ) -> impl Future<Output = Result<(), IoError>> + MaybeSend {
+        cogzilla_io::CogStore::ensure_uris_fresh(self, uris)
+    }
+
+    fn post_json_capped(
+        &self,
+        url: &str,
+        body: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let client = self.client.clone();
+        let url_owned = url.to_string();
+        let body_owned = body.to_string();
+        async move {
+            let resp = client
+                .post(&url_owned)
+                .header("content-type", "application/json")
+                .body(body_owned)
+                .send()
+                .await
+                .map_err(cogzilla_io::io_error_from_reqwest)?;
+            if !resp.status().is_success() {
+                return Err(IoError::HttpStatus {
+                    status: resp.status().as_u16(),
+                    url: url_owned,
+                });
+            }
+            cogzilla_io::read_response_capped(resp, max_bytes).await
+        }
+    }
+
+    fn run_heavy_cpu<F, R>(&self, f: F) -> impl Future<Output = Result<R, IoError>> + MaybeSend
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        cogzilla_io::CogStore::run_heavy_cpu(self, f)
     }
 }

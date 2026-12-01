@@ -2,15 +2,10 @@
 //! and concurrent multi-asset / multi-epoch opening over any [`CogBlockStore`] + [`ZarrByteStore`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_raster::SampleType;
 use futures_util::future::try_join_all;
-
-/// Monotonic view ID allocator for store-agnostic STAC nodata/RPC views, kept disjoint from
-/// `TilerContext::next_cog_id` (which starts at `1`) so decoded-block cache keys never collide.
-static NEXT_STAC_VIEW_ID: AtomicU64 = AtomicU64::new(1u64 << 60);
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -163,80 +158,19 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
     sidecar_href: Option<&str>,
     nodata: Option<f32>,
 ) -> Arc<OpenedCog> {
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    if let Some(store) = (&ctx.store as &dyn std::any::Any).downcast_ref::<cogzilla_io::CogStore>() {
-        let mut cog = cog;
-        if cog.index.rpc.is_none() {
-            if let Some(rpc) = meta_rpc.or(item_rpc) {
-                cog = store.with_rpc(&cog, rpc);
-            } else if let Some(rpb_href) = sidecar_href
-                && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
-                && let Some(rpc) =
-                    cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
-            {
-                cog = store.with_rpc(&cog, rpc);
-            }
-        }
-        return store.with_nodata(&cog, nodata.map(f64::from));
-    }
-
-    let resolved_rpc = if cog.index.rpc.is_none() {
+    let mut cog = cog;
+    if cog.index.rpc.is_none() {
         if let Some(rpc) = meta_rpc.or(item_rpc) {
-            cogzilla_tiff::rpc::rpc_is_valid(&rpc).then_some(rpc)
+            cog = ctx.store.with_rpc(&cog, rpc);
         } else if let Some(rpb_href) = sidecar_href
             && let Ok(bytes) = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await
+            && let Some(rpc) =
+                cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
         {
-            cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
-                .filter(cogzilla_tiff::rpc::rpc_is_valid)
-        } else {
-            None
+            cog = ctx.store.with_rpc(&cog, rpc);
         }
-    } else {
-        None
-    };
-
-    let effective_nodata = nodata.filter(|&nd| {
-        let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
-            Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
-            None => nd.is_nan(),
-        };
-        !same
-    });
-
-    if resolved_rpc.is_none() && effective_nodata.is_none() {
-        return cog;
     }
-
-    let mut index = cog.index.clone();
-    if let Some(rpc) = resolved_rpc {
-        index.attach_rpc(rpc);
-    }
-    let sparse_fill = if let Some(nd) = effective_nodata {
-        let fill = cog
-            .index
-            .nodata_f64
-            .or(cog.index.nodata.map(f64::from))
-            .unwrap_or(0.0);
-        let masked = cog.index.ifds.iter().any(|ifd| {
-            ifd.mask_ifd.is_some()
-                || cogzilla_codec::alpha_channel_index(
-                    ifd.samples_per_pixel as usize,
-                    &ifd.extra_samples,
-                )
-                .is_some()
-        });
-        index.nodata = Some(nd);
-        index.nodata_f64 = Some(f64::from(nd));
-        (!fill.is_nan() && fill != f64::from(nd) && !masked).then_some(fill)
-    } else {
-        cog.sparse_fill
-    };
-    let id = NEXT_STAC_VIEW_ID.fetch_add(1, Ordering::Relaxed);
-    let mut view =
-        OpenedCog::from_index(id, cog.uri.clone(), index).with_validator(cog.validator.clone());
-    view.source_id = cog.source_id;
-    view.sparse_fill = sparse_fill;
-    Arc::new(view)
+    ctx.store.with_nodata(&cog, nodata.map(f64::from))
 }
 
 #[allow(clippy::too_many_arguments)]

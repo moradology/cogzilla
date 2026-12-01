@@ -14,7 +14,7 @@ use std::sync::Arc;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -24,6 +24,8 @@ use cogzilla_zonal::PolygonMask;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::bbox::{render_crs_bbox_style_with_ortho, render_native_preview_style};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::block_store::CogBlockStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -315,9 +317,9 @@ pub fn describe_stac_stats_expr_parts(
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
-pub async fn render_stac_raster_bbox_opt_with_ortho(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub async fn render_stac_raster_bbox_opt_with_ortho<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
     bbox: [f64; 4],
     dst_crs: &CrsModel,
@@ -343,7 +345,7 @@ pub async fn render_stac_raster_bbox_opt_with_ortho(
         )
         .await;
     }
-    let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<CogStore>>> =
+    let tiler_assets: Vec<crate::stac::StacRasterAsset<Arc<S>>> =
         assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     render_mixed_raster_bbox_with_ortho(
         tiler, &tiler_assets, bbox, dst_crs, native_preview, out_w as usize, out_h as usize,
@@ -355,8 +357,8 @@ pub async fn render_stac_raster_bbox_opt_with_ortho(
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
-pub async fn render_stac_bbox_opt_with_ortho(
-    tiler: &TilerContext<CogStore>,
+pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
     bbox: [f64; 4],
@@ -428,9 +430,9 @@ pub fn resolve_tms_tile_target(
 /// Render a single-epoch STAC spatial/DEM algorithm preview for `GET /stac/statistics`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_single_epoch_spatial_alg_stats_native(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
     all_cog: bool,
     dem_slots: Option<&[u16]>,
     bands: &RenderStyle,
@@ -466,9 +468,9 @@ pub async fn eval_single_epoch_spatial_alg_stats_native(
 
 /// Union WGS84 bounds across `assets` (fallback when single STAC item has no `bbox`).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub fn union_assets_wgs84_bounds(
-    tiler: &TilerContext<CogStore>,
-    assets: &[NativeStacAsset],
+pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
 ) -> Option<[f64; 4]> {
     let default_ortho = OrthoOptions::default();
     let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];

@@ -1,15 +1,15 @@
 //! Multi-window temporal mosaic point, batch-points, and transect profile sampling over
-//! [`TilerContext<CogStore>`] and [`SceneCatalog`].
+//! [`TilerContext`] and [`SceneCatalog`].
 
 use std::collections::{HashMap, HashSet};
 
 use cogzilla_catalog::catalog::SceneCatalog;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
-use cogzilla_io::CogStore;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
 
+use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::bitemporal::{
@@ -29,8 +29,8 @@ use crate::stac::server_ops::query_cog_point_json;
 
 /// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`.
 #[allow(clippy::too_many_arguments)]
-pub async fn query_temporal_mosaic_point_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     expr_raw: &str,
@@ -67,13 +67,12 @@ pub async fn query_temporal_mosaic_point_native(
 
         for u in urls {
             let cog = match ctx
-                .store
-                .open_uri(u)
+                .open_cog(u)
                 .await
                 .map(|c| ctx.store.with_nodata(&c, nodata))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(_) => continue,
             };
             let pt = match query_cog_point_json(ctx, &cog, lon, lat, unscale, None, &default_ortho)
@@ -198,8 +197,8 @@ pub async fn query_temporal_mosaic_point_native(
 /// Sample a batch of WGS84 points across 2..=4 temporal windows, returning the stacked
 /// [`SampledPointMatrix`], rewritten expression string, and used asset labels.
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_temporal_mosaic_matrix_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     expr_raw: &str,
@@ -255,13 +254,12 @@ pub async fn sample_temporal_mosaic_matrix_native(
             let pt_idxs = &asset_point_indices[&asset_url];
             let sub_pts: Vec<(f64, f64)> = pt_idxs.iter().map(|&i| lonlat_pts[i]).collect();
             let cog = match ctx
-                .store
-                .open_uri(&asset_url)
+                .open_cog(&asset_url)
                 .await
                 .map(|c| ctx.store.with_nodata(&c, nodata))
             {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(_) => continue,
             };
             let ifd_idx = match ds_m {
@@ -404,8 +402,8 @@ pub async fn sample_temporal_mosaic_matrix_native(
 }
 
 /// Discretize a profile transect for a multi-window temporal mosaic (native grid or geodesic).
-pub async fn discretize_temporal_profile_native(
-    ctx: &TilerContext<CogStore>,
+pub async fn discretize_temporal_profile_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     first_window: &TemporalWindow,
     norm_parts: &[Vec<(f64, f64)>],
@@ -448,10 +446,12 @@ pub async fn discretize_temporal_profile_native(
                 TilerError::NotFound("profile transect is completely outside mosaic bounds".into())
             })?;
             let cog = ctx
-                .store
-                .open_uri(first_url)
+                .open_cog(first_url)
                 .await
-                .map_err(|e| asset_fetch_error(first_url, e))?;
+                .map_err(|e| match e {
+                    TilerError::Io(io_err) => asset_fetch_error(first_url, io_err),
+                    other => other,
+                })?;
             let crs = ctx.get_or_build_crs(&cog)?;
             let ifd0 = cog.index.full_res();
             let p = discretize_native_profile(

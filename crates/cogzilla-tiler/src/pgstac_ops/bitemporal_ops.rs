@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_kernel::point_expr::Program;
-use cogzilla_io::{CogStore, OpenedCog};
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
@@ -13,6 +13,7 @@ use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
 use crate::bbox::render_crs_bbox_with_ortho;
+use crate::block_store::CogBlockStore;
 use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
@@ -56,8 +57,8 @@ fn split_expr_parts(expr: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Composite each temporal window over `bbox` in `dst_crs` and evaluate `expr_raw` across epochs.
-pub async fn composite_windows_raster(
-    tiler: &TilerContext<CogStore>,
+pub async fn composite_windows_raster<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
     p: &TemporalRasterParams<'_>,
     apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
@@ -90,7 +91,7 @@ pub async fn composite_windows_raster(
             }
             let mut cogs = Vec::with_capacity(hrefs.len());
             for h in hrefs {
-                cogs.push(tiler.store.open_uri(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
+                cogs.push(tiler.open_cog(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata.map(f64::from)))?);
             }
             let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(p.dst_epsg)
                 || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
@@ -237,8 +238,8 @@ pub async fn composite_windows_raster(
 
 /// Composite each temporal window at `(lon, lat)` and evaluate `expr_raw` across epochs.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub async fn composite_windows_point(
-    tiler: &TilerContext<CogStore>,
+pub async fn composite_windows_point<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
     assets: &[AssetSpec],
     asset_names: &[String],
@@ -272,7 +273,7 @@ pub async fn composite_windows_point(
             let mut scene_vals = Vec::new();
             let mut missed = false;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let cog = match tiler.store.open_uri(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from))) {
+                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata.map(f64::from))) {
                     Ok(c) => c,
                     Err(_) => {
                         missed = true;
@@ -449,8 +450,8 @@ pub fn compute_temporal_feature_stats(
 
 /// Resolve output dimensions for a temporal bbox/feature composite from the first COG's resolution
 /// (falling back to `fallback_dims` when no COG can be opened).
-pub async fn resolve_temporal_part_dims(
-    tiler: &TilerContext<CogStore>,
+pub async fn resolve_temporal_part_dims<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
     first_cog: Option<&str>,
     size: super::warp_math::PartSize,
     out_bbox: [f64; 4],
@@ -458,7 +459,7 @@ pub async fn resolve_temporal_part_dims(
     fallback_dims: impl FnOnce() -> (u32, u32),
 ) -> (u32, u32) {
     if let Some(u) = first_cog
-        && let Ok(cog) = tiler.store.open_uri(u).await
+        && let Ok(cog) = tiler.open_cog(u).await
     {
         let crs = tiler.get_or_build_crs(&cog).unwrap_or(CrsModel::Geographic);
         let res = super::warp_math::warped_resolution_crs(&crs, &cog, dst_crs).unwrap_or(1.0);
