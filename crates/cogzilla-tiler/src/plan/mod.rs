@@ -362,6 +362,38 @@ pub enum RenderStyle {
 }
 
 impl RenderStyle {
+    /// The colour a `Terrarium` or `TerrainRgb` style gives a pixel with no elevation when a
+    /// `nodata_height` was asked for (that height, opaque); `None` when the pixel stays masked.
+    pub fn terrain_nodata_fill(&self) -> Option<[u8; 4]> {
+        match self {
+            Self::Terrain { algorithm, .. } => {
+                Some(cogzilla_kernel::terrain_missing_rgba(*algorithm)).filter(|fill| fill[3] == 255)
+            }
+            _ => None,
+        }
+    }
+
+    /// Drop a terrain encoding's `nodata_height`, for one scene of a mosaic: where the scene
+    /// has no elevation the pixel then stays clear, and the next scene can fill it. The
+    /// mosaic writes the height into what no scene filled, which is where TiTiler applies it
+    /// (to the merged picture).
+    pub(crate) fn drop_terrain_nodata_height(&mut self) {
+        if let Self::Terrain { algorithm, .. } = self {
+            *algorithm = algorithm.without_nodata_height();
+        }
+    }
+
+    /// This style as one scene of a mosaic is drawn in it ([`Self::drop_terrain_nodata_height`]).
+    pub(crate) fn for_mosaic_scene(&self) -> std::borrow::Cow<'_, Self> {
+        if self.terrain_nodata_fill().is_some() {
+            let mut scene = self.clone();
+            scene.drop_terrain_nodata_height();
+            std::borrow::Cow::Owned(scene)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
+
     /// Fold GDAL `scale`/`offset` into rescale bounds for `SingleBand`/`Rgb` styles (zero per-pixel cost).
     pub(crate) fn fold_unscale(&mut self, mut scale_offset_for_band: impl FnMut(u16) -> (f32, f32)) {
         let mut adj = |b1: u16, mn: f32, mx: f32| -> (f32, f32) {

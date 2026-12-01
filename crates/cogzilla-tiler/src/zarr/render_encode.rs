@@ -574,6 +574,11 @@ pub fn encode_zarr_plane_with_halo_typed(
                 rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
             }
         }
+        // A `nodata_height` is written as data where there was no sample.
+        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
+        if fill[3] == 255 {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
+        }
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }

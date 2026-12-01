@@ -1,0 +1,136 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "xml_document(&format!(\"/cog/WebMercatorQuad/WMTSCapabilities.xml?url={url}&tile_scale=1\")).await"
+---
+<?xml version="1.0" encoding="UTF-8"?>
+<Capabilities xmlns="http://HOST/wmts/1.0"
+    xmlns:ows="http://HOST/ows/1.1"
+    xmlns:xlink="http://HOST/1999/xlink"
+    xmlns:xsi="http://HOST/2001/XMLSchema-instance"
+    xmlns:gml="http://HOST/gml"
+    xsi:schemaLocation="http://HOST/wmts/1.0 http://HOST/wmts/1.0/wmtsGetCapabilities_response.xsd"
+    version="1.0.0">
+    <ows:ServiceIdentification>
+        <ows:Title>Cloud Optimized GeoTIFF</ows:Title>
+        <ows:ServiceType>OGC WMTS</ows:ServiceType>
+        <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
+    </ows:ServiceIdentification>
+    <ows:OperationsMetadata>
+        <ows:Operation name="GetCapabilities">
+            <ows:DCP>
+                <ows:HTTP>
+                    <ows:Get xlink:href="http://HOST/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1">
+                        <ows:Constraint name="GetEncoding">
+                            <ows:AllowedValues>
+                                <ows:Value>RESTful</ows:Value>
+                            </ows:AllowedValues>
+                        </ows:Constraint>
+                    </ows:Get>
+                </ows:HTTP>
+            </ows:DCP>
+        </ows:Operation>
+        <ows:Operation name="GetTile">
+            <ows:DCP>
+                <ows:HTTP>
+                    <ows:Get xlink:href="http://HOST/cog/tiles/WebMercatorQuad">
+                        <ows:Constraint name="GetEncoding">
+                            <ows:AllowedValues>
+                                <ows:Value>RESTful</ows:Value>
+                            </ows:AllowedValues>
+                        </ows:Constraint>
+                    </ows:Get>
+                </ows:HTTP>
+            </ows:DCP>
+        </ows:Operation>
+    </ows:OperationsMetadata>
+    <Contents>
+        <Layer>
+            <ows:Title>Cloud Optimized GeoTIFF</ows:Title>
+            <ows:Identifier>cogeo</ows:Identifier>
+            <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
+                <ows:LowerCorner>-123 37.49487858</ows:LowerCorner>
+                <ows:UpperCorner>-122.2997482 38.05069716</ows:UpperCorner>
+            </ows:WGS84BoundingBox>
+            <Style isDefault="true">
+                <ows:Identifier>default</ows:Identifier>
+            </Style>
+            <Format>image/png</Format>
+            <TileMatrixSetLink>
+                <TileMatrixSet>WebMercatorQuad</TileMatrixSet>
+                <TileMatrixSetLimits>
+                    <TileMatrixLimits>
+                        <TileMatrix>9</TileMatrix>
+                        <MinTileRow>197</MinTileRow>
+                        <MaxTileRow>198</MaxTileRow>
+                        <MinTileCol>81</MinTileCol>
+                        <MaxTileCol>82</MaxTileCol>
+                    </TileMatrixLimits>
+                    <TileMatrixLimits>
+                        <TileMatrix>10</TileMatrix>
+                        <MinTileRow>394</MinTileRow>
+                        <MaxTileRow>396</MaxTileRow>
+                        <MinTileCol>162</MinTileCol>
+                        <MaxTileCol>164</MaxTileCol>
+                    </TileMatrixLimits>
+                    <TileMatrixLimits>
+                        <TileMatrix>11</TileMatrix>
+                        <MinTileRow>789</MinTileRow>
+                        <MaxTileRow>793</MaxTileRow>
+                        <MinTileCol>324</MinTileCol>
+                        <MaxTileCol>328</MaxTileCol>
+                    </TileMatrixLimits>
+                    <TileMatrixLimits>
+                        <TileMatrix>12</TileMatrix>
+                        <MinTileRow>1579</MinTileRow>
+                        <MaxTileRow>1587</MaxTileRow>
+                        <MinTileCol>648</MinTileCol>
+                        <MaxTileCol>656</MaxTileCol>
+                    </TileMatrixLimits>
+                </TileMatrixSetLimits>
+            </TileMatrixSetLink>
+            <ResourceURL format="image/png" resourceType="tile" template="http://HOST/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/synth_sat_utm10n_rgb.tif"/>
+        </Layer>
+        <TileMatrixSet>
+            <ows:Title>WebMercatorQuad</ows:Title>
+            <ows:Identifier>WebMercatorQuad</ows:Identifier>
+            <ows:SupportedCRS>http://HOST/def/crs/EPSG/0/3857</ows:SupportedCRS>
+            <TileMatrix>
+                <ows:Identifier>9</ows:Identifier>
+                <ScaleDenominator>1091957.547</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
+                <TileWidth>256</TileWidth>
+                <TileHeight>256</TileHeight>
+                <MatrixWidth>512</MatrixWidth>
+                <MatrixHeight>512</MatrixHeight>
+            </TileMatrix>
+            <TileMatrix>
+                <ows:Identifier>10</ows:Identifier>
+                <ScaleDenominator>545978.7735</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
+                <TileWidth>256</TileWidth>
+                <TileHeight>256</TileHeight>
+                <MatrixWidth>1024</MatrixWidth>
+                <MatrixHeight>1024</MatrixHeight>
+            </TileMatrix>
+            <TileMatrix>
+                <ows:Identifier>11</ows:Identifier>
+                <ScaleDenominator>272989.3867</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
+                <TileWidth>256</TileWidth>
+                <TileHeight>256</TileHeight>
+                <MatrixWidth>2048</MatrixWidth>
+                <MatrixHeight>2048</MatrixHeight>
+            </TileMatrix>
+            <TileMatrix>
+                <ows:Identifier>12</ows:Identifier>
+                <ScaleDenominator>136494.6934</ScaleDenominator>
+                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
+                <TileWidth>256</TileWidth>
+                <TileHeight>256</TileHeight>
+                <MatrixWidth>4096</MatrixWidth>
+                <MatrixHeight>4096</MatrixHeight>
+            </TileMatrix>
+        </TileMatrixSet>
+    </Contents>
+    <ServiceMetadataURL xlink:href="http://HOST/cog/WebMercatorQuad/WMTSCapabilities.xml?url=FIXTURES/synth_sat_utm10n_rgb.tif&amp;tile_scale=1"/>
+</Capabilities>

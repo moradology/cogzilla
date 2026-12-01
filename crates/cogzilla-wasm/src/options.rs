@@ -56,6 +56,8 @@ pub struct RenderOptions {
     pub contour_thickness: Option<u32>,
     pub contour_minz: Option<f32>,
     pub contour_maxz: Option<f32>,
+    /// Elevation `terrarium` / `terrainrgb` write where the DEM has no sample.
+    pub nodata_height: Option<f32>,
     /// SAR speckle parameters.
     pub window: Option<u8>,
     pub looks: Option<f32>,
@@ -214,6 +216,9 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     }
     if let Some(v) = opts.contour_maxz {
         p.contour_maxz = v;
+    }
+    if let Some(v) = opts.nodata_height.filter(|h| h.is_finite()) {
+        p.nodata_height = Some(v);
     }
     if let Some([lo, hi]) = opts.rescale {
         p.minz_opt = Some(lo);

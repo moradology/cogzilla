@@ -56,6 +56,7 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
             contour_thickness: pq.contour_thickness,
             contour_minz: pq.contour_minz,
             contour_maxz: pq.contour_maxz,
+            nodata_height: pq.nodata_height,
         },
         speckle_window: pq.speckle_window,
         speckle_looks: pq.speckle_looks,

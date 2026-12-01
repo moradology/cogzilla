@@ -214,9 +214,15 @@ pub enum DemAlgorithm {
         maxz: f32,
     },
     /// Mapzen / AWS Terrarium: `elev = (R * 256 + G + B / 256) - 32768` (~3.9 mm precision).
-    Terrarium,
+    ///
+    /// `nodata_height` is the elevation written where the DEM has no sample; see
+    /// [`DemAlgorithm::nodata_height`].
+    Terrarium { nodata_height: Option<f32> },
     /// Mapbox Terrain-RGB: `elev = -10000 + ((R * 65536 + G * 256 + B) * 0.1)` (0.1 m precision).
-    TerrainRgb,
+    ///
+    /// `nodata_height` is the elevation written where the DEM has no sample; see
+    /// [`DemAlgorithm::nodata_height`].
+    TerrainRgb { nodata_height: Option<f32> },
 }
 
 impl DemAlgorithm {
@@ -228,8 +234,8 @@ impl DemAlgorithm {
             Self::Hillshade { .. } => Some(0),
             Self::Slope { .. } => Some(1),
             Self::Aspect => Some(2),
-            Self::Terrarium => Some(3),
-            Self::TerrainRgb => Some(4),
+            Self::Terrarium { .. } => Some(3),
+            Self::TerrainRgb { .. } => Some(4),
             Self::MultidirectionalHillshade { .. } => Some(5),
             Self::ShadedRelief { .. } => Some(6),
             Self::Curvature { .. } => Some(7),
@@ -288,7 +294,7 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn halo_pixels(self) -> u32 {
         match self {
-            Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } => 0,
+            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. } => 0,
             Self::Tpi { radius, .. } => radius as u32,
             Self::Svf { radius, .. }
             | Self::Openness { radius, .. }
@@ -331,7 +337,7 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn output_channels(self) -> usize {
         match self {
-            Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } | Self::ShadedRelief { .. } => 3,
+            Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. } | Self::ShadedRelief { .. } => 3,
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
             | Self::Slope { .. }
@@ -411,7 +417,35 @@ impl DemAlgorithm {
     /// through the `dem_terrain_rgb` entry point rather than the 3x3 stencil derivative path.
     #[inline(always)]
     pub const fn is_terrain_rgb_encoding(self) -> bool {
-        matches!(self, Self::Terrarium | Self::TerrainRgb)
+        matches!(self, Self::Terrarium { .. } | Self::TerrainRgb { .. })
+    }
+
+    /// The elevation, in metres, that a terrain encoding (`Terrarium`, `TerrainRgb`) was asked
+    /// to write where the DEM has no sample: outside the raster, or on a nodata pixel.
+    ///
+    /// This is TiTiler's `nodata_height`. `Some(h)` writes `h` there and marks the pixel as
+    /// data. A `raster-dem` layer needs this: a map renderer decodes the colour and takes no
+    /// account of the mask, so a masked pixel reads as the encoding's floor of -32,768 m or
+    /// -10,000 m.
+    ///
+    /// `None` (the default) leaves the pixel masked.
+    #[inline(always)]
+    pub const fn nodata_height(self) -> Option<f32> {
+        match self {
+            Self::Terrarium { nodata_height } | Self::TerrainRgb { nodata_height } => nodata_height,
+            _ => None,
+        }
+    }
+
+    /// This algorithm with no [`Self::nodata_height`]: where there is no sample the pixel stays
+    /// masked. One scene of a mosaic is drawn this way, so that the next scene can fill it.
+    #[inline(always)]
+    pub const fn without_nodata_height(self) -> Self {
+        match self {
+            Self::Terrarium { .. } => Self::Terrarium { nodata_height: None },
+            Self::TerrainRgb { .. } => Self::TerrainRgb { nodata_height: None },
+            other => other,
+        }
     }
 
     /// True for `Contours` elevation band rendering.
@@ -424,6 +458,6 @@ impl DemAlgorithm {
     /// evaluated via `dem_terrain_rgb` / `dem_terrain_rgb_f32` without a 3x3 stencil halo.
     #[inline(always)]
     pub const fn is_pointwise_terrain(self) -> bool {
-        matches!(self, Self::Terrarium | Self::TerrainRgb | Self::Contours { .. })
+        matches!(self, Self::Terrarium { .. } | Self::TerrainRgb { .. } | Self::Contours { .. })
     }
 }

@@ -277,6 +277,11 @@ pub fn render_pmtiles_general_terrain(
                 rgba[i * 4 + 3] = 255;
             }
         }
+        // A `nodata_height` is written as data where there was no sample.
+        let fill = cogzilla_kernel::terrain_missing_rgba(alg);
+        if fill[3] == 255 {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
+        }
     } else {
         let (rmin, rmax) = default_rescale;
         let denom = cogzilla_kernel::safe_rescale_denom(rmin, rmax);

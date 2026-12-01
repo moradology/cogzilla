@@ -1,0 +1,26 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: json_document(&uri).await
+---
+{
+  "bounds": [
+    -123.0,
+    37.5,
+    -122.3,
+    38.0
+  ],
+  "center": [
+    -122.65,
+    37.75,
+    10
+  ],
+  "maxzoom": 14,
+  "minzoom": 10,
+  "raster_layers": {},
+  "scheme": "xyz",
+  "tilejson": "3.0.0",
+  "tiles": [
+    "http://HOST/mosaicjson/tiles/WebMercatorQuad/{z}/{x}/{y}?url=FIXTURES/satellite_mosaic.json"
+  ],
+  "version": "1.0.0"
+}

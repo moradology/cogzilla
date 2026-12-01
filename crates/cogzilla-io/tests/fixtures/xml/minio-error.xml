@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message><BucketName>issue-1032-missing</BucketName><Resource>/issue-1032-missing</Resource><RequestId>18ECF3E7A31D3E98</RequestId><HostId>3745d87fd331866efed060961f3f45f0799f5c21448d267d1cbc3ccd244dabe3</HostId></Error>

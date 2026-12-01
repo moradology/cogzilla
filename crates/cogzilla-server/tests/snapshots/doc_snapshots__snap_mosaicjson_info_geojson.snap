@@ -1,0 +1,61 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document(&format!(\"/mosaicjson/info.geojson?url={url}\")).await"
+---
+{
+  "bbox": [
+    -123.0,
+    37.0,
+    -122.0,
+    38.0
+  ],
+  "geometry": {
+    "coordinates": [
+      [
+        [
+          -123.0,
+          37.0
+        ],
+        [
+          -122.0,
+          37.0
+        ],
+        [
+          -122.0,
+          38.0
+        ],
+        [
+          -123.0,
+          38.0
+        ],
+        [
+          -123.0,
+          37.0
+        ]
+      ]
+    ],
+    "type": "Polygon"
+  },
+  "properties": {
+    "bounds": [
+      -123.0,
+      37.0,
+      -122.0,
+      38.0
+    ],
+    "crs": "http://HOST/def/crs/EPSG/0/4326",
+    "maxzoom": 16,
+    "minzoom": 10,
+    "mosaic_maxzoom": 16,
+    "mosaic_minzoom": 10,
+    "mosaic_tilematrixset": "WebMercatorQuad",
+    "mosaicjson": "0.0.3",
+    "name": "mosaic",
+    "quadkey_zoom": 12,
+    "quadkeys": [
+      "023010203333"
+    ],
+    "tiles_count": 1
+  },
+  "type": "Feature"
+}

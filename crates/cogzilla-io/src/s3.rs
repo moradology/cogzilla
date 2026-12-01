@@ -624,42 +624,25 @@ pub async fn fetch_web_identity_credentials_from(
             format!("STS returned HTTP {}", resp.status().as_u16()),
         ));
     }
-    let xml = resp
-        .text()
+    let body = crate::read_response_capped(resp, crate::xml::RESPONSE_CAP)
         .await
-        .map_err(|e| CredentialError::new("aws-sts", "body", format_reqwest_error(e)))?;
-    parse_sts_xml_credentials(&xml).ok_or_else(|| {
-        CredentialError::new(
-            "aws-sts",
-            "parse",
-            "malformed STS XML response (missing AccessKeyId or SecretAccessKey)",
-        )
-    })
+        .map_err(|e| CredentialError::new("aws-sts", "body", e.to_string()))?;
+    std::str::from_utf8(&body)
+        .ok()
+        .and_then(parse_sts_xml_credentials)
+        .ok_or_else(|| CredentialError::new("aws-sts", "parse", "invalid STS credentials XML"))
 }
 
-/// Minimal dependency-free XML parser for AWS STS `AssumeRoleWithWebIdentityResponse`
-/// (`<AccessKeyId>`, `<SecretAccessKey>`, `<SessionToken>`, `<Expiration>`).
+/// Parse the credentials in an AWS STS `AssumeRoleWithWebIdentityResponse`.
 pub fn parse_sts_xml_credentials(xml: &str) -> Option<AwsCredentials> {
-    fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-        let open = format!("<{tag}>");
-        let close = format!("</{tag}>");
-        let start = xml.find(&open)? + open.len();
-        let end = start + xml[start..].find(&close)?;
-        let raw = xml[start..end].trim();
-        let decoded = raw
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&");
-        Some(decoded)
-    }
-
-    let access_key = extract_tag(xml, "AccessKeyId").filter(|s| !s.is_empty())?;
-    let secret_key = extract_tag(xml, "SecretAccessKey").filter(|s| !s.is_empty())?;
-    let session_token = extract_tag(xml, "SessionToken").filter(|s| !s.is_empty());
-    let ttl_secs = extract_tag(xml, "Expiration")
-        .and_then(|s| parse_iso8601_utc_epoch(&s))
+    let fields = crate::xml::sts_fields(xml)?;
+    let access_key = fields.access_key.filter(|s| !s.is_empty())?;
+    let secret_key = fields.secret_key.filter(|s| !s.is_empty())?;
+    let session_token = fields.session_token.filter(|s| !s.is_empty());
+    let ttl_secs = fields
+        .expiration
+        .as_deref()
+        .and_then(parse_iso8601_utc_epoch)
         .and_then(|exp_epoch| {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1152,28 +1135,6 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     .await
 }
 
-pub(crate) fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(s) = rest.find(&open) {
-        let after = &rest[s + open.len()..];
-        let Some(e) = after.find(&close) else {
-            break;
-        };
-        let raw = after[..e]
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&");
-        out.push(raw);
-        rest = &after[e + close.len()..];
-    }
-    out
-}
-
 /// List object keys matching `prefix` on S3 (`ListObjectsV2`, bounded by `max_keys`).
 #[allow(clippy::too_many_arguments)]
 pub async fn list_s3_prefix(
@@ -1193,7 +1154,7 @@ pub async fn list_s3_prefix(
         .unwrap_or_else(|| cfg.region.clone());
     let capped = max_keys.clamp(1, 1000);
     let canonical_query = format!(
-        "list-type=2&max-keys={capped}&prefix={}",
+        "encoding-type=url&list-type=2&max-keys={capped}&prefix={}",
         percent_encode_component(prefix)
     );
 
@@ -1304,16 +1265,11 @@ pub async fn list_s3_prefix(
                 cred_err,
             ));
         }
-        let body = crate::read_response_capped(resp, 4 * 1024 * 1024).await?;
+        let body = crate::read_response_capped(resp, crate::xml::RESPONSE_CAP).await?;
         if let Some(p) = permit {
             p.on_success();
         }
-        let xml = String::from_utf8_lossy(&body);
-        let mut keys = extract_xml_tag_values(&xml, "Key");
-        keys.sort();
-        keys.dedup();
-        keys.truncate(capped);
-        return Ok(keys);
+        return crate::xml::bucket_listing_keys(&body, capped);
     }
     unreachable!()
 }

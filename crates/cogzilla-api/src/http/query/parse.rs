@@ -84,6 +84,7 @@ fn new_parsed_query() -> ParsedQuery {
         threshold: cogzilla_tiler::algorithms::DEFAULT_BITONAL_THRESHOLD as f32,
         contour_increment: dem.contour_increment, contour_thickness: dem.contour_thickness,
         contour_minz: dem.contour_minz, contour_maxz: dem.contour_maxz, minz_opt: dem.minz_opt,
+        nodata_height: dem.nodata_height,
         maxz_opt: dem.maxz_opt, speckle_window: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_WINDOW,
         speckle_looks: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_LOOKS as f32,
         speckle_to_db: cogzilla_tiler::algorithms::DEFAULT_SPECKLE_TO_DB,
@@ -169,6 +170,9 @@ fn apply_algorithm_params_obj(
     if let Some(cs) = algorithm_params::boolean(&obj, "cast_shadows") { pq.cast_shadows = cs; }
     if let Some(amb) = number("ambient_svf").filter(|a| (0.0..=1.0).contains(a)) { pq.ambient_svf = amb as f32; }
     if let Some(sr) = int_in("shadow_radius", 8.0, 64.0) { pq.shadow_radius = sr as u8; }
+    if let Some(h) = number("nodata_height").filter(|h| (-99_999.0..=99_999.0).contains(h)) {
+        pq.nodata_height = Some(h as f32);
+    }
     pq.algorithm_params = Some(obj);
 }
 

@@ -1,0 +1,13 @@
+---
+source: crates/cogzilla-server/tests/doc_snapshots.rs
+expression: "json_document_with_engine(&engine, \"/mosaic/demo/bounds\").await"
+---
+{
+  "bounds": [
+    -122.5,
+    37.5,
+    -122.0,
+    38.0
+  ],
+  "scenes": 2
+}

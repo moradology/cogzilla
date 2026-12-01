@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>fixture</Name><KeyCount>4</KeyCount><IsTruncated>false</IsTruncated>
+  <Contents><Key>tree/a&amp;b.tif</Key></Contents>
+  <Contents><Key>tree/café.tif</Key></Contents>
+  <Contents><Key>tree/snow-&#x96ea;-&#65;.tif</Key></Contents>
+  <Contents><Key>tree/literal%20.tif</Key></Contents>
+</ListBucketResult>

@@ -160,6 +160,23 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
     }
 }
 
+/// Write a terrain encoding's `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) into the
+/// pixels of a three-plane float canvas that no scene filled. Does nothing for any other style.
+fn fill_unfilled_planes<T: From<u8> + Copy>(canvas: &mut [T], filled_mask: &[bool], style: &RenderStyle) {
+    let Some([r, g, b, _]) = style.terrain_nodata_fill() else { return };
+    let n = filled_mask.len();
+    if canvas.len() != 3 * n {
+        return;
+    }
+    for (plane, value) in canvas.chunks_exact_mut(n).zip([r, g, b]) {
+        for (px, &filled) in plane.iter_mut().zip(filled_mask) {
+            if !filled {
+                *px = T::from(value);
+            }
+        }
+    }
+}
+
 /// Composite one RGBA scene onto `canvas` using `Selection::First` semantics: the first
 /// scene with `alpha > 0` claims the pixel (incrementing `filled`), while `opaque` counts
 /// fully opaque (`alpha == 255`) pixels.
@@ -560,6 +577,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut last_err: Option<TilerError> = None;
         let mut failed_assets: Vec<String> = Vec::new();
         let mut scene_i = 0usize;
+        let scene_style = scene_req.style.for_mosaic_scene();
+        let scene_req = TileDispatch { style: &scene_style, ..scene_req };
         let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, unscale, ahead);
 
         while filled < total_pixels {
@@ -638,7 +657,13 @@ impl<S: CogBlockStore> TilerContext<S> {
                     &crate::ortho::OrthoOptions::default(),
                 )
                 .await?;
-            return Ok((bytes, Vec::new(), path));
+            // A tile the scene does not reach comes back as the shared empty tile. With a
+            // terrain `nodata_height` that goes on to the general path, which fills it.
+            let unfilled = req.style.terrain_nodata_fill().is_some()
+                && bytes.as_ptr() == empty_tile_bytes(req.tile_size, req.format, f32_bands).as_ptr();
+            if !unfilled {
+                return Ok((bytes, Vec::new(), path));
+            }
         }
 
         // Exact f64 mosaic path (`RawF64` / `NpyF64`).
@@ -686,6 +711,9 @@ impl<S: CogBlockStore> TilerContext<S> {
                 && let Some(err) = outcome.last_err
             {
                 return Err(err);
+            }
+            if outcome.opened_any {
+                fill_unfilled_planes(&mut canvas, &filled_mask, req.style);
             }
             if req.format == OutputFormat::NpyF64 {
                 let ts = req.tile_size as usize;
@@ -744,7 +772,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                 )
                 .await?;
 
-            if outcome.filled == 0 {
+            let nodata_fill = req.style.terrain_nodata_fill().filter(|_| outcome.opened_any);
+            if nodata_fill.is_some() {
+                fill_unfilled_planes(&mut canvas, &filled_mask, req.style);
+            } else if outcome.filled == 0 {
                 if !outcome.opened_any
                     && let Some(err) = outcome.last_err
                 {
@@ -796,7 +827,10 @@ impl<S: CogBlockStore> TilerContext<S> {
             )
             .await?;
 
-        if outcome.filled == 0 {
+        // A terrain encoding's `nodata_height` goes into the pixels no scene reached, which is
+        // all of them when the scenes that opened have no elevation here.
+        let nodata_fill = req.style.terrain_nodata_fill().filter(|_| outcome.opened_any);
+        if outcome.filled == 0 && nodata_fill.is_none() {
             if !outcome.opened_any
                 && let Some(err) = outcome.last_err
             {
@@ -816,7 +850,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         {
             cogzilla_kernel::encode_grey_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         } else {
-            encode_rgba_tile(&canvas, req.tile_size, opaque, req.format)
+            let fill = nodata_fill.filter(|_| !opaque);
+            if let Some(fill) = fill {
+                crate::encode::fill_clear_pixels(&mut canvas, fill);
+            }
+            encode_rgba_tile(&canvas, req.tile_size, opaque || fill.is_some(), req.format)
         };
         Ok((bytes, outcome.failed_assets, RenderPath::FusedCpu))
     }

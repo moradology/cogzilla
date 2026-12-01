@@ -704,6 +704,10 @@ fn normalize_timestamp(text: &str) -> String {
     if !matches!(text.as_bytes().get(10), Some(b'T' | b' ')) {
         return text.to_string();
     }
+    // The library keeps a leap second as written; normalizing would roll it into the next minute.
+    if text.as_bytes().get(16..19) == Some(b":60") {
+        return text.to_string();
+    }
     normalize_rfc3339_timestamp(text).unwrap_or_else(|| text.to_string())
 }
 

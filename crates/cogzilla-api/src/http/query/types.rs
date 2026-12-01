@@ -123,6 +123,9 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) contour_thickness: u32,
     pub(in crate::http) contour_minz: f32,
     pub(in crate::http) contour_maxz: f32,
+    /// `nodata_height` of `algorithm_params`: the elevation `terrarium` / `terrainrgb` write
+    /// where the DEM has no sample.
+    pub(in crate::http) nodata_height: Option<f32>,
     pub(in crate::http) minz_opt: Option<f32>,
     pub(in crate::http) maxz_opt: Option<f32>,
     pub(in crate::http) speckle_window: u8,

@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Error><Code>InvalidArgument</Code><Message>Provided max-keys not an integer or within integer range</Message><ArgumentName>max-keys</ArgumentName><ArgumentValue>bad</ArgumentValue><RequestId>JJ5AJ2BVM24DQ5ZB</RequestId><HostId>eYqZ+HisCySwoOZFydW29c2IduBNNjZRM2dHxyNh4gk6phE2MzVxQaio8amVctPwKbMpZNUklkw=</HostId></Error>
