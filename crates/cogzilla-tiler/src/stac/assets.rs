@@ -175,6 +175,40 @@ impl<S: ByteStore> ResolvedAssets<S> {
     }
 }
 
+async fn load_rpb_sidecar_cached<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    rpb_href: &str,
+) -> Option<Arc<cogzilla_tiff::RpcCoeffs>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some((hit, validator)) = ctx.catalog_caches.rpb_cache.get_with_validator(rpb_href) {
+        if validator.is_some_and(|v| v.is_fresh(rpb_href)) {
+            return Some(hit);
+        }
+        ctx.catalog_caches.rpb_cache.remove(rpb_href);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(hit) = ctx.catalog_caches.rpb_cache.get(rpb_href) {
+        return Some(hit);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let pre_stamp = crate::context::local_file_stamp(rpb_href);
+    let bytes = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await.ok()?;
+    let rpc = cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))?;
+    let rpc = Arc::new(rpc);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let validator = crate::context::CacheValidator::from_pre_stamp(pre_stamp);
+        ctx.catalog_caches
+            .rpb_cache
+            .insert_with_validator(rpb_href.to_string(), Arc::clone(&rpc), validator);
+    }
+    #[cfg(target_arch = "wasm32")]
+    ctx.catalog_caches
+        .rpb_cache
+        .insert(rpb_href.to_string(), Arc::clone(&rpc));
+    Some(rpc)
+}
+
 async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cog: Arc<OpenedCog>,
@@ -188,11 +222,9 @@ async fn apply_cog_nodata_and_rpc<S: CogBlockStore>(
         if let Some(rpc) = meta_rpc.or(item_rpc) {
             cog = ctx.store.with_rpc(&cog, rpc);
         } else if let Some(rpb_href) = sidecar_href
-            && let Ok(bytes) = ctx.store.get_bytes_capped(rpb_href, 256 * 1024).await
-            && let Some(rpc) =
-                cogzilla_tiff::rpc::parse_rpc_rpb(&String::from_utf8_lossy(&bytes))
+            && let Some(rpc) = load_rpb_sidecar_cached(ctx, rpb_href).await
         {
-            cog = ctx.store.with_rpc(&cog, rpc);
+            cog = ctx.store.with_rpc(&cog, (*rpc).clone());
         }
     }
     ctx.store.with_nodata(&cog, nodata.map(f64::from))
@@ -543,4 +575,113 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
         }
     }
     Ok((expanded_assets, Some(slot_bands), rewritten_expr, slot_descriptions))
+}
+
+#[cfg(test)]
+mod rpb_cache_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bytes::Bytes;
+    use cogzilla_io::{ByteStore, IoError, MemoryByteStore, RangeResponse};
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct CountingStore {
+        inner: MemoryByteStore,
+        get_bytes_calls: Arc<AtomicUsize>,
+    }
+
+    impl ByteStore for CountingStore {
+        async fn get_range(
+            &self,
+            uri: &str,
+            offset: u64,
+            length: u64,
+        ) -> Result<RangeResponse, IoError> {
+            self.inner.get_range(uri, offset, length).await
+        }
+
+        async fn get_suffix(
+            &self,
+            uri: &str,
+            suffix_len: u64,
+        ) -> Result<Option<RangeResponse>, IoError> {
+            self.inner.get_suffix(uri, suffix_len).await
+        }
+
+        async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+            self.inner.get_size(uri).await
+        }
+
+        async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<Bytes, IoError> {
+            self.get_bytes_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_bytes_capped(uri, max_bytes).await
+        }
+    }
+
+    impl CogBlockStore for CountingStore {}
+
+    const SAMPLE_RPB: &str = r#"
+satId = "WV02";
+SpecId = "RPC00B";
+BEGIN_GROUP = IMAGE
+    errBias = 1.2;
+    errRand = 0.4;
+    lineOffset = 500.0;
+    sampOffset = 500.0;
+    latOffset = 37.75;
+    longOffset = -122.25;
+    heightOffset = 100.0;
+    lineScale = 500.0;
+    sampScale = 500.0;
+    latScale = 0.05;
+    longScale = 0.05;
+    heightScale = 500.0;
+    lineNumCoef = (0, 0, -1, 0.02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    lineDenCoef = (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    sampNumCoef = (0, 1, 0, 0.05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    sampDenCoef = (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+END_GROUP = IMAGE
+END;
+"#;
+
+    #[tokio::test]
+    async fn rpb_sidecar_cache_avoids_repeat_fetches_and_clears_cleanly() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = MemoryByteStore::new();
+        let href = "mem://scene/item.RPB";
+        inner.insert(href, SAMPLE_RPB.as_bytes());
+        let store = CountingStore {
+            inner,
+            get_bytes_calls: Arc::clone(&calls),
+        };
+        let ctx = TilerContext::new(store, 1024 * 1024);
+
+        let first = load_rpb_sidecar_cached(&ctx, href)
+            .await
+            .expect("valid RPB sidecar");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(ctx.catalog_caches.rpb_cache.len(), 1);
+
+        // Repeat requests hit rpb_cache with zero additional store fetches.
+        for _ in 0..5 {
+            let hit = load_rpb_sidecar_cached(&ctx, href)
+                .await
+                .expect("cached RPB sidecar");
+            assert!(Arc::ptr_eq(&first, &hit));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Clearing catalog_caches evicts the cached RPB and forces a fresh fetch.
+        ctx.catalog_caches.clear();
+        assert!(ctx.catalog_caches.rpb_cache.is_empty());
+
+        let reloaded = load_rpb_sidecar_cached(&ctx, href)
+            .await
+            .expect("reloaded RPB sidecar");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(*first, *reloaded);
+    }
 }
