@@ -512,9 +512,21 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
                     ChunkLocation::StoreKey(k) => self.inner.get(&k).await,
                     ChunkLocation::WholeObject { uri } => {
                         self.inner.check_external_uri(&uri)?;
-                        self.inner
+                        match self
+                            .inner
                             .get_external_object(&uri, MAX_DECODED_CHUNK_BYTES)
                             .await
+                        {
+                            Ok(Some(raw)) => Ok(Some(raw)),
+                            Ok(None) => Err(cogzilla_zarr::virtual_store::virtual_target_error(
+                                trimmed, &uri, None,
+                            )),
+                            Err(err) => Err(cogzilla_zarr::virtual_store::virtual_target_error(
+                                trimmed,
+                                &uri,
+                                Some(err),
+                            )),
+                        }
                     }
                     ChunkLocation::ByteRange {
                         uri,
@@ -522,11 +534,26 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
                         length,
                     } => {
                         self.inner.check_external_uri(&uri)?;
-                        let mut res = self
+                        let mut res = match self
                             .inner
                             .get_external_ranges(&uri, &[(offset, length)])
-                            .await?;
-                        Ok(res.pop().flatten())
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                return Err(cogzilla_zarr::virtual_store::virtual_target_error(
+                                    trimmed,
+                                    &uri,
+                                    Some(err),
+                                ));
+                            }
+                        };
+                        match res.pop().flatten() {
+                            Some(raw) => Ok(Some(raw)),
+                            None => Err(cogzilla_zarr::virtual_store::virtual_target_error(
+                                trimmed, &uri, None,
+                            )),
+                        }
                     }
                 };
             }

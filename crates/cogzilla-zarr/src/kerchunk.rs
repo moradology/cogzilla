@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::codecs::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrStore};
-use crate::virtual_store::{ChunkLocation, VirtualChunkResolver};
+use crate::virtual_store::{ChunkLocation, VirtualChunkResolver, virtual_target_error};
 use crate::{ZarrError, ZarrVersion};
 
 /// Default upper bound (128 MiB) when loading a Kerchunk v1 JSON manifest.
@@ -272,9 +272,15 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
                 ChunkLocation::StoreKey(k) => self.inner.get(k).await,
                 ChunkLocation::WholeObject { uri } => {
                     self.inner.check_external_uri(uri)?;
-                    self.inner
+                    match self
+                        .inner
                         .get_external_object(uri, MAX_DECODED_CHUNK_BYTES)
                         .await
+                    {
+                        Ok(Some(raw)) => Ok(Some(raw)),
+                        Ok(None) => Err(virtual_target_error(trimmed, uri, None)),
+                        Err(err) => Err(virtual_target_error(trimmed, uri, Some(err))),
+                    }
                 }
                 ChunkLocation::ByteRange {
                     uri,
@@ -289,11 +295,18 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
                             cap: MAX_DECODED_CHUNK_BYTES,
                         });
                     }
-                    let mut res = self
+                    let mut res = match self
                         .inner
                         .get_external_ranges(uri, &[(*offset, *length)])
-                        .await?;
-                    Ok(res.pop().flatten())
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => return Err(virtual_target_error(trimmed, uri, Some(err))),
+                    };
+                    match res.pop().flatten() {
+                        Some(raw) => Ok(Some(raw)),
+                        None => Err(virtual_target_error(trimmed, uri, None)),
+                    }
                 }
             }
         })

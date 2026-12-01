@@ -16,6 +16,41 @@ pub use crate::store::{
 };
 use crate::store::{BoxFuture, ZarrStore};
 
+/// Construct an error for a virtual chunk reference that exists in the manifest but whose target
+/// cannot be read (e.g. HTTP 404, ENOENT, I/O failure, or `Ok(None)` from a backing store).
+///
+/// Preserves specific upstream/policy error variants (`UpstreamRefused`, `UpstreamTimeout`,
+/// `ChunkTooLarge`, `CapExceeded`, `UnsupportedOperation`, `Codec`) so HTTP status codes remain
+/// accurate, while wrapping missing-target / I/O / upstream failures into a
+/// [`ZarrError::UpstreamError`] that names the chunk key, target path/URL, and upstream reason.
+pub fn virtual_target_error(
+    chunk_key: &str,
+    target: &str,
+    err: Option<ZarrError>,
+) -> ZarrError {
+    match err {
+        None => ZarrError::UpstreamError {
+            key: chunk_key.to_string(),
+            detail: format!(
+                "virtual chunk target {target:?} not found (missing referenced object)"
+            ),
+        },
+        Some(ZarrError::NotFound { .. }) => ZarrError::UpstreamError {
+            key: chunk_key.to_string(),
+            detail: format!("virtual chunk target {target:?} not found"),
+        },
+        Some(ZarrError::Io { message, .. }) => ZarrError::UpstreamError {
+            key: chunk_key.to_string(),
+            detail: format!("failed to read virtual chunk target {target:?}: {message}"),
+        },
+        Some(ZarrError::UpstreamError { detail, .. }) => ZarrError::UpstreamError {
+            key: chunk_key.to_string(),
+            detail: format!("failed to read virtual chunk target {target:?}: {detail}"),
+        },
+        Some(other) => other,
+    }
+}
+
 /// Fetch raw chunk payloads for `keys` in caller order.
 ///
 /// - **Native fast path:** when `store.virtual_resolver()` is `None`, reads directly via
@@ -125,15 +160,25 @@ pub fn fetch_chunk_payloads<'a>(
         if !store_gets.is_empty() {
             let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(store_gets)
                 .map(|(slot, k, orig_key)| async move {
-                    let Some(raw) = store.get(&k).await? else {
-                        if has_fill {
-                            return Ok((slot, None));
+                    match store.get(&k).await {
+                        Ok(Some(raw)) => Ok((slot, Some(raw))),
+                        Ok(None) => {
+                            if has_fill {
+                                Ok((slot, None))
+                            } else {
+                                Err(ZarrError::MissingChunk {
+                                    chunk_key: orig_key,
+                                })
+                            }
                         }
-                        return Err(ZarrError::MissingChunk {
-                            chunk_key: orig_key,
-                        });
-                    };
-                    Ok((slot, Some(raw)))
+                        Err(ZarrError::UpstreamError { key, detail }) if key == k && k != orig_key => {
+                            Err(ZarrError::UpstreamError {
+                                key: orig_key,
+                                detail,
+                            })
+                        }
+                        Err(err) => Err(err),
+                    }
                 })
                 .buffer_unordered(concurrency)
                 .collect()
@@ -147,18 +192,14 @@ pub fn fetch_chunk_payloads<'a>(
         if !whole_gets.is_empty() {
             let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(whole_gets)
                 .map(|(slot, uri, orig_key)| async move {
-                    let Some(raw) = store
+                    match store
                         .get_external_object(&uri, MAX_DECODED_CHUNK_BYTES)
-                        .await?
-                    else {
-                        if has_fill {
-                            return Ok((slot, None));
-                        }
-                        return Err(ZarrError::MissingChunk {
-                            chunk_key: orig_key,
-                        });
-                    };
-                    Ok((slot, Some(raw)))
+                        .await
+                    {
+                        Ok(Some(raw)) => Ok((slot, Some(raw))),
+                        Ok(None) => Err(virtual_target_error(&orig_key, &uri, None)),
+                        Err(err) => Err(virtual_target_error(&orig_key, &uri, Some(err))),
+                    }
                 })
                 .buffer_unordered(concurrency)
                 .collect()
@@ -174,7 +215,16 @@ pub fn fetch_chunk_payloads<'a>(
                 stream::iter(range_groups)
                     .map(|(uri, items)| async move {
                         let reqs: Vec<(u64, u64)> = items.iter().map(|&(_, o, l, _)| (o, l)).collect();
-                        let payloads = store.get_external_ranges(&uri, &reqs).await?;
+                        let payloads = match store.get_external_ranges(&uri, &reqs).await {
+                            Ok(p) => p,
+                            Err(err) => {
+                                let first_key = items
+                                    .first()
+                                    .map(|(_, _, _, k)| k.as_str())
+                                    .unwrap_or("");
+                                return Err(virtual_target_error(first_key, &uri, Some(err)));
+                            }
+                        };
                         if payloads.len() != items.len() {
                             return Err(ZarrError::Io {
                                 key: uri.to_string(),
@@ -191,11 +241,8 @@ pub fn fetch_chunk_payloads<'a>(
                         {
                             match payload_opt {
                                 Some(bytes) => pairs.push((slot, Some(bytes))),
-                                None if has_fill => pairs.push((slot, None)),
                                 None => {
-                                    return Err(ZarrError::MissingChunk {
-                                        chunk_key: orig_key,
-                                    });
+                                    return Err(virtual_target_error(&orig_key, &uri, None));
                                 }
                             }
                         }
@@ -488,5 +535,138 @@ mod tests {
                 "expected 403 for {evil}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn missing_virtual_target_returns_error_even_with_fill_value_while_absent_key_fills() {
+        // 1. MemoryStore: ByteRange and WholeObject references whose target does not exist must
+        //    return UpstreamError naming the chunk key, target URI, and reason even when has_fill=true.
+        let mut map = HashMap::new();
+        map.insert(
+            "var/0.0".into(),
+            ChunkLocation::ByteRange {
+                uri: Arc::from("https://data.example/missing_granule.nc"),
+                offset: 0,
+                length: 16,
+            },
+        );
+        map.insert(
+            "var/0.1".into(),
+            ChunkLocation::WholeObject {
+                uri: Arc::from("https://data.example/missing_whole.bin"),
+            },
+        );
+        let vstore = VirtualZarrStore::new(MemoryStore::new(), MapResolver { map }, true);
+
+        let err_range = run_async(fetch_chunk_payloads(
+            &vstore,
+            &["var/0.0".to_string()],
+            true,
+            4,
+        ))
+        .unwrap_err();
+        let msg_range = err_range.to_string();
+        assert!(
+            matches!(err_range, ZarrError::UpstreamError { .. }),
+            "expected UpstreamError for missing ByteRange target, got {err_range:?}"
+        );
+        assert!(msg_range.contains("var/0.0"), "missing chunk key: {msg_range}");
+        assert!(
+            msg_range.contains("missing_granule.nc"),
+            "missing target URI: {msg_range}"
+        );
+        assert!(
+            msg_range.to_ascii_lowercase().contains("not found"),
+            "missing reason: {msg_range}"
+        );
+
+        let err_whole = run_async(fetch_chunk_payloads(
+            &vstore,
+            &["var/0.1".to_string()],
+            true,
+            4,
+        ))
+        .unwrap_err();
+        let msg_whole = err_whole.to_string();
+        assert!(
+            matches!(err_whole, ZarrError::UpstreamError { .. }),
+            "expected UpstreamError for missing WholeObject target, got {err_whole:?}"
+        );
+        assert!(msg_whole.contains("var/0.1"), "missing chunk key: {msg_whole}");
+        assert!(
+            msg_whole.contains("missing_whole.bin"),
+            "missing target URI: {msg_whole}"
+        );
+        assert!(
+            msg_whole.to_ascii_lowercase().contains("not found"),
+            "missing reason: {msg_whole}"
+        );
+
+        // 2. A chunk key with NO reference in the manifest is genuinely absent -> Ok(None) (fill).
+        let absent = run_async(fetch_chunk_payloads(
+            &vstore,
+            &["var/1.1".to_string()],
+            true,
+            4,
+        ))
+        .unwrap();
+        assert_eq!(absent, vec![None]);
+
+        // 3. FsStore + KerchunkStore: missing local target file returns UpstreamError naming
+        //    chunk key, target path, and ENOENT / OS error, both via fetch_chunk_payloads and get().
+        let tmp = std::env::temp_dir().join(format!(
+            "cogzilla_zarr_missing_target_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let manifest_path = tmp.join("refs.json");
+        let manifest = serde_json::json!({
+            "version": 1,
+            "refs": {
+                ".zgroup": r#"{"zarr_format":2}"#,
+                "temp/.zarray": r#"{"zarr_format":2,"shape":[4,4],"chunks":[2,2],"dtype":"<f4","fill_value":"NaN","order":"C","compressor":null}"#,
+                "temp/0.0": ["./does_not_exist.nc", 0, 16],
+                "temp/0.1": ["./does_not_exist_whole.bin"]
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let kc = crate::KerchunkStore::from_json_bytes(
+            crate::FsStore::new(&tmp),
+            manifest_path.to_str().unwrap(),
+            &manifest_bytes,
+        )
+        .unwrap();
+
+        for (key, needle) in [
+            ("temp/0.0", "does_not_exist.nc"),
+            ("temp/0.1", "does_not_exist_whole.bin"),
+        ] {
+            let err = run_async(fetch_chunk_payloads(&kc, &[key.to_string()], true, 4))
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, ZarrError::UpstreamError { .. }),
+                "expected UpstreamError for {key}, got {err:?}"
+            );
+            assert!(msg.contains(key), "missing chunk key in {msg}");
+            assert!(msg.contains(needle), "missing target path in {msg}");
+
+            let get_err = run_async(kc.get(key)).unwrap_err();
+            let get_msg = get_err.to_string();
+            assert!(
+                matches!(get_err, ZarrError::UpstreamError { .. }),
+                "expected UpstreamError from get({key}), got {get_err:?}"
+            );
+            assert!(get_msg.contains(key), "missing chunk key in {get_msg}");
+            assert!(get_msg.contains(needle), "missing target path in {get_msg}");
+        }
+
+        // Absent key in KerchunkStore returns Ok(None) (fill value).
+        assert_eq!(run_async(kc.get("temp/1.1")).unwrap(), None);
+        assert_eq!(
+            run_async(fetch_chunk_payloads(&kc, &["temp/1.1".to_string()], true, 4)).unwrap(),
+            vec![None]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -426,6 +426,53 @@ pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> 
     }
 }
 
+/// Map a [`cogzilla_io::IoError`] for an external virtual-chunk target into
+/// `Result<Option<T>, ZarrError>`, preserving HTTP 404 and local ENOENT as explicit
+/// [`ZarrError::UpstreamError`] instead of silently treating missing targets as absent chunks.
+fn map_io_err_external<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> {
+    let key = cogzilla_io::redact_http_url(&key);
+    match err.root() {
+        IoError::HttpStatus { status: 404, .. } => Err(ZarrError::UpstreamError {
+            key,
+            detail: "HTTP 404 Not Found".to_string(),
+        }),
+        IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ZarrError::UpstreamError {
+                key,
+                detail: e.to_string(),
+            })
+        }
+        _ => map_io_err(key, err),
+    }
+}
+
+/// Scrub `?query`, `#fragment`, and `user:pass@` credentials from any URL tokens embedded
+/// inside free-form error text.
+fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_pos) = rest.find("://") {
+        let prefix = &rest[..scheme_pos];
+        let scheme_start = prefix
+            .char_indices()
+            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        out.push_str(&rest[..scheme_start]);
+        let url_slice = &rest[scheme_start..];
+        let url_end = url_slice
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(url_slice.len());
+        let token = &url_slice[..url_end];
+        out.push_str(&cogzilla_io::redact_http_url(token));
+        rest = &url_slice[url_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Map a [`ZarrError`] into [`TilerError`], preserving HTTP status semantics so `/zarr/*` and
 /// STAC/mosaic routes produce identical status codes (#937).
 pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
@@ -473,11 +520,17 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
         }
         ZarrError::Io { key, message } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::BadGateway(format!("store I/O error on key '{safe}': {message}"))
+            TilerError::BadGateway(format!(
+                "store I/O error on key '{safe}': {}",
+                redact_urls_in_text(&message)
+            ))
         }
         ZarrError::UpstreamError { key, detail } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::BadGateway(format!("Zarr upstream error for '{safe}': {detail}"))
+            TilerError::BadGateway(format!(
+                "Zarr upstream error for '{safe}': {}",
+                redact_urls_in_text(&detail)
+            ))
         }
         ZarrError::CapExceeded {
             kind,
@@ -517,6 +570,7 @@ async fn store_get_ranges<S: ZarrByteStore>(
     caches: &ZarrCaches,
     uri: &str,
     ranges: &[(u64, u64)],
+    allow_not_found: bool,
 ) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
     if ranges.is_empty() {
         return Ok(Vec::new());
@@ -553,11 +607,18 @@ async fn store_get_ranges<S: ZarrByteStore>(
                     out[idx] = Some(data.to_vec());
                 }
             }
-            Err(err) => match map_io_err::<Vec<u8>>(cogzilla_io::redact_http_url(uri), err) {
-                Ok(None) => return Ok(vec![None; ranges.len()]),
-                Err(e) => return Err(e),
-                Ok(Some(_)) => unreachable!(),
-            },
+            Err(err) => {
+                let mapped = if allow_not_found {
+                    map_io_err::<Vec<u8>>(cogzilla_io::redact_http_url(uri), err)
+                } else {
+                    map_io_err_external::<Vec<u8>>(cogzilla_io::redact_http_url(uri), err)
+                };
+                match mapped {
+                    Ok(None) => return Ok(vec![None; ranges.len()]),
+                    Err(e) => return Err(e),
+                    Ok(Some(_)) => unreachable!(),
+                }
+            }
         }
     }
     Ok(out)
@@ -574,7 +635,7 @@ async fn store_get_object<S: ZarrByteStore>(
         .get_or_fetch(uri, || async {
             match store.get_bytes_capped(uri, max_bytes).await {
                 Ok(bytes) => Ok(Some(bytes)),
-                Err(err) => map_io_err(cogzilla_io::redact_http_url(uri), err),
+                Err(err) => map_io_err_external(cogzilla_io::redact_http_url(uri), err),
             }
         })
         .await
@@ -841,7 +902,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let store = store.clone();
                 let caches = Arc::clone(caches);
-                Box::pin(async move { store_get_ranges(&store, &caches, &uri, ranges).await })
+                Box::pin(async move { store_get_ranges(&store, &caches, &uri, ranges, true).await })
             }
             Self::Virtual(vs) => vs.get_ranges_for_key(key, ranges),
         }
@@ -938,7 +999,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
                     if is_remote_zarr_uri(uri) {
-                        store_get_ranges(&store, &caches, uri, ranges).await
+                        store_get_ranges(&store, &caches, uri, ranges, false).await
                     } else {
                         fs.get_external_ranges(uri, ranges).await
                     }
@@ -949,7 +1010,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let caches = Arc::clone(caches);
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    store_get_ranges(&store, &caches, uri, ranges).await
+                    store_get_ranges(&store, &caches, uri, ranges, false).await
                 })
             }
             Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
@@ -1189,12 +1250,12 @@ mod tests {
 
         let store = MemoryByteStore::new();
         let caches = Arc::new(ZarrCaches::default());
-        let overflow_err = store_get_ranges(&store, &caches, signed, &[(u64::MAX - 2, 10)])
+        let overflow_err = store_get_ranges(&store, &caches, signed, &[(u64::MAX - 2, 10)], false)
             .await
             .unwrap_err();
         assert_redacted(&overflow_err.to_string(), "store_get_ranges overflow");
 
-        let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, &[(0, 4)])
+        let fetch_err = store_get_ranges(&RefusingByteStore, &caches, signed, &[(0, 4)], false)
             .await
             .unwrap_err();
         assert_redacted(&fetch_err.to_string(), "store_get_ranges fetch failure");
