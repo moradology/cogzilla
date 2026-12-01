@@ -28,7 +28,8 @@
 //! | Stream and composite a scene mosaic | [`MosaicReader`], [`MosaicDiffReader`], [`MosaicQuery`], [`Selection`] |
 //! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], [`CogStore`], [`ByteStore`], [`GpuBackend`] |
-//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
+//! | Open and render raster/terrain PMTiles archives | [`pmtiles`] (requires `pmtiles` feature) |
+//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
 //!
 //! # Feature Flags
 //!
@@ -122,6 +123,11 @@ pub(crate) mod options;
 pub(crate) mod reader;
 pub(crate) mod zonal_native;
 
+// Public domain modules.
+pub mod contours;
+#[cfg(feature = "pmtiles")]
+pub mod pmtiles;
+
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
@@ -133,7 +139,6 @@ server_compat_mod!(
     band_stats,
     bbox,
     cog,
-    contours,
     encode,
     geo,
     metadata,
@@ -145,8 +150,6 @@ server_compat_mod!(
     #[cfg(feature = "mosaic")]
     pgstac_ops,
     plan,
-    #[cfg(feature = "pmtiles")]
-    pmtiles,
     point_batch,
     profile,
     #[cfg(feature = "stac")]
