@@ -12,7 +12,7 @@ description = "Serverless browser/WASM Cloud Optimized GeoTIFF and Zarr tile ren
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false }
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["zarr", "mosaic"] }
 bytes.workspace = true
 futures-util.workspace = true
 serde.workspace = true

@@ -222,6 +222,7 @@ pub(crate) fn empty_band_stats_json(
 }
 
 /// Build an empty single-band (`"b1"`) statistics JSON object with `"area": null`.
+#[cfg_attr(not(feature = "zarr"), allow(dead_code))]
 pub(crate) fn empty_single_band_stats_json(
     desc: &str,
     opts: &StatsOptions,

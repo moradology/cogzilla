@@ -9,6 +9,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_tiff::PlanarConfig;
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore, read_sparse_chunks_for_band_with_caps};
 
 use crate::block_store::CogBlockStore;
@@ -638,6 +639,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho<S: CogBlockStore>(
 
 /// Shared WGS84-to-Zarr-pixel projector and stencil collector used by `GET /zarr/point`,
 /// `POST /zarr/points`, and `GET|POST /zarr/timeseries` (#797).
+#[cfg(feature = "zarr")]
 #[derive(Debug, Clone)]
 pub struct ZarrPointProjection {
     geo: ZarrGeo,
@@ -647,6 +649,7 @@ pub struct ZarrPointProjection {
     pub tile_h: u32,
 }
 
+#[cfg(feature = "zarr")]
 impl ZarrPointProjection {
     pub fn new(
         meta: &cogzilla_zarr::ArrayMeta,
@@ -714,6 +717,7 @@ impl ZarrPointProjection {
 
 /// Sample a batch of WGS84 `(lon, lat)` points against a Zarr 2-D/3-D array using sparse
 /// Morton-sorted chunks via [`read_sparse_chunks_for_band_with_caps`].
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points(
     store: &dyn ZarrStore,

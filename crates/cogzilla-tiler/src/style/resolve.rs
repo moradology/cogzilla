@@ -12,7 +12,7 @@ use crate::array_type::ArrayRule;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
-use crate::stac::server_helpers::expression_parts;
+use crate::algorithm_math::expression_parts;
 
 use crate::algorithm_math;
 use crate::algorithms::params as algorithm_params;

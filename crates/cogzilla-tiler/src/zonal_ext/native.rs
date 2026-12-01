@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::CrsModel;
@@ -26,6 +27,7 @@ use crate::zonal_native::{
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
 
+#[cfg(feature = "mosaic")]
 use crate::mosaic::engine::catalog_err_to_tiler;
 
 /// Burn vector zone features onto a [`GeoBox`] grid, delegating to [`cogzilla_zonal::burn_zones_to_grid`].
@@ -178,6 +180,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
 
 /// Exact analytical zonal statistics for a mosaic polygon/line/point query when all
 /// contributing assets share one native pixel grid (always true for a single-asset mosaic).
+#[cfg(feature = "mosaic")]
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
     ctx: &TilerContext<S>,

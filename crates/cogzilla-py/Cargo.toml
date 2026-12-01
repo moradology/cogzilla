@@ -23,7 +23,7 @@ numpy = "0.30"
 arrow-array = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false }
 
-cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native"] }
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "zarr", "stac", "mosaic"] }
 
 bytes.workspace = true
 futures-util.workspace = true

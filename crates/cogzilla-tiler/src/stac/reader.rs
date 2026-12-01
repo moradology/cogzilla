@@ -35,7 +35,9 @@ use crate::stac::multi_asset::{
     sample_slot_plane,
 };
 use crate::stac::server_helpers::expression_parts;
-use crate::zarr::{ZarrByteStore, compute_zarr_asset_stats_typed, query_zarr_point_value};
+use crate::stac::ZarrByteStore;
+#[cfg(feature = "zarr")]
+use crate::zarr::{compute_zarr_asset_stats_typed, query_zarr_point_value};
 
 fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
@@ -43,7 +45,10 @@ fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
 ) -> DatasetInfo {
     match asset {
         StacRasterAsset::Cog(cog) => CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info(),
+        #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(z) => z.dataset_info(),
+        #[cfg(not(feature = "zarr"))]
+        StacRasterAsset::_Phantom(_, never) => match *never {},
     }
 }
 
@@ -56,7 +61,10 @@ fn asset_dataset_info_with_ortho<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
         StacRasterAsset::Cog(cog) => {
             CogReader::from_opened(Arc::clone(ctx), Arc::clone(cog)).info_with_ortho(ortho)
         }
+        #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(z) => Ok(z.dataset_info()),
+        #[cfg(not(feature = "zarr"))]
+        StacRasterAsset::_Phantom(_, never) => match *never {},
     }
 }
 
@@ -176,6 +184,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
                         .await?;
                     Ok::<_, TilerError>(pr.values.get((band_1based - 1) as usize).copied().flatten())
                 }
+                #[cfg(feature = "zarr")]
                 StacRasterAsset::Zarr(z) => {
                     let pr = query_zarr_point_value(
                         z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
@@ -183,6 +192,8 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
                     .await?;
                     Ok::<_, TilerError>(pr.values.first().copied().flatten())
                 }
+                #[cfg(not(feature = "zarr"))]
+                StacRasterAsset::_Phantom(_, never) => match *never {},
             }
         }
     });
@@ -263,12 +274,15 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
                     StacRasterAsset::Cog(cog) => {
                         CogReader::from_opened(ctx, cog).point(lon, lat, &opts).await
                     }
+                    #[cfg(feature = "zarr")]
                     StacRasterAsset::Zarr(z) => {
                         query_zarr_point_value(
                             &z, lon, lat, lon, lat, opts.unscale, opts.nodata_override,
                         )
                         .await
                     }
+                    #[cfg(not(feature = "zarr"))]
+                    StacRasterAsset::_Phantom(_, never) => match never {},
                 }
             }
         });
@@ -466,7 +480,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                 .await?;
                 let nodata = poly.first().and_then(|a| match a {
                     StacRasterAsset::Cog(c) => c.index.nodata.map(f64::from),
+                    #[cfg(feature = "zarr")]
                     StacRasterAsset::Zarr(_) => None,
+                    #[cfg(not(feature = "zarr"))]
+                    StacRasterAsset::_Phantom(_, never) => match *never {},
                 });
                 let tif_bytes = write_geotiff_typed_f32_chw_with_options(
                     &raw,
@@ -565,6 +582,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     StacRasterAsset::Cog(cog) => {
                         CogReader::from_opened(Arc::clone(&ctx), Arc::clone(cog)).statistics(&opts).await?
                     }
+                    #[cfg(feature = "zarr")]
                     StacRasterAsset::Zarr(z) => {
                         compute_zarr_asset_stats_typed(
                             ctx.gpu.as_deref(),
@@ -574,6 +592,8 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                         )
                         .await?
                     }
+                    #[cfg(not(feature = "zarr"))]
+                    StacRasterAsset::_Phantom(_, never) => match *never {},
                 };
                 if let Some(b1) = slot_bands.as_ref().and_then(|sb| sb.get(idx).copied()) {
                     let key = format!("b{b1}");

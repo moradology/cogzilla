@@ -9,7 +9,20 @@ use crate::geo::{native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64};
 use crate::ortho::OrthoOptions;
 use crate::output::select::StacAssetLike;
 use crate::plan::RenderStyle;
-pub use crate::stac::server_helpers::aspect_preserving_dims;
+
+pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
+    let dx = (bbox[2] - bbox[0]).abs();
+    let dy = (bbox[3] - bbox[1]).abs();
+    let max_s = max_size.clamp(1, 4096) as f64;
+    if dx <= 0.0 || dy <= 0.0 {
+        return (max_size.clamp(1, 4096), max_size.clamp(1, 4096));
+    }
+    if dx >= dy {
+        (max_s as u32, ((max_s * dy / dx).round() as u32).max(1))
+    } else {
+        (((max_s * dx / dy).round() as u32).max(1), max_s as u32)
+    }
+}
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
 pub fn apply_unscale_cogs<A: StacAssetLike>(

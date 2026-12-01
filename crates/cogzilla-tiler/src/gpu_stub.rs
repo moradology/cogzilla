@@ -92,6 +92,7 @@ impl GpuBackend {
         None
     }
 
+    #[cfg(feature = "zarr")]
     #[inline(always)]
     pub(crate) fn zarr_slab_key(
         _zarr: &ZarrGpuSourceKey<'_>,
@@ -111,6 +112,7 @@ impl GpuBackend {
         None
     }
 
+    #[cfg(feature = "zarr")]
     #[inline(always)]
     pub(crate) fn zarr_multiband_key(
         _zarr: &ZarrGpuSourceKey<'_>,
@@ -444,6 +446,7 @@ impl GpuBackend {
         None
     }
 
+    #[cfg(feature = "zarr")]
     #[inline(always)]
     pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
         None

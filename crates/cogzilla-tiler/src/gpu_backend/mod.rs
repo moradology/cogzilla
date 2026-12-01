@@ -366,6 +366,7 @@ fn fold_cog_overrides(cog_id: u64, srcs: &[&BandSource<'_>]) -> u64 {
     h.finish()
 }
 
+#[cfg(feature = "zarr")]
 fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64 {
     let mut h = zarr_hash_state().build_hasher();
     h.write_u64(0x5A41_5252_5F4B_4559);
@@ -497,6 +498,7 @@ impl GpuBackend {
     /// Build a collision-free cache key for a Zarr `GpuSlab` keyed on store URL, validator,
     /// array path, slice selection, `lon_wrap_shift`, `scale_offset`, `nodata_override`, and
     /// full 32-bit chunk window.
+    #[cfg(feature = "zarr")]
     pub(crate) fn zarr_slab_key(
         zarr: &ZarrGpuSourceKey<'_>,
         band0: u16,
@@ -940,6 +942,7 @@ impl GpuBackend {
     }
 
     /// Build a collision-free cache key for a Zarr multi-band `GpuMultiBandSlab`.
+    #[cfg(feature = "zarr")]
     pub(crate) fn zarr_multiband_key(
         zarr: &ZarrGpuSourceKey<'_>,
         bands_1based: &[u16],

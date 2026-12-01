@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_for_band_with_caps,
@@ -293,6 +294,7 @@ pub fn range_from_sketch(
 
 /// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
 /// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_zarr_rescale(
     cache: &AutoRescaleCache,
@@ -481,6 +483,7 @@ pub async fn resolve_zarr_rescale(
     Ok((lo, hi, etag_salt))
 }
 
+#[cfg(feature = "zarr")]
 fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
     match e {
         TilerError::Shared(inner) => tiler_err_to_zarr(inner),

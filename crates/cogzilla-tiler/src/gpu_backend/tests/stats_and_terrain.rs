@@ -257,6 +257,7 @@ fn resolve_styled_rgb_lut_applies_formula_before_builtin_colormap() {
     }
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn slab_key_folds_overrides_and_supports_large_grids() {
     let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];

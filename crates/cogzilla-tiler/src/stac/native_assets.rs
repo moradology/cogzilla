@@ -16,15 +16,21 @@ use crate::stac::item::{
     AssetFormat, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
     stac_item_from_json,
 };
+#[cfg(feature = "zarr")]
 use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 
+#[cfg(feature = "zarr")]
 pub type NativeOpenedZarrAsset = OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
 
 /// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
 #[derive(Debug, Clone)]
 pub enum NativeStacAsset<S: ByteStore = cogzilla_io::CogStore> {
     Cog(Arc<OpenedCog>),
+    #[cfg(feature = "zarr")]
     Zarr(Arc<OpenedZarrAsset<Arc<S>>>),
+    #[cfg(not(feature = "zarr"))]
+    #[doc(hidden)]
+    _Phantom(std::marker::PhantomData<S>, std::convert::Infallible),
 }
 
 impl<S: ByteStore> NativeStacAsset<S> {
@@ -33,21 +39,30 @@ impl<S: ByteStore> NativeStacAsset<S> {
             Self::Cog(cog) => {
                 crate::stac::StacRasterAsset::<Arc<S>>::Cog(Arc::clone(cog)).band_count()
             }
+            #[cfg(feature = "zarr")]
             Self::Zarr(_) => 1,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
     pub fn sample_type(&self) -> SampleType {
         match self {
             Self::Cog(cog) => cog.index.full_res().sample_type,
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.dtype,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
     pub fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
         match self {
             Self::Cog(c) => Some(c),
+            #[cfg(feature = "zarr")]
             Self::Zarr(_) => None,
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
@@ -58,14 +73,20 @@ impl<S: ByteStore> NativeStacAsset<S> {
     ) -> Result<[f64; 4], TilerError> {
         match self {
             Self::Cog(cog) => cog_wgs84_bounds_with_ortho(ctx, cog, ortho),
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => Ok(z.wgs84_bounds),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
     pub fn to_tiler_asset(&self) -> crate::stac::StacRasterAsset<Arc<S>> {
         match self {
             Self::Cog(cog) => crate::stac::StacRasterAsset::Cog(Arc::clone(cog)),
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => crate::stac::StacRasterAsset::Zarr(Arc::clone(z)),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
@@ -105,11 +126,14 @@ impl<S: ByteStore> NativeStacAsset<S> {
                 };
                 Ok((crs, full.width, full.height, wgs84, ov_factor, nat_epsg, Some(nat_bbox)))
             }
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => {
                 let w = z.meta.shape[z.dims.x_axis] as u32;
                 let h = z.meta.shape[z.dims.y_axis] as u32;
                 Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg, Some(z.geo.bounds)))
             }
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 
@@ -121,7 +145,10 @@ impl<S: ByteStore> NativeStacAsset<S> {
     ) -> Result<(u8, u8), TilerError> {
         match self {
             Self::Cog(cog) => cog_tms_zoom_range_with_ortho(ctx, cog, tms.id, ortho),
+            #[cfg(feature = "zarr")]
             Self::Zarr(z) => Ok(zarr_zoom_range(tms, z)),
+            #[cfg(not(feature = "zarr"))]
+            Self::_Phantom(_, never) => match *never {},
         }
     }
 }
@@ -141,7 +168,10 @@ impl<S: ByteStore> NativeResolvedAssets<S> {
                 vec.into_iter()
                     .filter_map(|a| match a {
                         NativeStacAsset::Cog(c) => Some(c),
+                        #[cfg(feature = "zarr")]
                         NativeStacAsset::Zarr(_) => None,
+                        #[cfg(not(feature = "zarr"))]
+                        NativeStacAsset::_Phantom(_, never) => match never {},
                     })
                     .collect(),
             )
@@ -249,6 +279,7 @@ struct NativeOpenSlot {
     sidecar: Option<String>,
 }
 
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 async fn open_native_slots_with_zarr<S: CogBlockStore, F, Fut>(
     store: &Arc<S>,
@@ -306,6 +337,7 @@ where
 }
 
 /// Open and resolve STAC assets for a single item using `open_zarr` for Zarr assets.
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_stac_assets_with_zarr<S: CogBlockStore, F, Fut>(
     store: &Arc<S>,
@@ -368,6 +400,7 @@ where
 }
 
 /// Open multi-epoch STAC assets for a [`crate::stac::MultiEpochPlan`] using `open_zarr` for Zarr assets.
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 pub async fn open_multi_epoch_assets_with_zarr<S: CogBlockStore, F, Fut>(
     store: &Arc<S>,

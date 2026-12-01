@@ -673,6 +673,7 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
 /// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`], passing all `H * W` pixels
 /// (with masked/invalid pixels encoded as `f32::NAN`) to `compute_f32_band_stats` so
 /// `valid_percent`, `masked_pixels`, `valid_pixels`, and `percentiles` are all accurate.
+#[cfg_attr(not(any(feature = "zarr", feature = "stac", feature = "mosaic")), allow(dead_code))]
 pub(crate) fn raster_buffer_to_statistics(
     buf: &RasterBuffer,
     opts: &cogzilla_zonal::StatsOptions,
@@ -714,6 +715,7 @@ pub(crate) fn to_vector_extract_mode(mode: VectorExtractMode) -> VecMode {
 
 /// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(N + 1) x (N + 1)`
 /// exact tile-corner vertices when `corner_lattice` is enabled.
+#[cfg_attr(not(any(feature = "zarr", feature = "stac", feature = "mosaic")), allow(dead_code))]
 pub(crate) fn vector_sample_geobox(
     target_geobox: &GeoBox,
     corner_lattice: bool,

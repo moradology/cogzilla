@@ -8,9 +8,11 @@ pub mod native;
 pub mod stream;
 pub mod zones;
 
+#[cfg(feature = "mosaic")]
+pub use native::compute_native_exact_mosaic_fold_stats;
 pub use native::{
-    burn_zones_to_geobox, compute_native_exact_mosaic_fold_stats,
-    compute_native_exact_multi_cog_expr_stats, compute_native_exact_polygon_stats,
+    burn_zones_to_geobox, compute_native_exact_multi_cog_expr_stats,
+    compute_native_exact_polygon_stats,
 };
 pub use stream::{
     ZoneStatsRecord, ZoneStreamOptions, collect_zone_stats, compute_dataset_polygon_stats,

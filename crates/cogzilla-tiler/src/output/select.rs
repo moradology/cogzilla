@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use crate::plan::RenderStyle;
 use crate::array_type::{astype, wider_type};
 use crate::error::TilerError;
-use crate::stac::server_helpers::expression_parts;
+use crate::algorithm_math::expression_parts;
 
 pub use crate::encode::{GEOTIFF_CONTENT_TYPE, png_of_16_bits};
 
@@ -87,7 +87,7 @@ impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
     }
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "stac", feature = "native-io", not(target_arch = "wasm32")))]
 impl StacAssetLike for crate::stac::native_assets::NativeStacAsset {
     fn asset_band_count(&self) -> u16 {
         self.band_count()
@@ -100,15 +100,21 @@ impl StacAssetLike for crate::stac::native_assets::NativeStacAsset {
             crate::stac::native_assets::NativeStacAsset::Cog(cog) => {
                 cog.asset_scale_offset(band_0based)
             }
+            #[cfg(feature = "zarr")]
             crate::stac::native_assets::NativeStacAsset::Zarr(z) => {
                 z.meta.scale_offset().unwrap_or((1.0, 0.0))
             }
+            #[cfg(not(feature = "zarr"))]
+            crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
         }
     }
     fn asset_nodata_f64(&self) -> Option<f64> {
         match self {
             crate::stac::native_assets::NativeStacAsset::Cog(cog) => cog.asset_nodata_f64(),
+            #[cfg(feature = "zarr")]
             crate::stac::native_assets::NativeStacAsset::Zarr(z) => z.meta.effective_nodata(),
+            #[cfg(not(feature = "zarr"))]
+            crate::stac::native_assets::NativeStacAsset::_Phantom(_, never) => match *never {},
         }
     }
     fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {

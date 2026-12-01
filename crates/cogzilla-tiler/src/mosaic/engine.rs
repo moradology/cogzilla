@@ -67,8 +67,9 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
         | TilerError::BadGateway(_)
         | TilerError::RequestTimeout(_)
         | TilerError::NotFound(_)
-        | TilerError::Proj(_)
-        | TilerError::Zarr(_) => true,
+        | TilerError::Proj(_) => true,
+        #[cfg(feature = "zarr")]
+        TilerError::Zarr(_) => true,
         TilerError::Shared(inner) => is_skippable_scene_error(inner),
         TilerError::BadRequest(_)
         | TilerError::PayloadTooLarge(_)

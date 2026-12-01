@@ -119,7 +119,10 @@ pub fn choose_stac_preview_plan<S: CogBlockStore>(
         f.pixel_to_crs.is_axis_aligned() && f.pixel_to_crs.a > 0.0 && f.pixel_to_crs.e < 0.0
     }) && match grid_asset {
         NativeStacAsset::Cog(_) => true,
+        #[cfg(feature = "zarr")]
         NativeStacAsset::Zarr(z) => z.geo.is_regular(),
+        #[cfg(not(feature = "zarr"))]
+        NativeStacAsset::_Phantom(_, never) => match *never {},
     };
     if (style_ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active))
         || (rpc_active && ortho.is_explicitly_requested())
@@ -185,7 +188,7 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
 /// per-asset fanout + merge).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     tiler: &Arc<TilerContext<S>>,
     assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
@@ -400,6 +403,7 @@ pub fn mercator_bbox_to_wgs84(buf_bbox: [f64; 4]) -> [f64; 4] {
 }
 
 /// Parse 2..=4 temporal window specifications into [`crate::plan::TemporalWindow`].
+#[cfg(feature = "mosaic")]
 pub fn parse_temporal_windows_native(
     has_percentile_rescale: bool,
     has_expr: bool,

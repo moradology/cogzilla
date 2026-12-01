@@ -68,11 +68,13 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 macro_rules! server_compat_mod {
-    ($($name:ident),* $(,)?) => {
+    ($( $(#[$meta:meta])* $name:ident ),* $(,)?) => {
         $(
+            $(#[$meta])*
             #[cfg(feature = "server-compat")]
             #[doc(hidden)]
             pub mod $name;
+            $(#[$meta])*
             #[cfg(not(feature = "server-compat"))]
             #[allow(unused_imports, dead_code)]
             pub(crate) mod $name;
@@ -119,19 +121,24 @@ server_compat_mod!(
     encode,
     geo,
     metadata,
+    #[cfg(feature = "mosaic")]
     mosaic,
     multi_cog,
     ortho,
     output,
+    #[cfg(feature = "mosaic")]
     pgstac_ops,
     plan,
+    #[cfg(feature = "pmtiles")]
     pmtiles,
     point_batch,
     profile,
+    #[cfg(feature = "stac")]
     stac,
     statistics,
     style,
     vector,
+    #[cfg(feature = "zarr")]
     zarr,
     zonal_ext,
     zonal_grid,
@@ -157,17 +164,20 @@ pub(crate) mod gpu {
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod deps {
+    #[cfg(feature = "mosaic")]
     pub use cogzilla_catalog as catalog;
     pub use cogzilla_codec as codec;
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     pub use cogzilla_gpu as gpu;
     pub use cogzilla_io as io;
     pub use cogzilla_kernel as kernel;
+    #[cfg(feature = "pmtiles")]
     pub use cogzilla_pmtiles as pmtiles;
     pub use cogzilla_proj as proj;
     pub use cogzilla_raster as raster;
     pub use cogzilla_tiff as tiff;
     pub use cogzilla_tms as tms;
+    #[cfg(feature = "zarr")]
     pub use cogzilla_zarr as zarr;
     pub use cogzilla_zonal as zonal;
 }
@@ -176,8 +186,9 @@ pub use bytes::Bytes;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
+#[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
     load_catalog_json_str, wgs84_bbox_to_3857,
@@ -194,6 +205,7 @@ pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::Selection;
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
+#[cfg(feature = "parquet")]
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{CrsModel, ProjError, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
@@ -204,11 +216,14 @@ pub use cogzilla_tiff::{Compression, Predictor, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };
+#[cfg(feature = "zarr")]
 pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, read_coord_1d_values};
+#[cfg(feature = "parquet")]
+pub use cogzilla_zonal::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
-    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, wkb_to_zone_geometry,
-    zone_value_to_json, zones,
+    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
+    zones,
 };
 
 pub use crate::algorithms::{
@@ -223,13 +238,17 @@ pub use crate::buffer::{
     BandBuffer, BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage,
 };
 pub use crate::cog::{BandRequest, TileRequest};
-pub use crate::context::{CatalogCaches, TilerContext};
-pub use crate::engine_stats::EngineStats;
 pub use crate::cog_reader::CogReader;
+#[cfg(any(feature = "stac", feature = "mosaic"))]
+pub use crate::context::CatalogCaches;
+pub use crate::context::TilerContext;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
+pub use crate::engine_stats::EngineStats;
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};
 pub use crate::gpu_impl::GpuBackend;
+#[cfg(feature = "mosaic")]
 pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};
+#[cfg(feature = "mosaic")]
 pub use crate::mosaic::{
     FoldGpuExt, MOSAIC_SCENES_AHEAD, MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec,
 };
@@ -247,12 +266,16 @@ pub use crate::plan::{
     RenderStyle, TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
+#[cfg(feature = "stac")]
 pub use crate::stac::assets::{ResolvedAssets, StacRasterAsset};
+#[cfg(feature = "stac")]
 pub use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
+#[cfg(feature = "stac")]
 pub use crate::stac::{
     AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MultiEpochPlan, StacAssetMeta,
     StacItem, StacMultiEpochReader, StacReader, StacZarrSlotOpts, stac_item_from_json,
 };
+#[cfg(feature = "zarr")]
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalPlan, TemporalRasterCube, TimeseriesPointSeries,
     TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrBandSelection, ZarrByteStore,
@@ -260,8 +283,10 @@ pub use crate::zarr::{
     ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
     ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
+#[cfg(feature = "mosaic")]
+pub use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 pub use crate::zonal_ext::{
     ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox, compute_dataset_polygon_stats,
-    compute_dataset_zone_stats, compute_native_exact_mosaic_fold_stats,
-    compute_native_exact_multi_cog_expr_stats, open_zone_stream, parse_crs_identifier,
+    compute_dataset_zone_stats, compute_native_exact_multi_cog_expr_stats, open_zone_stream,
+    parse_crs_identifier,
 };

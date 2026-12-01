@@ -15,6 +15,7 @@ use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq, coalesce_ran
 pub use crate::zone_types::{
     DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue,
 };
+#[cfg(feature = "parquet")]
 use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 
 const MAGIC_FGB_V3: &[u8; 7] = b"fgb\x03fgb";
@@ -131,12 +132,25 @@ pub struct ZoneHeader {
 #[derive(Debug, Clone)]
 pub enum ZoneCrsInfo {
     Fgb(ZoneCrsMeta),
+    #[cfg(feature = "parquet")]
     GeoParquet(cogzilla_parquet::GeoCrs),
 }
 
 fn is_fgb_uri(uri: &str) -> bool {
     let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
     base.to_ascii_lowercase().ends_with(".fgb")
+}
+
+fn is_geoparquet_uri(uri: &str) -> bool {
+    #[cfg(feature = "parquet")]
+    {
+        cogzilla_parquet::is_geoparquet_path(uri)
+    }
+    #[cfg(not(feature = "parquet"))]
+    {
+        let base = uri.split(['?', '#']).next().unwrap_or(uri).trim().to_ascii_lowercase();
+        base.ends_with(".parquet") || base.ends_with(".geoparquet") || base.ends_with(".parq")
+    }
 }
 
 use cogzilla_raster::bboxes_intersect;
@@ -775,6 +789,7 @@ fn parse_feature_bytes(
 #[allow(clippy::large_enum_variant)]
 pub enum ZoneSource<S: ByteStore = DefaultZoneStore> {
     Fgb(FgbZoneSource<S>),
+    #[cfg(feature = "parquet")]
     Geoparquet(GeoparquetZoneSource<S>),
 }
 
@@ -782,6 +797,7 @@ impl<S: ByteStore> std::fmt::Debug for ZoneSource<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fgb(s) => f.debug_tuple("ZoneSource::Fgb").field(s).finish(),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(s) => f.debug_tuple("ZoneSource::Geoparquet").field(s).finish(),
         }
     }
@@ -806,10 +822,19 @@ impl<S: ByteStore> ZoneSource<S> {
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
-        if cogzilla_parquet::is_geoparquet_path(uri) {
-            return GeoparquetZoneSource::open_with_store(store, uri, max_zones_bytes)
-                .await
-                .map(Self::Geoparquet);
+        if is_geoparquet_uri(uri) {
+            #[cfg(feature = "parquet")]
+            {
+                return GeoparquetZoneSource::open_with_store(store, uri, max_zones_bytes)
+                    .await
+                    .map(Self::Geoparquet);
+            }
+            #[cfg(not(feature = "parquet"))]
+            {
+                return Err(IoError::InvalidZone(
+                    "GeoParquet zone support requires the `parquet` feature".into(),
+                ));
+            }
         }
         if is_fgb_uri(uri) {
             return FgbZoneSource::open_with_store(store, uri, max_zones_bytes)
@@ -842,29 +867,38 @@ impl<S: ByteStore> ZoneSource<S> {
         });
         let prefix = rr.bytes;
         if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
-            if rr.total_size.is_some_and(|tot| tot <= prefix.len() as u64) {
-                return GeoparquetZoneSource::open_from_full_prefix(
+            #[cfg(feature = "parquet")]
+            {
+                if rr.total_size.is_some_and(|tot| tot <= prefix.len() as u64) {
+                    return GeoparquetZoneSource::open_from_full_prefix(
+                        store,
+                        uri.to_string(),
+                        prefix,
+                        validator,
+                        max_zones_bytes,
+                        bytes_read,
+                        1,
+                    )
+                    .await
+                    .map(Self::Geoparquet);
+                }
+                return GeoparquetZoneSource::open_with_budget(
                     store,
-                    uri.to_string(),
-                    prefix,
-                    validator,
+                    uri,
                     max_zones_bytes,
                     bytes_read,
                     1,
+                    validator,
                 )
                 .await
                 .map(Self::Geoparquet);
             }
-            return GeoparquetZoneSource::open_with_budget(
-                store,
-                uri,
-                max_zones_bytes,
-                bytes_read,
-                1,
-                validator,
-            )
-            .await
-            .map(Self::Geoparquet);
+            #[cfg(not(feature = "parquet"))]
+            {
+                return Err(IoError::InvalidZone(
+                    "GeoParquet zone support requires the `parquet` feature".into(),
+                ));
+            }
         }
         if prefix.len() >= 12 && &prefix[0..7] == MAGIC_FGB_V3 {
             return FgbZoneSource::open_from_prefix(
@@ -887,6 +921,7 @@ impl<S: ByteStore> ZoneSource<S> {
     pub fn crs_info(&self) -> Option<ZoneCrsInfo> {
         match self {
             Self::Fgb(fgb) => fgb.header().crs.clone().map(ZoneCrsInfo::Fgb),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(pq) => pq.geo_crs().cloned().map(ZoneCrsInfo::GeoParquet),
         }
     }
@@ -894,6 +929,7 @@ impl<S: ByteStore> ZoneSource<S> {
     pub fn file_bbox(&self) -> Option<[f64; 4]> {
         match self {
             Self::Fgb(fgb) => fgb.header().envelope,
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(pq) => pq.file_bbox(),
         }
     }
@@ -901,6 +937,7 @@ impl<S: ByteStore> ZoneSource<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         match self {
             Self::Fgb(fgb) => fgb.metrics(),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(pq) => pq.metrics(),
         }
     }
@@ -917,6 +954,7 @@ impl<S: ByteStore> ZoneSource<S> {
                 .prepare_query_with_columns(query_bbox, id_field, columns, max_features)
                 .await
                 .map(ZoneFeatureStream::Fgb),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(pq) => pq
                 .prepare_query(query_bbox, id_field, columns, max_features)
                 .await
@@ -929,6 +967,7 @@ impl<S: ByteStore> ZoneSource<S> {
 #[allow(clippy::large_enum_variant)]
 pub enum ZoneFeatureStream<S: ByteStore = DefaultZoneStore> {
     Fgb(FgbFeatureStream<S>),
+    #[cfg(feature = "parquet")]
     Geoparquet(GeoparquetFeatureStream<S>),
 }
 
@@ -936,6 +975,7 @@ impl<S: ByteStore> std::fmt::Debug for ZoneFeatureStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fgb(s) => f.debug_tuple("ZoneFeatureStream::Fgb").field(s).finish(),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(s) => f.debug_tuple("ZoneFeatureStream::Geoparquet").field(s).finish(),
         }
     }
@@ -945,6 +985,7 @@ impl<S: ByteStore> ZoneFeatureStream<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         match self {
             Self::Fgb(s) => s.metrics(),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(s) => s.metrics(),
         }
     }
@@ -952,6 +993,7 @@ impl<S: ByteStore> ZoneFeatureStream<S> {
     pub fn matched_count_hint(&self) -> Option<usize> {
         match self {
             Self::Fgb(s) => s.matched_count_hint(),
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(s) => s.matched_count_hint(),
         }
     }
@@ -959,6 +1001,7 @@ impl<S: ByteStore> ZoneFeatureStream<S> {
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
         match self {
             Self::Fgb(s) => s.next_batch().await,
+            #[cfg(feature = "parquet")]
             Self::Geoparquet(s) => s.next_batch().await,
         }
     }
@@ -1004,7 +1047,7 @@ impl<S: ByteStore> FgbZoneSource<S> {
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
-        if cogzilla_parquet::is_geoparquet_path(uri) {
+        if is_geoparquet_uri(uri) {
             return Err(IoError::InvalidZone(
                 "expected FlatGeobuf (.fgb) source; use ZoneSource::open for GeoParquet".into(),
             ));
@@ -2353,6 +2396,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    #[cfg(feature = "parquet")]
     #[tokio::test]
     async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
         use crate::zones_parquet::test_parquet_builder::{
@@ -2571,6 +2615,7 @@ mod tests {
         let _ = std::fs::remove_file(&extless_tmp);
     }
 
+    #[cfg(feature = "parquet")]
     #[tokio::test]
     async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
         use cogzilla_io::MemoryByteStore;

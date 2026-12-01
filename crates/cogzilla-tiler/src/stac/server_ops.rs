@@ -32,6 +32,7 @@ use crate::stac::server_helpers::{
 use crate::statistics::{
     compute_statistics_with_options, compute_statistics_with_options_and_ortho,
 };
+#[cfg(feature = "zarr")]
 use crate::zarr::{
     compute_zarr_asset_stats_json, compute_zarr_polygon_stats, query_zarr_point_value,
     zarr_asset_covers_bbox,
@@ -51,7 +52,7 @@ pub(crate) fn is_single_band_fast_stats(bands: &RenderStyle) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_expr_f32_plane<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+async fn render_expr_f32_plane<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     tiler_assets: &[crate::stac::StacRasterAsset<Arc<S>>],
     bbox: [f64; 4],
@@ -111,7 +112,7 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
 
 /// Concurrent point query fanout across format-polymorphic STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: Vec<NativeStacAsset<S>>,
     (x, y): (f64, f64),
@@ -131,10 +132,16 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::zarr::ZarrByteS
                 NativeStacAsset::Cog(cog) => {
                     query_cog_point_json(&ctx_c, &cog, lon, lat, unscale, nodata, &ortho_i).await
                 }
+                #[cfg(feature = "zarr")]
                 NativeStacAsset::Zarr(zarr) => {
                     query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata)
                         .await
                         .map(|pt| json!({ "coordinates": pt.coordinates, "values": pt.values, "band_names": pt.band_names }))
+                }
+                #[cfg(not(feature = "zarr"))]
+                NativeStacAsset::_Phantom(_, never) => {
+                    let _ = (x, y);
+                    match never {}
                 }
             };
             (idx, res)
@@ -164,7 +171,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::zarr::ZarrByteS
 
 /// Concurrent per-asset statistics fanout across COG and Zarr STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: Vec<NativeStacAsset<S>>,
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
@@ -213,6 +220,7 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::zarr::ZarrB
                     };
                     (nb, st)
                 }
+                #[cfg(feature = "zarr")]
                 NativeStacAsset::Zarr(zarr) => {
                     let st = if let Some(ref m) = mask_c {
                         compute_zarr_polygon_stats(
@@ -228,6 +236,11 @@ pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::zarr::ZarrB
                         .await?
                     };
                     (1usize, st)
+                }
+                #[cfg(not(feature = "zarr"))]
+                NativeStacAsset::_Phantom(_, never) => {
+                    let _ = (area_weighted, nodata);
+                    match never {}
                 }
             };
             Ok::<_, TilerError>((idx, nb, st))
@@ -265,7 +278,10 @@ pub fn asset_intersects_tile_native<S: CogBlockStore>(
             let crs = ctx.get_or_build_crs(cog)?;
             Ok(tile_box_intersects_cog(&crs, full, dst_crs, tile_bbox))
         }
+        #[cfg(feature = "zarr")]
         NativeStacAsset::Zarr(z) => Ok(zarr_asset_covers_bbox(z, dst_crs, tile_bbox)),
+        #[cfg(not(feature = "zarr"))]
+        NativeStacAsset::_Phantom(_, never) => match *never {},
     }
 }
 
@@ -309,7 +325,7 @@ pub fn check_epochs_intersect_tile_native<S: CogBlockStore>(
 
 /// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
@@ -359,7 +375,7 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::zarr::Zar
 
 /// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
@@ -407,7 +423,7 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::zarr::
 
 /// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::zarr::ZarrByteStore>(
+pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
