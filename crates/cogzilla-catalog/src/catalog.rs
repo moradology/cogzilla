@@ -1192,8 +1192,7 @@ pub fn load_catalog_json_file(
         )))
     })?;
     let json_bytes = if raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b {
-        cogzilla_codec::decompress_gzip_limited(&raw_bytes, 64 * 1024 * 1024)
-            .map_err(crate::CatalogError::BadRequest)?
+        cogzilla_codec::decompress_gzip_limited(&raw_bytes, 64 * 1024 * 1024)?
     } else {
         raw_bytes
     };
