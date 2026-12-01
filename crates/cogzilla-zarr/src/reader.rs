@@ -975,14 +975,10 @@ async fn read_chunk_coords_with_slices_and_caps(
             .collect()
             .await;
 
-        // Keep fetch errors in completion order alongside any decode errors.
-        let work_bytes = fetched
-            .iter()
-            .filter(|result| result.is_ok())
-            .count()
-            .saturating_mul(decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work_bytes, |result| {
-            let (slot, tx, ty, key, raw) = result?;
+        // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
+        let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let work_bytes = fetched.len().saturating_mul(decoded_chunk_bytes);
+        let results = decode_parallel(fetched, work_bytes, |(slot, tx, ty, key, raw)| {
             let decoded_bytes = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
             let plane_bytes = extract_2d_plane_nd(
                 effective_chunk_shape,
@@ -1457,13 +1453,9 @@ pub async fn read_timeseries_tz_slab(
         .collect()
         .await;
 
-    let work_bytes = fetched
-        .iter()
-        .filter(|result| result.is_ok())
-        .count()
-        .saturating_mul(plan.chunk_bytes);
-    let results = decode_parallel(fetched, work_bytes, |result| {
-        let (slot, raw, key) = result?;
+    let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let work_bytes = fetched.len().saturating_mul(plan.chunk_bytes);
+    let results = decode_parallel(fetched, work_bytes, |(slot, raw, key)| {
         let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
         if bytes.len() < plan.expected_bytes {
             return Err(ZarrError::Codec {

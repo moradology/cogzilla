@@ -85,10 +85,14 @@ impl Drop for Caller {
 struct Helpers(usize);
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+static CPU_BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Helpers {
     /// Takes up to `limit` helpers from what the budget has left, without waiting.
     fn acquire(limit: usize) -> Self {
-        let budget = thread::available_parallelism().map_or(1, |n| n.get());
+        let budget = *CPU_BUDGET
+            .get_or_init(|| thread::available_parallelism().map_or(1, |n| n.get()));
         let mut lent = HELPERS.load(Ordering::Relaxed);
         loop {
             let helpers = helper_share(budget, CALLERS.load(Ordering::Relaxed), lent, limit);
@@ -155,7 +159,9 @@ fn decode_with_helpers<T: Send, R: Send>(
     // The calling thread works alongside its helpers and is not handed back to the async
     // runtime: that would let the runtime start more decodes than the budget counts.
     thread::scope(|scope| {
-        let handles: Vec<_> = (0..helpers).map(|_| scope.spawn(work)).collect();
+        let handles: Vec<_> = (0..helpers)
+            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, work).ok())
+            .collect();
         work();
         for handle in handles {
             if let Err(payload) = handle.join() {
