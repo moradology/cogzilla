@@ -91,6 +91,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         chunk_key: ChunkKeyEncoding::V2 { separator: '.' }, dimension_names: None,
         attributes: std::collections::BTreeMap::new(),
         unreadable: None,
+        cf_unsigned: false,
     };
 
     let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2).await.unwrap();

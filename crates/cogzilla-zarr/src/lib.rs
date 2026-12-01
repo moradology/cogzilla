@@ -539,6 +539,12 @@ pub struct ArrayMeta {
     /// attributes, [`ArrayMeta::codecs`] holds the chain as the store states it, and every read
     /// returns this error through [`ArrayMeta::require_readable`].
     pub unreadable: Option<UnreadableArray>,
+    /// True when a signed integer stored dtype (`int8`, `int16`, `int32`, `int64`) was
+    /// bit-reinterpreted as unsigned (`uint8`, `uint16`, `uint32`, `uint64`) via the CF
+    /// `_Unsigned = "true"` / `true` attribute. Wire codecs still decode using
+    /// [`ArrayMeta::stored_dtype`], while sample decoding and nodata comparisons use the
+    /// unsigned [`ArrayMeta::dtype`].
+    pub cf_unsigned: bool,
 }
 
 /// Why a listed array cannot be decoded: the metadata field and what is wrong with its value.
@@ -722,6 +728,14 @@ impl ArrayMeta {
             };
 
         let attributes = zattrs.map(object_map).unwrap_or_default();
+        let (dtype, cf_unsigned) =
+            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?;
+        let raw_fill = fill_value(v.get("fill_value"));
+        let fill_value = if cf_unsigned {
+            raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
+        } else {
+            raw_fill
+        };
         // xarray records dimension names in v2 stores under this attribute.
         let dimension_names = attributes.get("_ARRAY_DIMENSIONS").and_then(|v| {
             v.as_array()
@@ -735,12 +749,13 @@ impl ArrayMeta {
             dtype,
             string_dtype,
             endianness,
-            fill_value: fill_value(v.get("fill_value")),
+            fill_value,
             codecs,
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
             unreadable,
+            cf_unsigned,
         })
     }
 
@@ -825,6 +840,16 @@ impl ArrayMeta {
                 .collect::<Vec<_>>()
         });
 
+        let attributes = v.get("attributes").map(object_map).unwrap_or_default();
+        let (dtype, cf_unsigned) =
+            apply_cf_unsigned(dtype, string_dtype.as_ref(), parse_cf_unsigned(&attributes)?)?;
+        let raw_fill = fill_value(v.get("fill_value"));
+        let fill_value = if cf_unsigned {
+            raw_fill.map(|fv| reinterpret_unsigned_f64(fv, dtype))
+        } else {
+            raw_fill
+        };
+
         Ok(ArrayMeta {
             version: ZarrVersion::V3,
             shape,
@@ -832,12 +857,13 @@ impl ArrayMeta {
             dtype,
             string_dtype,
             endianness,
-            fill_value: fill_value(v.get("fill_value")),
+            fill_value,
             codecs,
             chunk_key,
             dimension_names,
-            attributes: v.get("attributes").map(object_map).unwrap_or_default(),
+            attributes,
             unreadable: None,
+            cf_unsigned,
         })
     }
 
@@ -879,6 +905,22 @@ impl ArrayMeta {
         Ok(self.dtype)
     }
 
+    /// Underlying wire sample type before CF `_Unsigned` bit-reinterpretation, used by codec
+    /// pipelines (`pcodec`, `delta`, `astype`, etc.) that decode the stored representation.
+    pub fn stored_dtype(&self) -> Result<SampleType, ZarrError> {
+        let dt = self.numeric_dtype()?;
+        if !self.cf_unsigned {
+            return Ok(dt);
+        }
+        Ok(match dt {
+            SampleType::Uint8 => SampleType::Int8,
+            SampleType::Uint16 => SampleType::Int16,
+            SampleType::Uint32 => SampleType::Int32,
+            SampleType::Uint64 => SampleType::Int64,
+            other => other,
+        })
+    }
+
     /// Human-readable dtype string (preserves `"|S8"`, `"<U12"`, `"string"` on string arrays).
     pub fn dtype_label(&self) -> String {
         match &self.string_dtype {
@@ -897,11 +939,52 @@ impl ArrayMeta {
         }
     }
 
-    /// Effective nodata value: CF `_FillValue`, then `missing_value`, then Zarr `fill_value`.
+    /// Primary effective nodata value: CF `_FillValue`, then `missing_value`, then Zarr `fill_value`.
+    ///
+    /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
+    /// sentinel values are bit-reinterpreted to the unsigned type of the same width.
     pub fn effective_nodata(&self) -> Option<f64> {
+        let reinterpret = |v: f64| {
+            if self.cf_unsigned {
+                reinterpret_unsigned_f64(v, self.dtype)
+            } else {
+                v
+            }
+        };
         fill_value(self.attributes.get("_FillValue"))
-            .or_else(|| fill_value(self.attributes.get("missing_value")))
+            .map(reinterpret)
+            .or_else(|| {
+                fill_values_list(self.attributes.get("missing_value"))
+                    .into_iter()
+                    .next()
+                    .map(reinterpret)
+            })
             .or(self.fill_value)
+    }
+
+    /// All nodata sentinel values that mask pixels in this array: CF `_FillValue` (or Zarr
+    /// `fill_value` when `_FillValue` is absent) **plus** every value declared in CF
+    /// `missing_value` (scalar or JSON array), deduplicated and bit-reinterpreted under
+    /// `_Unsigned = "true"` when applicable.
+    pub fn nodata_values(&self) -> Vec<f64> {
+        let reinterpret = |v: f64| {
+            if self.cf_unsigned {
+                reinterpret_unsigned_f64(v, self.dtype)
+            } else {
+                v
+            }
+        };
+        let mut out = Vec::new();
+        let primary = fill_value(self.attributes.get("_FillValue"))
+            .map(reinterpret)
+            .or(self.fill_value);
+        if let Some(v) = primary {
+            push_unique_f64(&mut out, v);
+        }
+        for v in fill_values_list(self.attributes.get("missing_value")) {
+            push_unique_f64(&mut out, reinterpret(v));
+        }
+        out
     }
 
     /// CF `scale_factor` and `add_offset` if either is non-identity.
@@ -1065,6 +1148,98 @@ fn fill_value(v: Option<&Value>) -> Option<f64> {
             _ => None,
         },
         Some(_) => None,
+    }
+}
+
+/// Extract one or more fill/missing values from a JSON scalar or array (used for CF `missing_value`).
+fn fill_values_list(v: Option<&Value>) -> Vec<f64> {
+    match v {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.iter().filter_map(|elem| fill_value(Some(elem))).collect(),
+        Some(scalar) => fill_value(Some(scalar)).into_iter().collect(),
+    }
+}
+
+fn push_unique_f64(out: &mut Vec<f64>, v: f64) {
+    let dup = if v.is_nan() {
+        out.iter().any(|x| x.is_nan())
+    } else {
+        out.contains(&v)
+    };
+    if !dup {
+        out.push(v);
+    }
+}
+
+/// Parse the CF/NetCDF `_Unsigned` attribute (`"true"`/`"false"` case-insensitively, or JSON bool).
+fn parse_cf_unsigned(attrs: &BTreeMap<String, Value>) -> Result<bool, ZarrError> {
+    let Some(v) = attrs.get("_Unsigned") else {
+        return Ok(false);
+    };
+    match v {
+        Value::Null => Ok(false),
+        Value::Bool(b) => Ok(*b),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Ok(false),
+        other => Err(ZarrError::BadField {
+            field: "_Unsigned",
+            detail: format!("expected boolean or \"true\"/\"false\", got {other}"),
+        }),
+    }
+}
+
+/// Apply CF `_Unsigned = true` bit-reinterpretation to a parsed Zarr dtype.
+///
+/// Returns `(effective_dtype, was_reinterpreted_from_signed)`. Already-unsigned integer dtypes
+/// are accepted as a no-op; floating-point, complex, boolean, and string dtypes are rejected with
+/// [`ZarrError::BadField`] naming `_Unsigned`.
+fn apply_cf_unsigned(
+    dtype: SampleType,
+    string_dtype: Option<&StringDtype>,
+    cf_unsigned_attr: bool,
+) -> Result<(SampleType, bool), ZarrError> {
+    if !cf_unsigned_attr {
+        return Ok((dtype, false));
+    }
+    if let Some(sd) = string_dtype {
+        return Err(ZarrError::BadField {
+            field: "_Unsigned",
+            detail: format!(
+                "_Unsigned=true is not valid for string dtype {}",
+                sd.label()
+            ),
+        });
+    }
+    match dtype {
+        SampleType::Int8 => Ok((SampleType::Uint8, true)),
+        SampleType::Int16 => Ok((SampleType::Uint16, true)),
+        SampleType::Int32 => Ok((SampleType::Uint32, true)),
+        SampleType::Int64 => Ok((SampleType::Uint64, true)),
+        SampleType::Uint8 | SampleType::Uint16 | SampleType::Uint32 | SampleType::Uint64 => {
+            Ok((dtype, false))
+        }
+        other => Err(ZarrError::BadField {
+            field: "_Unsigned",
+            detail: format!(
+                "_Unsigned=true requires an integer dtype, got {}",
+                other.numpy_name()
+            ),
+        }),
+    }
+}
+
+/// Bit-reinterpret a negative signed-integer sentinel value (`_FillValue`, `missing_value`, or
+/// Zarr `fill_value`) as the unsigned integer of the same width.
+pub(crate) fn reinterpret_unsigned_f64(v: f64, effective_dtype: SampleType) -> f64 {
+    if !v.is_finite() || v.fract() != 0.0 || v >= 0.0 {
+        return v;
+    }
+    match effective_dtype {
+        SampleType::Uint8 if v >= f64::from(i8::MIN) => f64::from((v as i8) as u8),
+        SampleType::Uint16 if v >= f64::from(i16::MIN) => f64::from((v as i16) as u16),
+        SampleType::Uint32 if v >= f64::from(i32::MIN) => f64::from((v as i32) as u32),
+        SampleType::Uint64 if v >= (i64::MIN as f64) => ((v as i64) as u64) as f64,
+        _ => v,
     }
 }
 
@@ -1434,5 +1609,110 @@ mod tests {
             .find(|c| c.name == "bytes")
             .expect("bytes codec inserted");
         assert_eq!(bytes.configuration["endian"], "big");
+    }
+
+    #[test]
+    fn cf_unsigned_reinterprets_signed_integer_dtypes_and_sentinels() {
+        for (v2_dtype, v3_dtype, want_dt, want_stored, neg_fill, want_fill, neg_miss, want_miss) in [
+            ("|i1", "int8", SampleType::Uint8, SampleType::Int8, -1_i64, 255.0, -128_i64, 128.0),
+            ("<i2", "int16", SampleType::Uint16, SampleType::Int16, -1, 65535.0, -32768, 32768.0),
+            ("<i4", "int32", SampleType::Uint32, SampleType::Int32, -1, 4_294_967_295.0, i64::from(i32::MIN), 2_147_483_648.0),
+            ("<i8", "int64", SampleType::Uint64, SampleType::Int64, -1, (u64::MAX) as f64, i64::MIN, 9_223_372_036_854_775_808.0),
+        ] {
+            let zarray = serde_json::json!({
+                "zarr_format": 2,
+                "shape": [4, 4],
+                "chunks": [4, 4],
+                "dtype": v2_dtype,
+                "fill_value": neg_fill,
+                "order": "C"
+            });
+            let zattrs = serde_json::json!({
+                "_Unsigned": "true",
+                "_FillValue": neg_fill,
+                "missing_value": neg_miss
+            });
+            let m2 = ArrayMeta::from_v2_value(&zarray, Some(&zattrs)).unwrap();
+            assert_eq!(m2.dtype, want_dt);
+            assert!(m2.cf_unsigned);
+            assert_eq!(m2.stored_dtype().unwrap(), want_stored);
+            assert_eq!(m2.fill_value, Some(want_fill));
+            assert_eq!(m2.effective_nodata(), Some(want_fill));
+            assert_eq!(m2.nodata_values(), vec![want_fill, want_miss]);
+
+            let v3 = serde_json::json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": [4, 4],
+                "data_type": v3_dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+                "fill_value": neg_fill,
+                "codecs": ["bytes"],
+                "attributes": { "_Unsigned": true, "_FillValue": neg_fill }
+            });
+            let m3 = ArrayMeta::from_v3_value(&v3).unwrap();
+            assert_eq!(m3.dtype, want_dt);
+            assert!(m3.cf_unsigned);
+            assert_eq!(m3.stored_dtype().unwrap(), want_stored);
+            assert_eq!(m3.effective_nodata(), Some(want_fill));
+        }
+
+        // Case-insensitive "TRUE" and "false" / false handling.
+        let upper = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<i2","fill_value":-32768}"#,
+            Some(br#"{"_Unsigned":"TRUE"}"#),
+        )
+        .unwrap();
+        assert_eq!(upper.dtype, SampleType::Uint16);
+        assert_eq!(upper.effective_nodata(), Some(32768.0));
+
+        let false_on_f32 = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":"NaN"}"#,
+            Some(br#"{"_Unsigned":"false"}"#),
+        )
+        .unwrap();
+        assert_eq!(false_on_f32.dtype, SampleType::Float32);
+        assert!(!false_on_f32.cf_unsigned);
+
+        // Invalid _Unsigned values or nonsensical dtypes fail with BadField("_Unsigned").
+        let bad_f32 = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","fill_value":0}"#,
+            Some(br#"{"_Unsigned":"true"}"#),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bad_f32, ZarrError::BadField { field: "_Unsigned", .. }),
+            "{bad_f32}"
+        );
+
+        let bad_val = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<i2","fill_value":0}"#,
+            Some(br#"{"_Unsigned":"maybe"}"#),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(bad_val, ZarrError::BadField { field: "_Unsigned", .. }),
+            "{bad_val}"
+        );
+    }
+
+    #[test]
+    fn nodata_values_includes_both_fill_value_and_missing_value() {
+        // Explicit _FillValue + scalar missing_value
+        let m = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<f4","fill_value":0}"#,
+            Some(br#"{"_FillValue":-9999,"missing_value":-999}"#),
+        )
+        .unwrap();
+        assert_eq!(m.effective_nodata(), Some(-9999.0));
+        assert_eq!(m.nodata_values(), vec![-9999.0, -999.0]);
+
+        // Zarr fill_value (no _FillValue attr) + array missing_value
+        let m2 = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<f4","fill_value":-9999}"#,
+            Some(br#"{"missing_value":[-999, -888, -9999]}"#),
+        )
+        .unwrap();
+        assert_eq!(m2.nodata_values(), vec![-9999.0, -999.0, -888.0]);
     }
 }

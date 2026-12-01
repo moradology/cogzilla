@@ -703,6 +703,7 @@ mod tests {
             dimension_names: Some(vec![Some("time".into())]),
             attributes,
             unreadable: None,
+            cf_unsigned: false,
         }
     }
 
