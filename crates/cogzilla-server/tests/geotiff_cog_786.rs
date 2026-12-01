@@ -244,6 +244,6 @@ async fn zarr_tif_preserves_native_dtypes_and_supports_compressed_tiled_cog() {
     let idx_feat = parse_cog(&r.body).unwrap();
     assert_eq!((idx_feat.full_res().sample_type, idx_feat.full_res().compression), (SampleType::Int16, Compression::Zstd));
 
-    // 6. Invalid tiff_* parameters return 400 on /zarr.
-    assert_eq!(get(&engine, &format!("/zarr/preview/32x32.tif?url={u_i16}&variable=val&tiff_compression=lzw")).await.status, StatusCode::BAD_REQUEST);
+    // 6. Invalid tiff_* parameters return 422 on /zarr (consistent with /cog, #1215).
+    assert_eq!(get(&engine, &format!("/zarr/preview/32x32.tif?url={u_i16}&variable=val&tiff_compression=lzw")).await.status, StatusCode::UNPROCESSABLE_ENTITY);
 }
