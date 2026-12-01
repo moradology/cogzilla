@@ -10,7 +10,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join;
 
-use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
 use crate::bbox::grid::cogs_share_base_grid;
 use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_cog_grid_for_bbox};
 use crate::block_store::CogBlockStore;
@@ -38,29 +38,52 @@ fn build_band_source<'a>(
     .with_scale_offset(sc, off)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct PansharpenStripParams<'a> {
+    pub asset_bands: Option<&'a [u16]>,
+    pub eff_bbox: [f64; 4],
+    pub eff_crs: &'a CrsModel,
+    pub w: usize,
+    pub h: usize,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub bands_1based: &'a [u16; 5],
+    pub band_count: u8,
+    pub params: &'a cogzilla_kernel::PansharpenParams,
+    pub ms_resample: ResampleMode,
+    pub pan_resample: ResampleMode,
+    pub rescale_min: [f32; 3],
+    pub rescale_max: [f32; 3],
+    pub format: OutputFormat,
+    pub nodata_override: Option<f32>,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+    pub unscale: bool,
+}
+
 async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    asset_bands: Option<&[u16]>,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands_1based: &[u16; 5],
-    band_count: u8,
-    params: &cogzilla_kernel::PansharpenParams,
-    ms_resample: ResampleMode,
-    pan_resample: ResampleMode,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    p: &PansharpenStripParams<'_>,
 ) -> Result<Option<Bytes>, TilerError> {
+    let PansharpenStripParams {
+        asset_bands,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        bands_1based,
+        band_count,
+        params,
+        ms_resample,
+        pan_resample,
+        rescale_min,
+        rescale_max,
+        format,
+        nodata_override,
+        color_formula,
+        return_mask,
+        unscale,
+    } = *p;
     let Some(gpu) = ctx.gpu.as_deref() else {
         return Ok(None);
     };
@@ -141,18 +164,16 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     Ok(Some(wrap_raw_or_npy(bytes, 3, w, h, format, return_mask)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn write_pan_rgb_chunk(
     is_float: bool,
     out_planes: &mut [Vec<f32>; 3],
     rgba: &mut [u8],
     dst_off: usize,
-    r: &[f32],
-    g: &[f32],
-    b: &[f32],
+    rgb: [&[f32]; 3],
     rescale_min: [f32; 3],
     inv: [f32; 3],
 ) {
+    let [r, g, b] = rgb;
     let len = r.len();
     if is_float {
         out_planes[0][dst_off..dst_off + len].copy_from_slice(r);
@@ -172,38 +193,34 @@ fn write_pan_rgb_chunk(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    asset_bands: Option<&[u16]>,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands_1based: &[u16; 5],
-    band_count: u8,
-    params: &cogzilla_kernel::PansharpenParams,
-    ms_resample: ResampleMode,
-    pan_resample: ResampleMode,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    p: &PansharpenStripParams<'_>,
 ) -> Result<Bytes, TilerError> {
-    if let Some(bytes) = try_render_pansharpen_gpu(
-        ctx, cogs, asset_bands, eff_bbox, eff_crs, w, h, poly_mask, bands_1based, band_count,
-        params, ms_resample, pan_resample, rescale_min, rescale_max, format, nodata_override,
-        color_formula, return_mask, unscale,
-    )
-    .await?
-    {
+    if let Some(bytes) = try_render_pansharpen_gpu(ctx, cogs, p).await? {
         return Ok(bytes);
     }
+    let PansharpenStripParams {
+        asset_bands,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        bands_1based,
+        band_count,
+        params,
+        ms_resample,
+        pan_resample,
+        rescale_min,
+        rescale_max,
+        format,
+        nodata_override,
+        color_formula,
+        return_mask,
+        unscale,
+    } = *p;
 
     let count = usize::from(band_count);
     let mut eff_params = *params;
@@ -267,10 +284,27 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             } else {
                 (sub_bbox, w, sh, poly_mask)
             };
+            let ortho = OrthoOptions::default();
             let raw = Box::pin(render_same_grid_bbox_with_ortho(
-                ctx, &single_cog, slot_bbox, eff_crs, false, slot_w as u32, slot_h as u32,
-                slot_poly, &single_band, slot_resample, OutputFormat::RawF32, nodata_override,
-                None, None, return_mask, unscale, &OrthoOptions::default(),
+                ctx,
+                &single_cog,
+                &BboxRenderRequest {
+                    bbox: slot_bbox,
+                    dst_crs: eff_crs,
+                    native_preview: false,
+                    width: slot_w as u32,
+                    height: slot_h as u32,
+                    poly_mask: slot_poly,
+                    style: &single_band,
+                    resample: slot_resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask,
+                    unscale,
+                    ortho: &ortho,
+                },
             ))
             .await?;
             band_strips.push(le_bytes_to_f32_vec(&raw, slot_w * slot_h));
@@ -288,7 +322,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             );
             write_pan_rgb_chunk(
                 is_float, &mut out_planes, &mut rgba, row0 * w,
-                &hpm_r[..strip_px], &hpm_g[..strip_px], &hpm_b[..strip_px], rescale_min, inv,
+                [&hpm_r[..strip_px], &hpm_g[..strip_px], &hpm_b[..strip_px]], rescale_min, inv,
             );
         } else {
             for sy in 0..sh {
@@ -300,7 +334,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                 );
                 write_pan_rgb_chunk(
                     is_float, &mut out_planes, &mut rgba, (row0 + sy) * w,
-                    &row_r, &row_g, &row_b, rescale_min, inv,
+                    [&row_r, &row_g, &row_b], rescale_min, inv,
                 );
             }
         }

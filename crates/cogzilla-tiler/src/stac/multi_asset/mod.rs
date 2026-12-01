@@ -12,7 +12,7 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join_all;
 
-use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
 pub(crate) use crate::bbox::mixed_grid::{
     apply_bool_mask_nan, collect_needed_bands, crop_2d_f32, le_bytes_to_f32_vec, pad_bbox_for_halo,
     slot_band_at,
@@ -120,9 +120,25 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
                 },
             };
             let raw = Box::pin(render_same_grid_bbox_with_ortho(
-                ctx, &single_cog, eff_bbox, eff_crs, native_preview, w as u32, h as u32, poly_mask,
-                &single_band, resample, OutputFormat::RawF32, nodata_override, None, None,
-                return_mask, sub_unscale, ortho,
+                ctx,
+                &single_cog,
+                &BboxRenderRequest {
+                    bbox: eff_bbox,
+                    dst_crs: eff_crs,
+                    native_preview,
+                    width: w as u32,
+                    height: h as u32,
+                    poly_mask,
+                    style: &single_band,
+                    resample,
+                    format: OutputFormat::RawF32,
+                    nodata_override,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask,
+                    unscale: sub_unscale,
+                    ortho,
+                },
             ))
             .await?;
             Ok(le_bytes_to_f32_vec(&raw, w * h))
@@ -158,44 +174,73 @@ pub async fn sample_slot_footprint<S: CogBlockStore, Z: crate::stac::ZarrByteSto
         colormap: ColormapName::Grayscale,
     };
     sample_slot_footprint_with_mask_band(
-        ctx, asset, eff_bbox, eff_crs, w, h, poly_mask, &mask_band, ortho,
+        ctx,
+        asset,
+        &SlotFootprintParams {
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            mask_band: &mask_band,
+            ortho,
+        },
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SlotFootprintParams<'a> {
+    pub eff_bbox: [f64; 4],
+    pub eff_crs: &'a CrsModel,
+    pub w: usize,
+    pub h: usize,
+    pub poly_mask: Option<&'a PolygonMask>,
+    pub mask_band: &'a RenderStyle,
+    pub ortho: &'a OrthoOptions,
+}
+
 pub(crate) async fn sample_slot_footprint_with_mask_band<
     S: CogBlockStore,
     Z: crate::stac::ZarrByteStore,
 >(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    mask_band: &RenderStyle,
-    ortho: &OrthoOptions,
+    p: &SlotFootprintParams<'_>,
 ) -> Result<Vec<bool>, TilerError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
             let raw = Box::pin(render_same_grid_bbox_with_ortho(
-                ctx, &single_cog, eff_bbox, eff_crs, false, w as u32, h as u32, poly_mask,
-                mask_band, ResampleMode::Nearest, OutputFormat::RawF32, None, None, None, false,
-                false, ortho,
+                ctx,
+                &single_cog,
+                &BboxRenderRequest {
+                    bbox: p.eff_bbox,
+                    dst_crs: p.eff_crs,
+                    native_preview: false,
+                    width: p.w as u32,
+                    height: p.h as u32,
+                    poly_mask: p.poly_mask,
+                    style: p.mask_band,
+                    resample: ResampleMode::Nearest,
+                    format: OutputFormat::RawF32,
+                    nodata_override: None,
+                    custom_lut: None,
+                    color_formula: None,
+                    return_mask: false,
+                    unscale: false,
+                    ortho: p.ortho,
+                },
             ))
             .await?;
             Ok(raw
                 .chunks_exact(4)
-                .take(w * h)
+                .take(p.w * p.h)
                 .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
                 .collect())
         }
         #[cfg(feature = "zarr")]
         StacRasterAsset::Zarr(zarr) => Ok(crate::zarr::sample_zarr_footprint(
-            zarr, eff_bbox, eff_crs, w as u32, h as u32, poly_mask,
+            zarr, p.eff_bbox, p.eff_crs, p.w as u32, p.h as u32, p.poly_mask,
         )),
         #[cfg(not(feature = "zarr"))]
         StacRasterAsset::_Phantom(_, never) => match *never {},
@@ -240,7 +285,17 @@ pub async fn resolve_expr_footprint_mask_with_mode<
             Some(pos) => pos,
             None => {
                 let mask_vec = sample_slot_footprint_with_mask_band(
-                    ctx, &assets[slot], eff_bbox, eff_crs, w, h, poly_mask, mask_band, ortho,
+                    ctx,
+                    &assets[slot],
+                    &SlotFootprintParams {
+                        eff_bbox,
+                        eff_crs,
+                        w,
+                        h,
+                        poly_mask,
+                        mask_band,
+                        ortho,
+                    },
                 )
                 .await?;
                 cache.push((slot, mask_vec));

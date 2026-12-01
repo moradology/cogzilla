@@ -8,7 +8,6 @@ use cogzilla_kernel::{
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 
-use super::coord_map::BboxCoordMap;
 use super::sampler::BboxSampler;
 
 /// Three bands of band math painted as RGB: each channel's program evaluated a run of pixels
@@ -16,19 +15,17 @@ use super::sampler::BboxSampler;
 /// `(u_map, v_map)`, and rescaled by `rescale_min` and `inv`; a pixel with no place or a
 /// channel without a value is left as it is. Kept out of line, away from the other renders.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn paint_rgb_band_math(
     progs: &[cogzilla_kernel::ExprProgram; 3],
     all_srcs: &[Vec<BandSource<'_>>],
-    sample: &impl Fn(&BandSource<'_>, f32, f32) -> f32,
-    coord_map: &BboxCoordMap,
-    w: usize,
-    h: usize,
+    sampler: &BboxSampler<'_>,
     rescale_min: [f32; 3],
     inv: [f32; 3],
     rgba: &mut [u8],
 ) {
     const RUN: usize = 64;
+    let w = sampler.w;
+    let h = sampler.h;
     let npix = w * h;
     let mut rows = vec![[0.0f32; RUN]; 16];
     let mut scratch: Vec<[f32; RUN]> = Vec::new();
@@ -39,7 +36,7 @@ fn paint_rgb_band_math(
         let n = RUN.min(npix - start);
         for t in 0..n {
             let i = start + t;
-            let (u, v) = coord_map.uv(i % w, i / w, w, h);
+            let (u, v) = sampler.coord_map.uv(i % w, i / w, w, h);
             u_run[t] = u;
             v_run[t] = v;
         }
@@ -49,7 +46,7 @@ fn paint_rgb_band_math(
             for t in 0..n {
                 let (u, v) = (u_run[t], v_run[t]);
                 for k in 0..nb {
-                    rows[k][t] = if u.is_nan() { f32::NAN } else { sample(&srcs[k], u, v) };
+                    rows[k][t] = if u.is_nan() { f32::NAN } else { sampler.sample(&srcs[k], u, v) };
                 }
             }
             progs[c].eval_row_with_scratch::<RUN>(&rows[..nb], &mut scratch, &mut rgb[c]);
@@ -316,7 +313,6 @@ pub(super) fn render_cpu_raw_f32(
     out.freeze()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_cpu_rgba(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
@@ -542,20 +538,7 @@ pub(super) fn render_cpu_rgba(
                     .iter()
                     .map(|rvec| rvec.iter().map(|r| sampler.make_src(r)).collect())
                     .collect();
-                let sample_fn = |src: &cogzilla_kernel::BandSource<'_>, u: f32, v: f32| {
-                    sampler.sample(src, u, v)
-                };
-                paint_rgb_band_math(
-                    progs,
-                    &all_srcs,
-                    &sample_fn,
-                    sampler.coord_map,
-                    w,
-                    h,
-                    *rescale_min,
-                    inv,
-                    &mut rgba,
-                );
+                paint_rgb_band_math(progs, &all_srcs, sampler, *rescale_min, inv, &mut rgba);
             }
         }
         RenderStyle::Spectral {

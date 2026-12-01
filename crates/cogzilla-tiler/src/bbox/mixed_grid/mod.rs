@@ -17,16 +17,16 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 
-use self::dem::{eval_dem_planes, try_render_all_cog_dem};
-use self::encode::{EvaluatedPlanes, encode_raw_or_npy, encode_visual_rgba};
-use self::pansharpen::render_pansharpen_strips;
+use self::dem::{DemPlaneParams, eval_dem_planes, try_render_all_cog_dem};
+use self::encode::{EvaluatedPlanes, VisualEncodeParams, encode_raw_or_npy, encode_visual_rgba};
+use self::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
 
 /// Choose which asset index supplies the target native grid (the panchromatic band for
 /// pansharpening, otherwise asset `0`).
@@ -203,26 +203,29 @@ pub(crate) fn cog_native_crs_and_bbox(cog: &OpenedCog) -> Result<(CrsModel, [f64
     Ok((crs, [min_x, min_y, max_x, max_y]))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn sample_cog_slot_plane_mode<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    cog: &Arc<OpenedCog>,
-    src_band: u16,
+struct CogSlotSampleParams<'a> {
     eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
+    eff_crs: &'a CrsModel,
     w: usize,
     h: usize,
-    poly_mask: Option<&PolygonMask>,
+    poly_mask: Option<&'a PolygonMask>,
     resample: ResampleMode,
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
-    ortho: &OrthoOptions,
+    ortho: &'a OrthoOptions,
     native_preview: bool,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
+}
+
+async fn sample_cog_slot_plane_mode<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    src_band: u16,
+    p: &CogSlotSampleParams<'_>,
 ) -> Result<Vec<f32>, TilerError> {
     let single_cog = [Arc::clone(cog)];
-    let single_band = match complex_mode {
+    let single_band = match p.complex_mode {
         Some(mode) => RenderStyle::Complex {
             band_1based: src_band,
             mode,
@@ -236,26 +239,45 @@ async fn sample_cog_slot_plane_mode<S: CogBlockStore>(
         },
     };
     let raw = Box::pin(render_same_grid_bbox_with_ortho(
-        ctx, &single_cog, eff_bbox, eff_crs, native_preview, w as u32, h as u32, poly_mask,
-        &single_band, resample, OutputFormat::RawF32, nodata_override, None, None,
-        return_mask, sub_unscale, ortho,
+        ctx,
+        &single_cog,
+        &BboxRenderRequest {
+            bbox: p.eff_bbox,
+            dst_crs: p.eff_crs,
+            native_preview: p.native_preview,
+            width: p.w as u32,
+            height: p.h as u32,
+            poly_mask: p.poly_mask,
+            style: &single_band,
+            resample: p.resample,
+            format: OutputFormat::RawF32,
+            nodata_override: p.nodata_override,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: p.return_mask,
+            unscale: p.sub_unscale,
+            ortho: p.ortho,
+        },
     ))
     .await?;
-    Ok(le_bytes_to_f32_vec(&raw, w * h))
+    Ok(le_bytes_to_f32_vec(&raw, p.w * p.h))
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CogFootprintParams<'a> {
+    eff_bbox: [f64; 4],
+    eff_crs: &'a CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&'a PolygonMask>,
+    mask_band: &'a RenderStyle,
+    ortho: &'a OrthoOptions,
+}
+
 async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
     prog: &ExprProgram,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    mask_band: &RenderStyle,
-    ortho: &OrthoOptions,
+    p: &CogFootprintParams<'_>,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
     let slots: Vec<usize> = if prog.used_bands.is_empty() {
@@ -270,21 +292,37 @@ async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
         }
         s
     };
-    let mut combined = vec![false; w * h];
+    let mut combined = vec![false; p.w * p.h];
     for slot in slots {
         let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
             Some(pos) => pos,
             None => {
                 let single_cog = [Arc::clone(&cogs[slot])];
                 let raw = Box::pin(render_same_grid_bbox_with_ortho(
-                    ctx, &single_cog, eff_bbox, eff_crs, false, w as u32, h as u32, poly_mask,
-                    mask_band, ResampleMode::Nearest, OutputFormat::RawF32, None, None, None,
-                    false, false, ortho,
+                    ctx,
+                    &single_cog,
+                    &BboxRenderRequest {
+                        bbox: p.eff_bbox,
+                        dst_crs: p.eff_crs,
+                        native_preview: false,
+                        width: p.w as u32,
+                        height: p.h as u32,
+                        poly_mask: p.poly_mask,
+                        style: p.mask_band,
+                        resample: ResampleMode::Nearest,
+                        format: OutputFormat::RawF32,
+                        nodata_override: None,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: false,
+                        unscale: false,
+                        ortho: p.ortho,
+                    },
                 ))
                 .await?;
                 let mask_vec: Vec<bool> = raw
                     .chunks_exact(4)
-                    .take(w * h)
+                    .take(p.w * p.h)
                     .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
                     .collect();
                 cache.push((slot, mask_vec));
@@ -298,29 +336,49 @@ async fn resolve_cog_expr_footprint_mask<S: CogBlockStore>(
     Ok(combined)
 }
 
+pub(crate) struct MixedPlanesEncodeParams<'a> {
+    pub dem_halo: Option<(cogzilla_raster::DemAlgorithm, usize)>,
+    pub halo_poly_keep: Option<&'a [bool]>,
+    pub expr_halo: usize,
+    pub expr_progs: &'a [ExprProgram],
+    pub expr_valid_mask: Option<&'a [bool]>,
+    pub expr_rgb_masks: &'a [Option<Vec<bool>>; 3],
+    pub expr_multi_masks: &'a [Option<Vec<bool>>],
+    pub eff_bbox: [f64; 4],
+    pub eff_crs: &'a CrsModel,
+    pub w: usize,
+    pub h: usize,
+    pub format: OutputFormat,
+    pub custom_lut: Option<&'a CustomColormap>,
+    pub color_formula: Option<&'a ColorFormula>,
+    pub return_mask: bool,
+}
+
 /// Evaluate derived planes (DEM, terrain math, speckle, halo expressions) and encode into the
 /// requested output format (`RawF32`, `Npy`, or RGBA image).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     planes: &[(u16, Vec<f32>)],
     bands: &RenderStyle,
-    dem_halo: Option<(cogzilla_raster::DemAlgorithm, usize)>,
-    halo_poly_keep: Option<&[bool]>,
-    expr_halo: usize,
-    expr_progs: &[ExprProgram],
-    expr_valid_mask: Option<&[bool]>,
-    expr_rgb_masks: &[Option<Vec<bool>>; 3],
-    expr_multi_masks: &[Option<Vec<bool>>],
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    format: OutputFormat,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
+    p: &MixedPlanesEncodeParams<'_>,
 ) -> Result<Bytes, TilerError> {
+    let MixedPlanesEncodeParams {
+        dem_halo,
+        halo_poly_keep,
+        expr_halo,
+        expr_progs,
+        expr_valid_mask,
+        expr_rgb_masks,
+        expr_multi_masks,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        format,
+        custom_lut,
+        color_formula,
+        return_mask,
+    } = *p;
     let get_plane = |b1: u16| -> &[f32] {
         planes
             .iter()
@@ -330,9 +388,17 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
     };
 
     let (dem_derived, dem_shaded_rgba) = eval_dem_planes(
-        bands, &get_plane, dem_halo,
-        dem_halo.and(halo_poly_keep),
-        eff_bbox, eff_crs, w, h, custom_lut,
+        bands,
+        &get_plane,
+        &DemPlaneParams {
+            dem_halo,
+            dem_poly_keep: dem_halo.and(halo_poly_keep),
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            custom_lut,
+        },
     );
 
     let terrain_math: Option<Vec<f32>> = match bands {
@@ -433,7 +499,17 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
     }
 
     encode_visual_rgba(
-        ctx, bands, &ev, w, h, format, custom_lut, color_formula, return_mask,
+        ctx,
+        bands,
+        &ev,
+        &VisualEncodeParams {
+            w,
+            h,
+            format,
+            custom_lut,
+            color_formula,
+            return_mask,
+        },
     )
 }
 
@@ -467,8 +543,26 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     }
 
     if let Some(bytes) = try_render_all_cog_dem(
-        ctx, cogs, bbox, dst_crs, native_preview, w, h, poly_mask, bands, resample, format,
-        nodata_override, custom_lut, color_formula, return_mask, unscale, asset_bands, ortho,
+        ctx,
+        cogs,
+        &BboxRenderRequest {
+            bbox,
+            dst_crs,
+            native_preview,
+            width: w as u32,
+            height: h as u32,
+            poly_mask,
+            style: bands,
+            resample,
+            format,
+            nodata_override,
+            custom_lut,
+            color_formula,
+            return_mask,
+            unscale,
+            ortho,
+        },
+        asset_bands,
     )
     .await?
     {
@@ -492,9 +586,28 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     } = bands
     {
         return render_pansharpen_strips(
-            ctx, cogs, asset_bands, eff_bbox, eff_crs, w, h, poly_mask, bands_1based, *band_count,
-            params, *ms_resample, resample, *rescale_min, *rescale_max, format, nodata_override,
-            color_formula, return_mask, unscale,
+            ctx,
+            cogs,
+            &PansharpenStripParams {
+                asset_bands,
+                eff_bbox,
+                eff_crs,
+                w,
+                h,
+                poly_mask,
+                bands_1based,
+                band_count: *band_count,
+                params,
+                ms_resample: *ms_resample,
+                pan_resample: resample,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+                format,
+                nodata_override,
+                color_formula,
+                return_mask,
+                unscale,
+            },
         )
         .await;
     }
@@ -546,13 +659,43 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
             let src_band = slot_band_at(asset_bands, b1);
             let cog = &cogs[(b1 - 1) as usize];
             let re = sample_cog_slot_plane_mode(
-                ctx, cog, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
-                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Real),
+                ctx,
+                cog,
+                src_band,
+                &CogSlotSampleParams {
+                    eff_bbox: pad_bbox,
+                    eff_crs,
+                    w: pw,
+                    h: ph,
+                    poly_mask: None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    native_preview: false,
+                    complex_mode: Some(cogzilla_raster::ComplexMode::Real),
+                },
             )
             .await?;
             let im = sample_cog_slot_plane_mode(
-                ctx, cog, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
-                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Imag),
+                ctx,
+                cog,
+                src_band,
+                &CogSlotSampleParams {
+                    eff_bbox: pad_bbox,
+                    eff_crs,
+                    w: pw,
+                    h: ph,
+                    poly_mask: None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    native_preview: false,
+                    complex_mode: Some(cogzilla_raster::ComplexMode::Imag),
+                },
             )
             .await?;
             comp_pairs.push((re, im));
@@ -570,8 +713,23 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
             let vals = if any_halo > 0 {
                 let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
                 let padded = sample_cog_slot_plane_mode(
-                    ctx, &cogs[(b1 - 1) as usize], src_band, pad_bbox, eff_crs, pw, ph, None,
-                    resample, nodata_override, return_mask, sub_unscale, ortho, false, None,
+                    ctx,
+                    &cogs[(b1 - 1) as usize],
+                    src_band,
+                    &CogSlotSampleParams {
+                        eff_bbox: pad_bbox,
+                        eff_crs,
+                        w: pw,
+                        h: ph,
+                        poly_mask: None,
+                        resample,
+                        nodata_override,
+                        return_mask,
+                        sub_unscale,
+                        ortho,
+                        native_preview: false,
+                        complex_mode: None,
+                    },
                 )
                 .await?;
                 if let Some((_, filter_alg)) = speckle_cfg {
@@ -586,9 +744,23 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
                 }
             } else {
                 sample_cog_slot_plane_mode(
-                    ctx, &cogs[(b1 - 1) as usize], src_band, eff_bbox, eff_crs, w, h, poly_mask,
-                    resample, nodata_override, return_mask, sub_unscale, ortho,
-                    native_preview && cogs.len() == 1, slot_complex_mode,
+                    ctx,
+                    &cogs[(b1 - 1) as usize],
+                    src_band,
+                    &CogSlotSampleParams {
+                        eff_bbox,
+                        eff_crs,
+                        w,
+                        h,
+                        poly_mask,
+                        resample,
+                        nodata_override,
+                        return_mask,
+                        sub_unscale,
+                        ortho,
+                        native_preview: native_preview && cogs.len() == 1,
+                        complex_mode: slot_complex_mode,
+                    },
                 )
                 .await?
             };
@@ -614,12 +786,20 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     };
     if !expr_progs.is_empty() {
         let mut resolved = Vec::with_capacity(expr_progs.len());
+        let fp_params = CogFootprintParams {
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            mask_band: &mask_band,
+            ortho,
+        };
         for prog in expr_progs {
             if prog_needs_mask(prog) {
                 resolved.push(Some(
                     resolve_cog_expr_footprint_mask(
-                        ctx, cogs, prog, eff_bbox, eff_crs, w, h, poly_mask, &mask_band, ortho,
-                        &mut single_cog_masks,
+                        ctx, cogs, prog, &fp_params, &mut single_cog_masks,
                     )
                     .await?,
                 ));
@@ -643,20 +823,22 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
         ctx,
         &planes,
         bands,
-        dem_halo,
-        halo_poly_keep.as_deref(),
-        expr_halo,
-        expr_progs,
-        expr_valid_mask.as_deref(),
-        &expr_rgb_masks,
-        &expr_multi_masks,
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        format,
-        custom_lut,
-        color_formula,
-        return_mask,
+        &MixedPlanesEncodeParams {
+            dem_halo,
+            halo_poly_keep: halo_poly_keep.as_deref(),
+            expr_halo,
+            expr_progs,
+            expr_valid_mask: expr_valid_mask.as_deref(),
+            expr_rgb_masks: &expr_rgb_masks,
+            expr_multi_masks: &expr_multi_masks,
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            format,
+            custom_lut,
+            color_formula,
+            return_mask,
+        },
     )
 }

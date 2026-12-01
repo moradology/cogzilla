@@ -4,43 +4,26 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::CustomColormap;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::DemAlgorithm;
-use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_with_ortho};
 use crate::bbox::grid::cogs_share_base_grid;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::ortho::OrthoOptions;
 use crate::plan::RenderStyle;
 
 use super::{apply_bool_mask_nan, slot_band_at};
 
-/// When all assets are COGs and `bands` is `RenderStyle::Dem`, delegate directly to
+/// When all assets are COGs and `req.style` is `RenderStyle::Dem`, delegate directly to
 /// [`render_same_grid_bbox_with_ortho`] after validating and remapping band indices.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
+    req: &BboxRenderRequest<'_>,
     asset_bands: Option<&[u16]>,
-    ortho: &OrthoOptions,
 ) -> Result<Option<Bytes>, TilerError> {
     let RenderStyle::Dem {
         band_1based,
@@ -48,7 +31,7 @@ pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
         rescale,
         colormap,
         math,
-    } = bands
+    } = req.style
     else {
         return Ok(None);
     };
@@ -125,43 +108,40 @@ pub(crate) async fn try_render_all_cog_dem<S: CogBlockStore>(
             )
         }
     };
-    let bytes = Box::pin(render_same_grid_bbox_with_ortho(
-        ctx,
-        &read_cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        w as u32,
-        h as u32,
-        poly_mask,
-        &single_dem,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        ortho,
-    ))
-    .await?;
+    let dem_req = BboxRenderRequest {
+        style: &single_dem,
+        ..*req
+    };
+    let bytes = Box::pin(render_same_grid_bbox_with_ortho(ctx, &read_cogs, &dem_req)).await?;
     Ok(Some(bytes))
+}
+
+pub(super) struct DemPlaneParams<'a> {
+    pub dem_halo: Option<(DemAlgorithm, usize)>,
+    pub dem_poly_keep: Option<&'a [bool]>,
+    pub eff_bbox: [f64; 4],
+    pub eff_crs: &'a CrsModel,
+    pub w: usize,
+    pub h: usize,
+    pub custom_lut: Option<&'a CustomColormap>,
 }
 
 /// Evaluate DEM algorithms directly over halo-padded sampled planes (used when Zarr assets
 /// participate in `RenderStyle::Dem`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_dem_planes<'a>(
     bands: &RenderStyle,
     get_plane: &dyn Fn(u16) -> &'a [f32],
-    dem_halo: Option<(DemAlgorithm, usize)>,
-    dem_poly_keep: Option<&[bool]>,
-    eff_bbox: [f64; 4],
-    eff_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    custom_lut: Option<&CustomColormap>,
+    params: &DemPlaneParams<'_>,
 ) -> (Option<Vec<f32>>, Option<Vec<u8>>) {
+    let DemPlaneParams {
+        dem_halo,
+        dem_poly_keep,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        custom_lut,
+    } = *params;
     let RenderStyle::Dem {
         band_1based,
         algorithm,

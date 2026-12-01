@@ -11,11 +11,12 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
+use crate::bbox::core::BboxRenderRequest;
 use crate::bbox::mixed_grid::dem::try_render_all_cog_dem;
-use crate::bbox::mixed_grid::pansharpen::render_pansharpen_strips;
+use crate::bbox::mixed_grid::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
 use crate::bbox::mixed_grid::{
-    cog_native_crs_and_bbox, evaluate_and_encode_mixed_planes, render_mixed_grid_bbox_with_ortho,
-    target_grid_asset_index,
+    MixedPlanesEncodeParams, cog_native_crs_and_bbox, evaluate_and_encode_mixed_planes,
+    render_mixed_grid_bbox_with_ortho, target_grid_asset_index,
 };
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -98,8 +99,26 @@ pub async fn render_mixed_raster_bbox_with_ortho<
     if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
         let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
         if let Some(bytes) = try_render_all_cog_dem(
-            ctx, &cogs, bbox, dst_crs, native_preview, w, h, poly_mask, bands, resample, format,
-            nodata_override, custom_lut, color_formula, return_mask, unscale, asset_bands, ortho,
+            ctx,
+            &cogs,
+            &BboxRenderRequest {
+                bbox,
+                dst_crs,
+                native_preview,
+                width: w as u32,
+                height: h as u32,
+                poly_mask,
+                style: bands,
+                resample,
+                format,
+                nodata_override,
+                custom_lut,
+                color_formula,
+                return_mask,
+                unscale,
+                ortho,
+            },
+            asset_bands,
         )
         .await?
         {
@@ -139,9 +158,28 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         }
         let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
         return render_pansharpen_strips(
-            ctx, &cogs, asset_bands, eff_bbox, eff_crs, w, h, poly_mask, bands_1based, *band_count,
-            params, *ms_resample, resample, *rescale_min, *rescale_max, format, nodata_override,
-            color_formula, return_mask, unscale,
+            ctx,
+            &cogs,
+            &PansharpenStripParams {
+                asset_bands,
+                eff_bbox,
+                eff_crs,
+                w,
+                h,
+                poly_mask,
+                bands_1based,
+                band_count: *band_count,
+                params,
+                ms_resample: *ms_resample,
+                pan_resample: resample,
+                rescale_min: *rescale_min,
+                rescale_max: *rescale_max,
+                format,
+                nodata_override,
+                color_formula,
+                return_mask,
+                unscale,
+            },
         )
         .await;
     }
@@ -290,20 +328,22 @@ pub async fn render_mixed_raster_bbox_with_ortho<
         ctx,
         &planes,
         bands,
-        dem_halo,
-        halo_poly_keep.as_deref(),
-        expr_halo,
-        expr_progs,
-        expr_valid_mask.as_deref(),
-        &expr_rgb_masks,
-        &expr_multi_masks,
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        format,
-        custom_lut,
-        color_formula,
-        return_mask,
+        &MixedPlanesEncodeParams {
+            dem_halo,
+            halo_poly_keep: halo_poly_keep.as_deref(),
+            expr_halo,
+            expr_progs,
+            expr_valid_mask: expr_valid_mask.as_deref(),
+            expr_rgb_masks: &expr_rgb_masks,
+            expr_multi_masks: &expr_multi_masks,
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            format,
+            custom_lut,
+            color_formula,
+            return_mask,
+        },
     )
 }
