@@ -453,7 +453,6 @@ mod tests {
             chunk_key: ChunkKeyEncoding::V2 { separator: '.' },
             dimension_names: None,
             attributes: BTreeMap::new(),
-            order_f: false,
         };
 
         let blocks = run_async(read_chunk_window(&vstore, "var", &meta, 0, 0, 4, 4)).unwrap();

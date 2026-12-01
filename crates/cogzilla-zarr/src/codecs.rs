@@ -547,22 +547,6 @@ pub fn decode_chunk_with_shape(
 
     // Verify final decoded length matches declared chunk shape.
     ensure_exact_len(&buf, logical_bytes, "chunk", chunk_key)?;
-
-    // Zarr v2 carries endianness in dtype (not a `bytes` codec) and optional Fortran order.
-    if meta.version == ZarrVersion::V2 && !endian_handled {
-        convert_endian_to_native(&mut buf, meta.dtype.component_bytes(), meta.endianness);
-    }
-    if meta.order_f && chunk_shape.len() > 1 {
-        let f_order: Vec<usize> = (0..chunk_shape.len()).rev().collect();
-        buf = untranspose(
-            &buf,
-            chunk_shape,
-            &f_order,
-            meta.dtype.bytes_per_sample(),
-            chunk_key,
-        )?;
-    }
-
     Ok(buf)
 }
 
@@ -1138,7 +1122,6 @@ mod tests {
             chunk_key: ChunkKeyEncoding::Default { separator: '/' },
             dimension_names: None,
             attributes: Default::default(),
-            order_f: false,
         }
     }
 
@@ -1155,6 +1138,59 @@ mod tests {
 
     fn compress_zstd(src: &[u8]) -> Vec<u8> {
         cogzilla_codec::compress_zstd(src, 3).unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_v2_decode() {
+        use std::{hint::black_box, time::Instant};
+
+        const SIDE: usize = 1024;
+        const CHUNK_BYTES: usize = SIDE * SIDE * size_of::<f32>();
+        const BATCH_CHUNKS: usize = 256 * 1024 * 1024 / CHUNK_BYTES;
+
+        for (dtype, order) in [(">f4", "C"), ("<f4", "F"), ("<f4", "C")] {
+            let meta = ArrayMeta::from_v2_value(
+                &serde_json::json!({
+                    "zarr_format": 2,
+                    "shape": [SIDE, SIDE],
+                    "chunks": [SIDE, SIDE],
+                    "dtype": dtype,
+                    "order": order,
+                    "compressor": {"id": "zstd", "level": 3},
+                }),
+                None,
+            )
+            .unwrap();
+            let raw: Vec<u8> = (0..SIDE * SIDE)
+                .flat_map(|i| {
+                    let index = if order == "F" {
+                        (i % SIDE) * SIDE + i / SIDE
+                    } else {
+                        i
+                    };
+                    let value = index as f32 * 0.25 - 1.0;
+                    if dtype == ">f4" {
+                        value.to_be_bytes()
+                    } else {
+                        value.to_le_bytes()
+                    }
+                })
+                .collect();
+            let compressed = compress_zstd(&raw);
+
+            let mut batch_times = std::array::from_fn::<_, 9, _>(|_| {
+                let start = Instant::now();
+                for _ in 0..BATCH_CHUNKS {
+                    black_box(decode_chunk_bytes(&meta, black_box(&compressed), "0.0").unwrap());
+                }
+                start.elapsed()
+            });
+            batch_times.sort_unstable();
+            let mb_per_s =
+                (BATCH_CHUNKS * CHUNK_BYTES) as f64 / 1_000_000.0 / batch_times[4].as_secs_f64();
+            println!("v2 {dtype} order {order}: {mb_per_s:.2} MB/s");
+        }
     }
 
     #[test]
@@ -1496,6 +1532,145 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "c-codecs"),
+        ignore = "builds its chunks with the zstd encoder, which needs c-codecs"
+    )]
+    fn v2_and_v3_metadata_decode_identically() {
+        use serde_json::json;
+
+        let check = |v2: Value, dtype: &str, codecs: Value, raw: &[u8], expected: &[u8]| {
+            let v3 = json!({
+                "zarr_format": 3,
+                "node_type": "array",
+                "shape": v2["shape"],
+                "data_type": dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": v2["chunks"]}},
+                "codecs": codecs,
+            });
+            let v2_meta = ArrayMeta::from_v2_value(&v2, None).unwrap();
+            let v3_meta = ArrayMeta::from_v3_value(&v3).unwrap();
+            assert_eq!(
+                decode_chunk_bytes(&v2_meta, raw, "0.0").unwrap(),
+                expected,
+                "{v2}"
+            );
+            assert_eq!(
+                decode_chunk_bytes(&v3_meta, raw, "c/0/0").unwrap(),
+                expected,
+                "{v3}"
+            );
+        };
+
+        let samples = [1i16, -2, 258, 1024, -12345, 3210];
+        let big: Vec<u8> = samples.into_iter().flat_map(i16::to_be_bytes).collect();
+        let native: Vec<u8> = samples.into_iter().flat_map(i16::to_ne_bytes).collect();
+        check(
+            json!({
+                "shape": [2, 3], "chunks": [2, 3], "dtype": ">i2",
+                "compressor": {"id": "zstd", "level": 3},
+            }),
+            "int16",
+            json!([
+                {"name": "bytes", "configuration": {"endian": "big"}},
+                {"name": "zstd", "configuration": {"level": 3}},
+            ]),
+            &compress_zstd(&big),
+            &native,
+        );
+
+        let samples: [f32; 12] = std::array::from_fn(|i| i as f32 * 0.5 - 2.5);
+        let f_order: Vec<u8> = (0..4)
+            .flat_map(|col| (0..3).map(move |row| row * 4 + col))
+            .flat_map(|i| samples[i].to_le_bytes())
+            .collect();
+        let native: Vec<u8> = samples.into_iter().flat_map(f32::to_ne_bytes).collect();
+        check(
+            json!({
+                "shape": [3, 4], "chunks": [3, 4], "dtype": "<f4", "order": "F",
+                "compressor": {"id": "zlib", "level": 6},
+            }),
+            "float32",
+            json!([
+                {"name": "transpose", "configuration": {"order": [1, 0]}},
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "zlib", "configuration": {"level": 6}},
+            ]),
+            &cogzilla_codec::compress_zlib(&f_order).unwrap(),
+            &native,
+        );
+
+        let little: Vec<u8> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut kerchunk = cogzilla_codec::compress_zlib(&shuffle_bytes(&little, 4)).unwrap();
+        kerchunk.extend_from_slice(&hdf5_fletcher32(&kerchunk).to_le_bytes());
+        check(
+            json!({
+                "shape": [3, 4], "chunks": [3, 4], "dtype": "<f4",
+                "filters": [{"id": "shuffle", "elementsize": 4}, {"id": "zlib"}, {"id": "fletcher32"}],
+                "compressor": null,
+            }),
+            "float32",
+            json!([
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "shuffle", "configuration": {"elementsize": 4}},
+                {"name": "zlib"},
+                {"name": "fletcher32"},
+            ]),
+            &kerchunk,
+            &native,
+        );
+
+        let scaled: Vec<u8> = [-7i16, 0, 1, 8, 13, 127]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let native: Vec<u8> = [98.25f64, 100.0, 100.25, 102.0, 103.25, 131.75]
+            .into_iter()
+            .flat_map(f64::to_ne_bytes)
+            .collect();
+        check(
+            json!({
+                "shape": [2, 3], "chunks": [2, 3], "dtype": "<f8",
+                "filters": [
+                    {"id": "fixedscaleoffset", "dtype": "<f8", "astype": "<i2", "scale": 4.0, "offset": 100.0},
+                    {"id": "shuffle", "elementsize": 2},
+                ],
+                "compressor": {"id": "zstd", "level": 3},
+            }),
+            "float64",
+            json!([
+                {"name": "fixedscaleoffset", "configuration": {"dtype": "<f8", "astype": "<i2", "scale": 4.0, "offset": 100.0}},
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "shuffle", "configuration": {"elementsize": 2}},
+                {"name": "zstd", "configuration": {"level": 3}},
+            ]),
+            &compress_zstd(&shuffle_bytes(&scaled, 2)),
+            &native,
+        );
+
+        // numcodecs 0.15.1 Blosc(lz4, bitshuffle) on eight rows of [0, ..., 7] as <f4.
+        let blosc = b64_decode(
+            "AgE0BAABAAAAAQAAOwAAABQAAAAjAAAAHwABAJQToAEAE8gBABPyAQAfAgEAHBP8AQCAAAAAAAAAAAA=",
+        );
+        let native: Vec<u8> = (0..64)
+            .flat_map(|i| ((i % 8) as f32).to_ne_bytes())
+            .collect();
+        check(
+            json!({
+                "shape": [8, 8], "chunks": [8, 8], "dtype": "<f4",
+                "compressor": {"id": "blosc", "cname": "lz4", "clevel": 5, "shuffle": 2, "blocksize": 0},
+            }),
+            "float32",
+            json!([
+                {"name": "bytes", "configuration": {"endian": "little"}},
+                {"name": "blosc", "configuration": {"cname": "lz4", "clevel": 5, "shuffle": "bitshuffle", "typesize": 4, "blocksize": 0}},
+            ]),
+            &blosc,
+            &native,
+        );
+    }
+
+    #[test]
     fn python_parity_fixedscaleoffset_v2_shuffle_zstd_and_v3_be_blosc() {
         // 1. V2 FixedScaleOffset(f8->i2) + Shuffle(2) + Zstd
         let v2_zarray = br#"{"shape":[2,3],"chunks":[2,3],"dtype":"<f8","fill_value":0.0,"order":"C","filters":[{"id":"fixedscaleoffset","scale":100.0,"offset":250.0,"dtype":"<f8","astype":"<i2"},{"id":"shuffle","elementsize":2}],"dimension_separator":".","compressor":{"id":"zstd","level":3},"zarr_format":2}"#;
@@ -1733,7 +1908,7 @@ mod tests {
 
         // Same payload on a V2 >f4 array: pcodec outputs native endianness, must NOT double-swap!
         let f32_be_meta = ArrayMeta::from_v2(
-            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":">f4","compressor":{"id":"pco"}}"#,
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":">f4","compressor":{"id":"pcodec"}}"#,
             None,
         )
         .unwrap();

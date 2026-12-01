@@ -88,7 +88,7 @@ async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_an
         dtype: cogzilla_raster::SampleType::Float32, string_dtype: None, endianness: Endianness::Little,
         fill_value: None, codecs: vec![CodecSpec { name: "fletcher32".into(), configuration: Value::Null }],
         chunk_key: ChunkKeyEncoding::V2 { separator: '.' }, dimension_names: None,
-        attributes: std::collections::BTreeMap::new(), order_f: false,
+        attributes: std::collections::BTreeMap::new(),
     };
 
     let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2).await.unwrap();
