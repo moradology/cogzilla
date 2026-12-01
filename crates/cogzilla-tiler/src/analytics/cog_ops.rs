@@ -6,7 +6,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::StatsOptions;
-use futures_util::future::join_all;
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
@@ -19,7 +18,6 @@ use crate::geo::{
     dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
 };
 use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho, resolve_cog_rpc};
-use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::statistics::compute_statistics_with_options;
 
 /// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
@@ -217,104 +215,6 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
         item["collection"] = serde_json::json!(col);
     }
     Ok(item)
-}
-
-/// Query a single point on one COG, returning TiTiler's `/point` JSON shape.
-pub async fn query_single_cog_point_with_ortho<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    cog: &OpenedCog,
-    lon: f64,
-    lat: f64,
-    unscale: bool,
-    nodata_override: Option<f32>,
-    ortho: &OrthoOptions,
-) -> Result<serde_json::Value, TilerError> {
-    let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-        return Err(TilerError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    };
-    let sampled = sample_cog_points_at_ifd_with_ortho(
-        tiler,
-        cog,
-        0,
-        &[(norm_lon, lat)],
-        None,
-        ResampleMode::Nearest,
-        unscale,
-        nodata_override,
-        0,
-        ortho,
-    )
-    .await?;
-    if sampled.in_bounds_points == 0 {
-        return Err(TilerError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    }
-    let vals: Vec<serde_json::Value> = sampled
-        .values_as_json_rows()
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    Ok(serde_json::json!({
-        "coordinates": [lon, lat],
-        "values": vals,
-        "band_names": sampled.band_names,
-        "band_descriptions": sampled.band_descriptions,
-    }))
-}
-
-/// Query a single point across 1 or N stacked COGs concurrently.
-pub async fn query_cogs_point_with_ortho<S: CogBlockStore>(
-    tiler: &Arc<TilerContext<S>>,
-    cogs: &[Arc<OpenedCog>],
-    lon: f64,
-    lat: f64,
-    unscale: bool,
-    nodata: Option<f32>,
-    ortho: &OrthoOptions,
-) -> Result<serde_json::Value, TilerError> {
-    if cogs.len() == 1 {
-        return query_single_cog_point_with_ortho(tiler, &cogs[0], lon, lat, unscale, nodata, ortho)
-            .await;
-    }
-    let n = cogs.len();
-    let futs = cogs.iter().map(|cog| {
-        query_single_cog_point_with_ortho(tiler, cog, lon, lat, unscale, nodata, ortho)
-    });
-    let results = join_all(futs).await;
-    let mut vals = vec![serde_json::Value::Null; n];
-    let mut any_ok = false;
-    let mut first_oob: Option<TilerError> = None;
-    for (idx, res) in results.into_iter().enumerate() {
-        match res {
-            Ok(pt) => {
-                any_ok = true;
-                if let Some(v) = pt["values"].as_array().and_then(|a| a.first()) {
-                    vals[idx] = v.clone();
-                }
-            }
-            Err(e @ TilerError::NotFound(_)) => {
-                if first_oob.is_none() {
-                    first_oob = Some(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    if !any_ok {
-        return Err(first_oob.unwrap_or_else(|| {
-            TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"))
-        }));
-    }
-    let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
-    Ok(serde_json::json!({
-        "coordinates": [lon, lat],
-        "values": vals,
-        "band_names": names,
-        "band_descriptions": names,
-    }))
 }
 
 /// Compute whole-COG DEM/windowed-algorithm statistics over `TilerContext<S>`.

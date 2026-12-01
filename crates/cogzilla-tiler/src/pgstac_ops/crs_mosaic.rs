@@ -394,24 +394,3 @@ pub fn compute_part_planes_dims<S: crate::block_store::CogBlockStore>(
     }
     Ok((w, h))
 }
-
-/// Render a multi-COG item tile to RGBA with optional `color_formula`, returning `(rgba, opaque)`.
-pub async fn render_item_tile_auto_rgba<S: crate::block_store::CogBlockStore>(
-    tiler: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    mut treq: crate::cog::TileRequest,
-    color_formula: Option<&str>,
-) -> Result<(Vec<u8>, bool), TilerError> {
-    let formula = color_formula
-        .map(cogzilla_kernel::ColorFormula::parse)
-        .transpose()
-        .map_err(TilerError::BadRequest)?;
-    treq.format = OutputFormat::RawRgba;
-    let mut rgba = tiler.render_multi_cog_tile(cogs, &treq).await?.to_vec();
-    if let Some(formula) = formula {
-        formula.apply_buffer_in_place(&mut rgba, 4);
-    }
-    let dim = treq.tile_size as usize;
-    let opaque = rgba.len() == dim * dim * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
-    Ok((rgba, opaque))
-}

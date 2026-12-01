@@ -490,7 +490,7 @@ pub async fn render_zarr_rect_scalar_plane<Z: ZarrStore>(
     Ok((plane, spec, alg_halo))
 }
 
-/// Parameters for [`render_zarr_coords_to_bytes`] and [`render_zarr_coords_to_bytes_with_path`].
+/// Parameters for [`render_zarr_coords_to_bytes_with_path`].
 pub struct ZarrCoordsRenderParams<'a, Z: ZarrStore> {
     pub gpu: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,
@@ -520,12 +520,6 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrCoordsRenderParams<'_, Z> {
             .field("out_h", &self.out_h)
             .finish_non_exhaustive()
     }
-}
-
-pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
-    params: &ZarrCoordsRenderParams<'_, Z>,
-) -> Result<Bytes, ZarrError> {
-    Ok(render_zarr_coords_to_bytes_with_path(params).await?.0)
 }
 
 pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(

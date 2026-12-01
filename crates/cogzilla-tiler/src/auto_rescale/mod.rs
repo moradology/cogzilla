@@ -12,8 +12,10 @@ use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_for_band_with_caps,
 };
+#[cfg(feature = "zarr")]
 use cogzilla_kernel::ExprProgram;
 
+#[cfg(feature = "zarr")]
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
 use cogzilla_io::SyncMap;

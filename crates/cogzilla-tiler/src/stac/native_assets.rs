@@ -18,9 +18,6 @@ use crate::stac::item::{
 #[cfg(feature = "zarr")]
 use crate::zarr::{OpenedZarrAsset, zarr_zoom_range};
 
-#[cfg(feature = "zarr")]
-pub type NativeOpenedZarrAsset = OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
-
 /// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
 #[derive(Debug, Clone)]
 pub enum NativeStacAsset<S: ByteStore = cogzilla_io::CogStore> {

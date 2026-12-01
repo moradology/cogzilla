@@ -3,7 +3,9 @@
 
 use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ResampleMode, SpectralExpr};
+use cogzilla_kernel::SpectralExpr;
+#[cfg(feature = "zarr")]
+use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::ZarrGeo;
@@ -14,10 +16,10 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::point_batch::SampledPointMatrix;
 #[cfg(feature = "zarr")]
-use crate::profile::discretize_native_profile_zarr;
+use crate::profile::{discretize_native_profile_zarr, normalize_profile_parts, parse_profile_body};
 use crate::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
-    discretize_native_profile, normalize_profile_parts, parse_profile_body,
+    discretize_native_profile,
 };
 
 pub(crate) fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {

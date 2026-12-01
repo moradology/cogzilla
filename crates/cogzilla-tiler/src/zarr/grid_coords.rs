@@ -25,28 +25,6 @@ pub fn sample_zarr_scalar(
     }
 }
 
-pub fn crs_is_separable_axis(crs: &CrsModel) -> bool {
-    matches!(
-        crs,
-        CrsModel::Geographic
-            | CrsModel::Epsg3857
-            | CrsModel::WorldMercator
-            | CrsModel::CylindricalEqualArea(_)
-    )
-}
-
-pub fn crs_models_exact_same(
-    dst_crs: &CrsModel,
-    dst_epsg: Option<u16>,
-    src_crs: &CrsModel,
-    src_epsg: Option<u16>,
-) -> bool {
-    std::ptr::eq(dst_crs, src_crs)
-        || (dst_epsg.is_some() && dst_epsg == src_epsg)
-        || (matches!(dst_crs, CrsModel::Epsg3857) && matches!(src_crs, CrsModel::Epsg3857))
-        || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees())
-}
-
 #[derive(Debug)]
 pub enum ZarrRectCoords {
     Separable {

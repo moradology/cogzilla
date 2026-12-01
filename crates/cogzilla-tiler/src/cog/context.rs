@@ -481,7 +481,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         if reqs.is_empty() {
             return Vec::new();
         }
-        #[allow(unused_mut)]
         let mut results: Vec<Option<Result<Bytes, TilerError>>> =
             (0..reqs.len()).map(|_| None).collect();
 

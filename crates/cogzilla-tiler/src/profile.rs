@@ -4,7 +4,6 @@
 //! Shares the sparse Morton block-grouped coordinate sampler in [`super::point_batch`] and
 //! exact WGS84 ellipsoidal geodesic direct/inverse math in `cogzilla_proj::geodesic`.
 
-use std::collections::HashSet;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
@@ -785,18 +784,6 @@ pub fn select_zarr_profile_level(
     } else {
         Some(lvl.clone())
     }
-}
-
-/// Deduplicate touched native pixel indices helper (unused outside tests; sanity bound helper).
-#[allow(dead_code)]
-fn _unique_tiles(pts: &[(f64, f64)], tw: f64, th: f64) -> usize {
-    let mut set = HashSet::new();
-    for &(x, y) in pts {
-        if x.is_finite() && y.is_finite() {
-            set.insert(((x / tw).floor() as i64, (y / th).floor() as i64));
-        }
-    }
-    set.len()
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cogzilla_codec::{DecodedBand, DecodedTile};
+#[cfg(feature = "zarr")]
+use cogzilla_codec::DecodedBand;
+use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};

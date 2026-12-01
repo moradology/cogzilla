@@ -20,21 +20,17 @@ use crate::engine_stats::EngineStats;
 use crate::gpu::{BboxCoordSource, GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
-use crate::vector::{
-    ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
-    extract_vector_geojson, extract_vector_mvt,
-};
+use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 use crate::zarr::render::{
-    ZarrBandSelection, ZarrCoordsRenderParams, ZarrRectScalarParams, ZarrRenderOpts,
-    ZarrRenderSpec, ZarrWindowReadParams, configure_band_source, encode_zarr_npy,
-    encode_zarr_raw_tif, make_zarr_slab_key, read_zarr_window,
-    render_zarr_coords_to_bytes_with_path, render_zarr_rect_scalar_plane, resolve_zarr_tif_dtype,
-    zarr_wide_f64_dtype,
+    ZarrBandSelection, ZarrCoordsRenderParams, ZarrRenderOpts, ZarrRenderSpec,
+    ZarrWindowReadParams, configure_band_source, encode_zarr_npy, encode_zarr_raw_tif,
+    make_zarr_slab_key, read_zarr_window, render_zarr_coords_to_bytes_with_path,
+    resolve_zarr_tif_dtype, zarr_wide_f64_dtype,
 };
 
-/// Parameters for [`render_zarr_tile_raster_bytes`] and [`render_zarr_tile_raster_bytes_with_path`].
+/// Parameters for [`render_zarr_tile_raster_bytes_with_path`].
 pub struct ZarrTileRenderParams<'a, Z: ZarrStore> {
     pub gpu: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,
@@ -68,7 +64,7 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrTileRenderParams<'_, Z> {
     }
 }
 
-/// Parameters for [`render_zarr_tile_fast_256`].
+/// Parameters for `render_zarr_tile_fast_256_with_path`.
 pub struct ZarrTileFast256Params<'a, Z: ZarrStore> {
     pub gpu: Option<&'a GpuBackend>,
     pub stats: Option<&'a EngineStats>,
@@ -182,26 +178,6 @@ pub async fn render_zarr_tile_raster_bytes_with_path<Z: ZarrStore>(
         })
         .await
     }
-}
-
-/// Render a Zarr raster tile, automatically choosing the fast 256×256 path when applicable
-/// and falling back to general rendering otherwise.
-pub async fn render_zarr_tile_raster_bytes<Z: ZarrStore>(
-    params: &ZarrTileRenderParams<'_, Z>,
-) -> Result<Bytes, ZarrError> {
-    render_zarr_tile_raster_bytes_with_path(params)
-        .await
-        .map(|(b, _)| b)
-}
-
-/// Fast-path 256×256 Zarr tile renderer (CPU + optional GPU slab cache), returning encoded bytes
-/// for PNG/WebP/JPEG, GeoTIFF (`OutputFormat::RawF32`), or NumPy (`OutputFormat::Npy`).
-pub async fn render_zarr_tile_fast_256<Z: ZarrStore>(
-    params: &ZarrTileFast256Params<'_, Z>,
-) -> Result<Bytes, ZarrError> {
-    render_zarr_tile_fast_256_with_path(params)
-        .await
-        .map(|(b, _)| b)
 }
 
 async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
@@ -392,7 +368,7 @@ async fn render_zarr_tile_fast_256_with_path<Z: ZarrStore>(
 }
 
 /// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
-/// Parameters for [`query_zarr_point_result`] and [`query_zarr_point_single`].
+/// Parameters for [`query_zarr_point_result`].
 pub struct ZarrPointQueryParams<'a, Z: ZarrStore> {
     pub caches: &'a ZarrCaches,
     pub store: &'a Z,
@@ -505,15 +481,6 @@ pub async fn query_zarr_point_result<Z: ZarrStore>(
     })
 }
 
-/// Sample a single `(px, py)` coordinate (in `coord_crs` or WGS84) against a Zarr variable,
-/// returning `{ "coordinates": [px, py], "values": [val], "band_names": ["b1"] }`.
-pub async fn query_zarr_point_single<Z: ZarrStore>(
-    params: &ZarrPointQueryParams<'_, Z>,
-) -> Result<Value, ZarrError> {
-    let pt = query_zarr_point_result(params).await?;
-    Ok(json!(pt))
-}
-
 /// Compute output preview dimensions from native `(ifd_w, ifd_h)`, optional explicit `dims`,
 /// and optional `max_size` (defaulting to 1024; `0` means full native capped at 2048).
 pub fn compute_preview_dims(
@@ -586,110 +553,6 @@ pub fn compute_contour_grid_dims(
         }
     };
     Ok(dims)
-}
-
-/// Parameters for [`extract_zarr_contours_bytes`].
-pub struct ZarrContourExtractParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub caches: &'a ZarrCaches,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub dst_crs: &'a CrsModel,
-    pub dst_bounds: [f64; 4],
-    pub out_w: u32,
-    pub out_h: u32,
-    pub opts: &'a ZarrRenderOpts,
-    pub render_spec: ZarrRenderSpec,
-    pub mode: ResampleMode,
-    pub mode_extract: VectorExtractMode,
-    pub vfmt: VectorTileFormat,
-    pub contour_spec: &'a ContourExtractSpec,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrContourExtractParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrContourExtractParams")
-            .field("out_w", &self.out_w)
-            .field("out_h", &self.out_h)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Extract vector contours / isolines / polygonized features from a Zarr variable over `dst_bounds`,
-/// returning encoded GeoJSON or MVT bytes.
-pub async fn extract_zarr_contours_bytes<Z: ZarrStore>(
-    params: ZarrContourExtractParams<'_, Z>,
-) -> Result<Vec<u8>, ZarrError> {
-    let ZarrContourExtractParams {
-        gpu,
-        caches,
-        store,
-        sel_var,
-        geo,
-        selection,
-        dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        opts,
-        render_spec,
-        mode,
-        mode_extract,
-        vfmt,
-        contour_spec,
-    } = params;
-    let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(ZarrRectScalarParams {
-        store,
-        caches,
-        sel_var,
-        geo,
-        selection,
-        dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        opts,
-        spec: render_spec,
-        mode_override: Some(mode),
-        gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
-    })
-    .await?;
-
-    let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
-        plane
-            .into_iter()
-            .map(|v| {
-                if v.is_finite() {
-                    prog.eval(&[v]) as f64
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    } else {
-        plane.into_iter().map(f64::from).collect()
-    };
-
-    let grid = cogzilla_kernel::vector::ContourGrid::from_pixel_centers(
-        dst_bounds,
-        out_w as usize,
-        out_h as usize,
-        vals,
-    )
-    .map_err(|e| ZarrError::InvalidSelection { detail: e })?;
-    match vfmt {
-        VectorTileFormat::GeoJson => {
-            extract_vector_geojson(&grid, dst_crs, dst_crs, mode_extract, contour_spec)
-        }
-        VectorTileFormat::Mvt => {
-            extract_vector_mvt(&grid, dst_bounds, mode_extract, contour_spec, 0)
-        }
-    }
-    .map_err(|e| ZarrError::InvalidSelection {
-        detail: e.to_string(),
-    })
 }
 
 /// Parameters for [`compute_zarr_whole_stats_json`].
@@ -868,117 +731,3 @@ pub fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
     (seg.to_string(), None)
 }
 
-/// Parameters for [`render_zarr_contours_full`].
-pub struct ZarrContoursFullParams<'a, Z: ZarrStore> {
-    pub gpu: Option<&'a GpuBackend>,
-    pub caches: &'a ZarrCaches,
-    pub store: &'a Z,
-    pub sel_var: &'a SelectedVariable<'a>,
-    pub geo: &'a ZarrGeo,
-    pub selection: &'a ZarrBandSelection,
-    pub algorithm: Option<&'a str>,
-    pub format_param: Option<&'a str>,
-    pub contour_spec: &'a ContourExtractSpec,
-    pub bbox_param: Option<[f64; 4]>,
-    pub bbox_crs: Option<&'a (CrsModel, u16)>,
-    pub coord_crs: Option<u16>,
-    pub dst_crs_epsg: Option<u16>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    pub max_size: Option<u32>,
-    pub resample_explicit: bool,
-    pub resample_mode: ResampleMode,
-    pub opts: &'a ZarrRenderOpts,
-    pub render_spec: ZarrRenderSpec,
-}
-
-impl<Z: ZarrStore> std::fmt::Debug for ZarrContoursFullParams<'_, Z> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZarrContoursFullParams")
-            .field("algorithm", &self.algorithm)
-            .field("format_param", &self.format_param)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Parse `/zarr/contours` extraction mode and output format, resolve bounds and grid dimensions,
-/// and extract encoded GeoJSON/MVT bytes along with `(dst_bounds, dst_epsg, out_w, out_h, content_type)`.
-pub async fn render_zarr_contours_full<Z: ZarrStore>(
-    params: ZarrContoursFullParams<'_, Z>,
-) -> Result<(Vec<u8>, [f64; 4], u16, u32, u32, &'static str), ZarrError> {
-    let ZarrContoursFullParams {
-        gpu,
-        caches,
-        store,
-        sel_var,
-        geo,
-        selection,
-        algorithm,
-        format_param,
-        contour_spec,
-        bbox_param,
-        bbox_crs,
-        coord_crs,
-        dst_crs_epsg,
-        width,
-        height,
-        max_size,
-        resample_explicit,
-        resample_mode,
-        opts,
-        render_spec,
-    } = params;
-    let mode_extract = VectorExtractMode::from_contours_route_algorithm(algorithm).map_err(|e| {
-        ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        }
-    })?;
-    let vfmt = match format_param.map(str::trim) {
-        None | Some("") => VectorTileFormat::GeoJson,
-        Some(ext) => VectorTileFormat::from_ext(ext).ok_or_else(|| ZarrError::InvalidSelection {
-            detail: format!("unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"),
-        })?,
-    };
-    let (dst_crs, dst_epsg, dst_bounds) = crate::zarr::ops::resolve_zarr_contours_bounds(
-        geo,
-        bbox_param,
-        bbox_crs,
-        coord_crs,
-        dst_crs_epsg,
-    )?;
-    let (out_w, out_h) = compute_contour_grid_dims(
-        sel_var.meta.shape[sel_var.dims.x_axis] as u32,
-        sel_var.meta.shape[sel_var.dims.y_axis] as u32,
-        dst_bounds,
-        width,
-        height,
-        max_size,
-    )?;
-    let mode = if resample_explicit {
-        resample_mode
-    } else if mode_extract == VectorExtractMode::Polygonize {
-        ResampleMode::Nearest
-    } else {
-        ResampleMode::Bilinear
-    };
-    let bytes = extract_zarr_contours_bytes(ZarrContourExtractParams {
-        gpu,
-        caches,
-        store,
-        sel_var,
-        geo,
-        selection,
-        dst_crs: &dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        opts,
-        render_spec,
-        mode,
-        mode_extract,
-        vfmt,
-        contour_spec,
-    })
-    .await?;
-    Ok((bytes, dst_bounds, dst_epsg, out_w, out_h, vfmt.content_type()))
-}

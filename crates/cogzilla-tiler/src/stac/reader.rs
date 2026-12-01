@@ -10,7 +10,7 @@ use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
-use crate::buffer::{BandMeta, RasterBuffer};
+use crate::buffer::RasterBuffer;
 use crate::cog::TilerContext;
 use crate::cog_reader::{
     CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
@@ -30,10 +30,7 @@ use crate::stac::item::{
     AssetSpec, EpochFootprintMode, MultiEpochPlan, StacItem, load_stac_epochs,
     load_stac_item, plan_multi_epoch_stac,
 };
-use crate::stac::multi_asset::{
-    f32_planes_to_raster_buffer, read_mixed_raster_geobox, render_mixed_raster_bbox_with_ortho,
-    sample_slot_plane,
-};
+use crate::stac::multi_asset::{read_mixed_raster_geobox, render_mixed_raster_bbox_with_ortho};
 use crate::stac::server_helpers::expression_parts;
 use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
@@ -832,39 +829,4 @@ impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S>
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }
     }
-}
-
-/// Convenience helper: sample a single [`StacRasterAsset`] into a `(1, H, W)` [`RasterBuffer`].
-pub async fn sample_asset_to_buffer<S: CogBlockStore, Z: ZarrByteStore>(
-    ctx: &TilerContext<S>,
-    asset: &StacRasterAsset<Z>,
-    band_1based: u16,
-    geobox: &GeoBox,
-    opts: &ReadOpts,
-) -> Result<RasterBuffer, TilerError> {
-    let plane = sample_slot_plane(
-        ctx,
-        asset,
-        &crate::stac::multi_asset::SlotPlaneParams {
-            src_band: band_1based,
-            eff_bbox: geobox.bounds(),
-            eff_crs: &geobox.crs,
-            w: geobox.width as usize,
-            h: geobox.height as usize,
-            poly_mask: None,
-            resample: opts.resample,
-            nodata_override: opts.nodata_override.map(|v| v as f32),
-            return_mask: opts.return_mask,
-            sub_unscale: opts.unscale,
-            ortho: &opts.ortho,
-            native_preview: false,
-        },
-    )
-    .await?;
-    let meta = vec![BandMeta {
-        name: format!("b{band_1based}"),
-        source_sample_type: asset.sample_type(),
-        ..Default::default()
-    }];
-    Ok(f32_planes_to_raster_buffer(geobox.clone(), vec![plane], meta))
 }
