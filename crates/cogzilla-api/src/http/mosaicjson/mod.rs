@@ -174,7 +174,14 @@ where
         return Box::pin(handle_temporal_mosaic(ctx, method, segs, pq, req)).await;
     }
     if method == Method::POST && path == "/mosaic/register" {
-        return to_http_response(&engine, routes::handle_register(&engine, forwarded_prefix, req).await, if_none_match);
+        return routes::handle_register(&engine, forwarded_prefix, req).await;
+    }
+    if method == Method::DELETE
+        && let ["mosaic", cat_name] = segs
+        && *cat_name != "register"
+        && *cat_name != "tiles"
+    {
+        return routes::handle_delete(&engine, cat_name, req.headers());
     }
     if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == Some(&"tiles") {
         return routes::handle_dynamic_mosaic_tiles(&engine, segs, &pq, path, raw_query, if_none_match).await;
@@ -204,7 +211,7 @@ where
             }.await,
             [f] if *f == "feature" || f.starts_with("feature.") => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: None, feat_ext_opt: f.strip_prefix("feature."), last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
             ["feature", dims_ext] => routes::handle_mosaic_feature(&engine, &endpoint, &pq, &routes::MosaicFeaturePath { dims_ext_opt: Some(dims_ext), feat_ext_opt: None, last_seg: segs.last().copied() }, req, &mut geo_meta, &mut x_assets).await,
-            _ => return method_not_allowed_for_sub(sub),
+            _ => return method_not_allowed_for_sub(&endpoint, sub),
         };
         let mut resp = to_http_response(&engine, res, if_none_match);
         attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
@@ -224,11 +231,19 @@ where
         attach_geo_and_assets(&mut resp, geo_meta, &x_assets);
         return resp;
     }
-    method_not_allowed_for_sub(sub)
+    method_not_allowed_for_sub(&endpoint, sub)
 }
 
-fn method_not_allowed_for_sub(sub: &[&str]) -> Resp {
-    method_not_allowed_resp(if matches!(sub, ["validate" | "feature" | "points" | "profile", ..]) { "POST" } else if matches!(sub, ["statistics"]) { "GET, POST, HEAD" } else { "GET, HEAD" })
+fn method_not_allowed_for_sub(endpoint: &MosaicEndpoint, sub: &[&str]) -> Resp {
+    method_not_allowed_resp(if matches!(sub, ["validate" | "feature" | "points" | "profile", ..]) {
+        "POST"
+    } else if matches!(sub, ["statistics"]) {
+        "GET, POST, HEAD"
+    } else if sub.is_empty() && matches!(endpoint, MosaicEndpoint::NamedCatalog { .. }) {
+        "GET, HEAD, DELETE"
+    } else {
+        "GET, HEAD"
+    })
 }
 
 async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, EngineError> {

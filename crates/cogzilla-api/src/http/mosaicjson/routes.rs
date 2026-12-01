@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::{EngineError, RegisterCatalogError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, finalize_image_output, mosaic_array_in_its_type};
 use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png};
@@ -19,12 +19,12 @@ use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, v
 use crate::http::ogc::{TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{open_first_mosaic_cog, read_limited_body, web_mercator_buffered_3857_bbox};
-use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
+use crate::http::request_helpers::{open_first_mosaic_cog, plain_resp, read_limited_body, web_mercator_buffered_3857_bbox};
+use crate::http::responses::{attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
 use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
-use hyper::Request;
+use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
 use cogzilla_tiler::mosaic::catalog_ops::{
@@ -36,22 +36,117 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 use cogzilla_tiler::{DatasetReader, PointOpts};
 
 
-pub(super) async fn handle_register<B>(engine: &TileEngine, forwarded_prefix: &str, req: Request<B>) -> Result<(Bytes, &'static str), EngineError>
+fn has_json_content_type(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json"))
+}
+
+pub(super) async fn handle_register<B>(engine: &TileEngine, forwarded_prefix: &str, req: Request<B>) -> Resp
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let body_bytes = read_limited_body(req.into_body()).await?;
-    let spec: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
-    let name = validate_catalog_name(&spec)?;
-    let catalog = resolve_catalog_from_register_spec(&engine.store, &spec).await?;
-    let (count, bounds) = (catalog.len(), catalog.bounds_wgs84());
-    if engine.catalog_count() >= 256 && engine.get_catalog(&name).is_none() {
-        return Err(EngineError::BadRequest("maximum registered mosaic catalogs (256) reached".into()));
+    if let Some(resp) = crate::http::dispatch::check_admin_auth(req.headers(), engine.admin_token()) {
+        return resp;
     }
-    engine.register_catalog(name.clone(), catalog);
-    engine.tile_cache.clear();
-    Ok((Bytes::from(build_register_response_json(&name, count, bounds, forwarded_prefix).to_string()), "application/json"))
+    if !has_json_content_type(req.headers()) {
+        return json_error_resp(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        );
+    }
+    let body_bytes = match read_limited_body(req.into_body()).await {
+        Ok(b) => b,
+        Err(e) => return error_to_http_response(&e),
+    };
+    let spec: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+        Ok(v) => v,
+        Err(e) => return error_to_http_response(&EngineError::BadRequest(format!("invalid JSON body: {e}"))),
+    };
+    let name = match validate_catalog_name(&spec) {
+        Ok(n) => n,
+        Err(e) => return error_to_http_response(&e),
+    };
+    if engine.is_startup_mosaic(&name) && !engine.allow_overwrite_startup_mosaics() {
+        return json_error_resp(
+            StatusCode::FORBIDDEN,
+            &format!("mosaic catalog '{name}' is protected (registered at startup)"),
+        );
+    }
+    let catalog = match resolve_catalog_from_register_spec(&engine.store, &spec).await {
+        Ok(c) => c,
+        Err(e) => return error_to_http_response(&e),
+    };
+    let (count, bounds) = (catalog.len(), catalog.bounds_wgs84());
+    let approx_bytes = (body_bytes.len() as u64)
+        .max((count as u64).saturating_mul(256))
+        .max(1);
+    let replaced = match engine.register_dynamic_catalog(name.clone(), catalog, approx_bytes) {
+        Ok(replaced) => replaced,
+        Err(RegisterCatalogError::StartupProtected) => {
+            return json_error_resp(
+                StatusCode::FORBIDDEN,
+                &format!("mosaic catalog '{name}' is protected (registered at startup)"),
+            );
+        }
+        Err(RegisterCatalogError::MaxCatalogsReached { limit }) => {
+            return json_error_resp(
+                StatusCode::BAD_REQUEST,
+                &format!("maximum registered mosaic catalogs ({limit}) reached"),
+            );
+        }
+        Err(RegisterCatalogError::MemoryBudgetExceeded { requested_bytes, current_bytes, max_bytes }) => {
+            return json_error_resp(
+                StatusCode::INSUFFICIENT_STORAGE,
+                &format!(
+                    "registered mosaic catalog memory budget exceeded ({requested_bytes} bytes requested, {current_bytes}/{max_bytes} bytes used)"
+                ),
+            );
+        }
+    };
+    if replaced {
+        engine.tile_cache.clear();
+    }
+    let mut resp = plain_resp(
+        StatusCode::OK,
+        Bytes::from(build_register_response_json(&name, count, bounds, forwarded_prefix).to_string()),
+        "application/json",
+    );
+    resp.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+pub(super) fn handle_delete(engine: &TileEngine, name: &str, headers: &hyper::HeaderMap) -> Resp {
+    if let Some(resp) = crate::http::dispatch::check_admin_auth(headers, engine.admin_token()) {
+        return resp;
+    }
+    match engine.unregister_dynamic_catalog(name) {
+        Ok(true) => {
+            let body = serde_json::json!({ "name": name, "deleted": true }).to_string();
+            let mut resp = plain_resp(StatusCode::OK, Bytes::from(body), "application/json");
+            resp.headers_mut().insert(
+                hyper::header::CACHE_CONTROL,
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            resp
+        }
+        Ok(false) => json_error_resp(StatusCode::NOT_FOUND, &format!("mosaic catalog '{name}'")),
+        Err(RegisterCatalogError::StartupProtected) => json_error_resp(
+            StatusCode::FORBIDDEN,
+            &format!("mosaic catalog '{name}' is protected (registered at startup)"),
+        ),
+        Err(
+            RegisterCatalogError::MaxCatalogsReached { .. }
+            | RegisterCatalogError::MemoryBudgetExceeded { .. },
+        ) => unreachable!("unregister_dynamic_catalog only returns StartupProtected on Err"),
+    }
 }
 
 pub(super) async fn handle_dynamic_mosaic_tiles(
@@ -371,5 +466,336 @@ pub(super) async fn handle_mosaic_get(
         ["tiles", tms, zs, xs, ys, "assets"] => handle_tile_assets(engine, endpoint, pq, tms, (zs, xs, ys)).await,
         ["tiles", zs, xs, ys, "assets"] | [zs, xs, ys, "assets"] => handle_tile_assets(engine, endpoint, pq, "WebMercatorQuad", (zs, xs, ys)).await,
         _ => Err(EngineError::NotFound(path.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::handle_bytes_request;
+    use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+    use hyper::Method;
+    use hyper::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+
+    fn sample_mosaic_payload(name: &str) -> Bytes {
+        Bytes::from(
+            serde_json::json!({
+                "name": name,
+                "catalog": {
+                    "mosaicjson": "0.0.3",
+                    "version": "1.0.0",
+                    "minzoom": 0,
+                    "maxzoom": 4,
+                    "quadkey_zoom": 0,
+                    "bounds": [-180.0, -85.0, 180.0, 85.0],
+                    "tiles": { "0": ["https://example.com/a.tif"] }
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    fn dummy_startup_catalog() -> Arc<dyn cogzilla_tiler::deps::catalog::catalog::SceneCatalog> {
+        Arc::new(
+            MosaicJsonCatalog::from_json_str(
+                r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/startup.tif"]}}"#,
+            )
+            .expect("valid startup MosaicJSON"),
+        )
+    }
+
+    async fn send_req(
+        engine: &Arc<TileEngine>,
+        method: Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Bytes,
+    ) -> (StatusCode, hyper::HeaderMap, Bytes) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for &(k, v) in headers {
+            builder = builder.header(k, v);
+        }
+        let req = builder.body(body).unwrap();
+        let resp = handle_bytes_request(Arc::clone(engine), req).await;
+        let status = resp.status();
+        let hdrs = resp.headers().clone();
+        let bytes = resp.into_body();
+        (status, hdrs, bytes)
+    }
+
+    #[tokio::test]
+    async fn mosaic_register_and_delete_enforce_admin_token_and_json_content_type() {
+        let engine = Arc::new(
+            TileEngine::new(1024 * 1024).with_admin_token(Some("s3cr3t".into())),
+        );
+
+        // 1. Missing token -> 401 Unauthorized.
+        let (st, hdrs, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("m1"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(hdrs.get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+        assert!(engine.get_catalog("m1").is_none());
+
+        // 2. Wrong token -> 401 Unauthorized.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[
+                ("authorization", "Bearer wrong"),
+                ("content-type", "application/json"),
+            ],
+            sample_mosaic_payload("m1"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 3. Valid token + text/plain (CSRF simple request) -> 415 Unsupported Media Type.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[
+                ("authorization", "Bearer s3cr3t"),
+                ("content-type", "text/plain"),
+            ],
+            sample_mosaic_payload("m1"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(engine.get_catalog("m1").is_none());
+
+        // 4. Valid token + missing Content-Type -> 415 Unsupported Media Type.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("authorization", "Bearer s3cr3t")],
+            sample_mosaic_payload("m1"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 5. Valid Bearer token + application/json -> 200 OK.
+        let (st, _, body) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[
+                (AUTHORIZATION.as_str(), "Bearer s3cr3t"),
+                (CONTENT_TYPE.as_str(), "application/json"),
+            ],
+            sample_mosaic_payload("m1"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body: {}", String::from_utf8_lossy(&body));
+        assert!(engine.get_catalog("m1").is_some());
+
+        // 6. Valid X-Admin-Token + application/json; charset=utf-8 -> 200 OK.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[
+                ("x-admin-token", "s3cr3t"),
+                ("content-type", "application/json; charset=utf-8"),
+            ],
+            sample_mosaic_payload("m2"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(engine.get_catalog("m2").is_some());
+
+        // 7. DELETE without token -> 401 Unauthorized (catalog stays).
+        let (st, _, _) = send_req(&engine, Method::DELETE, "/mosaic/m1", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert!(engine.get_catalog("m1").is_some());
+
+        // 8. DELETE with valid token -> 200 OK, catalog removed; second DELETE -> 404.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::DELETE,
+            "/mosaic/m1",
+            &[("x-admin-token", "s3cr3t")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(engine.get_catalog("m1").is_none());
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::DELETE,
+            "/mosaic/m1",
+            &[("x-admin-token", "s3cr3t")],
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn startup_mosaic_is_protected_unless_explicitly_opted_in() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+        engine.register_catalog("boot_cat", dummy_startup_catalog());
+        assert!(engine.is_startup_mosaic("boot_cat"));
+
+        // Overwrite attempt over HTTP -> 403 Forbidden.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("boot_cat"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Delete attempt over HTTP -> 403 Forbidden, catalog remains intact.
+        let (st, _, _) =
+            send_req(&engine, Method::DELETE, "/mosaic/boot_cat", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert!(engine.get_catalog("boot_cat").is_some());
+
+        // Opt-in engine allows overwriting and deleting startup catalogs.
+        let opt_in = Arc::new(
+            TileEngine::new(1024 * 1024).with_allow_overwrite_startup_mosaics(true),
+        );
+        opt_in.register_catalog("boot_cat", dummy_startup_catalog());
+
+        let (st, _, _) = send_req(
+            &opt_in,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("boot_cat"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _, _) =
+            send_req(&opt_in, Method::DELETE, "/mosaic/boot_cat", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(opt_in.get_catalog("boot_cat").is_none());
+    }
+
+    #[tokio::test]
+    async fn registering_new_mosaic_preserves_tile_cache_while_replace_clears_it() {
+        let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+            1024 * 1024,
+        ));
+        engine.tile_cache.insert(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url=a.tif".into(),
+            Bytes::from_static(b"cached-tile"),
+            "image/png",
+        );
+        assert!(engine.tile_cache.get("/cog/tiles/WebMercatorQuad/0/0/0.png?url=a.tif").is_some());
+
+        // Registering a brand-new mosaic must NOT flush tile_cache.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("fresh_cat"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            engine
+                .tile_cache
+                .get("/cog/tiles/WebMercatorQuad/0/0/0.png?url=a.tif")
+                .is_some(),
+            "registering a new mosaic must not wipe existing tile_cache entries"
+        );
+
+        // Replacing an existing dynamic mosaic clears tile_cache to avoid serving stale tiles.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("fresh_cat"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            engine
+                .tile_cache
+                .get("/cog/tiles/WebMercatorQuad/0/0/0.png?url=a.tif")
+                .is_none(),
+            "replacing an existing mosaic should invalidate cached tiles"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_mosaic_registry_enforces_byte_budget_and_reclaims_on_delete() {
+        let payload = sample_mosaic_payload("cat_a");
+        let budget = (payload.len() as u64).max(256) + 128;
+        let engine = Arc::new(
+            TileEngine::new(1024 * 1024).with_max_registered_mosaic_bytes(budget),
+        );
+
+        // First registration fits within budget.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            payload,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let used = engine.registered_mosaic_bytes();
+        assert!(used > 0 && used <= budget);
+
+        // Second distinct catalog pushes total over budget -> 507 Insufficient Storage.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("cat_b"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE);
+        assert!(engine.get_catalog("cat_b").is_none());
+        assert_eq!(engine.registered_mosaic_bytes(), used);
+
+        // Replacing cat_a in place reuses its own budget slice -> 200 OK.
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("cat_a"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(engine.registered_mosaic_bytes(), used);
+
+        // Deleting cat_a frees its bytes so cat_b can now register.
+        let (st, _, _) =
+            send_req(&engine, Method::DELETE, "/mosaic/cat_a", &[], Bytes::new()).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(engine.registered_mosaic_bytes(), 0);
+
+        let (st, _, _) = send_req(
+            &engine,
+            Method::POST,
+            "/mosaic/register",
+            &[("content-type", "application/json")],
+            sample_mosaic_payload("cat_b"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(engine.get_catalog("cat_b").is_some());
     }
 }

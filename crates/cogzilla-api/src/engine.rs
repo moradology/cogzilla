@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime};
 use cogzilla_tiler::deps::io::{ByteBudget, CogStore, EvictTarget, OpenedCog};
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::TilerContext;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 
 pub use cogzilla_tiler::cog::{
     BandRequest, EngineStats, TileRequest, block_in_place_if_multithread, draws_one_grey_band,
@@ -44,6 +44,47 @@ pub struct EngineBootConfig {
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
 pub const DEFAULT_MOSAICJSON_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Maximum number of registered named mosaic catalogs per [`TileEngine`].
+pub const DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS: usize = 256;
+
+/// Default cumulative byte budget for dynamically registered mosaic catalogs (64 MiB).
+pub const DEFAULT_MAX_REGISTERED_MOSAIC_BYTES: u64 = 64 * 1024 * 1024;
+
+const ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV: &str = "COGZILLA_ALLOW_OVERWRITE_STARTUP_MOSAICS";
+const MAX_REGISTERED_MOSAIC_BYTES_ENV: &str = "COGZILLA_MAX_REGISTERED_MOSAIC_BYTES";
+
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn env_u64_positive(var: &str, default: u64) -> u64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+/// Errors returned when mutating dynamically registered mosaic catalogs via HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterCatalogError {
+    /// Target catalog was registered at startup (`--mosaic` / `COGZILLA_MOSAIC`) and is protected.
+    StartupProtected,
+    /// Dynamic mosaic catalog count ceiling was reached.
+    MaxCatalogsReached { limit: usize },
+    /// Aggregate memory budget for dynamically registered mosaic catalogs would be exceeded.
+    MemoryBudgetExceeded {
+        requested_bytes: u64,
+        current_bytes: u64,
+        max_bytes: u64,
+    },
+}
 
 struct DocCacheEntry<V> {
     value: V,
@@ -233,6 +274,13 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
+    startup_mosaics: DashSet<String, ahash::RandomState>,
+    dynamic_catalog_bytes: DashMap<String, u64, ahash::RandomState>,
+    dynamic_catalog_total_bytes: AtomicU64,
+    max_registered_mosaic_bytes: u64,
+    catalog_registry_lock: std::sync::Mutex<()>,
+    allow_overwrite_startup_mosaics: bool,
+    admin_token: Option<String>,
     pub stac_cache: cogzilla_tiler::stac::BoundedStacCache,
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache,
@@ -261,6 +309,11 @@ impl std::fmt::Debug for TileEngine {
         f.debug_struct("TileEngine")
             .field("scenes", &self.scenes.len())
             .field("catalogs", &self.catalogs.len())
+            .field("startup_mosaics", &self.startup_mosaics.len())
+            .field("registered_mosaic_bytes", &self.registered_mosaic_bytes())
+            .field("max_registered_mosaic_bytes", &self.max_registered_mosaic_bytes)
+            .field("allow_overwrite_startup_mosaics", &self.allow_overwrite_startup_mosaics)
+            .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
             .field("tile_cache", &self.tile_cache)
             .field("aimd", &self.aimd)
             .field("gpu_enabled", &self.gpu.is_some())
@@ -297,6 +350,16 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
+            startup_mosaics: DashSet::with_hasher(ahash::RandomState::new()),
+            dynamic_catalog_bytes: DashMap::with_hasher(ahash::RandomState::new()),
+            dynamic_catalog_total_bytes: AtomicU64::new(0),
+            max_registered_mosaic_bytes: env_u64_positive(
+                MAX_REGISTERED_MOSAIC_BYTES_ENV,
+                DEFAULT_MAX_REGISTERED_MOSAIC_BYTES,
+            ),
+            catalog_registry_lock: std::sync::Mutex::new(()),
+            allow_overwrite_startup_mosaics: env_flag_enabled(ALLOW_OVERWRITE_STARTUP_MOSAICS_ENV),
+            admin_token: None,
             stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
             geoparquet_cache: cogzilla_tiler::BoundedGeoparquetCache::default(),
@@ -311,6 +374,62 @@ impl TileEngine {
             trust_proxy_headers: false,
             public_url: None,
         }
+    }
+
+    /// Configure an explicit admin token on this engine (overrides `COGZILLA_ADMIN_TOKEN`).
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token.and_then(|t| {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        self
+    }
+
+    /// Configure whether HTTP `POST /mosaic/register` and `DELETE /mosaic/{name}` may modify
+    /// startup-registered (`--mosaic` / `COGZILLA_MOSAIC`) catalogs (default `false`).
+    pub fn with_allow_overwrite_startup_mosaics(mut self, allow: bool) -> Self {
+        self.allow_overwrite_startup_mosaics = allow;
+        self
+    }
+
+    /// Configure the maximum aggregate byte budget for dynamically registered mosaic catalogs.
+    pub fn with_max_registered_mosaic_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_registered_mosaic_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Effective admin token protecting mutating control-plane routes (`POST /admin/clear-cache`,
+    /// `POST /mosaic/register`, `DELETE /mosaic/{name}`), checking this engine's explicit override
+    /// first and falling back to [`crate::config::Config::global()`].
+    #[inline]
+    pub fn admin_token(&self) -> Option<&str> {
+        self.admin_token
+            .as_deref()
+            .or_else(|| crate::config::Config::global().admin_token.as_deref())
+    }
+
+    /// Whether HTTP requests may overwrite or delete startup-registered mosaic catalogs.
+    #[inline]
+    pub fn allow_overwrite_startup_mosaics(&self) -> bool {
+        self.allow_overwrite_startup_mosaics
+    }
+
+    /// Whether `name` was registered as a protected startup mosaic catalog.
+    #[inline]
+    pub fn is_startup_mosaic(&self, name: &str) -> bool {
+        self.startup_mosaics.contains(name)
+    }
+
+    /// Approximate cumulative memory bytes currently held by dynamically registered mosaic catalogs.
+    #[inline]
+    pub fn registered_mosaic_bytes(&self) -> u64 {
+        self.dynamic_catalog_total_bytes.load(Ordering::Acquire)
+    }
+
+    /// Maximum cumulative memory bytes permitted for dynamically registered mosaic catalogs.
+    #[inline]
+    pub fn max_registered_mosaic_bytes(&self) -> u64 {
+        self.max_registered_mosaic_bytes
     }
 
     /// Configure whether this engine honors `X-Forwarded-Host`, `X-Forwarded-Proto`, and
@@ -470,9 +589,94 @@ impl TileEngine {
         }
     }
 
-    /// Register a pluggable spatial catalog (`SceneCatalog`) for `/mosaic/{name}/tiles`.
+    /// Register a startup/static spatial catalog (`SceneCatalog`) for `/mosaic/{name}/tiles`.
+    ///
+    /// Catalogs registered through this method (including `--mosaic` / `COGZILLA_MOSAIC` at boot)
+    /// are protected from HTTP overwrite/deletion unless `allow_overwrite_startup_mosaics` is enabled.
     pub fn register_catalog(&self, name: impl Into<String>, catalog: Arc<dyn SceneCatalog>) {
-        self.catalogs.insert(name.into(), catalog);
+        let _guard = self
+            .catalog_registry_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let name = name.into();
+        if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(&name) {
+            self.dynamic_catalog_total_bytes
+                .fetch_sub(old_bytes, Ordering::AcqRel);
+        }
+        self.startup_mosaics.insert(name.clone());
+        self.catalogs.insert(name, catalog);
+    }
+
+    /// Dynamically register or replace a spatial catalog via HTTP `POST /mosaic/register`.
+    ///
+    /// Enforces startup-catalog protection, the catalog count cap, and the aggregate byte budget.
+    /// Returns `Ok(true)` if an existing catalog with `name` was replaced, or `Ok(false)` if `name`
+    /// is newly registered.
+    pub fn register_dynamic_catalog(
+        &self,
+        name: String,
+        catalog: Arc<dyn SceneCatalog>,
+        approx_bytes: u64,
+    ) -> Result<bool, RegisterCatalogError> {
+        let _guard = self
+            .catalog_registry_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.startup_mosaics.contains(&name) && !self.allow_overwrite_startup_mosaics {
+            return Err(RegisterCatalogError::StartupProtected);
+        }
+        let exists = self.catalogs.contains_key(&name);
+        if !exists && self.catalogs.len() >= DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS {
+            return Err(RegisterCatalogError::MaxCatalogsReached {
+                limit: DEFAULT_MAX_REGISTERED_MOSAIC_CATALOGS,
+            });
+        }
+        let requested_bytes = approx_bytes.max(1);
+        let old_bytes = self
+            .dynamic_catalog_bytes
+            .get(&name)
+            .map(|v| *v)
+            .unwrap_or(0);
+        let current_bytes = self.dynamic_catalog_total_bytes.load(Ordering::Acquire);
+        let next_bytes = current_bytes
+            .saturating_sub(old_bytes)
+            .saturating_add(requested_bytes);
+        if next_bytes > self.max_registered_mosaic_bytes {
+            return Err(RegisterCatalogError::MemoryBudgetExceeded {
+                requested_bytes,
+                current_bytes,
+                max_bytes: self.max_registered_mosaic_bytes,
+            });
+        }
+        let replaced = self.catalogs.insert(name.clone(), catalog).is_some();
+        self.dynamic_catalog_bytes.insert(name, requested_bytes);
+        self.dynamic_catalog_total_bytes
+            .store(next_bytes, Ordering::Release);
+        Ok(replaced)
+    }
+
+    /// Remove a dynamically registered spatial catalog via HTTP `DELETE /mosaic/{name}`.
+    ///
+    /// Returns `Ok(true)` if the catalog was removed, `Ok(false)` if no catalog with `name`
+    /// existed, or `Err(RegisterCatalogError::StartupProtected)` if `name` is a protected startup
+    /// catalog.
+    pub fn unregister_dynamic_catalog(&self, name: &str) -> Result<bool, RegisterCatalogError> {
+        let _guard = self
+            .catalog_registry_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.startup_mosaics.contains(name) && !self.allow_overwrite_startup_mosaics {
+            return Err(RegisterCatalogError::StartupProtected);
+        }
+        let removed = self.catalogs.remove(name).is_some();
+        if removed {
+            self.startup_mosaics.remove(name);
+            if let Some((_, old_bytes)) = self.dynamic_catalog_bytes.remove(name) {
+                self.dynamic_catalog_total_bytes
+                    .fetch_sub(old_bytes, Ordering::AcqRel);
+            }
+        }
+        Ok(removed)
     }
 
     pub fn get_catalog(&self, name: &str) -> Option<Arc<dyn SceneCatalog>> {
