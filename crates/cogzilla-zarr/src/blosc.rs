@@ -16,10 +16,15 @@ const BLOSC_DOSHUFFLE: u8 = 0x01;
 const BLOSC_MEMCPYED: u8 = 0x02;
 const BLOSC_DOBITSHUFFLE: u8 = 0x04;
 const BLOSC_DODELTA: u8 = 0x08;
-// Bit 4 (0x10) is set by c-blosc when a block is NOT split (e.g. zstd, zlib, or nosplit);
-// when bit 4 is clear AND BLOSC_DOSHUFFLE is set (blosclz/lz4), the block is split into
-// `typesize` streams.
+// Bit 4 (0x10) is set by c-blosc when blocks are NOT split. With c-blosc's default split mode
+// that is zstd, and any chunk whose typesize is above 16 or whose block holds fewer than 128
+// elements. When the bit is clear (blosclz, lz4, lz4hc, zlib), each full block is split into
+// `typesize` streams, whichever shuffle mode was used: none, byte-shuffle or bitshuffle.
 const BLOSC_NON_SPLIT: u8 = 0x10;
+// c-blosc `blosc_d` also refuses to split above this typesize or below this element count, so
+// that chunks written before the no-split bit existed (bit clear, block not split) still read.
+const BLOSC_MAX_SPLITS: usize = 16;
+const BLOSC_MIN_BUFFERSIZE: usize = 128;
 
 // Compressor codes stored in bits 5..7 of `flags`
 const COMP_BLOSCLZ: u8 = 0;
@@ -142,10 +147,12 @@ pub fn decompress_blosc(
     }
 
     let compcode = hdr.compcode();
-    let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0;
-    let do_bitshuffle = (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
+    // c-blosc applies one filter: byte-shuffle when its flag is set and typesize > 1, otherwise
+    // bitshuffle when that flag is set.
+    let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
+    let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
     let do_delta = (hdr.flags & BLOSC_DODELTA) != 0;
-    let split = do_shuffle && (hdr.flags & BLOSC_NON_SPLIT) == 0;
+    let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
 
     let mut out = vec![0u8; hdr.nbytes];
     let mut block_scratch = Vec::with_capacity(hdr.blocksize);
@@ -178,13 +185,22 @@ pub fn decompress_blosc(
         let mut pos = bstart as usize;
         block_scratch.clear();
 
-        // Blosc 1.x splits a full block into `typesize` independent streams when BLOSC_SPLIT is
-        // set; the trailing partial block (`bsize < hdr.blocksize`) is never split.
+        // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
+        // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
         let is_split_block = split
-            && hdr.typesize > 1
-            && bsize == hdr.blocksize
-            && bsize >= hdr.typesize
-            && bsize % hdr.typesize == 0;
+            && hdr.typesize <= BLOSC_MAX_SPLITS
+            && bsize / hdr.typesize >= BLOSC_MIN_BUFFERSIZE
+            && bsize == hdr.blocksize;
+        if is_split_block && !bsize.is_multiple_of(hdr.typesize) {
+            // c-blosc rejects this too: the streams would not cover the block.
+            return Err(blosc_err(
+                chunk_key,
+                format!(
+                    "split block {j} of {bsize} bytes is not a multiple of typesize {}",
+                    hdr.typesize
+                ),
+            ));
+        }
         let nstreams = if is_split_block { hdr.typesize } else { 1 };
         let stream_uncomp = bsize / nstreams;
 
@@ -245,7 +261,11 @@ pub fn decompress_blosc(
 
         // Apply inverse filter(s) to the decoded block.
         let filtered = if do_bitshuffle {
-            unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+            if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
+                unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+            } else {
+                block_scratch.clone()
+            }
         } else if do_shuffle {
             unshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
         } else {
@@ -270,6 +290,17 @@ pub fn decompress_blosc(
     }
 
     Ok(out)
+}
+
+/// Whether c-blosc 1.x bit-shuffled a block of `bsize` bytes that carries the bitshuffle flag.
+///
+/// `blosc_internal_bitshuffle` (c-blosc `blosc/shuffle.c`) transposes a block only when its
+/// whole-element count is a multiple of 8, then copies the bytes after the last whole element.
+/// Any other block is stored as-is with the flag still set, and `blosc_c`/`blosc_d` skip the
+/// filter for a block shorter than one element. The count is per block, so the partial last
+/// block of a chunk is judged on its own length.
+fn blosc_block_is_bitshuffled(bsize: usize, typesize: usize) -> bool {
+    bsize >= typesize && (bsize / typesize).is_multiple_of(8)
 }
 
 fn decompress_blosc_stream(
@@ -467,24 +498,27 @@ mod tests {
     #[test]
     fn blosc_trailing_partial_block_is_not_split() {
         // Construct a valid Blosc 1.x split-shuffle payload with 2 blocks:
-        // block 0: full blocksize=16 (typesize=4 -> 4 split streams of 4 uncompressed bytes each)
-        // block 1: trailing partial bsize=8 < blocksize=16 (NOT split -> 1 stream of 8 bytes)
+        // block 0: full blocksize=512 (typesize=4, 128 elements -> 4 split streams of 128
+        //          uncompressed bytes each; c-blosc does not split a block of fewer elements)
+        // block 1: trailing partial bsize=8 < blocksize (NOT split -> 1 stream of 8 bytes)
         let typesize = 4usize;
-        let blocksize = 16usize;
-        let nbytes = 24usize;
-        let b0_shuffled = [
-            0u8, 4, 8, 12, // stream 0
-            1, 5, 9, 13, // stream 1
-            2, 6, 10, 14, // stream 2
-            3, 7, 11, 15, // stream 3
-        ];
-        let b1_shuffled = [16u8, 20, 17, 21, 18, 22, 19, 23];
+        let blocksize = 512usize;
+        let nbytes = 520usize;
+        let expected: Vec<u8> = (0..nbytes).map(|i| (i * 7 % 251) as u8).collect();
+        let shuffle = |raw: &[u8]| -> Vec<u8> {
+            let count = raw.len() / typesize;
+            (0..raw.len())
+                .map(|k| raw[(k % count) * typesize + k / count])
+                .collect()
+        };
+        let b0_shuffled = shuffle(&expected[..blocksize]);
+        let b1_shuffled = shuffle(&expected[blocksize..]);
 
         let mut buf = vec![0u8; 16 + 8]; // 16-byte header + 2 * 4-byte bstarts
         let b0_start = buf.len() as i32;
-        for s in 0..4 {
-            buf.extend_from_slice(&4i32.to_le_bytes()); // uncompressed stream
-            buf.extend_from_slice(&b0_shuffled[s * 4..(s + 1) * 4]);
+        for stream in b0_shuffled.chunks_exact(128) {
+            buf.extend_from_slice(&128i32.to_le_bytes()); // uncompressed stream
+            buf.extend_from_slice(stream);
         }
         let b1_start = buf.len() as i32;
         buf.extend_from_slice(&8i32.to_le_bytes()); // single unsplit stream for partial block
@@ -502,7 +536,6 @@ mod tests {
         buf[20..24].copy_from_slice(&b1_start.to_le_bytes());
 
         let decoded = decompress_blosc(&buf, nbytes, "era5/0.0.0").unwrap();
-        let expected: Vec<u8> = (0u8..24).collect();
         assert_eq!(decoded, expected);
     }
 

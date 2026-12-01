@@ -257,6 +257,134 @@ async fn codec_chain_decodes_v2_v3_and_big_endian_fixtures_identically() {
 }
 
 #[tokio::test]
+async fn codec_matrix_decodes_to_reference() {
+    use cogzilla_zarr::{
+        ShardIndexCache, ShardingConfig, ZarrError, ZarrNode, sharding::read_sharded_inner_chunk,
+    };
+
+    let Some(dir) = fixtures_dir() else {
+        eprintln!("skipping: benches/fixtures/zarr not generated");
+        return;
+    };
+
+    async fn decode_fixture_chunk(
+        store: &FsStore,
+        name: &str,
+        meta: &ArrayMeta,
+        index: &[u64],
+    ) -> Result<Option<Vec<u8>>, ZarrError> {
+        let key = format!("{name}/{}", meta.chunk_key(index));
+        store
+            .get(&key)
+            .await?
+            .map(|raw| decode_chunk_bytes(meta, &raw, &key))
+            .transpose()
+    }
+
+    let mut failures = Vec::new();
+    // Array totals from gen_codecs in benches/generate_zarr_fixtures.py, including both references.
+    for (store_name, expected_arrays) in [("codecs_v2.zarr", 24), ("codecs_v3.zarr", 24)] {
+        let store = FsStore::new(dir.join(store_name));
+        let hierarchy = match ZarrHierarchy::open(&store).await {
+            Ok(hierarchy) => hierarchy,
+            Err(err) => {
+                failures.push(format!("{store_name}: {err}"));
+                continue;
+            }
+        };
+        let index_cache = ShardIndexCache::new();
+        let mut checked_arrays = 0;
+        for (name, node) in &hierarchy.nodes {
+            let ZarrNode::Array(meta) = node else {
+                continue;
+            };
+            let (reference_name, dtype) = if name.ends_with("_steps") {
+                ("uncompressed_steps", SampleType::Int32)
+            } else {
+                ("uncompressed", SampleType::Float32)
+            };
+            let Some(reference) = hierarchy.array(reference_name) else {
+                failures.push(format!("{store_name}/{name}: missing {reference_name}"));
+                continue;
+            };
+            let sharding = match ShardingConfig::from_meta(meta) {
+                Ok(config) => config,
+                Err(err) => {
+                    failures.push(format!("{store_name}/{name}: {err}"));
+                    continue;
+                }
+            };
+            let chunk_shape = match &sharding {
+                Some(config) => &config.inner_chunk_shape,
+                None => &meta.chunk_shape,
+            };
+            if meta.dtype != dtype
+                || reference.dtype != dtype
+                || meta.shape != reference.shape
+                || *chunk_shape != reference.chunk_shape
+            {
+                failures.push(format!(
+                    "{store_name}/{name}: incompatible dtype, shape or chunk shape for {reference_name}"
+                ));
+                continue;
+            }
+            let [rows, cols] = reference.chunks_per_dim()[..] else {
+                failures.push(format!("{store_name}/{name}: expected a 2D array"));
+                continue;
+            };
+            checked_arrays += 1;
+            for row in 0..rows {
+                for col in 0..cols {
+                    let index = [row, col];
+                    let decoded = match &sharding {
+                        Some(config) => {
+                            read_sharded_inner_chunk(
+                                &store,
+                                name,
+                                meta,
+                                config,
+                                &index_cache,
+                                &index,
+                            )
+                            .await
+                        }
+                        None => decode_fixture_chunk(&store, name, meta, &index).await,
+                    };
+                    let failure = match decoded {
+                        Ok(Some(actual)) if name != reference_name => {
+                            match decode_fixture_chunk(&store, reference_name, reference, &index)
+                                .await
+                            {
+                                Ok(Some(expected)) if actual == expected => continue,
+                                Ok(Some(_)) => {
+                                    format!("decoded bytes differ from {reference_name}")
+                                }
+                                Ok(None) => format!("{reference_name} chunk is missing"),
+                                Err(err) => format!("{reference_name}: {err}"),
+                            }
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => "chunk is missing".to_string(),
+                        Err(err) => err.to_string(),
+                    };
+                    failures.push(format!("{store_name}/{name} chunk {index:?}: {failure}"));
+                }
+            }
+        }
+        if checked_arrays != expected_arrays {
+            failures.push(format!(
+                "{store_name}: checked {checked_arrays} arrays, expected {expected_arrays}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "codec matrix failures\n{}",
+        failures.join("\n")
+    );
+}
+
+#[tokio::test]
 async fn sparse_holes_fixture_maps_missing_chunks_to_none() {
     let Some(dir) = fixtures_dir() else {
         eprintln!("skipping: benches/fixtures/zarr not generated");

@@ -69,10 +69,14 @@ pub fn unshuffle_bytes(
     Ok(out)
 }
 
-/// Bit-unshuffle (inverse of Blosc/numcodecs bitshuffle).
+/// Bit-unshuffle a buffer whose bits were transposed across all of its elements.
 ///
 /// Groups of 8 elements (`8 * elem_size` bytes) have their bits transposed across the 8 elements;
 /// trailing elements `< 8` are byte-unshuffled, and any remaining bytes `< elem_size` are copied.
+///
+/// Blosc does not use the trailing-element rule: c-blosc stores a block whose element count is
+/// not a multiple of 8 as-is. `blosc::decompress_blosc` therefore calls this only for blocks
+/// with a multiple-of-8 element count and copies the others.
 pub fn unbitshuffle_bytes(
     src: &[u8],
     elem_size: usize,
@@ -115,7 +119,7 @@ pub fn unbitshuffle_bytes(
         }
     }
 
-    // Trailing elements (< 8) are byte-shuffled by Blosc/bitshuffle.
+    // Trailing elements (< 8) are byte-unshuffled (standalone `bitshuffle` codec only; see above).
     let rem_elems = n_elems - block_elems;
     if rem_elems > 0 {
         let rem_bytes = rem_elems * elem_size;
