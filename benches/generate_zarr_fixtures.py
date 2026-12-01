@@ -204,7 +204,18 @@ def gen_v3_sharding_pair(out_dir: Path, data: np.ndarray) -> None:
 
 
 def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
-    """v2 and v3 codec matrices: blosc-zstd/lz4/blosclz, zstd, gzip, uncompressed, shuffle/bitshuffle, transpose."""
+    """v2 and v3 codec matrices for smooth float32 and stepped int32 data."""
+    row = np.arange(data.shape[0], dtype=np.int32)[:, None]
+    col = np.arange(data.shape[1], dtype=np.int32)[None, :]
+    steps = (row // 8) * 3 + (col // 16)
+    steps_cases = {
+        "uncompressed",
+        "blosc_lz4_noshuffle",
+        "blosc_lz4hc_noshuffle",
+        "blosc_blosclz_noshuffle",
+        "blosc_lz4_bitshuffle",
+    }
+
     # v2 codec matrix
     v2_path = clean_dir(out_dir / "codecs_v2.zarr")
     root2 = zarr.open_group(v2_path, mode="w", zarr_format=2)
@@ -216,8 +227,16 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
         ("blosc_zstd_bitshuffle", None, numcodecs.Blosc(cname="zstd", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
         ("blosc_lz4_shuffle", None, numcodecs.Blosc(cname="lz4", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)),
         ("blosc_lz4_noshuffle", None, numcodecs.Blosc(cname="lz4", clevel=5, shuffle=numcodecs.Blosc.NOSHUFFLE)),
+        ("blosc_lz4_bitshuffle", None, numcodecs.Blosc(cname="lz4", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
+        ("blosc_lz4hc_noshuffle", None, numcodecs.Blosc(cname="lz4hc", clevel=5, shuffle=numcodecs.Blosc.NOSHUFFLE)),
+        ("blosc_lz4hc_shuffle", None, numcodecs.Blosc(cname="lz4hc", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)),
+        ("blosc_lz4hc_bitshuffle", None, numcodecs.Blosc(cname="lz4hc", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
         ("blosc_blosclz_shuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.SHUFFLE)),
+        ("blosc_blosclz_noshuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.NOSHUFFLE)),
+        ("blosc_blosclz_bitshuffle", None, numcodecs.Blosc(cname="blosclz", clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)),
         ("shuffle_zstd", [numcodecs.Shuffle(elementsize=4)], numcodecs.Zstd(level=3)),
+        ("lz4", None, numcodecs.LZ4()),
+        ("shuffle_zlib", [numcodecs.Shuffle(elementsize=4)], numcodecs.Zlib(level=5)),
     ]
     for name, filters, compressor in v2_cases:
         arr = root2.create_array(
@@ -230,6 +249,20 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
             compressors=compressor,
         )
         arr[:] = data
+        arr.attrs["_ARRAY_DIMENSIONS"] = ["y", "x"]
+    for name, filters, compressor in v2_cases:
+        if name not in steps_cases:
+            continue
+        arr = root2.create_array(
+            f"{name}_steps",
+            shape=steps.shape,
+            chunks=(64, 64),
+            dtype="<i4",
+            fill_value=0,
+            filters=filters,
+            compressors=compressor,
+        )
+        arr[:] = steps
         arr.attrs["_ARRAY_DIMENSIONS"] = ["y", "x"]
     zarr.consolidate_metadata(v2_path)
 
@@ -244,8 +277,15 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
         ("blosc_zstd_bitshuffle", None, BloscCodec(cname="zstd", clevel=5, shuffle="bitshuffle")),
         ("blosc_lz4_shuffle", None, BloscCodec(cname="lz4", clevel=5, shuffle="shuffle")),
         ("blosc_lz4_noshuffle", None, BloscCodec(cname="lz4", clevel=5, shuffle="noshuffle")),
+        ("blosc_lz4_bitshuffle", None, BloscCodec(cname="lz4", clevel=5, shuffle="bitshuffle")),
+        ("blosc_lz4hc_noshuffle", None, BloscCodec(cname="lz4hc", clevel=5, shuffle="noshuffle")),
+        ("blosc_lz4hc_shuffle", None, BloscCodec(cname="lz4hc", clevel=5, shuffle="shuffle")),
+        ("blosc_lz4hc_bitshuffle", None, BloscCodec(cname="lz4hc", clevel=5, shuffle="bitshuffle")),
         ("blosc_blosclz_shuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="shuffle")),
+        ("blosc_blosclz_noshuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="noshuffle")),
+        ("blosc_blosclz_bitshuffle", None, BloscCodec(cname="blosclz", clevel=5, shuffle="bitshuffle")),
         ("transpose_f_order", [TransposeCodec(order=(1, 0))], ZstdCodec(level=3)),
+        ("zstd_crc32c", None, [ZstdCodec(level=3), zarr.codecs.Crc32cCodec()]),
     ]
     for name, filters, compressor in v3_cases:
         arr = root3.create_array(
@@ -260,6 +300,33 @@ def gen_codecs(out_dir: Path, data: np.ndarray) -> None:
             dimension_names=["y", "x"],
         )
         arr[:] = data
+    for name, filters, compressor in v3_cases:
+        if name not in steps_cases:
+            continue
+        arr = root3.create_array(
+            f"{name}_steps",
+            shape=steps.shape,
+            chunks=(64, 64),
+            dtype="int32",
+            fill_value=0,
+            filters=filters,
+            serializer=BytesCodec(endian="little"),
+            compressors=compressor,
+            dimension_names=["y", "x"],
+        )
+        arr[:] = steps
+    arr = root3.create_array(
+        "sharded_blosc_lz4_bitshuffle",
+        shape=data.shape,
+        shards=(128, 128),
+        chunks=(64, 64),
+        dtype="float32",
+        fill_value=float("nan"),
+        serializer=BytesCodec(endian="little"),
+        compressors=BloscCodec(cname="lz4", clevel=5, shuffle="bitshuffle"),
+        dimension_names=["y", "x"],
+    )
+    arr[:] = data
     zarr.consolidate_metadata(v3_path)
 
 
