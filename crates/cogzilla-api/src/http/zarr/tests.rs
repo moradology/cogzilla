@@ -541,13 +541,13 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
         zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0@8x.png?url={url}")).await;
     assert_eq!(st_8x, StatusCode::BAD_REQUEST);
 
-    // Unknown resampling=bogus returns 400.
+    // Unknown resampling=bogus returns 422 (consistent with /cog/tiles).
     let (st_rs, _, _) = zarr_get(
         &engine,
         &format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&resampling=bogus"),
     )
     .await;
-    assert_eq!(st_rs, StatusCode::BAD_REQUEST);
+    assert_eq!(st_rs, StatusCode::UNPROCESSABLE_ENTITY);
 
     // .webp?quality=40 and .jpg?quality=50 succeed and differ from higher quality.
     let (st_w40, hdrs_w40, body_w40) = zarr_get(
@@ -745,4 +745,134 @@ fn issue_937_tiler_err_to_zarr_err_preserves_upstream_and_not_implemented_status
             "{label}: tiler_err_to_zarr_err collapsed status into {zarr_err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_zarr_issue_1215_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("x")).unwrap();
+    std::fs::create_dir_all(dir.join("y")).unwrap();
+    std::fs::create_dir_all(dir.join("band")).unwrap();
+    std::fs::create_dir_all(dir.join("temp")).unwrap();
+    std::fs::create_dir_all(dir.join("stack")).unwrap();
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "band/.zarray": {
+                "zarr_format": 2, "shape": [3], "chunks": [3],
+                "dtype": "<i4", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "band/.zattrs": { "_ARRAY_DIMENSIONS": ["band"] },
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] },
+            "stack/.zarray": {
+                "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "stack/.zattrs": { "_ARRAY_DIMENSIONS": ["band", "y", "x"] }
+        }
+    });
+    std::fs::write(dir.join(".zmetadata"), zmeta.to_string()).unwrap();
+    let f64_bytes = |xs: &[f64]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let i32_bytes = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    std::fs::write(dir.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
+    std::fs::write(dir.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
+    std::fs::write(dir.join("band/0"), i32_bytes(&[1, 2, 3])).unwrap();
+    let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
+    std::fs::write(dir.join("temp/0.0"), f32_bytes(&grid)).unwrap();
+    let stack: Vec<f32> = (0..48).map(|i| 10.0 + (i as f32) * 2.0).collect();
+    std::fs::write(dir.join("stack/0.0.0"), f32_bytes(&stack)).unwrap();
+
+    let url = dir.to_string_lossy().to_string();
+    let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
+
+    // Every invalid query parameter from #1215 must return 422 Unprocessable Entity.
+    let invalid_422 = [
+        ("colormap_name", "colormap_name=viridiss"),
+        ("rescale", "rescale=abc"),
+        ("nodata", "nodata=x"),
+        ("return_mask", "return_mask=maybe"),
+        ("unscale", "unscale=maybe"),
+        ("max_size", "max_size=abc"),
+        ("buffer", "buffer=abc"),
+        ("bidx", "bidx=0"),
+        ("resampling", "resampling=bogus"),
+        ("algorithm", "algorithm=nope"),
+        ("tilesize", "tilesize=abc"),
+        ("padding", "padding=999"),
+        ("padding", "padding=abc"),
+    ];
+    for (param, qs) in invalid_422 {
+        let uri = format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=temp&{qs}");
+        let (st, _, body) = zarr_get(&engine, &uri).await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {qs}, got {st} with body {}",
+            String::from_utf8_lossy(&body)
+        );
+        let v: Value = serde_json::from_slice(&body).expect("422 body must be JSON");
+        assert_eq!(
+            v["detail"][0]["loc"],
+            json!(["query", param]),
+            "expected loc [\"query\", \"{param}\"] for {qs}, got {v}"
+        );
+    }
+
+    // Out-of-range bidx must return 400 Bad Request (consistent with /cog/tiles).
+    for (var, bidx) in [("temp", 99), ("stack", 4)] {
+        let uri = format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable={var}&bidx={bidx}");
+        let (st, _, body) = zarr_get(&engine, &uri).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for variable={var}&bidx={bidx}, got {st} with body {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // Valid Zarr queries across routes must still succeed with 200 OK.
+    let valid_uris = [
+        format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=temp&colormap_name=viridis&rescale=0,100&nodata=-9999&return_mask=true&unscale=false&buffer=0&bidx=1&resampling=bilinear&tilesize=256&padding=16"
+        ),
+        format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&variable=stack&bidx=2"),
+        format!("/zarr/preview.png?url={url}&variable=temp&max_size=64&width=32&height=32&dst_crs=EPSG:3857"),
+        format!("/zarr/statistics?url={url}&variable=temp&expression=b1*2&p=50"),
+        format!("/zarr/point/1.5,1.5?url={url}&variable=temp&coord_crs=EPSG:4326"),
+    ];
+    for uri in valid_uris {
+        let (st, _, body) = zarr_get(&engine, &uri).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "expected 200 for valid Zarr query {uri}, got {st} with body {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

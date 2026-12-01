@@ -335,7 +335,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let family = segs.first().copied().unwrap_or("");
     if !matches!(
         family,
-        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps"
+        "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "zarr"
     ) {
         return Ok(());
     }
@@ -388,7 +388,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         QueryParseError::with_kind(k.to_string(), QueryErrorKind::UnsupportedParam, msg)
     };
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
-    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic");
+    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic" | "zarr");
     let route = |name: &str| {
         is_dataset_family
             && segs
@@ -466,7 +466,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
                 format!("parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"),
             ));
         }
-        if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson")
+        if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson" | "zarr")
             || (segs[0] == "stac" && route("statistics")))
             && let Some(k) = has(&["expression", "expr", "index"])
         {
@@ -494,6 +494,7 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         || route("feature")
         || route("statistics")
         || route("contours")
+        || (segs[0] == "zarr" && route("timeseries"))
         || (matches!(segs[0], "mosaicjson" | "mosaic") && route("assets")))
         && let Some(k) = has(&["coord_crs"])
     {

@@ -244,6 +244,41 @@ pub(super) async fn open_store_and_hierarchy(
     .await
 }
 
+fn validate_bidx_for_reader(reader: &ServerZarrReader, q: &ZarrQuery) -> Result<(), ZarrError> {
+    if q.common.bidx.is_empty() && q.zp.bidx.is_none() {
+        return Ok(());
+    }
+    let sel_var = reader.asset.selected_variable();
+    let band_count: u64 = if sel_var.dims.non_spatial.len() == 1 {
+        sel_var.dims.non_spatial[0].len.max(1)
+    } else {
+        1
+    };
+    let noun = if band_count == 1 { "band" } else { "bands" };
+    for &b in &q.common.bidx {
+        if u64::from(b) > band_count {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "band index {b} out of range (variable {:?} has {band_count} {noun})",
+                    sel_var.name
+                ),
+            });
+        }
+    }
+    if let Some(b0) = q.zp.bidx
+        && b0 >= band_count
+    {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "band index {} out of range (variable {:?} has {band_count} {noun})",
+                b0 + 1,
+                sel_var.name
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn open_zarr_reader(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
@@ -251,7 +286,7 @@ pub(super) async fn open_zarr_reader(
     default_multiscale: bool,
 ) -> Result<Arc<ServerZarrReader>, ZarrError> {
     let opts = q.to_open_opts(require_pinned, default_multiscale)?;
-    ServerZarrReader::open_zarr(
+    let reader = ServerZarrReader::open_zarr(
         &engine.store,
         &engine.tiler.zarr_caches,
         engine.gpu.clone(),
@@ -261,7 +296,9 @@ pub(super) async fn open_zarr_reader(
         q.zp.group.as_deref(),
         &opts,
     )
-    .await
+    .await?;
+    validate_bidx_for_reader(&reader, q)?;
+    Ok(reader)
 }
 
 pub(super) async fn open_zarr_reader_for_tile(
@@ -272,7 +309,7 @@ pub(super) async fn open_zarr_reader_for_tile(
     out_dim: u32,
 ) -> Result<Arc<ServerZarrReader>, ZarrError> {
     let opts = q.to_open_opts(true, false)?;
-    ServerZarrReader::open_zarr_for_tile(
+    let reader = ServerZarrReader::open_zarr_for_tile(
         &engine.store,
         &engine.tiler.zarr_caches,
         engine.gpu.clone(),
@@ -285,7 +322,9 @@ pub(super) async fn open_zarr_reader_for_tile(
         out_dim,
         &opts,
     )
-    .await
+    .await?;
+    validate_bidx_for_reader(&reader, q)?;
+    Ok(reader)
 }
 
 pub(super) async fn resolve_temporal_axis_and_slices(
