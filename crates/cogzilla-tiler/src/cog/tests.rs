@@ -611,3 +611,352 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
         );
     }
 }
+
+/// Build a minimal classic little-endian EPSG:4326 GeoTIFF with `PhotometricInterpretation = 0`
+/// (`MinIsWhite` / `WhiteIsZero`), 1 band, uncompressed, 1 strip covering `[0.0, 0.0, 2.0, 2.0]`.
+fn build_miniswhite_geotiff_bytes(bits_per_sample: u16, width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let n_entries: u16 = 12;
+    let ifd_end: u32 = 8 + 2 + u32::from(n_entries) * 12 + 4;
+    let scale_off = ifd_end;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let data_off = geokey_off + 24;
+
+    let entries: [(u16, u16, u32, u32); 12] = [
+        (256, 4, 1, width),
+        (257, 4, 1, height),
+        (258, 3, 1, u32::from(bits_per_sample)),
+        (259, 3, 1, 1), // Compression = None
+        (262, 3, 1, 0), // Photometric = MinIsWhite (0)
+        (273, 4, 1, data_off),
+        (277, 3, 1, 1), // SamplesPerPixel = 1
+        (278, 4, 1, height),
+        (279, 4, 1, pixels.len() as u32),
+        (33550, 12, 3, scale_off),    // ModelPixelScaleTag (3 x f64)
+        (33922, 12, 6, tiepoint_off), // ModelTiepointTag (6 x f64)
+        (34735, 3, 12, geokey_off),   // GeoKeyDirectoryTag (12 x u16)
+    ];
+
+    buf.extend_from_slice(&n_entries.to_le_bytes());
+    for (tag, typ, cnt, val) in entries {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&typ.to_le_bytes());
+        buf.extend_from_slice(&cnt.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+    // ModelPixelScaleTag: 1.0 deg/px in X and Y
+    for v in [1.0f64, 1.0, 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // ModelTiepointTag: pixel (0, 0) -> lon 0.0, lat 2.0
+    for v in [0.0f64, 0.0, 0.0, 0.0, 2.0, 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    // GeoKeyDirectoryTag: Geographic EPSG:4326
+    let geokeys: [u16; 12] = [
+        1, 1, 0, 2,    // version 1.1.0, 2 keys
+        1024, 0, 1, 2, // GTModelTypeGeoKey = ModelTypeGeographic
+        2048, 0, 1, 4326, // GeographicTypeGeoKey = WGS 84
+    ];
+    for k in geokeys {
+        buf.extend_from_slice(&k.to_le_bytes());
+    }
+    debug_assert_eq!(buf.len() as u32, data_off);
+    buf.extend_from_slice(pixels);
+    buf
+}
+
+fn decode_npy_f32_values(npy: &[u8]) -> Vec<f32> {
+    assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY");
+    let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+    let body = &npy[10 + hdr_len..];
+    body.chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+#[tokio::test]
+async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
+    // Issue #1274: 2x2 16-bit MinIsWhite GeoTIFF with [[0, 65535], [16384, 49151]].
+    let samples: [u16; 4] = [0, 65_535, 16_384, 49_151];
+    let mut pixel_bytes = Vec::with_capacity(8);
+    for s in samples {
+        pixel_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    let tif_bytes = build_miniswhite_geotiff_bytes(16, 2, 2, &pixel_bytes);
+    let index = cogzilla_tiff::parse_cog(&tif_bytes).expect("parse 16-bit MinIsWhite GeoTIFF");
+    assert_eq!(index.full_res().photometric, 0);
+    assert_eq!(index.full_res().sample_type, SampleType::Uint16);
+    assert!(index.color_map.is_none());
+
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://miniswhite_u16.tif", tif_bytes);
+    let cog = Arc::new(OpenedCog::from_index(1274_16, "mem://miniswhite_u16.tif", index));
+    let mut cpu_ctx = TilerContext::new(store.clone(), 8 * 1024 * 1024);
+    cpu_ctx.gpu = None;
+
+    let style = crate::plan::RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 65_535.0),
+        colormap: ColormapName::Grayscale,
+    };
+
+    // Output format selection: visual .png must NOT route through RawF32 16-bit BlackIsZero PNG,
+    // while .tif and .npy still take raw numeric formats.
+    let q_default = crate::output::select::OutputInputs {
+        unscale: false,
+        has_rescale: false,
+        colormap_explicit: false,
+        has_custom_colormap: false,
+        has_color_formula: false,
+        is_shown: false,
+        algorithm: None,
+        has_expr_raw: false,
+        buffer: 0.0,
+        resample: ResampleMode::Nearest,
+        reproject: ResampleMode::Nearest,
+        return_mask: false,
+        has_embedded_palette: false,
+    };
+    assert_eq!(
+        crate::output::select::render_output_format(
+            OutputFormat::Png,
+            "image/png",
+            &q_default,
+            Some(&cog),
+            &style,
+            SampleType::Uint16,
+            true,
+        ),
+        OutputFormat::Png
+    );
+    assert_eq!(
+        crate::output::select::render_output_format(
+            OutputFormat::RawF32,
+            crate::output::select::GEOTIFF_CONTENT_TYPE,
+            &q_default,
+            Some(&cog),
+            &style,
+            SampleType::Uint16,
+            true,
+        ),
+        OutputFormat::RawF32
+    );
+    assert_eq!(
+        crate::output::select::render_output_format(
+            OutputFormat::Npy,
+            "application/x-binary",
+            &q_default,
+            Some(&cog),
+            &style,
+            SampleType::Uint16,
+            true,
+        ),
+        OutputFormat::Npy
+    );
+
+    // 1. Visual PNG preview (matches /cog/preview/2x2.png?resampling=nearest&return_mask=false).
+    let png = crate::bbox::render_crs_bbox_style_with_ortho(
+        &cpu_ctx,
+        std::slice::from_ref(&cog),
+        [0.0, 0.0, 2.0, 2.0],
+        &CrsModel::Geographic,
+        2,
+        2,
+        None,
+        &style,
+        ResampleMode::Nearest,
+        OutputFormat::Png,
+        None,
+        None,
+        None,
+        false,
+        false,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+    .expect("render 16-bit MinIsWhite PNG");
+    let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode PNG");
+    assert_eq!((w, h), (2, 2));
+    // Pixel (0,0)=0 -> white (255), (1,0)=65535 -> black (0),
+    // (0,1)=16384 -> lighter gray (~191), (1,1)=49151 -> darker gray (~63-64).
+    let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+    assert_eq!(grays[0], 255, "0 must render white, got {grays:?}");
+    assert_eq!(grays[1], 0, "65535 must render black, got {grays:?}");
+    assert!(
+        (190..=192).contains(&grays[2]),
+        "16384 must render ~191, got {grays:?}"
+    );
+    assert!(
+        (63..=64).contains(&grays[3]),
+        "49151 must render ~63-64, got {grays:?}"
+    );
+    // R == G == B for grayscale pixels.
+    for px in rgba.chunks_exact(4) {
+        assert_eq!(px[0], px[1]);
+        assert_eq!(px[1], px[2]);
+        assert_eq!(px[3], 255);
+    }
+
+    // 2. GPU vs CPU parity (when built with --features gpu and an adapter is present).
+    #[cfg_attr(not(all(feature = "gpu", not(target_arch = "wasm32"))), allow(unused_mut))]
+    let mut gpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    if let Some(gpu_arc) = gpu_ctx.gpu.take()
+        && let Ok(mut backend) = Arc::try_unwrap(gpu_arc)
+    {
+        backend.policy.override_mode = cogzilla_gpu::PolicyOverride::Always;
+        gpu_ctx.gpu = Some(Arc::new(backend));
+    }
+    if gpu_ctx.gpu.is_some() {
+        let gpu_png = crate::bbox::render_crs_bbox_style_with_ortho(
+            &gpu_ctx,
+            std::slice::from_ref(&cog),
+            [0.0, 0.0, 2.0, 2.0],
+            &CrsModel::Geographic,
+            2,
+            2,
+            None,
+            &style,
+            ResampleMode::Nearest,
+            OutputFormat::Png,
+            None,
+            None,
+            None,
+            false,
+            false,
+            &crate::ortho::OrthoOptions::default(),
+        )
+        .await
+        .expect("GPU render 16-bit MinIsWhite PNG");
+        let (_, _, gpu_rgba) = cogzilla_codec::png::decode_png_rgba(&gpu_png).expect("decode GPU PNG");
+        assert_eq!(gpu_rgba, rgba, "GPU and CPU 16-bit MinIsWhite renders must match");
+    }
+
+    // 3. Raw .npy read must preserve exact stored samples [0, 65535, 16384, 49151] (#627).
+    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+        &cpu_ctx,
+        std::slice::from_ref(&cog),
+        [0.0, 0.0, 2.0, 2.0],
+        &CrsModel::Geographic,
+        2,
+        2,
+        None,
+        &style,
+        ResampleMode::Nearest,
+        OutputFormat::Npy,
+        None,
+        None,
+        None,
+        false,
+        false,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+    .expect("render 16-bit MinIsWhite NPY");
+    let npy_vals = decode_npy_f32_values(&npy);
+    assert_eq!(npy_vals, vec![0.0, 65_535.0, 16_384.0, 49_151.0]);
+
+    // 4. Explicit user rescale or non-grayscale colormap must NOT be auto-inverted.
+    assert_eq!(
+        crate::output::select::apply_miniswhite_visual_rescale(
+            &cog,
+            (1000.0, 5000.0),
+            ColormapName::Grayscale,
+            OutputFormat::Png,
+            false,
+        ),
+        (1000.0, 5000.0)
+    );
+    assert_eq!(
+        crate::output::select::apply_miniswhite_visual_rescale(
+            &cog,
+            (0.0, 65_535.0),
+            ColormapName::Viridis,
+            OutputFormat::Png,
+            false,
+        ),
+        (0.0, 65_535.0)
+    );
+}
+
+#[tokio::test]
+async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
+    let pixel_bytes: [u8; 4] = [0, 255, 255, 0];
+    let tif_bytes = build_miniswhite_geotiff_bytes(8, 2, 2, &pixel_bytes);
+    let index = cogzilla_tiff::parse_cog(&tif_bytes).expect("parse 8-bit MinIsWhite GeoTIFF");
+    assert_eq!(index.full_res().photometric, 0);
+    assert_eq!(index.full_res().sample_type, SampleType::Uint8);
+    let pal = index
+        .color_map
+        .clone()
+        .expect("8-bit MinIsWhite should synthesize inverted 256-entry palette");
+    let custom_lut = cogzilla_kernel::CustomColormap::from_rgba_palette(&pal);
+
+    let store = cogzilla_io::MemoryByteStore::new();
+    store.insert("mem://miniswhite_u8.tif", tif_bytes);
+    let cog = Arc::new(OpenedCog::from_index(1274_08, "mem://miniswhite_u8.tif", index));
+    let mut cpu_ctx = TilerContext::new(store, 8 * 1024 * 1024);
+    cpu_ctx.gpu = None;
+
+    let style = crate::plan::RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+
+    let png = crate::bbox::render_crs_bbox_style_with_ortho(
+        &cpu_ctx,
+        std::slice::from_ref(&cog),
+        [0.0, 0.0, 2.0, 2.0],
+        &CrsModel::Geographic,
+        2,
+        2,
+        None,
+        &style,
+        ResampleMode::Nearest,
+        OutputFormat::Png,
+        None,
+        Some(&custom_lut),
+        None,
+        false,
+        false,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+    .expect("render 8-bit MinIsWhite PNG");
+    let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode 8-bit PNG");
+    assert_eq!((w, h), (2, 2));
+    let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+    assert_eq!(grays, vec![255, 0, 0, 255]);
+
+    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+        &cpu_ctx,
+        std::slice::from_ref(&cog),
+        [0.0, 0.0, 2.0, 2.0],
+        &CrsModel::Geographic,
+        2,
+        2,
+        None,
+        &style,
+        ResampleMode::Nearest,
+        OutputFormat::Npy,
+        None,
+        Some(&custom_lut),
+        None,
+        false,
+        false,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+    .expect("render 8-bit MinIsWhite NPY");
+    let npy_vals = decode_npy_f32_values(&npy);
+    assert_eq!(npy_vals, vec![0.0, 255.0, 255.0, 0.0]);
+}

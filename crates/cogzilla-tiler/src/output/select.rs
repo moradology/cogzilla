@@ -289,6 +289,56 @@ pub fn wants_u16_png(
         && (bands.output_bands() + usize::from(q.return_mask)) <= 4
 }
 
+/// Returns `Some(max_sample)` when `cog` is a single-band unsigned >8-bit (`Uint12` / `Uint16`)
+/// TIFF with `PhotometricInterpretation = 0` (`MinIsWhite` / `WhiteIsZero`) and no explicit
+/// `ColorMap` palette.
+///
+/// `<= 8`-bit `MinIsWhite` TIFFs already receive a compact inverted grayscale `color_map` in
+/// `cogzilla-tiff`; `Uint12`/`Uint16` skip palette synthesis to avoid a 65,536-entry LUT and
+/// instead invert visual grayscale rendering while preserving exact raw numeric reads.
+pub(crate) fn miniswhite_visual_max(cog: &cogzilla_io::OpenedCog) -> Option<f32> {
+    let full = cog.index.full_res();
+    if full.photometric == 0
+        && full.samples_per_pixel == 1
+        && cog.index.color_map.is_none()
+    {
+        match full.sample_type {
+            SampleType::Uint16 => Some(65_535.0),
+            SampleType::Uint12 => Some(4_095.0),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Invert default single-band grayscale rescale for >8-bit unsigned `MinIsWhite` TIFFs
+/// (`PhotometricInterpretation = 0`, `samples_per_pixel = 1`, no explicit `ColorMap`)
+/// when rendering visual output with default grayscale styling.
+pub(crate) fn apply_miniswhite_visual_rescale(
+    cog: &cogzilla_io::OpenedCog,
+    rescale: (f32, f32),
+    colormap: cogzilla_kernel::ColormapName,
+    format: OutputFormat,
+    has_custom_lut: bool,
+) -> (f32, f32) {
+    if !has_custom_lut
+        && matches!(colormap, cogzilla_kernel::ColormapName::Grayscale)
+        && matches!(
+            format,
+            OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::Jpeg { .. }
+                | OutputFormat::RawRgba
+        )
+        && rescale == (0.0, 65_535.0)
+        && let Some(max_val) = miniswhite_visual_max(cog)
+    {
+        return (max_val, 0.0);
+    }
+    rescale
+}
+
 pub fn render_output_format(
     fmt: OutputFormat,
     ct: &str,
@@ -298,7 +348,9 @@ pub fn render_output_format(
     sample_type: SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
-    if wants_u16_png(fmt, ct, q, bands, sample_type) {
+    if wants_u16_png(fmt, ct, q, bands, sample_type)
+        && !source_cog.is_some_and(|c| miniswhite_visual_max(c).is_some())
+    {
         OutputFormat::RawF32
     } else {
         geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)

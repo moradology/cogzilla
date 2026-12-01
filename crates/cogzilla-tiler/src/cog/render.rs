@@ -502,9 +502,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if src.all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
+                let eff_rescale = crate::output::select::apply_miniswhite_visual_rescale(
+                    cog,
+                    *rescale,
+                    *colormap,
+                    req.format,
+                    false,
+                );
                 let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
+                    rescale_min: eff_rescale.0,
+                    rescale_max: eff_rescale.1,
                     colormap: *colormap,
                     resample: req.resample,
                     format: req.format,
