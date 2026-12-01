@@ -253,17 +253,62 @@ pub struct GcsServiceAccount {
 
 /// Parse a Google Cloud service-account JSON key file (`GOOGLE_APPLICATION_CREDENTIALS`).
 pub fn parse_gcs_service_account_json(json: &str) -> Option<GcsServiceAccount> {
-    let client_email = extract_json_str(json, "client_email").filter(|s| !s.is_empty())?;
-    let private_key_pem = extract_json_str(json, "private_key").filter(|s| !s.is_empty())?;
-    let private_key_id = extract_json_str(json, "private_key_id").filter(|s| !s.is_empty());
-    let token_uri = extract_json_str(json, "token_uri")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string());
-    Some(GcsServiceAccount {
-        client_email,
-        private_key_pem,
-        private_key_id,
-        token_uri,
+    gcs_service_account_from_json(json).ok()
+}
+
+/// Parse a service-account key. The error says what is wrong and where, and never quotes the
+/// document: a key file is strict JSON, so a hand-edited file with a trailing comma or a
+/// comment is refused, and the line and column are what make that findable.
+fn gcs_service_account_from_json(json: &str) -> Result<GcsServiceAccount, String> {
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let value = serde_json::from_str::<serde_json::Value>(json).map_err(|e| {
+        use serde_json::error::Category;
+        // Syntax and EOF messages are fixed text; anything else is reported by position only.
+        match e.classify() {
+            Category::Syntax | Category::Eof => format!("not valid JSON: {e}"),
+            _ => format!("not valid JSON at line {} column {}", e.line(), e.column()),
+        }
+    })?;
+    let object = value
+        .as_object()
+        .ok_or("valid JSON, but not a JSON object")?;
+    let field = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(GcsServiceAccount {
+        client_email: field("client_email")
+            .ok_or("valid JSON, but `client_email` is missing, empty or not a string")?,
+        private_key_pem: field("private_key")
+            .ok_or("valid JSON, but `private_key` is missing, empty or not a string")?,
+        private_key_id: field("private_key_id"),
+        token_uri: field("token_uri")
+            .unwrap_or_else(|| "https://oauth2.googleapis.com/token".to_string()),
+    })
+}
+
+/// Read the service-account key file named by `GOOGLE_APPLICATION_CREDENTIALS`. A failure names
+/// the file and the reason, never the contents.
+fn read_gcs_service_account_file(path: &str) -> Result<GcsServiceAccount, CredentialError> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CredentialError::new(
+            "gcs-sa",
+            "key_file",
+            format!(
+                "failed to read GOOGLE_APPLICATION_CREDENTIALS file {path}: {}",
+                e.kind()
+            ),
+        )
+    })?;
+    gcs_service_account_from_json(&raw).map_err(|reason| {
+        CredentialError::new(
+            "gcs-sa",
+            "parse",
+            format!("GOOGLE_APPLICATION_CREDENTIALS file {path} is {reason}"),
+        )
     })
 }
 
@@ -516,37 +561,28 @@ impl GcsTokenCache {
                 if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
                     && !path.trim().is_empty()
                 {
-                    match std::fs::read_to_string(path.trim()) {
-                        Ok(raw) => match parse_gcs_service_account_json(&raw) {
-                            Some(sa) => match exchange_gcs_service_account_token(client, &sa).await {
-                                Ok(res) => return Ok(Some(res)),
-                                Err(err) => last_error = Some(err),
-                            },
-                            None => {
-                                last_error = Some(CredentialError::new(
-                                    "gcs-sa",
-                                    "parse",
-                                    "malformed GOOGLE_APPLICATION_CREDENTIALS JSON (missing client_email or private_key)",
-                                ));
-                            }
+                    match read_gcs_service_account_file(path.trim()) {
+                        Ok(sa) => match exchange_gcs_service_account_token(client, &sa).await {
+                            Ok(res) => return Ok(Some(res)),
+                            Err(err) => last_error = Some(err),
                         },
-                        Err(e) => {
-                            last_error = Some(CredentialError::new(
-                                "gcs-sa",
-                                "key_file",
-                                format!(
-                                    "failed to read GOOGLE_APPLICATION_CREDENTIALS file: {}",
-                                    e.kind()
-                                ),
-                            ));
-                        }
+                        Err(err) => last_error = Some(err),
                     }
                 }
 
                 // 2. GCE / GKE / Cloud Run metadata server
                 if !crate::env_parse::env_truthy("GCE_METADATA_DISABLED") {
                     match fetch_gcs_metadata_token(client).await {
-                        Ok(res) => return Ok(Some(res)),
+                        Ok(res) => {
+                            // The configured key was not used; say so rather than switch
+                            // identity without a trace.
+                            if let Some(err) = &last_error {
+                                eprintln!(
+                                    "cogzilla-io: warning: {err}; using the metadata server identity instead"
+                                );
+                            }
+                            return Ok(Some(res));
+                        }
                         Err(err) => {
                             if last_error.is_none() {
                                 last_error = Some(err);
@@ -2262,6 +2298,164 @@ mod tests {
         srv.await.unwrap();
     }
 
+    /// A throwaway key pair generated with `openssl genpkey` for these tests only. It guards
+    /// nothing; see `tests/fixtures/credentials/README.md`.
+    const TEST_ONLY_PRIVATE_KEY_PEM: &str =
+        include_str!("../tests/fixtures/credentials/test-only-rsa-private-key.pem");
+    const TEST_ONLY_PUBLIC_KEY_PEM: &str =
+        include_str!("../tests/fixtures/credentials/test-only-rsa-public-key.pem");
+
+    fn service_account_json(client_email: &str, private_key_id: &str, token_uri: &str) -> String {
+        // The file form: the PEM's newlines are written as `\n` escapes.
+        let escape = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\u{1}', "\\u0001")
+        };
+        format!(
+            "{{\n  \"type\": \"service_account\",\n  \"private_key_id\": \"{}\",\n  \"private_key\": \"{}\",\n  \"client_email\": \"{}\",\n  \"token_uri\": \"{}\"\n}}\n",
+            escape(private_key_id),
+            escape(TEST_ONLY_PRIVATE_KEY_PEM),
+            escape(client_email),
+            escape(token_uri),
+        )
+    }
+
+    #[test]
+    fn service_account_private_key_newline_escapes_become_newlines() {
+        let json = service_account_json("svc@example.com", "kid1", "https://example.com/token");
+        assert!(json.contains("-----BEGIN PRIVATE KEY-----\\nMII"), "fixture is escaped");
+        assert!(!json.contains("-----BEGIN PRIVATE KEY-----\nMII"));
+        let sa = parse_gcs_service_account_json(&json).unwrap();
+        assert_eq!(sa.private_key_pem, TEST_ONLY_PRIVATE_KEY_PEM);
+        assert_eq!(sa.private_key_pem.lines().count(), 28);
+        assert!(sign_gcs_jwt_rs256(&sa, 1_700_000_000).is_some());
+    }
+
+    /// The JWT header and claims must be valid JSON whatever the key file's strings contain,
+    /// and the signature must verify with the public half of the key.
+    #[test]
+    fn gcs_jwt_escapes_its_fields_and_verifies() {
+        let client_email = "svc \"quoted\" \\ back\u{1}slash é@example.com";
+        let private_key_id = "kid\"with\\quote\nnewline 雪";
+        let token_uri = "https://example.com/token?a=\"b\"";
+        let json = service_account_json(client_email, private_key_id, token_uri);
+        let sa = parse_gcs_service_account_json(&json).unwrap();
+        assert_eq!(sa.client_email, client_email);
+        assert_eq!(sa.private_key_id.as_deref(), Some(private_key_id));
+        assert_eq!(sa.token_uri, token_uri);
+
+        let now = 1_700_000_000;
+        let jwt = sign_gcs_jwt_rs256(&sa, now).unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode_json = |part: &str| -> serde_json::Value {
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+        };
+        assert_eq!(
+            decode_json(parts[0]),
+            serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": private_key_id})
+        );
+        assert_eq!(
+            decode_json(parts[1]),
+            serde_json::json!({
+                "iss": client_email,
+                "scope": "https://www.googleapis.com/auth/devstorage.read_only",
+                "aud": token_uri,
+                "iat": now,
+                "exp": now + 3600,
+            })
+        );
+
+        let public_key_der = decode_pem_pkcs8_der(TEST_ONLY_PUBLIC_KEY_PEM).unwrap();
+        let public_key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            public_key_der,
+        );
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        let signature = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(signature.len(), 256);
+        public_key
+            .verify(signing_input.as_bytes(), &signature)
+            .expect("signature verifies with the public key");
+        // The same signature over different claims must not verify.
+        assert!(
+            public_key
+                .verify(format!("{}.{}", parts[0], parts[0]).as_bytes(), &signature)
+                .is_err()
+        );
+    }
+
+    /// A key file that is not strict JSON is refused, and the error names the file and the
+    /// position of the problem without quoting the file.
+    #[test]
+    fn unusable_service_account_file_is_reported_by_path_and_position() {
+        let dir = std::env::temp_dir().join(format!("cogzilla-io-sa-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = "SECRET_KEY_MATERIAL_1048";
+        let report = |name: &str, contents: &str| -> CredentialError {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            let path = path.to_str().unwrap().to_string();
+            let err = read_gcs_service_account_file(&path).unwrap_err();
+            println!("{name}: {err}");
+            assert_eq!(err.provider, "gcs-sa");
+            assert!(err.detail.contains(&path), "{err}");
+            assert!(!err.to_string().contains(secret), "{err}");
+            assert!(!err.to_string().contains("svc@example.com"), "{err}");
+            err
+        };
+        let body = format!("  \"client_email\": \"svc@example.com\",\n  \"private_key\": \"{secret}\"");
+
+        let err = report("trailing-comma.json", &format!("{{\n{body},\n}}\n"));
+        assert_eq!(err.stage, "parse");
+        assert!(err.detail.ends_with("is not valid JSON: trailing comma at line 4 column 1"), "{err}");
+
+        let err = report("comment.json", &format!("{{\n  // my key\n{body}\n}}\n"));
+        assert!(err.detail.ends_with("is not valid JSON: key must be a string at line 2 column 3"), "{err}");
+
+        let err = report("single-quotes.json", &format!("{{\n{}\n}}\n", body.replace('"', "'")));
+        assert!(err.detail.ends_with("is not valid JSON: key must be a string at line 2 column 3"), "{err}");
+
+        let err = report("cut-short.json", &format!("{{\n{body}\n"));
+        assert!(err.detail.ends_with("is not valid JSON: EOF while parsing an object at line 4 column 0"), "{err}");
+
+        let err = report("page.html", &format!("<html><body>\"private_key\":\"{secret}\"</body></html>"));
+        assert!(err.detail.ends_with("is not valid JSON: expected value at line 1 column 1"), "{err}");
+
+        let err = report("lone-surrogate.json", &format!("{{\n  \"note\": \"\\ud83d\",\n{body}\n}}\n"));
+        assert!(err.detail.ends_with("is not valid JSON: unexpected end of hex escape at line 2 column 18"), "{err}");
+
+        let err = report("empty.json", "");
+        assert!(err.detail.ends_with("is not valid JSON: EOF while parsing a value at line 1 column 0"), "{err}");
+
+        let err = report("array.json", "[]");
+        assert!(err.detail.ends_with("is valid JSON, but not a JSON object"), "{err}");
+
+        let err = report("no-key.json", "{\"client_email\": \"svc@example.com\"}");
+        assert_eq!(err.stage, "parse");
+        assert!(err.detail.ends_with("is valid JSON, but `private_key` is missing, empty or not a string"), "{err}");
+
+        let err = report("no-email.json", &format!("{{\"client_email\": 7, \"private_key\": \"{secret}\"}}"));
+        assert!(err.detail.ends_with("is valid JSON, but `client_email` is missing, empty or not a string"), "{err}");
+
+        let missing = dir.join("absent.json");
+        let err = read_gcs_service_account_file(missing.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.stage, "key_file");
+        assert!(err.detail.contains(missing.to_str().unwrap()), "{err}");
+
+        // A strict file is accepted, with or without a byte-order mark.
+        let good = dir.join("good.json");
+        for prefix in ["", "\u{feff}"] {
+            std::fs::write(&good, format!("{prefix}{{\n{body}\n}}\n")).unwrap();
+            let sa = read_gcs_service_account_file(good.to_str().unwrap()).unwrap();
+            assert_eq!(sa.client_email, "svc@example.com");
+            assert_eq!(sa.token_uri, "https://oauth2.googleapis.com/token");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     mod json_fields {
         use super::{extract_json_str, extract_json_u64};
 
@@ -2323,6 +2517,49 @@ mod tests {
         #[test]
         fn emoji() {
             check_str("k", r#"{"k":"😀"}"#, Some("😀"));
+        }
+
+        #[test]
+        fn unicode_escapes() {
+            check_str("k", r#"{"k":"caf\u00e9 \u0041\u005C\u0022"}"#, Some("café A\\\""));
+            // An escaped key name is the same key.
+            check_str("k", r#"{"\u006b":"v"}"#, Some("v"));
+        }
+
+        #[test]
+        fn surrogate_pair_escape() {
+            check_str("k", r#"{"k":"\ud83d\ude00"}"#, Some("😀"));
+            check_str("k", r#"{"k":"\uD83D\uDE00!"}"#, Some("😀!"));
+        }
+
+        /// serde_json refuses an unpaired surrogate (a `String` cannot hold one), so the whole
+        /// document is invalid and no field is read from it.
+        #[test]
+        fn lone_surrogate_escapes_are_rejected() {
+            for input in [
+                r#"{"k":"\ud83d"}"#,
+                r#"{"k":"\ud83dx"}"#,
+                r#"{"k":"\ude00"}"#,
+                r#"{"k":"\ud83d\u0041"}"#,
+                r#"{"k":"\ud83d\ud83d"}"#,
+                r#"{"other":"\ud83d","k":"v"}"#,
+                r#"{"k":"\u12"}"#,
+                r#"{"k":"\uzzzz"}"#,
+            ] {
+                check_str("k", input, None);
+            }
+        }
+
+        #[test]
+        fn every_simple_escape() {
+            check_str(
+                "private_key",
+                r#"{"private_key":"q\" b\\ s\/ \b\f\n\r\t end"}"#,
+                Some("q\" b\\ s/ \u{8}\u{c}\n\r\t end"),
+            );
+            // An unknown escape and a raw newline inside a string are not JSON.
+            check_str("k", r#"{"k":"\x41"}"#, None);
+            check_str("k", "{\"k\":\"a\nb\"}", None);
         }
 
         #[test]
