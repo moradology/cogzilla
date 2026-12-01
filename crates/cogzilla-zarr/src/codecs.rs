@@ -923,7 +923,12 @@ pub fn decompress_lz4(src: &[u8], expected: usize, chunk_key: &str) -> Result<Ve
             ),
         });
     }
-    let mut out = Vec::with_capacity(declared);
+    let mut out = Vec::new();
+    out.try_reserve_exact(declared).map_err(|e| ZarrError::Codec {
+        codec: "lz4".into(),
+        chunk_key: chunk_key.into(),
+        detail: e.to_string(),
+    })?;
     decompress_lz4_block(&src[4..], &mut out, declared, chunk_key)?;
     if out.len() != declared {
         return Err(ZarrError::Codec {
@@ -950,28 +955,19 @@ fn decompress_lz4_frame(
     let limit = expected
         .checked_add(1)
         .ok_or_else(|| codec_error("lz4 frame output size limit overflows usize".into()))?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(limit)
-        .map_err(|error| codec_error(error.to_string()))?;
-    out.resize(limit, 0);
-
+    // Grow incrementally rather than pre-allocating `limit`: when paired with a variable-size
+    // stage like `pcodec`, `expected` is the 128 MiB cap, so a truncated 4-byte payload must
+    // not allocate and zero-fill 128 MiB before failing.
+    let mut out = Vec::with_capacity(src.len().min(65_536).min(limit));
     let mut reader = lz4_flex::frame::FrameDecoder::new(src).take(limit as u64);
-    let mut written = 0;
-    while written < limit {
-        let count = reader
-            .read(&mut out[written..])
-            .map_err(|error| codec_error(error.to_string()))?;
-        if count == 0 {
-            break;
-        }
-        written += count;
-    }
-    if written > expected {
+    reader
+        .read_to_end(&mut out)
+        .map_err(|error| codec_error(error.to_string()))?;
+    if out.len() > expected {
         return Err(codec_error(format!(
             "lz4 frame output exceeds expected size {expected}"
         )));
     }
-    out.truncate(written);
     Ok(out)
 }
 

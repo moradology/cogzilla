@@ -281,10 +281,7 @@ fn decompress_blosc_stream(
 ) -> Result<(), ZarrError> {
     match compcode {
         COMP_BLOSCLZ => decompress_blosclz(src, expected, out, chunk_key),
-        COMP_LZ4 => {
-            out.reserve(expected);
-            decompress_lz4_block(src, out, expected, chunk_key)
-        }
+        COMP_LZ4 => decompress_lz4_block(src, out, expected, chunk_key),
         COMP_ZLIB => {
             cogzilla_codec::validate_deflate_header(src, cogzilla_codec::DeflateWrapper::Zlib)
                 .map_err(|e| ZarrError::Codec {

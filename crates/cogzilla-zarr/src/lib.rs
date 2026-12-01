@@ -394,9 +394,7 @@ impl CodecSpec {
 
     /// v2 keeps `compressor` and `filters` as numcodecs objects with an `id` rather than a `name`.
     fn from_v2(value: &Value, field: &'static str) -> Result<Self, ZarrError> {
-        let id = value.get("id").ok_or(ZarrError::MissingField {
-            field: "compressor.id",
-        })?;
+        let id = value.get("id").ok_or(ZarrError::MissingField { field })?;
         let name = id
             .as_str()
             .filter(|name| V2_CODEC_IDS.contains(name))
@@ -572,38 +570,40 @@ impl ArrayMeta {
                     }
                 }
                 if let Some(index) = bytes_index {
-                    let configuration = if one_byte {
-                        Value::Null
-                    } else {
-                        // The serialized dtype is the one the last array-to-array codec
-                        // encodes to. When that codec declares a byte order, it wins over
-                        // the array dtype's.
-                        let wire_end = codecs[..index]
-                            .iter()
-                            .rev()
-                            .find_map(|codec| {
-                                let keys: &[&str] = match codec.name.as_str() {
-                                    "fixedscaleoffset" | "delta" | "quantize" => {
-                                        &["astype", "dtype"]
-                                    }
-                                    "astype" => &["encode_dtype"],
-                                    _ => return None,
-                                };
-                                keys.iter().find_map(|key| {
-                                    let dtype = codec.configuration.get(key)?.as_str()?;
-                                    match dtype.as_bytes().first() {
-                                        Some(b'<') => Some(Endianness::Little),
-                                        Some(b'>') => Some(Endianness::Big),
-                                        _ => None,
-                                    }
-                                })
-                            })
-                            .unwrap_or(end);
-                        let endian = match wire_end {
-                            Endianness::Little => "little",
-                            Endianness::Big => "big",
+                    // The serialized dtype is the one the last array-to-array codec encodes to.
+                    // When that codec declares an explicit byte order (even if the array dtype is
+                    // 1-byte `|u1` widened via `astype` to `>i2`), it wins over the array dtype's.
+                    let wire_end_override = codecs[..index].iter().rev().find_map(|codec| {
+                        let keys: &[&str] = match codec.name.as_str() {
+                            "fixedscaleoffset" | "delta" | "quantize" => &["astype", "dtype"],
+                            "astype" => &["encode_dtype"],
+                            _ => return None,
                         };
-                        serde_json::json!({ "endian": endian })
+                        keys.iter().find_map(|key| {
+                            let dtype = codec.configuration.get(key)?.as_str()?;
+                            match dtype.as_bytes().first() {
+                                Some(b'<') => Some(Endianness::Little),
+                                Some(b'>') => Some(Endianness::Big),
+                                _ => None,
+                            }
+                        })
+                    });
+                    let configuration = match wire_end_override {
+                        Some(wire_end) => {
+                            let endian = match wire_end {
+                                Endianness::Little => "little",
+                                Endianness::Big => "big",
+                            };
+                            serde_json::json!({ "endian": endian })
+                        }
+                        None if one_byte => Value::Null,
+                        None => {
+                            let endian = match end {
+                                Endianness::Little => "little",
+                                Endianness::Big => "big",
+                            };
+                            serde_json::json!({ "endian": endian })
+                        }
                     };
                     codecs.insert(
                         index,
@@ -1302,5 +1302,26 @@ mod tests {
         ] {
             assert!(!dt.needs_f64(), "{dt:?}");
         }
+    }
+
+    #[test]
+    fn v2_one_byte_array_widened_by_big_endian_astype_preserves_wire_endianness() {
+        let zarray = br#"{
+            "zarr_format": 2,
+            "shape": [4, 4],
+            "chunks": [4, 4],
+            "dtype": "|u1",
+            "fill_value": 0,
+            "order": "C",
+            "filters": [{"id": "astype", "decode_dtype": "|u1", "encode_dtype": ">i2"}],
+            "compressor": null
+        }"#;
+        let meta = ArrayMeta::from_v2(zarray, None).expect("parse v2 widened astype");
+        let bytes = meta
+            .codecs
+            .iter()
+            .find(|c| c.name == "bytes")
+            .expect("bytes codec inserted");
+        assert_eq!(bytes.configuration["endian"], "big");
     }
 }
