@@ -1573,3 +1573,37 @@ async fn geoparquet_catalog_works_over_memory_byte_store() {
         .unwrap();
     assert_eq!(h_hits, vec!["https://cdn.example/near.tif"]);
 }
+
+/// A hive directory is listed in full, or refused: never opened with partitions missing.
+#[tokio::test]
+async fn hive_listing_is_complete_or_an_error() {
+    use cogzilla_io::MemoryByteStore;
+    let store = Arc::new(MemoryByteStore::new());
+    for i in 0..1001 {
+        store.insert(
+            format!("mem://hive/part={i:05}/data.parquet"),
+            Vec::<u8>::new(),
+        );
+    }
+    let catalog = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://hive/",
+        GeoparquetOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalog.partition_count(), 1001);
+
+    for i in 1001..=HIVE_MAX_KEYS {
+        store.insert(
+            format!("mem://hive/part={i:05}/data.parquet"),
+            Vec::<u8>::new(),
+        );
+    }
+    let over = GeoparquetCatalog::open(store, "mem://hive/", GeoparquetOptions::default()).await;
+    assert!(
+        matches!(&over, Err(CatalogError::BadRequest(message)) if message.contains("more than 10000")),
+        "{:?}",
+        over.err()
+    );
+}

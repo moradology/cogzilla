@@ -52,6 +52,8 @@ const MAX_SCAN_LIMIT: usize = 2000;
 const QUERY_CACHE_CAP: usize = 1024;
 const MAX_CONCURRENT_FOOTER_OPENS: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Most objects (remote) or partition files (local) accepted in one hive directory.
+const HIVE_MAX_KEYS: usize = 10_000;
 
 #[derive(Debug, Clone)]
 pub struct GeoparquetOptions {
@@ -186,11 +188,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             && std::path::Path::new(uri.strip_prefix("file://").unwrap_or(&uri)).is_dir();
         let is_hive_dir = uri.ends_with('/') || is_local_dir;
         if is_hive_dir {
+            // One more than the limit is requested so a directory over the limit is refused
+            // instead of being opened with some of its partitions missing.
             let keys = if is_local_dir {
-                collect_local_hive_keys(&uri, 1000)?
+                collect_local_hive_keys(&uri, HIVE_MAX_KEYS + 1)?
             } else {
-                io.list_prefix(&uri, 1000).await?
+                io.list_prefix(&uri, HIVE_MAX_KEYS + 1).await?
             };
+            if keys.len() > HIVE_MAX_KEYS {
+                return Err(CatalogError::BadRequest(format!(
+                    "hive directory lists more than {HIVE_MAX_KEYS} objects; point the catalog at a narrower prefix or a manifest"
+                )));
+            }
             let mut partitions = Vec::new();
             for rel in keys {
                 if !is_geoparquet_path(&rel) {
