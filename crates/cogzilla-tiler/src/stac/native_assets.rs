@@ -1,11 +1,10 @@
-//! STAC item caching (`DashMap`), [`NativeStacAsset`] handle,
+//! Bounded STAC item caching ([`BoundedStacCache`]), [`NativeStacAsset`] handle,
 //! and COG/Zarr asset opening helpers generic over [`CogBlockStore`].
 
 use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, OpenedCog};
 use cogzilla_raster::SampleType;
-use dashmap::DashMap;
 
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::TilerContext;
@@ -13,7 +12,7 @@ use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
 use crate::stac::assets::selection_slot_count;
 use crate::stac::item::{
-    AssetFormat, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
+    AssetFormat, BoundedStacCache, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
     stac_item_from_json,
 };
 #[cfg(feature = "zarr")]
@@ -195,15 +194,15 @@ impl<S: ByteStore> NativeResolvedAssets<S> {
     }
 }
 
-/// Load (or fetch from lock-free cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure.
+/// Load (or fetch from bounded LRU cache) a STAC Item JSON from local disk, HTTP(S), S3, GCS, or Azure.
 pub async fn load_stac_item_cached<S: ByteStore>(
-    cache: &DashMap<String, Arc<StacItem>, ahash::RandomState>,
+    cache: &BoundedStacCache,
     store: &S,
     uri: &str,
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
     if let Some(hit) = cache.get(uri) {
-        return Ok(hit.clone());
+        return Ok(hit);
     }
     let raw_bytes = store.get_bytes_capped(uri, MAX_STAC_JSON_BYTES).await?;
     let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
@@ -211,9 +210,6 @@ pub async fn load_stac_item_cached<S: ByteStore>(
     let item = stac_item_from_json(&val, uri);
     crate::stac::item::validate_stac_item_hrefs(&item, uri)?;
     let item = Arc::new(item);
-    if cache.len() >= 1024 {
-        cache.clear();
-    }
     cache.insert(uri.to_string(), item.clone());
     Ok(item)
 }
@@ -481,4 +477,45 @@ pub fn finalize_multi_epoch_expr_native(
         expanded.extend(std::iter::repeat_n(asset, count));
     }
     Ok((expanded, slot_bands, rw, descs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_stac_item_cached_evicts_lru_without_clearing_warm_entries() {
+        let cache = BoundedStacCache::new(4);
+        let store = cogzilla_io::MemoryByteStore::new();
+        for i in 0..5 {
+            let uri = format!("https://example.com/native/{i}.json");
+            let doc = serde_json::json!({ "type": "Feature", "id": format!("native-{i}"), "assets": {} });
+            store.insert(&uri, doc.to_string().into_bytes());
+        }
+
+        for i in 0..4 {
+            let uri = format!("https://example.com/native/{i}.json");
+            let item = load_stac_item_cached(&cache, &store, &uri).await.unwrap();
+            assert_eq!(item.id, format!("native-{i}"));
+        }
+        assert_eq!(cache.len(), 4);
+
+        // Refresh entry 0 so entry 1 becomes LRU.
+        let hit0 = load_stac_item_cached(&cache, &store, "https://example.com/native/0.json")
+            .await
+            .unwrap();
+        assert_eq!(hit0.id, "native-0");
+
+        // Loading the 5th entry must evict only entry 1.
+        let item4 = load_stac_item_cached(&cache, &store, "https://example.com/native/4.json")
+            .await
+            .unwrap();
+        assert_eq!(item4.id, "native-4");
+        assert_eq!(cache.len(), 4);
+        assert!(cache.contains_key("https://example.com/native/0.json"));
+        assert!(!cache.contains_key("https://example.com/native/1.json"));
+        assert!(cache.contains_key("https://example.com/native/2.json"));
+        assert!(cache.contains_key("https://example.com/native/3.json"));
+        assert!(cache.contains_key("https://example.com/native/4.json"));
+    }
 }

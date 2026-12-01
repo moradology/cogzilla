@@ -334,18 +334,18 @@ pub struct ResolvedStacExpanded<S: ByteStore = cogzilla_io::CogStore> {
 }
 
 fn collect_cached_items(
-    stac_cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    stac_cache: &crate::stac::BoundedStacCache,
     urls: &[String],
 ) -> Vec<Arc<crate::stac::StacItem>> {
     urls.iter()
-        .filter_map(|u| stac_cache.get(u).map(|it| it.value().clone()))
+        .filter_map(|u| stac_cache.get(u))
         .collect()
 }
 
 /// Resolve `X-Assets` header names for a `/stac/*` response from cached STAC items.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_stac_header_assets(
-    stac_cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    stac_cache: &crate::stac::BoundedStacCache,
     pgstac_item: Option<&Arc<crate::stac::StacItem>>,
     urls: &[String],
     req_assets: &[String],
@@ -392,7 +392,7 @@ pub fn stac_all_tms_zoom_entries<S: CogBlockStore>(
 
 /// Collect cached Zarr URLs and all asset URLs for STAC tile cache invalidation/freshness.
 pub fn collect_cached_stac_urls(
-    stac_cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    stac_cache: &crate::stac::BoundedStacCache,
     item: Option<&crate::stac::StacItem>,
     urls: &[String],
 ) -> (Vec<String>, Vec<String>) {
@@ -407,7 +407,7 @@ pub fn collect_cached_stac_urls(
 
 /// Load 1..=MAX_STAC_EPOCHS STAC items concurrently from `stac_cache` / `store`.
 pub async fn load_stac_urls_cached<S: ByteStore>(
-    cache: &dashmap::DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    cache: &crate::stac::BoundedStacCache,
     store: &S,
     urls: &[String],
 ) -> Result<Vec<Arc<crate::stac::StacItem>>, TilerError> {

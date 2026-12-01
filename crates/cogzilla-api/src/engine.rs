@@ -228,7 +228,7 @@ pub struct TileEngine {
     pub store: Arc<CogStore>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
-    pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
+    pub stac_cache: cogzilla_tiler::stac::BoundedStacCache,
     pub mosaicjson_cache: Arc<BoundedDocCache<MosaicJsonCacheEntry>>,
     pub geoparquet_cache:
         DashMap<String, Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
@@ -289,7 +289,7 @@ impl TileEngine {
             store,
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
-            stac_cache: DashMap::with_hasher(ahash::RandomState::new()),
+            stac_cache: cogzilla_tiler::stac::BoundedStacCache::default(),
             mosaicjson_cache,
             geoparquet_cache: DashMap::with_hasher(ahash::RandomState::new()),
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
@@ -423,9 +423,7 @@ impl TileEngine {
         self.stac_cache.clear();
         self.mosaicjson_cache.clear();
         self.geoparquet_cache.clear();
-        self.tiler.catalog_caches.stac_cache.clear();
-        self.tiler.catalog_caches.mosaicjson_cache.clear();
-        self.tiler.catalog_caches.geoparquet_cache.clear();
+        self.tiler.catalog_caches.clear();
         cogzilla_tiler::clear_zarr_caches(&self.tiler);
         cogzilla_tiler::pmtiles::clear_pmtiles_cache(&self.tiler.pmtiles);
         #[cfg(feature = "pgstac")]

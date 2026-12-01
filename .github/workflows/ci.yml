@@ -210,6 +210,10 @@ jobs:
         run: |
           cargo clippy -p cogzilla-server --no-default-features --all-targets --locked -- -D warnings -A clippy::chunks_exact_to_as_chunks
           cargo clippy -p cogzilla-lambda --all-targets --locked -- -D warnings -A clippy::chunks_exact_to_as_chunks
+      - name: Check workspace rustdoc (no warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --locked
 
   wasm32:
     name: WASM32 Build Check

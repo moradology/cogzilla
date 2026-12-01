@@ -33,12 +33,13 @@ pub use colormaps::{
     AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
 };
 pub use item::{
-    AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MAX_STAC_EPOCHS,
-    MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta, StacItem,
-    StacZarrSlotOpts, classify_footprint_mode_and_validate, inspect_temporal_window_expr,
-    load_stac_epochs, load_stac_item, plan_multi_epoch_stac, resolve_href, rewrite_stac_expr,
-    rewrite_stac_expr_to, rewrite_stac_expr_with, rewrite_temporal_window_expr,
-    select_stac_asset_names, stac_item_from_json, validate_stac_item_hrefs,
+    AssetFormat, AssetSpec, BoundedStacCache, EpochAssetSelection, EpochFootprintMode,
+    MAX_STAC_CACHE_ENTRIES, MAX_STAC_EPOCHS, MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES,
+    MultiEpochPlan, StacAssetMeta, StacItem, StacZarrSlotOpts,
+    classify_footprint_mode_and_validate, inspect_temporal_window_expr, load_stac_epochs,
+    load_stac_item, plan_multi_epoch_stac, resolve_href, rewrite_stac_expr, rewrite_stac_expr_to,
+    rewrite_stac_expr_with, rewrite_temporal_window_expr, select_stac_asset_names,
+    stac_item_from_json, validate_stac_item_hrefs,
 };
 pub use multi_asset::{
     eval_expr_on_planes, read_mixed_raster_geobox, render_mixed_grid_bbox_with_ortho,
