@@ -24,10 +24,11 @@
 //!   ([`ParquetRefStore`]), and Icechunk repositories ([`IcechunkStore`]). Remote object-store
 //!   transport (S3, GCS, Azure, HTTP) is provided by `cogzilla-io`.
 //! - **Sharding & codec pipeline** ([`ShardingConfig`], [`ShardIndexCache`],
-//!   [`decode_chunk_bytes`]): decodes Zarr v3 `sharding_indexed` inner chunks alongside v2/v3
-//!   codec and filter chains ([`SUPPORTED_CODECS`], including `bytes`, `transpose`, `blosc`,
-//!   `zstd`, `gzip`, `zlib`, `lz4`, `bz2`, `crc32c`, `fletcher32`, `shuffle`, `bitround`,
-//!   `delta`, `fixedscaleoffset`, `quantize`, `pcodec`, and string dtypes).
+//!   [`decode_chunk_bytes`]): decodes Zarr v3 `sharding_indexed` inner chunks and codec chains
+//!   ([`SUPPORTED_CODECS`]). Zarr v2 metadata is accepted when it converts to the v3 chain.
+//!   Accepted v2 codec IDs are `blosc`, `zstd`, `zlib`, `gzip`, `lz4`, `shuffle`, `bitshuffle`,
+//!   `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`, `quantize`, `bitround`,
+//!   `pcodec`, and `vlen-utf8`.
 //! - **Georeferencing & grids** ([`ZarrCrs`], [`resolve_crs`], [`ZarrGeo`], [`ZarrGrid`],
 //!   [`resolve_geo`]): resolves CF grid-mapping / WKT / PROJJSON CRS metadata and supports
 //!   regular affine, 1-D rectilinear ([`RectilinearGrid`]), and 2-D curvilinear
@@ -350,6 +351,25 @@ pub struct CodecSpec {
     pub configuration: Value,
 }
 
+const V2_CODEC_IDS: &[&str] = &[
+    "blosc",
+    "zstd",
+    "zlib",
+    "gzip",
+    "lz4",
+    "shuffle",
+    "bitshuffle",
+    "fletcher32",
+    "crc32c",
+    "fixedscaleoffset",
+    "delta",
+    "astype",
+    "quantize",
+    "bitround",
+    "pcodec",
+    "vlen-utf8",
+];
+
 impl CodecSpec {
     fn from_v3(value: &Value) -> Result<Self, ZarrError> {
         // v3 allows a bare string as shorthand for a codec with no configuration.
@@ -372,12 +392,19 @@ impl CodecSpec {
     }
 
     /// v2 keeps `compressor` and `filters` as numcodecs objects with an `id` rather than a `name`.
-    fn from_v2(value: &Value) -> Result<Self, ZarrError> {
-        let name = value
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or(ZarrError::MissingField {
-                field: "compressor.id",
+    fn from_v2(value: &Value, field: &'static str) -> Result<Self, ZarrError> {
+        let id = value.get("id").ok_or(ZarrError::MissingField {
+            field: "compressor.id",
+        })?;
+        let name = id
+            .as_str()
+            .filter(|name| V2_CODEC_IDS.contains(name))
+            .ok_or_else(|| ZarrError::BadField {
+                field,
+                detail: format!(
+                    "unsupported codec id {id} (accepted ids: {})",
+                    V2_CODEC_IDS.join(", ")
+                ),
             })?;
         Ok(CodecSpec {
             name: name.to_string(),
@@ -448,7 +475,7 @@ pub struct ArrayMeta {
     /// `None` where the store says `null`, which means "no fill value": a missing chunk is then an
     /// error rather than a hole.
     pub fill_value: Option<f64>,
-    /// Decode order: the chain as written, outermost last, exactly as the store declares it.
+    /// Codec chain in encode order, outermost last. Numeric v2 arrays use the v3 chain shape.
     pub codecs: Vec<CodecSpec>,
     pub chunk_key: ChunkKeyEncoding,
     /// v3 `dimension_names`, or the `_ARRAY_DIMENSIONS` attribute that xarray writes in v2. This is
@@ -457,12 +484,11 @@ pub struct ArrayMeta {
     /// `.zattrs` in v2, the `attributes` object in v3. Carries CF and GeoZarr georeferencing
     /// consumed by [`resolve_crs`] and [`resolve_geo`].
     pub attributes: BTreeMap<String, Value>,
-    /// True when a v2 array declares `"order": "F"` (Fortran / column-major memory order).
-    pub order_f: bool,
 }
 
 impl ArrayMeta {
     /// Parse a v2 array from its `.zarray`, with `.zattrs` if the store has one.
+    /// See [`Self::from_v2_value`] for the codec chain and accepted IDs.
     pub fn from_v2(zarray: &[u8], zattrs: Option<&[u8]>) -> Result<Self, ZarrError> {
         let v: Value = serde_json::from_slice(zarray)?;
         let attrs_val = match zattrs {
@@ -473,25 +499,45 @@ impl ArrayMeta {
     }
 
     /// Parse a v2 array from already-parsed JSON values (used by `.zmetadata` consolidation).
+    /// V2 metadata is accepted when it converts to the v3 codec chain. String arrays retain their
+    /// filters and compressor chain. Accepted IDs are `blosc`, `zstd`, `zlib`, `gzip`, `lz4`,
+    /// `shuffle`, `bitshuffle`, `fletcher32`, `crc32c`, `fixedscaleoffset`, `delta`, `astype`,
+    /// `quantize`, `bitround`, `pcodec`, and `vlen-utf8`.
     pub fn from_v2_value(v: &Value, zattrs: Option<&Value>) -> Result<Self, ZarrError> {
-        match v.get("zarr_format").and_then(Value::as_u64) {
-            Some(2) | None => {}
-            Some(other) => return Err(ZarrError::UnsupportedVersion(other)),
+        if let Some(value) = v.get("zarr_format")
+            && value.as_u64() != Some(2)
+        {
+            return Err(ZarrError::BadField {
+                field: "zarr_format",
+                detail: format!("expected integer 2, got {value}"),
+            });
         }
         let shape = u64_vec(v, "shape")?;
         let chunk_shape = u64_vec(v, "chunks")?;
         validate_shape_and_chunks(&shape, &chunk_shape)?;
-        let mut codecs = Vec::new();
-        if let Some(filters) = v.get("filters").and_then(Value::as_array) {
-            for f in filters {
-                codecs.push(CodecSpec::from_v2(f)?);
+        let order_f = match v.get("order") {
+            None => false,
+            Some(value) if value.as_str() == Some("C") => false,
+            Some(value) if value.as_str() == Some("F") => true,
+            Some(value) => {
+                return Err(ZarrError::BadField {
+                    field: "order",
+                    detail: format!("expected \"C\" or \"F\", got {value}"),
+                });
             }
-        }
-        if let Some(compressor) = v.get("compressor")
-            && !compressor.is_null()
-        {
-            codecs.push(CodecSpec::from_v2(compressor)?);
-        }
+        };
+        let separator = match v.get("dimension_separator") {
+            None => '.',
+            Some(value) if value.as_str() == Some(".") => '.',
+            Some(value) if value.as_str() == Some("/") => '/',
+            Some(value) => {
+                return Err(ZarrError::BadField {
+                    field: "dimension_separator",
+                    detail: format!("expected \".\" or \"/\", got {value}"),
+                });
+            }
+        };
+        let (mut codecs, bytes_index) = parse_v2_codecs(v)?;
 
         let dtype_str = v
             .get("dtype")
@@ -506,14 +552,78 @@ impl ArrayMeta {
                 (SampleType::Uint8, Some(sd), end)
             } else {
                 let (dt, end) = parse_v2_dtype(dtype_str)?;
+                let one_byte = dt.bytes_per_sample() == 1;
+                match dtype_str.as_bytes().first() {
+                    Some(b'<' | b'>') => {}
+                    Some(b'|') if one_byte => {}
+                    _ => {
+                        return Err(ZarrError::BadField {
+                            field: "dtype",
+                            detail: format!(
+                                "expected '<' or '>' (or '|' for b1, i1 and u1), got {dtype_str:?}"
+                            ),
+                        });
+                    }
+                }
+                for codec in &mut codecs {
+                    if let Value::Object(configuration) = &mut codec.configuration {
+                        configuration.remove("id");
+                    }
+                }
+                if let Some(index) = bytes_index {
+                    let configuration = if one_byte {
+                        Value::Null
+                    } else {
+                        // The serialized dtype is the one the last array-to-array codec
+                        // encodes to. When that codec declares a byte order, it wins over
+                        // the array dtype's.
+                        let wire_end = codecs[..index]
+                            .iter()
+                            .rev()
+                            .find_map(|codec| {
+                                let keys: &[&str] = match codec.name.as_str() {
+                                    "fixedscaleoffset" | "delta" | "quantize" => {
+                                        &["astype", "dtype"]
+                                    }
+                                    "astype" => &["encode_dtype"],
+                                    _ => return None,
+                                };
+                                keys.iter().find_map(|key| {
+                                    let dtype = codec.configuration.get(key)?.as_str()?;
+                                    match dtype.as_bytes().first() {
+                                        Some(b'<') => Some(Endianness::Little),
+                                        Some(b'>') => Some(Endianness::Big),
+                                        _ => None,
+                                    }
+                                })
+                            })
+                            .unwrap_or(end);
+                        let endian = match wire_end {
+                            Endianness::Little => "little",
+                            Endianness::Big => "big",
+                        };
+                        serde_json::json!({ "endian": endian })
+                    };
+                    codecs.insert(
+                        index,
+                        CodecSpec {
+                            name: "bytes".into(),
+                            configuration,
+                        },
+                    );
+                }
+                if order_f && shape.len() > 1 {
+                    let order: Vec<_> = (0..shape.len()).rev().collect();
+                    codecs.insert(
+                        0,
+                        CodecSpec {
+                            name: "transpose".into(),
+                            configuration: serde_json::json!({ "order": order }),
+                        },
+                    );
+                }
                 (dt, None, end)
             };
-
-        let separator = v
-            .get("dimension_separator")
-            .and_then(Value::as_str)
-            .and_then(|s| s.chars().next())
-            .unwrap_or('.');
 
         let attributes = zattrs.map(object_map).unwrap_or_default();
         // xarray records dimension names in v2 stores under this attribute.
@@ -521,8 +631,6 @@ impl ArrayMeta {
             v.as_array()
                 .map(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect())
         });
-
-        let order_f = v.get("order").and_then(Value::as_str) == Some("F");
 
         Ok(ArrayMeta {
             version: ZarrVersion::V2,
@@ -536,7 +644,6 @@ impl ArrayMeta {
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
-            order_f,
         })
     }
 
@@ -633,7 +740,6 @@ impl ArrayMeta {
             chunk_key,
             dimension_names,
             attributes: v.get("attributes").map(object_map).unwrap_or_default(),
-            order_f: false,
         })
     }
 
@@ -718,6 +824,61 @@ impl ArrayMeta {
             None
         }
     }
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum V2CodecKind {
+    ArrayToArray,
+    ArrayToBytes,
+    ByteToByte,
+}
+
+fn parse_v2_codecs(v: &Value) -> Result<(Vec<CodecSpec>, Option<usize>), ZarrError> {
+    let filters = match v.get("filters") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(filters)) => filters.as_slice(),
+        Some(value) => {
+            return Err(ZarrError::BadField {
+                field: "filters",
+                detail: format!("expected null or an array, got {value}"),
+            });
+        }
+    };
+    let compressor = v
+        .get("compressor")
+        .filter(|value| !value.is_null())
+        .map(|value| ("compressor.id", value));
+    let mut codecs = Vec::new();
+    let mut bytes_index = Some(0);
+    let mut last_kind = V2CodecKind::ArrayToArray;
+    for (field, value) in filters
+        .iter()
+        .map(|value| ("filters[].id", value))
+        .chain(compressor)
+    {
+        let codec = CodecSpec::from_v2(value, field)?;
+        let kind = match codec.name.as_str() {
+            "fixedscaleoffset" | "delta" | "astype" | "quantize" | "bitround" => {
+                V2CodecKind::ArrayToArray
+            }
+            "pcodec" | "vlen-utf8" => V2CodecKind::ArrayToBytes,
+            _ => V2CodecKind::ByteToByte,
+        };
+        if kind < last_kind || (kind == last_kind && kind == V2CodecKind::ArrayToBytes) {
+            return Err(ZarrError::BadField {
+                field,
+                detail: format!("codec {:?} is out of order", codec.name),
+            });
+        }
+        match kind {
+            V2CodecKind::ArrayToArray => bytes_index = Some(codecs.len() + 1),
+            V2CodecKind::ArrayToBytes => bytes_index = None,
+            V2CodecKind::ByteToByte => {}
+        }
+        last_kind = kind;
+        codecs.push(codec);
+    }
+    Ok((codecs, bytes_index))
 }
 
 fn u64_vec(v: &Value, field: &'static str) -> Result<Vec<u64>, ZarrError> {
@@ -830,6 +991,105 @@ mod tests {
     }"#;
 
     #[test]
+    fn v2_metadata_is_strict() {
+        use serde_json::json;
+
+        for (field, rejected, accepted, offending) in [
+            ("zarr_format", json!(2.0), json!(2), "2.0"),
+            ("order", json!("f"), json!("F"), "\"f\""),
+            (
+                "dimension_separator",
+                json!("/rest"),
+                json!("/"),
+                "\"/rest\"",
+            ),
+            (
+                "filters",
+                json!({"id": "shuffle"}),
+                json!([{"id": "shuffle"}]),
+                "{\"id\":\"shuffle\"}",
+            ),
+            ("dtype", json!("=f4"), json!("<f4"), "\"=f4\""),
+            (
+                "compressor",
+                json!({"id": "pco"}),
+                json!({"id": "pcodec"}),
+                "\"pco\"",
+            ),
+            (
+                "filters",
+                json!([{"id": "shuffle"}, {"id": "bitround", "keepbits": 10}]),
+                json!([{"id": "bitround", "keepbits": 10}, {"id": "shuffle"}]),
+                "\"bitround\"",
+            ),
+        ] {
+            let mut meta = json!({"shape": [2, 3], "chunks": [2, 3], "dtype": "<f4"});
+            meta[field] = rejected;
+            let error = ArrayMeta::from_v2_value(&meta, None).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains(field) && message.contains(offending),
+                "{error}"
+            );
+            meta[field] = accepted;
+            ArrayMeta::from_v2_value(&meta, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn v2_chain_has_the_v3_shape() {
+        let v2 = ArrayMeta::from_v2(
+            br#"{"dtype":">f4","order":"F","shape":[4,6],"chunks":[4,6],"filters":[{"id":"shuffle","elementsize":4}],"compressor":{"id":"zstd","level":3}}"#,
+            None,
+        )
+        .unwrap();
+        let equivalent = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 6],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 6]}},
+            "chunk_key_encoding": {"name": "v2"},
+            "codecs": [
+                {"name": "transpose", "configuration": {"order": [1, 0]}},
+                {"name": "bytes", "configuration": {"endian": "big"}},
+                {"name": "shuffle", "configuration": {"elementsize": 4}},
+                {"name": "zstd", "configuration": {"level": 3}},
+            ],
+        });
+        assert_eq!(
+            v2.codecs
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["transpose", "bytes", "shuffle", "zstd"]
+        );
+        let v3 = ArrayMeta::from_v3_value(&equivalent).unwrap();
+        assert_eq!(v2.codecs, v3.codecs);
+    }
+
+    #[test]
+    fn v2_bytes_codec_takes_its_byte_order_from_the_last_array_codec() {
+        // A big-endian array whose filter encodes to a little-endian wire dtype.
+        let meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[6],"chunks":[6],"dtype":">f8","fill_value":0.0,"order":"C","filters":[{"id":"fixedscaleoffset","scale":4.0,"offset":0.0,"dtype":">f8","astype":"<i2"}],"compressor":null}"#,
+            None,
+        )
+        .unwrap();
+        let names: Vec<_> = meta.codecs.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["fixedscaleoffset", "bytes"]);
+        assert_eq!(meta.codecs[1].configuration["endian"], "little");
+
+        // With no declared wire byte order the array dtype decides.
+        let meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[6],"chunks":[6],"dtype":">f8","fill_value":0.0,"order":"C","filters":[{"id":"bitround","keepbits":8}],"compressor":null}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(meta.codecs[1].configuration["endian"], "big");
+    }
+
+    #[test]
     fn v2_array_is_read_including_xarray_dimension_names() {
         let m = ArrayMeta::from_v2(V2, Some(V2_ATTRS)).unwrap();
         assert_eq!(m.version, ZarrVersion::V2);
@@ -838,10 +1098,10 @@ mod tests {
         assert_eq!(m.dtype, SampleType::Float32);
         assert_eq!(m.endianness, Endianness::Little);
         assert!(m.fill_value.unwrap().is_nan());
-        // filters come before the compressor, in declared order
-        assert_eq!(m.codecs.len(), 2);
-        assert_eq!(m.codecs[0].name, "shuffle");
-        assert_eq!(m.codecs[1].name, "blosc");
+        assert_eq!(
+            m.codecs.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["bytes", "shuffle", "blosc"]
+        );
         assert_eq!(
             m.dimension_names,
             Some(vec![
@@ -869,7 +1129,13 @@ mod tests {
         assert_eq!(m.chunk_key(&[1, 0]), "1.0");
         assert_eq!(m.dtype, SampleType::Uint8);
         assert_eq!(m.fill_value, Some(0.0));
-        assert!(m.codecs.is_empty());
+        assert_eq!(
+            m.codecs,
+            [CodecSpec {
+                name: "bytes".into(),
+                configuration: Value::Null,
+            }]
+        );
     }
 
     #[test]
