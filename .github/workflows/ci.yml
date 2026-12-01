@@ -236,6 +236,8 @@ jobs:
           cargo check -p cogzilla-catalog --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+      - name: Test WASM binary inspector
+        run: python3 -m unittest discover -s benches/wasm -p 'test_*.py' -v
 
   deny:
     name: Security & License Audit
