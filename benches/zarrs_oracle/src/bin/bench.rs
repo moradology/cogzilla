@@ -31,6 +31,8 @@ fn batch_mbps<T, E: Into<Box<dyn Error>>>(
 
 fn rotated_medians<const N: usize>(run_batch: impl Fn(usize) -> Result<f64>) -> Result<[f64; N]> {
     let mut rates = [[0.0; BATCHES]; N];
+    // `batch` indexes the inner arrays and sets the rotation, so it is not a plain iteration.
+    #[allow(clippy::needless_range_loop)]
     for batch in 0..BATCHES {
         for offset in 0..N {
             let mode = (batch + offset) % N;
@@ -295,7 +297,12 @@ fn bench_whole_array(
 }
 
 fn main() -> Result<()> {
-    let directory = env::args_os().nth(1).ok_or("usage: bench <fixtures>")?;
+    let mut args = env::args_os().skip(1);
+    let directory = args.next().ok_or("usage: bench <fixtures> [filters]")?;
+    let filters = args
+        .next()
+        .map(|arg| arg.into_string().map_err(|_| "non-UTF-8 filters"))
+        .transpose()?;
     let mut fixtures = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
     fixtures.sort_by_key(|entry| entry.file_name());
 
@@ -320,6 +327,21 @@ fn main() -> Result<()> {
         }
         let name = entry.file_name();
         let name = name.to_str().ok_or("non-UTF-8 fixture name")?;
+        if let Some(filters) = &filters {
+            let selected = filters
+                .split(',')
+                .filter(|part| !part.is_empty())
+                .any(|part| {
+                    if name == WHOLE_ARRAY {
+                        part == "whole_array"
+                    } else {
+                        name.contains(part)
+                    }
+                });
+            if !selected {
+                continue;
+            }
+        }
         let result = if name == WHOLE_ARRAY {
             bench_whole_array(name, &dir, &runtime, &single)
         } else {
