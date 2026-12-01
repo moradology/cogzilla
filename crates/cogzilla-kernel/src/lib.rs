@@ -37,6 +37,21 @@
 //! Additional lower-level resampling, stencil, and NPY helpers are re-exported at the crate root
 //! for workspace crates (`cogzilla-tiler`, `cogzilla-gpu`, `cogzilla-zonal`, `cogzilla-server`).
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Render an in-memory `f32` grid to PNG/WebP/JPEG | [`render_f32_array`], [`render_f32_array_to_size`], [`SingleBandStyle`] |
+//! | Render single-band or multi-band RGB tiles | [`render_single_band`], [`render_rgb_bands`], [`RgbStyle`] |
+//! | Compile & evaluate band-math expressions | [`ExprProgram`], [`render_expr_vm`], [`point_expr`] |
+//! | Compute built-in spectral indices (NDVI, EVI, …) | [`SpectralExpr`], [`render_bandmath`], [`bandmath`] |
+//! | Render DEM terrain & hillshade derivatives | [`render_terrain_tile`], [`render_dem_algorithm`], [`DemAlgorithm`] |
+//! | Filter SAR speckle & project complex SAR/InSAR | [`render_speckle_tile`], [`render_sar_rgb`], [`render_complex_tile`], [`render_complex_coherence_tile`] |
+//! | Apply colormaps, LUTs, and color formulas | [`ColormapName`], [`ColormapLut`], [`CustomColormap`], [`ColorFormula`] |
+//! | Resample decoded tile blocks with nodata/scale | [`BandSource`], [`ResampleMode`], [`sample_general`] |
+//! | Encode RGBA or typed NumPy `.npy` outputs | [`encode_rgba_tile`], [`encode_npy_typed`], [`OutputFormat`], [`png_fast`], [`jpeg_fast`], [`webp_fast`] |
+//! | Extract isoline contours & polygonized grids | [`vector::march_isobands`], [`vector::polygonize_grid`], [`pixel_selection::Selection`] |
+//!
 //! # Example: Render an in-memory `f32` array to PNG
 //!
 //! ```

@@ -1,9 +1,9 @@
 //! Browser/WASM [`ByteStore`] + [`CogBlockStore`] + [`ZarrByteStore`] implementation.
 //!
-//! - On `wasm32`: wraps [`cogzilla_io::FetchByteStore`] with single-flight `Promise` coalescing
+//! - On `wasm32`: wraps `cogzilla_tiler::FetchByteStore` with single-flight `Promise` coalescing
 //!   for concurrent MapLibre tile fetches, a `local://` in-memory drag-and-drop overlay, and
 //!   telemetry counters (`cache_hits`, `cache_misses`, `remote_bytes_fetched`).
-//! - On native host targets (unit/parity tests): wraps [`cogzilla_io::MemoryByteStore`] with the
+//! - On native host targets (unit/parity tests): wraps [`cogzilla_tiler::MemoryByteStore`] with the
 //!   same `local://` overlay and telemetry surface.
 
 use std::collections::HashMap;

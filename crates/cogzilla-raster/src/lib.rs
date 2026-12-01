@@ -9,6 +9,21 @@
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
 //!
+//! # Where to Find Common Operations
+//!
+//! | Operation | Where to find it |
+//! |---|---|
+//! | Represent and inspect pixel sample types | [`SampleType`], [`SampleType::from_numpy_name`], [`SampleType::bytes_per_sample`] |
+//! | Convert between pixel `(col, row)` and CRS `(x, y)` | [`Affine2D`], [`Affine2D::from_gdal`], [`Affine2D::forward`], [`Affine2D::invert`] |
+//! | Work with bounding boxes, sizes, ranges, and CRS tags | [`Bounds`], [`Size`], [`ValueRange`], [`Crs`], [`bboxes_intersect`] |
+//! | Convert Web Mercator (`EPSG:3857`) tiles & coordinates | [`TileCoord`], [`tile_bounds_3857`], [`lonlat_deg_to_mercator`], [`mercator_to_lonlat_deg`] |
+//! | Store 64-byte SIMD-aligned decoded raster tiles | [`AlignedF32Slab`], [`BandData`], [`DecodedBand`], [`DecodedTile`], [`BlockStats`] |
+//! | Carry GeoTIFF GeoKeys, GCP polynomials, and RPCs | [`GeoKeys`], [`GcpPoly`], [`fit_gcps`], [`RpcCoeffs`] |
+//! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
+//! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`TemporalOp`] |
+//! | Normalize validity masks & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`f32_npy_shape`] |
+//! | Share GPU statistics & mosaic pixel-selection types | [`GpuBandStats`], [`GpuWeightedBandStats`], [`GpuPixelSelection`] |
+//!
 //! # Example
 //!
 //! ```
