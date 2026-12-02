@@ -16,7 +16,7 @@ pub fn wms_online_resource(host: &str, raw_query: &str) -> String {
         "query_layers", "info_format", "feature_count", "i", "j", "x", "y",
         "updatesequence", "minzoom", "maxzoom", "tile_format", "tile_scale", "use_epsg", "zooms",
     ];
-    let base_url = format!("{}/cog/wms", host.trim_end_matches('/'));
+    let base_url = format!("{}/cog/wms", super::normalize_http_origin(host));
     let kept: Vec<&str> = raw_query
         .split('&')
         .filter(|pair| !pair.is_empty())

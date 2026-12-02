@@ -9,16 +9,31 @@ pub mod statistics;
 pub mod wms;
 
 /// Normalize a host or base URL into an `http://` or `https://` origin without a trailing slash.
+///
+/// - Bare hosts (e.g. `example.com:8080`) get `http://` prepended.
+/// - Existing `http://` / `https://` schemes (matched ASCII case-insensitively) are preserved.
+/// - Trailing `/` characters after the scheme are stripped, while path prefixes
+///   (e.g. `https://tiles.example.com/prefix/`) are preserved without a trailing slash.
 pub fn normalize_http_origin(host: &str) -> String {
-    let trimmed = host.trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
+    let scheme_len = if host.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        Some(7)
+    } else if host.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        Some(8)
     } else {
-        format!("http://{trimmed}")
+        None
+    };
+    if let Some(len) = scheme_len {
+        let (scheme, rest) = host.split_at(len);
+        format!("{scheme}{}", rest.trim_end_matches('/'))
+    } else {
+        format!("http://{}", host.trim_end_matches('/'))
     }
 }
 
 /// Normalize a host or base URL and append `forwarded_prefix` when not already present.
+///
+/// Trailing slashes on both `host` and `forwarded_prefix` are stripped before checking
+/// whether the prefix is already present on the normalized origin.
 pub fn normalize_http_origin_with_prefix(host: &str, forwarded_prefix: &str) -> String {
     let origin = normalize_http_origin(host);
     let prefix = forwarded_prefix.trim_end_matches('/');
@@ -129,9 +144,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_normalization() {
+    fn origin_normalization_bare_host_and_trailing_slashes() {
+        assert_eq!(normalize_http_origin("example.com:8080"), "http://example.com:8080");
         assert_eq!(normalize_http_origin("localhost:8080/"), "http://localhost:8080");
+        assert_eq!(normalize_http_origin("localhost:8080///"), "http://localhost:8080");
+    }
+
+    #[test]
+    fn origin_normalization_preserves_http_and_https_schemes() {
+        assert_eq!(normalize_http_origin("http://example.com"), "http://example.com");
+        assert_eq!(normalize_http_origin("http://example.com/"), "http://example.com");
         assert_eq!(normalize_http_origin("https://example.com/"), "https://example.com");
+        assert_eq!(normalize_http_origin("https://example.com///"), "https://example.com");
+        assert_eq!(normalize_http_origin("HTTP://example.com:8080/"), "HTTP://example.com:8080");
+        assert_eq!(normalize_http_origin("HTTPS://example.com/"), "HTTPS://example.com");
+        assert_eq!(normalize_http_origin("Http://example.com"), "Http://example.com");
+    }
+
+    #[test]
+    fn origin_normalization_empty_host_and_path_prefixes() {
+        assert_eq!(normalize_http_origin(""), "http://");
+        assert_eq!(normalize_http_origin("/"), "http://");
+        assert_eq!(normalize_http_origin("http://"), "http://");
+        assert_eq!(normalize_http_origin("https://"), "https://");
+        assert_eq!(
+            normalize_http_origin("https://tiles.example.com/prefix/"),
+            "https://tiles.example.com/prefix"
+        );
+        assert_eq!(
+            normalize_http_origin("tiles.example.com/prefix/"),
+            "http://tiles.example.com/prefix"
+        );
+    }
+
+    #[test]
+    fn origin_normalization_with_forwarded_prefix() {
         assert_eq!(
             normalize_http_origin_with_prefix("http://example.com", "/tiles"),
             "http://example.com/tiles"
@@ -139,6 +186,40 @@ mod tests {
         assert_eq!(
             normalize_http_origin_with_prefix("http://example.com/tiles/", "/tiles"),
             "http://example.com/tiles"
+        );
+        assert_eq!(
+            normalize_http_origin_with_prefix("example.com:8080/", "/tiles/"),
+            "http://example.com:8080/tiles"
+        );
+        assert_eq!(
+            normalize_http_origin_with_prefix("https://tiles.example.com/prefix/", ""),
+            "https://tiles.example.com/prefix"
+        );
+        assert_eq!(
+            normalize_http_origin_with_prefix("https://tiles.example.com/prefix/", "/"),
+            "https://tiles.example.com/prefix"
+        );
+    }
+
+    #[test]
+    fn wms_and_renders_use_normalized_origin() {
+        assert_eq!(
+            wms::wms_online_resource("example.com:8080/", "url=a.tif&SERVICE=WMS"),
+            "http://example.com:8080/cog/wms?url=a.tif&"
+        );
+        assert_eq!(
+            wms::wms_online_resource("https://tiles.example.com/prefix/", ""),
+            "https://tiles.example.com/prefix/cog/wms?"
+        );
+        let doc = ogc::build_renders_collection_json(
+            "https://tiles.example.com/tiles/",
+            "/tiles/",
+            "https%3A%2F%2Fexample.com%2Fitem.json",
+            serde_json::Map::new(),
+        );
+        assert_eq!(
+            doc["links"][0]["href"].as_str(),
+            Some("https://tiles.example.com/tiles/stac/renders?url=https%3A%2F%2Fexample.com%2Fitem.json")
         );
     }
 
