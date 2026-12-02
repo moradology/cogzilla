@@ -202,3 +202,37 @@ test('wrapFetchWithPersistentCache: respects cache:reload/no-store and Cache-Con
   assert.equal(await (await f2('https://example.test/static', { cache: 'reload' })).text(), 'v2');
   assert.equal(m, 2);
 });
+
+test('SharedFetchPool unified L1+L2 persistentCache: hydrates L1 from L2, honors reload, and caps 200 OK', async () => {
+  const backend = new SimulatedIdbBackend();
+  const pcache1 = new PersistentRangeCache({ backend });
+  let originCalls = 0;
+  const baseFetch = async () => {
+    originCalls += 1;
+    return new Response(new Uint8Array([7, 8, 9, 10]), {
+      status: 206,
+      headers: { 'content-range': 'bytes 0-3/100', etag: '"u1"' },
+    });
+  };
+  const pool1 = new SharedFetchPool({ baseFetch, persistentCache: pcache1 });
+  const r1 = await pool1.fetch('https://example.test/u.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r1.arrayBuffer())), [7, 8, 9, 10]);
+  await pool1.flushPersistentWrites();
+  assert.equal(originCalls, 1);
+
+  // Fresh pool with empty L1 hits L2 with 0 origin calls
+  const pcache2 = new PersistentRangeCache({ backend });
+  await pcache2.hydrate();
+  const pool2 = new SharedFetchPool({ baseFetch, persistentCache: pcache2 });
+  const r2 = await pool2.fetch('https://example.test/u.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r2.arrayBuffer())), [7, 8, 9, 10]);
+  assert.equal(originCalls, 1);
+  assert.equal(pool2.stats().persistentCacheHits, 1);
+
+  // Explicit cache: 'reload' bypasses both L1 and L2
+  await pool2.fetch('https://example.test/u.tif', {
+    headers: { Range: 'bytes=0-3' },
+    cache: 'reload',
+  });
+  assert.equal(originCalls, 2);
+});

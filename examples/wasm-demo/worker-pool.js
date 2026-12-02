@@ -3,7 +3,6 @@ import { SharedFetchPool } from './shared-fetch-pool.js';
 import {
   IndexedDbBackend,
   PersistentRangeCache,
-  wrapFetchWithPersistentCache,
 } from './persistent-cache.js';
 
 /**
@@ -227,18 +226,21 @@ export class CogzillaWorkerPool {
     const workerUrl = new URL('./worker.js', import.meta.url);
 
     let persistentCacheInst = null;
-    let baseFetch = globalThis.fetch.bind(globalThis);
+    const baseFetch = globalThis.fetch.bind(globalThis);
     if (persistentCache) {
       const backend = new IndexedDbBackend(
         persistentCacheDbName ? { dbName: persistentCacheDbName } : undefined,
       );
       persistentCacheInst = new PersistentRangeCache({ backend });
       await persistentCacheInst.hydrate();
-      baseFetch = wrapFetchWithPersistentCache(persistentCacheInst, baseFetch);
     }
 
     const fetchPool = sharedFetch
-      ? new SharedFetchPool({ baseFetch, maxCacheBytes: sharedFetchCacheBytes })
+      ? new SharedFetchPool({
+          baseFetch,
+          maxCacheBytes: sharedFetchCacheBytes,
+          persistentCache: persistentCacheInst,
+        })
       : null;
 
     const clients = [];
@@ -477,6 +479,7 @@ export class CogzillaWorkerPool {
     this._localCogs.clear();
     this._compiledOptions.clear();
     this._fetchPool?.clearCache();
+    await this._fetchPool?.flushPersistentWrites();
     await this._persistentCache?.clear();
     await Promise.all(
       this.clients.filter((c) => c.ready).map((c) => c.call({ op: 'clear_caches' })),

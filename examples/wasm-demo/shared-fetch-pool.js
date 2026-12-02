@@ -115,23 +115,30 @@ function getValidator(headers) {
   return null;
 }
 
-function isNoStore(headers) {
+function isNonReusable(headers) {
   const cc = headers?.get('cache-control');
-  return typeof cc === 'string' && /\bno-store\b/i.test(cc);
+  return typeof cc === 'string' && /\b(no-store|no-cache)\b/i.test(cc);
+}
+
+function normalizeRangeKey(rangeHeader) {
+  return rangeHeader ? String(rangeHeader).trim().toLowerCase().replace(/\s+/g, '') : 'full';
 }
 
 /**
- * Shared fetch + ref-counted cancellation + byte-bounded compressed-span LRU cache.
+ * Shared fetch + ref-counted cancellation + byte-bounded compressed-span LRU cache
+ * with optional L2 `PersistentRangeCache` (IndexedDB) backing tier.
  */
 export class SharedFetchPool {
   constructor({
     baseFetch = globalThis.fetch.bind(globalThis),
     maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
     queueDelayMs = 0,
+    persistentCache = null,
   } = {}) {
     this.baseFetch = baseFetch;
     this.maxCacheBytes = maxCacheBytes;
     this.queueDelayMs = queueDelayMs;
+    this.persistentCache = persistentCache;
 
     // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
     this._cache = new Map();
@@ -142,10 +149,12 @@ export class SharedFetchPool {
 
     // Active in-flight shared fetches: flightKey -> { consumers, controller }
     this._inFlight = new Map();
+    this._pendingPersistentWrites = new Set();
 
     this._stats = {
       cacheHitsExact: 0,
       cacheHitsSubrange: 0,
+      persistentCacheHits: 0,
       inFlightDedupHits: 0,
       originDispatches: 0,
       prunedBeforeDispatch: 0,
@@ -156,6 +165,14 @@ export class SharedFetchPool {
       bytesServedFromCache: 0,
       bytesSavedByDedup: 0,
     };
+  }
+
+  /**
+   * Wait for any in-flight background L2 persistent cache writes to finish.
+   */
+  async flushPersistentWrites() {
+    if (this._pendingPersistentWrites.size === 0) return;
+    await Promise.allSettled(Array.from(this._pendingPersistentWrites));
   }
 
   _touch(key, entry) {
@@ -320,19 +337,25 @@ export class SharedFetchPool {
       return this.baseFetch(input, init);
     }
 
+    const cacheMode = (init.cache || (isRequest ? input.cache : 'default') || 'default').toLowerCase();
+    const bypassLookup =
+      cacheMode === 'reload' || cacheMode === 'no-store' || cacheMode === 'no-cache';
+
     const reqHeaders = new Headers(init.headers ?? (isRequest ? input.headers : undefined));
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
     const ifMatch = reqHeaders.get('if-match')?.trim() || null;
 
-    // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
-    if (cached) {
-      return this._buildResponse(cached);
+    // 1. Check L1 in-memory compressed-range cache (exact or covered sub-range, synchronous)
+    if (!bypassLookup) {
+      const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
+      if (cached) {
+        return this._buildResponse(cached);
+      }
     }
 
     // 2. Optional pre-dispatch batching queue: if caller aborts during queueDelayMs,
-    //    prune before ever touching the network!
+    //    prune before ever touching L2/network!
     if (this.queueDelayMs > 0) {
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
@@ -347,28 +370,68 @@ export class SharedFetchPool {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
-      if (cachedAfter) return this._buildResponse(cachedAfter);
+      if (!bypassLookup) {
+        const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
+        if (cachedAfter) return this._buildResponse(cachedAfter);
+      }
     }
 
-    // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}`;
+    // 3. Join an existing shared in-flight fetch (deduping BOTH L2 IndexedDB lookups and
+    //    origin GETs synchronously across concurrent workers!) or start a new one.
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${bypassLookup ? 'reload' : ''}`;
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
     if (!flight) {
       const controller = new AbortController();
       const consumers = new Set();
-      this._stats.originDispatches += 1;
 
       const forwardHeaders = new Headers(reqHeaders);
       const flightRef = { consumers, controller, promise: null };
       flightRef.promise = (async () => {
         try {
+          // 3a. Check L2 persistent cache (IndexedDB) once per deduped flight
+          if (!bypassLookup && this.persistentCache) {
+            const rangeKey = normalizeRangeKey(rangeHeader);
+            const requestedVersion = ifMatch && ifMatch !== '*' ? `etag:${ifMatch}` : null;
+            const hit = await this.persistentCache.get(url, rangeKey, requestedVersion);
+            if (hit) {
+              const cr = parseContentRange(hit.contentRange);
+              const status = hit.status || (cr ? 206 : 200);
+              const is200 = status === 200;
+              const valid206 =
+                status === 206 &&
+                cr !== null &&
+                cr.end >= cr.start &&
+                hit.bytes.byteLength === cr.end - cr.start + 1;
+              if (is200 || valid206) {
+                const record = {
+                  url,
+                  start: is200 ? 0 : cr.start,
+                  end: is200 ? (hit.bytes.byteLength > 0 ? hit.bytes.byteLength - 1 : 0) : cr.end,
+                  total: cr ? cr.total : is200 ? hit.bytes.byteLength : null,
+                  bytes: hit.bytes,
+                  status,
+                  etag: hit.etag || null,
+                  lastModified: hit.lastModified || null,
+                  validator: hit.version || null,
+                  contentType: hit.contentType || null,
+                  capped200: false,
+                };
+                this._stats.persistentCacheHits += 1;
+                this._stats.bytesServedFromCache += record.bytes.byteLength;
+                this._storeCache(url, is200 ? null : rangeHeader, record);
+                return record;
+              }
+            }
+          }
+
+          this._stats.originDispatches += 1;
           const resp = await this.baseFetch(url, {
             method: 'GET',
             headers: forwardHeaders,
             signal: controller.signal,
+            ...(cacheMode !== 'default' ? { cache: cacheMode } : {}),
           });
           let buf;
           let capped200 = false;
@@ -410,8 +473,41 @@ export class SharedFetchPool {
             contentType: resp.headers.get('content-type'),
             capped200,
           };
-          if (!capped200 && !isNoStore(resp.headers) && (is200 || valid206Span)) {
+          const cacheable =
+            cacheMode !== 'no-store' &&
+            !capped200 &&
+            !isNonReusable(resp.headers) &&
+            (is200 || valid206Span);
+          if (cacheable) {
             this._storeCache(url, is200 ? null : rangeHeader, record);
+            // Write validated ranges (and small non-range metadata 200s) to L2 persistent cache
+            // asynchronously so tile rendering never stalls on IndexedDB commits.
+            if (
+              this.persistentCache &&
+              record.validator &&
+              (valid206Span || (!rangeHeader && is200))
+            ) {
+              const p = Promise.resolve(
+                this.persistentCache.put({
+                  datasetId: url,
+                  version: record.validator,
+                  rangeKey: normalizeRangeKey(is200 ? null : rangeHeader),
+                  bytes: record.bytes,
+                  status: record.status,
+                  contentRange: valid206Span
+                    ? `bytes ${record.start}-${record.end}/${record.total ?? '*'}`
+                    : null,
+                  contentType: record.contentType,
+                  etag: record.etag,
+                  lastModified: record.lastModified,
+                }),
+              )
+                .catch(() => {})
+                .finally(() => {
+                  this._pendingPersistentWrites.delete(p);
+                });
+              this._pendingPersistentWrites.add(p);
+            }
           }
           return record;
         } finally {
