@@ -60,7 +60,7 @@ pub use geodesic::{
 };
 pub use plan::{
     AdaptiveCell, AdaptiveGridBounds, AdaptiveGridConfig, CoordPlan, GRID_DIM, fill_adaptive_grid,
-    fill_cell,
+    fill_cell, grid2d_has_seam_or_curvature,
 };
 pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};

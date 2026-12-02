@@ -183,17 +183,13 @@ pub fn fill_cell<F, G>(
             }
 
             // Branch-cut / antimeridian jump guard: refuse to bilinearly fill across a
-            // discontinuity spanning > 35% of the source raster.
+            // discontinuity spanning > 35% of the source raster across any pair of corners.
             let jump_ok = !cfg.jump_guard || {
-                let max_span_u = (c10.0 - c00.0)
-                    .abs()
-                    .max((c11.0 - c01.0).abs())
-                    .max((c01.0 - c00.0).abs());
-                let max_span_v = (c01.1 - c00.1)
-                    .abs()
-                    .max((c11.1 - c10.1).abs())
-                    .max((c10.1 - c00.1).abs());
-                max_span_u <= 0.35 * fw.max(4.0) && max_span_v <= 0.35 * fh.max(4.0)
+                let u_min = c00.0.min(c10.0).min(c01.0).min(c11.0);
+                let u_max = c00.0.max(c10.0).max(c01.0).max(c11.0);
+                let v_min = c00.1.min(c10.1).min(c01.1).min(c11.1);
+                let v_max = c00.1.max(c10.1).max(c01.1).max(c11.1);
+                (u_max - u_min) <= 0.35 * fw.max(4.0) && (v_max - v_min) <= 0.35 * fh.max(4.0)
             };
 
             // Smooth-cell fast fill when center + 2 edge midpoints (+ sub-cell probes for DEMs) agree within 0.05 px
@@ -431,6 +427,79 @@ where
 
 /// Control grid dimension: `17x17` points = `16x16` bilinear cells across any tile.
 pub const GRID_DIM: usize = 17;
+
+/// Returns `true` if any cell of a `GRID_DIM × GRID_DIM` (`17×17`) bilinear control grid
+/// exhibits a seam/branch-cut discontinuity (any cell corner span exceeding `35%` of the
+/// source raster extent) or excessive second-difference curvature (`> 0.4` px, corresponding
+/// to `> 0.05` px bilinear midpoint error) that would smear pixels across a longitude seam
+/// (such as `±180°` in polar/conic projections) or near a pole.
+pub fn grid2d_has_seam_or_curvature(
+    grid_u: &[f32; GRID_DIM * GRID_DIM],
+    grid_v: &[f32; GRID_DIM * GRID_DIM],
+    src_w: f32,
+    src_h: f32,
+) -> bool {
+    let max_span_u = 0.35 * src_w.max(4.0);
+    let max_span_v = 0.35 * src_h.max(4.0);
+    for gy in 0..(GRID_DIM - 1) {
+        let row0 = gy * GRID_DIM;
+        let row1 = row0 + GRID_DIM;
+        for gx in 0..(GRID_DIM - 1) {
+            let u00 = grid_u[row0 + gx];
+            let u10 = grid_u[row0 + gx + 1];
+            let u01 = grid_u[row1 + gx];
+            let u11 = grid_u[row1 + gx + 1];
+            let v00 = grid_v[row0 + gx];
+            let v10 = grid_v[row0 + gx + 1];
+            let v01 = grid_v[row1 + gx];
+            let v11 = grid_v[row1 + gx + 1];
+            if !u00.is_finite()
+                || !u10.is_finite()
+                || !u01.is_finite()
+                || !u11.is_finite()
+                || !v00.is_finite()
+                || !v10.is_finite()
+                || !v01.is_finite()
+                || !v11.is_finite()
+            {
+                return true;
+            }
+            let u_min = u00.min(u10).min(u01).min(u11);
+            let u_max = u00.max(u10).max(u01).max(u11);
+            let v_min = v00.min(v10).min(v01).min(v11);
+            let v_max = v00.max(v10).max(v01).max(v11);
+            if (u_max - u_min) > max_span_u || (v_max - v_min) > max_span_v {
+                return true;
+            }
+        }
+    }
+    const MAX_D2: f32 = 0.4;
+    for gy in 0..GRID_DIM {
+        let row = gy * GRID_DIM;
+        for gx in 1..(GRID_DIM - 1) {
+            let d2u =
+                (grid_u[row + gx + 1] - 2.0 * grid_u[row + gx] + grid_u[row + gx - 1]).abs();
+            let d2v =
+                (grid_v[row + gx + 1] - 2.0 * grid_v[row + gx] + grid_v[row + gx - 1]).abs();
+            if d2u > MAX_D2 || d2v > MAX_D2 {
+                return true;
+            }
+        }
+    }
+    for gy in 1..(GRID_DIM - 1) {
+        let prev = (gy - 1) * GRID_DIM;
+        let curr = gy * GRID_DIM;
+        let next = (gy + 1) * GRID_DIM;
+        for gx in 0..GRID_DIM {
+            let d2u = (grid_u[next + gx] - 2.0 * grid_u[curr + gx] + grid_u[prev + gx]).abs();
+            let d2v = (grid_v[next + gx] - 2.0 * grid_v[curr + gx] + grid_v[prev + gx]).abs();
+            if d2u > MAX_D2 || d2v > MAX_D2 {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Precomputed coordinate mapping from output XYZ tile pixels -> source IFD pixel-center space
 /// `(u = col - 0.5, v = row - 0.5)` so `(0.0, 0.0)` samples 100% of source pixel `(0, 0)`.
@@ -862,6 +931,11 @@ impl<const N: usize> CoordPlan<N> {
                         }
                     }
                 }
+                if all_finite
+                    && grid2d_has_seam_or_curvature(&grid_u, &grid_v, ifd_w as f32, ifd_h as f32)
+                {
+                    all_finite = false;
+                }
                 if all_finite && matches!(crs.unshifted(), CrsModel::RotatedPole(_)) {
                     // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
                     let max_step_px = (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
@@ -995,9 +1069,9 @@ impl<const N: usize> CoordPlan<N> {
             }
 
             if all_finite {
-                let mut accurate = true;
                 let fw = ifd_w as f32;
                 let fh = ifd_h as f32;
+                let mut accurate = !grid2d_has_seam_or_curvature(&grid_u, &grid_v, fw, fh);
                 let cell_within_tol = |gx_i: usize, gy_i: usize, fx: f64, fy: f64| -> bool {
                     let i00 = gy_i * GRID_DIM + gx_i;
                     let u00 = grid_u[i00];
@@ -1548,6 +1622,95 @@ mod rpc_plan_tests {
         let dbg = format!("{plan:?}");
         assert!(dbg.contains("CoordPlan::Separable1D"));
         assert!(dbg.contains("all_in_bounds: true"));
+    }
+
+    #[test]
+    fn grid2d_has_seam_or_curvature_detects_antimeridian_and_pole_curvature() {
+        let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
+        let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
+        for gy in 0..GRID_DIM {
+            for gx in 0..GRID_DIM {
+                grid_u[gy * GRID_DIM + gx] = (gx as f32) * 2.0;
+                grid_v[gy * GRID_DIM + gx] = (gy as f32) * 2.0;
+            }
+        }
+        assert!(
+            !grid2d_has_seam_or_curvature(&grid_u, &grid_v, 1440.0, 1440.0),
+            "smooth affine grid must pass"
+        );
+
+        // Antimeridian wrap on rightmost column (gx = 16), mimicking UPSArcticWGS84Quad/5/15/14.
+        let mut right_seam_u = grid_u;
+        for gy in 0..GRID_DIM {
+            right_seam_u[gy * GRID_DIM + (GRID_DIM - 1)] = 1439.5;
+        }
+        assert!(
+            grid2d_has_seam_or_curvature(&right_seam_u, &grid_v, 1440.0, 1440.0),
+            "right-edge antimeridian jump must be detected"
+        );
+
+        // Antimeridian wrap in center column (gx = 8), mimicking EPSG:3995 bbox centered on x=0.
+        let mut center_seam_u = grid_u;
+        for gy in 0..GRID_DIM {
+            for gx in 8..GRID_DIM {
+                center_seam_u[gy * GRID_DIM + gx] = 1430.0 - ((gx - 8) as f32) * 2.0;
+            }
+        }
+        assert!(
+            grid2d_has_seam_or_curvature(&center_seam_u, &grid_v, 1440.0, 1440.0),
+            "interior antimeridian jump must be detected"
+        );
+
+        // Local curvature (> 0.05 px midpoint error => |d2| > 0.4) in corner cell (0,0) only.
+        let mut curved_u = grid_u;
+        curved_u[0] += 1.0;
+        assert!(
+            grid2d_has_seam_or_curvature(&curved_u, &grid_v, 1440.0, 1440.0),
+            "corner curvature > 0.05 px must be detected"
+        );
+
+        // Non-finite knot must also be rejected.
+        let mut nan_u = grid_u;
+        nan_u[GRID_DIM * GRID_DIM - 1] = f32::NAN;
+        assert!(
+            grid2d_has_seam_or_curvature(&nan_u, &grid_v, 1440.0, 1440.0),
+            "non-finite knot must be rejected"
+        );
+    }
+
+    #[test]
+    fn fill_adaptive_grid_jump_guard_catches_single_corner_wrap() {
+        // Only the bottom-right corner wraps across the antimeridian (from u=5 to u=95).
+        let project = |px: usize, py: usize| -> (f32, f32) {
+            let u = if px >= 12 && py >= 12 { 95.0 } else { 5.0 };
+            (u, py as f32)
+        };
+        let cfg = AdaptiveGridConfig {
+            grid_w: 16,
+            grid_h: 16,
+            halo: 0,
+            out_w: 16,
+            out_h: 16,
+            src_w: 100.0,
+            src_h: 100.0,
+            check_subcell: false,
+            jump_guard: true,
+        };
+        let mut u = vec![f32::NAN; 16 * 16];
+        let mut v = vec![f32::NAN; 16 * 16];
+        fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
+        for py in 0..16 {
+            for px in 0..16 {
+                let (eu, ev) = project(px, py);
+                let idx = py * 16 + px;
+                assert!(
+                    (u[idx] - eu).abs() < 1e-3 && (v[idx] - ev).abs() < 1e-3,
+                    "pixel ({px},{py}) smeared: got ({}, {}), expected ({eu}, {ev})",
+                    u[idx],
+                    v[idx]
+                );
+            }
+        }
     }
 }
 

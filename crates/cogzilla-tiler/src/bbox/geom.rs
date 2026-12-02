@@ -80,8 +80,18 @@ pub fn select_ifd_for_bbox<S: CogBlockStore>(
             let (s0x, s0y) = to_src_crs(px, py);
             let (s1x, s1y) = to_src_crs(px + dlx, py);
             let (s2x, s2y) = to_src_crs(px, py + dly);
-            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
-            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
+            let dx1 = if crs.is_geographic() {
+                (s1x - s0x + 180.0).rem_euclid(360.0) - 180.0
+            } else {
+                s1x - s0x
+            };
+            let dx2 = if crs.is_geographic() {
+                (s2x - s0x + 180.0).rem_euclid(360.0) - 180.0
+            } else {
+                s2x - s0x
+            };
+            let rx = dx1.hypot(s1y - s0y);
+            let ry = dx2.hypot(s2y - s0y);
             (rx, ry)
         };
         let (mut target_rx, mut target_ry) = probe_res(cx, cy);
@@ -348,8 +358,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                     }
                 }
                 if all_finite {
-                    let mut accurate = true;
-                    if rpc_ctx.is_some() {
+                    let mut accurate = !cogzilla_proj::grid2d_has_seam_or_curvature(
+                        &grid_u,
+                        &grid_v,
+                        ifd_w_f,
+                        ifd_h_f,
+                    );
+                    if accurate && rpc_ctx.is_some() {
                         let check_subcell =
                             dem.as_deref().is_some_and(|d| d.may_have_subcell_relief());
                         let sample_pts: &[(f64, f64)] = if check_subcell {
@@ -385,7 +400,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                 }
                             }
                         }
-                    } else {
+                    } else if accurate {
                         for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11)] {
                             let (ex_u, ex_v) =
                                 project_px((gx_i as f64 + 0.5) * cell_x, (gy_i as f64 + 0.5) * cell_y);
@@ -588,46 +603,41 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
 
                             let mut use_bilinear = all_finite;
                             if all_finite {
-                                let mut mid_ok = true;
-                                for &(fx, fy) in sub_pts {
-                                    let x_sub = bbox[0] + ((x0 as f64) + fx * ((x1 - x0) as f64)) * dlx;
-                                    let y_sub = bbox[3] - ((y0 as f64) + fy * ((y1 - y0) as f64)) * dly;
-                                    let (mu, mv) = dst_to_ifd_uv(x_sub, y_sub);
-                                    let u_bi = (1.0 - fy) * ((1.0 - fx) * u00 + fx * u10)
-                                        + fy * ((1.0 - fx) * u01 + fx * u11);
-                                    let v_bi = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10)
-                                        + fy * ((1.0 - fx) * v01 + fx * v11);
-                                    if !mu.is_finite()
-                                        || !mv.is_finite()
-                                        || (mu - u_bi).abs() > mid_tol
-                                        || (mv - v_bi).abs() > mid_tol
-                                    {
-                                        mid_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !mid_ok {
+                                let cu_min = u00.min(u10).min(u01).min(u11) as f32;
+                                let cu_max = u00.max(u10).max(u01).max(u11) as f32;
+                                let cv_min = v00.min(v10).min(v01).min(v11) as f32;
+                                let cv_max = v00.max(v10).max(v01).max(v11) as f32;
+                                let jump_exceeded = (cu_max - cu_min) > 0.35 * ifd_w_f.max(4.0)
+                                    || (cv_max - cv_min) > 0.35 * ifd_h_f.max(4.0);
+                                if jump_exceeded {
                                     use_bilinear = false;
                                 } else {
-                                    let cu_min = u00.min(u10).min(u01).min(u11) as f32;
-                                    let cu_max = u00.max(u10).max(u01).max(u11) as f32;
-                                    let cv_min = v00.min(v10).min(v01).min(v11) as f32;
-                                    let cv_max = v00.max(v10).max(v01).max(v11) as f32;
-                                    if cu_max < -1.0
+                                    let mut mid_ok = true;
+                                    for &(fx, fy) in sub_pts {
+                                        let x_sub = bbox[0] + ((x0 as f64) + fx * ((x1 - x0) as f64)) * dlx;
+                                        let y_sub = bbox[3] - ((y0 as f64) + fy * ((y1 - y0) as f64)) * dly;
+                                        let (mu, mv) = dst_to_ifd_uv(x_sub, y_sub);
+                                        let u_bi = (1.0 - fy) * ((1.0 - fx) * u00 + fx * u10)
+                                            + fy * ((1.0 - fx) * u01 + fx * u11);
+                                        let v_bi = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10)
+                                            + fy * ((1.0 - fx) * v01 + fx * v11);
+                                        if !mu.is_finite()
+                                            || !mv.is_finite()
+                                            || (mu - u_bi).abs() > mid_tol
+                                            || (mv - v_bi).abs() > mid_tol
+                                        {
+                                            mid_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !mid_ok {
+                                        use_bilinear = false;
+                                    } else if cu_max < -1.0
                                         || cu_min > ifd_w_f
                                         || cv_max < -1.0
                                         || cv_min > ifd_h_f
                                     {
                                         continue;
-                                    }
-                                    if (ifd_width >= 64
-                                        && w > STEP * 2
-                                        && (cu_max - cu_min) > 0.5 * ifd_w_f)
-                                        || (ifd_height >= 64
-                                            && h > STEP * 2
-                                            && (cv_max - cv_min) > 0.5 * ifd_h_f)
-                                    {
-                                        use_bilinear = false;
                                     }
                                 }
                             }
