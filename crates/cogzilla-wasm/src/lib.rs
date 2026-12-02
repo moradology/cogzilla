@@ -495,7 +495,8 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(rgba.as_slice()))
     }
 
-    /// Re-style a cached single-band `f32` tile plane into a stored-block PNG without re-resampling.
+    /// Re-style a cached single-band `f32` tile plane into a compact 8-bit indexed/grayscale PNG
+    /// without re-resampling.
     #[wasm_bindgen]
     pub fn colorize_f32_tile_png(
         plane: &[f32],

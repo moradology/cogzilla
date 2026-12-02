@@ -68,6 +68,31 @@ pub fn encode_auto_image(
     }
 }
 
+/// Colorize a single-band `f32` plane into uncompressed `RGBA8` (`data.len() * 4` bytes) via
+/// [`cogzilla_kernel::render_f32_array`], guaranteeing exact parity with PNG/WebP rendering.
+pub fn encode_f32_plane_rgba(
+    data: &[f32],
+    rescale_min: f32,
+    rescale_max: f32,
+    colormap: cogzilla_kernel::ColormapName,
+) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let width = u32::try_from(data.len())
+        .map_err(|_| format!("f32 plane length {} exceeds u32::MAX", data.len()))?;
+    let style = cogzilla_kernel::SingleBandStyle {
+        rescale_min,
+        rescale_max,
+        colormap,
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        format: OutputFormat::RawRgba,
+    };
+    cogzilla_kernel::render_f32_array(data, width, 1, &style)
+        .map(|b| b.to_vec())
+        .map_err(|e| e.to_string())
+}
+
 /// Colorize a single-band `f32` plane into a compact 8-bit indexed/grayscale PNG via
 /// [`cogzilla_kernel::render_f32_array`] (4× smaller & faster than 32-bit RGBA PNG).
 pub fn encode_f32_plane_png(
@@ -518,5 +543,46 @@ mod tests {
             crate::pgstac_ops::encoding::as_geotiff((npy_a.clone(), "application/x-binary"), true, [0.0, 0.0, 1.0, 1.0], 4326, true, gt_opts),
             as_geotiff((npy_b, "application/x-binary"), true, [0.0, 0.0, 1.0, 1.0], 4326, true, gt_opts)
         );
+    }
+
+    #[test]
+    fn encode_f32_plane_rgba_and_png_match_render_f32_array() {
+        let data = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -10.0,
+            0.0,
+            50.0,
+            100.0,
+            200.0,
+            f32::INFINITY,
+        ];
+        for (min, max) in [(0.0, 100.0), (50.0, 50.0), (100.0, 0.0)] {
+            for cmap in [
+                cogzilla_kernel::ColormapName::Viridis,
+                cogzilla_kernel::ColormapName::Grayscale,
+            ] {
+                let style_rgba = cogzilla_kernel::SingleBandStyle {
+                    rescale_min: min,
+                    rescale_max: max,
+                    colormap: cmap,
+                    resample: cogzilla_kernel::ResampleMode::Nearest,
+                    format: OutputFormat::RawRgba,
+                };
+                let expected_rgba =
+                    cogzilla_kernel::render_f32_array(&data, 4, 2, &style_rgba).unwrap();
+                let actual_rgba = encode_f32_plane_rgba(&data, min, max, cmap).unwrap();
+                assert_eq!(actual_rgba.as_slice(), expected_rgba.as_ref());
+
+                let style_png = cogzilla_kernel::SingleBandStyle {
+                    format: OutputFormat::Png,
+                    ..style_rgba
+                };
+                let expected_png =
+                    cogzilla_kernel::render_f32_array(&data, 4, 2, &style_png).unwrap();
+                let actual_png = encode_f32_plane_png(&data, 4, 2, min, max, cmap).unwrap();
+                assert_eq!(actual_png, expected_png);
+            }
+        }
     }
 }
