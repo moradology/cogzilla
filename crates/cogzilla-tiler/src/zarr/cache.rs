@@ -435,16 +435,24 @@ impl ZarrHierarchyCache {
     }
 
     pub fn geo_cache_for(&self, url: &str, validator: &str) -> Option<Arc<ZarrGeoCache>> {
-        if let Some(gc) = self.map.with_value(url, |entry| {
-            (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
-        })? {
+        if let Some(gc) = self
+            .map
+            .with_value(url, |entry| {
+                (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
+            })
+            .flatten()
+        {
             return Some(gc);
         }
         if let Some(sid) = validator.strip_prefix("icechunk:") {
             let hkey = format!("{url}#snap:{sid}");
-            if let Some(gc) = self.map.with_value(&hkey, |entry| {
-                (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
-            })? {
+            if let Some(gc) = self
+                .map
+                .with_value(&hkey, |entry| {
+                    (entry.validator == validator).then(|| Arc::clone(&entry.geo_cache))
+                })
+                .flatten()
+            {
                 return Some(gc);
             }
         }

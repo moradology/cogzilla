@@ -1845,3 +1845,486 @@ async fn zarr_cf_unsigned_and_missing_value_beside_fill_value_issue_1282() {
         "expected 400 naming _Unsigned, got: {bad_body}"
     );
 }
+
+// Compact back-to-front FlatBuffer encoder for Icechunk regression tests (#1298).
+struct IcTestFb {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl IcTestFb {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; 64 * 1024],
+            head: 64 * 1024,
+        }
+    }
+    fn dist(&self) -> usize {
+        self.buf.len() - self.head
+    }
+    fn push_zeros(&mut self, n: usize) {
+        self.head -= n;
+        self.buf[self.head..self.head + n].fill(0);
+    }
+    fn align(&mut self, a: usize) {
+        let rem = self.dist() % a;
+        if rem != 0 {
+            self.push_zeros(a - rem);
+        }
+    }
+    fn push_raw(&mut self, b: &[u8]) -> usize {
+        self.head -= b.len();
+        self.buf[self.head..self.head + b.len()].copy_from_slice(b);
+        self.dist()
+    }
+    fn finish(mut self, root: usize) -> Vec<u8> {
+        self.align(4);
+        let rel = (self.dist() + 4 - root) as u32;
+        self.push_raw(&rel.to_le_bytes());
+        self.buf[self.head..].to_vec()
+    }
+    fn push_str(&mut self, s: &str) -> usize {
+        self.align(4);
+        self.push_zeros((4 - ((s.len() + 1) % 4)) % 4);
+        self.push_raw(&[0]);
+        self.push_raw(s.as_bytes());
+        self.push_raw(&(s.len() as u32).to_le_bytes())
+    }
+    fn push_bytes(&mut self, b: &[u8]) -> usize {
+        self.align(4);
+        self.push_zeros((4 - (b.len() % 4)) % 4);
+        self.push_raw(b);
+        self.push_raw(&(b.len() as u32).to_le_bytes())
+    }
+    fn push_u32_vec(&mut self, v: &[u32]) -> usize {
+        self.align(4);
+        for &x in v.iter().rev() {
+            self.push_raw(&x.to_le_bytes());
+        }
+        self.push_raw(&(v.len() as u32).to_le_bytes())
+    }
+    fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
+        self.align(4);
+        for it in items.iter().rev() {
+            self.push_raw(it);
+        }
+        self.push_raw(&(items.len() as u32).to_le_bytes())
+    }
+    fn push_table_vec(&mut self, targets: &[usize]) -> usize {
+        self.align(4);
+        for &t in targets.iter().rev() {
+            let rel = (self.dist() + 4 - t) as u32;
+            self.push_raw(&rel.to_le_bytes());
+        }
+        self.push_raw(&(targets.len() as u32).to_le_bytes())
+    }
+    fn push_table(&mut self, max_vt: usize, fields: &[(usize, Vec<u8>, Option<usize>)]) -> usize {
+        let mut foffs = std::collections::HashMap::new();
+        let mut cur = 4usize;
+        for (vt, data, ind) in fields {
+            let align = if ind.is_some() || data.len() >= 4 {
+                if ind.is_none() && data.len() >= 8 { 8 } else { 4 }
+            } else {
+                1
+            };
+            cur = cur.div_ceil(align) * align;
+            foffs.insert(*vt, cur);
+            cur += if ind.is_some() { 4 } else { data.len() };
+        }
+        let tlen = cur.div_ceil(8) * 8;
+        self.align(8);
+        self.push_zeros(tlen);
+        let (tp, td) = (self.head, self.dist());
+        for (vt, data, ind) in fields {
+            let off = foffs[vt];
+            if let Some(t) = ind {
+                self.buf[tp + off..tp + off + 4]
+                    .copy_from_slice(&((td - off - *t) as u32).to_le_bytes());
+            } else {
+                self.buf[tp + off..tp + off + data.len()].copy_from_slice(data);
+            }
+        }
+        let vtl = max_vt + 2;
+        self.align(4);
+        let mut vtb = Vec::with_capacity(vtl);
+        vtb.extend_from_slice(&(vtl as u16).to_le_bytes());
+        vtb.extend_from_slice(&(tlen as u16).to_le_bytes());
+        for vt in (4..vtl).step_by(2) {
+            vtb.extend_from_slice(&(foffs.get(&vt).copied().unwrap_or(0) as u16).to_le_bytes());
+        }
+        let vd = self.push_raw(&vtb);
+        self.buf[tp..tp + 4]
+            .copy_from_slice(&((vd as isize - td as isize) as i32).to_le_bytes());
+        td
+    }
+}
+
+fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(39 + payload.len());
+    out.extend_from_slice("ICE\u{1f9ca}CHUNK".as_bytes());
+    out.extend_from_slice(b"cogzilla-test           ");
+    out.extend_from_slice(&[1, file_type, 1]);
+    out.extend_from_slice(&cogzilla_tiler::deps::codec::compress_zstd(payload, 3).unwrap());
+    out
+}
+
+fn build_ic_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
+    let mut fb = IcTestFb::new();
+    let snap_tabs: Vec<usize> = snaps
+        .iter()
+        .map(|sid| fb.push_table(4, &[(4, sid.to_vec(), None)]))
+        .collect();
+    let snap_vec = fb.push_table_vec(&snap_tabs);
+    let branch_tabs: Vec<usize> = branches
+        .iter()
+        .map(|(name, idx)| {
+            let np = fb.push_str(name);
+            fb.push_table(
+                6,
+                &[(4, vec![], Some(np)), (6, idx.to_le_bytes().into(), None)],
+            )
+        })
+        .collect();
+    let branch_vec = fb.push_table_vec(&branch_tabs);
+    let root = fb.push_table(
+        12,
+        &[
+            (8, vec![], Some(branch_vec)),
+            (12, vec![], Some(snap_vec)),
+        ],
+    );
+    wrap_ic_zstd(6, &fb.finish(root))
+}
+
+fn build_ic_two_commit_fixtures() -> (
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<(String, Vec<u8>)>,
+) {
+    use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
+
+    let dim = 16u64;
+    let n_px = (dim * dim) as usize;
+    let raw_v1: Vec<u8> = (0..n_px).flat_map(|_| 10.0f32.to_le_bytes()).collect();
+    let raw_v2: Vec<u8> = (0..n_px).flat_map(|_| 200.0f32.to_le_bytes()).collect();
+    let comp_v1 = cogzilla_tiler::deps::codec::compress_zstd(&raw_v1, 3).unwrap();
+    let comp_v2 = cogzilla_tiler::deps::codec::compress_zstd(&raw_v2, 3).unwrap();
+
+    let (west, south, east, north) = (-10.0_f64, -10.0_f64, 10.0_f64, 10.0_f64);
+    let (dx, dy) = ((east - west) / (dim as f64), -(north - south) / (dim as f64));
+    let lat_raw: Vec<u8> = (0..dim)
+        .flat_map(|r| (north + (r as f64 + 0.5) * dy).to_le_bytes())
+        .collect();
+    let lon_raw: Vec<u8> = (0..dim)
+        .flat_map(|c| (west + (c as f64 + 0.5) * dx).to_le_bytes())
+        .collect();
+
+    let coord_json = |name: &str, units: &str| {
+        serde_json::to_vec(&json!({
+            "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim] } },
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": [name], "attributes": { "units": units }
+        }))
+        .unwrap()
+    };
+    let lat_json = coord_json("lat", "degrees_north");
+    let lon_json = coord_json("lon", "degrees_east");
+    let elev_json = serde_json::to_vec(&json!({
+        "zarr_format": 3, "node_type": "array", "shape": [dim, dim], "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim, dim] } },
+        "codecs": [
+            { "name": "bytes", "configuration": { "endian": "little" } },
+            { "name": "zstd", "configuration": { "level": 3 } }
+        ],
+        "dimension_names": ["lat", "lon"], "fill_value": "NaN"
+    }))
+    .unwrap();
+
+    let (snap1, snap2) = ([0x11u8; 12], [0x22u8; 12]);
+    let (man1, man2) = ([0x31u8; 12], [0x32u8; 12]);
+    let (chk1, chk2) = ([0x41u8; 12], [0x42u8; 12]);
+    let (lat_id, lon_id, val_id) = ([0xA1u8; 8], [0xA2u8; 8], [0xA3u8; 8]);
+    let (snap1_id, snap2_id) = (encode_crockford(&snap1), encode_crockford(&snap2));
+
+    let mk_manifest = |mid: [u8; 12], cid: [u8; 12], clen: u64| {
+        let mut fb = IcTestFb::new();
+        let make_inline_arr = |fb: &mut IcTestFb, nid: [u8; 8], bytes: &[u8]| {
+            let ip = fb.push_u32_vec(&[0]);
+            let dp = fb.push_bytes(bytes);
+            let ct = fb.push_table(6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))]);
+            let cv = fb.push_table_vec(&[ct]);
+            fb.push_table(6, &[(4, nid.into(), None), (6, vec![], Some(cv))])
+        };
+        let a_lat = make_inline_arr(&mut fb, lat_id, &lat_raw);
+        let a_lon = make_inline_arr(&mut fb, lon_id, &lon_raw);
+        let ip = fb.push_u32_vec(&[0, 0]);
+        let ct = fb.push_table(
+            12,
+            &[
+                (4, vec![], Some(ip)),
+                (8, 0u64.to_le_bytes().into(), None),
+                (10, clen.to_le_bytes().into(), None),
+                (12, cid.into(), None),
+            ],
+        );
+        let cv = fb.push_table_vec(&[ct]);
+        let a_val = fb.push_table(6, &[(4, val_id.into(), None), (6, vec![], Some(cv))]);
+        let avec = fb.push_table_vec(&[a_lat, a_lon, a_val]);
+        let root = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(avec))]);
+        wrap_ic_zstd(2, &fb.finish(root))
+    };
+
+    let mk_snapshot = |sid: [u8; 12], mid: [u8; 12]| {
+        let mut fb = IcTestFb::new();
+        let (rp, rud, gt) = (
+            fb.push_str("/"),
+            fb.push_bytes(br#"{"attributes":{}}"#),
+            fb.push_table(4, &[]),
+        );
+        let mut ntabs = vec![fb.push_table(
+            12,
+            &[
+                (4, vec![0; 8], None),
+                (6, vec![], Some(rp)),
+                (8, vec![], Some(rud)),
+                (10, vec![2], None),
+                (12, vec![], Some(gt)),
+            ],
+        )];
+        let mut push_arr = |nid: [u8; 8], path: &str, shape: &[u64], dims: &[&str], ud: &[u8]| {
+            let dim_bytes: Vec<[u8; 16]> = shape
+                .iter()
+                .map(|&s| {
+                    let mut d = [0u8; 16];
+                    d[..8].copy_from_slice(&s.to_le_bytes());
+                    d[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    d
+                })
+                .collect();
+            let svec =
+                fb.push_struct_vec(&dim_bytes.iter().map(|d| d.as_slice()).collect::<Vec<_>>());
+            let dn_tabs: Vec<usize> = dims
+                .iter()
+                .map(|&nm| {
+                    let ns = fb.push_str(nm);
+                    fb.push_table(4, &[(4, vec![], Some(ns))])
+                })
+                .collect();
+            let dvec = fb.push_table_vec(&dn_tabs);
+            let e_bytes: Vec<[u8; 8]> = shape.iter().map(|_| [0, 0, 0, 0, 1, 0, 0, 0]).collect();
+            let exv = fb.push_struct_vec(&e_bytes.iter().map(|e| e.as_slice()).collect::<Vec<_>>());
+            let mr = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(exv))]);
+            let mvec = fb.push_table_vec(&[mr]);
+            let ad = fb.push_table(
+                8,
+                &[
+                    (4, vec![], Some(svec)),
+                    (6, vec![], Some(dvec)),
+                    (8, vec![], Some(mvec)),
+                ],
+            );
+            let (ap, aud) = (fb.push_str(path), fb.push_bytes(ud));
+            fb.push_table(
+                12,
+                &[
+                    (4, nid.into(), None),
+                    (6, vec![], Some(ap)),
+                    (8, vec![], Some(aud)),
+                    (10, vec![1], None),
+                    (12, vec![], Some(ad)),
+                ],
+            )
+        };
+        ntabs.push(push_arr(lat_id, "/lat", &[dim], &["lat"], &lat_json));
+        ntabs.push(push_arr(lon_id, "/lon", &[dim], &["lon"], &lon_json));
+        ntabs.push(push_arr(
+            val_id,
+            "/elev",
+            &[dim, dim],
+            &["lat", "lon"],
+            &elev_json,
+        ));
+        let nvec = fb.push_table_vec(&ntabs);
+        let root = fb.push_table(8, &[(4, sid.into(), None), (8, vec![], Some(nvec))]);
+        wrap_ic_zstd(1, &fb.finish(root))
+    };
+
+    let objects = vec![
+        (format!("snapshots/{snap1_id}"), mk_snapshot(snap1, man1)),
+        (format!("snapshots/{snap2_id}"), mk_snapshot(snap2, man2)),
+        (
+            format!("manifests/{}", encode_crockford(&man1)),
+            mk_manifest(man1, chk1, comp_v1.len() as u64),
+        ),
+        (
+            format!("manifests/{}", encode_crockford(&man2)),
+            mk_manifest(man2, chk2, comp_v2.len() as u64),
+        ),
+        (format!("chunks/{}", encode_crockford(&chk1)), comp_v1),
+        (format!("chunks/{}", encode_crockford(&chk2)), comp_v2),
+    ];
+    let repo_v1 = build_ic_repo_v2(&[snap1], &[("main", 0)]);
+    let repo_v2 = build_ic_repo_v2(&[snap1, snap2], &[("main", 1)]);
+    (snap1_id, snap2_id, repo_v1, repo_v2, objects)
+}
+
+#[tokio::test]
+async fn icechunk_remote_branch_revalidates_after_ttl_over_http_and_s3_1298() {
+    let srv = MockHttpRangeServer::start().await;
+    let (snap1_id, snap2_id, repo_v1, repo_v2, objects) = build_ic_two_commit_fixtures();
+    let ttl = std::time::Duration::from_millis(80);
+
+    // Populate HTTP v2 repo, S3 v2 repo, and S3 v1 (refs/branch.main/ref.json) repo.
+    for prefix in ["/http-v2", "/test-bucket/s3-v2", "/test-bucket/s3-v1"] {
+        for (rel, data) in &objects {
+            srv.put(&format!("{prefix}/{rel}"), data.clone(), "imm").await;
+        }
+    }
+    srv.put("/http-v2/repo", repo_v1.clone(), "repo-v1").await;
+    srv.put("/test-bucket/s3-v2/repo", repo_v1.clone(), "repo-v1").await;
+    srv.put(
+        "/test-bucket/s3-v1/refs/branch.main/ref.json",
+        format!(r#"{{"snapshot":"{snap1_id}"}}"#).into_bytes(),
+        "ref-v1",
+    )
+    .await;
+
+    let mut store = cogzilla_io::CogStore::new(64 * 1024 * 1024);
+    store.remote_cache_ttl = ttl;
+    store.s3_cfg = Some(cogzilla_io::s3::S3Config {
+        access_key: String::new(),
+        secret_key: String::new(),
+        session_token: None,
+        region: "us-east-1".into(),
+        endpoint_url: Some(srv.base_url.clone()),
+        no_sign_request: true,
+        requester_pays: false,
+        force_path_style: true,
+        max_retries: 0,
+    });
+    let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+        Arc::new(store),
+        32 * 1024 * 1024,
+    ));
+
+    // --- Part 1: HTTP Icechunk v2 (`repo`), both with and without `&branch=main` ---
+    let http_repo = format!("{}/http-v2", srv.base_url);
+    let pt_default = format!("/zarr/point/0.0,0.0?url={http_repo}&variable=elev");
+    let pt_branch = format!("/zarr/point/0.0,0.0?url={http_repo}&variable=elev&branch=main");
+    let tile_default =
+        format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={http_repo}&variable=elev&rescale=0,250");
+    let tile_branch = format!(
+        "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={http_repo}&variable=elev&branch=main&rescale=0,250"
+    );
+
+    assert!((get_ok_point(&engine, &pt_default).await - 10.0).abs() < 1e-3);
+    assert!((get_ok_point(&engine, &pt_branch).await - 10.0).abs() < 1e-3);
+    let tile_d1 = get(&engine, &tile_default).await;
+    let tile_b1 = get(&engine, &tile_branch).await;
+    assert_eq!(tile_d1.status, StatusCode::OK);
+    assert_eq!(tile_b1.status, StatusCode::OK);
+
+    // Commit 2 on `main` (value 200.0).
+    srv.put("/http-v2/repo", repo_v2.clone(), "repo-v2").await;
+
+    // Wait past TTL so ZarrRefCache expires and re-resolves from origin.
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(40)).await;
+
+    assert!(
+        (get_ok_point(&engine, &pt_default).await - 200.0).abs() < 1e-3,
+        "HTTP default branch must serve v2 after TTL expiry"
+    );
+    assert!(
+        (get_ok_point(&engine, &pt_branch).await - 200.0).abs() < 1e-3,
+        "HTTP &branch=main must serve v2 after TTL expiry"
+    );
+    let tile_d2 = get(&engine, &tile_default).await;
+    let tile_b2 = get(&engine, &tile_branch).await;
+    assert_eq!(tile_d2.status, StatusCode::OK);
+    assert_eq!(tile_b2.status, StatusCode::OK);
+    assert_ne!(
+        tile_d1.body, tile_d2.body,
+        "default branch tile must reflect v2 snapshot rather than stale TileCache entry"
+    );
+    assert_ne!(
+        tile_b1.body, tile_b2.body,
+        "&branch=main tile must reflect v2 snapshot rather than stale TileCache entry"
+    );
+
+    // Immutable snapshot 1 must remain cached even after branch moved to snapshot 2.
+    let snap1_path = format!("/http-v2/snapshots/{snap1_id}");
+    let snap1_reqs_before = srv
+        .stats
+        .request_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == &snap1_path)
+        .count();
+    let pt_pinned = format!("/zarr/point/0.0,0.0?url={http_repo}&variable=elev&snapshot={snap1_id}");
+    assert!((get_ok_point(&engine, &pt_pinned).await - 10.0).abs() < 1e-3);
+    let snap1_reqs_after = srv
+        .stats
+        .request_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == &snap1_path)
+        .count();
+    assert_eq!(
+        snap1_reqs_before, snap1_reqs_after,
+        "immutable snapshot object must stay cached"
+    );
+
+    // --- Part 2: S3 Icechunk v2 (`repo`) ---
+    let s3_v2 = "s3://test-bucket/s3-v2";
+    let s3_v2_pt = format!("/zarr/point/0.0,0.0?url={s3_v2}&variable=elev&branch=main");
+    let s3_v2_tile = format!(
+        "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={s3_v2}&variable=elev&branch=main&rescale=0,250"
+    );
+    assert!((get_ok_point(&engine, &s3_v2_pt).await - 10.0).abs() < 1e-3);
+    let s3_v2_t1 = get(&engine, &s3_v2_tile).await;
+    assert_eq!(s3_v2_t1.status, StatusCode::OK);
+
+    srv.put("/test-bucket/s3-v2/repo", repo_v2, "repo-v2").await;
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(40)).await;
+
+    assert!(
+        (get_ok_point(&engine, &s3_v2_pt).await - 200.0).abs() < 1e-3,
+        "S3 v2 &branch=main must serve v2 after TTL expiry"
+    );
+    let s3_v2_t2 = get(&engine, &s3_v2_tile).await;
+    assert_eq!(s3_v2_t2.status, StatusCode::OK);
+    assert_ne!(s3_v2_t1.body, s3_v2_t2.body);
+
+    // --- Part 3: S3 Icechunk v1 (`refs/branch.main/ref.json`) ---
+    let s3_v1 = "s3://test-bucket/s3-v1";
+    let s3_v1_pt = format!("/zarr/point/0.0,0.0?url={s3_v1}&variable=elev&branch=main");
+    let s3_v1_tile = format!(
+        "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={s3_v1}&variable=elev&branch=main&rescale=0,250"
+    );
+    assert!((get_ok_point(&engine, &s3_v1_pt).await - 10.0).abs() < 1e-3);
+    let s3_v1_t1 = get(&engine, &s3_v1_tile).await;
+    assert_eq!(s3_v1_t1.status, StatusCode::OK);
+
+    srv.put(
+        "/test-bucket/s3-v1/refs/branch.main/ref.json",
+        format!(r#"{{"snapshot":"{snap2_id}"}}"#).into_bytes(),
+        "ref-v2",
+    )
+    .await;
+    tokio::time::sleep(ttl + std::time::Duration::from_millis(40)).await;
+
+    assert!(
+        (get_ok_point(&engine, &s3_v1_pt).await - 200.0).abs() < 1e-3,
+        "S3 v1 &branch=main must serve v2 after TTL expiry"
+    );
+    let s3_v1_t2 = get(&engine, &s3_v1_tile).await;
+    assert_eq!(s3_v1_t2.status, StatusCode::OK);
+    assert_ne!(s3_v1_t1.body, s3_v1_t2.body);
+
+    srv.abort();
+}

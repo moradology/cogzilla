@@ -164,7 +164,8 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             if let Some(sid) = caches.refs.get_fresh(&rkey, backing.is_remote_store(), ttl) {
                 sid
             } else {
-                let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&backing, ice_ref).await?;
+                let uncached = backing.uncached();
+                let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&uncached, ice_ref).await?;
                 caches
                     .refs
                     .insert(rkey, sid.clone(), ice_ref.is_immutable());
@@ -345,6 +346,10 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             ..
         } => {
             let ttl = inner_store.zarr_remote_cache_ttl();
+            let default_rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
+            if caches.refs.get_fresh(&default_rkey, *is_remote, ttl).is_some() {
+                return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
+            }
             if (!*is_remote || ttl > Duration::ZERO)
                 && let Some(hit) = caches.hierarchies.get_if(url, |entry| {
                     if *is_remote && entry.fetched_at.elapsed() >= ttl {
@@ -439,7 +444,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             let (hierarchy, virtual_store) = match open_res {
                 Ok(pair) => pair,
                 Err(ZarrError::NotAZarrStore { .. })
-                    if cogzilla_zarr::icechunk::looks_like_icechunk(&adapter, ice_ref).await =>
+                    if cogzilla_zarr::icechunk::looks_like_icechunk(&adapter.uncached(), ice_ref)
+                        .await =>
                 {
                     let backing_clone = adapter.clone();
                     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
