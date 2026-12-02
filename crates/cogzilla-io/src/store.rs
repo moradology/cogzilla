@@ -49,9 +49,10 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_tiff::parse_cog;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use cogzilla_tiff::parse_cog_sparse;
 use cogzilla_tiff::{
-    CogIndex, IfdMeta, PlanarConfig, SparseParseResult, TiffError, parse_cog_sparse,
-    parse_cog_sparse_batch,
+    CogIndex, IfdMeta, PlanarConfig, SparseParseResult, TiffError, parse_cog_sparse_batch,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use dashmap::DashMap;

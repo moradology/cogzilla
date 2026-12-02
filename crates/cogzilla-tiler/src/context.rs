@@ -14,10 +14,10 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::block_in_place_if_multithread;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cog::{
-    default_cpu_render_permits, run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore,
+    block_in_place_if_multithread, default_cpu_render_permits, run_cpu_render_with_semaphore,
+    run_heavy_cpu_render_with_semaphore,
 };
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
