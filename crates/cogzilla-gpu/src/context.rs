@@ -76,11 +76,48 @@ impl GpuHealth {
     }
 }
 
+fn env_truthy(var: &str) -> bool {
+    matches!(
+        std::env::var(var)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Returns `true` when `COGZILLA_REQUIRE_GPU` is set to a truthy value (`1`, `true`, `yes`).
+///
+/// GPU parity tests call this so that CI jobs expecting a Vulkan/Lavapipe or hardware GPU fail
+/// loudly instead of silently returning early when adapter initialization fails.
+pub fn gpu_required_by_env() -> bool {
+    env_truthy("COGZILLA_REQUIRE_GPU")
+}
+
+#[cfg(test)]
+pub(crate) fn test_gpu_context(test_name: &str) -> Option<GpuContext> {
+    match GpuContext::new_default() {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            if gpu_required_by_env() {
+                panic!(
+                    "COGZILLA_REQUIRE_GPU is set, but GPU initialization failed in {test_name}: {e}"
+                );
+            }
+            eprintln!("skipping {test_name} (no GPU adapter): {e}");
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GpuOptions {
     /// Explicit 0-based hardware adapter index (overrides `COGZILLA_GPU_INDEX`).
     pub adapter_index: Option<usize>,
-    /// Allow software fallback adapters (e.g. llvmpipe) if no hardware GPU is found.
+    /// Allow software fallback adapters (e.g. llvmpipe/lavapipe) if no hardware GPU is found.
+    /// Also enabled when `COGZILLA_ALLOW_SOFTWARE_GPU` is truthy (`1`, `true`, `yes`).
     pub allow_software: bool,
 }
 
@@ -178,7 +215,8 @@ impl GpuContext {
         });
 
         let instance = Self::create_instance();
-        let adapters = Self::enumerate_hardware(&instance, options.allow_software);
+        let allow_software = options.allow_software || env_truthy("COGZILLA_ALLOW_SOFTWARE_GPU");
+        let adapters = Self::enumerate_hardware(&instance, allow_software);
         let chosen_idx = requested_index.unwrap_or(0);
         let adapter = adapters
             .into_iter()
@@ -279,8 +317,7 @@ mod tests {
 
     #[test]
     fn uncaptured_error_marks_context_unhealthy_without_panicking() {
-        let Ok(ctx) = GpuContext::new_default() else {
-            eprintln!("skipping uncaptured error test (no hardware GPU adapter)");
+        let Some(ctx) = test_gpu_context("uncaptured_error_marks_context_unhealthy_without_panicking") else {
             return;
         };
         assert!(ctx.is_healthy());
@@ -314,8 +351,7 @@ mod tests {
 
     #[test]
     fn checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error() {
-        let Ok(ctx) = GpuContext::new_default() else {
-            eprintln!("skipping error scope test (no hardware GPU adapter)");
+        let Some(ctx) = test_gpu_context("checked_buffer_allocation_catches_oversized_buffer_without_tripping_uncaptured_error") else {
             return;
         };
         assert!(ctx.is_healthy());
@@ -343,8 +379,7 @@ mod tests {
 
     #[test]
     fn device_destroy_marks_context_unhealthy_and_coalescer_returns_err() {
-        let Ok(ctx) = GpuContext::new_default() else {
-            eprintln!("skipping device destroy test (no hardware GPU adapter)");
+        let Some(ctx) = test_gpu_context("device_destroy_marks_context_unhealthy_and_coalescer_returns_err") else {
             return;
         };
         let coalescer = GpuCoalescer::new(&ctx, 4, 0);

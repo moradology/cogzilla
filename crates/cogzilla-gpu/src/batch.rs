@@ -406,12 +406,8 @@ mod tests {
 
     #[test]
     fn batched_16_tiles_match_cpu_exact() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU batch test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("batched_16_tiles_match_cpu_exact") else {
+            return;
         };
         let mut batcher = GpuTileBatcher::new(&ctx);
 

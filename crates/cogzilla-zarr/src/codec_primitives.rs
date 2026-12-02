@@ -763,7 +763,7 @@ mod shuffle_tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "manual microbenchmark for unshuffle/unbitshuffle throughput"]
     fn bench_unshuffle_unbitshuffle() {
         let input = xorshift_bytes(4 * 1024 * 1024);
         for elem_size in [2, 4, 8] {

@@ -14,7 +14,26 @@ use cogzilla_zarr::{
 fn fixtures_dir() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../benches/fixtures/zarr");
-    dir.is_dir().then_some(dir)
+    // Require a generated sentinel file rather than bare `dir.is_dir()` so an empty directory
+    // never slips past the guard.
+    if dir.join("v2_consolidated.zarr/.zmetadata").is_file() {
+        return Some(dir);
+    }
+    let is_ci = matches!(
+        std::env::var("CI").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    let allow_missing = matches!(
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    if is_ci && !allow_missing {
+        panic!(
+            "CI is set, but required Zarr fixtures in {} are missing (generate with benches/generate_zarr_fixtures.py)",
+            dir.display()
+        );
+    }
+    None
 }
 
 fn as_band_source<'a>(

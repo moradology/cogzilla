@@ -75,13 +75,36 @@ async fn start_mock_range_server(file_bytes: Arc<Vec<u8>>, delay_ms: u64) -> (St
     (format!("http://{addr}/test.tif"), reqs)
 }
 
+fn require_fixture(rel: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benches/fixtures")
+        .join(rel);
+    if path.exists() {
+        return Some(path);
+    }
+    let is_ci = matches!(
+        std::env::var("CI").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    let allow_missing = matches!(
+        std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+        Some("true" | "1" | "TRUE")
+    );
+    if is_ci && !allow_missing {
+        panic!(
+            "CI is set, but required fixture {} is missing (generate with benches/generate_fixtures.py)",
+            path.display()
+        );
+    }
+    eprintln!("skipping: fixture {} not generated", path.display());
+    None
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn singleflight_open_uri_and_midflight_cancellation_never_deadlock() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let (url, reqs) = start_mock_range_server(bytes, 25).await;
 
@@ -341,11 +364,9 @@ async fn cache_all_hot_read_storm_still_enforces_cap() {
 /// `OpenAbortGuard` + `Notify::enable()` race window across many rounds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn open_uri_cancellation_storm_never_deadlocks() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let (base_url, _reqs) = start_mock_range_server(bytes, 15).await;
     let store = Arc::new(CogStore::new(16 * 1024 * 1024));
@@ -385,11 +406,9 @@ async fn open_uri_cancellation_storm_never_deadlocks() {
 /// 48 concurrent multi-block `get_blocks` calls with duplicate tile indices and mid-flight aborts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn flaky_remote_singleflight_and_aborts_never_deadlock() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -501,11 +520,9 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
     use cogzilla_io::OriginLimiterPool;
     use std::sync::atomic::AtomicUsize;
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -638,11 +655,9 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
 async fn datasets_by_uri_cap_enforced_under_concurrent_opens() {
     use cogzilla_io::OriginLimiterPool;
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let (base_url, _reqs) = start_mock_range_server(bytes, 2).await;
 
@@ -680,11 +695,9 @@ async fn datasets_by_uri_cap_enforced_under_concurrent_opens() {
 async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     use cogzilla_io::DiskBlockCache;
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../benches/fixtures/mercator_4k_zstd_p3.tif");
-    if !path.exists() {
+    let Some(path) = require_fixture("mercator_4k_zstd_p3.tif") else {
         return;
-    }
+    };
     let bytes = Arc::new(std::fs::read(&path).unwrap());
     let (url, reqs) = start_mock_range_server(bytes, 5).await;
 

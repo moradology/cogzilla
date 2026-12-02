@@ -1422,12 +1422,8 @@ mod tests {
 
     #[test]
     fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU mosaic test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_matches_cpu") else {
+            return;
         };
         let mut comp = GpuMosaicCompositor::new(&ctx);
 
@@ -1513,12 +1509,8 @@ mod tests {
 
     #[test]
     fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU mosaic batched/JPEG test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_batched_bands_and_fused_jpeg_match_reference") else {
+            return;
         };
         let mut comp = GpuMosaicCompositor::new(&ctx);
         let mut jpeg = crate::GpuJpegEncoder::new(&ctx);
@@ -1710,12 +1702,8 @@ mod tests {
 
     #[test]
     fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU RGB mosaic test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu") else {
+            return;
         };
         let mut comp = GpuMosaicCompositor::new(&ctx);
         let mut jpeg = crate::GpuJpegEncoder::new(&ctx);
@@ -1866,12 +1854,8 @@ mod tests {
 
     #[test]
     fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU medoid test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu") else {
+            return;
         };
         let mut comp = GpuMosaicCompositor::new(&ctx);
 

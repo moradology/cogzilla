@@ -129,8 +129,7 @@ def main():
             overviews=[2, 4, 8, 16],
         )
 
-    # 3. STAC 1.0.0 Item referencing the 3 Landsat C2 band COGs with resolved paths
-    fixtures_abs = FIXTURES_DIR.resolve()
+    # 3. STAC 1.0.0 Item referencing the 3 Landsat C2 band COGs with portable relative hrefs
     stac_bbox = [-123.00000000000001, 37.49487858304972, -122.29974823267558, 38.05069716439784]
     stac_item = {
         "type": "Feature",
@@ -151,19 +150,19 @@ def main():
         "links": [],
         "assets": {
             "red": {
-                "href": str(fixtures_abs / "landsat_c2_B4.tif"),
+                "href": "./landsat_c2_B4.tif",
                 "type": "image/tiff; application=geotiff; profile=cloud-optimized",
                 "title": "Red Band (B4)",
                 "roles": ["data"],
             },
             "green": {
-                "href": str(fixtures_abs / "landsat_c2_B3.tif"),
+                "href": "./landsat_c2_B3.tif",
                 "type": "image/tiff; application=geotiff; profile=cloud-optimized",
                 "title": "Green Band (B3)",
                 "roles": ["data"],
             },
             "blue": {
-                "href": str(fixtures_abs / "landsat_c2_B2.tif"),
+                "href": "./landsat_c2_B2.tif",
                 "type": "image/tiff; application=geotiff; profile=cloud-optimized",
                 "title": "Blue Band (B2)",
                 "roles": ["data"],

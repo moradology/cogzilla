@@ -559,12 +559,9 @@ fn empty_stats(total: usize, percentiles: &[f64]) -> GpuBandStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::GpuOptions;
-
     #[test]
     fn gpu_stats_reducer_matches_cpu_exact_and_percentiles() {
-        let Ok(ctx) = GpuContext::new(GpuOptions::default()) else {
-            eprintln!("skipping gpu_stats test (no GPU adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("gpu_stats_reducer_matches_cpu_exact_and_percentiles") else {
             return;
         };
         let mut reducer = GpuStatsReducer::new(&ctx);
@@ -621,8 +618,7 @@ mod tests {
 
     #[test]
     fn gpu_histogram_inner_bin_edge_ties_match_numpy() {
-        let Ok(ctx) = GpuContext::new(GpuOptions::default()) else {
-            eprintln!("skipping gpu_stats bin-edge test (no GPU adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("gpu_histogram_inner_bin_edge_ties_match_numpy") else {
             return;
         };
         let mut reducer = GpuStatsReducer::new(&ctx);

@@ -4,7 +4,7 @@ use cogzilla_kernel::{ColormapName, ExprProgram, LuptonParams, RgbStyle, Spectra
 
 #[test]
 fn raw_f32_single_dem_and_expr_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU RawF32 test (no adapter)");
         return;
     };
@@ -275,7 +275,7 @@ fn raw_f32_single_dem_and_expr_match_cpu() {
 
 #[test]
 fn spectral_indices_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU spectral test (no adapter)");
         return;
     };
@@ -386,7 +386,7 @@ fn spectral_indices_match_cpu() {
 
 #[test]
 fn lupton_rgb_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU Lupton RGB test (no adapter)");
         return;
     };
@@ -482,7 +482,7 @@ fn lupton_rgb_matches_cpu() {
 
 #[test]
 fn batched_single_band_tiles_match_single_render() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU batch test (no adapter)");
         return;
     };
@@ -575,7 +575,7 @@ fn batched_single_band_tiles_match_single_render() {
 
 #[test]
 fn sar_rgb_and_color_formula_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU SAR RGB test (no adapter)");
         return;
     };
@@ -706,7 +706,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
     )
     .expect("opaque rescaled custom colormap + ColorFormula should fold");
 
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU LUT formula test (no adapter)");
         return;
     };
@@ -786,7 +786,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
 
 #[test]
 fn custom_expr_rgb_and_color_formula_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU CustomExprRgb test (no adapter)");
         return;
     };

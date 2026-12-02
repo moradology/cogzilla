@@ -6,7 +6,7 @@ use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
 
 #[test]
 fn multiblock_u16_stitch_and_crop_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU multi-block test (no adapter)");
         return;
     };
@@ -134,7 +134,7 @@ fn gpu_expr_vm_translator_and_render_match_cpu() {
 
 #[test]
 fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU expr parity test (no adapter)");
         return;
     };
@@ -241,7 +241,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
 
 #[test]
 fn gpu_expr_vm_bitwise_qa_matches_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU QA bitwise parity test (no adapter)");
         return;
     };
@@ -342,7 +342,7 @@ fn gpu_expr_vm_bitwise_qa_matches_cpu() {
 
 #[test]
 fn bbox_exact2d_masked_single_and_dem_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU bbox Exact2D test (no adapter)");
         return;
     };
@@ -454,7 +454,7 @@ fn bbox_exact2d_masked_single_and_dem_match_cpu() {
 
 #[test]
 fn rgb_color_formula_and_multiband_cache_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU RGB color_formula test (no adapter)");
         return;
     };
@@ -581,7 +581,7 @@ fn rgb_color_formula_and_multiband_cache_match_cpu() {
 
 #[test]
 fn mosaic_median_and_styled_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU mosaic test (no adapter)");
         return;
     };

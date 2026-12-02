@@ -1051,12 +1051,8 @@ mod tests {
 
     #[test]
     fn gpu_weighted_expr_stats_matches_two_pass() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU weighted expr stats test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_weighted_expr_stats_matches_two_pass") else {
+            return;
         };
         let mut red = GpuWeightedStatsReducer::new(&ctx);
 

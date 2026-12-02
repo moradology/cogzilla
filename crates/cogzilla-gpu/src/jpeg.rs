@@ -867,12 +867,9 @@ fn encode_mcu_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::GpuOptions;
-
     #[test]
     fn gpu_jpeg_encodes_valid_jfif_with_high_psnr() {
-        let Ok(ctx) = GpuContext::new(GpuOptions::default()) else {
-            eprintln!("skipping gpu_jpeg test (no GPU adapter)");
+        let Some(ctx) = crate::context::test_gpu_context("gpu_jpeg_encodes_valid_jfif_with_high_psnr") else {
             return;
         };
         let mut enc = GpuJpegEncoder::new(&ctx);

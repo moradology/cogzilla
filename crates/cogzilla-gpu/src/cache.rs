@@ -291,16 +291,11 @@ impl GpuMultiBandCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::GpuContext;
 
     #[test]
     fn gpu_slab_cache_lru_eviction_and_stats() {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("skipping GPU cache test (no adapter): {e}");
-                return;
-            }
+        let Some(ctx) = crate::context::test_gpu_context("gpu_slab_cache_lru_eviction_and_stats") else {
+            return;
         };
         // Each 512x512 f32 slab is 1 MiB; cap at 2 MiB so 3rd insert evicts LRU.
         let cache = GpuSlabCache::new(2 * 1024 * 1024);

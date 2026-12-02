@@ -712,7 +712,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert_eq!(hits.load(Ordering::Relaxed), 0, "background scene should never be opened when front scene covers 100%");
         }
 
-        // Proof 2: When the front scene has partial nodata holes (coastal_4k_nodata.tif),
+        // Proof 2: When the front scene has partial nodata holes (synthetic coastal fixture),
         // the mosaic fills those holes from the background scene!
         {
             let bytes = srv.get_png(&format!("/mosaic/tiles/WebMercatorQuad/12/655/1583.png?url={coastal_url}&url={merc_url}&rescale=0,2500&colormap_name=viridis")).await;

@@ -5,7 +5,7 @@ use cogzilla_proj::CoordPlan;
 
 #[test]
 fn multiband_and_expr_rgb_raw_f32_match_cpu() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU MultiBand/ExprRgb RawF32 test (no adapter)");
         return;
     };
@@ -132,7 +132,7 @@ fn multiband_and_expr_rgb_raw_f32_match_cpu() {
 #[test]
 fn nearest_resample_and_fused_bbox_stats_match_cpu() {
     use cogzilla_codec::{BandData, BlockStats, DecodedBand};
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping nearest + fused stats test (no GPU adapter)");
         return;
     };
@@ -519,7 +519,7 @@ async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cac
 
 #[tokio::test]
 async fn shaded_relief_cpu_gpu_parity() {
-    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         return;
     };
     const N: usize = 256;

@@ -48,22 +48,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # The integration tests skip themselves when benches/fixtures is missing,
-      # so generate the synthetic COGs to make them actually run.
+      # The integration tests panic in CI when benches/fixtures is missing,
+      # so generate the synthetic COGs and Zarr stores with a pinned toolchain.
       - name: Restore fixtures
         id: fixtures
         uses: actions/cache@v4
         with:
           path: benches/fixtures
-          key: fixtures-${{ hashFiles('benches/generate_fixtures.py', 'benches/generate_landsat_sar_fixtures.py', 'benches/generate_zarr_fixtures.py') }}
+          key: fixtures-r1.5.2-n2.5.5-z3.4.2-nc0.17.1-${{ hashFiles('benches/generate_fixtures.py', 'benches/generate_landsat_sar_fixtures.py', 'benches/generate_zarr_fixtures.py') }}
       - uses: astral-sh/setup-uv@v5
         if: steps.fixtures.outputs.cache-hit != 'true'
       - name: Generate fixtures
         if: steps.fixtures.outputs.cache-hit != 'true'
         run: |
-          uv run --no-project --python 3.12 --with rasterio --with numpy benches/generate_fixtures.py
-          uv run --no-project --python 3.12 --with rasterio --with numpy benches/generate_landsat_sar_fixtures.py
-          uv run --no-project --python 3.12 --with "zarr>=3,<4" --with numcodecs --with numpy --with rasterio benches/generate_zarr_fixtures.py
+          uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 benches/generate_fixtures.py
+          uv run --no-project --python 3.12 --with rasterio==1.5.2 --with numpy==2.5.5 benches/generate_landsat_sar_fixtures.py
+          uv run --no-project --python 3.12 --with zarr==3.4.2 --with numcodecs==0.17.1 --with numpy==2.5.5 --with rasterio==1.5.2 benches/generate_zarr_fixtures.py
 
       - run: cargo test --workspace --locked
         env:
@@ -123,6 +123,8 @@ jobs:
         env:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           WGPU_BACKEND: vulkan
+          COGZILLA_ALLOW_SOFTWARE_GPU: "1"
+          COGZILLA_REQUIRE_GPU: "1"
           RUST_MIN_STACK: "16777216"
         run: |
           set -euo pipefail
@@ -156,6 +158,8 @@ jobs:
       - name: Test pure-Rust fallbacks (--no-default-features)
         env:
           RUST_MIN_STACK: "16777216"
+          # This job intentionally does not generate Python fixtures in benches/fixtures.
+          COGZILLA_ALLOW_MISSING_FIXTURES: "1"
         run: |
           cargo test -p cogzilla-codec --no-default-features --locked
           cargo test -p cogzilla-kernel --no-default-features --locked

@@ -500,8 +500,23 @@ fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>
 
 impl GpuBackend {
     #[cfg(test)]
+    fn try_init_test(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+        match Self::try_init(slab_cache_bytes) {
+            Some(gpu) => Some(gpu),
+            None => {
+                if cogzilla_gpu::gpu_required_by_env() {
+                    panic!(
+                        "COGZILLA_REQUIRE_GPU is set, but GpuBackend::try_init returned None (no GPU adapter)"
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn try_init_always(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        let mut backend = Arc::try_unwrap(Self::try_init(slab_cache_bytes)?).ok()?;
+        let mut backend = Arc::try_unwrap(Self::try_init_test(slab_cache_bytes)?).ok()?;
         backend.policy.override_mode = PolicyOverride::Always;
         Some(Arc::new(backend))
     }

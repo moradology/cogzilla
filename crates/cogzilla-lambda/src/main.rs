@@ -171,12 +171,34 @@ mod tests {
         }
     }
 
+    fn require_fixture(name: &str) -> Option<PathBuf> {
+        let path = fixture(name);
+        if path.exists() {
+            return Some(path);
+        }
+        let is_ci = matches!(
+            std::env::var("CI").ok().as_deref(),
+            Some("true" | "1" | "TRUE")
+        );
+        let allow_missing = matches!(
+            std::env::var("COGZILLA_ALLOW_MISSING_FIXTURES").ok().as_deref(),
+            Some("true" | "1" | "TRUE")
+        );
+        if is_ci && !allow_missing {
+            panic!(
+                "CI is set, but required fixture {} is missing (generate with benches/generate_fixtures.py)",
+                path.display()
+            );
+        }
+        eprintln!("skipping: fixture {} not generated", path.display());
+        None
+    }
+
     #[tokio::test]
     async fn lambda_handler_serves_binary_png_tile_and_304_not_modified() {
-        let merc_path = fixture("mercator_4k_zstd_p3.tif");
-        if !merc_path.exists() {
+        let Some(merc_path) = require_fixture("mercator_4k_zstd_p3.tif") else {
             return;
-        }
+        };
         let merc_url = merc_path.canonicalize().unwrap().to_string_lossy().to_string();
         let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
 
