@@ -552,8 +552,7 @@ pub enum Op {
 }
 
 impl Op {
-    /// Single authoritative wire opcode number shared with the GPU WGSL VM
-    /// (`cogzilla-gpu/src/shaders/common_expr_vm.wgsl`).
+    /// Single authoritative wire opcode number shared with GPU WGSL expression evaluators.
     ///
     /// Returns `None` only for multi-band reductions (`Median`, `Std`, `Var`) that remain
     /// CPU-only. Every other [`Op`] has a dense, stable wire opcode in `0..=52`.

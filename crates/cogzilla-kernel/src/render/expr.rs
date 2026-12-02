@@ -387,7 +387,7 @@ pub fn render_bandmath<const N: usize>(
     }
 }
 
-/// Evaluate an arbitrary compiled TiTiler `?expression=` bytecode program across any number of
+/// Evaluate an arbitrary compiled band-math bytecode program across any number of
 /// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine (for point-wise
 /// expressions) or staged 2D halo plane evaluation (when `prog.halo_pixels() > 0`).
 pub fn render_expr_vm<const N: usize>(

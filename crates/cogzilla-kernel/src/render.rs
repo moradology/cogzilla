@@ -2342,7 +2342,7 @@ fn sample_f64_footprint_exact(
 }
 
 /// Full-precision `f64` sampler supporting footprint scaling `(scale_x, scale_y)` for wide dtypes
-/// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`) on data-array routes (`.npy` / unstyled `.tif`).
+/// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`) on numeric data-array outputs (`.npy` / raw `f64`).
 #[inline]
 pub fn sample_f64_scaled(
     src: &BandSource<'_>,
@@ -2377,7 +2377,7 @@ pub fn sample_f64_scaled(
 }
 
 /// Full-precision `f64` point/resampling sampler for wide dtypes (`Uint32`, `Int32`, `Uint64`,
-/// `Int64`, `Float64`) on data-array routes (`.npy` / unstyled data `.tif`).
+/// `Int64`, `Float64`) on numeric data-array outputs (`.npy` / raw `f64`).
 #[inline]
 pub fn sample_f64_general(
     src: &BandSource<'_>,

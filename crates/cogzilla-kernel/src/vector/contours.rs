@@ -1,7 +1,7 @@
 //! Pure-Rust marching-squares isoline extraction with bilinear saddle disambiguation
 //! and canonical grid-edge topological segment chaining (#734).
 //!
-//! Kept zero-dependency and `#![forbid(unsafe_code)]` inside `cogzilla-raster`.
+//! Kept zero-dependency and unsafe-free inside `cogzilla-kernel`.
 
 use std::collections::HashMap;
 

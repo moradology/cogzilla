@@ -121,12 +121,12 @@ impl Selection {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
     }
 
-    /// Whether the method requires an explicit `?quality_expr=` score formula.
+    /// Whether the method requires an explicit quality score formula (`quality_expr`).
     pub const fn requires_quality_expr(self) -> bool {
         matches!(self, Self::QualityHigh | Self::QualityLow)
     }
 
-    /// Whether `?quality_expr=` may accompany this selection method.
+    /// Whether a quality score formula (`quality_expr`) may accompany this selection method.
     pub const fn accepts_quality_expr(self) -> bool {
         matches!(self, Self::QualityHigh | Self::QualityLow)
     }

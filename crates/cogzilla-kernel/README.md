@@ -2,17 +2,16 @@
 
 SIMD raster resampling, band-math expression VM, colormaps, DEM terrain algorithms, SAR filters, and fast image/numeric tile encoders for [Cogzilla](https://github.com/moradology/cogzilla).
 
-Serves as Cogzilla's format-agnostic CPU render core: anything that produces decoded raster blocks (`cogzilla-tiff`, `cogzilla-zarr`, or in-memory `f32` arrays) can be resampled, styled, and encoded here.
+Serves as Cogzilla's format-agnostic CPU render core: anything that produces decoded raster blocks (`BandData` / `DecodedBand` via `BandSource`, or in-memory `f32` arrays) can be resampled, styled, and encoded here.
 
 ## Main Public Entry Points
 
-- `render_f32_array`, `render_f32_array_to_size` — render dense 2D `f32` arrays directly to PNG, WebP, JPEG, or raw RGBA.
-- `encode_f32_array` & `ArrayEncoding` — encode dense 2D `f32` arrays to numeric outputs (`RawF32`, `RawF64`, `NpyF32`, `NpyF64`).
-- `render_single_band`, `render_rgb_bands`, `render_sar_rgb`, `render_lupton_rgb` — tile renderers over `BandSource`.
-- `ExprProgram`, `render_expr_vm`, `SpectralExpr`, `render_bandmath` — TiTiler-compatible band-math expression VM and built-in spectral indices.
-- `render_terrain_tile`, `render_dem_algorithm`, `render_speckle_tile`, `render_complex_tile` — DEM derivatives and SAR speckle/complex processors.
-- `SingleBandStyle`, `RgbStyle`, `ResampleMode`, `OutputFormat`, `ColormapName`, `ColormapLut`, `CustomColormap`, `ColorFormula` — styling and encoding configuration.
-- `vector::march_isobands`, `vector::polygonize_grid` — isoline contour and polygon extraction.
+- **In-memory array rendering & numeric encoding**: `render_f32_array`, `render_f32_array_to_size`, `encode_f32_array`, `ArrayEncoding` (`RawF32`, `RawF64`, `NpyF32`, `NpyF64`).
+- **Tile renderers over `BandSource`**: `render_single_band`, `render_rgb_bands`, `render_sar_rgb`, `render_lupton_rgb`.
+- **Band-math expression VM & spectral indices**: `ExprProgram`, `ExprStage`, `SpatialOp`, `render_expr_vm`, `point_expr`, `SpectralExpr`, `render_bandmath` (`render_bandmath1`..`render_bandmath4`).
+- **DEM terrain, horizons & SAR filters**: `render_terrain_tile`, `render_dem_algorithm`, `eval_horizon_plane`, `eval_shaded_relief_horizon_plane`, `render_speckle_tile`, `render_complex_tile`, `render_complex_coherence_tile`.
+- **Styling, colormaps & output formats**: `SingleBandStyle`, `RgbStyle`, `ResampleMode`, `OutputFormat`, `ColormapName`, `ColormapLut`, `CustomColormap`, `ColorFormula`, `pixel_selection::Selection`.
+- **Raster-to-vector & MVT encoding**: `vector::march_contours`, `vector::march_isobands`, `vector::polygonize_grid`, `vector::encode_mvt_tile`.
 
 ## Installation
 

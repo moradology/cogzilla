@@ -70,9 +70,9 @@ pub struct BandSource<'a> {
     all_nodata: bool,
     no_nodata: bool,
     is_complex: bool,
-    /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
+    /// Optional runtime nodata override; when `Some(nd)`, values equal to `nd` become `NaN`.
     nodata_override: Option<f64>,
-    /// Optional GDAL/CF `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
+    /// Optional GDAL/CF `scale`/`offset` applied when unscaling (`v * scale + offset`).
     scale_offset: Option<(f32, f32)>,
     /// Double-precision `scale`/`offset` preserved for `sample_f64_checked`.
     scale_offset_f64: Option<(f64, f64)>,
