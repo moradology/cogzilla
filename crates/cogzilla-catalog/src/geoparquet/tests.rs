@@ -1607,3 +1607,413 @@ async fn hive_listing_is_complete_or_an_error() {
         over.err()
     );
 }
+
+/// Build a 3-RowGroup GeoParquet 1.1 file with INT64 `scene_no` and `neg_scene_no` columns
+/// and DOUBLE `cloud_cover`, optionally writing Parquet min/max statistics on those columns.
+fn build_int64_precision_geoparquet(
+    rows: &[(&str, [f64; 4], i64, i64, f64, &str)],
+    write_filter_stats: bool,
+) -> Vec<u8> {
+    let mut pfile = Vec::from(*PARQUET_MAGIC);
+    struct ColOut {
+        pt: PhysicalType,
+        path: Vec<&'static str>,
+        off: i64,
+        uncomp: usize,
+        comp: usize,
+        nvals: usize,
+        min_v: Option<Vec<u8>>,
+        max_v: Option<Vec<u8>>,
+    }
+
+    let mut all_rg_cols: Vec<Vec<ColOut>> = Vec::with_capacity(rows.len());
+    let mut overall_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+
+    for &(id, bbox, scene_no, neg_scene_no, cloud_cover, href) in rows {
+        overall_bbox[0] = overall_bbox[0].min(bbox[0]);
+        overall_bbox[1] = overall_bbox[1].min(bbox[1]);
+        overall_bbox[2] = overall_bbox[2].max(bbox[2]);
+        overall_bbox[3] = overall_bbox[3].max(bbox[3]);
+        let mut cols = Vec::new();
+        for (name, val) in [
+            ("xmin", bbox[0]),
+            ("ymin", bbox[1]),
+            ("xmax", bbox[2]),
+            ("ymax", bbox[3]),
+        ] {
+            let off = pfile.len() as i64;
+            let (pg, u, c) = req_f64_page(&[val]);
+            pfile.extend_from_slice(&pg);
+            cols.push(ColOut {
+                pt: PhysicalType::Double,
+                path: vec!["bbox", name],
+                off,
+                uncomp: u,
+                comp: c,
+                nvals: 1,
+                min_v: Some(val.to_le_bytes().to_vec()),
+                max_v: Some(val.to_le_bytes().to_vec()),
+            });
+        }
+
+        let off = pfile.len() as i64;
+        let (pg, u, c) = req_str_page(&[id]);
+        pfile.extend_from_slice(&pg);
+        cols.push(ColOut {
+            pt: PhysicalType::ByteArray,
+            path: vec!["id"],
+            off,
+            uncomp: u,
+            comp: c,
+            nvals: 1,
+            min_v: Some(id.as_bytes().to_vec()),
+            max_v: Some(id.as_bytes().to_vec()),
+        });
+
+        for (col_name, val) in [("scene_no", scene_no), ("neg_scene_no", neg_scene_no)] {
+            let off = pfile.len() as i64;
+            let (pg, u, c) = req_i64_page(&[val]);
+            pfile.extend_from_slice(&pg);
+            cols.push(ColOut {
+                pt: PhysicalType::Int64,
+                path: vec![col_name],
+                off,
+                uncomp: u,
+                comp: c,
+                nvals: 1,
+                min_v: write_filter_stats.then(|| val.to_le_bytes().to_vec()),
+                max_v: write_filter_stats.then(|| val.to_le_bytes().to_vec()),
+            });
+        }
+
+        let off = pfile.len() as i64;
+        let (pg, u, c) = req_f64_page(&[cloud_cover]);
+        pfile.extend_from_slice(&pg);
+        cols.push(ColOut {
+            pt: PhysicalType::Double,
+            path: vec!["cloud_cover"],
+            off,
+            uncomp: u,
+            comp: c,
+            nvals: 1,
+            min_v: write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec()),
+            max_v: write_filter_stats.then(|| cloud_cover.to_le_bytes().to_vec()),
+        });
+
+        let off = pfile.len() as i64;
+        let (pg, u, c) = req_str_page(&[href]);
+        pfile.extend_from_slice(&pg);
+        cols.push(ColOut {
+            pt: PhysicalType::ByteArray,
+            path: vec!["assets", "visual", "href"],
+            off,
+            uncomp: u,
+            comp: c,
+            nvals: 1,
+            min_v: None,
+            max_v: None,
+        });
+
+        all_rg_cols.push(cols);
+    }
+
+    let mut fmd = CompactWriter::default();
+    let mut fl = 0;
+    fmd.write_i32_field(&mut fl, 1, 2);
+    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 13);
+
+    let write_group = |w: &mut CompactWriter, name: &str, kids: i32| {
+        let mut l = 0;
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_i32_field(&mut l, 5, kids);
+        w.write_stop();
+    };
+    let write_leaf = |w: &mut CompactWriter, name: &str, pt: PhysicalType| {
+        let mut l = 0;
+        w.write_i32_field(&mut l, 1, pt as i32);
+        w.write_i32_field(&mut l, 3, Repetition::Required as i32);
+        w.write_str_field(&mut l, 4, name);
+        w.write_stop();
+    };
+
+    write_group(&mut fmd, "schema", 6);
+    write_group(&mut fmd, "bbox", 4);
+    write_leaf(&mut fmd, "xmin", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymin", PhysicalType::Double);
+    write_leaf(&mut fmd, "xmax", PhysicalType::Double);
+    write_leaf(&mut fmd, "ymax", PhysicalType::Double);
+    write_leaf(&mut fmd, "id", PhysicalType::ByteArray);
+    write_leaf(&mut fmd, "scene_no", PhysicalType::Int64);
+    write_leaf(&mut fmd, "neg_scene_no", PhysicalType::Int64);
+    write_leaf(&mut fmd, "cloud_cover", PhysicalType::Double);
+    write_group(&mut fmd, "assets", 1);
+    write_group(&mut fmd, "visual", 1);
+    write_leaf(&mut fmd, "href", PhysicalType::ByteArray);
+
+    fmd.write_i64_field(&mut fl, 3, rows.len() as i64);
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, all_rg_cols.len());
+    for rg_cols in &all_rg_cols {
+        let mut rl = 0;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, rg_cols.len());
+        for c in rg_cols {
+            let mut cc = 0;
+            fmd.write_i64_field(&mut cc, 2, c.off);
+            fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+            let mut cm = 0;
+            fmd.write_i32_field(&mut cm, 1, c.pt as i32);
+            fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+            fmd.write_list_header(CompactType::I32, 1);
+            fmd.write_i32(Encoding::Plain as i32);
+            fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+            fmd.write_list_header(CompactType::Binary, c.path.len());
+            for seg in &c.path {
+                fmd.write_binary(seg.as_bytes());
+            }
+            fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
+            fmd.write_i64_field(&mut cm, 5, c.nvals as i64);
+            fmd.write_i64_field(&mut cm, 6, c.uncomp as i64);
+            fmd.write_i64_field(&mut cm, 7, c.comp as i64);
+            fmd.write_i64_field(&mut cm, 9, c.off);
+            if let (Some(mn), Some(mx)) = (&c.min_v, &c.max_v) {
+                fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
+                let mut st = 0;
+                fmd.write_i64_field(&mut st, 3, 0);
+                fmd.write_binary_field(&mut st, 5, mx);
+                fmd.write_binary_field(&mut st, 6, mn);
+                fmd.write_stop();
+            }
+            fmd.write_stop();
+            fmd.write_stop();
+        }
+        fmd.write_i64_field(&mut rl, 2, 128);
+        fmd.write_i64_field(&mut rl, 3, 1);
+        fmd.write_stop();
+    }
+
+    let geo_json = serde_json::json!({
+        "version": "1.1.0",
+        "primary_column": "geometry",
+        "columns": {
+            "geometry": {
+                "encoding": "WKB",
+                "geometry_types": ["Polygon"],
+                "crs": { "id": { "authority": "OGC", "code": "CRS84" }, "name": "WGS 84 (CRS84)" },
+                "bbox": overall_bbox
+            }
+        }
+    });
+    fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    let mut kl = 0;
+    fmd.write_str_field(&mut kl, 1, "geo");
+    fmd.write_str_field(&mut kl, 2, &geo_json.to_string());
+    fmd.write_stop();
+
+    // column_orders (field 7): 9 TypeDefinedOrder entries
+    fmd.write_field_hdr(&mut fl, 7, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 9);
+    for _ in 0..9 {
+        let mut co = 0;
+        fmd.write_field_hdr(&mut co, 1, CompactType::Struct);
+        fmd.write_stop();
+        fmd.write_stop();
+    }
+    fmd.write_stop();
+
+    pfile.extend_from_slice(&fmd.buf);
+    pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+    pfile.extend_from_slice(PARQUET_MAGIC);
+    pfile
+}
+
+#[tokio::test]
+async fn geoparquet_cql2_int64_precision_matches_with_and_without_row_group_stats() {
+    use crate::cql2::{Cql2Filter, PruneDecision};
+    use cogzilla_io::MemoryByteStore;
+
+    const A: i64 = 9_007_199_254_740_992; // 2^53
+    const B: i64 = 9_007_199_254_740_993; // 2^53 + 1
+    const C: i64 = 9_007_199_254_740_994; // 2^53 + 2
+
+    let rows = [
+        ("A", [-4.0, -4.0, -2.0, 4.0], A, -C, 0.5, "https://cdn.example/A.tif"),
+        ("B", [-1.0, -4.0, 1.0, 4.0], B, -B, 1.5, "https://cdn.example/B.tif"),
+        ("C", [2.0, -4.0, 4.0, 4.0], C, -A, 10.5, "https://cdn.example/C.tif"),
+    ];
+
+    let bytes_with_stats = build_int64_precision_geoparquet(&rows, true);
+    let bytes_without_stats = build_int64_precision_geoparquet(&rows, false);
+
+    // Verify Parquet row-group statistics pruning directly on FileMetaData.
+    let cogzilla_parquet::FooterParse::Complete(meta_with) =
+        cogzilla_parquet::parse_footer_from_tail(&bytes_with_stats, bytes_with_stats.len() as u64)
+            .unwrap()
+    else {
+        panic!("expected complete footer for with_stats");
+    };
+    let cogzilla_parquet::FooterParse::Complete(meta_without) =
+        cogzilla_parquet::parse_footer_from_tail(
+            &bytes_without_stats,
+            bytes_without_stats.len() as u64,
+        )
+        .unwrap()
+    else {
+        panic!("expected complete footer for without_stats");
+    };
+    let scene_no_idx = meta_with
+        .leaves
+        .iter()
+        .position(|l| l.path == ["scene_no"])
+        .unwrap();
+    let f_eq_b = Cql2Filter::parse("scene_no = 9007199254740993", Some("cql2-text")).unwrap();
+    let decisions_with: Vec<PruneDecision> = meta_with
+        .row_groups
+        .iter()
+        .map(|rg| f_eq_b.prune_row_group(&meta_with, rg, &|p| (p == "scene_no").then_some(scene_no_idx)))
+        .collect();
+    assert_eq!(
+        decisions_with,
+        vec![
+            PruneDecision::DefiniteSkip,
+            PruneDecision::MaybeMatch,
+            PruneDecision::DefiniteSkip,
+        ]
+    );
+    let decisions_without: Vec<PruneDecision> = meta_without
+        .row_groups
+        .iter()
+        .map(|rg| f_eq_b.prune_row_group(&meta_without, rg, &|p| (p == "scene_no").then_some(scene_no_idx)))
+        .collect();
+    assert_eq!(
+        decisions_without,
+        vec![
+            PruneDecision::MaybeMatch,
+            PruneDecision::MaybeMatch,
+            PruneDecision::MaybeMatch,
+        ]
+    );
+
+    let store = Arc::new(MemoryByteStore::new());
+    store.insert("mem://int64/with_stats.parquet", bytes_with_stats);
+    store.insert("mem://int64/without_stats.parquet", bytes_without_stats);
+
+    let cat_with = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://int64/with_stats.parquet",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cat_without = GeoparquetCatalog::open(
+        Arc::clone(&store),
+        "mem://int64/without_stats.parquet",
+        GeoparquetOptions {
+            assets: vec!["visual".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "scene_no = 9007199254740993",
+            r#"{"op":"=","args":[{"property":"scene_no"},9007199254740993]}"#,
+            &["https://cdn.example/B.tif"],
+        ),
+        (
+            "scene_no > 9007199254740992",
+            r#"{"op":">","args":[{"property":"scene_no"},9007199254740992]}"#,
+            &["https://cdn.example/B.tif", "https://cdn.example/C.tif"],
+        ),
+        (
+            "scene_no < 9007199254740994",
+            r#"{"op":"<","args":[{"property":"scene_no"},9007199254740994]}"#,
+            &["https://cdn.example/A.tif", "https://cdn.example/B.tif"],
+        ),
+        (
+            "scene_no != 9007199254740993",
+            r#"{"op":"<>","args":[{"property":"scene_no"},9007199254740993]}"#,
+            &["https://cdn.example/A.tif", "https://cdn.example/C.tif"],
+        ),
+        (
+            "scene_no <= 9007199254740993",
+            r#"{"op":"<=","args":[{"property":"scene_no"},9007199254740993]}"#,
+            &["https://cdn.example/A.tif", "https://cdn.example/B.tif"],
+        ),
+        (
+            "scene_no >= 9007199254740993",
+            r#"{"op":">=","args":[{"property":"scene_no"},9007199254740993]}"#,
+            &["https://cdn.example/B.tif", "https://cdn.example/C.tif"],
+        ),
+        (
+            "scene_no BETWEEN 9007199254740993 AND 9007199254740994",
+            r#"{"op":"between","args":[{"property":"scene_no"},9007199254740993,9007199254740994]}"#,
+            &["https://cdn.example/B.tif", "https://cdn.example/C.tif"],
+        ),
+        (
+            "scene_no IN (9007199254740993)",
+            r#"{"op":"in","args":[{"property":"scene_no"},[9007199254740993]]}"#,
+            &["https://cdn.example/B.tif"],
+        ),
+        (
+            "neg_scene_no = -9007199254740993",
+            r#"{"op":"=","args":[{"property":"neg_scene_no"},-9007199254740993]}"#,
+            &["https://cdn.example/B.tif"],
+        ),
+        (
+            "neg_scene_no > -9007199254740994",
+            r#"{"op":">","args":[{"property":"neg_scene_no"},-9007199254740994]}"#,
+            &["https://cdn.example/B.tif", "https://cdn.example/C.tif"],
+        ),
+        (
+            "cloud_cover < 1.5",
+            r#"{"op":"<","args":[{"property":"cloud_cover"},1.5]}"#,
+            &["https://cdn.example/A.tif"],
+        ),
+        (
+            "cloud_cover > 0.5 AND cloud_cover < 10.5",
+            r#"{"op":"and","args":[{"op":">","args":[{"property":"cloud_cover"},0.5]},{"op":"<","args":[{"property":"cloud_cover"},10.5]}]}"#,
+            &["https://cdn.example/B.tif"],
+        ),
+    ];
+
+    for &(text_expr, json_expr, expected) in cases {
+        for (expr, lang) in [(text_expr, "cql2-text"), (json_expr, "cql2-json")] {
+            let query = CatalogQuery {
+                bbox_3857: crate::catalog::wgs84_bbox_to_3857([-5.0, -5.0, 5.0, 5.0]),
+                grid: None,
+                assets: vec!["visual".into()],
+                filter: Some(expr.to_string()),
+                filter_lang: Some(lang.to_string()),
+                ..Default::default()
+            };
+            let mut hits_with: Vec<String> = cat_with
+                .query_scenes_3857_async(&query)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|s| s.assets.get("visual").cloned())
+                .collect();
+            let mut hits_without: Vec<String> = cat_without
+                .query_scenes_3857_async(&query)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|s| s.assets.get("visual").cloned())
+                .collect();
+            hits_with.sort();
+            hits_without.sort();
+            let expected_vec: Vec<String> = expected.iter().map(|s| (*s).to_string()).collect();
+            assert_eq!(hits_with, expected_vec, "with stats failed for {lang}: {expr}");
+            assert_eq!(hits_without, expected_vec, "without stats failed for {lang}: {expr}");
+        }
+    }
+}
