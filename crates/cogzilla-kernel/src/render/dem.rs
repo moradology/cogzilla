@@ -202,8 +202,9 @@ pub fn terrain_missing_planes(algorithm: DemAlgorithm) -> [f32; 3] {
 /// pixel is `missing`. The last one made is kept per thread, since a DEM's empty tiles all share
 /// one answer.
 fn missing_terrain_tile(n: usize, missing: [u8; 4], format: OutputFormat) -> Bytes {
+    type CachedMissingTerrainTile = (usize, [u8; 4], OutputFormat, Bytes);
     thread_local! {
-        static LAST: std::cell::RefCell<Option<(usize, [u8; 4], OutputFormat, Bytes)>> =
+        static LAST: std::cell::RefCell<Option<CachedMissingTerrainTile>> =
             const { std::cell::RefCell::new(None) };
     }
     LAST.with(|cell| {

@@ -108,10 +108,11 @@ fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, TilerError
     Ok(out)
 }
 
+/// Parsed GeoJSON polyline parts, multi-part flag, and optional CRS from [`parse_profile_body`].
+pub type ParsedProfileBody = (Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>);
+
 /// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
-pub fn parse_profile_body(
-    body_bytes: &[u8],
-) -> Result<(Vec<Vec<[f64; 2]>>, bool, Option<CrsModel>), TilerError> {
+pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerError> {
     if body_bytes.is_empty() {
         return Err(TilerError::BadRequest(
             "missing JSON request body: expected GeoJSON LineString, MultiLineString, or Feature"
