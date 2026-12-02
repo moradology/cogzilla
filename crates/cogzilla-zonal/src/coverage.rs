@@ -697,34 +697,16 @@ pub fn rasterize_exact_coverage(
     win_w: usize,
     win_h: usize,
 ) -> Vec<f64> {
-    rasterize_exact_coverage_with_overlap(polygons_px, lines_px, points_px, c0, r0, win_w, win_h).0
-}
-
-/// [`rasterize_exact_coverage`], also returning the polygon overlap inside the window: the
-/// coverage (in pixels) that two or more polygons claim for the same place and that the union
-/// counts once. Subtract it from [`polygon_total_area_px`] to get the union's area, so an
-/// overlapping `GeometryCollection` / `MultiPolygon` is not reported as partly masked.
-pub fn rasterize_exact_coverage_with_overlap(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
-    lines_px: &[Vec<(f64, f64)>],
-    points_px: &[(f64, f64)],
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> (Vec<f64>, f64) {
     let n_px = win_w * win_h;
     let mut cov = vec![0.0_f64; n_px];
     if n_px == 0 {
-        return (cov, 0.0);
+        return cov;
     }
-    // Sum of each polygon's own clipped coverage; minus the union's coverage it is the overlap.
-    let mut polygon_cov_sum = 0.0_f64;
     let c0_i = c0 as i64;
     let r0_i = r0 as i64;
     let stride_delta = win_w + 1;
 
-    let polygon_overlap = ZONAL_SCRATCH.with(|cell| {
+    ZONAL_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
         st.area.resize(n_px, 0.0);
         st.run_delta.resize(win_h * stride_delta, 0.0);
@@ -788,42 +770,28 @@ pub fn rasterize_exact_coverage_with_overlap(
                     .map(|p| p.get().clamp(2, 8))
                     .unwrap_or(4);
                 let rows_per = win_h.div_ceil(threads);
-                polygon_cov_sum += std::thread::scope(|s| {
-                    let handles: Vec<_> = cov
-                        .chunks_mut(rows_per * win_w)
-                        .enumerate()
-                        .map(|(ci, cov_chunk)| {
-                            let r_start = ci * rows_per;
-                            let n_rows = cov_chunk.len() / win_w;
-                            s.spawn(move || {
-                                let mut chunk_sum = 0.0_f64;
-                                for r in 0..n_rows {
-                                    let row = r_start + r;
-                                    let d_off = row * stride_delta;
-                                    let a_off = row * win_w;
-                                    let c_off = r * win_w;
-                                    let mut prefix = 0.0_f64;
-                                    for col in 0..win_w {
-                                        prefix += delta_slice[d_off + col];
-                                        let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
-                                        if v > 1e-12 {
-                                            chunk_sum += v;
-                                            cov_chunk[c_off + col] =
-                                                (cov_chunk[c_off + col] + v).min(1.0);
-                                        }
+                std::thread::scope(|s| {
+                    for (ci, cov_chunk) in cov.chunks_mut(rows_per * win_w).enumerate() {
+                        let r_start = ci * rows_per;
+                        let n_rows = cov_chunk.len() / win_w;
+                        s.spawn(move || {
+                            for r in 0..n_rows {
+                                let row = r_start + r;
+                                let d_off = row * stride_delta;
+                                let a_off = row * win_w;
+                                let c_off = r * win_w;
+                                let mut prefix = 0.0_f64;
+                                for col in 0..win_w {
+                                    prefix += delta_slice[d_off + col];
+                                    let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
+                                    if v > 1e-12 {
+                                        cov_chunk[c_off + col] =
+                                            (cov_chunk[c_off + col] + v).min(1.0);
                                     }
                                 }
-                                chunk_sum
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| match h.join() {
-                            Ok(v) => v,
-                            Err(payload) => std::panic::resume_unwind(payload),
-                        })
-                        .sum::<f64>()
+                            }
+                        });
+                    }
                 });
             } else {
                 for row in 0..win_h {
@@ -834,18 +802,12 @@ pub fn rasterize_exact_coverage_with_overlap(
                         prefix += delta_slice[d_off + col];
                         let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
                         if v > 1e-12 {
-                            polygon_cov_sum += v;
                             cov[a_off + col] = (cov[a_off + col] + v).min(1.0);
                         }
                     }
                 }
             }
         }
-        let polygon_overlap = if polygons_px.len() > 1 {
-            (polygon_cov_sum - cov.iter().sum::<f64>()).max(0.0)
-        } else {
-            0.0
-        };
 
         // LineString / MultiLineString: weight each touched cell by its segment length inside the cell (clamped to 1.0).
         let lines_only = polygons_px.is_empty();
@@ -876,7 +838,6 @@ pub fn rasterize_exact_coverage_with_overlap(
         if st.t_breaks.capacity() > 4096 {
             st.t_breaks = Vec::new();
         }
-        polygon_overlap
     });
 
     // Point / MultiPoint: weight 1.0 per point at its containing pixel.
@@ -908,7 +869,7 @@ pub fn rasterize_exact_coverage_with_overlap(
         }
     }
 
-    (cov, polygon_overlap)
+    cov
 }
 
 /// Split each polyline segment against integer grid lines inside `[c0..c0+win_w) × [r0..r0+win_h)`
@@ -1046,15 +1007,76 @@ pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
     0.5 * sum.abs()
 }
 
-/// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
-/// coordinates, including any portion extending outside the raster extent.
-/// Effective polygon area in pixels after subtracting overlapping multi-polygon area
-/// (clamped to `>= 0.0` against floating-point rounding).
-#[inline]
-pub fn polygon_effective_area_px(raw_area_px: f64, polygon_overlap_px: f64) -> f64 {
-    (raw_area_px - polygon_overlap_px).max(0.0)
+/// Largest grid [`polygon_union_area_px`] rasterizes a geometry's own extent on (2048²); larger
+/// extents are measured on a proportionally coarser grid.
+const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
+
+/// Area (in squared native pixels) of the union of `polys_px`, including any part outside the
+/// raster, with overlapping parts counted once.
+///
+/// `parts_area_px` is the exact sum of the parts' own areas ([`polygon_total_area_px`] over the
+/// primary copies) and is returned as is for a single part; it also bounds the result, since
+/// antimeridian handling can add shifted copies of a part to `polys_px`. For several parts the
+/// union is measured from clamped coverage: from `window_cov` when it was rasterized from exactly
+/// these polygons over `[c0, c0 + win_w) × [r0, r0 + win_h)` and every vertex lies in that window
+/// (no extra work), otherwise by rasterizing the polygons again over their own extent. Overlaps
+/// that only partly cover a pixel are measured at that clamped-coverage precision.
+pub fn polygon_union_area_px(
+    polys_px: &[Vec<Vec<(f64, f64)>>],
+    parts_area_px: f64,
+    window_cov: Option<&[f64]>,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> f64 {
+    if polys_px.len() <= 1 {
+        return parts_area_px;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in polys_px.iter().filter_map(|poly| poly.first()).flatten() {
+        if x.is_finite() && y.is_finite() {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    }
+    if !x0.is_finite() {
+        return parts_area_px;
+    }
+    let in_window = x0 >= c0 as f64
+        && y0 >= r0 as f64
+        && x1 <= (c0 + win_w) as f64
+        && y1 <= (r0 + win_h) as f64;
+    let union = match window_cov {
+        Some(cov) if in_window && cov.len() == win_w * win_h => cov.iter().sum::<f64>(),
+        _ => {
+            let (ox, oy) = (x0.floor(), y0.floor());
+            let (w, h) = ((x1 - ox).ceil().max(1.0), (y1 - oy).ceil().max(1.0));
+            let k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
+            let scaled: Vec<Vec<Vec<(f64, f64)>>> = polys_px
+                .iter()
+                .map(|poly| {
+                    poly.iter()
+                        .map(|ring| ring.iter().map(|&(x, y)| ((x - ox) / k, (y - oy) / k)).collect())
+                        .collect()
+                })
+                .collect();
+            let (gw, gh) = ((w / k).ceil() as usize, (h / k).ceil() as usize);
+            rasterize_exact_coverage(&scaled, &[], &[], 0, 0, gw, gh)
+                .iter()
+                .sum::<f64>()
+                * k
+                * k
+        }
+    };
+    union.min(parts_area_px)
 }
 
+/// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
+/// coordinates, including any portion extending outside the raster extent.
 pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {
@@ -1586,41 +1608,49 @@ mod tests {
     use super::*;
     use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor, SampleType};
 
-    fn square(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
+    fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
         vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
     }
 
     #[test]
-    fn overlap_is_the_area_two_polygons_both_claim() {
-        // 10x10 and 10x10 squares overlapping in a 4.5 x 6 rectangle (partial pixels on the edge).
-        let polys = vec![square(2.0, 2.0, 12.0, 12.0), square(7.5, 6.0, 17.5, 16.0)];
-        let (cov, overlap) = rasterize_exact_coverage_with_overlap(&polys, &[], &[], 0, 0, 20, 20);
-        let expected_overlap = (12.0 - 7.5) * (12.0 - 6.0);
-        assert!((overlap - expected_overlap).abs() < 1e-9, "overlap {overlap}");
-        let union: f64 = cov.iter().sum();
-        assert!((polygon_total_area_px(&polys) - overlap - union).abs() < 1e-9);
+    fn union_area_counts_overlap_once_inside_the_window() {
+        let polys = vec![sq(1.0, 1.0, 6.0, 6.0), sq(4.0, 4.0, 9.0, 9.0)];
+        let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
+        let parts = polygon_total_area_px(&polys);
+        assert_eq!(parts, 50.0);
+        let union = polygon_union_area_px(&polys, parts, Some(&cov), 0, 0, 10, 10);
+        assert!((union - 46.0).abs() < 1e-9, "{union}");
+        // Without the window coverage it rasterizes the extent itself and agrees.
+        let union = polygon_union_area_px(&polys, parts, None, 0, 0, 10, 10);
+        assert!((union - 46.0).abs() < 1e-9, "{union}");
     }
 
     #[test]
-    fn disjoint_and_single_polygons_have_no_overlap() {
-        let polys = vec![square(1.0, 1.0, 5.0, 5.0), square(6.0, 6.0, 9.5, 9.5)];
-        let (_, overlap) = rasterize_exact_coverage_with_overlap(&polys, &[], &[], 0, 0, 10, 10);
-        assert!(overlap.abs() < 1e-12, "overlap {overlap}");
-        let one = vec![square(1.0, 1.0, 5.0, 5.0)];
-        let (_, overlap) = rasterize_exact_coverage_with_overlap(&one, &[], &[], 0, 0, 10, 10);
-        assert_eq!(overlap, 0.0);
+    fn union_area_counts_overlap_once_outside_the_window() {
+        // Two identical 20x10 parts over a 10x10 window: the union is 200, not 400 or 300.
+        let polys = vec![sq(0.0, 0.0, 20.0, 10.0), sq(0.0, 0.0, 20.0, 10.0)];
+        let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
+        let union =
+            polygon_union_area_px(&polys, polygon_total_area_px(&polys), Some(&cov), 0, 0, 10, 10);
+        assert!((union - 200.0).abs() < 1e-9, "{union}");
     }
 
     #[test]
-    fn overlap_matches_on_the_threaded_scanline_path() {
-        // 300x300 window takes the multi-threaded fill (n_px >= 65,536).
-        let polys = vec![square(10.0, 10.0, 210.5, 210.5), square(110.0, 60.0, 290.0, 260.0)];
-        let (cov, overlap) =
-            rasterize_exact_coverage_with_overlap(&polys, &[], &[], 0, 0, 300, 300);
-        let expected_overlap = (210.5 - 110.0) * (210.5 - 60.0);
-        assert!((overlap - expected_overlap).abs() < 1e-6, "overlap {overlap}");
-        let union: f64 = cov.iter().sum();
-        assert!((polygon_total_area_px(&polys) - overlap - union).abs() < 1e-6);
+    fn union_area_on_a_coarsened_extent() {
+        // 6000x3000 extent exceeds the 2048² grid, so it is measured on 3x3-pixel cells; edges
+        // on multiples of 3 keep the cells whole and the result exact.
+        let polys = vec![sq(0.0, 0.0, 3000.0, 3000.0), sq(1500.0, 0.0, 6000.0, 3000.0)];
+        let union = polygon_union_area_px(&polys, polygon_total_area_px(&polys), None, 0, 0, 10, 10);
+        assert!((union - 6000.0 * 3000.0).abs() < 1e-3, "{union}");
+    }
+
+    #[test]
+    fn union_area_single_part_and_shifted_copies_use_the_parts_area() {
+        let one = vec![sq(0.0, 0.0, 30.0, 10.0)];
+        assert_eq!(polygon_union_area_px(&one, 300.0, None, 0, 0, 10, 10), 300.0);
+        // An antimeridian-shifted copy is disjoint and not counted in the parts area.
+        let copies = vec![sq(0.0, 0.0, 30.0, 10.0), sq(1000.0, 0.0, 1030.0, 10.0)];
+        assert_eq!(polygon_union_area_px(&copies, 300.0, None, 0, 0, 10, 10), 300.0);
     }
 
     fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {

@@ -817,25 +817,32 @@ class OracleLibTests(unittest.TestCase):
             ok, detail = toracle.evaluate_response("json_stats", "/cog/statistics", make_resp(bad), make_resp(ref_stats))
             self.assertFalse(ok, f"expected json_stats to fail on {field}={bad_val!r}, got pass: {detail}")
 
-        # json_post_stats: coverage is geometry-relative in cogzilla and window-relative in TiTiler
-        # (titiler-divergences.md 1.1), so it is not compared across servers; impossible values
-        # still fail, and _geometry_coverage_truth checks it against the source file.
+        # json_post_stats: count, valid_pixels and valid_percent are geometry-relative on both
+        # servers and still compared; masked_pixels is window-relative in TiTiler and is not.
         ref_feat = {"type": "Feature", "properties": {"statistics": ref_stats}}
         self.assertTrue(
             toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(ref_feat), make_resp(ref_feat))[0]
         )
-        relative = json.loads(json.dumps(ref_feat))
-        relative["properties"]["statistics"]["b1"]["valid_percent"] = 100.0
+        for field, bad_val in (("valid_percent", 100.0), ("count", 400), ("valid_pixels", 400)):
+            bad_feat = json.loads(json.dumps(ref_feat))
+            bad_feat["properties"]["statistics"]["b1"][field] = bad_val
+            ok_post, detail_post = toracle.evaluate_response(
+                "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
+            )
+            self.assertFalse(ok_post, f"{field}={bad_val} passed: {detail_post}")
+            self.assertIn(field, detail_post)
+        window_relative = json.loads(json.dumps(ref_feat))
+        window_relative["properties"]["statistics"]["b1"]["masked_pixels"] = 0
         self.assertTrue(
-            toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(relative), make_resp(ref_feat))[0]
+            toracle.evaluate_response(
+                "json_post_stats", "/cog/statistics", make_resp(window_relative), make_resp(ref_feat)
+            )[0]
         )
-        bad_feat = json.loads(json.dumps(ref_feat))
-        bad_feat["properties"]["statistics"]["b1"]["valid_percent"] = 140.0
-        ok_post, detail_post = toracle.evaluate_response(
-            "json_post_stats", "/cog/statistics", make_resp(bad_feat), make_resp(ref_feat)
+        negative = json.loads(json.dumps(ref_feat))
+        negative["properties"]["statistics"]["b1"]["masked_pixels"] = -1
+        self.assertFalse(
+            toracle.evaluate_response("json_post_stats", "/cog/statistics", make_resp(negative), make_resp(ref_feat))[0]
         )
-        self.assertFalse(ok_post)
-        self.assertIn("valid_percent", detail_post)
 
         # json_point and geo_headers must reject NaN.
         pt_ref = {"values": [1.0, 2.0], "band_names": ["b1", "b2"]}
@@ -1157,8 +1164,8 @@ class OracleLibTests(unittest.TestCase):
                 {"type": "Polygon", "coordinates": [[[10, 10], [60, 10], [60, 60], [10, 60], [10, 10]]]},
                 {"type": "Polygon", "coordinates": [[[40, 40], [90, 40], [90, 90], [40, 90], [40, 40]]]},
             ]}}
-            good = {"b1": {"count": 4600.0, "masked_pixels": 0.0, "valid_percent": 100.0}}
-            bad = {"b1": {"count": 4600.0, "masked_pixels": 400.0, "valid_percent": 92.0}}
+            good = {"b1": {"count": 4600.0, "valid_pixels": 4600.0, "masked_pixels": 0.0, "valid_percent": 100.0}}
+            bad = {"b1": {"count": 4600.0, "valid_pixels": 4600.0, "masked_pixels": 400.0, "valid_percent": 92.0}}
             self.assertIsNone(olib.geometry_coverage_truth(req, gc, good, ""))
             self.assertIsNotNone(olib.geometry_coverage_truth(req, gc, bad, ""))
             # Out-of-range fields fail whatever the geometry.
@@ -1203,6 +1210,48 @@ class OracleLibTests(unittest.TestCase):
         ok_vals, _ = olib.compare_geotiffs(ours, alpha_band_tif(data * 3.0, valid))
         self.assertFalse(ok_vals)
 
+        # Per-band masks are compared too: band 2 of the GDAL side has its own nodata hole,
+        # which dataset_mask() hides because band 1 is valid there.
+        two = np.stack([data[0], data[0]])
+        top, low = np.finfo(np.float32).max, np.finfo(np.float32).min
+        alpha = np.where(valid, top, low).astype(np.float32)
+        full = np.where(valid, 255, 0).astype(np.uint8)
+        holed = np.stack([full, full.copy()])
+        holed[1, 5:8, 5:8] = 0
+        where = "epsg 3857 [0.0, 0.0, 8.0, 8.0]"
+        gdal_side = olib.DecodedGeoTiff(two, full, holed, ("gray", "undefined"), f"float32 x2 {where}")
+        alpha_side = olib.DecodedGeoTiff(
+            np.concatenate([two, alpha[None]]),
+            np.full((8, 8), 255, np.uint8),
+            np.full((3, 8, 8), 255, np.uint8),
+            ("gray", "undefined", "alpha"),
+            f"float32 x3 {where}",
+        )
+        same_side = gdal_side._replace(band_masks=np.stack([full, full]))
+        with mock.patch.object(olib, "decode_geotiff", side_effect=[same_side, alpha_side]):
+            ok_same, note_same = olib.compare_geotiffs(b"a", b"b")
+        self.assertTrue(ok_same, note_same)
+        with mock.patch.object(olib, "decode_geotiff", side_effect=[gdal_side, alpha_side]):
+            ok_band, note_band = olib.compare_geotiffs(b"a", b"b")
+        self.assertFalse(ok_band, note_band)
+        self.assertIn("band 1 validity mask mismatch", note_band)
+
+    def test_geometry_stats_coverage_compares_what_both_servers_mean_the_same_way(self):
+        ours = {"count": 100.0, "valid_pixels": 100.0, "masked_pixels": 0.0, "valid_percent": 100.0}
+        ref = {"count": 100.0, "valid_pixels": 100.0, "masked_pixels": 900.0, "valid_percent": 100.0}
+        poly = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}
+        line = {"type": "LineString", "coordinates": [[0, 0], [1, 1]]}
+        path = "/cog/statistics?url=x.tif"
+        # masked_pixels is window-relative in TiTiler: not compared.
+        self.assertIsNone(olib.geometry_stats_coverage(path, poly, ours, ref, "b1"))
+        # count is compared for polygons, not for lines (clipped length).
+        self.assertIsNotNone(olib.geometry_stats_coverage(path, poly, {**ours, "count": 141.4}, ref, "b1"))
+        self.assertIsNone(olib.geometry_stats_coverage(path, line, {**ours, "count": 141.4}, ref, "b1"))
+        # A projected coord_crs counts on different grids: only valid_percent is compared.
+        proj = path + "&coord_crs=EPSG:3857"
+        self.assertIsNone(olib.geometry_stats_coverage(proj, poly, {**ours, "count": 64000.0}, ref, "b1"))
+        self.assertIsNotNone(olib.geometry_stats_coverage(proj, poly, {**ours, "valid_percent": 80.0}, ref, "b1"))
+
     @unittest.skipIf(np is None, "numpy not installed")
     def test_compare_arrays_unmasked_nan_fill_against_zero_fill(self):
         # return_mask=false: cogzilla fills outside the footprint with NaN, TiTiler with 0.
@@ -1222,6 +1271,11 @@ class OracleLibTests(unittest.TestCase):
         wide[:, :, 4:8] = np.nan
         ok_wide, _ = olib.compare_arrays(npy(wide), npy(ref), masked=False)
         self.assertFalse(ok_wide)
+        # NaN over a few interior pixels (under 1%) is not an edge difference and fails.
+        scattered = ours.copy()
+        scattered[:, 8, 8] = np.nan
+        ok_scattered, note_scattered = olib.compare_arrays(npy(scattered), npy(ref), masked=False)
+        self.assertFalse(ok_scattered, note_scattered)
         # Wrong values inside the footprint still fail.
         off = ours.copy()
         off[:, :, 4:] = 900.0

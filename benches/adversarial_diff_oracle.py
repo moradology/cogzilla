@@ -74,7 +74,7 @@ from oracle_lib import (
     compare_images,
     compare_npy,
     first_json_diff,
-    geometry_coverage_truth,
+    geometry_stats_checks,
     lonlat_to_tile,
     read_with_validity_band,
     require_nonzero_cases,
@@ -3025,8 +3025,8 @@ def compare_stats_strict(
     count_rel_tol: float = 0.03,
 ) -> tuple[bool, str]:
     """Compare statistics field by field. `coverage=False` for geometry statistics, whose
-    count / masked_pixels / valid_percent are geometry-relative in cogzilla and window-relative
-    in TiTiler (titiler-divergences.md 1.1); check those with `geometry_coverage_truth`."""
+    coverage fields are checked by `geometry_stats_checks` (only `masked_pixels` is
+    window-relative in TiTiler; titiler-divergences.md 1.1)."""
     if set(j_cw.keys()) != set(j_tt.keys()):
         return False, f"KEYS DIFF cw={sorted(j_cw.keys())} vs tt={sorted(j_tt.keys())}"
     diffs = []
@@ -13066,7 +13066,7 @@ def main() -> int:
                         sc = r_cw.json()["properties"]["statistics"]
                         st = r_tt.json()["properties"]["statistics"]
                         ok, detail = compare_stats_strict(sc, st, coverage=False)
-                        truth = geometry_coverage_truth(path, body if isinstance(body, dict) else None, sc, "")
+                        truth = geometry_stats_checks(path, body if isinstance(body, dict) else None, sc, st, "")
                         if truth is not None:
                             ok, detail = False, f"{detail} ({truth})"
                         b1 = sc["b1"]
@@ -13191,8 +13191,8 @@ def main() -> int:
                             st = fc_t["features"][fi]["properties"]["statistics"]
                             fok, fdet = compare_stats_strict(sc, st, coverage=False)
                             feats = body.get("features") if isinstance(body, dict) else None
-                            truth = geometry_coverage_truth(
-                                path, feats[fi] if feats and fi < len(feats) else None, sc, f"f{fi}:"
+                            truth = geometry_stats_checks(
+                                path, feats[fi] if feats and fi < len(feats) else None, sc, st, f"f{fi}:"
                             )
                             if truth is not None:
                                 fok, fdet = False, f"{fdet} ({truth})"
@@ -13201,8 +13201,9 @@ def main() -> int:
                         detail = " | ".join(dets)
                     elif kind == "post_stats":
                         sc = r_cw.json()["properties"]["statistics"]
-                        ok, detail = compare_stats_strict(sc, r_tt.json()["properties"]["statistics"], coverage=False)
-                        truth = geometry_coverage_truth(path, body if isinstance(body, dict) else None, sc, "")
+                        st = r_tt.json()["properties"]["statistics"]
+                        ok, detail = compare_stats_strict(sc, st, coverage=False)
+                        truth = geometry_stats_checks(path, body if isinstance(body, dict) else None, sc, st, "")
                         if truth is not None:
                             ok, detail = False, f"{detail} ({truth})"
                     elif kind == "point":

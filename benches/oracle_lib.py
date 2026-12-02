@@ -361,8 +361,13 @@ def _compare_data_bands(
     atol: float = 1e-9,
     min_mask_pct: float = 99.0,
     min_same_pct: float = 75.0,
+    smooth_max_pct: float = 10.0,
 ) -> Diff:
-    """Compare data bands on valid pixels (`ma & mb`), keeping integer dtypes native."""
+    """Compare data bands on valid pixels (`ma & mb`), keeping integer dtypes native.
+
+    With `smooth`, integer bands pass when their mean absolute difference is at most
+    `smooth_max_pct` percent of the reference mean.
+    """
     import numpy as np
 
     mask = float((ma == mb).mean()) * 100.0
@@ -427,7 +432,7 @@ def _compare_data_bands(
 
         off = max(_band_rel_diff(va[i], vb[i]) for i in range(va.shape[0])) * 100.0
         return (
-            bool(mask >= min_mask_pct and tops and off <= 10.0),
+            bool(mask >= min_mask_pct and tops and off <= smooth_max_pct),
             f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, values {off:.1f}% apart in the worst band",
         )
     return (
@@ -444,6 +449,19 @@ def _unmasked_valid(arr: Any) -> Any:
     if arr.dtype.kind == "f":
         valid &= np.isfinite(arr).all(axis=0)
     return valid
+
+
+def _off_edge(disagree: Any, both_invalid: Any) -> int:
+    """Count `disagree` pixels with no 8-neighbour in `both_invalid`."""
+    import numpy as np
+
+    near = np.zeros_like(both_invalid)
+    padded = np.pad(both_invalid, 1)
+    h, w = both_invalid.shape
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            near |= padded[dy : dy + h, dx : dx + w]
+    return int((disagree & ~near).sum())
 
 
 def _alpha_folded(g: Any) -> tuple[Any, Any] | None:
@@ -491,6 +509,11 @@ def compare_arrays(
         # init) writes 0, cogzilla writes NaN on float arrays. Judge each side by its own fill
         # so a NaN-filled edge pixel is not compared as a value (titiler-divergences.md).
         ma, mb = _unmasked_valid(a), _unmasked_valid(b)
+        # The fills may disagree only along the footprint edge (pixel-centre vs GDAL rounding):
+        # a pixel valid on one side only must touch a pixel that is invalid on both.
+        stray = _off_edge(ma ^ mb, ~ma & ~mb)
+        if stray:
+            return False, f"{a.dtype} {a.shape}, {stray} pixels valid on one side only away from the footprint edge"
         top = np.iinfo(a.dtype).max if a.dtype.kind in "ui" else 1
         a = np.concatenate([a, np.where(ma, a.dtype.type(top), a.dtype.type(0))[None]])
         b = np.concatenate([b, np.where(mb, b.dtype.type(top), b.dtype.type(0))[None]])
@@ -618,6 +641,7 @@ def compare_geotiffs(
     bounds_rel_tol: float = 1e-3,
     min_mask_pct: float = 99.0,
     min_same_pct: float = 75.0,
+    smooth_max_pct: float = 10.0,
 ) -> Diff:
     """Compare two GeoTIFFs.
 
@@ -642,6 +666,14 @@ def compare_geotiffs(
             where_a, where_b = ga.said.split("epsg", 1)[-1], gb.said.split("epsg", 1)[-1]
             if da.dtype != db.dtype or da.shape != db.shape or where_a != where_b:
                 return False, f"{ga.said} vs {gb.said}"
+            # Per band as well: a folded alpha applies to every data band; the GDAL side's
+            # read_masks() may differ by band (nodata per band) even when dataset_mask() is full.
+            bands_a = np.broadcast_to(va, da.shape) if fa is not None else (ga.band_masks[: da.shape[0]] > 0)
+            bands_b = np.broadcast_to(vb, db.shape) if fb is not None else (gb.band_masks[: db.shape[0]] > 0)
+            for i in range(da.shape[0]):
+                band_pct = float(np.mean(bands_a[i] == bands_b[i])) * 100.0
+                if band_pct < min_mask_pct:
+                    return False, f"GeoTIFF, band {i} validity mask mismatch: {band_pct:.2f}%"
             ok, note = _compare_data_bands(
                 da,
                 db,
@@ -651,6 +683,7 @@ def compare_geotiffs(
                 smooth=smooth,
                 min_mask_pct=min_mask_pct,
                 min_same_pct=min_same_pct,
+                smooth_max_pct=smooth_max_pct,
             )
             return bool(ok), f"GeoTIFF, {note}, GDAL mask vs dtype alpha band"
         if ga.said != gb.said:
@@ -684,6 +717,7 @@ def compare_geotiffs(
                 shape_label=ga.data.shape,
                 tops=tops,
                 smooth=smooth,
+                smooth_max_pct=smooth_max_pct,
                 min_mask_pct=min_mask_pct,
                 min_same_pct=min_same_pct,
             )
@@ -703,6 +737,7 @@ def compare_geotiffs(
             shape_label=ga.data.shape,
             tops=True,
             smooth=smooth,
+            smooth_max_pct=smooth_max_pct,
             min_mask_pct=min_mask_pct,
             min_same_pct=min_same_pct,
         )
@@ -904,14 +939,49 @@ def require_nonzero_cases(count: int, filter_desc: str = "") -> Diff:
     return True, f"{count} checks matched"
 
 
-def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label: str) -> str | None:
-    """Check geometry statistics coverage against the source file instead of TiTiler.
+def geometry_stats_coverage(path: str, feature: Any, a: Mapping[str, Any], b: Mapping[str, Any], label: str) -> str | None:
+    """Coverage fields of geometry statistics against the reference, where they share a meaning.
 
-    cogzilla reports `count`, `masked_pixels` and `valid_percent` relative to the polygon (exact
-    coverage, titiler-divergences.md 1.1); TiTiler relative to the polygon's bounding window, and
-    with `max_size` the two servers count on different grids. What the file settles: a polygon
-    inside the raster whose bounding box holds no invalid source pixel (GDAL mask, any alpha
-    band, NaN) is 100% valid.
+    `count`, `valid_pixels` and `valid_percent` are geometry-relative on both servers;
+    `masked_pixels` is window-relative in TiTiler (pixels of the bounding window outside the
+    geometry count as masked) and geometry-relative in cogzilla, so it is not compared
+    (titiler-divergences.md 1.1). For lines `count` is a clipped length in cogzilla. With a
+    projected `coord_crs`, TiTiler reads and counts on a grid in that CRS and cogzilla on the
+    raster's own grid, so only `valid_percent` is comparable.
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    geom = (feature or {}).get("geometry", feature) if isinstance(feature, Mapping) else None
+    kinds = {g.get("type") for g in ((geom or {}).get("geometries") or [geom or {}])}
+    coord_crs = (parse_qs(urlparse(path).query).get("coord_crs") or ["EPSG:4326"])[0].upper()
+    compare: tuple[str, ...] = ("count", "valid_pixels")
+    if coord_crs not in ("EPSG:4326", "OGC:CRS84", "CRS84"):
+        compare = ()
+    elif kinds & {"LineString", "MultiLineString"}:
+        compare = ("valid_pixels",)
+    return check_stats_coverage(a, b, label, compare=compare)
+
+
+def geometry_stats_checks(
+    path: str, feature: Any, stats: Mapping[str, Any], reference: Mapping[str, Any], label: str
+) -> str | None:
+    """`geometry_stats_coverage` for every band on both sides, then `geometry_coverage_truth`."""
+    for band in sorted(set(stats) & set(reference)):
+        a, b = stats[band], reference[band]
+        if isinstance(a, Mapping) and isinstance(b, Mapping):
+            diff = geometry_stats_coverage(path, feature, a, b, f"{label}{band}")
+            if diff is not None:
+                return diff
+    return geometry_coverage_truth(path, feature if isinstance(feature, dict) else None, dict(stats), label)
+
+
+def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label: str) -> str | None:
+    """Check geometry statistics coverage against the source file, beside the reference.
+
+    Range and sign checks always; and where the file settles it, an exact expectation: a
+    polygon inside the raster whose bounding box holds no invalid source pixel (per-band GDAL
+    mask, any alpha band, NaN) must be 100% valid with nothing masked. This also covers
+    `masked_pixels`, which `geometry_stats_coverage` cannot compare with TiTiler.
     """
     from urllib.parse import parse_qs, urlparse
 
@@ -922,15 +992,15 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
     for band, b in stats.items():
         if not isinstance(b, dict) or "valid_percent" not in b:
             continue
-        vp, masked = b.get("valid_percent"), b.get("masked_pixels")
+        vp = b.get("valid_percent")
         if not (_is_finite_number(vp) and 0.0 <= float(vp) <= 100.0):
             return f"{label}{band}.valid_percent out of range: {vp}"
-        if masked is not None and not (_is_finite_number(masked) and float(masked) >= 0.0):
-            return f"{label}{band}.masked_pixels negative or non-finite: {masked}"
-        for cnt_key in ("count", "valid_pixels"):
-            val = b.get(cnt_key)
-            if val is not None and not (_is_finite_number(val) and float(val) >= 0.0):
-                return f"{label}{band}.{cnt_key} negative or non-finite: {val}"
+        for key in ("count", "valid_pixels", "masked_pixels"):
+            if key not in b:
+                return f"{label}{band}.{key} missing"
+            v = b[key]
+            if not (_is_finite_number(v) and float(v) >= 0.0):
+                return f"{label}{band}.{key} not a finite non-negative number: {v!r}"
     if not feature:
         return None
     geom = feature.get("geometry", feature)
@@ -972,18 +1042,17 @@ def geometry_coverage_truth(path: str, feature: dict | None, stats: dict, label:
         # valid), so those sources have no exact expectation here.
         if ds.nodata is not None and not math.isnan(ds.nodata):
             return None
-        raw_win = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform)
-        col_off = max(0, math.floor(raw_win.col_off))
-        row_off = max(0, math.floor(raw_win.row_off))
-        col_end = min(ds.width, math.ceil(raw_win.col_off + raw_win.width))
-        row_end = min(ds.height, math.ceil(raw_win.row_off + raw_win.height))
+        # Every source pixel the polygon touches: offsets rounded down, far edges up.
+        win = window_from_bounds(min(xs), min(ys), max(xs), max(ys), ds.transform)
+        c0, r0 = math.floor(win.col_off), math.floor(win.row_off)
+        c1, r1 = math.ceil(win.col_off + win.width), math.ceil(win.row_off + win.height)
         from rasterio.windows import Window
 
-        window = Window(col_off, row_off, max(1, col_end - col_off), max(1, row_end - row_off))
+        window = Window(c0, r0, max(c1 - c0, 1), max(r1 - r0, 1))
         data = ds.read(window=window)
-        valid = ds.dataset_mask(window=window) > 0
-        for bidx in range(1, ds.count + 1):
-            valid &= ds.read_masks(bidx, window=window) > 0
+        # Per band, not dataset_mask(): that ORs band masks, so a pixel masked in one band
+        # but valid in another would look valid. Requiring every band valid is conservative.
+        valid = (ds.read_masks(window=window) > 0).all(axis=0)
         alpha = [i for i, c in enumerate(ds.colorinterp) if c.name == "alpha"]
         for i in alpha:  # GDAL ignores an alpha band that is not last on 2/4-band rasters
             valid &= data[i] > 0
@@ -1007,10 +1076,13 @@ def check_stats_coverage(
     *,
     valid_percent_tol: float = 1.0,
     count_rel_tol: float = 0.03,
-    skip_masked_pixels: bool = False,
-    skip_pixel_counts: bool = False,
+    compare: tuple[str, ...] = ("count", "valid_pixels", "masked_pixels"),
 ) -> str | None:
-    """Compare `valid_percent`, `count`, `valid_pixels`, and `masked_pixels` when present."""
+    """Compare `valid_percent` and the `compare` pixel counts when present.
+
+    Every count field must be present on both sides or neither, and finite and non-negative on
+    the left (cogzilla) side, whether or not it is compared with the reference.
+    """
     if ("valid_percent" in a) != ("valid_percent" in b):
         return f"{path}.valid_percent: missing on one side"
     if "valid_percent" in a and "valid_percent" in b:
@@ -1018,15 +1090,12 @@ def check_stats_coverage(
         if not (va is None and vb is None):
             if not (_is_finite_number(va) and _is_finite_number(vb)) or abs(float(va) - float(vb)) > valid_percent_tol:
                 return f"{path}.valid_percent: {va} vs {vb}"
-    keys = []
-    if not skip_pixel_counts:
-        keys.extend(["count", "valid_pixels"])
-    if not skip_masked_pixels:
-        keys.append("masked_pixels")
-    for key in keys:
+    for key in ("count", "valid_pixels", "masked_pixels"):
         if (key in a) != (key in b):
             return f"{path}.{key}: missing on one side"
-        if key in a and key in b:
+        if key in a and a[key] is not None and not (_is_finite_number(a[key]) and float(a[key]) >= 0.0):
+            return f"{path}.{key}: not a finite non-negative number: {a[key]!r}"
+        if key in compare and key in a and key in b:
             va, vb = a[key], b[key]
             if va is None and vb is None:
                 continue

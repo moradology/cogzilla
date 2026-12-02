@@ -10,8 +10,8 @@ use crate::band_stats::{
 pub use crate::band_stats::sort_f32_radix;
 use crate::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, RingToPixelOpts, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, polygon_effective_area_px, polygon_total_area_px,
-    rasterize_exact_coverage_with_overlap,
+    densify_ring_lonlat_to_pixel, polygon_total_area_px, polygon_union_area_px,
+    rasterize_exact_coverage,
     rasterize_line_geodesic_lengths_m, ring_lon_shifts, snap_near_int,
 };
 use crate::histogram::{HistDtype, sorted_bin_ranges};
@@ -1177,8 +1177,7 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
         }
     }
 
-    let (cov, polygon_overlap) =
-        rasterize_exact_coverage_with_overlap(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
+    let cov = rasterize_exact_coverage(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
     let line_len_m = if geom_kind == ZonalGeomKind::Line {
         Some(rasterize_line_geodesic_lengths_m(
             &lines_px,
@@ -1197,8 +1196,18 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
     } else {
         PixelAreaModel::Constant(1.0)
     };
-    let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon)
-        .then_some(polygon_effective_area_px(total_poly_area_px_val, polygon_overlap));
+    let total_poly_area_px = (geom_kind == ZonalGeomKind::Polygon).then(|| {
+        let polygons_only = lines_px.is_empty() && pts_px.is_empty();
+        polygon_union_area_px(
+            &polys_px,
+            total_poly_area_px_val,
+            polygons_only.then_some(&cov[..]),
+            0,
+            0,
+            win_w,
+            win_h,
+        )
+    });
 
     let mut out = serde_json::Map::new();
     for &(key, desc, plane) in planes {
@@ -1229,7 +1238,30 @@ fn exact_grid_polygon_stats_in_crs_with<T>(
 mod tests {
     use super::*;
     use cogzilla_raster::Affine2D;
-    use crate::coverage::{rasterize_exact_coverage, ring_area_px, wgs84_geographic_cell_area_m2};
+    use crate::coverage::{ring_area_px, wgs84_geographic_cell_area_m2};
+
+    #[test]
+    fn overlapping_geometry_collection_is_fully_valid_over_valid_data() {
+        // 10x10 one-degree grid of valid data; two 5x5 squares sharing a 2x2 corner (union 46).
+        let data = vec![1.0f32; 100];
+        let gc = serde_json::json!({"type": "GeometryCollection", "geometries": [
+            {"type": "Polygon", "coordinates": [[[1.0, 1.0], [6.0, 1.0], [6.0, 6.0], [1.0, 6.0], [1.0, 1.0]]]},
+            {"type": "Polygon", "coordinates": [[[4.0, 4.0], [9.0, 4.0], [9.0, 9.0], [4.0, 9.0], [4.0, 4.0]]]}
+        ]});
+        let (pm, _) = crate::PolygonMask::from_geojson(&gc).unwrap();
+        let out = compute_exact_grid_polygon_stats(
+            &[("b1", "b1", &data)],
+            [0.0, 0.0, 10.0, 10.0],
+            10,
+            10,
+            &pm,
+            &StatsOptions::default(),
+        );
+        let b1 = &out["b1"];
+        assert!((b1["count"].as_f64().unwrap() - 46.0).abs() < 1e-6, "{b1}");
+        assert_eq!(b1["valid_percent"].as_f64(), Some(100.0), "{b1}");
+        assert_eq!(b1["masked_pixels"].as_f64(), Some(0.0), "{b1}");
+    }
 
     fn sum_cov(cov: &[f64]) -> f64 {
         cov.iter().sum()
