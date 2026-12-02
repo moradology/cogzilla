@@ -2373,15 +2373,15 @@ mod tests {
         assert!(f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T03:00:00+02:00".into()))));
         assert!(!f_after.eval_row(&|_| Some(RowValue::Str("2024-06-01T01:00:00+02:00".into()))));
 
-        // Open-ended intervals in T_DURING
+        // Open-ended intervals in T_DURING (use interior instants to stay agnostic to boundary inclusivity)
         let f_open_lo = Cql2Filter::parse("T_DURING(dt, INTERVAL('..', '2024-06-30'))", None).unwrap();
         assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
-        assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun30))));
+        assert!(f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
         assert!(!f_open_lo.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 
         let f_open_hi = Cql2Filter::parse("T_DURING(dt, INTERVAL('2024-06-01', '..'))", None).unwrap();
         assert!(!f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_may))));
-        assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun1))));
+        assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jun15))));
         assert!(f_open_hi.eval_row(&|_| Some(RowValue::TimestampNs(t_jul))));
 
         // t_disjoint, t_intersects, t_equals, t_meets, t_starts, t_finishes, t_overlaps
@@ -2479,19 +2479,26 @@ mod tests {
             "b" => Some(RowValue::Int(2)),
             _ => None,
         }));
-        assert!(!f_fdiv.eval_row(&|p| match p {
+        // Division by zero yields unknown (not +Inf), so even `> 0` and `<> 2.5` evaluate false.
+        let f_fdiv_gt = Cql2Filter::parse("a / b > 0", None).unwrap();
+        let f_fdiv_ne = Cql2Filter::parse("a / b <> 2.5", None).unwrap();
+        let div_zero_row = |p: &str| match p {
             "a" => Some(RowValue::Float(5.0)),
             "b" => Some(RowValue::Float(0.0)),
             _ => None,
-        }));
+        };
+        assert!(!f_fdiv_gt.eval_row(&div_zero_row));
+        assert!(!f_fdiv_ne.eval_row(&div_zero_row));
 
         let f_pow = Cql2Filter::parse("a ^ 3 = 8", None).unwrap();
         assert!(f_pow.eval_row(&|_| Some(RowValue::Int(2))));
 
-        // NaN / Inf row values never match comparisons.
-        let f_lt = Cql2Filter::parse("x < 100", None).unwrap();
-        assert!(!f_lt.eval_row(&|_| Some(RowValue::Float(f64::NAN))));
-        assert!(!f_lt.eval_row(&|_| Some(RowValue::Float(f64::INFINITY))));
+        // NaN / Inf row values never match comparisons (even predicates that would be true under plain IEEE).
+        let f_gt = Cql2Filter::parse("x > 100", None).unwrap();
+        let f_ne = Cql2Filter::parse("x <> 1", None).unwrap();
+        assert!(!f_gt.eval_row(&|_| Some(RowValue::Float(f64::INFINITY))));
+        assert!(!f_ne.eval_row(&|_| Some(RowValue::Float(f64::NAN))));
+        assert!(!f_ne.eval_row(&|_| Some(RowValue::Float(f64::INFINITY))));
 
         // Flipped literal-on-left comparison in both eval_row and prune_with.
         let f_flipped = Cql2Filter::parse("10 < eo:cloud_cover", None).unwrap();

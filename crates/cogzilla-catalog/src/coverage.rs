@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn antimeridian_inverted_empty_and_non_finite_footprints() {
+    fn split_edge_inverted_winding_empty_and_non_finite_footprints() {
         // Zero-sized grids and non-finite request bounds are refused.
         assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 0, rows: 10, mercator_rows: false }).is_none());
         assert!(Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], SampleGrid { cols: 10, rows: 0, mercator_rows: false }).is_none());
@@ -512,19 +512,21 @@ mod tests {
         assert_eq!(SampleGrid::for_image(10, 0, false), None);
 
         // Inverted winding (reversed vertex order) covers the exact same samples as standard winding.
-        let mut cover = Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(10)).unwrap();
+        let mut cover_rev = Coverage::new(&[square(0.0, 0.0, 10.0, 10.0)], grid(10)).unwrap();
         // Empty, degenerate, and NaN footprints are safely ignored.
-        assert_eq!(cover.add(&[]), 0);
-        assert_eq!(cover.add(&[vec![]]), 0);
-        assert_eq!(cover.add(&[vec![vec![]]]), 0);
-        assert_eq!(cover.add(&[square(f64::NAN, 0.0, 5.0, 5.0)]), 0);
-        assert_eq!(cover.remaining(), 100);
+        assert_eq!(cover_rev.add(&[]), 0);
+        assert_eq!(cover_rev.add(&[vec![]]), 0);
+        assert_eq!(cover_rev.add(&[vec![vec![]]]), 0);
+        assert_eq!(cover_rev.add(&[square(f64::NAN, 0.0, 5.0, 5.0)]), 0);
+        assert_eq!(cover_rev.remaining(), 100);
 
         let reversed_half: Polygon = vec![vec![[0.0, 0.0], [5.0, 0.0], [5.0, 10.0], [0.0, 10.0], [0.0, 0.0]]];
-        assert_eq!(cover.add(&[reversed_half]), 50);
-        assert_eq!(cover.remaining(), 50);
+        assert_eq!(cover_rev.add(&[reversed_half]), 50);
+        // Adding the standard-winding equivalent must add 0 new samples (exact same sample set).
+        assert_eq!(cover_rev.add(&[square(0.0, 0.0, 5.0, 10.0)]), 0);
+        assert_eq!(cover_rev.remaining(), 50);
 
-        // Antimeridian-split multipolygon ([-180..-170] and [170..180]) covers both edges of a global box.
+        // Split multipolygon covering both edges of a global box ([-180..-170] and [170..180]).
         let mut global = Coverage::new(&[square(-180.0, -10.0, 180.0, 10.0)], SampleGrid { cols: 36, rows: 2, mercator_rows: false }).unwrap();
         assert_eq!(global.remaining(), 72);
         let gained = global.add(&[square(-180.0, -10.0, -170.0, 10.0), square(170.0, -10.0, 180.0, 10.0)]);
@@ -540,7 +542,7 @@ mod tests {
         // ISO M (2003) polygon
         assert_eq!(polygons_from_wkb(&wkb_polygon(2003, 1, &[ring])), Some(expect.clone()));
 
-        // EWKB Polygon with SRID (0x2000_0003) and with Z+M+SRID (0xE000_0003)
+        // EWKB Polygon with SRID (0x2000_0003)
         let mut ewkb_srid = vec![1u8];
         ewkb_srid.extend((0x2000_0003u32).to_le_bytes());
         ewkb_srid.extend(4326u32.to_le_bytes());
@@ -551,6 +553,20 @@ mod tests {
             ewkb_srid.extend(y.to_le_bytes());
         }
         assert_eq!(polygons_from_wkb(&ewkb_srid), Some(expect.clone()));
+
+        // EWKB Polygon with Z+M+SRID (0xE000_0003)
+        let mut ewkb_zms = vec![1u8];
+        ewkb_zms.extend((0xE000_0003u32).to_le_bytes());
+        ewkb_zms.extend(4326u32.to_le_bytes());
+        ewkb_zms.extend(1u32.to_le_bytes());
+        ewkb_zms.extend((ring.len() as u32).to_le_bytes());
+        for [x, y] in ring {
+            ewkb_zms.extend(x.to_le_bytes());
+            ewkb_zms.extend(y.to_le_bytes());
+            ewkb_zms.extend(100.0f64.to_le_bytes()); // Z
+            ewkb_zms.extend(200.0f64.to_le_bytes()); // M
+        }
+        assert_eq!(polygons_from_wkb(&ewkb_zms), Some(expect.clone()));
 
         // LineString (type 2) yields empty polygon list.
         let mut line = vec![1u8];
