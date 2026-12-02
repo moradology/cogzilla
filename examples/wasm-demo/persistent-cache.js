@@ -630,20 +630,48 @@ export function wrapFetchWithPersistentCache(
 
     const resp = await baseFetch(input, init);
     if ((resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
+      // Never buffer an unbounded 200 OK fallback to a Range request here; let SharedFetchPool's
+      // bounded ReadableStream.cancel cap handle it instead of draining the whole object into RAM.
+      if (rangeHeader && resp.status === 200) {
+        return resp;
+      }
+      // Also skip buffering 200 OK metadata responses whose declared Content-Length exceeds maxEntryBytes.
+      if (resp.status === 200) {
+        const cl = resp.headers.get('content-length');
+        const clNum = cl !== null ? Number(cl) : NaN;
+        if (Number.isFinite(clNum) && clNum > cache.maxEntryBytes) {
+          return resp;
+        }
+      }
       const version = extractValidator(resp.headers);
       if (version) {
         const buf = new Uint8Array(await resp.arrayBuffer());
-        await cache.put({
-          datasetId: url,
-          version,
-          rangeKey,
-          bytes: buf,
-          status: resp.status,
-          contentRange: resp.headers.get('content-range'),
-          contentType: resp.headers.get('content-type'),
-          etag: resp.headers.get('etag'),
-          lastModified: resp.headers.get('last-modified'),
-        });
+        let cacheable = true;
+        if (resp.status === 206) {
+          const cr = resp.headers.get('content-range');
+          const m = cr && /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr.trim());
+          if (!m) {
+            cacheable = false;
+          } else {
+            const expectedLen = Number(m[2]) - Number(m[1]) + 1;
+            if (!Number.isFinite(expectedLen) || expectedLen <= 0 || buf.byteLength !== expectedLen) {
+              cacheable = false;
+            }
+          }
+        }
+        if (cacheable) {
+          await cache.put({
+            datasetId: url,
+            version,
+            rangeKey,
+            bytes: buf,
+            status: resp.status,
+            contentRange: resp.headers.get('content-range'),
+            contentType: resp.headers.get('content-type'),
+            etag: resp.headers.get('etag'),
+            lastModified: resp.headers.get('last-modified'),
+          });
+        }
         return new Response(buf, {
           status: resp.status,
           statusText: resp.statusText,

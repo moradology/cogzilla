@@ -95,7 +95,10 @@ class WorkerClient {
       else entry.reject(new Error(error || 'Worker error'));
     };
     worker.onerror = (event) => {
+      this.ready = false;
       const err = new Error(event.message || 'Worker runtime error');
+      for (const ac of this.fetchControllers.values()) ac.abort();
+      this.fetchControllers.clear();
       for (const entry of this.pending.values()) entry.reject(err);
       this.pending.clear();
     };

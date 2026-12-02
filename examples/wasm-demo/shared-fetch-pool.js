@@ -194,10 +194,15 @@ export class SharedFetchPool {
     this._urlSpans.delete(url);
   }
 
-  _lookupCache(url, rangeHeader, explicitRange) {
+  _matchesIfMatch(entry, ifMatch) {
+    if (!ifMatch || ifMatch === '*') return true;
+    return !!entry.etag && entry.etag.trim() === ifMatch;
+  }
+
+  _lookupCache(url, rangeHeader, explicitRange, ifMatch = null) {
     const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
     const exact = this._cache.get(exactKey);
-    if (exact) {
+    if (exact && this._matchesIfMatch(exact, ifMatch)) {
       this._touch(exactKey, exact);
       this._stats.cacheHitsExact += 1;
       this._stats.bytesServedFromCache += exact.bytes.byteLength;
@@ -221,6 +226,7 @@ export class SharedFetchPool {
           const entry = this._cache.get(k);
           if (
             entry &&
+            this._matchesIfMatch(entry, ifMatch) &&
             entry.start !== null &&
             entry.end !== null &&
             explicitRange.start >= entry.start &&
@@ -317,9 +323,10 @@ export class SharedFetchPool {
     const reqHeaders = new Headers(init.headers ?? (isRequest ? input.headers : undefined));
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
+    const ifMatch = reqHeaders.get('if-match')?.trim() || null;
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange);
+    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
     if (cached) {
       return this._buildResponse(cached);
     }
@@ -340,12 +347,12 @@ export class SharedFetchPool {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange);
+      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
       if (cachedAfter) return this._buildResponse(cachedAfter);
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}`;
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
@@ -355,7 +362,8 @@ export class SharedFetchPool {
       this._stats.originDispatches += 1;
 
       const forwardHeaders = new Headers(reqHeaders);
-      const promise = (async () => {
+      const flightRef = { consumers, controller, promise: null };
+      flightRef.promise = (async () => {
         try {
           const resp = await this.baseFetch(url, {
             method: 'GET',
@@ -374,19 +382,24 @@ export class SharedFetchPool {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
           const cr = parseContentRange(resp.headers.get('content-range'));
+          const is200 = resp.status === 200;
+          const is206 = resp.status === 206;
+          // A 200 OK body ALWAYS begins at byte 0, never at explicitRange.start.
+          // A 206 Partial Content body is only span-addressable and cacheable when it has a
+          // valid Content-Range whose declared byte length matches the received body length.
+          const valid206Span =
+            is206 && cr !== null && cr.end >= cr.start && buf.byteLength === cr.end - cr.start + 1;
           const record = {
             url,
-            start: cr ? cr.start : explicitRange ? explicitRange.start : 0,
-            end: cr
-              ? cr.end
-              : explicitRange
-                ? explicitRange.end
-                : buf.byteLength > 0
-                  ? buf.byteLength - 1
-                  : 0,
+            start: is200 ? 0 : cr ? cr.start : null,
+            end: is200
+              ? (buf.byteLength > 0 ? buf.byteLength - 1 : 0)
+              : cr
+                ? cr.end
+                : null,
             total: cr
               ? cr.total
-              : resp.status === 200
+              : is200
                 ? (cappedContentLength ?? buf.byteLength)
                 : null,
             bytes: buf,
@@ -397,16 +410,18 @@ export class SharedFetchPool {
             contentType: resp.headers.get('content-type'),
             capped200,
           };
-          if (!capped200 && (resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
-            this._storeCache(url, rangeHeader, record);
+          if (!capped200 && !isNoStore(resp.headers) && (is200 || valid206Span)) {
+            this._storeCache(url, is200 ? null : rangeHeader, record);
           }
           return record;
         } finally {
-          this._inFlight.delete(flightKey);
+          if (this._inFlight.get(flightKey) === flightRef) {
+            this._inFlight.delete(flightKey);
+          }
         }
       })();
 
-      flight = { consumers, controller, promise };
+      flight = flightRef;
       this._inFlight.set(flightKey, flight);
     } else {
       isFollower = true;
@@ -423,6 +438,9 @@ export class SharedFetchPool {
         consumer.settled = true;
         flight.consumers.delete(consumer);
         if (flight.consumers.size === 0) {
+          if (this._inFlight.get(flightKey) === flight) {
+            this._inFlight.delete(flightKey);
+          }
           this._stats.abortedOriginFetches += 1;
           flight.controller.abort();
         } else {
