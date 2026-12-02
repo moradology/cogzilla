@@ -278,6 +278,165 @@ fn eval_horizon_row_scalar(
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn sample_tap_wasm(
+    base_ptr: *const f32,
+    pad: usize,
+    tap: RayTap,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::*;
+    let p0 = unsafe { base_ptr.offset(tap.iy_off * (pad as isize) + tap.ix_off) };
+    match tap.kind {
+        TapKind::Exact => unsafe { v128_load(p0 as *const v128) },
+        TapKind::Horiz => unsafe {
+            let z0 = v128_load(p0 as *const v128);
+            let z1 = v128_load(p0.add(1) as *const v128);
+            f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(tap.wx)))
+        },
+        TapKind::Vert => unsafe {
+            let z0 = v128_load(p0 as *const v128);
+            let z1 = v128_load(p0.add(pad) as *const v128);
+            f32x4_add(z0, f32x4_mul(f32x4_sub(z1, z0), f32x4_splat(tap.wy)))
+        },
+        TapKind::Bilinear => unsafe {
+            let z00 = v128_load(p0 as *const v128);
+            let z10 = v128_load(p0.add(1) as *const v128);
+            let z01 = v128_load(p0.add(pad) as *const v128);
+            let z11 = v128_load(p0.add(pad + 1) as *const v128);
+            let v_wx = f32x4_splat(tap.wx);
+            let v_wy = f32x4_splat(tap.wy);
+            let top = f32x4_add(z00, f32x4_mul(f32x4_sub(z10, z00), v_wx));
+            let bot = f32x4_add(z01, f32x4_mul(f32x4_sub(z11, z01), v_wx));
+            f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), v_wy))
+        },
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+unsafe fn eval_horizon_row_wasm(
+    elev: &[f32],
+    w: usize,
+    pad: usize,
+    halo: usize,
+    py: usize,
+    op: HorizonOp<'_>,
+    out_row: &mut [f32],
+) -> usize {
+    use core::arch::wasm32::*;
+    unsafe {
+        let row_base = (py + halo) * pad + halo;
+        let mut px = 0usize;
+        let out_ptr = out_row.as_mut_ptr();
+        let v_zero = f32x4_splat(0.0);
+        let v_one = f32x4_splat(1.0);
+
+        while px + 4 <= w {
+            let base_ptr = elev.as_ptr().add(row_base + px);
+            let z_c = v128_load(base_ptr as *const v128);
+
+            match op {
+                HorizonOp::Svf { rays, z_factor } => {
+                    let mut sum_sin = v_zero;
+                    for ray in rays {
+                        let mut max_tan = v_zero;
+                        for &tap in ray {
+                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
+                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
+                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
+                            max_tan = f32x4_pmax(max_tan, slope_tan);
+                        }
+                        let denom = f32x4_sqrt(f32x4_add(v_one, f32x4_mul(max_tan, max_tan)));
+                        let sin_g = f32x4_div(max_tan, denom);
+                        sum_sin = f32x4_add(sum_sin, sin_g);
+                    }
+                    let inv_d = f32x4_splat(1.0 / (rays.len().max(1) as f32));
+                    let svf = f32x4_min(
+                        f32x4_max(f32x4_sub(v_one, f32x4_mul(sum_sin, inv_d)), v_zero),
+                        v_one,
+                    );
+                    v128_store(out_ptr.add(px) as *mut v128, svf);
+                }
+                HorizonOp::Openness {
+                    kind,
+                    rays,
+                    z_factor,
+                } => {
+                    let mut buf = [0.0f32; 4];
+                    let mut sum_deg = [0.0f32; 4];
+                    for ray in rays {
+                        let mut extreme = match kind {
+                            OpennessKind::Positive => f32x4_splat(f32::NEG_INFINITY),
+                            OpennessKind::Negative => f32x4_splat(f32::INFINITY),
+                        };
+                        for &tap in ray {
+                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
+                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
+                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
+                            extreme = match kind {
+                                OpennessKind::Positive => f32x4_pmax(extreme, slope_tan),
+                                OpennessKind::Negative => f32x4_pmin(extreme, slope_tan),
+                            };
+                        }
+                        v128_store(buf.as_mut_ptr() as *mut v128, extreme);
+                        for lane in 0..4 {
+                            let theta = buf[lane].atan() * RAD_TO_DEG;
+                            sum_deg[lane] += match kind {
+                                OpennessKind::Positive => 90.0 - theta,
+                                OpennessKind::Negative => 90.0 + theta,
+                            };
+                        }
+                    }
+                    let inv_d = 1.0 / (rays.len().max(1) as f32);
+                    for lane in 0..4 {
+                        out_row[px + lane] = (sum_deg[lane] * inv_d).clamp(0.0, 180.0);
+                    }
+                }
+                HorizonOp::Shadows {
+                    ray,
+                    altitude_deg,
+                    penumbra_deg,
+                    z_factor,
+                } => {
+                    if altitude_deg <= 0.0
+                        && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)
+                    {
+                        v128_store(out_ptr.add(px) as *mut v128, v_zero);
+                    } else {
+                        let mut max_tan = v_zero;
+                        for &tap in ray {
+                            let z_k = sample_tap_wasm(base_ptr, pad, tap);
+                            let scale = f32x4_splat(z_factor * tap.inv_dist_m);
+                            let slope_tan = f32x4_mul(f32x4_sub(z_k, z_c), scale);
+                            max_tan = f32x4_pmax(max_tan, slope_tan);
+                        }
+                        if penumbra_deg <= 1e-4 {
+                            let v_tan_alt = f32x4_splat(altitude_deg.to_radians().tan());
+                            let shadowed = f32x4_gt(max_tan, v_tan_alt);
+                            let lit = v128_bitselect(v_zero, v_one, shadowed);
+                            v128_store(out_ptr.add(px) as *mut v128, lit);
+                        } else {
+                            let mut buf = [0.0f32; 4];
+                            v128_store(buf.as_mut_ptr() as *mut v128, max_tan);
+                            let tan_alt = altitude_deg.to_radians().tan();
+                            for lane in 0..4 {
+                                out_row[px + lane] = shadow_lit_from_max_tan(
+                                    buf[lane],
+                                    altitude_deg,
+                                    penumbra_deg,
+                                    tan_alt,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            px += 4;
+        }
+        px
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn sample_tap_neon(
@@ -623,7 +782,15 @@ fn eval_horizon_op_plane(
                     0
                 }
             }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                unsafe { eval_horizon_row_wasm(elev, w, pad, halo, py, op, out_row) }
+            }
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                target_arch = "x86_64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            )))]
             {
                 0
             }
