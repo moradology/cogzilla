@@ -20,6 +20,11 @@ const TOLERANCE_M: f64 = 1e-3;
 
 #[test]
 fn table_is_sorted_and_unique() {
+    assert_eq!(
+        std::mem::size_of::<cogzilla_proj::epsg::CompactEpsgDef>(),
+        18,
+        "CompactEpsgDef should stay 18 bytes (#1328)"
+    );
     assert!(EPSG_TABLE.windows(2).all(|w| w[0].code < w[1].code));
     assert!(EPSG_TABLE.len() > 3000);
 }

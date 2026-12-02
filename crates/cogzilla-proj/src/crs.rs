@@ -1987,13 +1987,13 @@ fn utm_wgs84_epsg(tm: &TransverseMercator) -> Option<u16> {
     }
 }
 
-/// Reverse-lookup a projected `CrsModel` in the built-in 3,285-entry EPSG table.
+/// Reverse-lookup a projected `CrsModel` in the built-in EPSG table.
 fn lookup_epsg_table(model: &CrsModel) -> Option<u16> {
-    use crate::epsg_table::EPSG_TABLE;
+    use crate::epsg_table::{EPSG_TABLE, expand_entry};
     let model_unit = model.linear_unit_metres();
-    for def in EPSG_TABLE {
+    for &entry in EPSG_TABLE {
         let method_matches = matches!(
-            (model, def.method),
+            (model, entry.method()),
             (CrsModel::TransverseMercator(_), Method::Tm)
                 | (
                     CrsModel::LambertConformalConic(_),
@@ -2016,11 +2016,11 @@ fn lookup_epsg_table(model: &CrsModel) -> Option<u16> {
         if !method_matches {
             continue;
         }
-        if (unit_metres(def.unit) - model_unit).abs() > 1e-12 {
+        if (unit_metres(entry.unit()) - model_unit).abs() > 1e-12 {
             continue;
         }
-        if def.to_model() == *model {
-            return Some(def.code);
+        if expand_entry(entry).to_model() == *model {
+            return Some(entry.code);
         }
     }
     None
