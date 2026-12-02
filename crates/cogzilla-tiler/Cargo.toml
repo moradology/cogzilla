@@ -10,7 +10,16 @@ description = "Core dataset reading, tile rendering, orthorectification, vector 
 
 [features]
 default = ["native", "zarr", "pmtiles", "stac", "mosaic"]
-native = ["native-io", "c-codecs", "mozjpeg"]
+native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]
+full-codecs = [
+    "cogzilla-codec/all-pure",
+    "cogzilla-tiff/full-codecs",
+    "cogzilla-io/full-codecs",
+    "cogzilla-kernel/full-codecs",
+    "cogzilla-zarr?/brotli",
+    "cogzilla-catalog?/brotli",
+    "cogzilla-parquet?/brotli",
+]
 native-io = [
     "cogzilla-io/native-io",
     "cogzilla-catalog?/native-io",
@@ -45,7 +54,7 @@ cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false, optional = true }
-cogzilla-parquet = { path = "../cogzilla-parquet", optional = true }
+cogzilla-parquet = { path = "../cogzilla-parquet", default-features = false, optional = true }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles", default-features = false, optional = true }
 cogzilla-zonal = { path = "../cogzilla-zonal", default-features = false }
 cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false, optional = true }

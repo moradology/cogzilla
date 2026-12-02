@@ -9,12 +9,13 @@ homepage.workspace = true
 description = "Zero-unsafe Cloud Optimized GeoTIFF (COG), BigTIFF, GeoKeys, GCP, RPC metadata parser, and GeoTIFF/COG writer"
 
 [features]
-default = ["c-codecs"]
+default = ["c-codecs", "full-codecs"]
 c-codecs = ["cogzilla-codec/c-codecs"]
+full-codecs = ["cogzilla-codec/all-pure"]
 
 [dependencies]
 bytes.workspace = true
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["all-pure"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "jpeg", "webp"] }
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true
 

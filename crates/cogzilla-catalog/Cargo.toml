@@ -9,9 +9,10 @@ homepage.workspace = true
 description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet querying, and OGC CQL2 filtering"
 
 [features]
-default = ["native-io", "c-codecs"]
+default = ["native-io", "c-codecs", "brotli"]
 test-fixtures = []
 c-codecs = ["cogzilla-codec/c-codecs"]
+brotli = ["cogzilla-codec/brotli"]
 native-io = [
     "cogzilla-io/native-io",
     "dep:ahash",
@@ -21,8 +22,8 @@ native-io = [
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli"] }
-cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
+cogzilla-parquet = { path = "../cogzilla-parquet", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
