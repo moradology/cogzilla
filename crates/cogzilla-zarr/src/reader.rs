@@ -1468,98 +1468,161 @@ where
     let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
 
     if let Some(ref scfg) = sharding {
-        let base_coords_ref = &base_chunk_coords;
-        let fetched: Vec<_> = stream::iter(jobs)
-            .map(|(slot, tx, ty)| {
-                let scfg = Arc::clone(scfg);
-                let index_cache = Arc::clone(&index_cache);
-                let mut chunk_coords = base_coords_ref.to_vec();
-                chunk_coords[dims.y_axis] = ty as u64;
-                chunk_coords[dims.x_axis] = tx as u64;
-                async move {
-                    fetch_sharded_inner_chunk_raw(
-                        store,
-                        prefix,
-                        meta,
-                        &scfg,
-                        &index_cache,
-                        &chunk_coords,
-                    )
-                    .await
-                    .transpose()
-                    .map(|result| result.map(|(raw, key)| (slot, tx, ty, key, raw)))
+        let cache_decoded = store.has_decoded_chunk_cache();
+        let mut misses: Vec<(usize, u32, u32, String, Vec<u64>)> = Vec::with_capacity(jobs.len());
+        for (slot, tx, ty) in jobs {
+            let mut chunk_coords = base_chunk_coords.clone();
+            chunk_coords[dims.y_axis] = ty as u64;
+            chunk_coords[dims.x_axis] = tx as u64;
+            if cache_decoded {
+                let rel_key = meta.chunk_key(&chunk_coords);
+                let cache_key = if prefix.is_empty() {
+                    format!("#sharded/{rel_key}")
+                } else {
+                    format!("{prefix}/#sharded/{rel_key}")
+                };
+                if let Some(decoded_bytes) = store.get_decoded_chunk(&cache_key) {
+                    let plane_bytes = extract_2d_plane_nd(
+                        effective_chunk_shape,
+                        dtype,
+                        dims.y_axis,
+                        dims.x_axis,
+                        &local_non_spatial,
+                        &decoded_bytes,
+                    )?;
+                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                    blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+                    continue;
                 }
-            })
-            .buffer_unordered(concurrency)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
+                misses.push((slot, tx, ty, cache_key, chunk_coords));
+            } else {
+                misses.push((slot, tx, ty, String::new(), chunk_coords));
+            }
+        }
+        if !misses.is_empty() {
+            let fetched: Vec<_> = stream::iter(misses)
+                .map(|(slot, tx, ty, cache_key, chunk_coords)| {
+                    let scfg = Arc::clone(scfg);
+                    let index_cache = Arc::clone(&index_cache);
+                    async move {
+                        fetch_sharded_inner_chunk_raw(
+                            store,
+                            prefix,
+                            meta,
+                            &scfg,
+                            &index_cache,
+                            &chunk_coords,
+                        )
+                        .await
+                        .transpose()
+                        .map(|result| result.map(|(raw, key)| (slot, tx, ty, cache_key, key, raw)))
+                    }
+                })
+                .buffer_unordered(concurrency)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
 
-        // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
-        let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-            let decoded_bytes = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
-            let plane_bytes = extract_2d_plane_nd(
-                effective_chunk_shape,
-                dtype,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-                &decoded_bytes,
-            )?;
-            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-            Ok::<_, ZarrError>((slot, band))
-        });
+            // Short-circuit on any fetch error before spending CPU decoding the rest of the window.
+            let fetched: Vec<_> = fetched.into_iter().collect::<Result<Vec<_>, _>>()?;
+            let work = DecodeWork::new(&scfg.inner_codecs, fetched.len(), decoded_chunk_bytes);
+            let results = decode_parallel(fetched, work, |(slot, tx, ty, cache_key, key, raw)| {
+                let decoded_vec = decode_sharded_inner_chunk(meta, scfg, &raw, &key)?;
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_vec,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, cache_key, cached, band))
+            });
 
-        for result in results {
-            let (slot, band) = result?;
-            blocks[slot] = Some(band);
+            for result in results {
+                let (slot, cache_key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&cache_key, decoded_bytes);
+                }
+                blocks[slot] = Some(band);
+            }
         }
     } else {
-        let keys: Vec<String> = jobs
-            .iter()
-            .map(|&(_, tx, ty)| {
-                let mut chunk_coords = base_chunk_coords.clone();
-                chunk_coords[dims.y_axis] = ty as u64;
-                chunk_coords[dims.x_axis] = tx as u64;
-                let rel_key = meta.chunk_key(&chunk_coords);
-                if prefix.is_empty() {
-                    rel_key
-                } else {
-                    format!("{prefix}/{rel_key}")
+        let cache_decoded = store.has_decoded_chunk_cache();
+        let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
+        let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
+        for (slot, tx, ty) in jobs {
+            let mut chunk_coords = base_chunk_coords.clone();
+            chunk_coords[dims.y_axis] = ty as u64;
+            chunk_coords[dims.x_axis] = tx as u64;
+            let rel_key = meta.chunk_key(&chunk_coords);
+            let key = if prefix.is_empty() {
+                rel_key
+            } else {
+                format!("{prefix}/{rel_key}")
+            };
+            if cache_decoded
+                && let Some(decoded_bytes) = store.get_decoded_chunk(&key)
+            {
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_bytes,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                blocks[slot] = Some(decode_plane(plane_bytes.as_ref(), valid_w, valid_h));
+            } else {
+                miss_jobs.push((slot, tx, ty));
+                miss_keys.push(key);
+            }
+        }
+        if !miss_jobs.is_empty() {
+            let payloads = crate::virtual_store::fetch_chunk_payloads(
+                store,
+                &miss_keys,
+                has_fill,
+                concurrency,
+            )
+            .await?;
+            let fetched: Vec<_> = miss_jobs
+                .into_iter()
+                .zip(miss_keys)
+                .zip(payloads)
+                .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
+                .collect();
+            let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
+            let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
+                let decoded_vec = decode_chunk_bytes(meta, &raw, &key)?;
+                let plane_bytes = extract_2d_plane_nd(
+                    effective_chunk_shape,
+                    dtype,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &decoded_vec,
+                )?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
+                let cached = cache_decoded.then(|| Arc::<[u8]>::from(decoded_vec));
+                Ok::<_, ZarrError>((slot, key, cached, band))
+            });
+            for result in results {
+                let (slot, key, cached, band) = result?;
+                if let Some(decoded_bytes) = cached {
+                    store.put_decoded_chunk(&key, decoded_bytes);
                 }
-            })
-            .collect();
-        let payloads =
-            crate::virtual_store::fetch_chunk_payloads(store, &keys, has_fill, concurrency).await?;
-        let fetched: Vec<_> = jobs
-            .into_iter()
-            .zip(keys)
-            .zip(payloads)
-            .filter_map(|(((slot, tx, ty), key), raw)| raw.map(|raw| (slot, tx, ty, key, raw)))
-            .collect();
-        let work = DecodeWork::new(&meta.codecs, fetched.len(), decoded_chunk_bytes);
-        let results = decode_parallel(fetched, work, |(slot, tx, ty, key, raw)| {
-            let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
-            let plane_bytes = extract_2d_plane_nd(
-                effective_chunk_shape,
-                dtype,
-                dims.y_axis,
-                dims.x_axis,
-                &local_non_spatial,
-                &decoded_bytes,
-            )?;
-            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-            let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-            Ok::<_, ZarrError>((slot, band))
-        });
-        for result in results {
-            let (slot, band) = result?;
-            blocks[slot] = Some(band);
+                blocks[slot] = Some(band);
+            }
         }
     }
 
@@ -5229,5 +5292,99 @@ mod tests {
         assert_eq!(exact_frac.sample_i64_checked(0, 0), Some(-9999));
         assert_eq!(exact_frac.sample_i64_checked(1, 0), Some(-7));
         assert_eq!(exact_frac.sample_i64_checked(2, 0), Some(-32768));
+    }
+
+    #[tokio::test]
+    async fn decoded_chunk_cache_reuses_decoded_5d_chunk_across_distinct_slices() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CachingCountingStore {
+            inner: MemoryStore,
+            gets: AtomicUsize,
+            decoded: Mutex<HashMap<String, Arc<[u8]>>>,
+        }
+
+        impl ZarrStore for CachingCountingStore {
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+                self.gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get(key)
+            }
+
+            fn has_decoded_chunk_cache(&self) -> bool {
+                true
+            }
+
+            fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+                self.decoded.lock().unwrap().get(key).cloned()
+            }
+
+            fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+            }
+        }
+
+        // 5D cube: (ensemble=2, time=3, level=2, y=4, x=4) in a single chunk [2, 3, 2, 4, 4]
+        let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 3, 2, 4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3, 2, 4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["ensemble", "time", "level", "y", "x"],
+            "attributes": {},
+        }))
+        .unwrap();
+
+        let mut raw = Vec::with_capacity(2 * 3 * 2 * 4 * 4 * 4);
+        for ens in 0..2u32 {
+            for t in 0..3u32 {
+                for lv in 0..2u32 {
+                    for y in 0..4u32 {
+                        for x in 0..4u32 {
+                            let val = (ens * 1000 + t * 100 + lv * 10 + y * 4 + x) as f32;
+                            raw.extend_from_slice(&val.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut inner = MemoryStore::new();
+        inner.insert("cube5d/c/0/0/0/0/0", raw);
+        let store = CachingCountingStore {
+            inner,
+            gets: AtomicUsize::new(0),
+            decoded: Mutex::new(HashMap::new()),
+        };
+
+        let dims = crate::select::arrange_dims(&meta).unwrap();
+
+        // Read 6 distinct (ensemble, time, level) slices from the SAME 5D chunk.
+        for (ens, t, lv) in [(0, 0, 0), (0, 1, 0), (0, 2, 1), (1, 0, 1), (1, 1, 0), (1, 2, 1)] {
+            let pinned = [(0usize, ens as u64), (1usize, t as u64), (2usize, lv as u64)];
+            let wb = ChunkWindowRequest::new("cube5d", &meta, 0, 0, 4, 4)
+                .with_slices(&dims, &pinned)
+                .read_chunk_window(&store)
+                .await
+                .unwrap();
+            let blk = wb.blocks[0].as_ref().expect("5D slice block present");
+            let expected = (ens * 1000 + t * 100 + lv * 10 + 2 * 4 + 3) as f64;
+            assert_eq!(blk.data.get_f64(2 * 4 + 3), expected);
+        }
+
+        // Underlying store `get()` must have been called ONLY ONCE across all 6 distinct 5D slices!
+        assert_eq!(
+            store.gets.load(Ordering::SeqCst),
+            1,
+            "all 6 distinct 5D slices in the same chunk must share 1 decoded-chunk entry"
+        );
     }
 }

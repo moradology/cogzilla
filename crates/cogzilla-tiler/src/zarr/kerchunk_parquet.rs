@@ -621,6 +621,20 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
 }
 
 impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        self.inner.has_decoded_chunk_cache()
+    }
+
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        let scoped = format!("parqgen/{}/{key}", self.refs_generation());
+        self.inner.get_decoded_chunk(&scoped)
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        let scoped = format!("parqgen/{}/{key}", self.refs_generation());
+        self.inner.put_decoded_chunk(&scoped, bytes);
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         let trimmed = key.trim_start_matches('/');
         Box::pin(async move {

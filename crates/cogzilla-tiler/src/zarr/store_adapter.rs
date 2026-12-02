@@ -905,6 +905,18 @@ impl<S: ZarrByteStore> super::kerchunk_parquet::ParquetKeyValidator for ParquetR
 }
 
 impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        self.0.has_decoded_chunk_cache()
+    }
+
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.0.get_decoded_chunk(key)
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        self.0.put_decoded_chunk(key, bytes);
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.0.get(key)
     }
@@ -1094,6 +1106,51 @@ impl<S: ZarrByteStore> ZarrStore for ParquetRefInnerAdapter<S> {
 }
 
 impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
+    fn has_decoded_chunk_cache(&self) -> bool {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => false,
+            Self::ByteStore { caches, .. } => caches.decoded_chunks.is_enabled(),
+            Self::Virtual(vs) => vs.has_decoded_chunk_cache(),
+        }
+    }
+
+    fn get_decoded_chunk(&self, key: &str) -> Option<Arc<[u8]>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => None,
+            Self::ByteStore {
+                base_uri,
+                caches,
+                cache_scope,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
+                caches.decoded_chunks.get(&cache_key)
+            }
+            Self::Virtual(vs) => vs.get_decoded_chunk(key),
+        }
+    }
+
+    fn put_decoded_chunk(&self, key: &str, bytes: Arc<[u8]>) {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => {}
+            Self::ByteStore {
+                base_uri,
+                caches,
+                cache_scope,
+                ..
+            } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let cache_key = scoped_cache_key(&uri, cache_scope.as_deref());
+                caches.decoded_chunks.put(Arc::from(cache_key), bytes);
+            }
+            Self::Virtual(vs) => vs.put_decoded_chunk(key, bytes),
+        }
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
