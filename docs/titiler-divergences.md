@@ -121,11 +121,11 @@ cogzilla keeps its choice. Against the area mean of the 10 m pixels (the ideal v
 
 ### 1.14 Native Zero-GDAL Zarr v2/v3 Support (`/zarr/*`, PR #359)
 
-`/zarr/*` has left the parked list and now routes directly through the same `BandSource` + `cogzilla-kernel` + `zonal.rs` pipeline as `/cog/*` (zero parallel render pipeline):
+`/zarr/*` has left the parked list and now routes directly through the same `BandSource` + `cogzilla-kernel` + `cogzilla-zonal` pipeline as `/cog/*` (zero parallel render pipeline):
 - **Unified semantic HTTP statuses (#388):** Every `/zarr/*` failure maps through a single status table (`400` for missing/ambiguous variable listing available variables, out-of-range `sel` with available `[min, max]` never silently clamped, irregular/curvilinear grid naming dimension & index, named unmodellable CRS never silently falling back to `EPSG:4326`, or cap exceeded; `403` for upstream 401/403; `404` for missing store or out-of-bounds tile; `501` for unknown codec listing supported codecs; `502`/`504` for corrupt chunks, missing chunks without a fill value, or origin timeouts).
 - **Pre-fetch DoS fan-out & decode caps (#386):** Covering chunk count (`COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`, default `256`) and total decoded window bytes (`COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, default `256 MiB`) are checked from metadata before the first chunk GET.
 - **Mutable-store freshness (#387):** Local stores validate on open via `stat(len, mtime)`, remote stores revalidate via `HEAD` after `COGZILLA_CACHE_TTL_SECS`, and `/zarr/*` ETags fold in the store metadata validator so revalidation after an append returns `200 OK` with fresh bytes instead of a stale `304`.
-- **Exact analytical zonal stats & wide dtypes:** `POST /zarr/statistics` reuses `zonal.rs` (exact coverage & ellipsoidal area weighting), and `Int32`/`UInt32`/`Int64`/`UInt64`/`Float64` stay exact in `BandData::F64`.
+- **Exact analytical zonal stats & wide dtypes:** `POST /zarr/statistics` reuses `cogzilla-zonal` (exact coverage & ellipsoidal area weighting), and `Int32`/`UInt32`/`Int64`/`UInt64`/`Float64` stay exact in `BandData::F64`.
 
 ### 1.15 Additional Correctness & Robustness Improvements Verified by Differential Oracle
 
