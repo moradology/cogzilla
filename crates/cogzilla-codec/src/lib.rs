@@ -46,6 +46,7 @@ pub use cogzilla_raster::slab;
 pub use cogzilla_raster::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use layout::{
     BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
+    sample_type_label,
 };
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
@@ -1819,6 +1820,17 @@ fn decode_tile_rows_exact_impl(
         }
     }
 
+    if !matches!(
+        ifd.compression,
+        Compression::Lerc
+            | Compression::LercDeflate
+            | Compression::LercZstd
+            | Compression::Jpeg
+            | Compression::Webp
+    ) {
+        validate_predictor_for_sample_type(ifd.predictor, ifd.sample_type)?;
+    }
+
     // Fast path: Uncompressed + Predictor::None avoids touching thread-local scratch completely!
     if ifd.compression == Compression::None
         && ifd.predictor == Predictor::None
@@ -2484,6 +2496,22 @@ struct ReconstructBandsParams {
     recon_nodata_f64: Option<f64>,
 }
 
+fn validate_predictor_for_sample_type(
+    pred: Predictor,
+    sample_type: SampleType,
+) -> Result<(), CodecError> {
+    if pred.is_supported_for(sample_type) {
+        Ok(())
+    } else {
+        Err(CodecError::Unsupported(format!(
+            "unsupported TIFF predictor {} ({}) for sample type {}",
+            pred.tiff_code(),
+            pred.name(),
+            sample_type_label(sample_type),
+        )))
+    }
+}
+
 fn reconstruct_bands(
     raw: RawTileBuf<'_>,
     ifd: &BlockLayout,
@@ -2497,6 +2525,7 @@ fn reconstruct_bands(
         recon_nodata,
         recon_nodata_f64,
     } = params;
+    validate_predictor_for_sample_type(pred, ifd.sample_type)?;
     let tile = predictor::ReconstructTileSpec {
         tile_w: ifd.tile_width,
         tile_h,
@@ -2850,6 +2879,12 @@ pub fn decode_mask_tile_rows(
     mask: &MaskBlockLayout,
     actual_rows: u32,
 ) -> Result<Vec<u8>, CodecError> {
+    let mask_sample_type = if mask.bits_per_sample == 1 {
+        SampleType::Uint1
+    } else {
+        SampleType::Uint8
+    };
+    validate_predictor_for_sample_type(mask.predictor, mask_sample_type)?;
     let w = mask.tile_width as usize;
     let h = actual_rows.min(mask.tile_height).max(1) as usize;
     // Enforce MAX_DECODED_TILE_BYTES on the unpacked output pixel count (1 byte/px),
@@ -3982,5 +4017,114 @@ mod tests {
             ),
             Err(CodecError::SizeMismatch { expected: 256, got: 128 })
         ));
+    }
+
+    #[test]
+    fn decode_tile_rejects_unsupported_predictor_for_sample_type() {
+        let make_layout = |sample_type: SampleType, predictor: Predictor| BlockLayout {
+            tile_width: 8,
+            tile_height: 4,
+            samples_per_pixel: 1,
+            sample_type,
+            compression: Compression::None,
+            predictor,
+            planar_config: PlanarConfig::Chunky,
+            byte_order: ByteOrder::Little,
+            photometric: 1,
+            extra_samples: Vec::new(),
+            is_stripped: false,
+            jpeg_tables: None,
+        };
+
+        // Predictor 3 (floating-point) is unsupported on all integer & complex-int sample types.
+        for (st, expected_substr) in [
+            (SampleType::Uint1, "uint1"),
+            (SampleType::Uint4, "uint4"),
+            (SampleType::Uint8, "uint8"),
+            (SampleType::Int8, "int8"),
+            (SampleType::Uint12, "uint12"),
+            (SampleType::Uint16, "uint16"),
+            (SampleType::Int16, "int16"),
+            (SampleType::Uint32, "uint32"),
+            (SampleType::Int32, "int32"),
+            (SampleType::Uint64, "uint64"),
+            (SampleType::Int64, "int64"),
+            (SampleType::CInt16, "cint16"),
+            (SampleType::CInt32, "cint32"),
+        ] {
+            let layout = make_layout(st, Predictor::FloatingPoint);
+            let bytes = vec![0u8; st.row_bytes(8, 1).unwrap() * 4];
+            let err = decode_tile(&bytes, &layout, None).unwrap_err();
+            assert!(
+                matches!(err, CodecError::Unsupported(_)),
+                "expected CodecError::Unsupported for predictor 3 on {st:?}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("predictor 3") && msg.contains(expected_substr),
+                "error message must name both predictor and sample type, got: {msg}"
+            );
+        }
+
+        // Predictor 2 (horizontal differencing) is unsupported on 1-, 4-, and 12-bit packed types.
+        for (st, expected_substr) in [
+            (SampleType::Uint1, "1-bit"),
+            (SampleType::Uint4, "4-bit"),
+            (SampleType::Uint12, "12-bit"),
+        ] {
+            let layout = make_layout(st, Predictor::HorizontalInt);
+            let bytes = vec![0u8; st.row_bytes(8, 1).unwrap() * 4];
+            let err = decode_tile(&bytes, &layout, None).unwrap_err();
+            assert!(
+                matches!(err, CodecError::Unsupported(_)),
+                "expected CodecError::Unsupported for predictor 2 on {st:?}, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("predictor 2") && msg.contains(expected_substr),
+                "error message must name both predictor and bit depth, got: {msg}"
+            );
+        }
+
+        // Mask tiles: 1-bit masks reject predictors 2 & 3; 8-bit masks reject predictor 3.
+        for (bps, pred, pred_str, type_str) in [
+            (1u16, Predictor::HorizontalInt, "predictor 2", "1-bit"),
+            (1u16, Predictor::FloatingPoint, "predictor 3", "1-bit"),
+            (8u16, Predictor::FloatingPoint, "predictor 3", "uint8"),
+        ] {
+            let mask = MaskBlockLayout {
+                tile_width: 8,
+                tile_height: 4,
+                bits_per_sample: bps,
+                compression: Compression::None,
+                predictor: pred,
+            };
+            let bytes = vec![0u8; if bps == 1 { 4 } else { 32 }];
+            let err = decode_mask_tile(&bytes, &mask).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                matches!(err, CodecError::Unsupported(_))
+                    && msg.contains(pred_str)
+                    && msg.contains(type_str),
+                "expected Unsupported naming {pred_str} and {type_str}, got: {msg}"
+            );
+        }
+
+        // Valid combinations continue to decode cleanly.
+        for (st, pred) in [
+            (SampleType::Uint8, Predictor::HorizontalInt),
+            (SampleType::Uint16, Predictor::HorizontalInt),
+            (SampleType::Int32, Predictor::HorizontalInt),
+            (SampleType::Float16, Predictor::FloatingPoint),
+            (SampleType::Float32, Predictor::FloatingPoint),
+            (SampleType::Float64, Predictor::FloatingPoint),
+            (SampleType::CFloat32, Predictor::FloatingPoint),
+            (SampleType::CFloat64, Predictor::FloatingPoint),
+        ] {
+            let layout = make_layout(st, pred);
+            let bytes = vec![0u8; st.row_bytes(8, 1).unwrap() * 4];
+            decode_tile(&bytes, &layout, None)
+                .unwrap_or_else(|e| panic!("expected {pred:?} on {st:?} to succeed, got {e:?}"));
+        }
     }
 }

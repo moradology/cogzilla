@@ -977,6 +977,18 @@ fn try_build_mask_ifd(
     if mask_bps != 1 && mask_bps != 8 {
         return Ok(None);
     }
+    let mask_sample_type = if mask_bps == 1 {
+        SampleType::Uint1
+    } else {
+        SampleType::Uint8
+    };
+    if !raw.predictor.is_supported_for(mask_sample_type) {
+        return Err(TiffError::UnsupportedPredictorForSampleType {
+            predictor: raw.predictor.tiff_code(),
+            predictor_name: raw.predictor.name(),
+            sample_type: cogzilla_codec::sample_type_label(mask_sample_type),
+        });
+    }
 
     if raw.tile_width > 0 && raw.tile_height > 0 {
         if let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) {
@@ -1330,6 +1342,14 @@ fn parse_single_ifd(
         raw.bits_per_sample.as_deref(),
         raw.sample_format.as_deref(),
     )?;
+
+    if !raw.predictor.is_supported_for(sample_type) {
+        return Err(TiffError::UnsupportedPredictorForSampleType {
+            predictor: raw.predictor.tiff_code(),
+            predictor_name: raw.predictor.name(),
+            sample_type: cogzilla_codec::sample_type_label(sample_type),
+        });
+    }
 
     // GDAL exposes <=8-bit 1-band unsigned integer TIFFs with Photometric=MinIsWhite
     // (tag 262 = 0) and no explicit ColorMap as an inverted grayscale palette
@@ -2478,5 +2498,186 @@ mod tests {
         let idx = parse_cog(&tiff_bad_ovrs).unwrap();
         assert_eq!(idx.ifds.len(), 1);
         assert_eq!((idx.full_res().width, idx.full_res().height), (256, 256));
+    }
+
+    fn build_minimal_predictor_tiff(
+        bps: u16,
+        sample_format: u16,
+        predictor: u16,
+        subfile_type: Option<u32>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // patched to IFD offset
+
+        let tile_off = buf.len() as u32;
+        buf.extend_from_slice(&[0u8; 64]);
+
+        let scale_off = buf.len() as u32;
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = buf.len() as u32;
+        for v in [0.0f64, 0.0, 0.0, 0.0, 16.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 16),
+            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 16),
+            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, u32::from(bps)),
+            (TAG_COMPRESSION, TYPE_SHORT, 1, 8), // Deflate
+            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
+            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
+            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
+            (TAG_PREDICTOR, TYPE_SHORT, 1, u32::from(predictor)),
+            (TAG_TILE_WIDTH, TYPE_LONG, 1, 16),
+            (TAG_TILE_LENGTH, TYPE_LONG, 1, 16),
+            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
+            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, 64),
+            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, u32::from(sample_format)),
+            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
+            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
+        ];
+        if let Some(st) = subfile_type {
+            entries.push((TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, st));
+        }
+        entries.sort_by_key(|e| e.0);
+
+        let ifd_off = buf.len() as u32;
+        buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_cog_rejects_unsupported_predictor_for_sample_type() {
+        // Unknown predictor codes fail with UnsupportedPredictor.
+        for bad_pred in [0u16, 4, 99] {
+            let tiff = build_minimal_predictor_tiff(8, 1, bad_pred, None);
+            assert!(
+                matches!(parse_cog(&tiff), Err(TiffError::UnsupportedPredictor(c)) if c == bad_pred),
+                "expected UnsupportedPredictor({bad_pred})"
+            );
+        }
+
+        // Predictor 3 (floating-point) on integer & complex-int sample types is rejected on open.
+        for (bps, fmt, expected_type) in [
+            (1u16, 1u16, "uint1"),
+            (4, 1, "uint4"),
+            (8, 1, "uint8"),
+            (8, 2, "int8"),
+            (12, 1, "uint12"),
+            (16, 1, "uint16"),
+            (16, 2, "int16"),
+            (32, 1, "uint32"),
+            (32, 2, "int32"),
+            (64, 1, "uint64"),
+            (64, 2, "int64"),
+            (32, 5, "cint16"),
+            (64, 5, "cint32"),
+        ] {
+            let tiff = build_minimal_predictor_tiff(bps, fmt, 3, None);
+            let err = parse_cog(&tiff).unwrap_err();
+            match &err {
+                TiffError::UnsupportedPredictorForSampleType {
+                    predictor,
+                    sample_type,
+                    ..
+                } => {
+                    assert_eq!(*predictor, 3);
+                    assert!(
+                        sample_type.contains(expected_type),
+                        "expected {expected_type} in {sample_type}"
+                    );
+                }
+                other => panic!(
+                    "expected UnsupportedPredictorForSampleType for pred=3 bps={bps} fmt={fmt}, got {other:?}"
+                ),
+            }
+            let msg = err.to_string();
+            assert!(
+                msg.contains("predictor 3") && msg.contains(expected_type),
+                "error message must name both predictor and sample type: {msg}"
+            );
+        }
+
+        // Predictor 2 (horizontal differencing) on 1-, 4-, and 12-bit samples is rejected on open.
+        for (bps, expected_bits) in [(1u16, "1-bit"), (4, "4-bit"), (12, "12-bit")] {
+            let tiff = build_minimal_predictor_tiff(bps, 1, 2, None);
+            let err = parse_cog(&tiff).unwrap_err();
+            match &err {
+                TiffError::UnsupportedPredictorForSampleType {
+                    predictor,
+                    sample_type,
+                    ..
+                } => {
+                    assert_eq!(*predictor, 2);
+                    assert!(
+                        sample_type.contains(expected_bits),
+                        "expected {expected_bits} in {sample_type}"
+                    );
+                }
+                other => panic!(
+                    "expected UnsupportedPredictorForSampleType for pred=2 bps={bps}, got {other:?}"
+                ),
+            }
+            let msg = err.to_string();
+            assert!(
+                msg.contains("predictor 2") && msg.contains(expected_bits),
+                "error message must name both predictor and bit depth: {msg}"
+            );
+        }
+
+        // Mask IFDs also validate predictor against 1-bit / 8-bit sample types.
+        for (mask_bps, pred, expected_bits) in [
+            (1u16, 2u16, "1-bit"),
+            (1, 3, "1-bit"),
+            (8, 3, "uint8"),
+        ] {
+            let tiff = build_minimal_predictor_tiff(mask_bps, 1, pred, Some(4));
+            let err = parse_cog(&tiff).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TiffError::UnsupportedPredictorForSampleType { predictor, .. }
+                        if predictor == pred
+                ) && err.to_string().contains(expected_bits),
+                "expected mask IFD pred={pred} bps={mask_bps} rejection, got {err:?}"
+            );
+        }
+
+        // Valid combinations continue to parse cleanly.
+        for (bps, fmt, pred) in [
+            (1u16, 1u16, 1u16),
+            (4, 1, 1),
+            (12, 1, 1),
+            (8, 1, 2),
+            (16, 1, 2),
+            (32, 2, 2),
+            (64, 2, 2),
+            (16, 3, 2),
+            (16, 3, 3),
+            (32, 3, 2),
+            (32, 3, 3),
+            (64, 3, 2),
+            (64, 3, 3),
+            (64, 6, 3),
+            (128, 6, 3),
+        ] {
+            let tiff = build_minimal_predictor_tiff(bps, fmt, pred, None);
+            let idx = parse_cog(&tiff).unwrap_or_else(|e| {
+                panic!("expected valid pred={pred} bps={bps} fmt={fmt} to parse, got {e:?}")
+            });
+            assert_eq!(idx.full_res().predictor.tiff_code(), pred);
+        }
     }
 }

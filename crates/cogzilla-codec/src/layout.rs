@@ -63,6 +63,69 @@ impl Predictor {
             Self::FloatingPoint => 3,
         }
     }
+
+    /// Human-readable name for this TIFF predictor.
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::HorizontalInt => "horizontal differencing",
+            Self::FloatingPoint => "floating-point",
+        }
+    }
+
+    /// Returns `true` if cogzilla's predictor reconstructors support `(self, sample_type)`.
+    ///
+    /// - `Predictor::None` (1) is valid for every sample type.
+    /// - `Predictor::HorizontalInt` (2) is supported for byte-aligned integer, floating-point,
+    ///   and complex sample types (8/16/32/64-bit), and NOT for sub-byte / packed 1-, 4-, or
+    ///   12-bit samples (`Uint1`, `Uint4`, `Uint12`) or `Bool`.
+    /// - `Predictor::FloatingPoint` (3) is supported ONLY for IEEE floating-point sample types
+    ///   (`Float16`, `Float32`, `Float64`, `CFloat32`, `CFloat64`).
+    #[inline]
+    pub const fn is_supported_for(self, sample_type: SampleType) -> bool {
+        match self {
+            Self::None => true,
+            Self::HorizontalInt => !matches!(
+                sample_type,
+                SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 | SampleType::Bool
+            ),
+            Self::FloatingPoint => matches!(
+                sample_type,
+                SampleType::Float16
+                    | SampleType::Float32
+                    | SampleType::Float64
+                    | SampleType::CFloat32
+                    | SampleType::CFloat64
+            ),
+        }
+    }
+}
+
+/// Descriptive TIFF sample type label including exact bit depth for diagnostic error messages.
+#[inline]
+pub const fn sample_type_label(sample_type: SampleType) -> &'static str {
+    match sample_type {
+        SampleType::Bool => "bool (1-bit boolean)",
+        SampleType::Uint1 => "uint1 (1-bit unsigned integer)",
+        SampleType::Uint4 => "uint4 (4-bit unsigned integer)",
+        SampleType::Uint8 => "uint8 (8-bit unsigned integer)",
+        SampleType::Int8 => "int8 (8-bit signed integer)",
+        SampleType::Uint12 => "uint12 (12-bit unsigned integer)",
+        SampleType::Uint16 => "uint16 (16-bit unsigned integer)",
+        SampleType::Int16 => "int16 (16-bit signed integer)",
+        SampleType::Uint32 => "uint32 (32-bit unsigned integer)",
+        SampleType::Int32 => "int32 (32-bit signed integer)",
+        SampleType::Uint64 => "uint64 (64-bit unsigned integer)",
+        SampleType::Int64 => "int64 (64-bit signed integer)",
+        SampleType::Float16 => "float16 (16-bit floating-point)",
+        SampleType::Float32 => "float32 (32-bit floating-point)",
+        SampleType::Float64 => "float64 (64-bit floating-point)",
+        SampleType::CInt16 => "cint16 (complex 16-bit signed integer)",
+        SampleType::CInt32 => "cint32 (complex 32-bit signed integer)",
+        SampleType::CFloat32 => "cfloat32 (complex 32-bit floating-point)",
+        SampleType::CFloat64 => "cfloat64 (complex 64-bit floating-point)",
+    }
 }
 
 /// Sample storage order within a raster block (TIFF Tag 284).

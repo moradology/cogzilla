@@ -13,6 +13,7 @@ pub struct GeoTiffBuilder {
     sample_format: Option<u16>,
     photometric: u16,
     compression: u16,
+    predictor: Option<u16>,
     planar: u16,
     extra_samples: Option<u16>,
     nodata: Option<String>,
@@ -38,6 +39,7 @@ impl GeoTiffBuilder {
             sample_format: None,
             photometric: 1,
             compression: 1,
+            predictor: None,
             planar: 1,
             extra_samples: None,
             nodata: None,
@@ -59,6 +61,7 @@ impl GeoTiffBuilder {
     pub fn sample_format(mut self, sf: u16) -> Self { self.sample_format = Some(sf); self }
     pub fn photometric(mut self, p: u16) -> Self { self.photometric = p; self }
     pub fn compression(mut self, c: u16) -> Self { self.compression = c; self }
+    pub fn predictor(mut self, p: u16) -> Self { self.predictor = Some(p); self }
     pub fn planar(mut self, p: u16) -> Self { self.planar = p; self }
     pub fn extra_samples(mut self, e: u16) -> Self { self.extra_samples = Some(e); self }
     pub fn nodata(mut self, s: impl Into<String>) -> Self { self.nodata = Some(s.into()); self }
@@ -157,6 +160,9 @@ impl GeoTiffBuilder {
         }
         if !self.geokeys.is_empty() {
             tags.push((34735, 3, self.geokeys.len() as u32, u16_vec(&self.geokeys)));
+        }
+        if let Some(p) = self.predictor {
+            tags.push((317, 3, 1, u16_tag(p)));
         }
         if let Some(cm) = self.colormap {
             tags.push((320, 3, cm.len() as u32, u16_vec(&cm)));
