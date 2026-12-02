@@ -29,7 +29,8 @@
 //! | Compute dataset & polygon zonal statistics | [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], [`CogStore`], [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | [`pmtiles`] (requires `pmtiles` feature) |
-//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
+//! | Query supported raster/DEM algorithms & params | [`algorithms`], [`ALGORITHMS`], [`AlgorithmId`] |
+//! | Orthorectify RPC scenes & extract vectors | [`OrthoOptions`], [`vector`], [`contours`], [`ContourExtractSpec`], [`march_isobands`], [`polygonize_grid`] |
 //!
 //! # Feature Flags
 //!
@@ -150,15 +151,16 @@ pub(crate) mod reader;
 pub(crate) mod zonal_native;
 
 // Public domain modules.
+pub mod algorithms;
 pub mod contours;
 #[cfg(feature = "pmtiles")]
 pub mod pmtiles;
+pub mod vector;
 
 // Server-compatibility bridge modules: hidden from public docs and only `pub` when
 // `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
 server_compat_mod!(
     algorithm_math,
-    algorithms,
     analytics,
     array_type,
     auto_rescale,
@@ -182,7 +184,6 @@ server_compat_mod!(
     stac,
     statistics,
     style,
-    vector,
     #[cfg(feature = "zarr")]
     #[allow(rustdoc::private_intra_doc_links)]
     zarr,
