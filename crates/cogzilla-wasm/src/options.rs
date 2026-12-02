@@ -33,7 +33,8 @@ pub struct RenderOptions {
     pub rescale: Option<[f32; 2]>,
     /// Per-channel RGB rescale `[[r_min, r_max], [g_min, g_max], [b_min, b_max]]`.
     pub rescale_rgb: Option<[[f32; 2]; 3]>,
-    /// Resampling filter (`nearest`, `bilinear`, `cubic`, `lanczos`).
+    /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
+    /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
     #[serde(alias = "resample")]
     pub reproject: Option<String>,
     /// 1-based band index for single-band rendering (defaults to 1).
@@ -51,9 +52,12 @@ pub struct RenderOptions {
     pub shadow_radius: Option<u8>,
     pub penumbra_deg: Option<f32>,
     pub curvature_kind: Option<String>,
+    #[serde(alias = "dem_normalize")]
     pub normalize: Option<bool>,
     pub radius: Option<u8>,
+    #[serde(alias = "tpi_radius_m")]
     pub radius_m: Option<f32>,
+    #[serde(alias = "contour_increment")]
     pub interval: Option<f32>,
     pub contour_thickness: Option<u32>,
     pub contour_minz: Option<f32>,
@@ -61,8 +65,11 @@ pub struct RenderOptions {
     /// Elevation `terrarium` / `terrainrgb` write where the DEM has no sample.
     pub nodata_height: Option<f32>,
     /// SAR speckle parameters.
+    #[serde(alias = "speckle_window")]
     pub window: Option<u8>,
+    #[serde(alias = "speckle_looks")]
     pub looks: Option<f32>,
+    #[serde(alias = "speckle_to_db")]
     pub to_db: Option<bool>,
 }
 
@@ -104,7 +111,8 @@ pub struct ZarrRenderOptions {
     pub colormap_name: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
-    /// Resampling filter (`nearest`, `bilinear`, `cubic`, `lanczos`).
+    /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
+    /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
     #[serde(alias = "resample")]
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
@@ -196,6 +204,7 @@ pub fn build_dem_params(opts: &RenderOptions) -> DemParams {
     if let Some(kind) = opts
         .curvature_kind
         .as_deref()
+        .map(str::trim)
         .and_then(|raw| raw.parse::<CurvatureKind>().ok())
     {
         p.curvature_kind = kind;
@@ -762,5 +771,152 @@ mod tests {
         assert!(!is_dem_algorithm_id(AlgorithmId::Lee));
         assert!(!is_dem_algorithm_id(AlgorithmId::Grayscale));
         assert!(!is_dem_algorithm_id(AlgorithmId::NormalizedIndex));
+    }
+
+    #[test]
+    fn supports_canonical_dem_and_speckle_serde_aliases() {
+        let legacy: RenderOptions = serde_json::from_str(
+            r#"{
+                "interval": 25.0,
+                "normalize": true,
+                "radius_m": 150.0,
+                "window": 7,
+                "looks": 4.0,
+                "to_db": true
+            }"#,
+        )
+        .unwrap();
+        let canonical: RenderOptions = serde_json::from_str(
+            r#"{
+                "contour_increment": 25.0,
+                "dem_normalize": true,
+                "tpi_radius_m": 150.0,
+                "speckle_window": 7,
+                "speckle_looks": 4.0,
+                "speckle_to_db": true
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(legacy.interval, Some(25.0));
+        assert_eq!(canonical.interval, Some(25.0));
+        assert_eq!(legacy.normalize, Some(true));
+        assert_eq!(canonical.normalize, Some(true));
+        assert_eq!(legacy.radius_m, Some(150.0));
+        assert_eq!(canonical.radius_m, Some(150.0));
+        assert_eq!(legacy.window, Some(7));
+        assert_eq!(canonical.window, Some(7));
+        assert_eq!(legacy.looks, Some(4.0));
+        assert_eq!(canonical.looks, Some(4.0));
+        assert_eq!(legacy.to_db, Some(true));
+        assert_eq!(canonical.to_db, Some(true));
+
+        let legacy_dem = build_dem_params(&legacy);
+        let canonical_dem = build_dem_params(&canonical);
+        assert_eq!(legacy_dem, canonical_dem);
+        assert_eq!(canonical_dem.contour_increment, 25.0);
+        assert!(canonical_dem.dem_normalize);
+        assert_eq!(canonical_dem.tpi_radius_m, Some(150.0));
+
+        let tiler_opts = to_tiler_options(&canonical).unwrap();
+        assert_eq!(tiler_opts.speckle_window, Some(7));
+        assert_eq!(tiler_opts.speckle_looks, Some(4.0));
+        assert_eq!(tiler_opts.speckle_to_db, Some(true));
+
+        // Providing both the legacy key and its canonical alias is rejected as a duplicate field
+        for dup_json in [
+            r#"{"interval": 10.0, "contour_increment": 20.0}"#,
+            r#"{"reproject": "nearest", "resample": "cubic"}"#,
+            r#"{"colormap_name": "viridis", "colormap": "inferno"}"#,
+            r#"{"normalize": true, "dem_normalize": false}"#,
+            r#"{"radius_m": 100.0, "tpi_radius_m": 200.0}"#,
+            r#"{"window": 3, "speckle_window": 5}"#,
+            r#"{"looks": 1.0, "speckle_looks": 2.0}"#,
+            r#"{"to_db": true, "speckle_to_db": false}"#,
+        ] {
+            let err = serde_json::from_str::<RenderOptions>(dup_json).unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate field"),
+                "expected duplicate field error for {dup_json}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_resample_handles_all_canonical_modes_case_insensitively_and_rejects_invalid() {
+        let cases = [
+            ("nearest", ResampleMode::Nearest),
+            ("NEAR", ResampleMode::Nearest),
+            ("  Nearest ", ResampleMode::Nearest),
+            ("bilinear", ResampleMode::Bilinear),
+            ("LINEAR", ResampleMode::Bilinear),
+            ("cubic", ResampleMode::Cubic),
+            ("CuBiC", ResampleMode::Cubic),
+            ("cubic_spline", ResampleMode::CubicSpline),
+            ("CUBICSPLINE", ResampleMode::CubicSpline),
+            ("lanczos", ResampleMode::Lanczos),
+            ("LANCZOS", ResampleMode::Lanczos),
+            ("average", ResampleMode::Average),
+            ("AVG", ResampleMode::Average),
+            ("mode", ResampleMode::Mode),
+            ("MODE", ResampleMode::Mode),
+            ("gauss", ResampleMode::Gauss),
+            ("GAUSS", ResampleMode::Gauss),
+            ("rms", ResampleMode::Rms),
+            ("RMS", ResampleMode::Rms),
+            ("min", ResampleMode::Min),
+            ("MIN", ResampleMode::Min),
+            ("max", ResampleMode::Max),
+            ("MAX", ResampleMode::Max),
+            ("med", ResampleMode::Med),
+            ("MEDIAN", ResampleMode::Med),
+            ("q1", ResampleMode::Q1),
+            ("Q1", ResampleMode::Q1),
+            ("q3", ResampleMode::Q3),
+            ("Q3", ResampleMode::Q3),
+            ("sum", ResampleMode::Sum),
+            ("SUM", ResampleMode::Sum),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(parse_resample(Some(raw)).unwrap(), expected, "input '{raw}'");
+
+            // End-to-end JSON alias -> build_render_plan
+            let json = format!(r#"{{"resample":"{raw}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            let plan = build_render_plan(&opts, 1, 1).unwrap();
+            assert_eq!(plan.resample, expected, "render plan resample for '{raw}'");
+        }
+
+        // Invalid non-empty values return a descriptive error (never silently falling back to bilinear)
+        for bad in ["biliner", "bicubic", "nearest_neighbor", "unknown_mode"] {
+            let err = parse_resample(Some(bad)).unwrap_err();
+            assert!(
+                err.contains(bad),
+                "expected error mentioning '{bad}', got: {err}"
+            );
+            let json = format!(r#"{{"resample":"{bad}"}}"#);
+            let opts: RenderOptions = serde_json::from_str(&json).unwrap();
+            assert!(
+                build_render_plan(&opts, 1, 1).is_err(),
+                "build_render_plan should reject invalid resample '{bad}'"
+            );
+        }
+    }
+
+    #[test]
+    fn build_dem_params_trims_curvature_kind_consistently_with_validation() {
+        let opts: RenderOptions = serde_json::from_str(
+            r#"{"algorithm":"curvature","curvature_kind":" profile "}"#,
+        )
+        .unwrap();
+        assert_eq!(build_dem_params(&opts).curvature_kind, CurvatureKind::Profile);
+        assert!(build_render_plan(&opts, 1, 1).is_ok());
+
+        let bad: RenderOptions = serde_json::from_str(
+            r#"{"algorithm":"curvature","curvature_kind":"Profile"}"#,
+        )
+        .unwrap();
+        assert!(build_render_plan(&bad, 1, 1).is_err());
     }
 }
