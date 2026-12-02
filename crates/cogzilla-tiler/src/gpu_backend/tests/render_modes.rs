@@ -899,3 +899,285 @@ fn custom_expr_rgb_and_color_formula_match_cpu() {
     }
 }
 
+#[test]
+fn gpu_widened_downsampling_matches_cpu_parity() {
+    let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU widened downsampling parity test (no adapter)");
+        return;
+    };
+
+    let src_w = 256u32;
+    let src_h = 256u32;
+    let mk_band = |phase: f32, amp: f32| -> DecodedBand {
+        let mut slab = cogzilla_codec::AlignedF32Slab::filled((src_w * src_h) as usize, 0.0);
+        let vals = slab.as_mut_slice();
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = (y * src_w + x) as usize;
+                // Include a small NaN nodata patch to exercise weight-loss fallback.
+                if (20..36).contains(&x) && (20..36).contains(&y) {
+                    vals[idx] = f32::NAN;
+                } else {
+                    vals[idx] = 500.0
+                        + amp * (x as f32 * 0.09 + phase).sin()
+                        + (amp * 0.6) * (y as f32 * 0.11 - phase).cos()
+                        + 0.4 * ((x + y) as f32);
+                }
+            }
+        }
+        DecodedBand {
+            width: src_w,
+            height: src_h,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: false,
+                min: 0.0,
+                max: 1000.0,
+            },
+        }
+    };
+
+    let b0 = mk_band(0.0, 200.0);
+    let b1 = mk_band(1.1, 180.0);
+    let b2 = mk_band(2.3, 160.0);
+    let bl0 = [Some(&b0)];
+    let bl1 = [Some(&b1)];
+    let bl2 = [Some(&b2)];
+    let rgb_srcs = [
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl0),
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl1),
+        BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &bl2),
+    ];
+    let s0 = &rgb_srcs[0];
+    let s1 = &rgb_srcs[1];
+    let s2 = &rgb_srcs[2];
+    let expr_prog = ExprProgram::compile("b1 - b2").unwrap();
+
+    let lut = ColormapName::Viridis.lut();
+    let modes = [
+        ResampleMode::Bilinear,
+        ResampleMode::Cubic,
+        ResampleMode::Lanczos,
+    ];
+    let scales = [1.5f32, 2.0, 4.0];
+
+    for &scale in &scales {
+        let dst_n = ((src_w as f32 - 16.0) / scale).floor() as usize;
+        let u_coords: Vec<f32> = (0..dst_n).map(|i| 8.0 + i as f32 * scale).collect();
+        let v_coords: Vec<f32> = (0..dst_n).map(|i| 8.0 + i as f32 * scale).collect();
+        let coords = BboxCoordSource::Separable {
+            u: &u_coords,
+            v: &v_coords,
+        };
+        let eff_scale = cogzilla_kernel::render::gdal_kernel_scale(scale);
+
+        for &mode in &modes {
+            // 1. Single-band Colormap widened parity
+            let cm_style = SingleBandStyle {
+                rescale_min: 0.0,
+                rescale_max: 1000.0,
+                colormap: ColormapName::Viridis,
+                resample: mode,
+                format: OutputFormat::RawRgba,
+            };
+            let cm_rgba = gpu
+                .try_render_bbox_single_band_with_lut(
+                    GpuBackend::cog_slab_key(9100, 0, 0, s0),
+                    coords,
+                    s0,
+                    StyledOutput {
+                        style: &cm_style,
+                        rgb_lut: &lut.rgb,
+                        return_mask: true,
+                    },
+                )
+                .unwrap_or_else(|| {
+                    panic!("expected GPU widened colormap at scale={scale} mode={mode:?}")
+                });
+            assert_eq!(cm_rgba.len(), dst_n * dst_n * 4);
+            let mut cm_max_diff = 0i32;
+            for py in 0..dst_n {
+                for px in 0..dst_n {
+                    let cv = cogzilla_kernel::sample_general_scaled(
+                        s0,
+                        u_coords[px],
+                        v_coords[py],
+                        eff_scale,
+                        eff_scale,
+                        mode,
+                    );
+                    let off = (py * dst_n + px) * 4;
+                    if !cv.is_finite() {
+                        assert_eq!(
+                            cm_rgba[off + 3], 0,
+                            "colormap nodata alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            cm_rgba[off + 3], 255,
+                            "colormap valid alpha mismatch at ({px},{py}) scale={scale} mode={mode:?}"
+                        );
+                        let ci = ((cv - 0.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
+                        for ch in 0..3 {
+                            cm_max_diff = cm_max_diff
+                                .max((lut.rgb[ci][ch] as i32 - cm_rgba[off + ch] as i32).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                cm_max_diff <= 4,
+                "widened colormap parity failed at scale={scale} mode={mode:?}: max_diff={cm_max_diff}"
+            );
+
+            // 2. 3-band RGB widened parity
+            let rgb_style = RgbStyle {
+                rescale_min: [0.0; 3],
+                rescale_max: [1000.0; 3],
+                resample: mode,
+                format: OutputFormat::RawRgba,
+            };
+            let rgb_rgba = gpu
+                .try_render_bbox_rgb(
+                    GpuBackend::multiband_key(9101, 0, &[1, 2, 3], &rgb_srcs),
+                    coords,
+                    &rgb_srcs,
+                    RgbRenderOpts {
+                        style: &rgb_style,
+                        lupton: None,
+                        color_formula: None,
+                    },
+                    true,
+                )
+                .unwrap_or_else(|| {
+                    panic!("expected GPU widened RGB at scale={scale} mode={mode:?}")
+                });
+            assert_eq!(rgb_rgba.len(), dst_n * dst_n * 4);
+            let mut rgb_max_diff = 0i32;
+            for py in 0..dst_n {
+                for px in 0..dst_n {
+                    let off = (py * dst_n + px) * 4;
+                    let c = [
+                        cogzilla_kernel::sample_general_scaled(
+                            s0, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                        ),
+                        cogzilla_kernel::sample_general_scaled(
+                            s1, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                        ),
+                        cogzilla_kernel::sample_general_scaled(
+                            s2, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                        ),
+                    ];
+                    if c.iter().all(|v| !v.is_finite()) {
+                        assert_eq!(rgb_rgba[off + 3], 0);
+                    } else {
+                        assert_eq!(rgb_rgba[off + 3], 255);
+                        for ch in 0..3 {
+                            let expected = if c[ch].is_finite() {
+                                (c[ch] * (255.0 / 1000.0)).clamp(0.0, 255.0) as i32
+                            } else {
+                                0
+                            };
+                            rgb_max_diff =
+                                rgb_max_diff.max((expected - rgb_rgba[off + ch] as i32).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                rgb_max_diff <= 2,
+                "widened RGB parity failed at scale={scale} mode={mode:?}: max_diff={rgb_max_diff}"
+            );
+
+            // 3. Multi-band Expr widened parity (`b1 - b2`)
+            let expr_style = SingleBandStyle {
+                rescale_min: -500.0,
+                rescale_max: 500.0,
+                colormap: ColormapName::Viridis,
+                resample: mode,
+                format: OutputFormat::RawRgba,
+            };
+            let expr_rgba = gpu
+                .try_render_bbox_expr_with_lut(
+                    coords,
+                    ExprBands {
+                        cache_key: GpuBackend::multiband_key(
+                            9102,
+                            0,
+                            &[1, 2],
+                            &rgb_srcs[..2],
+                        ),
+                        srcs: &rgb_srcs[..2],
+                        prog: &expr_prog,
+                    },
+                    StyledOutput {
+                        style: &expr_style,
+                        rgb_lut: &lut.rgb,
+                        return_mask: true,
+                    },
+                )
+                .unwrap_or_else(|| {
+                    panic!("expected GPU widened Expr at scale={scale} mode={mode:?}")
+                });
+            assert_eq!(expr_rgba.len(), dst_n * dst_n * 4);
+            let mut expr_max_diff = 0i32;
+            for py in 0..dst_n {
+                for px in 0..dst_n {
+                    let v0 = cogzilla_kernel::sample_general_scaled(
+                        s0, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                    );
+                    let v1 = cogzilla_kernel::sample_general_scaled(
+                        s1, u_coords[px], v_coords[py], eff_scale, eff_scale, mode,
+                    );
+                    let cv = v0 - v1;
+                    let off = (py * dst_n + px) * 4;
+                    if !cv.is_finite() {
+                        assert_eq!(expr_rgba[off + 3], 0);
+                    } else {
+                        assert_eq!(expr_rgba[off + 3], 255);
+                        let ci = ((cv + 500.0) * (255.0 / 1000.0)).clamp(0.0, 255.0) as usize;
+                        for ch in 0..3 {
+                            expr_max_diff = expr_max_diff
+                                .max((lut.rgb[ci][ch] as i32 - expr_rgba[off + ch] as i32).abs());
+                        }
+                    }
+                }
+            }
+            assert!(
+                expr_max_diff <= 4,
+                "widened Expr parity failed at scale={scale} mode={mode:?}: max_diff={expr_max_diff}"
+            );
+        }
+    }
+
+    // Verify scales > MAX_GPU_WIDEN_SCALE (4.0) return None for CPU fallback.
+    let u_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
+    let v_over: Vec<f32> = (0..32).map(|i| 8.0 + i as f32 * 5.0).collect();
+    let over_style = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 1000.0,
+        colormap: ColormapName::Viridis,
+        resample: ResampleMode::Lanczos,
+        format: OutputFormat::RawRgba,
+    };
+    assert!(
+        gpu.try_render_bbox_single_band_with_lut(
+            GpuBackend::cog_slab_key(9103, 0, 0, s0),
+            BboxCoordSource::Separable {
+                u: &u_over,
+                v: &v_over,
+            },
+            s0,
+            StyledOutput {
+                style: &over_style,
+                rgb_lut: &lut.rgb,
+                return_mask: true,
+            },
+        )
+        .is_none(),
+        "scale > 4.0 must return None to fall back to CPU"
+    );
+}
+
+

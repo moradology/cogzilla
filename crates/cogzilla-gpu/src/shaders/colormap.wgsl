@@ -11,8 +11,9 @@ struct ColormapParams {
     inv_range_254: f32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 control grid), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
-    _pad1: u32,
-    _pad2: u32,
+    /// GDAL widened kernel scales (>= 1.0); values <= 1.0 take the fixed-tap fast path.
+    scale_x: f32,
+    scale_y: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: ColormapParams;
@@ -27,6 +28,9 @@ struct ColormapParams {
 @group(0) @binding(5) var<storage, read_write> dst_words: array<u32>;
 
 fn sample_mode(u: f32, v: f32) -> f32 {
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        return sample_widened_1band(params.mode, u, v, params.scale_x, params.scale_y);
+    }
     return sample_mode_1band(params.mode, u, v);
 }
 

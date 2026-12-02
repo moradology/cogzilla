@@ -177,6 +177,29 @@ fn map_resample(mode: ResampleMode) -> Option<GpuColormapMode> {
     }
 }
 
+/// Maximum post-overview GDAL kernel scale eligible for widened GPU shading (up to 24 taps per
+/// axis for Lanczos3, fitting in the shader's precomputed 32-tap 1D horizontal weight buffer).
+/// Larger shrink ratios stay on the CPU path.
+const MAX_GPU_WIDEN_SCALE: f32 = 4.0;
+
+/// [`map_resample`] for pipelines whose WGSL shaders implement GDAL widened convolution
+/// (`Colormap`, `Rgb`, `Expr`). Removes the GPU-to-CPU cliff for downsampling `1.05 < scale <= 4.0`.
+fn map_resample_on_widened(
+    mode: ResampleMode,
+    coords: &BboxCoordSource<'_>,
+) -> Option<GpuColormapMode> {
+    let gpu_mode = map_resample(mode)?;
+    if mode != ResampleMode::Nearest {
+        let (sx, sy) = coords.scale();
+        let eff = cogzilla_kernel::render::gdal_kernel_scale(sx)
+            .max(cogzilla_kernel::render::gdal_kernel_scale(sy));
+        if eff > MAX_GPU_WIDEN_SCALE {
+            return None;
+        }
+    }
+    Some(gpu_mode)
+}
+
 /// [`map_resample`] for a render over `coords`, `None` (render on the CPU) when the request
 /// shrinks the source: the CPU widens convolution kernels there like GDAL, the shaders keep the
 /// fixed taps.

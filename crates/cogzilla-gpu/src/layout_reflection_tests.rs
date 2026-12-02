@@ -276,7 +276,7 @@ macro_rules! private_layout_tests {
         $crate::layout_reflection_tests::layout_tests! {
             layout_colormap_params: ColormapParams {
                 src_w, src_h, src_stride, dst_w, dst_h, mode, rescale_min, inv_range_255,
-                inv_range_254, coord_mode, _pad1, _pad2,
+                inv_range_254, coord_mode, scale_x, scale_y,
             } => COLORMAP_WGSL(0, 0);
             layout_terrain_params: TerrainParams {
                 src_w, src_h, src_stride, dst_w, dst_h, resample_mode, alg_mode, coord_mode,
@@ -288,6 +288,7 @@ macro_rules! private_layout_tests {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, num_instrs,
                 resample_mode, formula_flags, coord_mode, _pad1, rescale_min, inv_range_255,
                 inv_range_254, saturation, rgb_min, rgb_inv_255, rgb_nodata_fill,
+                scale_x, scale_y, _pad2, _pad3,
             } => EXPR_WGSL(0, 0);
             layout_speckle_params: SpeckleParams {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, resample_mode,

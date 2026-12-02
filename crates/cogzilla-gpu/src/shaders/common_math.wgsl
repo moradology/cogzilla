@@ -37,3 +37,33 @@ fn lanczos3_weight(x: f32) -> f32 {
     let px3 = px * (1.0 / 3.0);
     return (sin(px) / px) * (sin(px3) / px3);
 }
+
+/// GDAL widened convolution kernel radius (0 = Bilinear, 1 = Cubic, 2 = Lanczos3).
+fn conv_kernel_radius(mode: u32) -> f32 {
+    if (mode == 0u) {
+        return 1.0;
+    } else if (mode == 1u) {
+        return 2.0;
+    } else if (mode == 2u) {
+        return 3.0;
+    }
+    return 0.0;
+}
+
+/// GDAL widened convolution kernel weight at normalized distance `x` (0 = Bilinear, 1 = Cubic, 2 = Lanczos3).
+fn conv_kernel_weight(mode: u32, x: f32) -> f32 {
+    let ax = abs(x);
+    if (mode == 0u) {
+        return max(1.0 - ax, 0.0);
+    } else if (mode == 1u) {
+        if (ax < 1.0) {
+            return (1.5 * ax - 2.5) * ax * ax + 1.0;
+        } else if (ax < 2.0) {
+            return ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0;
+        }
+        return 0.0;
+    } else if (mode == 2u) {
+        return lanczos3_weight(ax);
+    }
+    return 0.0;
+}

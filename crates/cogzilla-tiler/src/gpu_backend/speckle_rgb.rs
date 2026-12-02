@@ -293,7 +293,7 @@ impl GpuBackend {
         opts: RgbRenderOpts<'_>,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
-        let gpu_mode = map_resample_on(opts.style.resample, &coords)?;
+        let gpu_mode = map_resample_on_widened(opts.style.resample, &coords)?;
         let gpu_formula = Self::translate_color_formula(opts.color_formula)?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || !is_rgba_format(opts.style.format) {

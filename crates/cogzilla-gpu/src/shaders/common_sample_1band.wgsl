@@ -136,3 +136,91 @@ fn sample_mode_1band(mode: u32, u: f32, v: f32) -> f32 {
         return sample_lanczos3(u, v);
     }
 }
+
+/// Evaluate widened GDAL convolution on a single band for `mode` (0=Bilinear, 1=Cubic, 2=Lanczos3)
+/// at `(u, v)` with per-axis scales `(sx, sy) >= 1.0` (clamped to `<= 4.0` so Lanczos3 has at most
+/// 24 taps). Precomputes 1D horizontal weights once per pixel into `wx_buf` (avoiding O(W*H) trig
+/// recomputation in the inner loop) and falls back to widened bilinear when a negative-lobe kernel
+/// loses >50% weight.
+fn sample_widened_1band_pass(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec2<f32> {
+    let sx_c = min(sx, 4.0);
+    let sy_c = min(sy, 4.0);
+    let r = conv_kernel_radius(mode);
+    let rx = r * sx_c;
+    let ry = r * sy_c;
+    let inv_sx = 1.0 / sx_c;
+    let inv_sy = 1.0 / sy_c;
+    let x0 = i32(floor(u - rx)) + 1;
+    let x1 = i32(ceil(u + rx)) - 1;
+    let y0 = i32(floor(v - ry)) + 1;
+    let y1 = i32(ceil(v + ry)) - 1;
+    let w_lim = i32(params.src_w);
+    let h_lim = i32(params.src_h);
+
+    var wx_buf: array<f32, 32>;
+    let x_lo = max(x0, 0);
+    let x_hi = min(x1, min(w_lim - 1, x_lo + 31));
+    var wxs = 0.0;
+    var in_wx = 0.0;
+    for (var x: i32 = x0; x <= x1; x = x + 1) {
+        let wx = conv_kernel_weight(mode, (f32(x) - u) * inv_sx);
+        wxs += wx;
+        if (x >= x_lo && x <= x_hi) {
+            in_wx += wx;
+            wx_buf[u32(x - x_lo)] = wx;
+        }
+    }
+
+    var wys = 0.0;
+    var in_wy = 0.0;
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var y: i32 = y0; y <= y1; y = y + 1) {
+        let wy = conv_kernel_weight(mode, (f32(y) - v) * inv_sy);
+        wys += wy;
+        if (y < 0 || y >= h_lim) {
+            continue;
+        }
+        in_wy += wy;
+        let row_off = u32(y) * params.src_stride;
+        var rs = 0.0;
+        var rw = 0.0;
+        for (var x: i32 = x_lo; x <= x_hi; x = x + 1) {
+            let s = src_slab[row_off + u32(x)];
+            if (!is_nan_f32(s)) {
+                let wx = wx_buf[u32(x - x_lo)];
+                rs += s * wx;
+                rw += wx;
+            }
+        }
+        sum += rs * wy;
+        wsum += rw * wy;
+    }
+
+    let wtot = wxs * wys;
+    let in_wtot = in_wx * in_wy;
+    if (mode == 0u) {
+        if (wsum >= 0.5 * in_wtot && wsum > 1e-6) {
+            return vec2<f32>(sum / wsum, 1.0);
+        }
+        return vec2<f32>(nan_f32(), 1.0);
+    }
+    if (wsum >= 0.5 * wtot && wsum > 1e-6) {
+        return vec2<f32>(sum / wsum, 1.0);
+    }
+    return vec2<f32>(nan_f32(), 0.0);
+}
+
+fn sample_widened_1band(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> f32 {
+    if (!in_sample_extent(u, v)) {
+        return nan_f32();
+    }
+    if (mode == 3u) {
+        return sample_nearest(u, v);
+    }
+    let res = sample_widened_1band_pass(mode, u, v, sx, sy);
+    if (res.y > 0.5) {
+        return res.x;
+    }
+    return sample_widened_1band_pass(0u, u, v, sx, sy).x;
+}
