@@ -1534,6 +1534,16 @@ fn eval_ops_rect(
 }
 
 #[inline(always)]
+fn row_source_band<'a, const N: usize>(src: &'a RowSource<'_, N>, slot: u8) -> Option<&'a [f32]> {
+    match src {
+        RowSource::Array(band_rows) => band_rows.get(slot as usize).map(|r| r.as_slice()),
+        RowSource::Slices { bands, x_off, .. } => bands
+            .get(slot as usize)
+            .and_then(|r| r.get(*x_off..*x_off + N)),
+    }
+}
+
+#[inline(always)]
 fn eval_ops_row_with_slice<const N: usize>(
     ops: &[Op],
     src: RowSource<'_, N>,
@@ -1541,8 +1551,198 @@ fn eval_ops_row_with_slice<const N: usize>(
     out: &mut [f32; N],
 ) {
     let mut sp = 0usize;
+    let mut pc = 0usize;
+    let len = ops.len();
 
-    for &op in ops {
+    while pc < len {
+        let op = ops[pc];
+        // Peephole 1: LoadBand(s1), LoadBand(s2), {Add|Sub|Mul|Div} -> single pass, zero copies
+        if let Op::LoadBand(s1) = op
+            && pc + 2 < len
+            && let Op::LoadBand(s2) = ops[pc + 1]
+            && matches!(ops[pc + 2], Op::Add | Op::Sub | Op::Mul | Op::Div)
+            && let (Some(r1), Some(r2)) = (row_source_band(&src, s1), row_source_band(&src, s2))
+        {
+            let dst = &mut stack[sp];
+            match ops[pc + 2] {
+                Op::Add => {
+                    for i in 0..N {
+                        dst[i] = r1[i] + r2[i];
+                    }
+                }
+                Op::Sub => {
+                    for i in 0..N {
+                        dst[i] = r1[i] - r2[i];
+                    }
+                }
+                Op::Mul => {
+                    for i in 0..N {
+                        dst[i] = r1[i] * r2[i];
+                    }
+                }
+                Op::Div => {
+                    for i in 0..N {
+                        let d = r2[i];
+                        dst[i] = if d.abs() < 1e-12 { f32::NAN } else { r1[i] / d };
+                    }
+                }
+                _ => unreachable!(),
+            }
+            sp += 1;
+            pc += 3;
+            continue;
+        }
+        // Peephole 2: LoadBand(s), {Add|Sub|Mul|Div} -> operate directly on stack[sp-1], zero copy
+        if let Op::LoadBand(s) = op
+            && pc + 1 < len
+            && sp > 0
+            && matches!(ops[pc + 1], Op::Add | Op::Sub | Op::Mul | Op::Div)
+            && let Some(rhs) = row_source_band(&src, s)
+        {
+            let lhs = &mut stack[sp - 1];
+            match ops[pc + 1] {
+                Op::Add => {
+                    for i in 0..N {
+                        lhs[i] += rhs[i];
+                    }
+                }
+                Op::Sub => {
+                    for i in 0..N {
+                        lhs[i] -= rhs[i];
+                    }
+                }
+                Op::Mul => {
+                    for i in 0..N {
+                        lhs[i] *= rhs[i];
+                    }
+                }
+                Op::Div => {
+                    for i in 0..N {
+                        let d = rhs[i];
+                        lhs[i] = if d.abs() < 1e-12 { f32::NAN } else { lhs[i] / d };
+                    }
+                }
+                _ => unreachable!(),
+            }
+            pc += 2;
+            continue;
+        }
+        // Peephole 3: PushConst(c), {Add|Sub|Mul|Div|Lt|Le|Gt|Ge|Eq|Ne} -> scalar op, zero fill
+        if let Op::PushConst(c) = op
+            && pc + 1 < len
+            && sp > 0
+            && matches!(
+                ops[pc + 1],
+                Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Div
+                    | Op::Lt
+                    | Op::Le
+                    | Op::Gt
+                    | Op::Ge
+                    | Op::Eq
+                    | Op::Ne
+            )
+        {
+            let lhs = &mut stack[sp - 1];
+            match ops[pc + 1] {
+                Op::Add => {
+                    for v in lhs.iter_mut() {
+                        *v += c;
+                    }
+                }
+                Op::Sub => {
+                    for v in lhs.iter_mut() {
+                        *v -= c;
+                    }
+                }
+                Op::Mul => {
+                    for v in lhs.iter_mut() {
+                        *v *= c;
+                    }
+                }
+                Op::Div => {
+                    if c.abs() < 1e-12 {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            *v /= c;
+                        }
+                    }
+                }
+                Op::Lt => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a < c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                Op::Le => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a <= c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                Op::Gt => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a > c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                Op::Ge => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a >= c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                Op::Eq => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a == c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                Op::Ne => {
+                    if c.is_nan() {
+                        lhs.fill(f32::NAN);
+                    } else {
+                        for v in lhs.iter_mut() {
+                            let a = *v;
+                            let r = if a != c { 1.0f32 } else { 0.0f32 };
+                            *v = if a.is_nan() { f32::NAN } else { r };
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            pc += 2;
+            continue;
+        }
+        pc += 1;
         match op {
             Op::PushConst(c) => {
                 stack[sp].fill(c);
@@ -1948,7 +2148,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                     sp -= 2;
                 }
-                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
+                Op::Lt => {
                     sp -= 1;
                     let (lo, hi) = stack.split_at_mut(sp);
                     let lhs = &mut lo[sp - 1];
@@ -1956,20 +2156,68 @@ fn eval_ops_row_with_slice<const N: usize>(
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            let ok = match op {
-                                Op::Lt => a < b,
-                                Op::Le => a <= b,
-                                Op::Gt => a > b,
-                                Op::Ge => a >= b,
-                                Op::Eq => a == b,
-                                Op::Ne => a != b,
-                                _ => unreachable!(),
-                            };
-                            if ok { 1.0 } else { 0.0 }
-                        };
+                        let r = if a < b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
+                    }
+                }
+                Op::Le => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        let a = lhs[i];
+                        let b = rhs[i];
+                        let r = if a <= b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
+                    }
+                }
+                Op::Gt => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        let a = lhs[i];
+                        let b = rhs[i];
+                        let r = if a > b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
+                    }
+                }
+                Op::Ge => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        let a = lhs[i];
+                        let b = rhs[i];
+                        let r = if a >= b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
+                    }
+                }
+                Op::Eq => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        let a = lhs[i];
+                        let b = rhs[i];
+                        let r = if a == b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
+                    }
+                }
+                Op::Ne => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        let a = lhs[i];
+                        let b = rhs[i];
+                        let r = if a != b { 1.0f32 } else { 0.0f32 };
+                        lhs[i] = if a.is_nan() | b.is_nan() { f32::NAN } else { r };
                     }
                 }
                 Op::Where => {
@@ -1979,13 +2227,8 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let b_v = &hi_part[1];
                     for i in 0..N {
                         let c = cond[i];
-                        cond[i] = if c.is_nan() {
-                            f32::NAN
-                        } else if c != 0.0 {
-                            a_v[i]
-                        } else {
-                            b_v[i]
-                        };
+                        let v = if c != 0.0 { a_v[i] } else { b_v[i] };
+                        cond[i] = if c.is_nan() { f32::NAN } else { v };
                     }
                     sp -= 2;
                 }
