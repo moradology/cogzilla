@@ -1,0 +1,398 @@
+/**
+ * Shared fetch deduplication, ref-counted AbortController cancellation, and byte-bounded
+ * compressed-range reuse cache for multi-worker WASM tile rendering (`#1385`, `#1393`).
+ *
+ * Key properties:
+ * - Multiple concurrent tiles/workers requesting the same `(url, range)` share one origin
+ *   `fetch()` and one `AbortController`.
+ * - Canceling an obsolete tile removes only that consumer; the underlying `fetch()` is
+ *   aborted ONLY when its final consumer cancels.
+ * - Queued requests (when `queueDelayMs > 0`) that cancel before dispatch are pruned
+ *   without ever hitting the origin.
+ * - Completed `206` range spans (including coalesced multi-block spans) are stored in a
+ *   byte-bounded LRU cache; subsequent sub-range requests covered by a cached span are
+ *   sliced directly from memory with 0 origin GETs.
+ */
+
+export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
+
+function makeAbortError() {
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Parse an explicit HTTP `Range: bytes=start-end` header into `{ start, end }` (inclusive).
+ * Returns `null` for suffix ranges (`bytes=-N`) or non-range requests.
+ */
+export function parseExplicitRange(rangeHeader) {
+  if (!rangeHeader) return null;
+  const m = /^bytes=(\d+)-(\d+)$/i.exec(String(rangeHeader).trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) return null;
+  return { start, end };
+}
+
+/**
+ * Parse `Content-Range: bytes start-end/total` into `{ start, end, total }`.
+ */
+export function parseContentRange(header) {
+  if (!header) return null;
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(header).trim());
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  const total = m[3] === '*' ? null : Number(m[3]);
+  return { start, end, total };
+}
+
+function getValidator(headers) {
+  if (!headers) return null;
+  const etag = headers.get('etag');
+  if (etag) return `etag:${etag.trim()}`;
+  const lm = headers.get('last-modified');
+  if (lm) return `lm:${lm.trim()}`;
+  return null;
+}
+
+function isNoStore(headers) {
+  const cc = headers?.get('cache-control');
+  return typeof cc === 'string' && /\bno-store\b/i.test(cc);
+}
+
+/**
+ * Shared fetch + ref-counted cancellation + byte-bounded compressed-span LRU cache.
+ */
+export class SharedFetchPool {
+  constructor({
+    baseFetch = globalThis.fetch.bind(globalThis),
+    maxCacheBytes = DEFAULT_MAX_CACHE_BYTES,
+    queueDelayMs = 0,
+  } = {}) {
+    this.baseFetch = baseFetch;
+    this.maxCacheBytes = maxCacheBytes;
+    this.queueDelayMs = queueDelayMs;
+
+    // LRU map: cacheKey -> { url, start, end, total, bytes, etag, lastModified, validator, status, contentType }
+    this._cache = new Map();
+    // Per-URL list of cached range keys for sub-range covering lookups
+    this._urlSpans = new Map();
+    this._urlVersion = new Map();
+    this._usedBytes = 0;
+
+    // Active in-flight shared fetches: flightKey -> { consumers, controller }
+    this._inFlight = new Map();
+
+    this._stats = {
+      cacheHitsExact: 0,
+      cacheHitsSubrange: 0,
+      inFlightDedupHits: 0,
+      originDispatches: 0,
+      prunedBeforeDispatch: 0,
+      abortedOriginFetches: 0,
+      sharedFetchesPreserved: 0,
+      evictions: 0,
+      versionInvalidations: 0,
+      bytesServedFromCache: 0,
+      bytesSavedByDedup: 0,
+    };
+  }
+
+  _touch(key, entry) {
+    this._cache.delete(key);
+    this._cache.set(key, entry);
+  }
+
+  _evictToFit(incomingBytes) {
+    if (incomingBytes > this.maxCacheBytes) return false;
+    while (this._usedBytes + incomingBytes > this.maxCacheBytes && this._cache.size > 0) {
+      const oldestKey = this._cache.keys().next().value;
+      const oldest = this._cache.get(oldestKey);
+      this._cache.delete(oldestKey);
+      this._usedBytes -= oldest.bytes.byteLength;
+      const set = this._urlSpans.get(oldest.url);
+      if (set) {
+        set.delete(oldestKey);
+        if (set.size === 0) this._urlSpans.delete(oldest.url);
+      }
+      this._stats.evictions += 1;
+    }
+    return true;
+  }
+
+  _invalidateUrl(url) {
+    const keys = this._urlSpans.get(url);
+    if (!keys) return;
+    for (const k of keys) {
+      const entry = this._cache.get(k);
+      if (entry) {
+        this._usedBytes -= entry.bytes.byteLength;
+        this._cache.delete(k);
+        this._stats.versionInvalidations += 1;
+      }
+    }
+    this._urlSpans.delete(url);
+  }
+
+  _lookupCache(url, rangeHeader, explicitRange) {
+    const exactKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    const exact = this._cache.get(exactKey);
+    if (exact) {
+      this._touch(exactKey, exact);
+      this._stats.cacheHitsExact += 1;
+      this._stats.bytesServedFromCache += exact.bytes.byteLength;
+      return {
+        bytes: exact.bytes,
+        status: exact.status,
+        start: exact.start,
+        end: exact.end,
+        total: exact.total,
+        etag: exact.etag,
+        lastModified: exact.lastModified,
+        contentType: exact.contentType,
+      };
+    }
+
+    // Sub-range covering lookup: reuse bytes already downloaded inside a wider coalesced span
+    if (explicitRange) {
+      const spanKeys = this._urlSpans.get(url);
+      if (spanKeys) {
+        for (const k of spanKeys) {
+          const entry = this._cache.get(k);
+          if (
+            entry &&
+            entry.start !== null &&
+            entry.end !== null &&
+            explicitRange.start >= entry.start &&
+            explicitRange.end <= entry.end
+          ) {
+            this._touch(k, entry);
+            const relStart = explicitRange.start - entry.start;
+            const relEnd = explicitRange.end - entry.start + 1;
+            const slice = entry.bytes.subarray(relStart, relEnd);
+            this._stats.cacheHitsSubrange += 1;
+            this._stats.bytesServedFromCache += slice.byteLength;
+            return {
+              bytes: slice,
+              status: 206,
+              start: explicitRange.start,
+              end: explicitRange.end,
+              total: entry.total,
+              etag: entry.etag,
+              lastModified: entry.lastModified,
+              contentType: entry.contentType,
+            };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  _storeCache(url, rangeHeader, payload) {
+    if (this.maxCacheBytes <= 0 || payload.bytes.byteLength === 0) return;
+    if (payload.validator) {
+      const prevVer = this._urlVersion.get(url);
+      if (prevVer && prevVer !== payload.validator) {
+        this._invalidateUrl(url);
+      }
+      this._urlVersion.set(url, payload.validator);
+    }
+    const key = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    const prev = this._cache.get(key);
+    if (prev) {
+      this._usedBytes -= prev.bytes.byteLength;
+      this._cache.delete(key);
+    }
+    if (!this._evictToFit(payload.bytes.byteLength)) return;
+
+    this._cache.set(key, payload);
+    this._usedBytes += payload.bytes.byteLength;
+    let set = this._urlSpans.get(url);
+    if (!set) {
+      set = new Set();
+      this._urlSpans.set(url, set);
+    }
+    set.add(key);
+  }
+
+  _buildResponse(rec) {
+    const headers = new Headers();
+    if (rec.start !== null && rec.end !== null) {
+      headers.set('content-range', `bytes ${rec.start}-${rec.end}/${rec.total ?? '*'}`);
+    }
+    if (rec.etag) headers.set('etag', rec.etag);
+    if (rec.lastModified) headers.set('last-modified', rec.lastModified);
+    if (rec.contentType) headers.set('content-type', rec.contentType);
+    headers.set('content-length', String(rec.bytes.byteLength));
+    // Copy slice into an independent Uint8Array view so callers cannot alias cache storage
+    return new Response(new Uint8Array(rec.bytes), {
+      status: rec.status,
+      headers,
+    });
+  }
+
+  /**
+   * Drop-in `fetch(input, init)` with shared in-flight dedup, ref-counted AbortSignal
+   * cancellation, and byte-bounded compressed-range reuse.
+   */
+  async fetch(input, init = {}) {
+    const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+    const url = isRequest ? input.url : String(input);
+    const method = (init.method || (isRequest ? input.method : 'GET') || 'GET').toUpperCase();
+    const signal = init.signal || (isRequest ? input.signal : undefined);
+
+    if (signal?.aborted) {
+      this._stats.prunedBeforeDispatch += 1;
+      throw makeAbortError();
+    }
+
+    if (method !== 'GET' || !/^https?:\/\//i.test(url)) {
+      return this.baseFetch(input, init);
+    }
+
+    const reqHeaders = new Headers(init.headers ?? (isRequest ? input.headers : undefined));
+    const rangeHeader = reqHeaders.get('range');
+    const explicitRange = parseExplicitRange(rangeHeader);
+
+    // 1. Check compressed-range cache (exact or covered sub-range)
+    const cached = this._lookupCache(url, rangeHeader, explicitRange);
+    if (cached) {
+      return this._buildResponse(cached);
+    }
+
+    // 2. Optional pre-dispatch batching queue: if caller aborts during queueDelayMs,
+    //    prune before ever touching the network!
+    if (this.queueDelayMs > 0) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, this.queueDelayMs);
+        const onAbort = () => {
+          clearTimeout(timer);
+          this._stats.prunedBeforeDispatch += 1;
+          reject(makeAbortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      // Re-check cache after queue delay in case an earlier flight populated it
+      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange);
+      if (cachedAfter) return this._buildResponse(cachedAfter);
+    }
+
+    // 3. Join an existing shared in-flight fetch or start a new one
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}`;
+    let flight = this._inFlight.get(flightKey);
+    let isFollower = false;
+
+    if (!flight) {
+      const controller = new AbortController();
+      const consumers = new Set();
+      this._stats.originDispatches += 1;
+
+      const forwardHeaders = new Headers(reqHeaders);
+      const promise = (async () => {
+        try {
+          const resp = await this.baseFetch(url, {
+            method: 'GET',
+            headers: forwardHeaders,
+            signal: controller.signal,
+          });
+          const buf = new Uint8Array(await resp.arrayBuffer());
+          const cr = parseContentRange(resp.headers.get('content-range'));
+          const record = {
+            url,
+            start: cr ? cr.start : explicitRange ? explicitRange.start : 0,
+            end: cr
+              ? cr.end
+              : explicitRange
+                ? explicitRange.end
+                : buf.byteLength > 0
+                  ? buf.byteLength - 1
+                  : 0,
+            total: cr ? cr.total : resp.status === 200 ? buf.byteLength : null,
+            bytes: buf,
+            status: resp.status,
+            etag: resp.headers.get('etag'),
+            lastModified: resp.headers.get('last-modified'),
+            validator: getValidator(resp.headers),
+            contentType: resp.headers.get('content-type'),
+          };
+          if ((resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
+            this._storeCache(url, rangeHeader, record);
+          }
+          return record;
+        } finally {
+          this._inFlight.delete(flightKey);
+        }
+      })();
+
+      flight = { consumers, controller, promise };
+      this._inFlight.set(flightKey, flight);
+    } else {
+      isFollower = true;
+      this._stats.inFlightDedupHits += 1;
+    }
+
+    // 4. Register this consumer with ref-counted AbortSignal handling
+    return new Promise((resolve, reject) => {
+      const consumer = { settled: false };
+      flight.consumers.add(consumer);
+
+      const onAbort = () => {
+        if (consumer.settled) return;
+        consumer.settled = true;
+        flight.consumers.delete(consumer);
+        if (flight.consumers.size === 0) {
+          this._stats.abortedOriginFetches += 1;
+          flight.controller.abort();
+        } else {
+          this._stats.sharedFetchesPreserved += 1;
+        }
+        reject(makeAbortError());
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      flight.promise.then(
+        (record) => {
+          signal?.removeEventListener('abort', onAbort);
+          if (consumer.settled) return;
+          consumer.settled = true;
+          flight.consumers.delete(consumer);
+          if (isFollower) {
+            this._stats.bytesSavedByDedup += record.bytes.byteLength;
+          }
+          resolve(this._buildResponse(record));
+        },
+        (err) => {
+          signal?.removeEventListener('abort', onAbort);
+          if (consumer.settled) return;
+          consumer.settled = true;
+          flight.consumers.delete(consumer);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  clearCache() {
+    this._cache.clear();
+    this._urlSpans.clear();
+    this._urlVersion.clear();
+    this._usedBytes = 0;
+  }
+
+  stats() {
+    return {
+      ...this._stats,
+      cachedSpans: this._cache.size,
+      usedBytes: this._usedBytes,
+      inFlight: this._inFlight.size,
+    };
+  }
+}
