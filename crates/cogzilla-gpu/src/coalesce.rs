@@ -723,6 +723,18 @@ impl StatsSlotBuffers {
     }
 }
 
+/// Steady-state VRAM retention caps for per-slot and per-frame coalescer buffers.
+/// Small and medium tiles (`<= 512x512`) stay hot with zero buffer churn, while oversized
+/// transient crop allocations (e.g. `2048x2048` `16 MiB` output/JPEG/coord buffers) are
+/// released once the ring frame drains so every ring slot cannot ratchet to `> 1 GiB` VRAM.
+const MAX_RETAINED_SLOT_OUT_WORDS: usize = 512 * 512;
+const MAX_RETAINED_SLOT_JPEG_WORDS: usize = 512 * 512;
+const MAX_RETAINED_SLOT_COORD_WORDS: usize = 512 * 512;
+const MAX_RETAINED_STAGING_WORDS: usize = 16 * 1024 * 1024; // 64 MiB
+/// Number of consecutive frames without oversized demand before reclaiming oversized
+/// GPU buffers (avoids `vkAllocateMemory`/`vkFreeMemory` thrashing during active bursts).
+const OVERSIZED_IDLE_SHRINK_FRAMES: u32 = 64;
+
 struct JobSlot {
     cm_params_buf: wgpu::Buffer,
     tr_params_buf: wgpu::Buffer,
@@ -751,6 +763,7 @@ struct JobSlot {
     jpeg_out_buf: Option<wgpu::Buffer>,
     jpeg_out_cap_words: usize,
     stats_slot: Option<StatsSlotBuffers>,
+    oversized_idle_frames: u32,
 }
 
 impl JobSlot {
@@ -859,6 +872,7 @@ impl JobSlot {
                 jpeg_out_buf: None,
                 jpeg_out_cap_words: 0,
                 stats_slot: None,
+                oversized_idle_frames: 0,
             }
         })
     }
@@ -977,6 +991,73 @@ impl JobSlot {
         self.stats_slot
             .as_ref()
             .ok_or_else(|| GpuError::DeviceError("stats slot missing".into()))
+    }
+
+    fn is_oversized(&self) -> bool {
+        self.out_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
+            || self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS
+            || self.u_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.v_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.pan_u_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.pan_v_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            || self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
+    }
+
+    /// Release oversized transient buffers (e.g. `2048x2048` crop outputs) back to the GPU
+    /// allocator after `OVERSIZED_IDLE_SHRINK_FRAMES` consecutive frames without oversized
+    /// demand, while keeping `<= 512x512` tile buffers hot.
+    fn maybe_shrink_oversized(&mut self, device: &wgpu::Device, used_oversized: bool) {
+        if used_oversized {
+            self.oversized_idle_frames = 0;
+            return;
+        }
+        if !self.is_oversized() {
+            self.oversized_idle_frames = 0;
+            return;
+        }
+        self.oversized_idle_frames = self.oversized_idle_frames.saturating_add(1);
+        if self.oversized_idle_frames < OVERSIZED_IDLE_SHRINK_FRAMES {
+            return;
+        }
+        self.oversized_idle_frames = 0;
+        if self.out_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
+            && let Ok(buf) = Self::alloc_out(device, MAX_RETAINED_SLOT_OUT_WORDS)
+        {
+            self.out_buf = buf;
+            self.out_words_cap = MAX_RETAINED_SLOT_OUT_WORDS;
+        }
+        if self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS {
+            self.jpeg_out_buf = None;
+            self.jpeg_out_cap_words = 0;
+        }
+        if self.u_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
+        {
+            self.u_buf = buf;
+            self.u_cap = MAX_RETAINED_SLOT_COORD_WORDS;
+        }
+        if self.v_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
+        {
+            self.v_buf = buf;
+            self.v_cap = MAX_RETAINED_SLOT_COORD_WORDS;
+        }
+        if self.pan_u_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
+        {
+            self.pan_u_buf = buf;
+            self.pan_u_cap = MAX_RETAINED_SLOT_COORD_WORDS;
+        }
+        if self.pan_v_cap > MAX_RETAINED_SLOT_COORD_WORDS
+            && let Ok(buf) = Self::alloc_coord(device, MAX_RETAINED_SLOT_COORD_WORDS)
+        {
+            self.pan_v_buf = buf;
+            self.pan_v_cap = MAX_RETAINED_SLOT_COORD_WORDS;
+        }
+        if self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS {
+            self.scratch_slab_buf = None;
+            self.scratch_slab_words_cap = 0;
+        }
     }
 
     fn ensure_scratch_slab(
@@ -1135,6 +1216,7 @@ struct RingFrame {
     slots: Vec<JobSlot>,
     staging_buf: Option<wgpu::Buffer>,
     staging_words_cap: usize,
+    staging_idle_frames: u32,
     in_flight: Option<InFlightBatch>,
 }
 
@@ -1146,12 +1228,14 @@ impl RingFrame {
                 slots: Vec::new(),
                 staging_buf: Some(buf),
                 staging_words_cap: init_cap,
+                staging_idle_frames: 0,
                 in_flight: None,
             },
             Err(_) => Self {
                 slots: Vec::new(),
                 staging_buf: None,
                 staging_words_cap: 0,
+                staging_idle_frames: 0,
                 in_flight: None,
             },
         }
@@ -3514,9 +3598,15 @@ impl WorkerState {
 
     /// Non-blocking submission of a batch into `frame_idx`. Returns `true` if work was submitted
     /// to the GPU (so the caller should keep `frame_idx` in `in_flight_order`).
-    fn submit_batch(&mut self, frame_idx: usize, batch: Vec<PendingRequest>) -> bool {
+    fn submit_batch(&mut self, frame_idx: usize, mut batch: Vec<PendingRequest>) -> bool {
         if batch.is_empty() {
             return false;
+        }
+        // Pack largest jobs into the lowest slot indices (`0..K`) so oversized transient crops
+        // (e.g. `2048x2048`) reuse only slots `0..K` instead of ratcheting all 64 slots in every
+        // ring frame to `16 MiB+` VRAM.
+        if batch.len() > 1 {
+            batch.sort_by_key(|req| std::cmp::Reverse(req.job.estimated_staging_and_slot_bytes().1));
         }
         let gpu = &self.gpu;
         if let Err(e) = gpu.health.check() {
@@ -3681,7 +3771,11 @@ impl WorkerState {
                 };
                 let slice = staging_buf.slice(..batch.total_bytes);
                 let mapped = slice.get_mapped_range();
+                let mut oversized_slot_mask: u64 = 0;
                 for job in batch.prepared {
+                    if job.out_words > MAX_RETAINED_SLOT_OUT_WORDS && job.slot_idx < 64 {
+                        oversized_slot_mask |= 1u64 << job.slot_idx;
+                    }
                     let start = job.staging_byte_off as usize;
                     let len = job.out_words * 4;
                     let bytes = &mapped[start..start + len];
@@ -3698,6 +3792,22 @@ impl WorkerState {
                 }
                 drop(mapped);
                 staging_buf.unmap();
+                if batch.total_bytes <= (MAX_RETAINED_STAGING_WORDS as u64) * 4 {
+                    if frame.staging_words_cap > MAX_RETAINED_STAGING_WORDS {
+                        frame.staging_idle_frames = frame.staging_idle_frames.saturating_add(1);
+                        if frame.staging_idle_frames >= OVERSIZED_IDLE_SHRINK_FRAMES {
+                            frame.staging_buf = None;
+                            frame.staging_words_cap = 0;
+                            frame.staging_idle_frames = 0;
+                        }
+                    }
+                } else {
+                    frame.staging_idle_frames = 0;
+                }
+                for (idx, slot) in frame.slots.iter_mut().enumerate() {
+                    let used_oversized = idx < 64 && ((oversized_slot_mask >> idx) & 1) != 0;
+                    slot.maybe_shrink_oversized(device, used_oversized);
+                }
             }
         }
     }
