@@ -231,6 +231,41 @@ impl Op {
 }
 
 #[inline(always)]
+fn eval_pow_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        return f32::NAN;
+    }
+    if b == 0.0 {
+        return 1.0;
+    }
+    if a == 0.0 {
+        return if b > 0.0 { 0.0 } else { f32::NAN };
+    }
+    // Exact exponentiation by squaring for small integer exponents matches
+    // `common_expr_vm.wgsl` bit-for-bit and avoids libm/Metal exp2(b*log2(a)) rounding (#1284).
+    if b.trunc() == b && b.abs() <= 16.0 {
+        let mut n = b.abs() as u32;
+        let mut base = a;
+        let mut acc = 1.0f32;
+        while n > 0 {
+            if (n & 1) != 0 {
+                acc *= base;
+            }
+            n >>= 1;
+            if n > 0 {
+                base *= base;
+            }
+        }
+        return if b < 0.0 {
+            if acc == 0.0 { f32::NAN } else { 1.0 / acc }
+        } else {
+            acc
+        };
+    }
+    a.powf(b)
+}
+
+#[inline(always)]
 fn eval_bit_binary(
     a: f32,
     b: f32,
@@ -908,11 +943,7 @@ fn eval_ops_scalar(
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        a.powf(b)
-                    };
+                    stack[sp - 1] = eval_pow_f32(a, b);
                 }
                 Op::BitAnd => {
                     sp -= 1;
@@ -1449,13 +1480,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     let lhs = &mut lo[sp - 1];
                     let rhs = &hi[0];
                     for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            a.powf(b)
-                        };
+                        lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
                     }
                 }
                 Op::BitAnd => {

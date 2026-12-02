@@ -7,13 +7,12 @@
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_tiff::geotiff::encode_geotiff_f32_with_options;
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode,
     SingleBandStyle,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::ComplexMode;
+use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{SelectedVariable, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::PolygonMask;
 
@@ -112,6 +111,7 @@ pub struct ZarrGpuRenderParams<'a> {
     pub opts: &'a ZarrRenderOpts,
     pub spec: &'a ZarrRenderSpec,
     pub fmt: OutputFormat,
+    pub src_dtype: SampleType,
 }
 
 impl std::fmt::Debug for ZarrGpuRenderParams<'_> {
@@ -141,8 +141,17 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         opts,
         spec,
         fmt,
+        src_dtype,
     } = *params;
     let gpu = gpu?;
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (opts.rescale.is_some()
+            || opts.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
+    if styled_tif {
+        return None;
+    }
     let coords = built
         .coords
         .as_bbox_coord_source(out_w as usize, out_h as usize);
@@ -222,15 +231,15 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         }
         .and_then(GpuBboxResult::into_bytes)?;
         return Some(match fmt {
-            OutputFormat::RawF32 => encode_geotiff_f32_with_options(
-                out_w,
-                out_h,
-                &raw_opt,
-                dst_bounds,
-                dst_epsg,
-                opts.return_mask,
-                opts.tiff_options,
-            ),
+            OutputFormat::RawF32 => {
+                let kind = resolve_zarr_tif_dtype(
+                    src_dtype,
+                    opts,
+                    Some(spec),
+                    selection.is_temporal(),
+                );
+                encode_zarr_raw_tif(&raw_opt, out_w, out_h, dst_bounds, dst_epsg, opts, kind)
+            }
             OutputFormat::Npy => {
                 let plane: Vec<f32> = raw_opt
                     .chunks_exact(4)
@@ -680,6 +689,7 @@ pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
             opts,
             spec,
             fmt,
+            src_dtype: sel_var.meta.dtype,
         })
     {
         if let Some(st) = stats {

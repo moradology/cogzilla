@@ -7,6 +7,69 @@ struct GpuInstr {
     _pad: u32,
 }
 
+// Bit-exact IEEE-754 fmodf(x, y) matching Rust's `f32 % f32` for all finite inputs,
+// including large integers where `x - y * trunc(x / y)` loses mantissa bits (#1284).
+fn fmod_f32(x: f32, y: f32) -> f32 {
+    var ux: u32 = bitcast<u32>(x);
+    var uy: u32 = bitcast<u32>(y);
+    var ex: i32 = i32((ux >> 23u) & 0xffu);
+    var ey: i32 = i32((uy >> 23u) & 0xffu);
+    let sx: u32 = ux & 0x80000000u;
+    ux = ux & 0x7fffffffu;
+    uy = uy & 0x7fffffffu;
+    if (uy == 0u || ex == 0xff || ey == 0xff) {
+        return nan_f32();
+    }
+    if (ux <= uy) {
+        if (ux == uy) {
+            return bitcast<f32>(sx);
+        }
+        return x;
+    }
+    if (ex == 0) {
+        let s = countLeadingZeros(ux) - 8u;
+        ux = ux << s;
+        ex = 1 - i32(s);
+    } else {
+        ux = (ux & 0x007fffffu) | 0x00800000u;
+    }
+    if (ey == 0) {
+        let s = countLeadingZeros(uy) - 8u;
+        uy = uy << s;
+        ey = 1 - i32(s);
+    } else {
+        uy = (uy & 0x007fffffu) | 0x00800000u;
+    }
+    var ix: u32 = ux;
+    let iy: u32 = uy;
+    for (var n: i32 = ex - ey; n > 0; n = n - 1) {
+        if (ix >= iy) {
+            ix = ix - iy;
+        }
+        ix = ix << 1u;
+        if (ix == 0u) {
+            return bitcast<f32>(sx);
+        }
+    }
+    if (ix >= iy) {
+        ix = ix - iy;
+    }
+    if (ix == 0u) {
+        return bitcast<f32>(sx);
+    }
+    let shift = countLeadingZeros(ix) - 8u;
+    ix = ix << shift;
+    let e_out: i32 = ey - i32(shift);
+    if (e_out > 0) {
+        return bitcast<f32>(sx | (u32(e_out) << 23u) | (ix & 0x007fffffu));
+    }
+    let rshift = u32(1 - e_out);
+    if (rshift >= 24u) {
+        return bitcast<f32>(sx);
+    }
+    return bitcast<f32>(sx | (ix >> rshift));
+}
+
 fn eval_expr_vm_range(
     bvals: ptr<function, array<f32, 8>>,
     pc_start: u32,
@@ -44,10 +107,17 @@ fn eval_expr_vm_range(
                 if (abs(denom) < 1e-12 || is_nan_f32(denom)) {
                     stack[sp - 1u] = nan_f32();
                 } else {
-                    stack[sp - 1u] = stack[sp - 1u] / denom;
+                    // One FMA refinement step corrects Metal fast-math reciprocal division
+                    // back to IEEE-754 rounding so exact quotients like -2989 / 7 = -427
+                    // do not lose 1 ULP and jump by 1 under floor/ceil/trunc (#1284).
+                    let a = stack[sp - 1u];
+                    let q = a / denom;
+                    let r = fma(-q, denom, a);
+                    let q_refined = q + r / denom;
+                    stack[sp - 1u] = select(q, q_refined, is_finite_f32(q) && is_finite_f32(r) && r != 0.0);
                 }
             }
-            case 6u: { // Pow (safe for a <= 0.0, matching f32::powf)
+            case 6u: { // Pow (safe for a <= 0.0; exact integer squaring for small integer exponents, #1284)
                 sp -= 1u;
                 let a = stack[sp - 1u];
                 let b = stack[sp];
@@ -55,10 +125,28 @@ fn eval_expr_vm_range(
                     stack[sp - 1u] = nan_f32();
                 } else if (b == 0.0) {
                     stack[sp - 1u] = 1.0;
-                } else if (a > 0.0) {
-                    stack[sp - 1u] = pow(a, b);
                 } else if (a == 0.0) {
                     stack[sp - 1u] = select(nan_f32(), 0.0, b > 0.0);
+                } else if (trunc(b) == b && abs(b) <= 16.0) {
+                    var n = u32(abs(b));
+                    var base = a;
+                    var acc: f32 = 1.0;
+                    while (n > 0u) {
+                        if ((n & 1u) != 0u) {
+                            acc = acc * base;
+                        }
+                        n = n >> 1u;
+                        if (n > 0u) {
+                            base = base * base;
+                        }
+                    }
+                    if (b < 0.0) {
+                        stack[sp - 1u] = select(1.0 / acc, nan_f32(), acc == 0.0);
+                    } else {
+                        stack[sp - 1u] = acc;
+                    }
+                } else if (a > 0.0) {
+                    stack[sp - 1u] = pow(a, b);
                 } else if (trunc(b) == b) {
                     let mag = pow(-a, b);
                     let is_odd = abs(b - 2.0 * floor(b * 0.5)) >= 0.5;
@@ -195,7 +283,7 @@ fn eval_expr_vm_range(
                 if (is_nan_f32(a) || is_nan_f32(b) || abs(b) < 1e-12) {
                     stack[sp - 1u] = nan_f32();
                 } else {
-                    let r = a - b * trunc(a / b);
+                    let r = fmod_f32(a, b);
                     stack[sp - 1u] = select(r, r + b, r != 0.0 && (r < 0.0) != (b < 0.0));
                 }
             }
