@@ -10,8 +10,8 @@ use crate::ellipsoid::{
 };
 use crate::epsg_def::{EpsgDef, Method, unit_metres};
 use crate::mercator::{
-    ORIGIN_SHIFT, TileCoord, lonlat_deg_to_mercator, mercator_to_lonlat_deg,
-    mercator_to_lonlat_rad, tile_bounds_3857,
+    ORIGIN_SHIFT, TileCoord, lonlat_deg_to_mercator, lonlat_deg_to_mercator_checked,
+    mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857,
 };
 pub use crate::zoom::{EdgeBoundsAcc, walk_edge_bounds};
 use crate::zoom::{
@@ -1044,8 +1044,11 @@ impl CrsModel {
     /// Map a WGS84 `(lon_deg, lat_deg)` point in **degrees** directly into this CRS's `(x, y)`
     /// (in CRS linear units, or degrees for geographic / rotated-pole CRSes).
     ///
-    /// Out-of-domain or non-finite inputs produce `(f64::NAN, f64::NAN)` (or non-finite values);
-    /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
+    /// For [`Self::Epsg3857`], this fast-path helper clamps latitudes to `±WEB_MERCATOR_MAX_LAT`
+    /// (~`±85.051129°`) via [`crate::mercator::lonlat_deg_to_mercator`] for tile-matrix
+    /// operations. Out-of-domain or non-finite inputs on other projections produce
+    /// `(f64::NAN, f64::NAN)` (or non-finite values); use [`Self::transform_point`] for a checked
+    /// `Option<(f64, f64)>` interface with unclamped Web Mercator projection over `(-90°, +90°)`.
     #[inline(always)]
     pub fn from_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
         match self {
@@ -1167,25 +1170,66 @@ impl CrsModel {
         (norm_lon, lat)
     }
 
+    /// Checked forward projection from WGS84 `(lon_deg, lat_deg)` into this CRS.
+    ///
+    /// Unlike [`Self::from_lonlat_deg`], `Self::Epsg3857` evaluates the spherical Web Mercator
+    /// formula on the open latitude domain `(-90°, +90°)` via [`lonlat_deg_to_mercator_checked`],
+    /// rejecting pole singularities (`|lat| >= 90°`) instead of clamping to
+    /// `±WEB_MERCATOR_MAX_LAT`.
+    #[inline]
+    fn project_lonlat_deg_checked(&self, lon_deg: f64, lat_deg: f64) -> Option<(f64, f64)> {
+        if !lon_deg.is_finite() || !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
+            return None;
+        }
+        match self {
+            Self::Epsg3857 => lonlat_deg_to_mercator_checked(lon_deg, lat_deg),
+            Self::DatumShifted { inner, helmert } => {
+                let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
+                inner.project_lonlat_deg_checked(dlon, dlat)
+            }
+            other => {
+                let (ox, oy) = other.from_lonlat_deg(lon_deg, lat_deg);
+                (ox.is_finite() && oy.is_finite()).then_some((ox, oy))
+            }
+        }
+    }
+
     /// Transform a single point `(x, y)` from `self` into `dst` (in each CRS's native units:
     /// degrees for geographic / rotated-pole CRSes, CRS linear units for projected CRSes).
     ///
-    /// Fast-paths identical CRSes (`self == dst`). Returns `None` if the input or projected
-    /// output is non-finite or falls outside either projection's valid domain.
+    /// # Domain & Validation
+    ///
+    /// - Returns `None` if either input coordinate is non-finite.
+    /// - When `self` is a geographic CRS (including datum-shifted geographic CRSes), latitude
+    ///   (`y`) must lie in `[-90°, +90°]`. This check runs **before** the identical-CRS fast path
+    ///   and before projecting, so out-of-range latitudes such as `95°` return `None` even for
+    ///   `EPSG:4326 -> EPSG:4326`.
+    /// - Intermediate WGS84 geographic coordinates must also be finite with latitude in
+    ///   `[-90°, +90°]`.
+    /// - When `dst` is Web Mercator (`EPSG:3857`), valid latitudes on the open interval
+    ///   `(-90°, +90°)` are projected with the spherical Web Mercator formula
+    ///   `y = R * ln(tan(pi/4 + lat_rad/2))` without clamping to the `±85.051129°`
+    ///   `WebMercatorQuad` tile cap. Pole singularities (`|lat| >= 90°`) return `None`.
+    ///   For explicit tile-matrix clamping to `±WEB_MERCATOR_MAX_LAT`, use
+    ///   [`crate::mercator::lonlat_deg_to_mercator`].
+    /// - Returns `None` if the projected output is non-finite or falls outside either
+    ///   projection's valid domain.
     #[inline]
     pub fn transform_point(&self, dst: &CrsModel, x: f64, y: f64) -> Option<(f64, f64)> {
         if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if self.is_geographic() && !(-90.0..=90.0).contains(&y) {
             return None;
         }
         if self == dst {
             return Some((x, y));
         }
         let (lon, lat) = self.to_lonlat_deg(x, y);
-        if !lon.is_finite() || !lat.is_finite() {
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
             return None;
         }
-        let (ox, oy) = dst.from_lonlat_deg(lon, lat);
-        (ox.is_finite() && oy.is_finite()).then_some((ox, oy))
+        dst.project_lonlat_deg_checked(lon, lat)
     }
 
     /// Transform an axis-aligned bounding box `[min_x, min_y, max_x, max_y]` from `self` into
@@ -1211,6 +1255,9 @@ impl CrsModel {
         } else {
             (raw_y1, raw_y0)
         };
+        if self.is_geographic() && (y1 < -90.0 || y0 > 90.0) {
+            return None;
+        }
         if self == dst {
             return Some([x0, y0, x1, y1]);
         }
@@ -1286,6 +1333,18 @@ impl CrsModel {
                         acc.push_point((dx.is_finite() && dy.is_finite()).then_some((dx, dy)));
                     }
                 }
+            }
+        }
+
+        // A geographic bbox touching a pole (`±90°`) has pole-edge samples rejected by
+        // `transform_point` when targeting Web Mercator; ensure the vertical extent still
+        // reaches at least the WebMercatorQuad tile edge (`±ORIGIN_SHIFT`).
+        if self.is_geographic() && dst.is_web_mercator() && acc.is_valid() {
+            if y1 == 90.0 {
+                acc.max_y = acc.max_y.max(ORIGIN_SHIFT);
+            }
+            if y0 == -90.0 {
+                acc.min_y = acc.min_y.min(-ORIGIN_SHIFT);
             }
         }
 

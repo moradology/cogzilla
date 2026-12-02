@@ -48,7 +48,13 @@ pub fn mercator_to_lonlat_deg(mx: f64, my: f64) -> (f64, f64) {
     (lon.to_degrees(), lat.to_degrees())
 }
 
-/// Forward Web Mercator: `(lon_deg, lat_deg)` -> `(mx, my)` in meters.
+/// Forward Web Mercator (`EPSG:3857`) for tile-matrix (`WebMercatorQuad`) operations:
+/// `(lon_deg, lat_deg)` -> `(mx, my)` in metres.
+///
+/// Explicitly clamps `lat_deg` to `[-WEB_MERCATOR_MAX_LAT, +WEB_MERCATOR_MAX_LAT]`
+/// (~`±85.051129°`) so the resulting northing stays within `[-ORIGIN_SHIFT, +ORIGIN_SHIFT]`
+/// (the square `WebMercatorQuad` world extent). Use [`lonlat_deg_to_mercator_checked`] for
+/// an unclamped, domain-checked point projection over `(-90°, +90°)`.
 #[inline(always)]
 pub fn lonlat_deg_to_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     let lat_clamped = lat_deg
@@ -57,6 +63,28 @@ pub fn lonlat_deg_to_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     let mx = lon_deg.to_radians() * WEB_MERCATOR_R;
     let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_clamped).tan().ln() * WEB_MERCATOR_R;
     (mx, my)
+}
+
+/// Checked forward Web Mercator (`EPSG:3857`) projection without tile-matrix latitude clamping:
+/// `(lon_deg, lat_deg)` -> `Option<(mx, my)>` in metres.
+///
+/// Evaluates the spherical Web Mercator formula `x = R * lon_rad`,
+/// `y = R * ln(tan(pi/4 + lat_rad/2))` on the open latitude domain `(-90°, +90°)` with finite
+/// longitudes. Unlike [`lonlat_deg_to_mercator`], latitudes above `±WEB_MERCATOR_MAX_LAT`
+/// (~`±85.051129°`) are projected directly rather than clamped to the `WebMercatorQuad` tile
+/// edge; non-finite inputs, latitudes outside `(-90°, +90°)` (including the `±90°` pole
+/// singularities), and non-finite outputs return `None`.
+#[inline]
+pub fn lonlat_deg_to_mercator_checked(lon_deg: f64, lat_deg: f64) -> Option<(f64, f64)> {
+    if !lon_deg.is_finite() || !lat_deg.is_finite() || lat_deg.abs() >= 90.0 {
+        return None;
+    }
+    let mx = lon_deg.to_radians() * WEB_MERCATOR_R;
+    let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_deg.to_radians())
+        .tan()
+        .ln()
+        * WEB_MERCATOR_R;
+    (mx.is_finite() && my.is_finite()).then_some((mx, my))
 }
 
 /// Web Mercator conformal scale inverse `cos(lat)` at northing `my` (metres), clamped away
@@ -109,5 +137,45 @@ mod tests {
             (my - ORIGIN_SHIFT).abs() < 1e-6,
             "forward WEB_MERCATOR_MAX_LAT ({my}) drifted from ORIGIN_SHIFT ({ORIGIN_SHIFT})"
         );
+    }
+
+    #[test]
+    fn tile_clamp_caps_latitudes_above_web_mercator_max_lat() {
+        let (mx_pos, my_pos) = lonlat_deg_to_mercator(0.0, 86.0);
+        assert_eq!(mx_pos, 0.0);
+        assert!(
+            (my_pos - ORIGIN_SHIFT).abs() < 1e-6,
+            "expected tile-clamped northing ~{ORIGIN_SHIFT}, got {my_pos}"
+        );
+
+        let (mx_neg, my_neg) = lonlat_deg_to_mercator(0.0, -86.0);
+        assert_eq!(mx_neg, 0.0);
+        assert!(
+            (my_neg + ORIGIN_SHIFT).abs() < 1e-6,
+            "expected tile-clamped southing ~-{ORIGIN_SHIFT}, got {my_neg}"
+        );
+    }
+
+    #[test]
+    fn checked_web_mercator_projects_above_tile_cap_and_rejects_poles() {
+        let (mx, my) = lonlat_deg_to_mercator_checked(0.0, 86.0).unwrap();
+        assert_eq!(mx, 0.0);
+        assert!(
+            (my - 21_396_567.252_405_386).abs() < 0.01,
+            "northing was {my}"
+        );
+
+        let (_, my_neg) = lonlat_deg_to_mercator_checked(0.0, -86.0).unwrap();
+        assert!(
+            (my_neg + 21_396_567.252_405_386).abs() < 0.01,
+            "southing was {my_neg}"
+        );
+
+        assert!(lonlat_deg_to_mercator_checked(0.0, 90.0).is_none());
+        assert!(lonlat_deg_to_mercator_checked(0.0, -90.0).is_none());
+        assert!(lonlat_deg_to_mercator_checked(0.0, 95.0).is_none());
+        assert!(lonlat_deg_to_mercator_checked(0.0, -95.0).is_none());
+        assert!(lonlat_deg_to_mercator_checked(f64::NAN, 0.0).is_none());
+        assert!(lonlat_deg_to_mercator_checked(0.0, f64::INFINITY).is_none());
     }
 }
