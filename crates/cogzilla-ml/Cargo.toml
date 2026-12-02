@@ -19,7 +19,7 @@ mozjpeg = ["cogzilla-tiler/mozjpeg"]
 gpu = ["cogzilla-tiler/gpu"]
 
 [dependencies]
-cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native-io", "full-codecs", "zarr", "mosaic"] }
+cogzilla-tiler = { workspace = true, features = ["native-io", "full-codecs", "zarr", "mosaic"] }
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true

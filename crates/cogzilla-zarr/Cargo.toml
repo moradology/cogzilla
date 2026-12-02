@@ -16,14 +16,14 @@ brotli = ["cogzilla-codec/brotli"]
 pcodec = ["dep:pco"]
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
-cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
+cogzilla-proj.workspace = true
+cogzilla-raster.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 crc32c = "0.6"
 half.workspace = true
-cogzilla-lz4 = { path = "../cogzilla-lz4" }
+cogzilla-lz4.workspace = true
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
 pco = { workspace = true, optional = true }
 serde_json.workspace = true
@@ -35,8 +35,8 @@ futures-util.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
-cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
-cogzilla-tiff = { path = "../cogzilla-tiff", default-features = false }
+cogzilla-kernel.workspace = true
+cogzilla-tiff.workspace = true
 lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "frame"] }
 tokio.workspace = true
 

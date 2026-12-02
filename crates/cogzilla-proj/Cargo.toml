@@ -9,7 +9,7 @@ homepage.workspace = true
 description = "Zero-unsafe coordinate reference system (CRS), EPSG, ellipsoid, geodesic, Web Mercator, and RPC projection engine"
 
 [dependencies]
-cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-raster.workspace = true
 thiserror.workspace = true
 
 [lints]

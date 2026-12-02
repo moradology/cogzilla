@@ -14,14 +14,14 @@ brotli = ["cogzilla-codec/brotli"]
 test-util = []
 
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd"] }
-cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
+cogzilla-raster.workspace = true
 serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-cogzilla-codec = { path = "../cogzilla-codec", default-features = false, features = ["deflate", "zstd", "brotli", "c-codecs"] }
+cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "brotli", "c-codecs"] }
 
 [lints]
 workspace = true

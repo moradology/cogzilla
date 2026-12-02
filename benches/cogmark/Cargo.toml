@@ -6,18 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "End-to-end tile rendering and HTTP serving benchmark harness for cogzilla"
 
 [dependencies]
-cogzilla-tiff = { path = "../../crates/cogzilla-tiff" }
-cogzilla-codec = { path = "../../crates/cogzilla-codec" }
-cogzilla-proj = { path = "../../crates/cogzilla-proj" }
-cogzilla-kernel = { path = "../../crates/cogzilla-kernel" }
-cogzilla-io = { path = "../../crates/cogzilla-io" }
-cogzilla-raster = { path = "../../crates/cogzilla-raster" }
-cogzilla-server = { path = "../../crates/cogzilla-server" }
-cogzilla-tiler = { path = "../../crates/cogzilla-tiler", features = ["gpu"] }
-cogzilla-tms = { path = "../../crates/cogzilla-tms" }
+cogzilla-tiff = { workspace = true, default-features = true }
+cogzilla-codec = { workspace = true, default-features = true }
+cogzilla-proj.workspace = true
+cogzilla-kernel = { workspace = true, default-features = true }
+cogzilla-io = { workspace = true, default-features = true }
+cogzilla-raster.workspace = true
+cogzilla-server.workspace = true
+cogzilla-tiler = { workspace = true, default-features = true, features = ["gpu"] }
+cogzilla-tms.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

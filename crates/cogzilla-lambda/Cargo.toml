@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+publish = false
 description = "AWS Lambda (API Gateway and ALB) serverless runtime adapter for cogzilla-api"
 
 [[bin]]
@@ -13,7 +14,7 @@ name = "cogzilla-lambda"
 path = "src/main.rs"
 
 [dependencies]
-cogzilla-api = { path = "../cogzilla-api", default-features = false }
+cogzilla-api.workspace = true
 bytes.workspace = true
 lambda_http.workspace = true
 tokio.workspace = true
