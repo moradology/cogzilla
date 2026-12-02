@@ -8,10 +8,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod coalescer;
 pub mod engine;
 pub mod options;
 pub mod store;
 
+pub use coalescer::CoalescerConfig;
 pub use engine::{DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError};
 pub use options::{
     CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
@@ -70,9 +72,36 @@ mod browser_bindings {
     #[wasm_bindgen]
     pub fn clear_caches() {
         ENGINE.with(|cell| {
+            let cfg = cell.borrow().ctx.store.coalescer_config();
             cell.borrow().clear_caches();
-            *cell.borrow_mut() = Rc::new(WasmEngine::default());
+            let next = WasmEngine::default();
+            next.ctx.store.set_coalescer_config(cfg);
+            *cell.borrow_mut() = Rc::new(next);
         });
+    }
+
+    /// Configure the cross-tile HTTP byte-range coalescer (`#1392`, `#1384`, `#1394`).
+    ///
+    /// - `enabled`: set `false` to disable cross-tile coalescing and issue per-tile ranges directly.
+    /// - `window_ms`: batching window in milliseconds (`0` = microtask turn flush, `> 0` = `setTimeout`).
+    /// - `max_gap_bytes`: maximum unrequested gap (bytes) bridged between adjacent ranges (`0` = adjacent/overlapping only).
+    /// - `max_span_bytes`: maximum merged span size in bytes (`0` restores the default 2 MiB cap).
+    #[wasm_bindgen]
+    pub fn set_range_coalescer_config(
+        enabled: bool,
+        window_ms: u32,
+        max_gap_bytes: u32,
+        max_span_bytes: u32,
+    ) {
+        let mut cfg = crate::CoalescerConfig::default();
+        cfg.enabled = enabled;
+        cfg.window_ms = window_ms;
+        cfg.max_gap_bytes = u64::from(max_gap_bytes);
+        if max_span_bytes > 0 {
+            cfg.max_span_bytes = u64::from(max_span_bytes);
+            cfg.early_flush_bytes = cfg.early_flush_bytes.max(cfg.max_span_bytes);
+        }
+        engine().ctx.store.set_coalescer_config(cfg);
     }
 
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
