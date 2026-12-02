@@ -1134,6 +1134,67 @@ class OracleLibTests(unittest.TestCase):
             for sym in symbols:
                 self.assertIn(sym, src, f"Expected {filename} to reuse oracle_lib.{sym}")
 
+    @unittest.skipIf(np is None or rasterio is None, "numpy or rasterio not installed")
+    def test_compare_geotiffs_float_alpha_band_against_internal_mask(self):
+        # TiTiler writes validity as a float32 `alpha` band, which GDAL does not honour as a
+        # mask; cogzilla writes an internal mask IFD (#1404). Same pixels and validity pass,
+        # a different mask or different values still fail.
+        data = np.arange(64, dtype=np.float32).reshape(1, 8, 8) + 1.0
+        valid = np.ones((8, 8), dtype=bool)
+        valid[:, :3] = False
+
+        def internal_mask_tif(d: np.ndarray, v: np.ndarray) -> bytes:
+            with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True), MemoryFile() as mem:
+                with mem.open(driver="GTiff", height=8, width=8, count=1, dtype="float32",
+                              crs=CRS.from_epsg(3857), transform=from_bounds(0, 0, 8, 8, 8, 8)) as dst:
+                    dst.write(d)
+                    dst.write_mask(np.where(v, 255, 0).astype(np.uint8))
+                return mem.read()
+
+        def alpha_band_tif(d: np.ndarray, v: np.ndarray) -> bytes:
+            top, low = np.finfo(np.float32).max, np.finfo(np.float32).min
+            stacked = np.concatenate([d, np.where(v, top, low).astype(np.float32)[None]])
+            with MemoryFile() as mem:
+                with mem.open(driver="GTiff", height=8, width=8, count=2, dtype="float32", ALPHA="YES",
+                              crs=CRS.from_epsg(3857), transform=from_bounds(0, 0, 8, 8, 8, 8)) as dst:
+                    dst.write(stacked)
+                return mem.read()
+
+        ours = internal_mask_tif(data, valid)
+        ok, note = olib.compare_geotiffs(ours, alpha_band_tif(data, valid))
+        self.assertTrue(ok, note)
+        other_valid = valid.copy()
+        other_valid[:, 3:5] = False
+        ok_mask, _ = olib.compare_geotiffs(ours, alpha_band_tif(data, other_valid))
+        self.assertFalse(ok_mask)
+        ok_vals, _ = olib.compare_geotiffs(ours, alpha_band_tif(data * 3.0, valid))
+        self.assertFalse(ok_vals)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_unmasked_nan_fill_against_zero_fill(self):
+        # return_mask=false: cogzilla fills outside the footprint with NaN, TiTiler with 0.
+        def npy(arr: np.ndarray) -> bytes:
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        ref = np.full((1, 16, 16), 600.0, dtype=np.float64)
+        ref[:, :, :4] = 0.0
+        ours = ref.copy()
+        ours[:, :, :4] = np.nan
+        ok, note = olib.compare_arrays(npy(ours), npy(ref), masked=False)
+        self.assertTrue(ok, note)
+        # NaN over real data (a quarter of the tile) is a validity mismatch.
+        wide = ours.copy()
+        wide[:, :, 4:8] = np.nan
+        ok_wide, _ = olib.compare_arrays(npy(wide), npy(ref), masked=False)
+        self.assertFalse(ok_wide)
+        # Wrong values inside the footprint still fail.
+        off = ours.copy()
+        off[:, :, 4:] = 900.0
+        ok_off, _ = olib.compare_arrays(npy(off), npy(ref), masked=False)
+        self.assertFalse(ok_off)
+
 
 if __name__ == "__main__":
     unittest.main()

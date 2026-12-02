@@ -436,6 +436,31 @@ def _compare_data_bands(
     )
 
 
+def _unmasked_valid(arr: Any) -> Any:
+    """Valid pixels of a mask-less raster array: any non-zero band, and every band finite."""
+    import numpy as np
+
+    valid = (arr != 0).any(axis=0)
+    if arr.dtype.kind == "f":
+        valid &= np.isfinite(arr).all(axis=0)
+    return valid
+
+
+def _alpha_folded(g: Any) -> tuple[Any, Any] | None:
+    """Split a trailing alpha band GDAL does not honour as a mask into (data bands, validity).
+
+    GDAL uses an `alpha` band as the dataset mask only on Byte and UInt16 rasters; on other
+    dtypes `dataset_mask()` reports every pixel valid and the alpha is just another band.
+    TiTiler writes such bands; cogzilla writes an internal mask IFD instead (#1404).
+    """
+    import numpy as np
+
+    if len(g.colorinterp) < 2 or g.colorinterp[-1] != "alpha" or g.data.dtype in (np.uint8, np.uint16):
+        return None
+    low = np.finfo(g.data.dtype).min if g.data.dtype.kind == "f" else np.iinfo(g.data.dtype).min
+    return g.data[:-1], g.data[-1] > low
+
+
 def compare_arrays(
     a_bytes: bytes,
     b_bytes: bytes,
@@ -462,12 +487,13 @@ def compare_arrays(
     if a.dtype != b.dtype or a.shape != b.shape:
         return False, f"{a.dtype} {a.shape} vs {b.dtype} {b.shape}"
     if not masked:
-        there = (b != 0).any(axis=0)
+        # Without a mask band each side marks "no data" with its own fill: TiTiler (GDAL's warp
+        # init) writes 0, cogzilla writes NaN on float arrays. Judge each side by its own fill
+        # so a NaN-filled edge pixel is not compared as a value (titiler-divergences.md).
+        ma, mb = _unmasked_valid(a), _unmasked_valid(b)
         top = np.iinfo(a.dtype).max if a.dtype.kind in "ui" else 1
-        mask_band = np.where(there, a.dtype.type(top), a.dtype.type(0))[None]
-        a = np.concatenate([a, mask_band])
-        b = np.concatenate([b, mask_band])
-        ma, mb = a[-1] != 0, b[-1] != 0
+        a = np.concatenate([a, np.where(ma, a.dtype.type(top), a.dtype.type(0))[None]])
+        b = np.concatenate([b, np.where(mb, b.dtype.type(top), b.dtype.type(0))[None]])
     else:
         # Signed int and float `.npy` mask bands use dtype min for masked and dtype max for valid
         # (unsigned ints use 0 for masked and 255 / 65535 for valid).
@@ -587,6 +613,26 @@ def compare_geotiffs(
             ga, gb = decode_geotiff(a_bytes), decode_geotiff(b_bytes)
         except Exception as e:  # noqa: BLE001 - an unreadable GeoTIFF is a failed check
             return False, f"unreadable GeoTIFF: {e}"
+        fa, fb = _alpha_folded(ga), _alpha_folded(gb)
+        if (fa is None) != (fb is None):
+            # One side carries validity as a dtype alpha band GDAL ignores, the other as a
+            # GDAL mask: compare data bands, georeferencing and the two validity masks.
+            da, va = fa if fa is not None else (ga.data, ga.dataset_mask > 0)
+            db, vb = fb if fb is not None else (gb.data, gb.dataset_mask > 0)
+            where_a, where_b = ga.said.split("epsg", 1)[-1], gb.said.split("epsg", 1)[-1]
+            if da.dtype != db.dtype or da.shape != db.shape or where_a != where_b:
+                return False, f"{ga.said} vs {gb.said}"
+            ok, note = _compare_data_bands(
+                da,
+                db,
+                va,
+                vb,
+                shape_label=da.shape,
+                smooth=smooth,
+                min_mask_pct=min_mask_pct,
+                min_same_pct=min_same_pct,
+            )
+            return bool(ok), f"GeoTIFF, {note}, GDAL mask vs dtype alpha band"
         if ga.said != gb.said:
             return False, f"{ga.said} vs {gb.said}"
         if ga.data.dtype != gb.data.dtype or ga.data.shape != gb.data.shape:

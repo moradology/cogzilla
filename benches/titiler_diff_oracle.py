@@ -323,6 +323,17 @@ def evaluate_response(kind: str, path: str, r_cw: object, r_tt: object) -> tuple
         return compare_images(r_cw.content, r_tt.content, min_mask_pct=99.0, min_psnr=0.0)
     if kind == "png_loose":
         return compare_images(r_cw.content, r_tt.content, min_mask_pct=98.0, min_psnr=15.0)
+    if kind == "geotiff_warped":
+        # Reprojected reads: cogzilla reads the finest overview at or above the output
+        # resolution, GDAL's warper the next coarser one (titiler-divergences.md, overview
+        # choice), so nearest-neighbour samples come from different source pixels.
+        return compare_geotiffs(
+            r_cw.content,
+            r_tt.content,
+            compare_pixels=True,
+            smooth=True,
+            masked="return_mask=false" not in path.lower(),
+        )
     if kind == "geotiff":
         return compare_geotiffs(
             r_cw.content,
@@ -845,7 +856,7 @@ def main(argv: list[str] | None = None):
             ("GET /cog/preview (extension-less auto format)", "GET", f"/cog/preview?url={u8_path}", None, "auto_ct"),
             ("GET /cog/preview.png?dst_crs=EPSG:4326 (aspect)", "GET", f"/cog/preview.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35&dst_crs=EPSG:4326&max_size=256", None, "png"),
             ("GET /cog/bbox/.../256x256.png", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "png"),
-            ("GET /cog/bbox/.../256x256.tif", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.tif?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "geotiff"),
+            ("GET /cog/bbox/.../256x256.tif", "GET", f"/cog/bbox/-122.8,37.6,-122.5,37.9/256x256.tif?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "geotiff_warped"),
             ("GET /cog/bbox (coord_crs+dst_crs=EPSG:3857)", "GET", f"/cog/bbox/-13670000,4525000,-13635000,4565000/256x256.png?url={sat}&coord_crs=EPSG:3857&dst_crs=EPSG:3857&bidx=1&bidx=2&bidx=3&rescale=0,0.35", None, "png"),
             ("POST /cog/feature/256x256.png (Polygon)", "POST", f"/cog/feature/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", poly_feature, "png"),
             ("POST /cog/feature/256x256.png (Triangle)", "POST", f"/cog/feature/256x256.png?url={sat}&bidx=1&bidx=2&bidx=3&rescale=0,0.35", tri_feature, "png"),
