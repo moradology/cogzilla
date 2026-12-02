@@ -287,7 +287,18 @@ pub(in crate::http) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "multidirectional" => set_bool(&mut pq.multidirectional, v, &mut bad),
             "normalize" => set_bool(&mut pq.dem_normalize, v, &mut bad),
             "cast_shadows" => set_bool(&mut pq.cast_shadows, v, &mut bad),
-            "format" | "f" => pq.format_param = Some(percent_decode(v).to_ascii_lowercase()),
+            "format" | "f" => {
+                let fmt = percent_decode(v).trim().to_ascii_lowercase();
+                if fmt.is_empty() {
+                    bad("format must not be empty");
+                } else {
+                    pq.format_param = Some(match fmt.as_str() {
+                        "geotiff" => "tif".to_string(),
+                        "raw_f32" => "f32".to_string(),
+                        _ => fmt,
+                    });
+                }
+            }
             "bbox" => match parse_bbox4(&percent_decode(v)) {
                 Some((b, None)) => pq.bbox_param = Some(b),
                 _ => bad("expected bbox=minx,miny,maxx,maxy"),

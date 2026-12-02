@@ -191,7 +191,7 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                 }
             }
             "resample" | "resampling" | "reproject" => {
-                if let Some(m) = parse_resample_mode(&percent_decode(v).to_ascii_lowercase()) {
+                if let Some(m) = parse_resample_mode(&percent_decode(v).trim().to_ascii_lowercase()) {
                     zp.resample = m;
                 }
             }
