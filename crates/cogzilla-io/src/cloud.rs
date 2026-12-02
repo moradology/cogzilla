@@ -2099,6 +2099,10 @@ mod tests {
                                 if att.fetch_add(1, Ordering::SeqCst) == 0 {
                                     let mut r = Response::new(Full::new(Bytes::from_static(b"slow")));
                                     *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                                    r.headers_mut().insert(
+                                        hyper::header::RETRY_AFTER,
+                                        hyper::header::HeaderValue::from_static("0"),
+                                    );
                                     return Ok::<_, Infallible>(r);
                                 }
                                 let mut r = Response::new(Full::new(Bytes::from_static(b"GCS_DATA")));
