@@ -441,8 +441,14 @@ mod imp {
                                 u64::from(item.len).min(t.saturating_sub(item.offset))
                             }) as usize;
                         let rel_end = rel_start.saturating_add(expected_len);
-                        if rel_start <= bytes.len() && rel_end <= bytes.len() {
+                        if expected_len == 0 {
+                            results[item.slot] = Bytes::new();
+                        } else if rel_start <= bytes.len() && rel_end <= bytes.len() {
                             results[item.slot] = bytes.slice(rel_start..rel_end);
+                        } else if total_size.is_none() {
+                            // Unknown total length (no Content-Range or /*): treat short read as EOF.
+                            let s = rel_start.min(bytes.len());
+                            results[item.slot] = bytes.slice(s..bytes.len());
                         } else {
                             let received = bytes.len().saturating_sub(rel_start);
                             return Err(IoError::Transport(format!(

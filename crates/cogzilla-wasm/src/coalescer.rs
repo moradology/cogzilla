@@ -399,6 +399,21 @@ pub(crate) mod wasm_impl {
         let total_size = cr.as_deref().and_then(parse_content_range_total);
         let etag = get_hdr("etag");
         let last_modified = get_hdr("last-modified");
+        if let Some(expected) = validator {
+            let etag_mismatch = matches!(
+                (&expected.etag, &etag),
+                (Some(exp), Some(got)) if exp != got
+            );
+            let lm_mismatch = matches!(
+                (&expected.last_modified, &last_modified),
+                (Some(exp), Some(got)) if exp != got
+            );
+            if etag_mismatch || lm_mismatch {
+                return Err(IoError::SourceChanged {
+                    url: uri.to_string(),
+                });
+            }
+        }
 
         let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
             .unwrap_or(JsValue::NULL);
@@ -435,18 +450,33 @@ pub(crate) mod wasm_impl {
             waiter: Rc<RefCell<WaiterState>>,
         }
 
-        let mut slots: Vec<StreamSlot> = span_waiters
-            .iter()
-            .map(|(req, w)| StreamSlot {
+        let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
+        for (req, w) in span_waiters {
+            let expected_len = total_size.map_or(u64::from(req.len), |t| {
+                u64::from(req.len).min(t.saturating_sub(req.offset))
+            }) as usize;
+            if expected_len == 0 {
+                complete_waiter(
+                    w,
+                    Ok(RangeResponse {
+                        bytes: Bytes::new(),
+                        etag: etag.clone(),
+                        last_modified: last_modified.clone(),
+                        total_size,
+                    }),
+                );
+                continue;
+            }
+            slots.push(StreamSlot {
                 start: req.offset,
-                end: req.offset.saturating_add(u64::from(req.len)),
-                len: req.len as usize,
+                end: req.offset.saturating_add(expected_len as u64),
+                len: expected_len,
                 buf: None,
                 written: 0,
                 done: false,
                 waiter: Rc::clone(w),
-            })
-            .collect();
+            });
+        }
         slots.sort_by_key(|s| s.start);
 
         let mut active = slots.len();
@@ -819,12 +849,34 @@ pub(crate) mod wasm_impl {
                                     u64::from(req.len).min(t.saturating_sub(req.offset))
                                 }) as usize;
                                 let rel_end = rel_start.saturating_add(expected_len);
-                                if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
+                                if expected_len == 0 {
+                                    complete_waiter(
+                                        &w,
+                                        Ok(RangeResponse {
+                                            bytes: Bytes::new(),
+                                            etag: rr.etag.clone(),
+                                            last_modified: rr.last_modified.clone(),
+                                            total_size: rr.total_size,
+                                        }),
+                                    );
+                                } else if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
                                     let slice = rr.bytes.slice(rel_start..rel_end);
                                     complete_waiter(
                                         &w,
                                         Ok(RangeResponse {
                                             bytes: slice,
+                                            etag: rr.etag.clone(),
+                                            last_modified: rr.last_modified.clone(),
+                                            total_size: rr.total_size,
+                                        }),
+                                    );
+                                } else if rr.total_size.is_none() {
+                                    // Unknown total length (no Content-Range or /*): treat short read as EOF.
+                                    let s = rel_start.min(rr.bytes.len());
+                                    complete_waiter(
+                                        &w,
+                                        Ok(RangeResponse {
+                                            bytes: rr.bytes.slice(s..rr.bytes.len()),
                                             etag: rr.etag.clone(),
                                             last_modified: rr.last_modified.clone(),
                                             total_size: rr.total_size,

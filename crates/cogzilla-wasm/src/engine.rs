@@ -1020,7 +1020,7 @@ impl WasmEngine {
                         (strs[idx].clone(), strs.len())
                     }
                 };
-                if is_latest {
+                if is_dynamic {
                     resolved_fingerprint.push((dim.to_string(), coord_len, val_str.clone()));
                 }
                 resolved_sel.push(format!("{dim}={val_str}"));
