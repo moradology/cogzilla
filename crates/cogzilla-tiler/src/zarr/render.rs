@@ -1010,7 +1010,8 @@ mod tests {
             let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
             let ifd = &cog.ifds[0];
             assert_eq!(ifd.sample_type, SampleType::Uint64);
-            assert_eq!(ifd.samples_per_pixel, if return_mask { 2 } else { 1 });
+            assert_eq!(ifd.samples_per_pixel, 1);
+            assert!(ifd.extra_samples.is_empty());
             let (off0, len0) = ifd.tile_byte_range(0, 0, 0).unwrap();
             let s0 = off0 as usize;
             let band0: Vec<u64> = tif[s0..s0 + len0 as usize]
@@ -1022,13 +1023,18 @@ mod tests {
                 vec![0, 9_007_199_254_740_993, 9_007_199_254_740_995, u64::MAX]
             );
             if return_mask {
-                let (off1, len1) = ifd.tile_byte_range(0, 0, 1).unwrap();
-                let s1 = off1 as usize;
-                let band1: Vec<u64> = tif[s1..s1 + len1 as usize]
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
-                    .collect();
-                assert_eq!(band1, vec![0, u64::MAX, u64::MAX, u64::MAX]);
+                let mask_ifd = ifd.mask_ifd.as_ref().expect("Uint64 internal mask IFD");
+                let moff = mask_ifd.tile_offsets[0] as usize;
+                let mlen = mask_ifd.tile_byte_counts[0] as usize;
+                let mask = cogzilla_codec::decode_mask_tile_rows(
+                    &tif[moff..moff + mlen],
+                    &mask_ifd.layout,
+                    2,
+                )
+                .unwrap();
+                assert_eq!(mask, vec![0, 255, 255, 255]);
+            } else {
+                assert!(ifd.mask_ifd.is_none());
             }
         }
     }
@@ -1123,7 +1129,8 @@ mod tests {
         let cog = cogzilla_tiff::parse_cog(&tif).unwrap();
         let ifd = &cog.ifds[0];
         assert_eq!(ifd.sample_type, SampleType::Int64);
-        assert_eq!(ifd.samples_per_pixel, 2);
+        assert_eq!(ifd.samples_per_pixel, 1);
+        assert!(ifd.extra_samples.is_empty());
         let (off0, len0) = ifd.tile_byte_range(0, 0, 0).unwrap();
         let s0 = off0 as usize;
         let band0: Vec<i64> = tif[s0..s0 + len0 as usize]
@@ -1134,13 +1141,16 @@ mod tests {
             band0,
             vec![0, -9_007_199_254_740_993, -9_007_199_254_740_995, i64::MAX]
         );
-        let (off1, len1) = ifd.tile_byte_range(0, 0, 1).unwrap();
-        let s1 = off1 as usize;
-        let band1: Vec<i64> = tif[s1..s1 + len1 as usize]
-            .chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        assert_eq!(band1, vec![i64::MIN, i64::MAX, i64::MAX, i64::MAX]);
+        let mask_ifd = ifd.mask_ifd.as_ref().expect("Int64 internal mask IFD");
+        let moff = mask_ifd.tile_offsets[0] as usize;
+        let mlen = mask_ifd.tile_byte_counts[0] as usize;
+        let mask = cogzilla_codec::decode_mask_tile_rows(
+            &tif[moff..moff + mlen],
+            &mask_ifd.layout,
+            2,
+        )
+        .unwrap();
+        assert_eq!(mask, vec![0, 255, 255, 255]);
     }
 
     #[test]

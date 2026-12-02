@@ -231,7 +231,7 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
     )
     .unwrap();
 
-    for (return_mask, expected_bands) in [(true, 2u16), (false, 1u16)] {
+    for return_mask in [true, false] {
         let url = format!(
             "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.tif?url={}&resampling=nearest&pixel_selection=first&return_mask={return_mask}",
             tile.z, tile.x, tile.y, mj_clean.display()
@@ -242,7 +242,8 @@ async fn mosaic_f64_return_mask_false_is_bit_exact_with_return_mask_true() {
         let index = cogzilla_tiff::parse_cog(tif_bytes).expect("valid geotiff");
         let ifd = index.full_res();
         assert_eq!(ifd.sample_type, cogzilla_raster::SampleType::Float64);
-        assert_eq!(ifd.samples_per_pixel, expected_bands);
+        assert_eq!(ifd.samples_per_pixel, 1);
+        assert_eq!(ifd.mask_ifd.is_some(), return_mask);
         let start = *ifd.tile_offsets.first().unwrap() as usize;
         let sample = f64::from_le_bytes(tif_bytes[start..start + 8].try_into().unwrap());
         assert_eq!(
