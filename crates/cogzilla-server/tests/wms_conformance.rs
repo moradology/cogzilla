@@ -137,3 +137,22 @@ async fn getcapabilities_content_type_follows_format() {
     let formats: Vec<&str> = listed.split("<Format>").skip(1).map(|rest| &rest[..rest.find('<').unwrap()]).collect();
     assert_eq!(formats, ["text/xml", "application/xml"]);
 }
+
+// WMS 1.3.0 §7.2.4.1: "The XML document shall contain a root element named
+// WMS_Capabilities in the \"http://www.opengis.net/wms\" namespace. This element shall
+// contain an XML Schema instance schemaLocation attribute that binds the
+// \"http://www.opengis.net/wms\" namespace to the schema in E.1." Annex E.1: "The schema
+// may also be found on-line at <http://schemas.opengis.net/wms/1.3.0/>."
+#[tokio::test]
+async fn capabilities_1_3_0_root_binds_its_namespace_to_the_schema() {
+    let (_temp, url) = fixture();
+    let document = text(&wms(&test_engine(), &url, "SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0").await);
+    let root = |name: &str| attribute(&document, "WMS_Capabilities", name);
+    assert_eq!(root("version").as_deref(), Some("1.3.0"));
+    assert_eq!(root("xmlns").as_deref(), Some("http://www.opengis.net/wms"));
+    assert_eq!(root("xmlns:xsi").as_deref(), Some("http://www.w3.org/2001/XMLSchema-instance"));
+    assert_eq!(
+        root("xsi:schemaLocation").as_deref(),
+        Some("http://www.opengis.net/wms http://schemas.opengis.net/wms/1.3.0/capabilities_1_3_0.xsd")
+    );
+}
