@@ -155,126 +155,130 @@ pub fn decompress_blosc(
     let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
 
     let mut out = vec![0u8; hdr.nbytes];
-    let mut block_scratch = Vec::with_capacity(hdr.blocksize);
-    let mut stream_scratch = Vec::new();
+    let is_entropy = matches!(compcode, COMP_ZSTD | COMP_ZLIB);
 
-    for j in 0..nblocks {
-        let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
-        let Some(&off_bytes) = src
-            .get(off_pos..hdr.cbytes)
-            .and_then(|s| s.first_chunk::<4>())
-        else {
-            return Err(blosc_err(
-                chunk_key,
-                format!("truncated blosc block {j} offset"),
-            ));
-        };
-        let bstart = i32::from_le_bytes(off_bytes);
-        if bstart < 0 || (bstart as usize) < bstarts_end || (bstart as usize) > hdr.cbytes {
-            return Err(blosc_err(
-                chunk_key,
-                format!("invalid blosc block {j} offset {bstart}"),
-            ));
-        }
-        let bsize = if j + 1 == nblocks {
-            hdr.nbytes - j * hdr.blocksize
-        } else {
-            hdr.blocksize
-        };
-
-        let mut pos = bstart as usize;
-        block_scratch.clear();
-
-        // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
-        // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
-        let is_split_block = split
-            && hdr.typesize <= BLOSC_MAX_SPLITS
-            && bsize / hdr.typesize >= BLOSC_MIN_BUFFERSIZE
-            && bsize == hdr.blocksize;
-        if is_split_block && !bsize.is_multiple_of(hdr.typesize) {
-            // c-blosc rejects this too: the streams would not cover the block.
-            return Err(blosc_err(
-                chunk_key,
-                format!(
-                    "split block {j} of {bsize} bytes is not a multiple of typesize {}",
-                    hdr.typesize
-                ),
-            ));
-        }
-        let nstreams = if is_split_block { hdr.typesize } else { 1 };
-        let stream_uncomp = bsize / nstreams;
-
-        for _s in 0..nstreams {
-            let Some(&ct_bytes) = src
-                .get(pos..hdr.cbytes)
+    crate::decode_pool::decode_blosc_blocks_parallel(
+        &mut out,
+        hdr.blocksize,
+        is_entropy,
+        || (Vec::with_capacity(hdr.blocksize), Vec::new()),
+        |j, out_block, (block_scratch, stream_scratch)| {
+            let off_pos = BLOSC_MIN_HEADER_LEN + j * 4;
+            let Some(&off_bytes) = src
+                .get(off_pos..hdr.cbytes)
                 .and_then(|s| s.first_chunk::<4>())
             else {
-                return Err(blosc_err(chunk_key, format!("truncated stream header in block {j}")));
+                return Err(blosc_err(
+                    chunk_key,
+                    format!("truncated blosc block {j} offset"),
+                ));
             };
-            let ctbytes_raw = i32::from_le_bytes(ct_bytes);
-            pos += 4;
-            if ctbytes_raw < 0 {
+            let bstart = i32::from_le_bytes(off_bytes);
+            if bstart < 0 || (bstart as usize) < bstarts_end || (bstart as usize) > hdr.cbytes {
                 return Err(blosc_err(
                     chunk_key,
-                    format!("negative stream cbytes {ctbytes_raw} in block {j}"),
+                    format!("invalid blosc block {j} offset {bstart}"),
                 ));
             }
-            let ctbytes = ctbytes_raw as usize;
-            if ctbytes == 0 {
-                // Zero-run optimization: stream is all zero bytes.
-                block_scratch.resize(block_scratch.len() + stream_uncomp, 0u8);
-                continue;
-            }
-            if pos + ctbytes > hdr.cbytes {
-                return Err(blosc_err(
-                    chunk_key,
-                    format!("truncated stream payload in block {j} (need {ctbytes})"),
-                ));
-            }
-            let comp_slice = &src[pos..pos + ctbytes];
-            pos += ctbytes;
+            let bsize = out_block.len();
 
-            if ctbytes == stream_uncomp {
-                // Uncompressed stream (stored verbatim because compression did not shrink it).
-                block_scratch.extend_from_slice(comp_slice);
-            } else {
-                stream_scratch.clear();
-                decompress_blosc_stream(
-                    compcode,
-                    comp_slice,
-                    stream_uncomp,
-                    &mut stream_scratch,
+            let mut pos = bstart as usize;
+            block_scratch.clear();
+
+            // Blosc 1.x splits a full block into `typesize` independent streams when the no-split
+            // bit is clear; the trailing partial block (`bsize < hdr.blocksize`) is never split.
+            let is_split_block = split
+                && hdr.typesize <= BLOSC_MAX_SPLITS
+                && bsize / hdr.typesize >= BLOSC_MIN_BUFFERSIZE
+                && bsize == hdr.blocksize;
+            if is_split_block && !bsize.is_multiple_of(hdr.typesize) {
+                // c-blosc rejects this too: the streams would not cover the block.
+                return Err(blosc_err(
                     chunk_key,
-                )?;
-                if stream_scratch.len() != stream_uncomp {
+                    format!(
+                        "split block {j} of {bsize} bytes is not a multiple of typesize {}",
+                        hdr.typesize
+                    ),
+                ));
+            }
+            let nstreams = if is_split_block { hdr.typesize } else { 1 };
+            let stream_uncomp = bsize / nstreams;
+
+            for _s in 0..nstreams {
+                let Some(&ct_bytes) = src
+                    .get(pos..hdr.cbytes)
+                    .and_then(|s| s.first_chunk::<4>())
+                else {
                     return Err(blosc_err(
                         chunk_key,
-                        format!(
-                            "block {j} stream decoded {} bytes, expected {stream_uncomp}",
-                            stream_scratch.len()
-                        ),
+                        format!("truncated stream header in block {j}"),
+                    ));
+                };
+                let ctbytes_raw = i32::from_le_bytes(ct_bytes);
+                pos += 4;
+                if ctbytes_raw < 0 {
+                    return Err(blosc_err(
+                        chunk_key,
+                        format!("negative stream cbytes {ctbytes_raw} in block {j}"),
                     ));
                 }
-                block_scratch.extend_from_slice(&stream_scratch);
-            }
-        }
+                let ctbytes = ctbytes_raw as usize;
+                if ctbytes == 0 {
+                    // Zero-run optimization: stream is all zero bytes.
+                    block_scratch.resize(block_scratch.len() + stream_uncomp, 0u8);
+                    continue;
+                }
+                if pos + ctbytes > hdr.cbytes {
+                    return Err(blosc_err(
+                        chunk_key,
+                        format!("truncated stream payload in block {j} (need {ctbytes})"),
+                    ));
+                }
+                let comp_slice = &src[pos..pos + ctbytes];
+                pos += ctbytes;
 
-        // Apply inverse filter(s) to the decoded block.
-        let filtered = if do_bitshuffle {
-            if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
-                unbitshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
+                if ctbytes == stream_uncomp {
+                    // Uncompressed stream (stored verbatim because compression did not shrink it).
+                    block_scratch.extend_from_slice(comp_slice);
+                } else {
+                    stream_scratch.clear();
+                    decompress_blosc_stream(
+                        compcode,
+                        comp_slice,
+                        stream_uncomp,
+                        stream_scratch,
+                        chunk_key,
+                    )?;
+                    if stream_scratch.len() != stream_uncomp {
+                        return Err(blosc_err(
+                            chunk_key,
+                            format!(
+                                "block {j} stream decoded {} bytes, expected {stream_uncomp}",
+                                stream_scratch.len()
+                            ),
+                        ));
+                    }
+                    block_scratch.extend_from_slice(stream_scratch);
+                }
+            }
+
+            // Apply inverse filter(s) to the decoded block.
+            let filtered = if do_bitshuffle {
+                if blosc_block_is_bitshuffled(bsize, hdr.typesize) {
+                    unbitshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?
+                } else {
+                    block_scratch.clone()
+                }
+            } else if do_shuffle {
+                unshuffle_bytes(block_scratch, hdr.typesize, chunk_key)?
             } else {
                 block_scratch.clone()
-            }
-        } else if do_shuffle {
-            unshuffle_bytes(&block_scratch, hdr.typesize, chunk_key)?
-        } else {
-            block_scratch.clone()
-        };
+            };
 
-        let dst_start = j * hdr.blocksize;
-        out[dst_start..dst_start + bsize].copy_from_slice(&filtered);
-    }
+            out_block.copy_from_slice(&filtered);
+            Ok(())
+        },
+    )?;
 
     if do_delta {
         // Blosc delta filter stores differences relative to the first block's reference bytes.
