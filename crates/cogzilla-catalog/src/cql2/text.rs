@@ -17,9 +17,34 @@ use serde_json::{Value, json};
 use crate::CatalogError;
 use crate::datetime::normalize_rfc3339_timestamp;
 
+/// Largest integer magnitude (`2^53`) that round-trips losslessly through IEEE 754 `f64`.
+const MAX_EXACT_F64_INT: u64 = 1u64 << 53;
+
+#[inline]
+fn fits_exact_f64_i64(v: i64) -> bool {
+    v.unsigned_abs() <= MAX_EXACT_F64_INT
+}
+
+#[inline]
+fn fits_exact_f64_u64(v: u64) -> bool {
+    v <= MAX_EXACT_F64_INT
+}
+
 /// The CQL2 JSON for a CQL2 text filter.
+///
+/// Integers within `±2^53` are written as floats for titiler-pgstac hash compatibility, while
+/// integers outside that range are preserved as exact JSON integers to avoid `f64` rounding.
 pub fn to_json(text: &str) -> Result<Value, CatalogError> {
-    let mut parser = Parser { src: text, pos: 0, depth: 0 };
+    parse_to_json(text, false)
+}
+
+/// The CQL2 JSON for a CQL2 text filter, preserving all integer literals as exact JSON integers.
+pub fn to_json_exact(text: &str) -> Result<Value, CatalogError> {
+    parse_to_json(text, true)
+}
+
+fn parse_to_json(text: &str, preserve_ints: bool) -> Result<Value, CatalogError> {
+    let mut parser = Parser { src: text, pos: 0, depth: 0, preserve_ints };
     let expr = parser.expr()?;
     parser.skip_space();
     if parser.pos != parser.src.len() {
@@ -32,21 +57,37 @@ pub fn to_json(text: &str) -> Result<Value, CatalogError> {
 }
 
 /// A filter given as CQL2 JSON where text was expected, as the reference's converter
-/// writes it back: operators in lower case, timestamps in UTC, every number a float, and
-/// nothing kept in an expression but what CQL2 puts there.
+/// writes it back: operators in lower case, timestamps in UTC, lossless numbers as floats,
+/// and nothing kept in an expression but what CQL2 puts there.
 pub fn json_to_json(filter: &Value) -> Result<Value, CatalogError> {
-    let expr = tidy(filter, 0)?;
+    normalize_json(filter, false)
+}
+
+/// A filter given as CQL2 JSON, normalized while preserving all integer literals as exact JSON
+/// integers.
+pub fn json_to_json_exact(filter: &Value) -> Result<Value, CatalogError> {
+    normalize_json(filter, true)
+}
+
+fn normalize_json(filter: &Value, preserve_ints: bool) -> Result<Value, CatalogError> {
+    let expr = tidy(filter, 0, preserve_ints)?;
     if op_of(&expr).is_none() || !is_boolean(&expr) {
         return Err(CatalogError::InvalidCql2("the filter is not a valid CQL2 boolean expression".into()));
     }
     Ok(expr)
 }
 
-/// Every number in a JSON value as a float: `50` is written `50.0`.
+/// Every lossless-in-`f64` number in a JSON value as a float: `50` is written `50.0`, while
+/// integers with `|n| > 2^53` stay exact JSON integers.
 fn numbers_as_floats(value: &mut Value) {
     match value {
         Value::Number(n) if !n.is_f64() => {
-            if let Some(f) = n.as_f64().and_then(serde_json::Number::from_f64) {
+            let lossless = n
+                .as_i64()
+                .map(fits_exact_f64_i64)
+                .or_else(|| n.as_u64().map(fits_exact_f64_u64))
+                .unwrap_or(false);
+            if lossless && let Some(f) = n.as_f64().and_then(serde_json::Number::from_f64) {
                 *n = f;
             }
         }
@@ -56,7 +97,7 @@ fn numbers_as_floats(value: &mut Value) {
     }
 }
 
-fn tidy(v: &Value, depth: usize) -> Result<Value, CatalogError> {
+fn tidy(v: &Value, depth: usize, preserve_ints: bool) -> Result<Value, CatalogError> {
     if depth > MAX_DEPTH {
         return Err(CatalogError::InvalidCql2("the filter is nested too deeply".into()));
     }
@@ -76,10 +117,14 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, CatalogError> {
         Value::Bool(_) | Value::String(_) => Ok(v.clone()),
         Value::Number(_) => {
             let mut number = v.clone();
-            numbers_as_floats(&mut number);
+            if !preserve_ints {
+                numbers_as_floats(&mut number);
+            }
             Ok(number)
         }
-        Value::Array(items) => Ok(Value::Array(items.iter().map(|i| tidy(i, depth + 1)).collect::<Result<_, _>>()?)),
+        Value::Array(items) => {
+            Ok(Value::Array(items.iter().map(|i| tidy(i, depth + 1, preserve_ints)).collect::<Result<_, _>>()?))
+        }
         Value::Object(fields) => {
             if let Some(name) = fields.get("op") {
                 let (Some(name), Some(args)) = (name.as_str(), fields.get("args").and_then(Value::as_array)) else {
@@ -87,7 +132,7 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, CatalogError> {
                 };
                 let lower = name.to_lowercase();
                 let name = if lower == "isnull" { "isNull" } else { lower.as_str() };
-                let args = args.iter().map(|a| tidy(a, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+                let args = args.iter().map(|a| tidy(a, depth + 1, preserve_ints)).collect::<Result<Vec<_>, _>>()?;
                 Ok(op(name, args))
             } else if let Some(name) = fields.get("property") {
                 let name = name
@@ -116,14 +161,16 @@ fn tidy(v: &Value, depth: usize) -> Result<Value, CatalogError> {
                     .iter()
                     .map(|end| match end {
                         Value::String(text) => instant(text),
-                        other => tidy(other, depth + 1),
+                        other => tidy(other, depth + 1, preserve_ints),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(json!({ "interval": ends }))
             } else if fields.contains_key("bbox") || fields.get("type").is_some_and(|t| t.is_string() && t != "GeometryCollection") {
                 // A box or a GeoJSON geometry is kept whole.
                 let mut shape = v.clone();
-                numbers_as_floats(&mut shape);
+                if !preserve_ints {
+                    numbers_as_floats(&mut shape);
+                }
                 Ok(shape)
             } else {
                 Err(CatalogError::InvalidCql2("not a CQL2 expression".into()))
@@ -165,6 +212,7 @@ struct Parser<'a> {
     src: &'a str,
     pos: usize,
     depth: usize,
+    preserve_ints: bool,
 }
 
 impl Parser<'_> {
@@ -390,12 +438,47 @@ impl Parser<'_> {
         Ok(left)
     }
 
+    fn int_value(&self, v: i64) -> Value {
+        if !self.preserve_ints && fits_exact_f64_i64(v) {
+            json!(v as f64)
+        } else {
+            json!(v)
+        }
+    }
+
+    fn uint_value(&self, v: u64) -> Value {
+        if !self.preserve_ints && fits_exact_f64_u64(v) {
+            json!(v as f64)
+        } else {
+            json!(v)
+        }
+    }
+
+    fn negate_number(&self, n: &serde_json::Number) -> Value {
+        if let Some(i) = n.as_i64() {
+            if let Some(neg) = i.checked_neg() {
+                return self.int_value(neg);
+            }
+            return self.uint_value(i.unsigned_abs());
+        }
+        if let Some(u) = n.as_u64() {
+            if u <= i64::MAX as u64 {
+                return self.int_value(-(u as i64));
+            }
+            if u == (i64::MAX as u64) + 1 {
+                return self.int_value(i64::MIN);
+            }
+            return json!(-(u as f64));
+        }
+        json!(-n.as_f64().unwrap_or(0.0))
+    }
+
     fn unary(&mut self) -> Result<Value, CatalogError> {
         if self.eat("-") {
             let inner = self.nested(Self::unary)?;
-            return Ok(match inner.as_f64() {
-                Some(n) => json!(-n),
-                None => op("*", vec![json!(-1.0), inner]),
+            return Ok(match &inner {
+                Value::Number(n) => self.negate_number(n),
+                _ => op("*", vec![self.int_value(-1), inner]),
             });
         }
         if self.eat("+") {
@@ -416,17 +499,30 @@ impl Parser<'_> {
         if end == 0 {
             return Err(self.unexpected());
         }
+        let mut is_float_syntax = false;
         if bytes.get(end) == Some(&b'.') {
+            is_float_syntax = true;
             end += 1 + digits(end + 1);
         }
         if matches!(bytes.get(end), Some(b'e' | b'E')) {
             let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
             let exponent = digits(end + 1 + sign);
             if exponent > 0 {
+                is_float_syntax = true;
                 end += 1 + sign + exponent;
             }
         }
         let text = &self.rest()[..end];
+        if !is_float_syntax {
+            if let Ok(v) = text.parse::<i64>() {
+                self.pos += end;
+                return Ok(self.int_value(v));
+            }
+            if let Ok(v) = text.parse::<u64>() {
+                self.pos += end;
+                return Ok(self.uint_value(v));
+            }
+        }
         let value: f64 = text
             .parse()
             .map_err(|_| CatalogError::InvalidCql2(format!("'{text}' is not a number")))?;
@@ -903,7 +999,7 @@ fn is_boolean(v: &Value) -> bool {
 /// Used by the tests: the JSON whether or not it passes the schema check.
 #[cfg(test)]
 fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
-    let mut parser = Parser { src: text, pos: 0, depth: 0 };
+    let mut parser = Parser { src: text, pos: 0, depth: 0, preserve_ints: false };
     let expr = parser.expr()?;
     parser.skip_space();
     if parser.pos != parser.src.len() {
@@ -1042,5 +1138,53 @@ mod tests {
             Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
         ));
         assert!(parse_only("a").is_ok_and(|(_, valid)| !valid));
+    }
+
+    #[test]
+    fn large_int64_literals_are_not_rounded_to_f64() {
+        let a = 9_007_199_254_740_992_i64; // 2^53
+        let b = 9_007_199_254_740_993_i64; // 2^53 + 1
+        let c = 9_007_199_254_740_994_i64; // 2^53 + 2
+
+        // Exact mode preserves every integer literal as a JSON integer.
+        for (text, expected) in [
+            (format!("scene_no = {a}"), a),
+            (format!("scene_no = {b}"), b),
+            (format!("scene_no = {c}"), c),
+            (format!("scene_no = -{b}"), -b),
+            (format!("scene_no = {}", i64::MAX), i64::MAX),
+            (format!("scene_no = {}", i64::MIN), i64::MIN),
+        ] {
+            let parsed = to_json_exact(&text).unwrap();
+            assert_eq!(parsed["args"][1].as_i64(), Some(expected), "{text}: {parsed}");
+            assert!(!parsed["args"][1].is_f64(), "{text}: {parsed}");
+
+            let normalized = json_to_json_exact(&parsed).unwrap();
+            assert_eq!(normalized["args"][1].as_i64(), Some(expected), "{text}: {normalized}");
+        }
+
+        // u64::MAX is also preserved as an exact JSON unsigned integer.
+        let umax_text = format!("scene_no = {}", u64::MAX);
+        let parsed_umax = to_json_exact(&umax_text).unwrap();
+        assert_eq!(parsed_umax["args"][1].as_u64(), Some(u64::MAX));
+        let norm_umax = json_to_json_exact(&parsed_umax).unwrap();
+        assert_eq!(norm_umax["args"][1].as_u64(), Some(u64::MAX));
+
+        // Even pgSTAC-compat to_json / json_to_json never corrupts integers outside ±2^53.
+        for (text, expected) in [
+            (format!("scene_no = {b}"), b),
+            (format!("scene_no = -{b}"), -b),
+            (format!("scene_no = {}", i64::MIN), i64::MIN),
+        ] {
+            let compat = to_json(&text).unwrap();
+            assert_eq!(compat["args"][1].as_i64(), Some(expected), "{text}: {compat}");
+            let compat_json = json_to_json(&compat).unwrap();
+            assert_eq!(compat_json["args"][1].as_i64(), Some(expected), "{text}: {compat_json}");
+        }
+
+        // Fractional floats remain floats in exact mode.
+        let frac = to_json_exact("cloud_cover < 10.5").unwrap();
+        assert_eq!(frac["args"][1].as_f64(), Some(10.5));
+        assert!(frac["args"][1].is_f64());
     }
 }

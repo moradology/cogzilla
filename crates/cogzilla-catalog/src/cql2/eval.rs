@@ -114,13 +114,13 @@ impl Cql2Filter {
         let ast = if lang == "cql2-json" {
             let given: Value = serde_json::from_str(filter)
                 .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_text::json_to_json(&given)?
+            cql2_text::json_to_json_exact(&given)?
         } else if filter.trim_start().starts_with('{') {
             let given: Value = serde_json::from_str(filter)
                 .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_text::json_to_json(&given)?
+            cql2_text::json_to_json_exact(&given)?
         } else {
-            cql2_text::to_json(filter)?
+            cql2_text::to_json_exact(filter)?
         };
         let canonical = ast.to_string();
         let mut props = BTreeSet::new();
@@ -286,7 +286,8 @@ pub fn datetime_contains_instant(query: (Option<i128>, Option<i128>), ns: i128) 
 enum Literal {
     Null,
     Bool(bool),
-    Num(f64),
+    Int(i128),
+    Float(f64),
     Str(String),
     TimestampNs(i128),
     Interval(Option<i128>, Option<i128>),
@@ -296,7 +297,15 @@ fn parse_literal(v: &Value) -> Option<Literal> {
     match v {
         Value::Null => Some(Literal::Null),
         Value::Bool(b) => Some(Literal::Bool(*b)),
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()).map(Literal::Num),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(Literal::Int(i128::from(i)))
+            } else if let Some(u) = n.as_u64() {
+                Some(Literal::Int(i128::from(u)))
+            } else {
+                n.as_f64().filter(|x| x.is_finite()).map(Literal::Float)
+            }
+        }
         Value::String(s) => Some(Literal::Str(s.clone())),
         Value::Object(map) => {
             if let Some(ts) = map.get("timestamp").and_then(Value::as_str) {
@@ -518,14 +527,27 @@ where
         return TriBool::Unknown;
     };
     match (bound, lit) {
-        (PropertyBound::Float(bmin, bmax), Literal::Num(c)) => {
+        (PropertyBound::Float(bmin, bmax), Literal::Float(c)) => {
             interval_cmp_f64(op, bmin, bmax, *c, no_nulls)
         }
-        (PropertyBound::Int(bmin, bmax), Literal::Num(c)) => {
-            if c.is_nan() {
+        (PropertyBound::Float(bmin, bmax), Literal::Int(c)) => {
+            let (Some(min_vs_c), Some(max_vs_c)) =
+                (cmp_f64_i128(bmin, *c), cmp_f64_i128(bmax, *c))
+            else {
                 return TriBool::Unknown;
-            }
-            interval_cmp_f64(op, bmin as f64, bmax as f64, *c, no_nulls)
+            };
+            interval_cmp_asym(op, min_vs_c, max_vs_c, bmin == bmax, no_nulls)
+        }
+        (PropertyBound::Int(bmin, bmax), Literal::Int(c)) => {
+            interval_cmp_ord(op, i128::from(bmin), i128::from(bmax), *c, no_nulls)
+        }
+        (PropertyBound::Int(bmin, bmax), Literal::Float(c)) => {
+            let (Some(min_vs_c), Some(max_vs_c)) =
+                (cmp_i128_f64(i128::from(bmin), *c), cmp_i128_f64(i128::from(bmax), *c))
+            else {
+                return TriBool::Unknown;
+            };
+            interval_cmp_asym(op, min_vs_c, max_vs_c, bmin == bmax, no_nulls)
         }
         (PropertyBound::Bool(bmin, bmax), Literal::Bool(c)) => {
             interval_cmp_ord(op, bmin, bmax, *c, no_nulls)
@@ -597,90 +619,122 @@ fn eval_str_values_cmp(op: &str, vals: &[String], c: &str, no_nulls: bool) -> Tr
     }
 }
 
-fn interval_cmp_f64(op: &str, bmin: f64, bmax: f64, c: f64, no_nulls: bool) -> TriBool {
-    if !bmin.is_finite() || !bmax.is_finite() || !c.is_finite() {
-        return TriBool::Unknown;
+/// Exact mathematical comparison of an `i128` against a finite `f64` without rounding `i` to `f64`.
+fn cmp_i128_f64(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if !f.is_finite() {
+        return None;
     }
-    interval_cmp_ord_with(
-        op,
-        bmin,
-        bmax,
-        c,
-        no_nulls,
-        |a, b| a.total_cmp(&b),
-    )
+    // 2^127 and -2^127 are exact in IEEE 754 f64.
+    const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
+    if f >= TWO_POW_127 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_POW_127 {
+        return Some(Ordering::Greater);
+    }
+    let trunc = f.trunc();
+    let t = trunc as i128;
+    let frac = f - trunc;
+    Some(match i.cmp(&t) {
+        Ordering::Less => Ordering::Less,
+        Ordering::Greater => Ordering::Greater,
+        Ordering::Equal => {
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    })
+}
+
+fn cmp_f64_i128(f: f64, i: i128) -> Option<std::cmp::Ordering> {
+    cmp_i128_f64(i, f).map(std::cmp::Ordering::reverse)
+}
+
+fn cmp_finite_f64(a: f64, b: f64) -> Option<std::cmp::Ordering> {
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    a.partial_cmp(&b)
+}
+
+fn interval_cmp_f64(op: &str, bmin: f64, bmax: f64, c: f64, no_nulls: bool) -> TriBool {
+    let (Some(min_vs_c), Some(max_vs_c)) = (cmp_finite_f64(bmin, c), cmp_finite_f64(bmax, c)) else {
+        return TriBool::Unknown;
+    };
+    interval_cmp_asym(op, min_vs_c, max_vs_c, bmin == bmax, no_nulls)
 }
 
 fn interval_cmp_ord<T: Ord + Copy>(op: &str, bmin: T, bmax: T, c: T, no_nulls: bool) -> TriBool {
-    interval_cmp_ord_with(op, bmin, bmax, c, no_nulls, |a, b| a.cmp(&b))
+    interval_cmp_asym(op, bmin.cmp(&c), bmax.cmp(&c), bmin == bmax, no_nulls)
 }
 
-fn interval_cmp_ord_with<T: Copy, F>(
+fn interval_cmp_asym(
     op: &str,
-    bmin: T,
-    bmax: T,
-    c: T,
+    min_vs_c: std::cmp::Ordering,
+    max_vs_c: std::cmp::Ordering,
+    single_point: bool,
     no_nulls: bool,
-    cmp: F,
-) -> TriBool
-where
-    F: Fn(T, T) -> std::cmp::Ordering,
-{
+) -> TriBool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     match op {
         "=" => {
-            if cmp(c, bmin) == Less || cmp(c, bmax) == Greater {
+            if min_vs_c == Greater || max_vs_c == Less {
                 TriBool::False
-            } else if no_nulls && cmp(bmin, bmax) == Equal && cmp(bmin, c) == Equal {
+            } else if no_nulls && single_point && min_vs_c == Equal {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         "<>" => {
-            if cmp(bmin, bmax) == Equal && cmp(bmin, c) == Equal {
+            if single_point && min_vs_c == Equal {
                 if no_nulls {
                     TriBool::False
                 } else {
                     TriBool::Unknown
                 }
-            } else if no_nulls && (cmp(c, bmin) == Less || cmp(c, bmax) == Greater) {
+            } else if no_nulls && (min_vs_c == Greater || max_vs_c == Less) {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         "<" => {
-            if cmp(bmin, c) != Less {
+            if min_vs_c != Less {
                 TriBool::False
-            } else if no_nulls && cmp(bmax, c) == Less {
+            } else if no_nulls && max_vs_c == Less {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         "<=" => {
-            if cmp(bmin, c) == Greater {
+            if min_vs_c == Greater {
                 TriBool::False
-            } else if no_nulls && cmp(bmax, c) != Greater {
+            } else if no_nulls && max_vs_c != Greater {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         ">" => {
-            if cmp(bmax, c) != Greater {
+            if max_vs_c != Greater {
                 TriBool::False
-            } else if no_nulls && cmp(bmin, c) == Greater {
+            } else if no_nulls && min_vs_c == Greater {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
         ">=" => {
-            if cmp(bmax, c) == Less {
+            if max_vs_c == Less {
                 TriBool::False
-            } else if no_nulls && cmp(bmin, c) != Less {
+            } else if no_nulls && min_vs_c != Less {
                 TriBool::True
             } else {
                 TriBool::Unknown
@@ -785,13 +839,38 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum EvalValue {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    Str(String),
+    TimestampNs(i128),
+    Bbox([f64; 4]),
+}
+
+impl From<RowValue> for EvalValue {
+    fn from(v: RowValue) -> Self {
+        match v {
+            RowValue::Null => Self::Null,
+            RowValue::Bool(b) => Self::Bool(b),
+            RowValue::Int(i) => Self::Int(i128::from(i)),
+            RowValue::Float(f) => Self::Float(f),
+            RowValue::Str(s) => Self::Str(s),
+            RowValue::TimestampNs(ns) => Self::TimestampNs(ns),
+            RowValue::Bbox(bb) => Self::Bbox(bb),
+        }
+    }
+}
+
 fn eval_node_row<F>(node: &Value, lookup: &F) -> TriBool
 where
     F: Fn(&str) -> Option<RowValue>,
 {
     eval_cql2_node(node, &|op, args| match op {
         "isNull" if args.len() == 1 => match eval_expr_row(&args[0], lookup) {
-            Some(RowValue::Null) | None => TriBool::True,
+            Some(EvalValue::Null) | None => TriBool::True,
             Some(_) => TriBool::False,
         },
         "=" | "<>" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
@@ -801,10 +880,10 @@ where
             let Some(rv) = eval_expr_row(&args[1], lookup) else {
                 return TriBool::Unknown;
             };
-            if matches!(lv, RowValue::Null) || matches!(rv, RowValue::Null) {
+            if matches!(lv, EvalValue::Null) || matches!(rv, EvalValue::Null) {
                 return TriBool::Unknown;
             }
-            compare_row_values(op, &lv, &rv)
+            compare_eval_values(op, &lv, &rv)
         }
         "between" if args.len() == 3 => {
             let Some(xv) = eval_expr_row(&args[0], lookup) else {
@@ -816,19 +895,19 @@ where
             let Some(hi) = eval_expr_row(&args[2], lookup) else {
                 return TriBool::Unknown;
             };
-            if matches!(xv, RowValue::Null)
-                || matches!(lo, RowValue::Null)
-                || matches!(hi, RowValue::Null)
+            if matches!(xv, EvalValue::Null)
+                || matches!(lo, EvalValue::Null)
+                || matches!(hi, EvalValue::Null)
             {
                 return TriBool::Unknown;
             }
-            compare_row_values(">=", &xv, &lo).and(compare_row_values("<=", &xv, &hi))
+            compare_eval_values(">=", &xv, &lo).and(compare_eval_values("<=", &xv, &hi))
         }
         "in" if args.len() == 2 => {
             let Some(xv) = eval_expr_row(&args[0], lookup) else {
                 return TriBool::Unknown;
             };
-            if matches!(xv, RowValue::Null) {
+            if matches!(xv, EvalValue::Null) {
                 return TriBool::Unknown;
             }
             let Some(items) = args[1].as_array() else {
@@ -840,11 +919,11 @@ where
                     acc = acc.or(TriBool::Unknown);
                     continue;
                 };
-                if matches!(iv, RowValue::Null) {
+                if matches!(iv, EvalValue::Null) {
                     acc = acc.or(TriBool::Unknown);
                     continue;
                 }
-                acc = acc.or(compare_row_values("=", &xv, &iv));
+                acc = acc.or(compare_eval_values("=", &xv, &iv));
                 if acc == TriBool::True {
                     return TriBool::True;
                 }
@@ -891,38 +970,84 @@ where
         return Some((s, true));
     }
     match eval_expr_row(node, lookup)? {
-        RowValue::Str(s) => Some((s, false)),
+        EvalValue::Str(s) => Some((s, false)),
         _ => None,
     }
 }
 
-fn eval_expr_row<F>(node: &Value, lookup: &F) -> Option<RowValue>
+fn eval_expr_row<F>(node: &Value, lookup: &F) -> Option<EvalValue>
 where
     F: Fn(&str) -> Option<RowValue>,
 {
     match node {
-        Value::Null => Some(RowValue::Null),
-        Value::Bool(b) => Some(RowValue::Bool(*b)),
-        Value::Number(n) => Some(RowValue::Float(n.as_f64()?)),
-        Value::String(s) => Some(RowValue::Str(s.clone())),
+        Value::Null => Some(EvalValue::Null),
+        Value::Bool(b) => Some(EvalValue::Bool(*b)),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(EvalValue::Int(i128::from(i)))
+            } else if let Some(u) = n.as_u64() {
+                Some(EvalValue::Int(i128::from(u)))
+            } else {
+                n.as_f64().filter(|f| f.is_finite()).map(EvalValue::Float)
+            }
+        }
+        Value::String(s) => Some(EvalValue::Str(s.clone())),
         Value::Object(obj) => {
             if let Some(prop) = obj.get("property").and_then(Value::as_str) {
-                return Some(lookup(prop).unwrap_or(RowValue::Null));
+                return Some(lookup(prop).map_or(EvalValue::Null, EvalValue::from));
             }
             if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
                 let (ns, _) = parse_rfc3339_to_utc_ns(ts)?;
-                return Some(RowValue::TimestampNs(ns));
+                return Some(EvalValue::TimestampNs(ns));
             }
             if let Some(d) = obj.get("date").and_then(Value::as_str) {
                 let (ns, _) = parse_rfc3339_to_utc_ns(d)?;
-                return Some(RowValue::TimestampNs(ns));
+                return Some(EvalValue::TimestampNs(ns));
             }
             if let Some(op) = obj.get("op").and_then(Value::as_str)
                 && let Some(args) = obj.get("args").and_then(Value::as_array)
             {
                 if matches!(op, "+" | "-" | "*" | "/" | "%" | "^" | "div") && args.len() == 2 {
-                    let a = row_as_f64(&eval_expr_row(&args[0], lookup)?)?;
-                    let b = row_as_f64(&eval_expr_row(&args[1], lookup)?)?;
+                    let lv = eval_expr_row(&args[0], lookup)?;
+                    let rv = eval_expr_row(&args[1], lookup)?;
+                    if let (EvalValue::Int(a), EvalValue::Int(b)) = (&lv, &rv) {
+                        match op {
+                            "+" => {
+                                if let Some(v) = a.checked_add(*b) {
+                                    return Some(EvalValue::Int(v));
+                                }
+                            }
+                            "-" => {
+                                if let Some(v) = a.checked_sub(*b) {
+                                    return Some(EvalValue::Int(v));
+                                }
+                            }
+                            "*" => {
+                                if let Some(v) = a.checked_mul(*b) {
+                                    return Some(EvalValue::Int(v));
+                                }
+                            }
+                            "%" => {
+                                if *b == 0 {
+                                    return None;
+                                }
+                                if let Some(v) = a.checked_rem(*b) {
+                                    return Some(EvalValue::Int(v));
+                                }
+                            }
+                            "div" => {
+                                if *b == 0 {
+                                    return None;
+                                }
+                                if let Some(v) = a.checked_div(*b) {
+                                    return Some(EvalValue::Int(v));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let a = eval_as_f64(&lv)?;
+                    let b = eval_as_f64(&rv)?;
                     let out = match op {
                         "+" => a + b,
                         "-" => a - b,
@@ -948,15 +1073,15 @@ where
                         "^" => a.powf(b),
                         _ => return None,
                     };
-                    return out.is_finite().then_some(RowValue::Float(out));
+                    return out.is_finite().then_some(EvalValue::Float(out));
                 }
                 if matches!(op, "casei" | "accenti") && args.len() == 1 {
                     let s = match eval_expr_row(&args[0], lookup)? {
-                        RowValue::Str(s) => s,
-                        RowValue::Null => return Some(RowValue::Null),
+                        EvalValue::Str(s) => s,
+                        EvalValue::Null => return Some(EvalValue::Null),
                         _ => return None,
                     };
-                    return Some(RowValue::Str(s.to_lowercase()));
+                    return Some(EvalValue::Str(s.to_lowercase()));
                 }
             }
             None
@@ -965,30 +1090,28 @@ where
     }
 }
 
-fn row_as_f64(v: &RowValue) -> Option<f64> {
+fn eval_as_f64(v: &EvalValue) -> Option<f64> {
     match v {
-        RowValue::Int(i) => Some(*i as f64),
-        RowValue::Float(f) if f.is_finite() => Some(*f),
+        EvalValue::Int(i) => Some(*i as f64),
+        EvalValue::Float(f) if f.is_finite() => Some(*f),
         _ => None,
     }
 }
 
-fn compare_row_values(op: &str, a: &RowValue, b: &RowValue) -> TriBool {
+fn compare_eval_values(op: &str, a: &EvalValue, b: &EvalValue) -> TriBool {
     use std::cmp::Ordering;
     let ord: Option<Ordering> = match (a, b) {
-        (RowValue::Int(x), RowValue::Int(y)) => Some(x.cmp(y)),
-        (RowValue::Int(x), RowValue::Float(y)) if y.is_finite() => Some((*x as f64).total_cmp(y)),
-        (RowValue::Float(x), RowValue::Int(y)) if x.is_finite() => Some(x.total_cmp(&(*y as f64))),
-        (RowValue::Float(x), RowValue::Float(y)) if x.is_finite() && y.is_finite() => {
-            Some(x.total_cmp(y))
-        }
-        (RowValue::Str(x), RowValue::Str(y)) => Some(x.cmp(y)),
-        (RowValue::Bool(x), RowValue::Bool(y)) => Some(x.cmp(y)),
-        (RowValue::TimestampNs(x), RowValue::TimestampNs(y)) => Some(x.cmp(y)),
-        (RowValue::TimestampNs(x), RowValue::Str(y)) => {
+        (EvalValue::Int(x), EvalValue::Int(y)) => Some(x.cmp(y)),
+        (EvalValue::Int(x), EvalValue::Float(y)) => cmp_i128_f64(*x, *y),
+        (EvalValue::Float(x), EvalValue::Int(y)) => cmp_f64_i128(*x, *y),
+        (EvalValue::Float(x), EvalValue::Float(y)) => cmp_finite_f64(*x, *y),
+        (EvalValue::Str(x), EvalValue::Str(y)) => Some(x.cmp(y)),
+        (EvalValue::Bool(x), EvalValue::Bool(y)) => Some(x.cmp(y)),
+        (EvalValue::TimestampNs(x), EvalValue::TimestampNs(y)) => Some(x.cmp(y)),
+        (EvalValue::TimestampNs(x), EvalValue::Str(y)) => {
             parse_rfc3339_to_utc_ns(y).map(|(yn, _)| x.cmp(&yn))
         }
-        (RowValue::Str(x), RowValue::TimestampNs(y)) => {
+        (EvalValue::Str(x), EvalValue::TimestampNs(y)) => {
             parse_rfc3339_to_utc_ns(x).map(|(xn, _)| xn.cmp(y))
         }
         _ => None,
@@ -1017,15 +1140,15 @@ where
             return literal_to_ts_interval(&lit);
         }
         match eval_expr_row(v, lookup)? {
-            RowValue::TimestampNs(ns) => Some((Some(ns), Some(ns))),
-            RowValue::Str(s) => {
+            EvalValue::TimestampNs(ns) => Some((Some(ns), Some(ns))),
+            EvalValue::Str(s) => {
                 let (ns, date_only) = parse_rfc3339_to_utc_ns(&s)?;
                 Some((
                     Some(ns),
                     Some(if date_only { ns + NS_PER_DAY - 1 } else { ns }),
                 ))
             }
-            RowValue::Null => None,
+            EvalValue::Null => None,
             _ => None,
         }
     };
@@ -1240,5 +1363,216 @@ mod tests {
             "id" => Some(RowValue::Str("S2B_20240615".into())),
             _ => Some(RowValue::Null),
         }));
+    }
+
+    #[test]
+    fn cql2_int64_precision_around_two_pow_53_text_json_and_pruning() {
+        const A: i64 = 9_007_199_254_740_992; // 2^53
+        const B: i64 = 9_007_199_254_740_993; // 2^53 + 1
+        const C: i64 = 9_007_199_254_740_994; // 2^53 + 2
+        let rows = [("A", A), ("B", B), ("C", C)];
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "scene_no = 9007199254740993",
+                r#"{"op":"=","args":[{"property":"scene_no"},9007199254740993]}"#,
+                &["B"],
+            ),
+            (
+                "scene_no > 9007199254740992",
+                r#"{"op":">","args":[{"property":"scene_no"},9007199254740992]}"#,
+                &["B", "C"],
+            ),
+            (
+                "scene_no < 9007199254740994",
+                r#"{"op":"<","args":[{"property":"scene_no"},9007199254740994]}"#,
+                &["A", "B"],
+            ),
+            (
+                "scene_no != 9007199254740993",
+                r#"{"op":"<>","args":[{"property":"scene_no"},9007199254740993]}"#,
+                &["A", "C"],
+            ),
+            (
+                "scene_no <= 9007199254740993",
+                r#"{"op":"<=","args":[{"property":"scene_no"},9007199254740993]}"#,
+                &["A", "B"],
+            ),
+            (
+                "scene_no >= 9007199254740993",
+                r#"{"op":">=","args":[{"property":"scene_no"},9007199254740993]}"#,
+                &["B", "C"],
+            ),
+            (
+                "scene_no BETWEEN 9007199254740993 AND 9007199254740994",
+                r#"{"op":"between","args":[{"property":"scene_no"},9007199254740993,9007199254740994]}"#,
+                &["B", "C"],
+            ),
+            (
+                "scene_no IN (9007199254740993, 9007199254740994)",
+                r#"{"op":"in","args":[{"property":"scene_no"},[9007199254740993,9007199254740994]]}"#,
+                &["B", "C"],
+            ),
+        ];
+
+        for &(text_expr, json_expr, expected) in cases {
+            for (expr, lang) in [(text_expr, "cql2-text"), (json_expr, "cql2-json")] {
+                let f = Cql2Filter::parse(expr, Some(lang)).unwrap();
+                let eval_hits: Vec<&str> = rows
+                    .iter()
+                    .filter(|&&(_, v)| f.eval_row(&|_| Some(RowValue::Int(v))))
+                    .map(|&(name, _)| name)
+                    .collect();
+                assert_eq!(eval_hits, expected, "eval_row failed for {lang}: {expr}");
+
+                // Single-value row-group stats must prune non-matching groups identically.
+                let prune_hits: Vec<&str> = rows
+                    .iter()
+                    .filter(|&&(_, v)| {
+                        f.prune_with(&|_| {
+                            Some(ColumnStatSummary {
+                                bound: Some(PropertyBound::Int(v, v)),
+                                null_count: Some(0),
+                                num_rows: Some(1),
+                            })
+                        }) == PruneDecision::MaybeMatch
+                    })
+                    .map(|&(name, _)| name)
+                    .collect();
+                assert_eq!(prune_hits, expected, "prune_with failed for {lang}: {expr}");
+            }
+        }
+    }
+
+    #[test]
+    fn cql2_negative_int64_and_mixed_int_float_comparisons() {
+        const NA: i64 = -9_007_199_254_740_994;
+        const NB: i64 = -9_007_199_254_740_993;
+        const NC: i64 = -9_007_199_254_740_992;
+        let rows = [("NA", NA), ("NB", NB), ("NC", NC)];
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "scene_no = -9007199254740993",
+                r#"{"op":"=","args":[{"property":"scene_no"},-9007199254740993]}"#,
+                &["NB"],
+            ),
+            (
+                "scene_no > -9007199254740994",
+                r#"{"op":">","args":[{"property":"scene_no"},-9007199254740994]}"#,
+                &["NB", "NC"],
+            ),
+            (
+                "scene_no < -9007199254740992",
+                r#"{"op":"<","args":[{"property":"scene_no"},-9007199254740992]}"#,
+                &["NA", "NB"],
+            ),
+            (
+                "scene_no BETWEEN -9007199254740994 AND -9007199254740993",
+                r#"{"op":"between","args":[{"property":"scene_no"},-9007199254740994,-9007199254740993]}"#,
+                &["NA", "NB"],
+            ),
+            (
+                "scene_no IN (-9007199254740993)",
+                r#"{"op":"in","args":[{"property":"scene_no"},[-9007199254740993]]}"#,
+                &["NB"],
+            ),
+        ];
+
+        for &(text_expr, json_expr, expected) in cases {
+            for (expr, lang) in [(text_expr, "cql2-text"), (json_expr, "cql2-json")] {
+                let f = Cql2Filter::parse(expr, Some(lang)).unwrap();
+                let eval_hits: Vec<&str> = rows
+                    .iter()
+                    .filter(|&&(_, v)| f.eval_row(&|_| Some(RowValue::Int(v))))
+                    .map(|&(name, _)| name)
+                    .collect();
+                assert_eq!(eval_hits, expected, "eval_row failed for {lang}: {expr}");
+
+                let prune_hits: Vec<&str> = rows
+                    .iter()
+                    .filter(|&&(_, v)| {
+                        f.prune_with(&|_| {
+                            Some(ColumnStatSummary {
+                                bound: Some(PropertyBound::Int(v, v)),
+                                null_count: Some(0),
+                                num_rows: Some(1),
+                            })
+                        }) == PruneDecision::MaybeMatch
+                    })
+                    .map(|&(name, _)| name)
+                    .collect();
+                assert_eq!(prune_hits, expected, "prune_with failed for {lang}: {expr}");
+            }
+        }
+
+        // Exact i128 vs f64 total ordering without casting i64 -> f64.
+        use std::cmp::Ordering;
+        assert_eq!(
+            cmp_i128_f64(9_007_199_254_740_993, 9_007_199_254_740_992.0),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_i128_f64(9_007_199_254_740_992, 9_007_199_254_740_992.0),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp_i128_f64(-9_007_199_254_740_993, -9_007_199_254_740_992.0),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_i128_f64(i128::from(i64::MAX), 9_223_372_036_854_775_808.0),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_i128_f64(i128::from(i64::MIN), -9_223_372_036_854_775_808.0),
+            Some(Ordering::Equal)
+        );
+        // Fractional controls (positive and negative).
+        assert_eq!(cmp_i128_f64(1, 1.5), Some(Ordering::Less));
+        assert_eq!(cmp_i128_f64(2, 1.5), Some(Ordering::Greater));
+        assert_eq!(cmp_i128_f64(0, 0.5), Some(Ordering::Less));
+        assert_eq!(cmp_i128_f64(1, 0.5), Some(Ordering::Greater));
+        assert_eq!(cmp_i128_f64(0, -0.5), Some(Ordering::Greater));
+        assert_eq!(cmp_i128_f64(-1, -0.5), Some(Ordering::Less));
+        assert_eq!(cmp_i128_f64(-1, -1.5), Some(Ordering::Greater));
+        assert_eq!(cmp_i128_f64(-2, -1.5), Some(Ordering::Less));
+        assert_eq!(cmp_i128_f64(0, -0.0), Some(Ordering::Equal));
+        assert_eq!(cmp_i128_f64(0, f64::NAN), None);
+        assert_eq!(cmp_i128_f64(0, f64::INFINITY), None);
+
+        // Mixed Int row vs Float literal filter (e.g., 9007199254740992.0).
+        let f_gt_float = Cql2Filter::parse("scene_no > 9007199254740992.0", None).unwrap();
+        assert!(!f_gt_float.eval_row(&|_| Some(RowValue::Int(9_007_199_254_740_992))));
+        assert!(f_gt_float.eval_row(&|_| Some(RowValue::Int(9_007_199_254_740_993))));
+        assert_eq!(
+            f_gt_float.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::Int(
+                    9_007_199_254_740_992,
+                    9_007_199_254_740_992
+                )),
+                null_count: Some(0),
+                num_rows: Some(1),
+            })),
+            PruneDecision::DefiniteSkip
+        );
+        assert_eq!(
+            f_gt_float.prune_with(&|_| Some(ColumnStatSummary {
+                bound: Some(PropertyBound::Int(
+                    9_007_199_254_740_993,
+                    9_007_199_254_740_993
+                )),
+                null_count: Some(0),
+                num_rows: Some(1),
+            })),
+            PruneDecision::MaybeMatch
+        );
+
+        // Fractional float control on both Int and Float rows.
+        let f_frac = Cql2Filter::parse("cloud_cover < 10.5", None).unwrap();
+        assert!(f_frac.eval_row(&|_| Some(RowValue::Float(10.4))));
+        assert!(!f_frac.eval_row(&|_| Some(RowValue::Float(10.5))));
+        assert!(f_frac.eval_row(&|_| Some(RowValue::Int(10))));
+        assert!(!f_frac.eval_row(&|_| Some(RowValue::Int(11))));
     }
 }
