@@ -57,9 +57,12 @@ mod browser_bindings {
 
     /// Register an in-memory GeoTIFF byte buffer under a virtual URL (e.g. `local://myfile.tif`)
     /// so drag-and-drop local files work with zero upload.
+    ///
+    /// Accepts owned `Vec<u8>` so `wasm-bindgen` copies the JS `Uint8Array` into linear memory
+    /// once and transfers ownership directly into `Bytes::from(bytes)` without a second copy.
     #[wasm_bindgen]
-    pub fn register_local_cog(name: String, bytes: &[u8]) {
-        engine().register_local_cog(name, Bytes::copy_from_slice(bytes));
+    pub fn register_local_cog(name: String, bytes: Vec<u8>) {
+        engine().register_local_cog(name, Bytes::from(bytes));
     }
 
     /// Clear all registered `local://` COGs, opened dataset handles, and decoded block/chunk
@@ -147,6 +150,78 @@ mod browser_bindings {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Pre-parse and validate `RenderOptions` JSON once per layer, returning an integer handle
+    /// for use with [`render_tile_with_handle`] to avoid per-tile JSON deserialization.
+    #[wasm_bindgen]
+    pub fn compile_render_options(options_json: String) -> Result<u32, JsValue> {
+        let opts: RenderOptions = if options_json.trim().is_empty() {
+            RenderOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
+        engine().compile_render_options(opts).map_err(to_js_error)
+    }
+
+    /// Release a handle previously created by [`compile_render_options`].
+    #[wasm_bindgen]
+    pub fn drop_render_options(handle: u32) {
+        engine().drop_render_options(handle);
+    }
+
+    /// Render a 256×256 PNG tile using a pre-compiled handle from [`compile_render_options`].
+    #[wasm_bindgen]
+    pub async fn render_tile_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let bytes = engine()
+            .render_tile_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Pre-parse and validate `ZarrRenderOptions` JSON once per layer, returning an integer handle
+    /// for use with [`render_zarr_tile_with_handle`].
+    #[wasm_bindgen]
+    pub fn compile_zarr_options(options_json: String) -> Result<u32, JsValue> {
+        let opts: ZarrRenderOptions = if options_json.trim().is_empty() {
+            ZarrRenderOptions::default()
+        } else {
+            serde_json::from_str(&options_json).map_err(|e| {
+                to_js_error(WasmError::bad_request(format!("invalid options_json: {e}")))
+            })?
+        };
+        engine().compile_zarr_options(opts).map_err(to_js_error)
+    }
+
+    /// Release a handle previously created by [`compile_zarr_options`].
+    #[wasm_bindgen]
+    pub fn drop_zarr_options(handle: u32) {
+        engine().drop_zarr_options(handle);
+    }
+
+    /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        let bytes = engine()
+            .render_zarr_tile_with_handle(&url, z, x, y, handle)
+            .await
+            .map_err(to_js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
     /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).
     #[wasm_bindgen]
@@ -154,16 +229,43 @@ mod browser_bindings {
         engine().set_zarr_latest_ttl(std::time::Duration::from_millis(u64::from(ms)));
     }
 
-    /// Return live client-side cache & fetch telemetry.
+    /// Direct JS-accessible cache & fetch telemetry (avoids `serde_json` + `JSON.parse` overhead).
+    /// Counters are exposed as `f64` (exact up to `2^53`) to match JS `Number` arithmetic.
     #[wasm_bindgen]
-    pub fn cache_stats() -> Result<JsValue, JsValue> {
+    pub struct WasmCacheStatsJs {
+        #[wasm_bindgen(readonly)]
+        pub opened_cogs: usize,
+        #[wasm_bindgen(readonly)]
+        pub cached_blocks: usize,
+        #[wasm_bindgen(readonly)]
+        pub cache_hits: f64,
+        #[wasm_bindgen(readonly)]
+        pub cache_misses: f64,
+        #[wasm_bindgen(readonly)]
+        pub remote_bytes_fetched: f64,
+        #[wasm_bindgen(readonly)]
+        pub tiles_rendered: f64,
+    }
+
+    /// Return live client-side cache & fetch telemetry without JSON serialization.
+    #[wasm_bindgen]
+    pub fn cache_stats() -> WasmCacheStatsJs {
         let stats = engine().cache_stats();
-        serialize_to_js(&stats)
+        WasmCacheStatsJs {
+            opened_cogs: stats.opened_cogs,
+            cached_blocks: stats.cached_blocks,
+            cache_hits: stats.cache_hits as f64,
+            cache_misses: stats.cache_misses as f64,
+            remote_bytes_fetched: stats.remote_bytes_fetched as f64,
+            tiles_rendered: stats.tiles_rendered as f64,
+        }
     }
 }
 
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
-    cache_stats, clear_caches, open_cog, open_zarr, register_local_cog, render_tile,
-    render_zarr_tile, set_zarr_latest_ttl_ms,
+    WasmCacheStatsJs, cache_stats, clear_caches, compile_render_options, compile_zarr_options,
+    drop_render_options, drop_zarr_options, open_cog, open_zarr, register_local_cog, render_tile,
+    render_tile_with_handle, render_zarr_tile, render_zarr_tile_with_handle,
+    set_zarr_latest_ttl_ms,
 };
