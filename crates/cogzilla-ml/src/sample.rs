@@ -386,10 +386,24 @@ async fn read_catalog_scenes<S: ByteStore>(
     .await?;
 
     let geo = parse_geo_metadata(&meta)?;
-    let covering = geo
-        .as_ref()
-        .and_then(|g| g.primary())
-        .and_then(|c| c.covering_bbox.as_ref());
+    let primary_geo = geo.as_ref().and_then(|g| g.primary());
+    if let Some(col) = primary_geo {
+        match col.crs_state() {
+            cogzilla_tiler::parquet::GeoCrsState::DefaultCrs84 => {}
+            cogzilla_tiler::parquet::GeoCrsState::Unknown => {
+                return Err(MlError::InvalidArgument(format!(
+                    "GeoParquet catalog {uri:?} has unknown CRS (\"crs\": null); declare EPSG:4326 / OGC:CRS84 or omit \"crs\" for default OGC:CRS84"
+                )));
+            }
+            cogzilla_tiler::parquet::GeoCrsState::Declared(crs) if !crs.is_wgs84() => {
+                return Err(MlError::InvalidArgument(format!(
+                    "GeoParquet catalog {uri:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
+                )));
+            }
+            cogzilla_tiler::parquet::GeoCrsState::Declared(_) => {}
+        }
+    }
+    let covering = primary_geo.and_then(|c| c.covering_bbox.as_ref());
     let bbox_cols = find_bbox_cols(&meta, covering).ok_or_else(|| {
         MlError::InvalidArgument(format!(
             "GeoParquet catalog {uri:?} has no bbox covering columns"

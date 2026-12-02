@@ -108,7 +108,10 @@ pub struct GeoParquetV11Spec {
     pub bbox: Option<[f64; 4]>,
     /// Name of the nested `bbox` struct column (default `"bbox"`), if present.
     pub bbox_column: Option<String>,
-    /// Optional PROJJSON or string CRS identifier; `None` implies default `OGC:CRS84`.
+    /// GeoParquet 1.1 `crs` value:
+    /// - `None`: omit `"crs"` (default `OGC:CRS84` / WGS84 lon/lat)
+    /// - `Some(Value::Null)`: write explicit `"crs": null` (unknown CRS)
+    /// - `Some(Value::Object(_))` / `Some(Value::String(_))`: declared PROJJSON or CRS identifier
     pub crs: Option<Value>,
 }
 

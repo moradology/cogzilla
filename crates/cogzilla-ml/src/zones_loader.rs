@@ -1,6 +1,7 @@
 //! Unified vector feature loader supporting GeoParquet, FlatGeobuf, and GeoJSON / GeoJSONSeq
 //! for `--aoi` intersection and on-the-fly `burn_zones_to_grid` label rasterization.
 
+use cogzilla_tiler::parquet::GeoCrsState;
 use cogzilla_tiler::zones::{
     ZoneCrsInfo, ZoneFeature, ZoneGeometry, ZoneSource, geojson_str_to_zone_features,
     geojson_value_to_zone_features,
@@ -34,7 +35,7 @@ pub async fn load_zone_features<S: ByteStore + Clone>(
     }
 
     let source = ZoneSource::open_with_store(store, uri, DEFAULT_MAX_ZONES_BYTES).await?;
-    let crs = resolve_zone_crs(source.crs_info().as_ref());
+    let crs = resolve_zone_crs(source.crs_info().as_ref())?;
     let cols: Option<Vec<String>> = attribute.map(|a| vec![a.to_string()]);
     let mut stream = source
         .prepare_query(query_bbox, None, cols.as_deref(), DEFAULT_MAX_FEATURES)
@@ -46,7 +47,7 @@ pub async fn load_zone_features<S: ByteStore + Clone>(
     Ok((features, crs))
 }
 
-fn resolve_zone_crs(info: Option<&ZoneCrsInfo>) -> CrsModel {
+fn resolve_zone_crs(info: Option<&ZoneCrsInfo>) -> Result<CrsModel, MlError> {
     if let Some(ci) = info {
         match ci {
             ZoneCrsInfo::Fgb(meta) => {
@@ -54,24 +55,33 @@ fn resolve_zone_crs(info: Option<&ZoneCrsInfo>) -> CrsModel {
                     && meta.code <= i32::from(u16::MAX)
                     && let Ok(crs) = CrsModel::from_epsg(meta.code as u16)
                 {
-                    return crs;
+                    return Ok(crs);
                 }
             }
-            ZoneCrsInfo::GeoParquet(gc) => {
+            ZoneCrsInfo::GeoParquet(GeoCrsState::DefaultCrs84) => {
+                return Ok(CrsModel::from_epsg(4326).expect("EPSG:4326"));
+            }
+            ZoneCrsInfo::GeoParquet(GeoCrsState::Unknown) => {
+                return Err(MlError::InvalidArgument(
+                    "GeoParquet geometry column declares an unknown CRS (\"crs\": null); declare a CRS in metadata"
+                        .into(),
+                ));
+            }
+            ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(gc)) => {
                 if let Some(code) = gc.code
                     && code > 0
                     && code <= i64::from(u16::MAX)
                     && let Ok(crs) = CrsModel::from_epsg(code as u16)
                 {
-                    return crs;
+                    return Ok(crs);
                 }
                 if gc.is_wgs84() {
-                    return CrsModel::from_epsg(4326).expect("EPSG:4326");
+                    return Ok(CrsModel::from_epsg(4326).expect("EPSG:4326"));
                 }
             }
         }
     }
-    CrsModel::from_epsg(4326).expect("EPSG:4326")
+    Ok(CrsModel::from_epsg(4326).expect("EPSG:4326"))
 }
 
 /// Parse GeoJSON (`FeatureCollection`, `Feature`, or `Geometry`) or GeoJSONSeq (RFC 8142).

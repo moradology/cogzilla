@@ -45,6 +45,54 @@ pub struct BboxCovering {
     pub ymax: Vec<String>,
 }
 
+/// GeoParquet 1.1 CRS state for a geometry column (`columns.<col>.crs`).
+///
+/// GeoParquet 1.1 distinguishes three states:
+/// - [`GeoCrsState::DefaultCrs84`]: `"crs"` key is omitted — coordinates default to `OGC:CRS84` (WGS84 lon/lat).
+/// - [`GeoCrsState::Unknown`]: `"crs": null` was explicitly written — coordinate reference system is unknown.
+/// - [`GeoCrsState::Declared`]: `"crs"` is a declared PROJJSON object or CRS identifier string.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeoCrsState {
+    /// `"crs"` field was omitted; GeoParquet 1.1 defines this as default `OGC:CRS84`.
+    DefaultCrs84,
+    /// `"crs": null` was explicitly written; GeoParquet 1.1 defines this as an unknown CRS.
+    Unknown,
+    /// `"crs"` was explicitly declared (PROJJSON object or string identifier).
+    Declared(GeoCrs),
+}
+
+impl GeoCrsState {
+    /// Return `true` when `"crs"` was omitted and defaults to `OGC:CRS84`.
+    pub fn is_default_crs84(&self) -> bool {
+        matches!(self, Self::DefaultCrs84)
+    }
+
+    /// Return `true` when `"crs": null` explicitly declared an unknown CRS.
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Return the declared [`GeoCrs`], if any.
+    pub fn declared(&self) -> Option<&GeoCrs> {
+        match self {
+            Self::Declared(crs) => Some(crs),
+            Self::DefaultCrs84 | Self::Unknown => None,
+        }
+    }
+
+    /// Return `true` when coordinates are known to be geographic WGS84 lon/lat
+    /// (omitted default `OGC:CRS84`, or explicitly declared `EPSG:4326` / `OGC:CRS84`).
+    ///
+    /// Returns `false` for [`GeoCrsState::Unknown`] and non-WGS84 declared CRSs.
+    pub fn is_wgs84(&self) -> bool {
+        match self {
+            Self::DefaultCrs84 => true,
+            Self::Unknown => false,
+            Self::Declared(crs) => crs.is_wgs84(),
+        }
+    }
+}
+
 /// Parsed GeoParquet `columns.<col>.crs` value (PROJJSON object or string identifier).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoCrs {
@@ -57,63 +105,80 @@ pub struct GeoCrs {
 }
 
 impl GeoCrs {
-    /// Parse a GeoParquet `crs` JSON value. Returns `None` for JSON `null` (which means default `OGC:CRS84`).
-    pub fn from_json(val: &Value) -> Option<Self> {
-        if val.is_null() {
-            return None;
-        }
-        if let Some(s) = val.as_str() {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return None;
+    /// Parse a declared GeoParquet `crs` JSON value (non-null PROJJSON object or non-empty string).
+    fn parse_declared(val: &Value) -> Result<Self, &'static str> {
+        match val {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err("empty CRS string");
+                }
+                let (authority, code, code_str) =
+                    if let Some((auth, rest)) = trimmed.split_once(':') {
+                        let c_num = rest.trim().parse::<i64>().ok();
+                        (
+                            Some(auth.trim().to_string()),
+                            c_num,
+                            Some(rest.trim().to_string()),
+                        )
+                    } else {
+                        (None, None, Some(trimmed.to_string()))
+                    };
+                Ok(Self {
+                    authority,
+                    code,
+                    code_str,
+                    name: Some(trimmed.to_string()),
+                    crs_type: None,
+                    raw: val.clone(),
+                })
             }
-            let (authority, code, code_str) = if let Some((auth, rest)) = trimmed.split_once(':') {
-                let c_num = rest.trim().parse::<i64>().ok();
-                (
-                    Some(auth.trim().to_string()),
-                    c_num,
-                    Some(rest.trim().to_string()),
-                )
-            } else {
-                (None, None, Some(trimmed.to_string()))
-            };
-            return Some(Self {
-                authority,
-                code,
-                code_str,
-                name: Some(trimmed.to_string()),
-                crs_type: None,
-                raw: val.clone(),
-            });
+            Value::Object(map) => {
+                if map.is_empty() {
+                    return Err("empty PROJJSON object");
+                }
+                let id = val.get("id");
+                let authority = id
+                    .and_then(|i| i.get("authority"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let code = id.and_then(|i| {
+                    i.get("code").and_then(Value::as_i64).or_else(|| {
+                        i.get("code")
+                            .and_then(Value::as_str)
+                            .and_then(|s| s.parse().ok())
+                    })
+                });
+                let code_str = id.and_then(|i| {
+                    i.get("code")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| i.get("code").and_then(Value::as_i64).map(|n| n.to_string()))
+                });
+                let name = val.get("name").and_then(Value::as_str).map(str::to_string);
+                let crs_type = val.get("type").and_then(Value::as_str).map(str::to_string);
+
+                Ok(Self {
+                    authority,
+                    code,
+                    code_str,
+                    name,
+                    crs_type,
+                    raw: val.clone(),
+                })
+            }
+            Value::Null => Err("null is not a declared CRS"),
+            _ => Err("expected PROJJSON object, CRS string, or null"),
         }
+    }
 
-        let id = val.get("id");
-        let authority = id
-            .and_then(|i| i.get("authority"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let code = id.and_then(|i| {
-            i.get("code")
-                .and_then(Value::as_i64)
-                .or_else(|| i.get("code").and_then(Value::as_str).and_then(|s| s.parse().ok()))
-        });
-        let code_str = id.and_then(|i| {
-            i.get("code")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| i.get("code").and_then(Value::as_i64).map(|n| n.to_string()))
-        });
-        let name = val.get("name").and_then(Value::as_str).map(str::to_string);
-        let crs_type = val.get("type").and_then(Value::as_str).map(str::to_string);
-
-        Some(Self {
-            authority,
-            code,
-            code_str,
-            name,
-            crs_type,
-            raw: val.clone(),
-        })
+    /// Parse a GeoParquet `crs` JSON value.
+    ///
+    /// Returns `None` for JSON `null` (unknown CRS in GeoParquet 1.1) or invalid CRS JSON values.
+    /// Prefer [`GeoColumnMeta::crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
+    /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
+    pub fn from_json(val: &Value) -> Option<Self> {
+        Self::parse_declared(val).ok()
     }
 
     /// Return `true` when this CRS denotes geographic WGS84 lon/lat (`EPSG:4326` or `OGC:CRS84`).
@@ -168,9 +233,22 @@ impl GeoCrs {
 pub struct GeoColumnMeta {
     pub encoding: String,
     pub geometry_types: Vec<String>,
+    /// Declared CRS when explicitly present and non-null.
+    ///
+    /// Prefer [`Self::crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
+    /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
     pub crs: Option<GeoCrs>,
+    /// Full GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`).
+    pub crs_state: GeoCrsState,
     pub bbox: Option<[f64; 4]>,
     pub covering_bbox: Option<BboxCovering>,
+}
+
+impl GeoColumnMeta {
+    /// Return the GeoParquet 1.1 CRS state for this geometry column.
+    pub fn crs_state(&self) -> &GeoCrsState {
+        &self.crs_state
+    }
 }
 
 /// Parsed GeoParquet `"geo"` file-level key-value metadata.
@@ -242,7 +320,19 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                         .collect()
                 })
                 .unwrap_or_default();
-            let crs = col.get("crs").and_then(GeoCrs::from_json);
+            let crs_state = match col.get("crs") {
+                None => GeoCrsState::DefaultCrs84,
+                Some(Value::Null) => GeoCrsState::Unknown,
+                Some(crs_val) => {
+                    let parsed = GeoCrs::parse_declared(crs_val).map_err(|msg| {
+                        ParquetError::Format(format!(
+                            "invalid GeoParquet 'crs' metadata for column {col_name:?}: {msg}"
+                        ))
+                    })?;
+                    GeoCrsState::Declared(parsed)
+                }
+            };
+            let crs = crs_state.declared().cloned();
             let bbox = col.get("bbox").and_then(parse_bbox_json);
             let covering_bbox = col
                 .get("covering")
@@ -270,6 +360,7 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                     encoding,
                     geometry_types,
                     crs,
+                    crs_state,
                     bbox,
                     covering_bbox,
                 },

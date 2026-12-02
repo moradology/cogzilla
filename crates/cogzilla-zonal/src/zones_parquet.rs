@@ -12,7 +12,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 use cogzilla_parquet::{
-    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoParquetMeta, LeafColumn, LogicalType,
+    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta, LeafColumn,
+    LogicalType,
     PARQUET_MAGIC, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES, aggregate_rg_bounds,
     decode_row_group_leaves, extract_rg_bbox_stat, find_bbox_cols, footer_tail_range,
     parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
@@ -345,7 +346,7 @@ pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
     bbox_cols: Option<BboxCols>,
     rg_stats: Vec<Option<RowGroupBboxStat>>,
     file_bbox: Option<[f64; 4]>,
-    geo_crs: Option<GeoCrs>,
+    geo_crs_state: Option<GeoCrsState>,
     max_zones_bytes: u64,
     metrics: ZoneReadMetrics,
 }
@@ -606,7 +607,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         let file_bbox = primary_meta
             .and_then(|pm| pm.bbox)
             .or_else(|| aggregate_rg_bounds(&rg_stats));
-        let geo_crs = primary_meta.and_then(|pm| pm.crs.clone());
+        let geo_crs_state = primary_meta.map(|pm| pm.crs_state().clone());
 
         Ok(Self {
             store,
@@ -621,7 +622,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             bbox_cols,
             rg_stats,
             file_bbox,
-            geo_crs,
+            geo_crs_state,
             max_zones_bytes,
             metrics: ZoneReadMetrics {
                 bytes_read,
@@ -634,8 +635,18 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         self.geo_meta.as_ref()
     }
 
+    /// Return the GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`), if `"geo"`
+    /// metadata was present for the primary geometry column.
+    pub fn geo_crs_state(&self) -> Option<&GeoCrsState> {
+        self.geo_crs_state.as_ref()
+    }
+
+    /// Return the declared [`GeoCrs`], if explicitly present and non-null.
+    ///
+    /// Prefer [`Self::geo_crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
+    /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
     pub fn geo_crs(&self) -> Option<&GeoCrs> {
-        self.geo_crs.as_ref()
+        self.geo_crs_state.as_ref().and_then(GeoCrsState::declared)
     }
 
     pub fn file_bbox(&self) -> Option<[f64; 4]> {
@@ -904,6 +915,10 @@ impl<S: ByteStore> std::fmt::Debug for GeoparquetFeatureStream<S> {
 impl<S: ByteStore> GeoparquetFeatureStream<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         self.reader.metrics()
+    }
+
+    pub fn geo_crs_state(&self) -> Option<&GeoCrsState> {
+        self.reader.geo_crs_state()
     }
 
     pub fn geo_crs(&self) -> Option<&GeoCrs> {
@@ -1928,5 +1943,101 @@ pub mod test_parquet_builder {
         file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
         file.extend_from_slice(PARQUET_MAGIC);
         (file, rg_spans)
+    }
+}
+
+#[cfg(test)]
+mod crs_state_tests {
+    #[tokio::test]
+    async fn zone_source_preserves_default_unknown_and_declared_geoparquet_crs_states() {
+        use cogzilla_io::{IoError, MemoryByteStore};
+        use cogzilla_parquet::GeoCrsState;
+        use cogzilla_parquet::writer::{
+            GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_point,
+            write_geoparquet,
+        };
+        use crate::zones::{ZoneCrsInfo, ZoneSource};
+
+        let make_file = |crs: Option<serde_json::Value>| {
+            let cols = [WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![Some(encode_wkb_point(1.0, 2.0))]),
+            )];
+            let geo = GeoParquetV11Spec {
+                geometry_types: vec!["Point".into()],
+                bbox_column: None,
+                crs,
+                ..GeoParquetV11Spec::default()
+            };
+            write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
+        };
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://default.parquet", make_file(None));
+        store.insert(
+            "mem://unknown.parquet",
+            make_file(Some(serde_json::Value::Null)),
+        );
+        store.insert(
+            "mem://crs84.parquet",
+            make_file(Some(serde_json::json!({
+                "type": "GeographicCRS",
+                "name": "WGS 84 (CRS84)",
+                "id": { "authority": "OGC", "code": "CRS84" }
+            }))),
+        );
+        store.insert(
+            "mem://utm10n.parquet",
+            make_file(Some(serde_json::json!({
+                "type": "ProjectedCRS",
+                "name": "WGS 84 / UTM zone 10N",
+                "id": { "authority": "EPSG", "code": 32610 }
+            }))),
+        );
+        store.insert(
+            "mem://invalid.parquet",
+            make_file(Some(serde_json::json!(4326))),
+        );
+
+        let src_default = ZoneSource::open_with_store(store.clone(), "mem://default.parquet", 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            src_default.crs_info(),
+            Some(ZoneCrsInfo::GeoParquet(GeoCrsState::DefaultCrs84))
+        ));
+
+        let src_unknown = ZoneSource::open_with_store(store.clone(), "mem://unknown.parquet", 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            src_unknown.crs_info(),
+            Some(ZoneCrsInfo::GeoParquet(GeoCrsState::Unknown))
+        ));
+
+        let src_crs84 = ZoneSource::open_with_store(store.clone(), "mem://crs84.parquet", 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            src_crs84.crs_info(),
+            Some(ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(ref crs))) if crs.is_wgs84()
+        ));
+
+        let src_utm = ZoneSource::open_with_store(store.clone(), "mem://utm10n.parquet", 0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            src_utm.crs_info(),
+            Some(ZoneCrsInfo::GeoParquet(GeoCrsState::Declared(ref crs)))
+                if !crs.is_wgs84() && crs.code == Some(32610)
+        ));
+
+        let err_invalid = ZoneSource::open_with_store(store, "mem://invalid.parquet", 0)
+            .await
+            .expect_err("invalid numeric GeoParquet crs must fail on open");
+        assert!(
+            matches!(err_invalid, IoError::InvalidZone(_)),
+            "expected InvalidZone, got {err_invalid:?}"
+        );
     }
 }
