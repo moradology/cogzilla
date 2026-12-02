@@ -605,6 +605,10 @@ export function wrapFetchWithPersistentCache(
       return baseFetch(input, init);
     }
 
+    const cacheMode = (init?.cache || (isRequest ? input.cache : 'default') || 'default').toLowerCase();
+    const bypassLookup =
+      cacheMode === 'reload' || cacheMode === 'no-store' || cacheMode === 'no-cache';
+
     const reqHeaders = new Headers(
       init?.headers ?? (isRequest ? input.headers : undefined),
     );
@@ -613,23 +617,31 @@ export function wrapFetchWithPersistentCache(
     const ifMatch = reqHeaders.get('if-match');
     const requestedVersion = ifMatch ? `etag:${ifMatch.trim()}` : null;
 
-    // Try persistent cache lookup first
-    const hit = await cache.get(url, rangeKey, requestedVersion);
-    if (hit) {
-      const respHeaders = new Headers();
-      if (hit.contentRange) respHeaders.set('content-range', hit.contentRange);
-      if (hit.contentType) respHeaders.set('content-type', hit.contentType);
-      if (hit.etag) respHeaders.set('etag', hit.etag);
-      if (hit.lastModified) respHeaders.set('last-modified', hit.lastModified);
-      respHeaders.set('content-length', String(hit.byteLength));
-      return new Response(hit.bytes, {
-        status: hit.status || (hit.contentRange ? 206 : 200),
-        headers: respHeaders,
-      });
+    // Try persistent cache lookup first unless the caller explicitly requested revalidation
+    if (!bypassLookup) {
+      const hit = await cache.get(url, rangeKey, requestedVersion);
+      if (hit) {
+        const respHeaders = new Headers();
+        if (hit.contentRange) respHeaders.set('content-range', hit.contentRange);
+        if (hit.contentType) respHeaders.set('content-type', hit.contentType);
+        if (hit.etag) respHeaders.set('etag', hit.etag);
+        if (hit.lastModified) respHeaders.set('last-modified', hit.lastModified);
+        respHeaders.set('content-length', String(hit.byteLength));
+        return new Response(hit.bytes, {
+          status: hit.status || (hit.contentRange ? 206 : 200),
+          headers: respHeaders,
+        });
+      }
     }
 
     const resp = await baseFetch(input, init);
-    if ((resp.status === 200 || resp.status === 206) && !isNoStore(resp.headers)) {
+    const cc = (resp.headers.get('cache-control') || '').toLowerCase();
+    const nonReusable = isNoStore(resp.headers) || /\bno-cache\b/.test(cc);
+    if (
+      cacheMode !== 'no-store' &&
+      (resp.status === 200 || resp.status === 206) &&
+      !nonReusable
+    ) {
       // Never buffer an unbounded 200 OK fallback to a Range request here; let SharedFetchPool's
       // bounded ReadableStream.cancel cap handle it instead of draining the whole object into RAM.
       if (rangeHeader && resp.status === 200) {

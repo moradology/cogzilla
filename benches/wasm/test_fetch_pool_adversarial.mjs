@@ -172,3 +172,33 @@ test('SharedFetchPool: new caller after last-consumer abort starts fresh flight 
   assert.equal(originDispatches, 2);
   assert.deepEqual(Array.from(new Uint8Array(await rC.arrayBuffer())), [42, 43, 44, 45]);
 });
+
+test('wrapFetchWithPersistentCache: respects cache:reload/no-store and Cache-Control: no-cache', async () => {
+  let n = 0;
+  const pcache = new PersistentRangeCache({ backend: new SimulatedIdbBackend() });
+  const f = wrapFetchWithPersistentCache(pcache, async () => {
+    n += 1;
+    return new Response(`body-${n}`, {
+      status: 200,
+      headers: { etag: `"e${n}"`, 'cache-control': 'no-cache' },
+    });
+  });
+
+  const t1 = await (await f('https://example.test/meta', { cache: 'default' })).text();
+  const t2 = await (await f('https://example.test/meta', { cache: 'default' })).text();
+  assert.equal(t1, 'body-1');
+  assert.equal(t2, 'body-2');
+  assert.equal(n, 2);
+
+  // Even for cacheable responses, cache: 'reload' must hit origin and refresh
+  let m = 0;
+  const f2 = wrapFetchWithPersistentCache(pcache, async () => {
+    m += 1;
+    return new Response(`v${m}`, { status: 200, headers: { etag: `"v${m}"` } });
+  });
+  assert.equal(await (await f2('https://example.test/static')).text(), 'v1');
+  assert.equal(await (await f2('https://example.test/static')).text(), 'v1');
+  assert.equal(m, 1);
+  assert.equal(await (await f2('https://example.test/static', { cache: 'reload' })).text(), 'v2');
+  assert.equal(m, 2);
+});

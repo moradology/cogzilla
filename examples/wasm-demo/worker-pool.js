@@ -474,6 +474,8 @@ export class CogzillaWorkerPool {
   }
 
   async clearCaches() {
+    this._localCogs.clear();
+    this._compiledOptions.clear();
     this._fetchPool?.clearCache();
     await this._persistentCache?.clear();
     await Promise.all(
