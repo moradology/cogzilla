@@ -95,7 +95,8 @@ class WorkerClient {
       else entry.reject(new Error(error || 'Worker error'));
     };
     worker.onerror = (event) => {
-      this.ready = false;
+      // Reject currently in-flight calls and abort their proxied fetches, but keep `this.ready`
+      // intact because a transient uncaught exception leaves the Worker alive for future requests.
       const err = new Error(event.message || 'Worker runtime error');
       for (const ac of this.fetchControllers.values()) ac.abort();
       this.fetchControllers.clear();

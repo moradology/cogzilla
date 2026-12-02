@@ -66,22 +66,30 @@ test('wrapFetchWithPersistentCache + SharedFetchPool: bounded 4 MiB cap holds on
   assert.ok(bytesPulled <= 5 * 1024 * 1024, `expected <= 5 MiB pulled, got ${bytesPulled}`);
 });
 
-test('SharedFetchPool + PersistentRangeCache: truncated or headerless 206 never poisons cache', async () => {
+test('SharedFetchPool + PersistentRangeCache: truncated 206 never poisons cache; CORS headerless 206 matching range length caches', async () => {
   let mode = 'truncated';
+  let originCalls = 0;
   const rawBaseFetch = async () => {
+    originCalls += 1;
     if (mode === 'truncated') {
       return new Response(new Uint8Array([1, 2]), {
         status: 206,
         headers: { 'content-range': 'bytes 0-3/100', etag: '"v1"' },
       });
     }
-    if (mode === 'missing-cr') {
-      return new Response(new Uint8Array([9, 9, 9, 9]), {
+    if (mode === 'truncated-headerless') {
+      return new Response(new Uint8Array([9, 9]), {
         status: 206,
         headers: { etag: '"v1"' },
       });
     }
-    return new Response(new Uint8Array([10, 20, 30, 40]), {
+    if (mode === 'cors-headerless') {
+      return new Response(new Uint8Array([10, 20, 30, 40]), {
+        status: 206,
+        headers: { etag: '"v1"' },
+      });
+    }
+    return new Response(new Uint8Array([99, 99, 99, 99]), {
       status: 206,
       headers: { 'content-range': 'bytes 0-3/100', etag: '"v1"' },
     });
@@ -95,13 +103,19 @@ test('SharedFetchPool + PersistentRangeCache: truncated or headerless 206 never 
   const r1 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
   assert.equal((await r1.arrayBuffer()).byteLength, 2);
 
-  mode = 'missing-cr';
+  mode = 'truncated-headerless';
   const r2 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
-  assert.deepEqual(Array.from(new Uint8Array(await r2.arrayBuffer())), [9, 9, 9, 9]);
+  assert.equal((await r2.arrayBuffer()).byteLength, 2);
 
-  mode = 'healthy';
+  mode = 'cors-headerless';
   const r3 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
   assert.deepEqual(Array.from(new Uint8Array(await r3.arrayBuffer())), [10, 20, 30, 40]);
+
+  // Subsequent identical request hits L1 cache (0 extra origin calls)
+  const callsBeforeHit = originCalls;
+  const r4 = await pool.fetch('https://example.test/flaky.tif', { headers: { Range: 'bytes=0-3' } });
+  assert.deepEqual(Array.from(new Uint8Array(await r4.arrayBuffer())), [10, 20, 30, 40]);
+  assert.equal(originCalls, callsBeforeHit);
 });
 
 test('SharedFetchPool: If-Match precondition is enforced in cache and in-flight keys', async () => {
@@ -173,32 +187,36 @@ test('SharedFetchPool: new caller after last-consumer abort starts fresh flight 
   assert.deepEqual(Array.from(new Uint8Array(await rC.arrayBuffer())), [42, 43, 44, 45]);
 });
 
-test('wrapFetchWithPersistentCache: respects cache:reload/no-store and Cache-Control: no-cache', async () => {
+test('SharedFetchPool + PersistentRangeCache: respects cache:reload/no-store end-to-end and Cache-Control: no-store', async () => {
   let n = 0;
   const pcache = new PersistentRangeCache({ backend: new SimulatedIdbBackend() });
-  const f = wrapFetchWithPersistentCache(pcache, async () => {
-    n += 1;
-    return new Response(`body-${n}`, {
-      status: 200,
-      headers: { etag: `"e${n}"`, 'cache-control': 'no-cache' },
-    });
+  const pool = new SharedFetchPool({
+    baseFetch: wrapFetchWithPersistentCache(pcache, async () => {
+      n += 1;
+      return new Response(`body-${n}`, {
+        status: 200,
+        headers: { etag: `"e${n}"`, 'cache-control': 'no-store' },
+      });
+    }),
   });
 
-  const t1 = await (await f('https://example.test/meta', { cache: 'default' })).text();
-  const t2 = await (await f('https://example.test/meta', { cache: 'default' })).text();
+  const t1 = await (await pool.fetch('https://example.test/meta', { cache: 'default' })).text();
+  const t2 = await (await pool.fetch('https://example.test/meta', { cache: 'default' })).text();
   assert.equal(t1, 'body-1');
   assert.equal(t2, 'body-2');
   assert.equal(n, 2);
 
-  // Even for cacheable responses, cache: 'reload' must hit origin and refresh
+  // Even for cacheable responses, cache: 'reload' through SharedFetchPool must bypass L1+L2 and refresh
   let m = 0;
-  const f2 = wrapFetchWithPersistentCache(pcache, async () => {
-    m += 1;
-    return new Response(`v${m}`, { status: 200, headers: { etag: `"v${m}"` } });
+  const pool2 = new SharedFetchPool({
+    baseFetch: wrapFetchWithPersistentCache(pcache, async () => {
+      m += 1;
+      return new Response(`v${m}`, { status: 200, headers: { etag: `"v${m}"` } });
+    }),
   });
-  assert.equal(await (await f2('https://example.test/static')).text(), 'v1');
-  assert.equal(await (await f2('https://example.test/static')).text(), 'v1');
+  assert.equal(await (await pool2.fetch('https://example.test/static')).text(), 'v1');
+  assert.equal(await (await pool2.fetch('https://example.test/static')).text(), 'v1');
   assert.equal(m, 1);
-  assert.equal(await (await f2('https://example.test/static', { cache: 'reload' })).text(), 'v2');
+  assert.equal(await (await pool2.fetch('https://example.test/static', { cache: 'reload' })).text(), 'v2');
   assert.equal(m, 2);
 });

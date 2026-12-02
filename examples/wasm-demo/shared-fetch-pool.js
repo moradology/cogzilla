@@ -324,11 +324,16 @@ export class SharedFetchPool {
     const rangeHeader = reqHeaders.get('range');
     const explicitRange = parseExplicitRange(rangeHeader);
     const ifMatch = reqHeaders.get('if-match')?.trim() || null;
+    const cacheMode = (init.cache || (isRequest ? input.cache : 'default') || 'default').toLowerCase();
+    const bypassLookup =
+      cacheMode === 'reload' || cacheMode === 'no-store' || cacheMode === 'no-cache';
 
     // 1. Check compressed-range cache (exact or covered sub-range)
-    const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
-    if (cached) {
-      return this._buildResponse(cached);
+    if (!bypassLookup) {
+      const cached = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
+      if (cached) {
+        return this._buildResponse(cached);
+      }
     }
 
     // 2. Optional pre-dispatch batching queue: if caller aborts during queueDelayMs,
@@ -347,12 +352,14 @@ export class SharedFetchPool {
         signal?.addEventListener('abort', onAbort, { once: true });
       });
       // Re-check cache after queue delay in case an earlier flight populated it
-      const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
-      if (cachedAfter) return this._buildResponse(cachedAfter);
+      if (!bypassLookup) {
+        const cachedAfter = this._lookupCache(url, rangeHeader, explicitRange, ifMatch);
+        if (cachedAfter) return this._buildResponse(cachedAfter);
+      }
     }
 
     // 3. Join an existing shared in-flight fetch or start a new one
-    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}`;
+    const flightKey = `${url}\0${rangeHeader ? rangeHeader.trim().toLowerCase() : 'full'}\0${ifMatch || ''}\0${cacheMode}`;
     let flight = this._inFlight.get(flightKey);
     let isFollower = false;
 
@@ -365,11 +372,15 @@ export class SharedFetchPool {
       const flightRef = { consumers, controller, promise: null };
       flightRef.promise = (async () => {
         try {
-          const resp = await this.baseFetch(url, {
+          const fetchInit = {
             method: 'GET',
             headers: forwardHeaders,
             signal: controller.signal,
-          });
+          };
+          if (cacheMode !== 'default') {
+            fetchInit.cache = cacheMode;
+          }
+          const resp = await this.baseFetch(url, fetchInit);
           let buf;
           let capped200 = false;
           let cappedContentLength = null;
@@ -381,22 +392,33 @@ export class SharedFetchPool {
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
+          if (resp.status === 412 && ifMatch) {
+            this._invalidateUrl(url);
+          }
           const cr = parseContentRange(resp.headers.get('content-range'));
           const is200 = resp.status === 200;
           const is206 = resp.status === 206;
           // A 200 OK body ALWAYS begins at byte 0, never at explicitRange.start.
-          // A 206 Partial Content body is only span-addressable and cacheable when it has a
-          // valid Content-Range whose declared byte length matches the received body length.
+          // A 206 Partial Content body is validated against Content-Range when exposed, or
+          // against the requested explicitRange length when Content-Range is omitted by CORS.
+          const spanStart = is200 ? 0 : cr ? cr.start : explicitRange ? explicitRange.start : null;
+          const spanEnd = is200
+            ? (buf.byteLength > 0 ? buf.byteLength - 1 : 0)
+            : cr
+              ? cr.end
+              : explicitRange
+                ? explicitRange.end
+                : null;
           const valid206Span =
-            is206 && cr !== null && cr.end >= cr.start && buf.byteLength === cr.end - cr.start + 1;
+            is206 &&
+            spanStart !== null &&
+            spanEnd !== null &&
+            spanEnd >= spanStart &&
+            buf.byteLength === spanEnd - spanStart + 1;
           const record = {
             url,
-            start: is200 ? 0 : cr ? cr.start : null,
-            end: is200
-              ? (buf.byteLength > 0 ? buf.byteLength - 1 : 0)
-              : cr
-                ? cr.end
-                : null,
+            start: spanStart,
+            end: spanEnd,
             total: cr
               ? cr.total
               : is200
@@ -410,7 +432,12 @@ export class SharedFetchPool {
             contentType: resp.headers.get('content-type'),
             capped200,
           };
-          if (!capped200 && !isNoStore(resp.headers) && (is200 || valid206Span)) {
+          if (
+            cacheMode !== 'no-store' &&
+            !capped200 &&
+            !isNoStore(resp.headers) &&
+            (is200 || valid206Span)
+          ) {
             this._storeCache(url, is200 ? null : rangeHeader, record);
           }
           return record;

@@ -635,8 +635,7 @@ export function wrapFetchWithPersistentCache(
     }
 
     const resp = await baseFetch(input, init);
-    const cc = (resp.headers.get('cache-control') || '').toLowerCase();
-    const nonReusable = isNoStore(resp.headers) || /\bno-cache\b/.test(cc);
+    const nonReusable = isNoStore(resp.headers);
     if (
       cacheMode !== 'no-store' &&
       (resp.status === 200 || resp.status === 206) &&
@@ -662,12 +661,21 @@ export function wrapFetchWithPersistentCache(
         if (resp.status === 206) {
           const cr = resp.headers.get('content-range');
           const m = cr && /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(cr.trim());
-          if (!m) {
-            cacheable = false;
-          } else {
+          if (m) {
             const expectedLen = Number(m[2]) - Number(m[1]) + 1;
             if (!Number.isFinite(expectedLen) || expectedLen <= 0 || buf.byteLength !== expectedLen) {
               cacheable = false;
+            }
+          } else {
+            // Content-Range is not CORS-safelisted; validate against requested Range length instead.
+            const rm = rangeHeader && /^bytes=(\d+)-(\d+)$/i.exec(rangeHeader.trim());
+            if (!rm) {
+              cacheable = false;
+            } else {
+              const expectedLen = Number(rm[2]) - Number(rm[1]) + 1;
+              if (!Number.isFinite(expectedLen) || expectedLen <= 0 || buf.byteLength !== expectedLen) {
+                cacheable = false;
+              }
             }
           }
         }
