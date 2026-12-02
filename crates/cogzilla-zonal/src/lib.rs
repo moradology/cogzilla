@@ -115,7 +115,7 @@ pub use self::coverage::{
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
 };
 pub use self::crs::parse_coord_crs_with_epsg;
-pub use self::error::ZonalError;
+pub use self::error::{ErrorKind, ZonalError};
 pub use self::histogram::{
     AscendingBins, Binner, HistDtype, bin_edges, bin_of, sorted_bin_ranges, unsorted_counts,
     unsorted_weighted_counts,

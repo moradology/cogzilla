@@ -268,7 +268,7 @@ pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
 };
 #[cfg(feature = "zarr")]
-pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, read_coord_1d_values};
+pub use cogzilla_zarr::{CfTimeUnits, CoordValues, ZarrError, ZarrErrorKind, read_coord_1d_values};
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{

@@ -39,6 +39,7 @@
 //! assert_eq!(grid.rows, 256 * 5);
 //! ```
 
+pub use cogzilla_io::ErrorKind;
 use thiserror::Error;
 
 pub mod catalog;
@@ -69,6 +70,30 @@ pub enum CatalogError {
 }
 
 impl CatalogError {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::InvalidJson(_) | Self::InvalidCql2(_) | Self::BadRequest(_) => {
+                ErrorKind::InvalidInput
+            }
+            Self::NotFound(_) => ErrorKind::NotFound,
+            Self::Parquet(err) => match err {
+                cogzilla_parquet::ParquetError::Unsupported(_) => ErrorKind::Unsupported,
+                cogzilla_parquet::ParquetError::UnknownColumn { .. } => ErrorKind::InvalidInput,
+                cogzilla_parquet::ParquetError::Format(_)
+                | cogzilla_parquet::ParquetError::Thrift(_)
+                | cogzilla_parquet::ParquetError::Codec(_)
+                | _ => ErrorKind::Corrupt,
+            },
+            Self::Codec(err) => match err {
+                cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
+                cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
+                _ => ErrorKind::Corrupt,
+            },
+            Self::Io(err) => err.kind(),
+        }
+    }
+
     /// Whether this error is fatal (such as an SSRF `IoError::Forbidden`) and must abort
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
@@ -87,3 +112,96 @@ pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,
 };
+
+#[cfg(test)]
+mod error_kind_tests {
+    use super::*;
+    use cogzilla_codec::CodecError;
+    use cogzilla_io::IoError;
+    use cogzilla_parquet::ParquetError;
+
+    #[test]
+    fn catalog_error_kind_classifies_every_variant() {
+        assert_eq!(
+            CatalogError::InvalidJson("unexpected eof".into()).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            CatalogError::InvalidCql2("unknown op".into()).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            CatalogError::BadRequest("missing bbox".into()).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            CatalogError::NotFound("collection".into()).kind(),
+            ErrorKind::NotFound
+        );
+
+        // ParquetError variants
+        assert_eq!(
+            CatalogError::Parquet(ParquetError::Unsupported("v2".into())).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            CatalogError::Parquet(ParquetError::UnknownColumn {
+                path: vec!["assets".into()],
+            })
+            .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            CatalogError::Parquet(ParquetError::Format("bad magic".into())).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            CatalogError::Parquet(ParquetError::Thrift("truncated".into())).kind(),
+            ErrorKind::Corrupt
+        );
+        assert_eq!(
+            CatalogError::Parquet(ParquetError::Codec("bad page".into())).kind(),
+            ErrorKind::Corrupt
+        );
+
+        // CodecError variants
+        assert_eq!(
+            CatalogError::Codec(CodecError::Unsupported("lz4".into())).kind(),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            CatalogError::Codec(CodecError::OutputLimitExceeded { limit: 1024 }).kind(),
+            ErrorKind::LimitExceeded
+        );
+        assert_eq!(
+            CatalogError::Codec(CodecError::Deflate("corrupt".into())).kind(),
+            ErrorKind::Corrupt
+        );
+
+        // Delegated IoError variants
+        assert_eq!(
+            CatalogError::Io(IoError::Forbidden("https://blocked".into())).kind(),
+            ErrorKind::Forbidden
+        );
+        assert_eq!(
+            CatalogError::Io(IoError::HttpStatus {
+                status: 404,
+                url: "https://ex/cat.parquet".into(),
+            })
+            .kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            CatalogError::Io(IoError::UpstreamTimeout("5s".into())).kind(),
+            ErrorKind::Timeout
+        );
+        assert_eq!(
+            CatalogError::Io(IoError::ResponseTooLarge {
+                limit: 1024,
+                actual: Some(2048),
+            })
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+    }
+}

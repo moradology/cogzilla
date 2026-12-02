@@ -136,6 +136,7 @@ fn zarr_err_ref(err: &ZarrError) -> PyErr {
         }
         ZarrError::UpstreamTimeout { .. } => TimeoutError::new_err(err.to_string()),
         ZarrError::Io { .. }
+        | ZarrError::Forbidden(_)
         | ZarrError::UpstreamRefused { .. }
         | ZarrError::UpstreamError { .. } => IoError::new_err(err.to_string()),
         other => CogzillaError::new_err(other.to_string()),

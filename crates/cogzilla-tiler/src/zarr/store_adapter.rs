@@ -398,7 +398,7 @@ pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> 
             key,
             status: *status,
         }),
-        IoError::Forbidden(_) => Err(ZarrError::UpstreamRefused { key, status: 403 }),
+        IoError::Forbidden(_) => Err(ZarrError::Forbidden(key)),
         IoError::Unsupported(detail) => Err(ZarrError::UnsupportedOperation {
             detail: detail.clone(),
         }),
@@ -488,6 +488,9 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
     match err {
         ZarrError::NotFound { key } => TilerError::NotFound(cogzilla_io::redact_http_url(&key)),
         ZarrError::OutOfBounds { detail } => TilerError::NotFound(redact_urls_in_text(&detail)),
+        ZarrError::Forbidden(detail) => {
+            TilerError::Io(IoError::Forbidden(redact_urls_in_text(&detail)))
+        }
         ZarrError::UpstreamRefused { key, status } => {
             let safe = cogzilla_io::redact_http_url(&key);
             TilerError::Io(IoError::Forbidden(format!(
@@ -690,10 +693,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
             });
         }
         if cogzilla_io::check_uri_allowed(trimmed).is_err() {
-            return Err(ZarrError::UpstreamRefused {
-                key: cogzilla_io::redact_http_url(trimmed),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(trimmed)));
         }
         if is_remote_zarr_uri(trimmed) {
             return Ok(Self::ByteStore {
@@ -1362,16 +1362,10 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
         if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: cogzilla_io::redact_http_url(uri),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(uri)));
         }
         if cogzilla_io::check_uri_allowed(uri).is_err() {
-            return Err(ZarrError::UpstreamRefused {
-                key: cogzilla_io::redact_http_url(uri),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(cogzilla_io::redact_http_url(uri)));
         }
         Ok(())
     }
@@ -1565,7 +1559,7 @@ mod tests {
             );
         };
 
-        // 1. map_io_err: 403 -> UpstreamRefused, Forbidden -> UpstreamRefused, 500 -> UpstreamError.
+        // 1. map_io_err: 403 -> UpstreamRefused, Forbidden -> Forbidden, 500 -> UpstreamError.
         let refused = map_io_err::<()>(
             signed.to_string(),
             IoError::HttpStatus {
@@ -1574,6 +1568,7 @@ mod tests {
             },
         )
         .unwrap_err();
+        assert!(matches!(refused, ZarrError::UpstreamRefused { status: 403, .. }));
         assert_redacted(&refused.to_string(), "map_io_err 403");
 
         let forbidden = map_io_err::<()>(
@@ -1581,6 +1576,7 @@ mod tests {
             IoError::Forbidden(cogzilla_io::redact_http_url(signed)),
         )
         .unwrap_err();
+        assert!(matches!(forbidden, ZarrError::Forbidden(_)));
         assert_redacted(&forbidden.to_string(), "map_io_err Forbidden");
 
         let upstream = map_io_err::<()>(
@@ -1693,6 +1689,7 @@ mod tests {
 
         // 6. zarr_err_to_tiler_err defense-in-depth redaction.
         for err in [
+            ZarrError::Forbidden(signed.to_string()),
             ZarrError::UpstreamRefused {
                 key: signed.to_string(),
                 status: 403,
@@ -1716,6 +1713,10 @@ mod tests {
 
     #[test]
     fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
+        let forbidden = zarr_err_to_tiler_err(ZarrError::Forbidden("s3://blocked/store".into()));
+        assert!(matches!(forbidden, TilerError::Io(IoError::Forbidden(_))));
+        assert!(forbidden.is_fatal(), "Forbidden must remain fatal");
+
         let refused = zarr_err_to_tiler_err(ZarrError::UpstreamRefused {
             key: "s3://private/store".into(),
             status: 403,

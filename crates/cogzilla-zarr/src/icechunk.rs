@@ -1045,16 +1045,10 @@ impl IcechunkStore {
                 .iter()
                 .any(|p| vcc_prefix_matches(p.as_str(), uri))
         {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(uri.to_string()));
         }
         if self.backing.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(uri.to_string()));
         }
         self.backing.check_external_uri(uri)
     }
@@ -1978,9 +1972,9 @@ pub mod tests {
         // Must NOT fetch man_t1_right!
         assert!(gets_used <= 6, "unexpectedly eager manifest reads: {gets_used}");
 
-        // Querying [0, 1] hits unauthorized virtual chunk container -> 403 UpstreamRefused!
+        // Querying [0, 1] hits unauthorized virtual chunk container -> Forbidden!
         let err = store_main.get("temp/c/0/1").await.unwrap_err();
-        assert!(matches!(err, ZarrError::UpstreamRefused { status: 403, .. }));
+        assert!(matches!(err, ZarrError::Forbidden(_)));
     }
 
     #[test]

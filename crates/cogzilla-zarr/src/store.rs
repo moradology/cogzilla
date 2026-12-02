@@ -123,10 +123,7 @@ pub(crate) fn local_path_from_uri(uri: &str) -> Result<&str, ZarrError> {
         } else if rest.starts_with('/') {
             Ok(rest)
         } else {
-            Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            })
+            Err(ZarrError::Forbidden(uri.to_string()))
         }
     } else {
         Ok(uri)
@@ -247,10 +244,7 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
         if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(uri.to_string()));
         }
         Ok(())
     }

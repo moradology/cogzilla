@@ -171,6 +171,35 @@ pub use temporal::{
     harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
 };
 
+/// High-level cause classification for [`ZarrError`], mirroring `cogzilla_io::ErrorKind`
+/// without adding a dependency edge from `cogzilla-zarr` to `cogzilla-io`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ZarrErrorKind {
+    /// Malformed or invalid caller input (bad selection, ambiguous variable, non-Zarr prefix).
+    InvalidInput,
+    /// Requested store, group, variable, key, or chunk does not exist.
+    NotFound,
+    /// Query or `sel` value falls outside the array's spatial or coordinate extent.
+    OutOfBounds,
+    /// Access refused by local policy/allowlist or upstream authentication/authorization.
+    Forbidden,
+    /// Zarr version, data type, rank, codec, CRS, calendar, grid, or operation is not supported.
+    Unsupported,
+    /// Request or decoded chunk exceeded a configured policy cap or size limit.
+    LimitExceeded,
+    /// Remote origin or upstream service failed or returned a truncated response.
+    Upstream,
+    /// Upstream store operation timed out.
+    Timeout,
+    /// Metadata JSON, schema fields, or compressed chunk stream is structurally corrupt.
+    Corrupt,
+    /// Generic store or filesystem I/O failure.
+    Io,
+    /// Unexpected internal error.
+    Internal,
+}
+
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -247,6 +276,8 @@ pub enum ZarrError {
     OutOfBounds { detail: String },
     #[error("unsupported store operation: {detail}")]
     UnsupportedOperation { detail: String },
+    #[error("access forbidden: {0}")]
+    Forbidden(String),
     #[error("origin refused access to {key:?} (HTTP {status})")]
     UpstreamRefused { key: String, status: u16 },
     #[error("origin timed out reading {key:?}: {detail}")]
@@ -259,6 +290,40 @@ pub enum ZarrError {
         computed: usize,
         cap: usize,
     },
+}
+
+impl ZarrError {
+    /// Classify this error into a high-level [`ZarrErrorKind`] cause.
+    pub fn kind(&self) -> ZarrErrorKind {
+        match self {
+            Self::NotFound { .. }
+            | Self::GroupNotFound { .. }
+            | Self::VariableNotFound { .. }
+            | Self::MissingChunk { .. } => ZarrErrorKind::NotFound,
+            Self::OutOfBounds { .. } | Self::SelOutOfRange { .. } => ZarrErrorKind::OutOfBounds,
+            Self::Forbidden(_) | Self::UpstreamRefused { .. } => ZarrErrorKind::Forbidden,
+            Self::UpstreamTimeout { .. } => ZarrErrorKind::Timeout,
+            Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } => ZarrErrorKind::LimitExceeded,
+            Self::UnsupportedVersion(_)
+            | Self::UnsupportedSampleType(_)
+            | Self::UnsupportedRank(_)
+            | Self::UnsupportedCodec { .. }
+            | Self::UnsupportedCrs { .. }
+            | Self::IrregularGrid { .. }
+            | Self::UnsupportedCalendar { .. }
+            | Self::UnsupportedOperation { .. } => ZarrErrorKind::Unsupported,
+            Self::InvalidSelection { .. }
+            | Self::InvalidSel { .. }
+            | Self::AmbiguousVariable { .. }
+            | Self::NotAZarrStore { .. } => ZarrErrorKind::InvalidInput,
+            Self::Json(_)
+            | Self::MissingField { .. }
+            | Self::BadField { .. }
+            | Self::Codec { .. } => ZarrErrorKind::Corrupt,
+            Self::UpstreamError { .. } => ZarrErrorKind::Upstream,
+            Self::Io { .. } => ZarrErrorKind::Io,
+        }
+    }
 }
 
 /// Which revision of the Zarr specification a store was written to.
@@ -2320,5 +2385,186 @@ mod tests {
             matches!(err_mv, ZarrError::BadField { field: "missing_value", .. }),
             "{err_mv:?}"
         );
+    }
+
+    #[test]
+    fn zarr_error_kind_classifies_every_variant() {
+        let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let cases: Vec<(ZarrError, ZarrErrorKind)> = vec![
+            (ZarrError::Json(json_err), ZarrErrorKind::Corrupt),
+            (ZarrError::MissingField { field: "shape" }, ZarrErrorKind::Corrupt),
+            (
+                ZarrError::BadField {
+                    field: "chunks",
+                    detail: "must be positive".into(),
+                },
+                ZarrErrorKind::Corrupt,
+            ),
+            (ZarrError::UnsupportedVersion(4), ZarrErrorKind::Unsupported),
+            (
+                ZarrError::UnsupportedSampleType("V8".into()),
+                ZarrErrorKind::Unsupported,
+            ),
+            (ZarrError::UnsupportedRank(1), ZarrErrorKind::Unsupported),
+            (
+                ZarrError::NotAZarrStore {
+                    searched: "zarr.json",
+                },
+                ZarrErrorKind::InvalidInput,
+            ),
+            (
+                ZarrError::GroupNotFound {
+                    path: "sub".into(),
+                },
+                ZarrErrorKind::NotFound,
+            ),
+            (
+                ZarrError::Io {
+                    key: "k".into(),
+                    message: "disk error".into(),
+                },
+                ZarrErrorKind::Io,
+            ),
+            (
+                ZarrError::UnsupportedCodec {
+                    codec: "mystery".into(),
+                    chunk_key: "0.0".into(),
+                    supported: "gzip",
+                },
+                ZarrErrorKind::Unsupported,
+            ),
+            (
+                ZarrError::Codec {
+                    codec: "zstd".into(),
+                    chunk_key: "0.0".into(),
+                    detail: "corrupt frame".into(),
+                },
+                ZarrErrorKind::Corrupt,
+            ),
+            (
+                ZarrError::ChunkTooLarge {
+                    chunk_key: "0.0".into(),
+                    bytes: 1024,
+                    cap: 512,
+                },
+                ZarrErrorKind::LimitExceeded,
+            ),
+            (
+                ZarrError::MissingChunk {
+                    chunk_key: "0.0".into(),
+                },
+                ZarrErrorKind::NotFound,
+            ),
+            (
+                ZarrError::InvalidSelection {
+                    detail: "bad band".into(),
+                },
+                ZarrErrorKind::InvalidInput,
+            ),
+            (
+                ZarrError::UnsupportedCrs {
+                    crs: "EPSG:99999".into(),
+                    detail: "unknown".into(),
+                },
+                ZarrErrorKind::Unsupported,
+            ),
+            (
+                ZarrError::IrregularGrid {
+                    dim: "x".into(),
+                    index: 2,
+                    detail: "non-uniform".into(),
+                },
+                ZarrErrorKind::Unsupported,
+            ),
+            (
+                ZarrError::VariableNotFound {
+                    requested: "t2m".into(),
+                    available: vec!["sst".into()],
+                },
+                ZarrErrorKind::NotFound,
+            ),
+            (
+                ZarrError::AmbiguousVariable {
+                    available: vec!["a".into(), "b".into()],
+                },
+                ZarrErrorKind::InvalidInput,
+            ),
+            (
+                ZarrError::InvalidSel {
+                    detail: "bad syntax".into(),
+                },
+                ZarrErrorKind::InvalidInput,
+            ),
+            (
+                ZarrError::SelOutOfRange {
+                    dim: "time".into(),
+                    requested: "2099".into(),
+                    min: "2000".into(),
+                    max: "2020".into(),
+                },
+                ZarrErrorKind::OutOfBounds,
+            ),
+            (
+                ZarrError::UnsupportedCalendar {
+                    calendar: "360_day".into(),
+                    detail: "unsupported".into(),
+                },
+                ZarrErrorKind::Unsupported,
+            ),
+            (
+                ZarrError::NotFound {
+                    key: "s3://b/k".into(),
+                },
+                ZarrErrorKind::NotFound,
+            ),
+            (
+                ZarrError::OutOfBounds {
+                    detail: "outside extent".into(),
+                },
+                ZarrErrorKind::OutOfBounds,
+            ),
+            (
+                ZarrError::UnsupportedOperation {
+                    detail: "write".into(),
+                },
+                ZarrErrorKind::Unsupported,
+            ),
+            (
+                ZarrError::Forbidden("s3://blocked/store".into()),
+                ZarrErrorKind::Forbidden,
+            ),
+            (
+                ZarrError::UpstreamRefused {
+                    key: "s3://private/store".into(),
+                    status: 403,
+                },
+                ZarrErrorKind::Forbidden,
+            ),
+            (
+                ZarrError::UpstreamTimeout {
+                    key: "https://ex/c".into(),
+                    detail: "5s".into(),
+                },
+                ZarrErrorKind::Timeout,
+            ),
+            (
+                ZarrError::UpstreamError {
+                    key: "https://ex/c".into(),
+                    detail: "502".into(),
+                },
+                ZarrErrorKind::Upstream,
+            ),
+            (
+                ZarrError::CapExceeded {
+                    kind: "chunks",
+                    computed: 512,
+                    cap: 256,
+                },
+                ZarrErrorKind::LimitExceeded,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(err.kind(), expected, "wrong kind for {err:?}");
+        }
     }
 }

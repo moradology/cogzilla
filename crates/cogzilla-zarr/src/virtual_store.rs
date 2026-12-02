@@ -19,7 +19,7 @@ use crate::store::{BoxFuture, ZarrStore};
 /// Construct an error for a virtual chunk reference that exists in the manifest but whose target
 /// cannot be read (e.g. HTTP 404, ENOENT, I/O failure, or `Ok(None)` from a backing store).
 ///
-/// Preserves specific upstream/policy error variants (`UpstreamRefused`, `UpstreamTimeout`,
+/// Preserves specific upstream/policy error variants (`Forbidden`, `UpstreamRefused`, `UpstreamTimeout`,
 /// `ChunkTooLarge`, `CapExceeded`, `UnsupportedOperation`, `Codec`) so HTTP status codes remain
 /// accurate, while wrapping missing-target / I/O / upstream failures into a
 /// [`ZarrError::UpstreamError`] that names the chunk key, target path/URL, and upstream reason.
@@ -333,10 +333,7 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
         if self.is_remote_store() && is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
+            return Err(ZarrError::Forbidden(uri.to_string()));
         }
         self.inner.check_external_uri(uri)
     }
@@ -516,7 +513,7 @@ mod tests {
         // Both ByteRange refs to granule.nc collapsed into a single batched get_external_ranges call!
         assert_eq!(vstore.inner.external_calls.load(Ordering::Relaxed), 1);
 
-        // Remote manifest targeting file:///etc/passwd or /etc/passwd -> 403 UpstreamRefused with 0 fetches.
+        // Remote manifest targeting file:///etc/passwd or /etc/passwd -> Forbidden with 0 fetches.
         for evil in ["file:///etc/passwd", "/etc/passwd", "../secret.nc", "ftp://bad/x"] {
             let mut bad_map = HashMap::new();
             bad_map.insert(
@@ -535,8 +532,8 @@ mod tests {
             ))
             .unwrap_err();
             assert!(
-                matches!(err, ZarrError::UpstreamRefused { status: 403, .. }),
-                "expected 403 for {evil}, got {err:?}"
+                matches!(err, ZarrError::Forbidden(_)),
+                "expected Forbidden for {evil}, got {err:?}"
             );
         }
     }

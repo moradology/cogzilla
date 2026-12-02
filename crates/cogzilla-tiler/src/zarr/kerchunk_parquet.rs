@@ -997,7 +997,7 @@ mod tests {
         let err = run_async(read_chunk_window(&pstore, "a", meta, 0, 0, 2, 2))
             .err()
             .unwrap();
-        assert!(matches!(err, ZarrError::UpstreamRefused { status: 403, .. }), "{err}");
+        assert!(matches!(err, ZarrError::Forbidden(_)), "{err}");
     }
 
     struct MutableCountingStore {
